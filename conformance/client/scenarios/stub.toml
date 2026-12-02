@@ -15,6 +15,29 @@
 #                          gave up while held; the harness must flag it
 #                          (ADR-001 follow-up)
 
+#
+# `[[snapshot_scenarios]]` (story 1.3, R6/R13) run on a registry whose
+# clock starts on a fixed day at 22:00 UTC: `before` files are published
+# (or, for a proxy, held upstream and first observed) on the day, the clock
+# crosses midnight, `after` files are published and `quarantine` files are
+# quarantined through the lifecycle service, the scheduler closes the day,
+# and the client reads `/{org}/{repo}@{day}/...`. `view` is hosted, virtual
+# (over the hosted repository) or proxy. The type-specific steps (fixture
+# files, index and file paths, what a document lists, what an upstream
+# serves, the error shape) come from the type's snapshot conformance
+# adapter in registry-testkit (`registry_testkit::snapshot_adapter`), which
+# each type supplies with itself. `expect` is one of:
+#   dated_index_is_history         - the dated index lists exactly the
+#                                    day's files; a repeat is the same
+#                                    cached doc (ETag, 304)
+#   download_gate_is_live          - quarantined files stay listed in the
+#                                    dated index; every download path is
+#                                    403 artifact.quarantined in the
+#                                    type's shape
+#   before_observation_is_an_error - the day before the first observation
+#                                    is snapshot.before_observation, and
+#                                    no upstream is contacted
+
 repo_type = "stub"
 
 [[clients]]
@@ -49,3 +72,34 @@ hold = "4s"
 scan_delay = "3s"
 client_timeout = "1s"
 expect = "flagged_client_timeout"
+
+[[snapshot_scenarios]]
+name = "hosted-dated-index-is-history"
+view = "hosted"
+package = "pkg"
+before = ["pkg==1.0", "base==1.0"]
+after = ["pkg==2.0", "newer==1.0"]
+expect = "dated_index_is_history"
+
+[[snapshot_scenarios]]
+name = "virtual-dated-index-is-history"
+view = "virtual"
+package = "pkg"
+before = ["pkg==1.0"]
+after = ["pkg==2.0"]
+expect = "dated_index_is_history"
+
+[[snapshot_scenarios]]
+name = "virtual-quarantined-stays-listed-but-refused"
+view = "virtual"
+package = "pkg"
+before = ["pkg==1.0", "pkg==1.1"]
+quarantine = ["pkg==1.0"]
+expect = "download_gate_is_live"
+
+[[snapshot_scenarios]]
+name = "proxy-before-first-observation"
+view = "proxy"
+package = "pkg"
+before = ["pkg==1.0"]
+expect = "before_observation_is_an_error"

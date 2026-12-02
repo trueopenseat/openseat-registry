@@ -5,7 +5,9 @@ use super::{
     Backend, EVENT_COLS, INDEX_DOC_COLS, SqlStore, applied_migrations_on, bootstrap_from,
     event_from, get, index_doc_from, map_error,
 };
-use crate::model::{AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease};
+use crate::model::{
+    AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease, ViewDoc,
+};
 use crate::repo::{BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{RepoId, RowId};
@@ -98,6 +100,32 @@ impl IndexDocRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(index_doc_from).collect()
+    }
+
+    async fn put_view_doc(&self, doc: &ViewDoc, blob: &Blob) -> StoreResult<()> {
+        self.put_view_doc_impl(doc, blob).await
+    }
+
+    async fn view_doc(
+        &self,
+        repo: RepoId,
+        view_key: &str,
+        doc_key: &str,
+        variant: &str,
+    ) -> StoreResult<Option<ViewDoc>> {
+        self.view_doc_impl(repo, view_key, doc_key, variant).await
+    }
+
+    async fn list_view_docs(&self, repo: RepoId) -> StoreResult<Vec<ViewDoc>> {
+        self.list_view_docs_impl(repo).await
+    }
+
+    async fn touch_view_doc(&self, id: RowId, now: Millis) -> StoreResult<()> {
+        self.touch_view_doc_impl(id, now).await
+    }
+
+    async fn evict_view_docs(&self, unused_before: Millis, limit: i64) -> StoreResult<u64> {
+        self.evict_view_docs_impl(unused_before, limit).await
     }
 }
 

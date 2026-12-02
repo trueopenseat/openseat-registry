@@ -9,6 +9,7 @@
 
 pub mod edges;
 pub mod policy;
+pub mod snapshot;
 
 use policy::{Outcome, Policy, PolicyInput};
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
@@ -912,9 +913,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         })
     }
 
-    /// The `artifact.quarantined` refusal for a path whose current decision
-    /// is quarantined, if it is.
-    async fn quarantined_file(
+    /// The live gate's refusal for a file whose current decision is
+    /// quarantined (its membership closed by the quarantine), if it is.
+    pub async fn quarantined_file(
         &self,
         repo: &Repository,
         package: &str,
@@ -980,11 +981,62 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 .await?
                 .unwrap_or_else(not_found));
         };
-        let d = self
+        self.gate(repo, file, range).await
+    }
+
+    /// A download from a dated view (AD-17, AD-30): the file's membership
+    /// open at `seq` (the index is history), then the same live gate as
+    /// [`Self::resolve_download`] on the file's current decision (the
+    /// download gate is live): a file quarantined since is refused.
+    pub async fn resolve_download_at(
+        &self,
+        repo: &Repository,
+        (package, version, filename): (&str, &str, &str),
+        seq: i64,
+        range: Option<ByteRange>,
+    ) -> Result<Download> {
+        let file = self
+            .store
+            .member_file_at(repo.id, package, version, filename, seq)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    RegistryCode::ArtifactNotFound,
+                    "no such file in this view of the repository",
+                )
+            })?;
+        self.gate(repo, file, range).await
+    }
+
+    /// The live gate on a membership's file: its current decision must be
+    /// published or yanked; then the blob is opened.
+    async fn gate(
+        &self,
+        repo: &Repository,
+        file: MemberFile,
+        range: Option<ByteRange>,
+    ) -> Result<Download> {
+        let not_found = || {
+            Error::new(
+                RegistryCode::ArtifactNotFound,
+                "no such file in this repository",
+            )
+        };
+        let mut d = self
             .store
             .decision(file.membership.decision_id)
             .await?
             .ok_or_else(not_found)?;
+        if !d.current {
+            // A later decision of the same file (another policy revision)
+            // is the one the gate reads.
+            let m = &file.membership;
+            d = self
+                .store
+                .current_decision_for_file(repo.id, &m.package, &m.version, &m.filename)
+                .await?
+                .ok_or_else(not_found)?;
+        }
         match d.state {
             DecisionState::Published | DecisionState::Yanked => {}
             DecisionState::Quarantined => return Err(quarantined(file.digest, &d)),

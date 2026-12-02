@@ -298,6 +298,9 @@ pub struct SchedulerCfg {
     pub renew_every: Dur,
     pub tick: Dur,
     pub workers: u32,
+    /// Live virtual view docs unused this long are evicted on the tick
+    /// (story 1.3 review F5); hits refresh their use hourly.
+    pub view_cache_idle: Dur,
 }
 
 impl Default for SchedulerCfg {
@@ -307,6 +310,7 @@ impl Default for SchedulerCfg {
             renew_every: Dur::secs(5),
             tick: Dur::secs(10),
             workers: 4,
+            view_cache_idle: Dur::secs(7 * 24 * 3600),
         }
     }
 }
@@ -528,6 +532,12 @@ impl Config {
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
         }
+        if self.scheduler.view_cache_idle.0 < Duration::from_secs(2 * 3600) {
+            return Err(invalid(
+                "scheduler.view_cache_idle",
+                "at least 2h (hits refresh a doc's use hourly)",
+            ));
+        }
         if self.scheduler.renew_every.0 >= self.scheduler.lease_ttl.0 {
             return Err(invalid(
                 "scheduler.renew_every",
@@ -736,6 +746,20 @@ mod tests {
             assert_eq!(refused_key(&text), "scheduler.renew_every", "{text}");
         }
         let ok = parse("[scheduler]\nrenew_every = \"14s\"\nlease_ttl = \"15s\"\n").unwrap();
+        assert!(ok.check(&[]).is_ok());
+    }
+    /// Story 1.3 review F5: unused live view docs are evicted after a week
+    /// by default; an idle time at or below the hourly hit refresh is
+    /// refused.
+    #[test]
+    fn view_cache_eviction_waits_a_week_by_default() {
+        let c = parse("").unwrap();
+        assert_eq!(c.scheduler.view_cache_idle, Dur::secs(7 * 24 * 3600));
+        for short in ["0s", "1h", "119m"] {
+            let text = format!("[scheduler]\nview_cache_idle = \"{short}\"\n");
+            assert_eq!(refused_key(&text), "scheduler.view_cache_idle", "{text}");
+        }
+        let ok = parse("[scheduler]\nview_cache_idle = \"2h\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
     }
 }

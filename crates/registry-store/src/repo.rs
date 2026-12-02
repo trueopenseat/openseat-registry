@@ -43,6 +43,14 @@ pub enum StoreError {
     /// The database cannot be used: unreachable, damaged or locked by
     /// another process.
     Unavailable(String),
+    /// A public virtual repository would list a private member (spine
+    /// AD-12), checked inside the write transaction: `member` is the
+    /// private repository, `virtual_repo` the public virtual when the
+    /// member's own save was refused.
+    PrivateMemberInPublicVirtual {
+        member: String,
+        virtual_repo: Option<String>,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -62,6 +70,9 @@ impl fmt::Display for StoreError {
                 "the database needs schema {db}, and this binary knows schema {binary}: it was written by a newer release"
             ),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
+            StoreError::PrivateMemberInPublicVirtual { .. } => {
+                f.write_str("a public virtual repository cannot list a private member")
+            }
         }
     }
 }
@@ -89,6 +100,17 @@ impl From<StoreError> for Error {
                     .with_detail(serde_json::json!({ "db": db, "binary": binary }))
             }
             StoreError::Unavailable(_) => Error::new(RegistryCode::StoreUnavailable, message),
+            StoreError::PrivateMemberInPublicVirtual {
+                member,
+                virtual_repo,
+            } => {
+                let mut detail = serde_json::json!({ "member": member });
+                if let Some(v) = virtual_repo {
+                    detail["virtual"] = serde_json::json!(v);
+                }
+                Error::new(RegistryCode::RepoPrivateMemberInPublicVirtual, message)
+                    .with_detail(detail)
+            }
         }
     }
 }
@@ -258,6 +280,54 @@ pub trait LifecycleRepo: Send + Sync {
         &self,
         decision: DecisionId,
     ) -> impl Future<Output = StoreResult<Vec<Membership>>> + Send;
+    /// The membership of a file open at `seq` (added at or before it, not
+    /// removed by it), with its artifact facts.
+    fn member_file_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+        seq: i64,
+    ) -> impl Future<Output = StoreResult<Option<MemberFile>>> + Send;
+    /// Memberships of one package open at `seq`, ordered by version then
+    /// filename.
+    fn member_files_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+        seq: i64,
+    ) -> impl Future<Output = StoreResult<Vec<MemberFile>>> + Send;
+    /// Packages with at least one membership open at `seq` and their file
+    /// counts, ordered by name, names after `after`.
+    fn packages_at(
+        &self,
+        repo: RepoId,
+        seq: i64,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
+    /// Whether the repository claims `package` (AD-45 as resolved by the
+    /// story 1.3 review, F2): now (`at` = `None`), it has a current
+    /// decision of a file of that name that is not `rejected`, whatever its
+    /// state (quarantined and in-flight included); at a past `seq`, a file
+    /// of that name had a membership added at or before `seq` and its
+    /// current decision is not `rejected`.
+    fn claims_package(
+        &self,
+        repo: RepoId,
+        package: &str,
+        at: Option<i64>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The packages the repository claims (as [`Self::claims_package`]),
+    /// ordered by name, names after `after`.
+    fn claimed_packages(
+        &self,
+        repo: RepoId,
+        at: Option<i64>,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// The current decision of a file: the one holding its claim, or else
     /// the most recently changed `rejected` one; `None` when the
     /// repository never staged the file.
@@ -393,6 +463,120 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// Records a virtual or dated doc and its blob. A doc already stored
+    /// under the same `(repo, view_key, doc_key, variant)` is kept: a view
+    /// key names fixed content.
+    fn put_view_doc(
+        &self,
+        doc: &ViewDoc,
+        blob: &Blob,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn view_doc(
+        &self,
+        repo: RepoId,
+        view_key: &str,
+        doc_key: &str,
+        variant: &str,
+    ) -> impl Future<Output = StoreResult<Option<ViewDoc>>> + Send;
+    /// A repository's view docs, by view key, doc key and variant.
+    fn list_view_docs(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<ViewDoc>>> + Send;
+    /// Records a hit on a view doc: `last_used_at` moves forward to `now`
+    /// (never back).
+    fn touch_view_doc(
+        &self,
+        id: RowId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes at most `limit` live virtual view docs (`v:` keys) last
+    /// used before `unused_before`, oldest first, and returns how many.
+    /// Dated docs stay (a closed day's docs never change). Their blobs are
+    /// left to blob garbage collection.
+    fn evict_view_docs(
+        &self,
+        unused_before: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// The ordered members of virtual repositories (AD-45).
+pub trait VirtualRepo: Send + Sync {
+    /// Inserts a virtual repository and its members, in order, with the
+    /// outbox, in one transaction. A public virtual listing a private
+    /// member is [`StoreError::PrivateMemberInPublicVirtual`], read under
+    /// the write lock, and nothing is written.
+    fn insert_virtual(
+        &self,
+        repo: &Repository,
+        members: &[RepoId],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
+    /// As [`RepositoryRepo::update_repository`], replacing the members with
+    /// `members`, in order, in the same transaction; refused as
+    /// [`Self::insert_virtual`] is.
+    fn update_virtual(
+        &self,
+        repo: &Repository,
+        members: &[RepoId],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Repository>> + Send;
+    /// The members of a virtual repository, by position.
+    fn virtual_members(
+        &self,
+        virtual_id: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<RepoId>>> + Send;
+    /// The virtual repositories listing `member`, by id.
+    fn virtuals_with_member(
+        &self,
+        member: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<RepoId>>> + Send;
+    /// The configuration of a virtual in force at `seq`: the one recorded
+    /// last at or before it. Every virtual save, and every save of a
+    /// member, records one in its transaction, at the change's `seq`.
+    /// `None` when none was recorded by then.
+    fn virtual_config_at(
+        &self,
+        virtual_id: RepoId,
+        seq: i64,
+    ) -> impl Future<Output = StoreResult<Option<VirtualConfig>>> + Send;
+}
+
+/// Closed UTC days (AD-17, AD-39).
+pub trait SnapshotRepo: Send + Sync {
+    fn snapshot_day(
+        &self,
+        date: &str,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotDay>>> + Send;
+    /// The latest closed day.
+    fn last_snapshot_day(&self) -> impl Future<Output = StoreResult<Option<SnapshotDay>>> + Send;
+    /// Closed days from `from` to `to` (inclusive, either open), by date,
+    /// at most `limit`.
+    fn list_snapshot_days(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<SnapshotDay>>> + Send;
+    /// The time of the first event; `None` when there is none.
+    fn first_event_at(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// Closes `date` with `last_seq` = the highest `seq` whose event time
+    /// is before `before` (its next midnight), and appends `snapshot.closed`,
+    /// in one transaction that holds the event counter, so no event before
+    /// `before` can commit after it. Only while the lease `lease` is held
+    /// with `fencing` and unexpired, else [`StoreError::FencedOut`] (AD-40).
+    /// `None`, writing nothing, when the day is closed already.
+    fn close_snapshot_day(
+        &self,
+        date: &str,
+        before: Millis,
+        lease: &str,
+        fencing: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotDay>>> + Send;
 }
 
 /// The event log, read by `seq` cursor (AD-4).
@@ -528,6 +712,8 @@ pub trait Store:
     + RepositoryRepo
     + LifecycleRepo
     + IndexDocRepo
+    + VirtualRepo
+    + SnapshotRepo
     + UpstreamRepo
     + SeedRepo
     + EventRepo
@@ -545,6 +731,8 @@ impl<T> Store for T where
         + RepositoryRepo
         + LifecycleRepo
         + IndexDocRepo
+        + VirtualRepo
+        + SnapshotRepo
         + UpstreamRepo
         + SeedRepo
         + EventRepo

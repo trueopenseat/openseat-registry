@@ -189,8 +189,26 @@ pub async fn start_text_with_types(
     text: &str,
     types: registry_repo::TypeRegistry,
 ) -> Reg {
+    start_text_clocked(
+        backend,
+        dir,
+        text,
+        types,
+        std::sync::Arc::new(registry_types::time::SystemClock),
+    )
+    .await
+}
+
+/// As [`start_text_with_types`], with `clock` as the registry's "now".
+pub async fn start_text_clocked(
+    backend: Backend,
+    dir: tempfile::TempDir,
+    text: &str,
+    types: registry_repo::TypeRegistry,
+    clock: registry_types::time::SharedClock,
+) -> Reg {
     let c: Config = config::parse(text).unwrap();
-    let running = registry_server::start_with_types(c, types)
+    let running = registry_server::start_with_clock(c, types, clock)
         .await
         .expect("the registry starts");
     let token = std::fs::read_to_string(&running.token_file)
@@ -527,4 +545,58 @@ pub fn files_under(dir: &Path) -> Vec<String> {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))
+}
+
+impl Reg {
+    /// Creates org `default` (once) and a virtual stub repository listing
+    /// `members`, with extra config fields merged in; returns the response.
+    pub async fn create_virtual(&self, name: &str, members: &[&str], config: Value) -> Resp {
+        let r = self
+            .post("/api/v1/orgs", json!({ "name": "default" }))
+            .await;
+        assert!(
+            r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT,
+            "{:?}",
+            r.json()
+        );
+        let mut c = json!({ "members": members });
+        if let (Some(c), Some(extra)) = (c.as_object_mut(), config.as_object()) {
+            for (k, v) in extra {
+                c.insert(k.clone(), v.clone());
+            }
+        }
+        self.post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": "virtual", "repo_type": "stub", "config": c }),
+        )
+        .await
+    }
+
+    /// Moves a decision along an admin edge (api-v1 `transitionDecision`).
+    pub async fn transition(&self, id: &str, transition: &str) -> Resp {
+        let d = self.decision(id).await;
+        self.post(
+            &format!("/api/v1/decisions/{id}/transitions"),
+            json!({ "transition": transition, "revision": d["revision"] }),
+        )
+        .await
+    }
+
+    /// Waits until `/api/v1/snapshots` lists `date`.
+    pub async fn wait_closed(&self, date: &str) -> Value {
+        for _ in 0..400 {
+            let r = self.get("/api/v1/snapshots").await.json();
+            if let Some(d) = r["items"]
+                .as_array()
+                .and_then(|i| i.iter().find(|d| d["date"] == date))
+            {
+                return d.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "{date} never closed: {}",
+            self.get("/api/v1/snapshots").await.json()
+        );
+    }
 }

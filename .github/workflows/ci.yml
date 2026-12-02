@@ -58,10 +58,11 @@ jobs:
         run: test "$(id -u)" -ne 0
       - name: Test
         run: cargo test --workspace --all-features --locked
-      # Story 1.2 crit 10 (R13): the client conformance harness (hold versus
-      # client timeout, 503 retry, per pinned client and scenario) and the
-      # load suite (first-fetch p95 per repository type and outcome) ran in
-      # the step above; publish their reports.
+      # Story 1.2 crit 10 and story 1.3 crit 8 (R13): the client
+      # conformance harness (hold versus client timeout, 503 retry, dated
+      # snapshot scenarios, per pinned client and scenario) and the load
+      # suite (first-fetch p95 per repository type and outcome) ran in the
+      # step above; publish their reports.
       - name: Client conformance and load reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -71,8 +72,9 @@ jobs:
           if-no-files-found: warn
 
   # The suites that can run on Postgres (story 1.1 crit 9, story 1.2 crit
-  # 1-9; spine Stack range 16–18): the store conformance suite, the
-  # end-to-end suite, the proxy suite and the lease API suite. They are the
+  # 1-9, story 1.3 crit 1-7; spine Stack range 16–18): the store
+  # conformance suite, the end-to-end suite, the proxy suite, the lease API
+  # suite and the virtual and snapshot suite. They are the
   # only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle, binary,
   # metrics, harness and load tests run on SQLite only); without it their
   # Postgres runs are skipped, so this job is what proves Postgres.
@@ -109,3 +111,5 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test proxy --locked
       - name: Job lease API on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test lease_api --locked
+      - name: Virtual repositories and snapshots on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test virtual_snapshots --locked

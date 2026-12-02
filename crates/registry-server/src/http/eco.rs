@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use registry_blob::ByteRange;
 use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
+use registry_repo::views::View;
 use registry_repo::{IndexResponse, Served, etag};
 use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
 use registry_types::name::RESERVED;
@@ -66,8 +67,14 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         return envelope_response(&no_route(), None);
     };
     let rest = parts.next().unwrap_or("").to_owned();
+    // `/{org}/{repo}@{YYYY-MM-DD}/…` is the repository's dated view
+    // (AD-14); repository names never hold `@`.
+    let (repo, date) = match repo.split_once('@') {
+        Some((r, d)) => (r, Some(d.to_owned())),
+        None => (repo, None),
+    };
     if org.is_empty() || RESERVED.contains(&org) || repo.is_empty() || repo.contains('@') {
-        // Reserved segments, and dated views (story 1.3), have no route here.
+        // Reserved segments have no route here.
         return envelope_response(&no_route(), None);
     }
     let p = match principal(&state, req.headers()).await {
@@ -105,10 +112,21 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         }
         Err(false) => return shaped(t.as_ref(), &no_route(), None),
     };
+    if date.is_some() && matches!(matched.kind, RouteKind::Upload) {
+        // Dated paths are read-only: upload routes are not matched.
+        return shaped(t.as_ref(), &no_route(), None);
+    }
+    let view = match &date {
+        None => View::Live,
+        Some(d) => match state.repos.dated_day(&r, d).await {
+            Ok(day) => View::Dated(day),
+            Err(e) => return shaped(t.as_ref(), &e, None),
+        },
+    };
     let head = req.method() == HttpMethod::HEAD;
     let out = match matched.kind.clone() {
-        RouteKind::IndexDoc { .. } => index(&state, &r, &matched, req.headers(), head).await,
-        RouteKind::Blob => download(&state, &r, &matched, req.headers(), head).await,
+        RouteKind::IndexDoc { .. } => index(&state, &r, &view, &matched, req.headers(), head).await,
+        RouteKind::Blob => download(&state, &r, &view, &matched, req.headers(), head).await,
         RouteKind::Upload if o.state == OrgState::Disabled => Err(Error::new(
             RegistryCode::OrgDisabled,
             "the organisation is disabled; its repositories take no writes",
@@ -143,15 +161,15 @@ async fn resolve(
 async fn index(
     state: &State,
     r: &Repository,
+    view: &View,
     m: &Matched,
     headers: &HeaderMap,
     head: bool,
 ) -> Result<Response, Error> {
-    let key = state.repos.index_doc_key(r, m)?;
     let inm = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
-    let proxied = (r.kind == RepoKind::Proxy)
+    let proxied = (r.kind == RepoKind::Proxy && *view == View::Live)
         .then(|| m.params.get("package").cloned())
         .flatten();
     if let Some(package) = proxied {
@@ -168,7 +186,7 @@ async fn index(
             }
         });
     }
-    let served = state.repos.serve_index(r, &key, inm).await?;
+    let served = state.repos.serve_view_index(r, view, m, inm).await?;
     match served {
         IndexResponse::NotModified { etag } => Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -217,14 +235,16 @@ pub(super) fn range(headers: &HeaderMap) -> Option<ByteRange> {
 async fn download(
     state: &State,
     r: &Repository,
+    view: &View,
     m: &Matched,
     headers: &HeaderMap,
     head: bool,
 ) -> Result<Response, Error> {
     let served = state
         .repos
-        .download(
+        .download_view(
             r,
+            view,
             m.param("package"),
             m.param("version"),
             m.param("filename"),

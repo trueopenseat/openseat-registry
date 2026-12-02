@@ -1,6 +1,7 @@
 //! Test fixtures (spine AD-23; arch-epic E01 AD-36): the native stub
-//! repository type, stub archives, and the embedded `none`-class stub
-//! scanner adapter. Compiled into `openseat-registry` only with feature
+//! repository type, stub archives, the embedded `none`-class stub
+//! scanner adapter, and per-type conformance adapters for the snapshot
+//! scenario harness. Compiled into `openseat-registry` only with feature
 //! `test-fixtures`; never shipped.
 //!
 //! Stub archive: a `.tar.gz` holding `STUB.toml`
@@ -9,7 +10,9 @@
 //! extracts anything (INV-2).
 
 pub mod adapter;
+pub mod conformance;
 pub mod stub;
 
 pub use adapter::StubAdapter;
+pub use conformance::{SnapshotAdapter, StubSnapshotAdapter, UpstreamItem, snapshot_adapter};
 pub use stub::{STUB_MEDIA_TYPE, StubCodec, StubType, stub_archive, tar_gz};

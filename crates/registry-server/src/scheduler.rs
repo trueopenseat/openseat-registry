@@ -115,6 +115,8 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
                         Err(e) => tracing::warn!(error = %e, "reaping expired leases failed"),
                     }
                     state.jobs.record_queue_depths().await;
+                    close_days(&state).await;
+                    evict_view_cache(&state, cfg.view_cache_idle.0).await;
                 }
             }
         }
@@ -130,6 +132,43 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         .release_lease(LEASE, &state.instance, state.clock.now())
         .await;
     state.scheduler_active.store(false, Ordering::SeqCst);
+}
+
+/// Closes the UTC days that ended since the last close (AD-17, AD-39):
+/// on the first tick after midnight, or after a stop across several, each
+/// day once, under this process's fencing number (AD-40).
+async fn close_days(state: &AppState) {
+    let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
+    match registry_lifecycle::snapshot::close_due_days(
+        &state.store,
+        state.clock.now(),
+        LEASE,
+        fencing,
+    )
+    .await
+    {
+        Ok(days) => {
+            for d in days {
+                tracing::info!(date = %d.date, last_seq = d.last_seq, "snapshot day closed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "closing snapshot days failed")
+        }
+    }
+}
+
+/// Live virtual view docs unused for `idle` are evicted, a bounded batch
+/// per tick (story 1.3 review F5); dated docs stay, and blobs are left to
+/// blob garbage collection.
+async fn evict_view_cache(state: &AppState, idle: Duration) {
+    match state.repos.evict_view_docs(idle, 500).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(evicted = n, "unused view cache docs evicted"),
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "evicting view cache docs failed")
+        }
+    }
 }
 
 fn start_workers(

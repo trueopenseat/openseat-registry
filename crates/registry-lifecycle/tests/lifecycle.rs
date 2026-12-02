@@ -585,3 +585,160 @@ async fn lift_scans_only_raises_priority() {
     lc.lift_scans(&a, 0).await.unwrap();
     assert_eq!(prio().await, 0);
 }
+
+/// The index is history, the download gate is live (AD-17, AD-30): a file
+/// open at a past seq is found there, and refused once quarantined since;
+/// a file added later is not in the past view.
+#[tokio::test]
+async fn dated_downloads_read_history_through_the_live_gate() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"dated").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    lc.record_verdict(None, clean(a.digest)).await.unwrap();
+    let then = lc.store().last_seq().await.unwrap();
+    let (d2, a2) = staged(&lc, &blobs, &repo, "2.0", b"later").await;
+    lc.validated(&p, &repo, &d2, &a2, 10).await.unwrap();
+    lc.record_verdict(None, clean(a2.digest)).await.unwrap();
+    let file = ("pkg", "1.0", "pkg-1.0.tar.gz");
+    let dl = lc
+        .resolve_download_at(&repo, file, then, None)
+        .await
+        .unwrap();
+    assert_eq!(dl.file.digest, a.digest);
+    let e = lc
+        .resolve_download_at(&repo, ("pkg", "2.0", "pkg-2.0.tar.gz"), then, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, RegistryCode::ArtifactNotFound);
+    let d = lc.store().decision(d.id).await.unwrap().unwrap();
+    lc.transition(&p, d.id, Transition::Quarantine, d.revision, None)
+        .await
+        .unwrap();
+    let e = lc
+        .resolve_download_at(&repo, file, then, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (e.code, e.status()),
+        (RegistryCode::ArtifactQuarantined, 403)
+    );
+}
+
+/// Every missed day closes once on the next tick, each with the highest
+/// seq before its own midnight; another tick closes nothing (AD-39).
+#[tokio::test]
+async fn missed_days_close_once_each() {
+    use registry_lifecycle::snapshot::close_due_days;
+    use registry_store::{LeaseRepo, SnapshotRepo};
+    use registry_types::time::{DAY_MS, utc_date};
+    let (_dir, lc, _blobs, _repo) = setup().await;
+    let s = lc.store();
+    let d0 = 1_800_000_000_000 / DAY_MS * DAY_MS; // a midnight
+    for at in [d0 + 10, d0 + DAY_MS - 1, d0 + 2 * DAY_MS + 5] {
+        let mut ob = Outbox::new();
+        ob.event(registry_store::NewEvent::new(
+            "repository.updated",
+            &Principal::system(),
+            "repository",
+            "x",
+            serde_json::json!({}),
+        ));
+        s.write_outbox(ob, at).await.unwrap();
+    }
+    // The first event (store setup) is at 1 ms: start the history at d0.
+    let now = d0 + 3 * DAY_MS + 60_000;
+    let lease = s
+        .acquire_lease("scheduler", "me", 30_000, now)
+        .await
+        .unwrap()
+        .unwrap();
+    // Days from the first event's day (1970) are many; close from d0 on by
+    // closing one day before it first.
+    let base = s
+        .close_snapshot_day(&utc_date(d0 - DAY_MS), d0, "scheduler", lease.fencing, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let closed = close_due_days(s, now, "scheduler", lease.fencing)
+        .await
+        .unwrap();
+    let got: Vec<(String, i64)> = closed
+        .iter()
+        .map(|d| (d.date.clone(), d.last_seq))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (utc_date(d0), base.last_seq + 2),
+            (utc_date(d0 + DAY_MS), base.last_seq + 2),
+            (utc_date(d0 + 2 * DAY_MS), base.last_seq + 3),
+        ]
+    );
+    assert!(
+        close_due_days(s, now + 1, "scheduler", lease.fencing)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let e = close_due_days(s, now + DAY_MS, "scheduler", lease.fencing)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, RegistryCode::StoreFencedOut, "lease expired");
+}
+
+/// Dated requests: bad date, not closed, before observation (no upstream
+/// needed to say so), then the closed day.
+#[tokio::test]
+async fn dated_requests_check_the_date_in_order() {
+    use registry_lifecycle::snapshot::dated_day;
+    use registry_store::{LeaseRepo, SnapshotRepo};
+    use registry_types::time::{DAY_MS, utc_date};
+    let (_dir, lc, _blobs, mut repo) = setup().await;
+    let s = lc.store();
+    let d0 = 1_800_000_000_000 / DAY_MS * DAY_MS;
+    let now = d0 + 2 * DAY_MS + 1000;
+    let lease = s
+        .acquire_lease("scheduler", "me", 30_000, now)
+        .await
+        .unwrap()
+        .unwrap();
+    s.close_snapshot_day(&utc_date(d0), d0 + DAY_MS, "scheduler", lease.fencing, now)
+        .await
+        .unwrap();
+    let code = |r: registry_types::Result<registry_store::SnapshotDay>| r.unwrap_err().code;
+    assert_eq!(
+        code(dated_day(s, &repo, "2027-1-1", now).await),
+        RegistryCode::SnapshotInvalidDate
+    );
+    assert_eq!(
+        code(dated_day(s, &repo, &utc_date(now), now).await),
+        RegistryCode::SnapshotNotClosed
+    );
+    // Never observed (a proxy that saw nothing yet).
+    assert_eq!(
+        code(dated_day(s, &repo, &utc_date(d0), now).await),
+        RegistryCode::SnapshotBeforeObservation
+    );
+    repo.observed_from = Some(utc_date(d0));
+    let e = dated_day(s, &repo, &utc_date(d0 - DAY_MS), now)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, RegistryCode::SnapshotBeforeObservation);
+    assert_eq!(e.detail.unwrap()["observed_from"], utc_date(d0));
+    assert_eq!(
+        dated_day(s, &repo, &utc_date(d0), now).await.unwrap().date,
+        utc_date(d0)
+    );
+    let e = dated_day(s, &repo, &utc_date(d0 + DAY_MS), now)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.code,
+        RegistryCode::SnapshotNotClosed,
+        "yesterday, not closed yet"
+    );
+    assert_eq!(e.detail.unwrap()["last_closed"], utc_date(d0));
+}
