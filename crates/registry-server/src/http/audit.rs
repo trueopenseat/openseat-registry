@@ -360,6 +360,11 @@ const PAGE: usize = 501;
 /// The most rows one `/downloads` page reads, visible or not.
 pub(crate) const MAX_EXAMINED: usize = 5000;
 
+/// The most aggregates on a `/downloads` JSON page, by day then
+/// repository; past it the page says `aggregates_truncated` and the JSONL
+/// export holds them all (story 2.2 review F8).
+pub(crate) const MAX_AGGREGATES: usize = 1000;
+
 /// `GET /downloads`: download-log rows (and anonymous aggregates) of the
 /// repositories the caller administers, or all for `admin` on `*`.
 async fn search_downloads(
@@ -466,17 +471,24 @@ async fn search_downloads(
         }
     }
     let mut aggs = Vec::new();
-    // The aggregates come with the first page only.
+    let mut truncated = false;
+    // The aggregates come with the first page only, at most
+    // `MAX_AGGREGATES` of them.
     if aggregates && after.is_none() && !none {
         for a in state.store.search_download_counts(&f).await? {
             if let Some(v) = names.agg_json(&state, &c, &a).await? {
+                if aggs.len() == MAX_AGGREGATES {
+                    truncated = true;
+                    break;
+                }
                 aggs.push(v);
             }
         }
     }
     Ok((
         StatusCode::OK,
-        axum::Json(json!({ "items": items, "aggregates": aggs, "next_cursor": next })),
+        axum::Json(json!({ "items": items, "aggregates": aggs,
+                           "aggregates_truncated": truncated, "next_cursor": next })),
     )
         .into_response())
 }

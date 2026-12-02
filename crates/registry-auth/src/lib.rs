@@ -42,6 +42,18 @@ pub fn unauthorized() -> Error {
     )
 }
 
+/// api-v1 `UserCreate.login`: `^[a-z0-9][a-z0-9._@-]{0,127}$`. A login
+/// an IdP claim yields is held to it too (story 2.2 review F11).
+pub fn valid_login(login: &str) -> bool {
+    let b = login.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
+        && b[1..]
+            .iter()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'@' | b'-'))
+}
+
 /// `400 auth.invalid_grant`: a grant or binding breaks the grammar.
 pub fn invalid_grant(field: &str, problem: &str) -> Error {
     Error::new(

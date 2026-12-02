@@ -279,6 +279,7 @@ pub fn blob_url_signer(config: &Config) -> Result<Signer, Error> {
 /// from its file now).
 fn oidc_signin(
     o: &crate::config::OidcCfg,
+    link_by_username: bool,
     store: &SqlStore,
     public_url: &str,
 ) -> Result<registry_auth::signin::SignIn<SqlStore>, Error> {
@@ -325,6 +326,7 @@ fn oidc_signin(
             redirect_uri: format!("{}/oauth/callback", public_url.trim_end_matches('/')),
             scopes: o.scopes.clone(),
             login_claim: o.login_claim.clone(),
+            link_by_username,
             group_claim: o.group_claim.clone(),
             create_users: o.create_users,
             session_ttl: ms(o.session_ttl),
@@ -493,7 +495,12 @@ pub async fn start_with_clock(
     let mut tasks = Vec::new();
     let signin = match &config.auth.oidc {
         None => None,
-        Some(o) => Some(oidc_signin(o, &store, &public_url)?),
+        Some(o) => Some(oidc_signin(
+            o,
+            config.signin.link_by_username,
+            &store,
+            &public_url,
+        )?),
     };
     let (downloads, writers) = registry_auth::download_log::DownloadLog::start(
         store.clone(),

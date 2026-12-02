@@ -448,6 +448,8 @@ pub struct Config {
     pub rescan: Option<toml::Table>,
     /// `[download_log]` (E02 AD-53).
     pub download_log: DownloadLogCfg,
+    /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).
+    pub signin: SigninCfg,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<toml::Table>,
 }
@@ -466,6 +468,18 @@ pub struct AuthCfg {
     pub federation: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<toml::Table>,
+}
+
+/// `[signin]`: how a first console sign-in finds a local user (owner
+/// ruling OQ-46; AD-51 as amended 2026-12-02).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SigninCfg {
+    /// Link an unlinked local user whose login equals the IdP's login
+    /// claim (`auth.oidc.login_claim`). Off by default: where people can
+    /// choose that claim, it would hand them the account of that name.
+    /// Linking by verified email does not depend on it.
+    pub link_by_username: bool,
 }
 
 /// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry
@@ -501,6 +515,9 @@ fn default_true() -> bool {
 fn default_session_ttl() -> Dur {
     Dur::secs(12 * 3600)
 }
+
+/// The longest `auth.oidc.login_ttl` (story 2.2 review F10).
+const MAX_LOGIN_TTL: Duration = Duration::from_secs(15 * 60);
 
 fn default_login_ttl() -> Dur {
     Dur::secs(600)
@@ -827,8 +844,9 @@ impl Config {
             if o.session_ttl.0 < Duration::from_secs(60) {
                 return Err(invalid("auth.oidc.session_ttl", "at least 1m"));
             }
-            if o.login_ttl.0.is_zero() {
-                return Err(invalid("auth.oidc.login_ttl", "must be longer than 0"));
+            if o.login_ttl.0.is_zero() || o.login_ttl.0 > MAX_LOGIN_TTL {
+                // Short: pending sign-ins are capped (story 2.2 review F10).
+                return Err(invalid("auth.oidc.login_ttl", "longer than 0, at most 15m"));
             }
             for r in &o.roles {
                 let role = registry_auth::Role::parse(&r.role).ok_or_else(|| {
@@ -959,6 +977,17 @@ mod tests {
         assert_eq!(o.login_claim, "preferred_username");
         assert!(o.create_users);
         assert_eq!(o.session_ttl, Dur::secs(12 * 3600));
+        assert!(!c.signin.link_by_username, "off by default (OQ-46)");
+        assert!(
+            parse("[signin]\nlink_by_username = true\n")
+                .unwrap()
+                .signin
+                .link_by_username
+        );
+        assert_eq!(
+            parse("[signin]\nlink_by_login = true\n").unwrap_err().code,
+            RegistryCode::ConfigUnknownKey
+        );
         assert_eq!(c.download_log.anonymous, AnonymousLog::Full);
         assert_eq!(c.download_log.commit_window, Dur(Duration::from_millis(20)));
         assert!(c.check(&[]).is_ok());
@@ -988,6 +1017,10 @@ mod tests {
             (
                 "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\ngroup_claim = \"\"\n",
                 "auth.oidc.group_claim",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\nlogin_ttl = \"16m\"\n",
+                "auth.oidc.login_ttl",
             ),
         ] {
             let e = parse(text).unwrap().check(&[]).unwrap_err();

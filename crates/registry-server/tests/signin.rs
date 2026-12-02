@@ -49,8 +49,22 @@ fn set_cookie(r: &reqwest::Response, name: &str) -> Option<(String, String)> {
 
 /// `/oauth/login` → the IdP's authorization URL and the sign-in cookie.
 async fn start_login(reg: &Reg) -> Login {
+    start_login_to(reg, "/ui/repos").await
+}
+
+/// As [`start_login`], returning to `return_to` (sent URL-encoded).
+async fn start_login_to(reg: &Reg, return_to: &str) -> Login {
+    let encoded: String = return_to
+        .bytes()
+        .map(|c| match c {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                char::from(c).to_string()
+            }
+            c => format!("%{c:02X}"),
+        })
+        .collect();
     let r = browser()
-        .get(format!("{}/oauth/login?return_to=/ui/repos", reg.base))
+        .get(format!("{}/oauth/login?return_to={encoded}", reg.base))
         .send()
         .await
         .unwrap();
@@ -101,18 +115,35 @@ async fn flow(reg: &Reg) -> reqwest::Response {
     callback(&at_idp(&l.authorize).await, Some(&l.bind)).await
 }
 
-/// The whole flow; the session cookie's value.
-async fn sign_in(reg: &Reg) -> String {
-    let r = flow(reg).await;
-    assert_eq!(r.status(), StatusCode::FOUND);
-    assert_eq!(location(&r), "/ui/repos");
+/// The callback's answer when it signed in: `200`, uncached, a page
+/// that continues to `to` from this origin (story 2.2 review F9: the next
+/// navigation is same-site, so the `SameSite=Strict` cookie goes with
+/// it). The session cookie's value and the page.
+async fn signed_in(r: reqwest::Response, to: &str) -> (String, String) {
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().get("location").is_none());
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");
     let (value, cookie) = set_cookie(&r, "__Host-osr_session").expect("the session cookie");
     for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"] {
         assert!(cookie.contains(attr), "{cookie}");
     }
     let (cleared, _) = set_cookie(&r, "__Host-osr_signin").expect("the sign-in cookie cleared");
     assert!(cleared.is_empty());
-    value
+    let page = r.text().await.unwrap();
+    assert!(
+        page.contains(&format!(
+            r#"<meta http-equiv="refresh" content="0;url={to}">"#
+        )),
+        "{page}"
+    );
+    assert!(page.contains(&format!(r#"<a href="{to}">"#)), "{page}");
+    (value, page)
+}
+
+/// The whole flow; the session cookie's value.
+async fn sign_in(reg: &Reg) -> String {
+    signed_in(flow(reg).await, "/ui/repos").await.0
 }
 
 /// A request signed in with the session cookie (and this registry's
@@ -193,10 +224,20 @@ async fn setup_with(
     oidc: &str,
     clock: Option<registry_types::time::SharedClock>,
 ) -> (Reg, Idp) {
+    setup_full(b, oidc, "", clock).await
+}
+
+/// As [`setup_with`], with `tail` (other tables) after `[auth.oidc]`.
+async fn setup_full(
+    b: Backend,
+    oidc: &str,
+    tail: &str,
+    clock: Option<registry_types::time::SharedClock>,
+) -> (Reg, Idp) {
     let idp = Idp::start().await;
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
-        "{}\n{}",
+        "{}\n{}\n{tail}",
         common::config_text(b, dir.path()).await,
         idp.config_with(dir.path(), oidc)
     );
@@ -358,7 +399,7 @@ async fn crit1_sign_in_through_the_idp_creates_a_hashed_session_with_group_roles
         let fresh = at_idp(&l.authorize).await;
         assert_eq!(
             callback(&fresh, Some(&l.bind)).await.status(),
-            StatusCode::FOUND
+            StatusCode::OK
         );
         let again = callback(&fresh, Some(&l.bind)).await;
         assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
@@ -633,17 +674,28 @@ async fn crit3_people_manage_only_their_own_tokens_within_their_rights() {
     }
 }
 
-/// First sign-in links a local user (story 2.1) by login instead of
-/// creating a second one (AD-51).
+/// With `signin.link_by_username` (OQ-46), a first sign-in links a
+/// local user (story 2.1) by login instead of creating a second one
+/// (AD-51); the claim is lower-cased first (story 2.2 review F11).
 #[tokio::test]
-async fn a_local_user_is_linked_by_login() {
-    let (reg, idp) = setup(Backend::Sqlite).await;
+async fn with_link_by_username_a_local_user_is_linked_by_login() {
+    let (reg, idp) = setup_full(
+        Backend::Sqlite,
+        "",
+        "[signin]\nlink_by_username = true\n",
+        None,
+    )
+    .await;
     let local = reg
         .post("/api/v1/users", json!({ "login": "carla" }))
         .await
         .json();
     let seq = reg.last_seq().await;
-    idp.sign_in_as(person("carla", &[]));
+    idp.sign_in_as(IdpUser {
+        login: "Carla".into(),
+        email: "carla@elsewhere.example".into(),
+        ..person("carla", &[])
+    });
     let cookie = sign_in(&reg).await;
     let (_, me) = session_get(&reg, &cookie, "/api/v1/users/me").await;
     assert_eq!(me["principal"]["id"], local["id"]);
@@ -679,7 +731,7 @@ async fn a_sign_in_is_finished_only_by_the_browser_that_started_it() {
         assert_eq!(idp.token_requests(), before, "nothing reached the IdP");
         assert!(sessions(&reg).await.is_empty());
         let r = callback(&cb, Some(&attacker.bind)).await;
-        assert_eq!(r.status(), StatusCode::FOUND, "{b:?}");
+        assert_eq!(r.status(), StatusCode::OK, "{b:?}");
         assert_eq!(sessions(&reg).await.len(), 1);
         reg.stop().await;
     }
@@ -767,7 +819,11 @@ async fn a_local_user_is_linked_by_verified_email_only_when_unambiguous() {
 #[tokio::test]
 async fn without_create_users_only_local_users_sign_in() {
     let (reg, idp) = setup_with(Backend::Sqlite, "create_users = false", None).await;
-    reg.post("/api/v1/users", json!({ "login": "ivy" })).await;
+    reg.post(
+        "/api/v1/users",
+        json!({ "login": "ivy", "email": "ivy@corp.example" }),
+    )
+    .await;
     let seq = reg.last_seq().await;
     idp.sign_in_as(person("hal", &["registry-admins"]));
     let r = flow(&reg).await;
@@ -892,4 +948,246 @@ async fn an_empty_client_secret_is_refused_at_startup() {
     .expect("refused");
     assert_eq!(e.code.as_str(), "config.invalid");
     assert_eq!(e.detail.unwrap()["key"], "auth.oidc.client_secret_file");
+}
+
+/// OQ-46 (story 2.2 review F5): by default a login claim never links a
+/// local user. The login is then taken, so the sign-in is refused and
+/// nothing is written; the verified email still links.
+#[tokio::test]
+async fn by_default_a_login_claim_never_links_a_local_user() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        let root = reg
+            .post(
+                "/api/v1/users",
+                json!({ "login": "root", "email": "root@corp.example" }),
+            )
+            .await
+            .json();
+        let r = reg
+            .post(
+                &format!("/api/v1/users/{}/roles", root["id"].as_str().unwrap()),
+                json!({ "role": "admin", "resource": "*" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+
+        // Someone who chose `root` as their username at the IdP.
+        let seq = reg.last_seq().await;
+        idp.sign_in_as(IdpUser {
+            sub: "sub-mallory".into(),
+            email: "mallory@corp.example".into(),
+            ..person("root", &[])
+        });
+        let r = flow(&reg).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{b:?}");
+        assert!(r.headers().get("set-cookie").is_none());
+        assert!(sessions(&reg).await.is_empty());
+        assert!(reg.events(seq).await.is_empty(), "{b:?}: nothing written");
+        let user = reg
+            .admin_get(&format!("/api/v1/users/{}", root["id"].as_str().unwrap()))
+            .await
+            .json();
+        assert_eq!(user["idp"], Value::Null, "{b:?}: root stays unlinked");
+
+        // The person whose verified email it is: linked.
+        idp.sign_in_as(IdpUser {
+            sub: "sub-root".into(),
+            login: "root.admin".into(),
+            ..person("root", &[])
+        });
+        let cookie = sign_in(&reg).await;
+        let (_, me) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        assert_eq!(me["principal"]["id"], root["id"], "{b:?}");
+        let linked: Vec<Value> = reg
+            .events(seq)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "user.linked")
+            .collect();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0]["payload"]["matched_on"], "email");
+        reg.stop().await;
+    }
+}
+
+/// Story 2.2 review F11: a login claim is lower-cased before lookup and
+/// creation and refused when it is still not a valid login; a verified
+/// email matches ignoring case, and several such matches still refuse.
+#[tokio::test]
+async fn idp_claims_are_normalised_before_lookup_and_creation() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        let user = |login: &str, email: &str| {
+            reg.post("/api/v1/users", json!({ "login": login, "email": email }))
+        };
+        let jo = user("jo", "Jo.Lee@Corp.Example").await.json();
+        user("kim1", "Kim@corp.example").await;
+        user("kim2", "kim@CORP.EXAMPLE").await;
+        let login_of = |cookie: String| {
+            let reg = &reg;
+            async move {
+                let (_, me) = session_get(reg, &cookie, "/api/v1/users/me").await;
+                reg.admin_get(&format!(
+                    "/api/v1/users/{}",
+                    me["principal"]["id"].as_str().unwrap()
+                ))
+                .await
+                .json()
+            }
+        };
+
+        // A mixed-case UPN: created lower-case.
+        idp.sign_in_as(IdpUser {
+            login: "Hal.Smith@Corp.Example".into(),
+            ..person("hal", &[])
+        });
+        let hal = login_of(sign_in(&reg).await).await;
+        assert_eq!(hal["login"], "hal.smith@corp.example", "{b:?}");
+
+        // The same person again, the claim in other case: the same user.
+        idp.sign_in_as(IdpUser {
+            login: "HAL.SMITH@CORP.EXAMPLE".into(),
+            ..person("hal", &[])
+        });
+        assert_eq!(login_of(sign_in(&reg).await).await["id"], hal["id"]);
+
+        // A verified email in other case links the local user.
+        let seq = reg.last_seq().await;
+        idp.sign_in_as(IdpUser {
+            login: "jo-idp".into(),
+            email: "jo.lee@corp.example".into(),
+            ..person("jo", &[])
+        });
+        assert_eq!(login_of(sign_in(&reg).await).await["id"], jo["id"], "{b:?}");
+        assert_eq!(reg.events(seq).await[0]["payload"]["matched_on"], "email");
+
+        // Refused, nothing written: a claim that is not a valid login even
+        // lower-cased, and an email two local users share ignoring case.
+        let n = sessions(&reg).await.len();
+        let seq = reg.last_seq().await;
+        for (login, email) in [
+            ("Ana Lima", "ana@corp.example"),
+            ("ana/lima", "ana@corp.example"),
+            ("kim-idp", "KIM@corp.example"),
+        ] {
+            idp.sign_in_as(IdpUser {
+                login: login.into(),
+                email: email.into(),
+                ..person("x", &[])
+            });
+            let r = flow(&reg).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{b:?} {login}");
+        }
+        assert_eq!(sessions(&reg).await.len(), n);
+        assert!(reg.events(seq).await.is_empty(), "{b:?}: nothing written");
+        reg.stop().await;
+    }
+}
+
+/// Story 2.2 review F9: the callback answers `200` with an uncached page
+/// that continues to `return_to` from this origin (so the `SameSite=Strict`
+/// cookie goes with the next navigation). `return_to` must be a path on
+/// this origin and is HTML-escaped where it is written.
+#[tokio::test]
+async fn the_callback_page_continues_only_to_this_origin_escaped() {
+    let (reg, idp) = setup(Backend::Sqlite).await;
+    idp.sign_in_as(person("ana", &[]));
+    for (return_to, written) in [
+        ("/ui/repos?a=1&b=2", "/ui/repos?a=1&amp;b=2"),
+        (
+            r#"/ui/"><script>alert(1)</script>"#,
+            "/ui/&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;",
+        ),
+        ("/ui/x'onload='alert(1)", "/ui/x&#39;onload=&#39;alert(1)"),
+        ("https://evil.example/", "/ui/"),
+        ("//evil.example/", "/ui/"),
+        ("/\\evil.example/", "/ui/"),
+        ("javascript:alert(1)", "/ui/"),
+        ("ui/relative", "/ui/"),
+    ] {
+        let l = start_login_to(&reg, return_to).await;
+        let r = callback(&at_idp(&l.authorize).await, Some(&l.bind)).await;
+        let (_, page) = signed_in(r, written).await;
+        assert!(!page.contains("<script"), "{return_to}: {page}");
+        assert!(!page.contains("evil.example"), "{return_to}: {page}");
+    }
+    reg.stop().await;
+}
+
+/// Story 2.2 review F10: `/oauth/login` no longer sweeps; the scheduler's
+/// housekeeping does. At `MAX_PENDING` unexpired sign-ins `/oauth/login`
+/// answers `503 request.busy` and stores nothing; expired ones do not
+/// count, swept or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_sign_ins_are_capped_and_swept_by_the_scheduler() {
+    use std::sync::atomic::Ordering;
+    for b in common::backends() {
+        let (reg, _idp) = setup(b).await;
+        let state = reg.state();
+        let started = std::time::Instant::now();
+        while state.scheduler_ticks.load(Ordering::SeqCst) < 1 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let pending = || async {
+            common::text_rows(&reg, "oidc_logins", &["state_hash"])
+                .await
+                .len()
+        };
+        let mut conn = common::writable_db(&reg).await;
+        let fill = |n: i64, expires_at: i64| {
+            format!(
+                "INSERT INTO oidc_logins (state_hash, created_at, expires_at, nonce_hash, \
+                 code_verifier, return_to) \
+                 WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n}) \
+                 SELECT 'fill-{expires_at}-' || i, 0, {expires_at}, 'n', 'v', '/ui/' FROM k"
+            )
+        };
+        // An expired sign-in survives `/oauth/login`.
+        sqlx::query(sqlx::AssertSqlSafe(fill(1, 1)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        start_login(&reg).await;
+        assert_eq!(pending().await, 2, "{b:?}: no sweep per request");
+
+        // Up to the cap (one is the real sign-in above).
+        let max = registry_auth::signin::MAX_PENDING;
+        let far = registry_types::time::now_ms() + 3_600_000;
+        sqlx::query(sqlx::AssertSqlSafe(fill(max - 1, far)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let r = browser()
+            .get(format!("{}/oauth/login?return_to=/ui/", reg.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{b:?}");
+        assert!(r.headers().get("retry-after").is_some());
+        assert!(r.headers().get("set-cookie").is_none());
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["code"], "request.busy");
+        assert_eq!(body["detail"]["reason"], "pending_sign_ins");
+        assert_eq!(pending().await, usize::try_from(max).unwrap() + 1);
+
+        // Expired, not yet swept: they no longer count.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE oidc_logins SET expires_at = 1 WHERE expires_at = {far}"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+        start_login(&reg).await;
+
+        // The scheduler's housekeeping sweeps the expired ones.
+        assert_eq!(
+            registry_server::scheduler::housekeeping(&state, true).await,
+            Ok(())
+        );
+        assert_eq!(pending().await, 2, "{b:?}: the two live sign-ins");
+        reg.stop().await;
+    }
 }

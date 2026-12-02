@@ -6,9 +6,16 @@
 //! and the verifier stays server-side, so any replica can finish a
 //! sign-in. Every failure of the callback is the identical `401` and
 //! leaves no session. A sign-in writes the user (found by IdP subject,
-//! linked by login or verified email, or created), replaces the user's
-//! `idp` role bindings as a set from the group claim, and creates the
-//! session, all in one transaction with their events.
+//! linked by verified email or, with `signin.link_by_username`, by login,
+//! or created), replaces the user's `idp` role bindings as a set from the
+//! group claim, and creates the session, all in one transaction with their
+//! events. The login claim is lower-cased and must then be a valid login;
+//! emails match ignoring ASCII case (story 2.2 review F11).
+//!
+//! At most [`MAX_PENDING`] sign-ins are pending at once; past it
+//! `/oauth/login` answers `503 request.busy`. Expired ones are swept by
+//! the scheduler's housekeeping ([`sweep`]), never per request (story 2.2
+//! review F10).
 
 use crate::grant::Resource;
 use crate::role::Role;
@@ -45,6 +52,10 @@ pub struct OidcSettings {
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     pub login_claim: String,
+    /// `signin.link_by_username` (owner ruling OQ-46, default off): a
+    /// first sign-in may link the unlinked local user whose login equals
+    /// the login claim. Linking by verified email does not depend on it.
+    pub link_by_username: bool,
     pub group_claim: String,
     pub create_users: bool,
     pub session_ttl: Millis,
@@ -77,6 +88,26 @@ pub const DEFAULT_RETURN: &str = "/ui/";
 
 /// How long a sign-in or session row is kept after it ended.
 const ENDED_KEPT: Millis = 30 * 24 * 3_600_000;
+
+/// The most sign-ins pending (started, unexpired) at once; past it
+/// `/oauth/login` answers `503 request.busy` (story 2.2 review F10).
+pub const MAX_PENDING: i64 = 10_000;
+
+/// Deletes expired pending sign-ins, and sessions that ended or expired
+/// more than 30 days ago. The scheduler's housekeeping runs it (story 2.2
+/// review F10).
+pub async fn sweep<S: Store>(store: &S, now: Millis) -> Result<(), StoreError> {
+    store
+        .sweep_sign_ins(now, now.saturating_sub(ENDED_KEPT))
+        .await
+}
+
+/// A login an IdP claim names, in local form: lower-cased, and `None`
+/// unless it is then a valid login (story 2.2 review F11).
+pub fn local_login(claim: &str) -> Option<String> {
+    let l = claim.to_lowercase();
+    crate::valid_login(&l).then_some(l)
+}
 
 /// Clock leeway for ID tokens, in seconds.
 const LEEWAY_S: i64 = 30;
@@ -172,12 +203,16 @@ impl<S: Store> SignIn<S> {
     /// state that binds the sign-in to the browser.
     pub async fn start(&self, return_to: Option<&str>, now: Millis) -> Result<Started, Error> {
         let p = self.provider().await?;
-        if let Err(e) = self
-            .store
-            .sweep_sign_ins(now, now.saturating_sub(ENDED_KEPT))
-            .await
-        {
-            tracing::warn!(error = %e, "sweeping old sign-ins failed");
+        if self.store.pending_oidc_logins(now).await? >= MAX_PENDING {
+            tracing::warn!(
+                limit = MAX_PENDING,
+                "a sign-in was refused: too many sign-ins are pending"
+            );
+            return Err(Error::new(
+                RegistryCode::RequestBusy,
+                "too many sign-ins are pending; try again shortly",
+            )
+            .with_detail(json!({ "reason": "pending_sign_ins", "limit": MAX_PENDING })));
         }
         let (state, nonce, verifier) = (random()?, random()?, random()?);
         self.store
@@ -328,10 +363,6 @@ impl<S: Store> SignIn<S> {
             })
         };
         let sub = claims["sub"].as_str().unwrap_or_default().to_owned();
-        let login_value = claims[&s.login_claim]
-            .as_str()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned);
         let verified_email = claims["email"]
             .as_str()
             .filter(|_| claims["email_verified"].as_bool() == Some(true))
@@ -349,38 +380,54 @@ impl<S: Store> SignIn<S> {
             Some(u) if u.state == "active" => (u.id, SignInUser::Existing(u.id)),
             Some(_) => return Err(Ok("the user is disabled".into())),
             None => {
+                // Claims in local form before lookup and creation (F11).
+                let login_value = match claims[&s.login_claim].as_str().filter(|l| !l.is_empty()) {
+                    Some(l) => Some(
+                        local_login(l)
+                            .ok_or_else(|| Ok("the login claim is not a valid login".to_owned()))?,
+                    ),
+                    None => None,
+                };
                 let by_login = match &login_value {
                     Some(l) => self.store.user_by_login(l).await.map_err(store_err)?,
                     None => None,
                 };
-                let local = match by_login {
-                    Some(u) if u.idp_issuer.is_none() && u.state == "active" => Some((u, "login")),
-                    Some(_) => {
-                        return Err(Ok(
-                            "the login claim names a user linked elsewhere or disabled".into(),
-                        ));
-                    }
-                    None => match &verified_email {
-                        Some(e) => {
-                            let mut found: Vec<User> = self
-                                .store
-                                .users_by_email(e)
-                                .await
-                                .map_err(store_err)?
-                                .into_iter()
-                                .filter(|u| u.idp_issuer.is_none() && u.state == "active")
-                                .collect();
-                            if found.len() > 1 {
-                                // Whom the person is cannot be told: an
-                                // admin links them (never the oldest).
-                                return Err(Ok(
-                                    "the verified email matches several local users".into()
-                                ));
-                            }
-                            found.pop().map(|u| (u, "email"))
+                // Linking by login only with `signin.link_by_username`
+                // (OQ-46): where people choose the claim, it would hand
+                // them the local account of that name.
+                let local = match &by_login {
+                    Some(u) if s.link_by_username => {
+                        if u.idp_issuer.is_none() && u.state == "active" {
+                            Some((u.clone(), "login"))
+                        } else {
+                            return Err(Ok(
+                                "the login claim names a user linked elsewhere or disabled".into(),
+                            ));
                         }
-                        None => None,
-                    },
+                    }
+                    _ => None,
+                };
+                let local = match (local, &verified_email) {
+                    (Some(l), _) => Some(l),
+                    (None, Some(e)) => {
+                        let mut found: Vec<User> = self
+                            .store
+                            .users_by_email(e)
+                            .await
+                            .map_err(store_err)?
+                            .into_iter()
+                            .filter(|u| u.idp_issuer.is_none() && u.state == "active")
+                            .collect();
+                        if found.len() > 1 {
+                            // Whom the person is cannot be told: an
+                            // admin links them (never the oldest).
+                            return Err(
+                                Ok("the verified email matches several local users".into()),
+                            );
+                        }
+                        found.pop().map(|u| (u, "email"))
+                    }
+                    (None, None) => None,
                 };
                 match local {
                     Some((u, matched_on)) => {
@@ -401,19 +448,35 @@ impl<S: Store> SignIn<S> {
                         )
                     }
                     None if s.create_users => {
-                        let new_login = login_value.clone().unwrap_or_else(|| sub.clone());
-                        // With a login claim its owner was looked up above;
-                        // the fallback (`sub`) may be another user's login.
-                        if login_value.is_none()
-                            && self
-                                .store
-                                .user_by_login(&new_login)
-                                .await
-                                .map_err(store_err)?
-                                .is_some()
-                        {
-                            return Err(Ok("the subject is another user's login".into()));
-                        }
+                        let new_login = match login_value {
+                            Some(l) => {
+                                if by_login.is_some() {
+                                    return Err(Ok(
+                                        "the login claim names an existing user (linking by username is off)"
+                                            .into(),
+                                    ));
+                                }
+                                l
+                            }
+                            // No login claim: the subject, which may be
+                            // invalid or another user's login.
+                            None => {
+                                let l = local_login(&sub).ok_or_else(|| {
+                                    Ok("no login claim, and the subject is not a valid login"
+                                        .to_owned())
+                                })?;
+                                if self
+                                    .store
+                                    .user_by_login(&l)
+                                    .await
+                                    .map_err(store_err)?
+                                    .is_some()
+                                {
+                                    return Err(Ok("the subject is another user's login".into()));
+                                }
+                                l
+                            }
+                        };
                         let u = User {
                             id: RowId::new(),
                             created_at: now,
@@ -626,6 +689,18 @@ mod tests {
             Some("/a\nb"),
         ] {
             assert_eq!(safe_return(bad), DEFAULT_RETURN, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn login_claims_are_lower_cased_then_checked() {
+        assert_eq!(
+            local_login("Ana.Lima@Corp.Example").as_deref(),
+            Some("ana.lima@corp.example")
+        );
+        assert_eq!(local_login("bo").as_deref(), Some("bo"));
+        for bad in ["", "-ana", "ana lima", "ana/x", "ånä", &"a".repeat(129)] {
+            assert_eq!(local_login(bad), None, "{bad:?}");
         }
     }
 

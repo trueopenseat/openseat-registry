@@ -409,7 +409,7 @@ async fn crit5_downloads_are_logged_before_their_bytes() {
         );
 
         // The log cannot be written: the download is refused, no bytes.
-        let mut conn = writable_db(&reg).await;
+        let mut conn = common::writable_db(&reg).await;
         sqlx::query("ALTER TABLE download_log RENAME TO download_log_away")
             .execute(&mut conn)
             .await
@@ -447,20 +447,6 @@ async fn crit5_downloads_are_logged_before_their_bytes() {
         assert!(rows["aggregates"].as_array().unwrap().is_empty());
         reg.stop().await;
     }
-}
-
-/// A writable connection to the registry's database.
-async fn writable_db(reg: &Reg) -> sqlx::AnyConnection {
-    use sqlx::Connection;
-    sqlx::any::install_default_drivers();
-    let url = match reg.backend {
-        Backend::Sqlite => format!(
-            "sqlite://{}",
-            reg.dir.path().join("data").join("registry.db").display()
-        ),
-        Backend::Postgres => std::fs::read_to_string(reg.dir.path().join("db-url")).unwrap(),
-    };
-    sqlx::AnyConnection::connect(&url).await.unwrap()
 }
 
 /// Crit 6: who downloaded a digest, through a hosted repository and a
@@ -944,6 +930,67 @@ async fn searches_page_past_hidden_rows_and_exports_past_one_store_page() {
             .collect();
         assert_eq!(seqs.len(), 1_100, "{b:?}");
         assert!(seqs.windows(2).all(|w| w[0] < w[1]), "in seq order, once");
+        reg.stop().await;
+    }
+}
+
+/// Story 2.2 review F8: a `/downloads` JSON page carries at most 1000
+/// aggregates, by day then repository, and says `aggregates_truncated`;
+/// the JSONL export holds every one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_aggregates_of_a_page_are_capped_and_the_export_holds_them_all() {
+    use registry_store::{DownloadAgg, DownloadRepo};
+    for b in common::backends() {
+        let reg = common::start(b).await;
+        reg.repo("pub").await;
+        let repo_id: registry_types::id::RepoId =
+            reg.admin_get("/api/v1/orgs/default/repos/pub").await.json()["id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+        let store = reg.state().store.clone();
+        let agg = |i: usize| DownloadAgg {
+            day: format!("2026-{:02}-{:02}", 1 + i / 28 % 12, 1 + i % 28),
+            repo_id,
+            digest: format!("sha256:{i:064x}").parse().unwrap(),
+            decision_id: None,
+            count: 1,
+        };
+        let few: Vec<DownloadAgg> = (0..3).map(agg).collect();
+        store.add_download_counts(&few).await.unwrap();
+        let v = downloads(&reg, "repo=default/pub").await;
+        assert_eq!(v["aggregates"].as_array().unwrap().len(), 3, "{b:?}");
+        assert_eq!(v["aggregates_truncated"], false);
+
+        let many: Vec<DownloadAgg> = (3..1_205).map(agg).collect();
+        store.add_download_counts(&many).await.unwrap();
+        let v = downloads(&reg, "repo=default/pub").await;
+        let aggs = v["aggregates"].as_array().unwrap();
+        assert_eq!(aggs.len(), 1_000, "{b:?}");
+        assert_eq!(v["aggregates_truncated"], true);
+        let days: Vec<&str> = aggs.iter().map(|a| a["day"].as_str().unwrap()).collect();
+        assert!(days.windows(2).all(|w| w[0] <= w[1]), "by day");
+
+        let export = reg
+            .http
+            .get(format!(
+                "{}/api/v1/downloads?repo=default/pub&format=jsonl",
+                reg.base
+            ))
+            .bearer_auth(&reg.token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let lines: Vec<Value> = export
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1_205, "{b:?}: the export is complete");
+        assert!(lines.iter().all(|l| l["kind"] == "aggregate"));
         reg.stop().await;
     }
 }

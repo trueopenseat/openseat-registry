@@ -395,14 +395,27 @@ impl IdentityRepo for SqlStore {
     }
 
     async fn users_by_email(&self, email: &str) -> StoreResult<Vec<User>> {
+        // `lower` folds more than ASCII on Postgres and only ASCII on
+        // SQLite; the filter below makes both ASCII-only.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {USER_COLS} FROM users WHERE email = $1 ORDER BY created_at, id"
+            "SELECT {USER_COLS} FROM users WHERE lower(email) = lower($1) ORDER BY created_at, id"
         )))
         .bind(email.to_owned())
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
-        rows.iter().map(user_from).collect()
+        let users = rows
+            .iter()
+            .map(user_from)
+            .collect::<StoreResult<Vec<User>>>()?;
+        Ok(users
+            .into_iter()
+            .filter(|u| {
+                u.email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(email))
+            })
+            .collect())
     }
 
     async fn insert_oidc_login(&self, l: &OidcLogin) -> StoreResult<()> {
@@ -442,6 +455,14 @@ impl IdentityRepo for SqlStore {
             .map(login_from)
             .transpose()?
             .filter(|l| l.expires_at > now))
+    }
+
+    async fn pending_oidc_logins(&self, now: Millis) -> StoreResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM oidc_logins WHERE expires_at > $1")
+            .bind(now)
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)
     }
 
     async fn sweep_sign_ins(&self, now: Millis, sessions_before: Millis) -> StoreResult<()> {

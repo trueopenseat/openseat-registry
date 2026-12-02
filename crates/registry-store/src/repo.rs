@@ -804,7 +804,8 @@ pub trait IdentityRepo: Send + Sync {
         subject: &str,
     ) -> impl Future<Output = StoreResult<Option<User>>> + Send;
     fn user_by_login(&self, login: &str) -> impl Future<Output = StoreResult<Option<User>>> + Send;
-    /// Users whose email is exactly `email`, oldest first.
+    /// Users whose email is `email` ignoring ASCII case (story 2.2 review
+    /// F11), oldest first.
     fn users_by_email(&self, email: &str) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
     fn insert_oidc_login(&self, login: &OidcLogin) -> impl Future<Output = StoreResult<()>> + Send;
     /// Deletes and returns the sign-in started with this state, if it has
@@ -814,6 +815,8 @@ pub trait IdentityRepo: Send + Sync {
         state_hash: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Option<OidcLogin>>> + Send;
+    /// How many sign-ins are pending (unexpired at `now`), swept or not.
+    fn pending_oidc_logins(&self, now: Millis) -> impl Future<Output = StoreResult<i64>> + Send;
     /// Deletes expired sign-ins and sessions that ended or expired before
     /// `sessions_before`.
     fn sweep_sign_ins(

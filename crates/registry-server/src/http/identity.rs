@@ -238,21 +238,10 @@ struct UserCreate {
     email: Option<String>,
 }
 
-/// api-v1 `UserCreate.login`: `^[a-z0-9][a-z0-9._@-]{0,127}$`.
-fn valid_login(login: &str) -> bool {
-    let b = login.as_bytes();
-    !b.is_empty()
-        && b.len() <= 128
-        && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
-        && b[1..]
-            .iter()
-            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'@' | b'-'))
-}
-
 async fn create_user(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
     let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
     let req: UserCreate = body(&raw)?;
-    if !valid_login(&req.login) {
+    if !registry_auth::valid_login(&req.login) {
         return Err(invalid("login", "must match ^[a-z0-9][a-z0-9._@-]{0,127}$").into());
     }
     if req

@@ -54,9 +54,62 @@ async fn login(
     Ok(resp)
 }
 
+/// Escapes text for an HTML attribute or element.
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The page that ends a sign-in: it sends the browser on to `to` (a path
+/// on this origin) from this origin, so that navigation is same-site and
+/// carries the `SameSite=Strict` session cookie, which the IdP's
+/// cross-site redirect chain would withhold (story 2.2 review F9). A meta
+/// refresh, so no script runs; a link for browsers that ignore it.
+fn continue_page(to: &str) -> Response {
+    // Checked again where it is written into the page.
+    let to = html_escape(&registry_auth::signin::safe_return(Some(to)));
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={to}\">\
+         <title>Signed in</title></head>\
+         <body><p>Signed in. <a href=\"{to}\">Continue</a></p></body></html>\n"
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
 /// `GET /oauth/callback?state=…&code=…`: finishes the sign-in, sets the
-/// session cookie and returns to where the sign-in started. Any failure
-/// is the identical `401` and no session.
+/// session cookie and answers `200` with a page that continues to where
+/// the sign-in started (see [`continue_page`]). Any failure is the
+/// identical `401` and no session.
 async fn callback(
     St(state): St<State>,
     headers: HeaderMap,
@@ -75,7 +128,7 @@ async fn callback(
             now,
         )
         .await?;
-    let mut resp = redirect(&done.return_to);
+    let mut resp = continue_page(&done.return_to);
     let max_age = (done.expires_at - now).max(0) / 1000;
     let cookie = format!(
         "{SESSION_COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}",
@@ -109,4 +162,39 @@ async fn logout(St(state): St<State>, headers: HeaderMap) -> Result<Response, Ap
         ),
     );
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_continue_page_escapes_and_stays_on_this_origin() {
+        assert_eq!(
+            html_escape(r#"/a?b=1&c="<x>'"#),
+            "/a?b=1&amp;c=&quot;&lt;x&gt;&#39;"
+        );
+        for (to, want) in [
+            ("/ui/repos?x=1&y=2", "/ui/repos?x=1&amp;y=2"),
+            ("https://evil.example/", "/ui/"),
+            ("//evil.example/", "/ui/"),
+            ("javascript:alert(1)", "/ui/"),
+        ] {
+            let resp = continue_page(to);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            let body = futures_util::FutureExt::now_or_never(axum::body::to_bytes(
+                resp.into_body(),
+                usize::MAX,
+            ))
+            .unwrap()
+            .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                body.contains(&format!("content=\"0;url={want}\"")),
+                "{to}: {body}"
+            );
+            assert!(body.contains(&format!("href=\"{want}\"")), "{to}: {body}");
+        }
+    }
 }

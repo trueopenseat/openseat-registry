@@ -88,6 +88,14 @@ pub async fn sign_in_writes_user_bindings_and_session_together<S: Store>(s: &S) 
         Some(ana.id)
     );
     assert_eq!(s.users_by_email("ana@example.test").await.unwrap().len(), 1);
+    // ASCII case is ignored (story 2.2 review F11).
+    assert_eq!(s.users_by_email("Ana@Example.TEST").await.unwrap().len(), 1);
+    assert!(
+        s.users_by_email("ana@example.tes")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(s.session_by_hash(&s1.hash).await.unwrap(), Some(s1.clone()));
     assert_eq!(s.role_bindings(ana.id).await.unwrap(), vec![admin.clone()]);
 
@@ -220,6 +228,11 @@ pub async fn pending_sign_ins_are_single_use_and_expire<S: Store>(s: &S) {
     );
     let c = login(&"c".repeat(64), T0 + 10);
     s.insert_oidc_login(&c).await.unwrap();
+    // Pending = unexpired, swept or not (story 2.2 review F10).
+    let d = login(&"d".repeat(64), T0 + 600_000);
+    s.insert_oidc_login(&d).await.unwrap();
+    assert_eq!(s.pending_oidc_logins(T0).await.unwrap(), 2);
+    assert_eq!(s.pending_oidc_logins(T0 + 10).await.unwrap(), 1);
     s.sweep_sign_ins(T0 + 10, T0).await.unwrap();
     assert_eq!(
         s.take_oidc_login(&c.state_hash, T0).await.unwrap(),

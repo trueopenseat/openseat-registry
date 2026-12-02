@@ -630,6 +630,20 @@ pub async fn db(reg: &Reg) -> sqlx::AnyConnection {
     sqlx::AnyConnection::connect(&url).await.unwrap()
 }
 
+/// A writable connection to the registry's own database.
+pub async fn writable_db(reg: &Reg) -> sqlx::AnyConnection {
+    use sqlx::Connection;
+    sqlx::any::install_default_drivers();
+    let url = match reg.backend {
+        Backend::Sqlite => format!(
+            "sqlite://{}",
+            reg.dir.path().join("data").join("registry.db").display()
+        ),
+        Backend::Postgres => std::fs::read_to_string(reg.dir.path().join("db-url")).unwrap(),
+    };
+    sqlx::AnyConnection::connect(&url).await.unwrap()
+}
+
 /// The text columns `cols` of every row of `table`, as stored.
 pub async fn text_rows(
     reg: &Reg,
