@@ -43,6 +43,14 @@ pub enum StoreError {
     /// The database cannot be used: unreachable, damaged or locked by
     /// another process.
     Unavailable(String),
+    /// A public virtual repository would list a private member (spine
+    /// AD-12), checked inside the write transaction: `member` is the
+    /// private repository, `virtual_repo` the public virtual when the
+    /// member's own save was refused.
+    PrivateMemberInPublicVirtual {
+        member: String,
+        virtual_repo: Option<String>,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -62,6 +70,9 @@ impl fmt::Display for StoreError {
                 "the database needs schema {db}, and this binary knows schema {binary}: it was written by a newer release"
             ),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
+            StoreError::PrivateMemberInPublicVirtual { .. } => {
+                f.write_str("a public virtual repository cannot list a private member")
+            }
         }
     }
 }
@@ -89,6 +100,17 @@ impl From<StoreError> for Error {
                     .with_detail(serde_json::json!({ "db": db, "binary": binary }))
             }
             StoreError::Unavailable(_) => Error::new(RegistryCode::StoreUnavailable, message),
+            StoreError::PrivateMemberInPublicVirtual {
+                member,
+                virtual_repo,
+            } => {
+                let mut detail = serde_json::json!({ "member": member });
+                if let Some(v) = virtual_repo {
+                    detail["virtual"] = serde_json::json!(v);
+                }
+                Error::new(RegistryCode::RepoPrivateMemberInPublicVirtual, message)
+                    .with_detail(detail)
+            }
         }
     }
 }
@@ -461,7 +483,9 @@ pub trait IndexDocRepo: Send + Sync {
 /// The ordered members of virtual repositories (AD-45).
 pub trait VirtualRepo: Send + Sync {
     /// Inserts a virtual repository and its members, in order, with the
-    /// outbox, in one transaction.
+    /// outbox, in one transaction. A public virtual listing a private
+    /// member is [`StoreError::PrivateMemberInPublicVirtual`], read under
+    /// the write lock, and nothing is written.
     fn insert_virtual(
         &self,
         repo: &Repository,
@@ -470,7 +494,8 @@ pub trait VirtualRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
     /// As [`RepositoryRepo::update_repository`], replacing the members with
-    /// `members`, in order, in the same transaction.
+    /// `members`, in order, in the same transaction; refused as
+    /// [`Self::insert_virtual`] is.
     fn update_virtual(
         &self,
         repo: &Repository,

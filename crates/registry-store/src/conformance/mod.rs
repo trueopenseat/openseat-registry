@@ -48,6 +48,7 @@ where
     upstream::current_decision_of_a_file(&open().await).await;
     upstream::seeds(&open().await).await;
     views::virtual_members(&open().await).await;
+    views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::memberships_at_a_seq(&open().await).await;
     views::view_cache(&open().await).await;
     views::days_close_once_and_exactly(&open().await).await;

@@ -510,7 +510,10 @@ async fn virtual_members(
 }
 
 /// A repository turning private while a public virtual lists it is
-/// refused, as the virtual's own save would be (AD-12).
+/// refused, as the virtual's own save would be (AD-12). This read and the
+/// one in [`virtual_members`] answer early; the store checks the rule
+/// again under its write lock, so two racing saves cannot both pass
+/// (`StoreError::PrivateMemberInPublicVirtual`, the same code).
 async fn refuse_private_member(state: &State, r: &Repository) -> Result<(), Error> {
     for v in state.store.virtuals_with_member(r.id).await? {
         if let Some(v) = state.store.repository(v).await?

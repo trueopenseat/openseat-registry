@@ -318,3 +318,78 @@ pub async fn days_close_once_and_exactly<S: Store>(s: &S) {
         StoreError::FencedOut
     );
 }
+
+/// Spine AD-12 inside the write transaction (review F3): a public virtual
+/// over a private member is refused by the store itself, whichever save
+/// comes second, and nothing is written.
+pub async fn a_public_virtual_lists_no_private_member<S: Store>(s: &S) {
+    let (o, a) = org_and_repo(s, "pa").await;
+    let mut hidden = repo(&o, "hidden");
+    hidden.visibility = Visibility::Private;
+    s.insert_repository(&hidden, Outbox::new(), T0)
+        .await
+        .unwrap();
+    let mut v = repo(&o, "pv");
+    v.kind = RepoKind::Virtual;
+    let refused =
+        |member: &str, virtual_repo: Option<&str>| StoreError::PrivateMemberInPublicVirtual {
+            member: member.to_owned(),
+            virtual_repo: virtual_repo.map(str::to_owned),
+        };
+    let seq = s.last_seq().await.unwrap();
+    let mut ob = Outbox::new();
+    ob.event(event("repository.created", v.id));
+    assert_eq!(
+        s.insert_virtual(&v, &[a.id, hidden.id], ob, T0)
+            .await
+            .unwrap_err(),
+        refused("hidden", None)
+    );
+    assert_eq!(s.repository(v.id).await.unwrap(), None);
+    assert_eq!(s.last_seq().await.unwrap(), seq, "no event");
+    let e = registry_types::Error::from(refused("hidden", Some("pv")));
+    assert_eq!(
+        e.code,
+        registry_types::RegistryCode::RepoPrivateMemberInPublicVirtual
+    );
+    assert_eq!(
+        e.detail.unwrap(),
+        serde_json::json!({ "member": "hidden", "virtual": "pv" })
+    );
+
+    s.insert_virtual(&v, &[a.id], Outbox::new(), T0)
+        .await
+        .unwrap();
+    let mut next = s.repository(v.id).await.unwrap().unwrap();
+    assert_eq!(
+        s.update_virtual(&next, &[a.id, hidden.id], Outbox::new(), T0 + 1)
+            .await
+            .unwrap_err(),
+        refused("hidden", None)
+    );
+    assert_eq!(s.virtual_members(v.id).await.unwrap(), vec![a.id]);
+    // A private virtual may list it.
+    next.visibility = Visibility::Private;
+    s.update_virtual(&next, &[a.id, hidden.id], Outbox::new(), T0 + 1)
+        .await
+        .unwrap();
+    // The member side: a member turning private while a public virtual
+    // lists it.
+    let mut pub_v = repo(&o, "pub");
+    pub_v.kind = RepoKind::Virtual;
+    s.insert_virtual(&pub_v, &[a.id], Outbox::new(), T0)
+        .await
+        .unwrap();
+    let mut private_a = s.repository(a.id).await.unwrap().unwrap();
+    private_a.visibility = Visibility::Private;
+    assert_eq!(
+        s.update_repository(&private_a, Outbox::new(), T0 + 2)
+            .await
+            .unwrap_err(),
+        refused("pa", Some("pub"))
+    );
+    assert_eq!(
+        s.repository(a.id).await.unwrap().unwrap().visibility,
+        Visibility::Public
+    );
+}

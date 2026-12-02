@@ -8,9 +8,9 @@ use super::{
 };
 use crate::model::{Blob, MemberFile, NewEvent, Outbox, Repository, SnapshotDay, ViewDoc};
 use crate::repo::{SnapshotRepo, StoreError, StoreResult, VirtualRepo};
-use registry_types::Millis;
 use registry_types::event::{SNAPSHOT_CLOSED, subject};
 use registry_types::id::{RepoId, RowId};
+use registry_types::{Millis, RepoKind, Visibility};
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
 
@@ -237,6 +237,45 @@ async fn set_members(
     Ok(())
 }
 
+/// Spine AD-12 under the write lock (review F3): a public virtual lists no
+/// private member. For a virtual, its members are read; for any other
+/// repository turning private, the public virtuals listing it.
+pub(crate) async fn refuse_private_member_tx(
+    tx: &mut Transaction<'static, Any>,
+    repo: &Repository,
+) -> StoreResult<()> {
+    let refused = match (repo.kind, repo.visibility) {
+        (RepoKind::Virtual, Visibility::Public) => sqlx::query(
+            "SELECT r.name AS member, '' AS virtual_name FROM virtual_members vm
+             JOIN repositories r ON r.id = vm.member_id
+             WHERE vm.virtual_id = $1 AND r.visibility = 'private'
+             ORDER BY vm.position LIMIT 1",
+        ),
+        (RepoKind::Virtual, _) | (_, Visibility::Public) => return Ok(()),
+        _ => sqlx::query(
+            "SELECT r.name AS member, v.name AS virtual_name FROM virtual_members vm
+             JOIN repositories r ON r.id = vm.member_id
+             JOIN repositories v ON v.id = vm.virtual_id
+             WHERE vm.member_id = $1 AND v.visibility = 'public'
+             ORDER BY v.name LIMIT 1",
+        ),
+    }
+    .bind(repo.id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    match refused {
+        None => Ok(()),
+        Some(row) => {
+            let virtual_name: String = get(&row, "virtual_name")?;
+            Err(StoreError::PrivateMemberInPublicVirtual {
+                member: get(&row, "member")?,
+                virtual_repo: (!virtual_name.is_empty()).then_some(virtual_name),
+            })
+        }
+    }
+}
+
 impl VirtualRepo for SqlStore {
     async fn insert_virtual(
         &self,
@@ -248,6 +287,7 @@ impl VirtualRepo for SqlStore {
         let mut tx = self.begin_write().await?;
         insert_repository_tx(&mut tx, repo).await?;
         set_members(&mut tx, repo.id, members).await?;
+        refuse_private_member_tx(&mut tx, repo).await?;
         let seqs = write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(seqs)
@@ -263,6 +303,7 @@ impl VirtualRepo for SqlStore {
         let mut tx = self.begin_write().await?;
         update_repository_tx(&mut tx, repo, now).await?;
         set_members(&mut tx, repo.id, members).await?;
+        refuse_private_member_tx(&mut tx, repo).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {REPO_COLS} FROM repositories WHERE id = $1"
