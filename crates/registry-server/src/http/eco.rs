@@ -4,24 +4,28 @@
 //! There is no route that names a blob by digest alone: bytes are reached
 //! only through `(org, repo, path) → membership` (AD-5, AD-30).
 
-use super::{CHALLENGE, State, principal, status_of, unauthorized};
+use super::{State, caller, status_of, unauthorized, unauthorized_response};
 use axum::body::Body;
 use axum::extract::{Request, State as St};
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
+use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_blob::ByteRange;
 use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
 use registry_repo::views::View;
 use registry_repo::{IndexResponse, Served, etag};
 use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
 use registry_types::name::RESERVED;
-use registry_types::{Digest, Error, OrgState, Principal, RegistryCode, RepoKind, Visibility};
+use registry_types::{Digest, Error, OrgState, RegistryCode, RepoKind, Visibility};
 
 /// The header carrying the error code on ecosystem routes.
 pub const ERROR_HEADER: &str = "x-openseat-error";
 
 pub(super) fn envelope_response(e: &Error, pending: Option<u64>) -> Response {
+    if e.code == RegistryCode::AuthUnauthorized {
+        return unauthorized_response();
+    }
     let mut resp = (status_of(e), axum::Json(e)).into_response();
     decorate(&mut resp, e, pending);
     resp
@@ -38,15 +42,14 @@ fn decorate(resp: &mut Response, e: &Error, pending: Option<u64>) {
     {
         resp.headers_mut().insert(header::CONTENT_RANGE, v);
     }
-    if e.code == RegistryCode::AuthUnauthorized {
-        resp.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(CHALLENGE),
-        );
-    }
 }
 
 fn shaped(t: &dyn RepoType, e: &Error, pending: Option<u64>) -> Response {
+    // The 401 never takes the type's shape: the type of a repository the
+    // caller may not read must not show.
+    if e.code == RegistryCode::AuthUnauthorized {
+        return unauthorized_response();
+    }
     let s = t.shape_error(e);
     let mut resp = (status_of(e), s.body).into_response();
     if let Ok(v) = HeaderValue::from_str(&s.content_type) {
@@ -77,11 +80,11 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         // Reserved segments have no route here.
         return envelope_response(&no_route(), None);
     }
-    let p = match principal(&state, req.headers()).await {
-        Ok(p) => p,
+    let c = match caller(&state, req.headers()).await {
+        Ok(c) => c,
         Err(e) => return envelope_response(&e, None),
     };
-    let (o, r) = match resolve(&state, &p, org, repo).await {
+    let (o, r) = match resolve(&state, &c, org, repo).await {
         Ok(found) => found,
         Err(e) => return envelope_response(&e, None),
     };
@@ -131,18 +134,20 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             RegistryCode::OrgDisabled,
             "the organisation is disabled; its repositories take no writes",
         )),
-        RouteKind::Upload => upload(&state, &p, &r, &matched, req).await,
+        RouteKind::Upload => upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await,
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
     out.unwrap_or_else(|e| shaped(t.as_ref(), &e, pending))
 }
 
-/// The repository, or the uniform `401` for an anonymous caller when it
-/// is private or does not exist (INV-7): nothing is revealed before auth.
+/// The repository, or the identical `401` when it is private (or does
+/// not exist) and the caller lacks `read` on it (INV-7, AD-46): nothing
+/// is revealed before auth. Only a caller who reads the whole
+/// organisation learns that a repository does not exist (404).
 async fn resolve(
     state: &State,
-    p: &Principal,
+    c: &Caller,
     org: &str,
     repo: &str,
 ) -> Result<(Organisation, Repository), Error> {
@@ -152,9 +157,18 @@ async fn resolve(
         None => None,
     };
     match (o, r) {
-        (Some(o), Some(r)) if r.visibility == Visibility::Public || p.is_admin() => Ok((o, r)),
-        _ if !p.is_admin() => Err(unauthorized()),
-        _ => Err(no_route()),
+        (Some(o), Some(r)) => {
+            c.read_gate(&Target::Repo {
+                org,
+                repo,
+                public: r.visibility == Visibility::Public,
+            })?;
+            Ok((o, r))
+        }
+        _ if c.kind != CallerKind::Worker && c.can(Action::Read, &Target::Org(org)) => {
+            Err(no_route())
+        }
+        _ => Err(unauthorized()),
     }
 }
 
@@ -318,16 +332,28 @@ fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
     })
 }
 
+/// An upload needs `stage` on the package, and in story 2.1 `publish` as
+/// well: the stage-only publish hold (AD-57) arrives with story 2.3, so a
+/// stage-only caller is refused until then (fail closed).
 async fn upload(
     state: &State,
-    p: &Principal,
-    r: &Repository,
+    c: &Caller,
+    (o, r): (&Organisation, &Repository),
+    t: &dyn RepoType,
     m: &Matched,
     req: Request,
 ) -> Result<Response, Error> {
-    if !p.is_admin() {
-        return Err(unauthorized());
-    }
+    let raw = m.param("package");
+    let package = t.normalise_name(raw).unwrap_or_else(|_| raw.to_owned());
+    let target = Target::Package {
+        org: &o.name,
+        repo: &r.name,
+        public: r.visibility == Visibility::Public,
+        package: &package,
+    };
+    c.require(Action::Stage, &target)?;
+    c.require(Action::Publish, &target)?;
+    let p = &c.principal;
     let declared = declared_digest(req.headers())?;
     let stream = req
         .into_body()

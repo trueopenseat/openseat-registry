@@ -2,7 +2,7 @@
 //! 1.1 needs: organisations, repositories, packages, files, decisions and
 //! their admin transitions, events, jobs and meta.
 
-use super::{ApiError, State, admin, not_found, principal};
+use super::{ApiError, State, caller, not_found, require};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State as St};
@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_repo::proxy::{SeedPackage, SeedStatus};
 use registry_repo::settings::RepoSettings;
 use registry_store::{
@@ -21,8 +22,8 @@ use registry_types::id::{DecisionId, JobId, OrgId, RepoId, RowId};
 use registry_types::name::{self, NameKind};
 use registry_types::time::{format_duration, rfc3339, utc_date};
 use registry_types::{
-    DecisionState, Error, JobState, OrgState, Principal, RegistryCode, RepoKind, RepoState,
-    Transition, Visibility,
+    DecisionState, Error, JobState, OrgState, RegistryCode, RepoKind, RepoState, Transition,
+    Visibility,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -52,6 +53,7 @@ pub fn router() -> Router<State> {
         .route("/jobs/{id}/heartbeat", post(super::jobs::heartbeat))
         .route("/jobs/{id}/result", post(super::jobs::result))
         .route("/meta", get(meta))
+        .merge(super::identity::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -212,11 +214,21 @@ async fn find_org(state: &State, name: &str) -> Result<Organisation, Error> {
         .ok_or_else(|| not_found("organisation"))
 }
 
-/// The repository, readable by `p`: a private one needs the admin (the
-/// same `401` whether it exists or not, INV-7).
+/// The repository behind a target of a repository object.
+fn repo_target<'a>(o: &'a Organisation, r: &'a Repository) -> Target<'a> {
+    Target::Repo {
+        org: &o.name,
+        repo: &r.name,
+        public: r.visibility == Visibility::Public,
+    }
+}
+
+/// The repository, readable by `c`: a private one needs `read` on it, and
+/// a caller without gets the same `401` whether it exists or not (INV-7);
+/// only a caller reading the whole organisation sees a `404`.
 async fn find_repo(
     state: &State,
-    p: &Principal,
+    c: &Caller,
     org: &str,
     repo: &str,
 ) -> Result<(Organisation, Repository), Error> {
@@ -226,10 +238,56 @@ async fn find_repo(
         None => None,
     };
     match (o, r) {
-        (Some(o), Some(r)) if r.visibility == Visibility::Public || p.is_admin() => Ok((o, r)),
-        _ if !p.is_admin() => Err(super::unauthorized()),
-        _ => Err(not_found("repository")),
+        (Some(o), Some(r)) => {
+            c.read_gate(&repo_target(&o, &r))?;
+            Ok((o, r))
+        }
+        _ if c.kind != CallerKind::Worker && c.can(Action::Read, &Target::Org(org)) => {
+            Err(not_found("repository"))
+        }
+        _ => Err(super::unauthorized()),
     }
+}
+
+/// A decision and the organisation and repository it lies in, for a
+/// caller who must hold `action` there (on the decision's package for
+/// package actions). An anonymous caller gets `401` before any lookup.
+async fn find_decision(
+    state: &State,
+    c: &Caller,
+    id: &str,
+    action: Action,
+) -> Result<Decision, Error> {
+    if c.is_anonymous() {
+        return Err(super::unauthorized());
+    }
+    let d = state
+        .store
+        .decision(decision_id(id)?)
+        .await?
+        .ok_or_else(|| not_found("decision"))?;
+    let r = state
+        .store
+        .repository(d.repo_id)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    let o = state
+        .store
+        .org(r.org_id)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    let public = r.visibility == Visibility::Public;
+    let target = match action {
+        Action::Yank | Action::Publish | Action::Stage => Target::Package {
+            org: &o.name,
+            repo: &r.name,
+            public,
+            package: &d.package,
+        },
+        _ => repo_target(&o, &r),
+    };
+    c.require(action, &target)?;
+    Ok(d)
 }
 
 async fn list_orgs(
@@ -237,7 +295,7 @@ async fn list_orgs(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    principal(&state, &headers).await?;
+    caller(&state, &headers).await?;
     let lim = limit(&q, 100, 500)?;
     let after = decode_cursor(&q)?;
     let mut orgs = state.store.list_orgs(after.as_deref(), lim + 1).await?;
@@ -257,7 +315,9 @@ struct OrgCreate {
 }
 
 async fn create_org(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
-    let p = admin(&state, &headers).await?;
+    let p = require(&state, &headers, Action::Admin, &Target::Installation)
+        .await?
+        .principal;
     let req: OrgCreate = body(&raw)?;
     name::validate(NameKind::Org, &req.name)?;
     if req
@@ -301,7 +361,7 @@ fn name_taken(name: &str) -> Error {
 }
 
 async fn get_org(St(state): St<State>, headers: HeaderMap, Path(org): Path<String>) -> ApiResult {
-    principal(&state, &headers).await?;
+    caller(&state, &headers).await?;
     let o = find_org(&state, &org).await?;
     Ok(json_response(StatusCode::OK, org_json(&o)))
 }
@@ -330,7 +390,9 @@ async fn update_org(
     Path(org): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
+    let p = require(&state, &headers, Action::Admin, &Target::Org(&org))
+        .await?
+        .principal;
     let req: OrgPatch = body(&raw)?;
     let o = find_org(&state, &org).await?;
     if o.revision != req.revision {
@@ -383,7 +445,7 @@ async fn list_repos(
     Path(org): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let p = principal(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
     let o = find_org(&state, &org).await?;
     let lim = limit(&q, 100, 500)?;
     let mut after = decode_cursor(&q)?;
@@ -400,7 +462,7 @@ async fn list_repos(
         let exhausted = batch.len() <= want;
         for r in batch {
             after = Some(r.name.clone());
-            if r.visibility == Visibility::Private && !p.is_admin() {
+            if c.read_gate(&repo_target(&o, &r)).is_err() {
                 continue;
             }
             if out.len() == want {
@@ -539,7 +601,9 @@ async fn create_repo(
     Path(org): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
+    let p = require(&state, &headers, Action::Admin, &Target::Org(&org))
+        .await?
+        .principal;
     let req: RepoCreate = body(&raw)?;
     name::validate(NameKind::Repo, &req.name)?;
     let o = find_org(&state, &org).await?;
@@ -625,8 +689,8 @@ async fn get_repo(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> ApiResult {
-    let p = principal(&state, &headers).await?;
-    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    let c = caller(&state, &headers).await?;
+    let (o, r) = find_repo(&state, &c, &org, &repo).await?;
     Ok(json_response(StatusCode::OK, repo_json(&state, &o, &r)))
 }
 
@@ -648,9 +712,11 @@ async fn update_repo(
     Path((org, repo)): Path<(String, String)>,
     raw: Bytes,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
+    let (o, r) = find_repo(&state, &c, &org, &repo).await?;
+    c.require(Action::Admin, &repo_target(&o, &r))?;
+    let p = c.principal;
     let req: RepoPatch = body(&raw)?;
-    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
     if r.revision != req.revision {
         return Err(revision_conflict(r.revision).into());
     }
@@ -740,8 +806,8 @@ async fn list_packages(
     Path((org, repo)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let p = principal(&state, &headers).await?;
-    let (_, r) = find_repo(&state, &p, &org, &repo).await?;
+    let c = caller(&state, &headers).await?;
+    let (_, r) = find_repo(&state, &c, &org, &repo).await?;
     let lim = limit(&q, 100, 500)?;
     let after = decode_cursor(&q)?;
     let mut rows = if r.kind == RepoKind::Virtual {
@@ -772,8 +838,12 @@ async fn list_files(
     Path((org, repo)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
-    let (_, r) = find_repo(&state, &p, &org, &repo).await?;
+    let c = caller(&state, &headers).await?;
+    if c.is_anonymous() {
+        return Err(super::unauthorized().into());
+    }
+    let (o, r) = find_repo(&state, &c, &org, &repo).await?;
+    c.require(Action::Admin, &repo_target(&o, &r))?;
     let lim = limit(&q, 100, 500)?;
     let after = decode_cursor(&q)?
         .map(|c| {
@@ -814,12 +884,8 @@ async fn get_decision(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
-    admin(&state, &headers).await?;
-    let d = state
-        .store
-        .decision(decision_id(&id)?)
-        .await?
-        .ok_or_else(|| not_found("decision"))?;
+    let c = caller(&state, &headers).await?;
+    let d = find_decision(&state, &c, &id, Action::Admin).await?;
     Ok(json_response(
         StatusCode::OK,
         decision_json(&state, &d, true).await?,
@@ -862,11 +928,22 @@ async fn transition(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
+    if c.is_anonymous() {
+        return Err(super::unauthorized().into());
+    }
     let req: TransitionReq = body(&raw)?;
     if req.note.as_ref().is_some_and(|n| n.chars().count() > 1000) {
         return Err(invalid("note", "at most 1000 characters").into());
     }
+    // Quarantine and clear need `admin` on the repository; yank and
+    // un-yank `yank` on the package (api-v1 E02 transitionDecision).
+    let action = match req.transition {
+        AdminTransition::Quarantine | AdminTransition::Clear => Action::Admin,
+        AdminTransition::Yank | AdminTransition::Unyank => Action::Yank,
+    };
+    find_decision(&state, &c, &id, action).await?;
+    let p = c.principal;
     let d = state
         .lifecycle()
         .transition(
@@ -888,7 +965,7 @@ async fn list_events(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    admin(&state, &headers).await?;
+    require(&state, &headers, Action::Admin, &Target::Installation).await?;
     let after = match q.get("after") {
         None => 0,
         Some(a) => a
@@ -915,7 +992,11 @@ async fn list_events(
                 "id": e.id.to_string(),
                 "type": e.event_type,
                 "at": rfc3339(e.at),
-                "principal": { "kind": e.principal.kind.as_str(), "id": e.principal.id },
+                "principal": {
+                    "kind": e.principal.kind.as_str(),
+                    "id": e.principal.id,
+                    "token_id": e.principal.token_id,
+                },
                 "org_id": e.org_id.map(|i| i.to_string()),
                 "repo_id": e.repo_id.map(|i| i.to_string()),
                 "subject": { "kind": e.subject_kind, "id": e.subject_id },
@@ -937,7 +1018,7 @@ async fn list_jobs(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    admin(&state, &headers).await?;
+    require(&state, &headers, Action::Admin, &Target::Installation).await?;
     let lim = limit(&q, 100, 500)?;
     let st = q
         .get("state")
@@ -962,6 +1043,7 @@ async fn list_jobs(
             json!({
                 "id": j.id.to_string(),
                 "kind": j.kind,
+                "pool": j.pool,
                 "state": j.state.as_str(),
                 "priority": j.priority,
                 "attempts": j.attempts,
@@ -1080,9 +1162,14 @@ async fn seed(
     Path((org, repo)): Path<(String, String)>,
     raw: Bytes,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
+    if c.is_anonymous() {
+        return Err(super::unauthorized().into());
+    }
+    let (o, r) = find_repo(&state, &c, &org, &repo).await?;
+    c.require(Action::Admin, &repo_target(&o, &r))?;
+    let p = c.principal;
     let req: SeedReq = body(&raw)?;
-    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
     if r.kind != RepoKind::Proxy {
         return Err(Error::new(
             RegistryCode::RepoKindMismatch,
@@ -1135,8 +1222,12 @@ async fn get_seed(
     headers: HeaderMap,
     Path((org, repo, id)): Path<(String, String, String)>,
 ) -> ApiResult {
-    let p = admin(&state, &headers).await?;
-    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    let c = caller(&state, &headers).await?;
+    if c.is_anonymous() {
+        return Err(super::unauthorized().into());
+    }
+    let (o, r) = find_repo(&state, &c, &org, &repo).await?;
+    c.require(Action::Admin, &repo_target(&o, &r))?;
     let id: RowId = id.parse().map_err(|_| not_found("seed"))?;
     let status = state
         .repos

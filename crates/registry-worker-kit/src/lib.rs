@@ -46,6 +46,9 @@ fn thirty_seconds() -> String {
 pub struct LeasedJob {
     pub id: String,
     pub kind: String,
+    /// The job's pool (job-lease.yaml E02); empty from a pre-E02 server.
+    #[serde(default)]
+    pub pool: String,
     pub fencing: i64,
     pub attempt: i64,
     pub lease_expires_at: String,
@@ -454,6 +457,7 @@ mod tests {
         let job = LeasedJob {
             id: "j".into(),
             kind: "scan".into(),
+            pool: "scanners".into(),
             fencing: 1,
             attempt: 1,
             lease_expires_at: String::new(),

@@ -228,7 +228,7 @@ async fn crit4_upload_moves_through_the_gate_and_appears_only_when_published() {
         assert_eq!(mine[0]["principal"]["kind"], "bootstrap_admin");
         assert_eq!(
             mine[2]["principal"],
-            json!({ "kind": "worker", "id": "stub" })
+            json!({ "kind": "worker", "id": "stub", "token_id": null })
         );
 
         // The scan job went through the job table and was leased in process.

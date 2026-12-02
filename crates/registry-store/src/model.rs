@@ -257,6 +257,9 @@ pub struct Job {
     pub result: Option<Value>,
     pub last_error: Option<String>,
     pub finished_at: Option<Millis>,
+    /// The worker pool of an external kind (E02 AD-56); `None` for
+    /// internal kinds, and for rows a pre-E02 binary enqueued.
+    pub pool: Option<String>,
 }
 
 /// A job to enqueue.
@@ -272,6 +275,8 @@ pub struct NewJob {
     pub repo_id: Option<RepoId>,
     pub subject_digest: Option<Digest>,
     pub timeout_ms: i64,
+    /// The worker pool of an external kind (E02 AD-56).
+    pub pool: Option<String>,
 }
 
 /// What a lease request asks for.
@@ -282,6 +287,9 @@ pub struct LeaseQuery {
     pub max: usize,
     pub holder: String,
     pub ttl: Millis,
+    /// The pools the caller may lease from (E02 AD-56); `None` for an
+    /// admin principal, who leases every job, pool-less ones included.
+    pub pools: Option<Vec<String>>,
 }
 
 /// The outcome of a job result.
@@ -522,4 +530,70 @@ pub struct SnapshotDay {
     pub closed_at: Millis,
     /// The scheduler lease's fencing number when it was closed.
     pub fencing: i64,
+}
+
+/// A local user (E02 story 2.1; sign-in links it to an IdP subject in
+/// story 2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub login: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    /// `active` or `disabled`.
+    pub state: String,
+    pub idp_issuer: Option<String>,
+    pub idp_subject: Option<String>,
+    pub last_login_at: Option<Millis>,
+}
+
+/// A role bound to a user on a resource (tokens-federation.yaml `roles`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleBinding {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub user_id: RowId,
+    pub role: String,
+    pub resource: String,
+    /// `api` or `idp` (AD-49).
+    pub source: String,
+    pub granted_by_kind: String,
+    pub granted_by_id: Option<String>,
+}
+
+/// One `osr_` token of any kind (AD-47). The value is never stored: only
+/// `hash`, the lowercase hex SHA-256 of the whole token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenRow {
+    pub id: RowId,
+    pub created_at: Millis,
+    /// `personal`, `trusted_publishing`, `hub_job`, `julia_refresh` or
+    /// `worker`.
+    pub kind: String,
+    pub name: String,
+    pub hash: String,
+    /// `osr_…<last4>`.
+    pub hint: String,
+    /// JSON `[{action, resource}]`.
+    pub grants: Value,
+    /// `user`, `federation_rule` or `installation`.
+    pub owner_kind: String,
+    pub owner_id: Option<String>,
+    pub expires_at: Option<Millis>,
+    pub revoked_at: Option<Millis>,
+    pub revoked_by_kind: Option<String>,
+    pub revoked_by_id: Option<String>,
+    pub created_by_kind: String,
+    pub created_by_id: Option<String>,
+}
+
+/// Which tokens a listing returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenFilter {
+    pub owner_kind: Option<String>,
+    pub owner_id: Option<String>,
+    pub kind: Option<String>,
 }

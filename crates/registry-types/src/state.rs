@@ -79,6 +79,8 @@ words! {
         System => "system",
         Worker => "worker",
         User => "user",
+        Federated => "federated",
+        HubWorkload => "hub_workload",
         Token => "token",
     }
 }
@@ -88,6 +90,11 @@ words! {
 pub struct Principal {
     pub kind: PrincipalKind,
     pub id: Option<String>,
+    /// The `osr_` token used, when one was (events.yaml E02
+    /// `principal.token_id`); `None` for anonymous, system, the bootstrap
+    /// admin and sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
 }
 
 impl Principal {
@@ -95,6 +102,7 @@ impl Principal {
         Self {
             kind: PrincipalKind::Anonymous,
             id: None,
+            token_id: None,
         }
     }
 
@@ -102,6 +110,7 @@ impl Principal {
         Self {
             kind: PrincipalKind::System,
             id: None,
+            token_id: None,
         }
     }
 
@@ -109,6 +118,7 @@ impl Principal {
         Self {
             kind: PrincipalKind::System,
             id: Some("scheduler".to_owned()),
+            token_id: None,
         }
     }
 
@@ -116,18 +126,40 @@ impl Principal {
         Self {
             kind: PrincipalKind::BootstrapAdmin,
             id: Some("bootstrap".to_owned()),
+            token_id: None,
         }
     }
 
+    /// An embedded adapter or other in-process worker, by name.
     pub fn worker(name: &str) -> Self {
         Self {
             kind: PrincipalKind::Worker,
             id: Some(name.to_owned()),
+            token_id: None,
         }
     }
 
-    pub fn is_admin(&self) -> bool {
-        self.kind == PrincipalKind::BootstrapAdmin
+    /// A worker authenticated by its worker token (E02 AD-56): the id is
+    /// the token's id.
+    pub fn worker_token(token_id: &str) -> Self {
+        Self {
+            kind: PrincipalKind::Worker,
+            id: Some(token_id.to_owned()),
+            token_id: Some(token_id.to_owned()),
+        }
+    }
+
+    /// A user, through one of their personal tokens.
+    pub fn user(user_id: &str, token_id: Option<&str>) -> Self {
+        Self {
+            kind: PrincipalKind::User,
+            id: Some(user_id.to_owned()),
+            token_id: token_id.map(str::to_owned),
+        }
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.kind == PrincipalKind::Anonymous
     }
 }
 

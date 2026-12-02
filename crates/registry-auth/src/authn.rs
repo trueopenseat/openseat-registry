@@ -1,0 +1,235 @@
+//! The one credential resolver (AD-46, AD-47, AD-50): every request's
+//! `Authorization` header goes through [`Authn::resolve`], and nothing
+//! else reads it.
+
+use crate::caller::Caller;
+use crate::grant::{Grant, Resource};
+use crate::role::Role;
+use crate::unauthorized;
+use base64::Engine;
+use openseat_telemetry::Metrics;
+use registry_store::{BootstrapRepo, IdentityRepo, TokenRow};
+use registry_types::id::RowId;
+use registry_types::{Error, Millis, Principal};
+use std::time::Instant;
+
+/// Token kinds (tokens-federation.yaml `x-token.kinds`).
+pub mod kinds {
+    pub const PERSONAL: &str = "personal";
+    pub const WORKER: &str = "worker";
+}
+
+/// Resolves credentials against the store, per request (no cache).
+#[derive(Clone)]
+pub struct Authn<S> {
+    store: S,
+    metrics: Metrics,
+}
+
+/// Why a credential was refused (`registry.auth.failures{reason}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Malformed,
+    Unknown,
+    Expired,
+    Revoked,
+    /// The owner is gone or disabled.
+    Disabled,
+}
+
+impl Refusal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Refusal::Malformed => "malformed",
+            Refusal::Unknown => "unknown",
+            Refusal::Expired => "expired",
+            Refusal::Revoked => "revoked",
+            Refusal::Disabled => "disabled",
+        }
+    }
+}
+
+/// The token in an `Authorization` value: `Bearer <token>`, or `Basic`
+/// with the token as the password and any username. Scheme names are
+/// matched without regard to case (RFC 9110 §11.1). `None`: malformed.
+pub fn credential(value: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(value).ok()?.trim();
+    let (scheme, rest) = text.split_once(|c: char| c.is_ascii_whitespace())?;
+    let rest = rest.trim();
+    let token = if scheme.eq_ignore_ascii_case("bearer") {
+        rest.to_owned()
+    } else if scheme.eq_ignore_ascii_case("basic") {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(rest)
+            .ok()?;
+        let pair = String::from_utf8(raw).ok()?;
+        let (_, password) = pair.split_once(':')?;
+        password.to_owned()
+    } else {
+        return None;
+    };
+    openseat_token::well_formed(&token).then_some(token)
+}
+
+/// The grants a user's role bindings expand to (their owner rights).
+pub fn owner_rights(bindings: &[registry_store::RoleBinding]) -> Vec<Grant> {
+    let mut out = Vec::new();
+    for b in bindings {
+        let expanded = Role::parse(&b.role)
+            .zip(Resource::parse(&b.resource))
+            .map(|(role, on)| role.expand(&on));
+        match expanded {
+            Some(Ok(g)) => out.extend(g),
+            _ => {
+                tracing::warn!(binding = %b.id, role = %b.role, resource = %b.resource, "a stored role binding does not expand; ignored")
+            }
+        }
+    }
+    out
+}
+
+impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
+    pub fn new(store: S, metrics: Metrics) -> Self {
+        Self { store, metrics }
+    }
+
+    /// The caller of a request with this `Authorization` header value:
+    /// anonymous without one; otherwise the token's caller, or the one
+    /// identical `401` for a malformed, unknown, expired, revoked or
+    /// disowned credential (never anonymous, INV-8).
+    pub async fn resolve(
+        &self,
+        authorization: Option<&[u8]>,
+        now: Millis,
+    ) -> Result<Caller, Error> {
+        let Some(value) = authorization else {
+            return Ok(Caller::anonymous());
+        };
+        let started = Instant::now();
+        let out = self.lookup(value, now).await;
+        let result = match &out {
+            Ok(_) => "ok",
+            Err(Ok(r)) => {
+                self.metrics.auth_failed(r.as_str());
+                r.as_str()
+            }
+            Err(Err(_)) => "error",
+        };
+        self.metrics.auth_lookup(started.elapsed(), result);
+        // A refusal is the identical 401; a store failure is its own error
+        // (503), never anonymous access.
+        out.map_err(|e| match e {
+            Ok(_) => unauthorized(),
+            Err(e) => e,
+        })
+    }
+
+    async fn lookup(&self, value: &[u8], now: Millis) -> Result<Caller, Result<Refusal, Error>> {
+        let token = credential(value).ok_or(Ok(Refusal::Malformed))?;
+        let hash = openseat_token::hash(&token);
+        match self
+            .store
+            .token_by_hash(&hash)
+            .await
+            .map_err(|e| Err(e.into()))?
+        {
+            Some(row) => self.token_caller(&row, now).await,
+            None => match self
+                .store
+                .bootstrap_admin_by_hash(&hash)
+                .await
+                .map_err(|e| Err(e.into()))?
+            {
+                Some(_) => Ok(Caller::bootstrap_admin()),
+                None => Err(Ok(Refusal::Unknown)),
+            },
+        }
+    }
+
+    async fn token_caller(
+        &self,
+        row: &TokenRow,
+        now: Millis,
+    ) -> Result<Caller, Result<Refusal, Error>> {
+        if row.revoked_at.is_some() {
+            return Err(Ok(Refusal::Revoked));
+        }
+        if row.expires_at.is_some_and(|e| now >= e) {
+            return Err(Ok(Refusal::Expired));
+        }
+        let grants = Grant::parse_list(&row.grants, "grants").map_err(|_| Ok(Refusal::Unknown))?;
+        let token_id = row.id.to_string();
+        match (row.kind.as_str(), row.owner_kind.as_str()) {
+            (kinds::PERSONAL, "user") => {
+                let user_id: RowId = row
+                    .owner_id
+                    .as_deref()
+                    .and_then(|i| i.parse().ok())
+                    .ok_or(Ok(Refusal::Disabled))?;
+                let user = self
+                    .store
+                    .user(user_id)
+                    .await
+                    .map_err(|e| Err(e.into()))?
+                    .filter(|u| u.state == "active")
+                    .ok_or(Ok(Refusal::Disabled))?;
+                let bindings = self
+                    .store
+                    .role_bindings(user.id)
+                    .await
+                    .map_err(|e| Err(e.into()))?;
+                Ok(Caller::user(
+                    Principal::user(&user.id.to_string(), Some(&token_id)),
+                    grants,
+                    owner_rights(&bindings),
+                ))
+            }
+            (kinds::WORKER, "installation") => {
+                Ok(Caller::worker(Principal::worker_token(&token_id), grants))
+            }
+            // Kinds minted by /oauth/token arrive with stories 2.3 and E11.
+            _ => Err(Ok(Refusal::Unknown)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+
+    const T: &str = "osr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn bearer_and_basic_with_any_username_case_insensitive() {
+        for v in [
+            format!("Bearer {T}"),
+            format!("bearer {T}"),
+            format!("BEARER  {T} "),
+            format!("Basic {}", STANDARD.encode(format!("anyone:{T}"))),
+            format!("bAsIc {}", STANDARD.encode(format!(":{T}"))),
+            format!("Basic {}", STANDARD.encode(format!("__token__:{T}"))),
+        ] {
+            assert_eq!(credential(v.as_bytes()).as_deref(), Some(T), "{v}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_malformed() {
+        for v in [
+            String::new(),
+            "Bearer".to_owned(),
+            "Bearer ".to_owned(),
+            format!("Bearer{T}"),
+            format!("Token {T}"),
+            "Bearer osr_x".to_owned(),
+            "Bearer not-a-token-at-all-xxxxxxxxxxxxxxxxxxxxxxxxxx".to_owned(),
+            "Basic !!!".to_owned(),
+            format!("Basic {}", STANDARD.encode(T)),
+            format!("Basic {}", STANDARD.encode("user:password")),
+        ] {
+            assert_eq!(credential(v.as_bytes()), None, "{v:?}");
+        }
+        assert_eq!(credential(&[0xff, 0xfe]), None);
+    }
+}

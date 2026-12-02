@@ -437,9 +437,9 @@ pub struct Config {
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
-    /// Reserved for later epics (E02, E03, E04, E06).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth: Option<toml::Table>,
+    /// `[auth]` (E02; config-schema.json E02 `auth`).
+    pub auth: AuthCfg,
+    /// Reserved for later epics (E03, E04, E06).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -450,6 +450,29 @@ pub struct Config {
     pub download_log: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<toml::Table>,
+}
+
+/// `[auth]`: tokens in story 2.1; `oidc` and `federation` are read by
+/// stories 2.2 and 2.3 and only reserved here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthCfg {
+    pub tokens: TokensCfg,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub federation: Option<toml::Table>,
+}
+
+/// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry
+/// unless one is asked for; an installation maximum applies when set).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TokensCfg {
+    /// The longest a personal token may live; absent = no maximum. When
+    /// set, a personal token issued without `expires_in` gets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_max_ttl: Option<Dur>,
 }
 
 fn invalid(key: &str, problem: impl Into<String>) -> Error {

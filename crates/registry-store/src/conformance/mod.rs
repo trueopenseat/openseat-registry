@@ -7,6 +7,7 @@
 
 pub mod concurrency;
 pub mod crud;
+pub mod identity;
 pub mod jobs;
 pub mod upstream;
 pub mod views;
@@ -44,6 +45,8 @@ where
     jobs::failures_back_off_then_die(&open().await).await;
     jobs::the_reaper_fails_expired_leases(&open().await).await;
     jobs::first_fetch_work_outranks_everything(&open().await).await;
+    identity::users_bindings_and_tokens(&open().await).await;
+    identity::leases_filter_by_pool(&open().await).await;
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;
     upstream::seeds(&open().await).await;
@@ -253,6 +256,7 @@ pub(crate) fn new_job(kind: &str, key: &str, priority: i64, dedupe: Dedupe) -> N
         repo_id: None,
         subject_digest: None,
         timeout_ms: 60_000,
+        pool: None,
     }
 }
 
@@ -263,6 +267,7 @@ pub(crate) fn lease_query(kinds: &[&str], caps: &[&str], max: usize) -> LeaseQue
         max,
         holder: "worker-1".to_owned(),
         ttl: 60_000,
+        pools: None,
     }
 }
 

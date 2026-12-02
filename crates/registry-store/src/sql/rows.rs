@@ -169,7 +169,7 @@ pub(crate) fn index_doc_from(r: &AnyRow) -> StoreResult<IndexDoc> {
 }
 
 pub(crate) const EVENT_COLS: &str = "seq, id, type, at, principal_kind, principal_id, org_id, \
-    repo_id, subject_kind, subject_id, digest, package, reason, payload";
+    repo_id, subject_kind, subject_id, digest, package, reason, payload, principal_token_id";
 
 pub(crate) fn event_from(r: &AnyRow) -> StoreResult<Event> {
     Ok(Event {
@@ -180,6 +180,7 @@ pub(crate) fn event_from(r: &AnyRow) -> StoreResult<Event> {
         principal: Principal {
             kind: word(r, "principal_kind", PrincipalKind::parse)?,
             id: get(r, "principal_id")?,
+            token_id: get(r, "principal_token_id")?,
         },
         org_id: parsed_opt(r, "org_id")?,
         repo_id: parsed_opt(r, "repo_id")?,

@@ -1,4 +1,6 @@
-//! The bootstrap admin credential until E02 (arch-epic E01 AD-43).
+//! The bootstrap admin credential (arch-epic E01 AD-43). From E02 it
+//! stays valid beside the `tokens` table as the `admin` on `*` principal
+//! (arch-epic-e02 AD-47), so an upgraded install keeps its access.
 //!
 //! First start on SQLite: one `osr_` token (256 random bits, base64url) is
 //! generated, written to `{data}/bootstrap-admin.token` (0600), and only its
@@ -9,20 +11,18 @@
 //! stored credential, so replacing the file and restarting revokes the old
 //! token.
 
-use base64::Engine;
 use openseat_telemetry::redact_token;
 use registry_store::{BootstrapAdmin, BootstrapRepo};
 use registry_types::id::RowId;
 use registry_types::{Error, Millis, RegistryCode};
-use sha2::{Digest as _, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const TOKEN_PREFIX: &str = "osr_";
+pub const TOKEN_PREFIX: &str = openseat_token::PREFIX;
 
 /// Lowercase hex SHA-256 of a token.
 pub fn token_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    openseat_token::hash(token)
 }
 
 fn config_error(message: String) -> Error {
@@ -31,13 +31,7 @@ fn config_error(message: String) -> Error {
 }
 
 fn new_token() -> Result<String, Error> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| config_error(format!("no randomness for the admin token: {e}")))?;
-    Ok(format!(
-        "{TOKEN_PREFIX}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-    ))
+    openseat_token::generate().map_err(|e| config_error(format!("the admin token: {e}")))
 }
 
 fn read_token(path: &Path) -> Result<String, Error> {

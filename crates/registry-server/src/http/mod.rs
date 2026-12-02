@@ -7,6 +7,7 @@
 mod api;
 mod blobs;
 mod eco;
+mod identity;
 mod jobs;
 
 use crate::app::AppState;
@@ -14,8 +15,8 @@ use axum::Router;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use registry_store::BootstrapRepo;
-use registry_types::{Error, Principal, RegistryCode};
+use registry_auth::{Action, Caller, Target};
+use registry_types::{Error, RegistryCode};
 use std::sync::Arc;
 
 pub type State = Arc<AppState>;
@@ -70,18 +71,15 @@ pub fn status_of(e: &Error) -> StatusCode {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.0.code == RegistryCode::AuthUnauthorized {
+            return unauthorized_response();
+        }
         let status = status_of(&self.0);
         if status.is_server_error() {
             tracing::warn!(code = %self.0.code, message = %self.0.message, "request failed");
         }
         let mut resp = (status, axum::Json(&self.0)).into_response();
         retry_after(&mut resp, &self.0, None);
-        if self.0.code == RegistryCode::AuthUnauthorized {
-            resp.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static(CHALLENGE),
-            );
-        }
         resp
     }
 }
@@ -101,11 +99,26 @@ pub fn retry_after(resp: &mut Response, e: &Error, pending: Option<u64>) {
     }
 }
 
-pub fn unauthorized() -> Error {
-    Error::new(
-        RegistryCode::AuthUnauthorized,
-        "this needs a valid credential",
-    )
+pub use registry_auth::unauthorized;
+
+/// The one `401` response (INV-7; tokens-federation.yaml `identical_401`):
+/// the same status, headers and body for every refused credential and
+/// every private or missing path, on the management API and on ecosystem
+/// routes alike (never in a repository type's shape).
+pub fn unauthorized_response() -> Response {
+    let e = unauthorized();
+    let mut resp = (StatusCode::UNAUTHORIZED, axum::Json(&e)).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(CHALLENGE),
+    );
+    h.insert(
+        eco::ERROR_HEADER,
+        HeaderValue::from_static("auth.unauthorized"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub fn not_found(kind: &str) -> Error {
@@ -113,43 +126,26 @@ pub fn not_found(kind: &str) -> Error {
         .with_detail(serde_json::json!({ "kind": kind }))
 }
 
-/// The caller: anonymous without credentials, the bootstrap admin with its
-/// token; any other credential is refused (`401`).
-pub async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, Error> {
-    let Some(value) = headers.get(header::AUTHORIZATION) else {
-        return Ok(Principal::anonymous());
-    };
-    let token = value
-        .to_str()
-        .ok()
-        .and_then(bearer_token)
-        .ok_or_else(unauthorized)?;
-    match state
-        .store
-        .bootstrap_admin_by_hash(&crate::bootstrap::token_hash(token))
-        .await?
-    {
-        Some(_) => Ok(Principal::bootstrap_admin()),
-        None => Err(unauthorized()),
-    }
+/// The caller of a request (AD-46): anonymous without credentials, else
+/// the credential's caller; a malformed, unknown, expired or revoked one
+/// is the identical `401`.
+pub async fn caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, Error> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .map(HeaderValue::as_bytes);
+    state.auth.resolve(value, state.clock.now()).await
 }
 
-/// The token of a `Bearer` credential; the scheme name is matched without
-/// regard to case (RFC 9110 §11.1).
-fn bearer_token(value: &str) -> Option<&str> {
-    let (scheme, rest) = value.trim_start().split_once(' ')?;
-    let token = rest.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
-}
-
-/// The caller, who must be the admin.
-pub async fn admin(state: &AppState, headers: &HeaderMap) -> Result<Principal, Error> {
-    let p = principal(state, headers).await?;
-    if p.is_admin() {
-        Ok(p)
-    } else {
-        Err(unauthorized())
-    }
+/// The caller, who must hold `action` on `target`.
+pub async fn require(
+    state: &AppState,
+    headers: &HeaderMap,
+    action: Action,
+    target: &Target<'_>,
+) -> Result<Caller, Error> {
+    let c = caller(state, headers).await?;
+    c.require(action, target)?;
+    Ok(c)
 }
 
 async fn healthz() -> &'static str {
@@ -169,30 +165,4 @@ async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Res
         axum::Json(serde_json::json!({ "store": word(store), "blobs": word(blobs) })),
     )
         .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::bearer_token;
-
-    #[test]
-    fn the_bearer_scheme_is_matched_without_regard_to_case() {
-        for v in [
-            "Bearer osr_x",
-            "bearer osr_x",
-            "BEARER  osr_x ",
-            "beArEr osr_x",
-        ] {
-            assert_eq!(bearer_token(v), Some("osr_x"), "{v}");
-        }
-        for v in [
-            "Basic osr_x",
-            "Bearer",
-            "Bearer ",
-            "Bearerosr_x",
-            "Token osr_x",
-        ] {
-            assert_eq!(bearer_token(v), None, "{v}");
-        }
-    }
 }

@@ -16,7 +16,7 @@ use sqlx::{Any, Transaction};
 const JOB_COLS: &str = "id, created_at, updated_at, revision, kind, idempotency_key, priority, \
     state, attempts, max_attempts, not_before, capabilities_required, payload, repo_id, \
     subject_digest, fencing, lease_holder, lease_expires_at, timeout_ms, rearm, result, \
-    last_error, finished_at";
+    last_error, finished_at, pool";
 
 pub(crate) fn job_from(r: &AnyRow) -> StoreResult<Job> {
     let caps = json(r, "capabilities_required")?;
@@ -51,6 +51,7 @@ pub(crate) fn job_from(r: &AnyRow) -> StoreResult<Job> {
         result: json_opt(r, "result")?,
         last_error: get(r, "last_error")?,
         finished_at: get(r, "finished_at")?,
+        pool: get(r, "pool")?,
     })
 }
 
@@ -66,9 +67,9 @@ pub(crate) async fn enqueue(
         "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key, priority,
             state, attempts, max_attempts, not_before, capabilities_required, payload, repo_id,
             subject_digest, fencing, lease_holder, lease_expires_at, timeout_ms, rearm, result,
-            last_error, finished_at)
+            last_error, finished_at, pool)
          VALUES ($1, $2, $2, 1, $3, $4, $5, 'queued', 0, $6, $2, $7, $8, $9, $10, 0, NULL, NULL,
-            $11, 0, NULL, NULL, NULL)
+            $11, 0, NULL, NULL, NULL, $12)
          ON CONFLICT (kind, idempotency_key) DO NOTHING",
     )
     .bind(JobId::new().to_string())
@@ -82,6 +83,7 @@ pub(crate) async fn enqueue(
     .bind(job.repo_id.map(|r| r.to_string()))
     .bind(job.subject_digest.map(|d| d.to_string()))
     .bind(job.timeout_ms)
+    .bind(job.pool.clone())
     .execute(&mut **tx)
     .await
     .map_err(map_error)?
@@ -216,7 +218,7 @@ impl SqlStore {
 
 impl JobRepo for SqlStore {
     async fn lease_jobs(&self, q: &LeaseQuery, now: Millis) -> StoreResult<Vec<Job>> {
-        if q.kinds.is_empty() || q.max == 0 {
+        if q.kinds.is_empty() || q.max == 0 || q.pools.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
         }
         // Candidates are read page by page in lease order without locks;
@@ -226,9 +228,23 @@ impl JobRepo for SqlStore {
         // leasers never block each other on rows they do not take.
         const PAGE: i64 = 200;
         let kinds: Vec<String> = (0..q.kinds.len()).map(|i| format!("${}", i + 6)).collect();
+        // A pool-scoped caller (a worker token, E02 AD-56) sees only the
+        // jobs of its pools; a pool-less row is an admin's alone.
+        let pools: Vec<String> = q
+            .pools
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, _)| format!("${}", i + 6 + q.kinds.len()))
+            .collect();
+        let pool_filter = if q.pools.is_some() {
+            format!(" AND pool IN ({})", pools.join(", "))
+        } else {
+            String::new()
+        };
         let page_sql = format!(
             "SELECT id, priority, not_before, capabilities_required FROM jobs
-             WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({})
+             WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({}){pool_filter}
                 AND ($2 = 0 OR priority > $3 OR (priority = $3 AND (not_before > $4
                     OR (not_before = $4 AND id > $5))))
              ORDER BY priority, not_before, id LIMIT {PAGE}",
@@ -261,6 +277,9 @@ impl JobRepo for SqlStore {
                 .bind(id);
             for k in &q.kinds {
                 query = query.bind(k.clone());
+            }
+            for p in q.pools.iter().flatten() {
+                query = query.bind(p.clone());
             }
             let candidates = query.fetch_all(&mut *tx).await.map_err(map_error)?;
             for row in &candidates {
