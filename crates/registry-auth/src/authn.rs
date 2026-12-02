@@ -68,7 +68,7 @@ pub fn credential(value: &[u8]) -> Option<String> {
     } else {
         return None;
     };
-    openseat_token::well_formed(&token).then_some(token)
+    openseat_token::plausible(&token).then_some(token)
 }
 
 /// The grants a user's role bindings expand to (their owner rights).
@@ -223,6 +223,7 @@ mod tests {
             format!("Bearer{T}"),
             format!("Token {T}"),
             "Bearer osr_x".to_owned(),
+            "Bearer osr_short.token".to_owned(),
             "Bearer not-a-token-at-all-xxxxxxxxxxxxxxxxxxxxxxxxxx".to_owned(),
             "Basic !!!".to_owned(),
             format!("Basic {}", STANDARD.encode(T)),

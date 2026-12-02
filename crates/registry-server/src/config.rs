@@ -452,8 +452,8 @@ pub struct Config {
     pub extensions: Option<toml::Table>,
 }
 
-/// `[auth]`: tokens in story 2.1; `oidc` and `federation` are read by
-/// stories 2.2 and 2.3 and only reserved here.
+/// `[auth]`: tokens in story 2.1; `oidc`, `federation` and `metrics` are
+/// read by later stories and only reserved here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthCfg {
@@ -462,6 +462,8 @@ pub struct AuthCfg {
     pub oidc: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub federation: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<toml::Table>,
 }
 
 /// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry

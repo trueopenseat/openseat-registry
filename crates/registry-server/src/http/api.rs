@@ -1062,8 +1062,11 @@ async fn list_jobs(
 /// Closed UTC days (api-v1 `listSnapshotDays`), oldest first.
 async fn list_snapshots(
     St(state): St<State>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    // Public, but a refused credential is never served as anonymous.
+    caller(&state, &headers).await?;
     let date = |key: &str| -> Result<Option<&str>, Error> {
         match q.get(key).map(String::as_str) {
             None => Ok(None),
@@ -1083,7 +1086,9 @@ async fn list_snapshots(
     Ok(json_response(StatusCode::OK, json!({ "items": items })))
 }
 
-async fn meta(St(state): St<State>) -> ApiResult {
+async fn meta(St(state): St<State>, headers: HeaderMap) -> ApiResult {
+    // Public, but a refused credential is never served as anonymous.
+    caller(&state, &headers).await?;
     let types: Vec<Value> = state
         .repos
         .types()

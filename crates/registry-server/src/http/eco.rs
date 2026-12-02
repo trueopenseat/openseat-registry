@@ -130,10 +130,6 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let out = match matched.kind.clone() {
         RouteKind::IndexDoc { .. } => index(&state, &r, &view, &matched, req.headers(), head).await,
         RouteKind::Blob => download(&state, &r, &view, &matched, req.headers(), head).await,
-        RouteKind::Upload if o.state == OrgState::Disabled => Err(Error::new(
-            RegistryCode::OrgDisabled,
-            "the organisation is disabled; its repositories take no writes",
-        )),
         RouteKind::Upload => upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await,
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
@@ -353,6 +349,13 @@ async fn upload(
     };
     c.require(Action::Stage, &target)?;
     c.require(Action::Publish, &target)?;
+    // Only a caller who may write learns the organisation is disabled.
+    if o.state == OrgState::Disabled {
+        return Err(Error::new(
+            RegistryCode::OrgDisabled,
+            "the organisation is disabled; its repositories take no writes",
+        ));
+    }
     let p = &c.principal;
     let declared = declared_digest(req.headers())?;
     let stream = req

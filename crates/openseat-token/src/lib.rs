@@ -51,6 +51,17 @@ pub fn well_formed(text: &str) -> bool {
     })
 }
 
+/// Whether `text` may be a credential at all: the prefix, then 32–512
+/// visible ASCII characters. Looser than [`well_formed`] on purpose: an
+/// operator's E01 bootstrap token file (AD-43) was only required to hold
+/// the prefix and 32 characters, and an upgraded install must keep its
+/// access. Anything else is malformed without a lookup.
+pub fn plausible(text: &str) -> bool {
+    text.strip_prefix(PREFIX).is_some_and(|body| {
+        (MIN_BODY..=512).contains(&body.len()) && body.bytes().all(|b| b.is_ascii_graphic())
+    })
+}
+
 /// Lowercase hex SHA-256 of the whole token (prefix included): the only
 /// form a token is stored in.
 pub fn hash(token: &str) -> String {
@@ -103,6 +114,13 @@ mod tests {
             assert!(!well_formed(bad), "{bad:?}");
         }
         assert!(!well_formed(&format!("osr_{}", "a".repeat(129))));
+        // An operator's bootstrap token may hold other visible characters.
+        assert!(plausible("osr_my.operator+token/with:marks-123456"));
+        assert!(!plausible("osr_short"));
+        assert!(!plausible(
+            "osr_has a space in it, so it is no token at all"
+        ));
+        assert!(!plausible("Bearer osr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     }
 
     #[test]

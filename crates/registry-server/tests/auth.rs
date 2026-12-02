@@ -939,8 +939,7 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         assert_eq!(r.json()["code"], "jobs.not_found");
 
-        // The stub adapter, as an external worker with the worker token
-        // (Basic, any username, as Bearer is tested above).
+        // The stub adapter, as an external worker with the worker token.
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
             &reg.base, &worker,
         ));
@@ -948,8 +947,17 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         let (stop, rx) = tokio::sync::watch::channel(false);
         tokio::spawn(adapter.run(rx));
         reg.wait_state(&id, "published").await;
-        let done = reg.jobs("scan").await;
-        assert_eq!(done[0]["state"], "done");
+        // The verdict is recorded before the job completes (lease.rs):
+        // wait for the job too.
+        let mut done = Vec::new();
+        for _ in 0..200 {
+            done = reg.jobs("scan").await;
+            if done[0]["state"] == "done" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(done[0]["state"], "done", "{done:?}");
         assert_eq!(done[0]["lease_holder"], Value::Null);
         let _ = stop.send(true);
 
@@ -1378,4 +1386,36 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
         eprintln!("route sweep ({b:?}):\n{}", table.join("\n"));
         reg.stop().await;
     }
+}
+
+/// Crit 6 (upgrade): an E01 install whose operator chose a bootstrap token
+/// outside the base64url alphabet keeps its admin access.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_bootstrap_token_keeps_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("admin.token");
+    std::fs::write(&file, "osr_operator.chosen+token:1234567890abcdef\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let text = format!(
+        "{}\n[bootstrap]\nadmin_token_file = \"{}\"\n",
+        common::config_text(Backend::Sqlite, dir.path()).await,
+        file.display()
+    );
+    let reg = common::start_text(Backend::Sqlite, dir, &text).await;
+    assert_eq!(reg.token, "osr_operator.chosen+token:1234567890abcdef");
+    let r = admin(
+        &reg,
+        Method::POST,
+        "/api/v1/orgs",
+        json!({ "name": "acme" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let r = get(&reg, "/api/v1/jobs", Auth::Basic("admin", &reg.token)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    reg.stop().await;
 }
