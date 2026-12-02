@@ -265,7 +265,17 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         };
         let moved = match checked {
-            Ok(_) => self.lifecycle.validated(p, repo, &decision, &art).await,
+            Ok(_) => {
+                self.lifecycle
+                    .validated(
+                        p,
+                        repo,
+                        &decision,
+                        &art,
+                        registry_types::event::priority::HOSTED_UPLOAD,
+                    )
+                    .await
+            }
             Err(te) => {
                 let e = te.into_error();
                 return match self.lifecycle.invalid(p, repo, &decision, &e).await {

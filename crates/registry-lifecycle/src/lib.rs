@@ -17,7 +17,7 @@ use registry_store::{
     Artifact, Blob, Decision, MemberFile, MembershipOp, NewEvent, Outbox, Repository, StageOutcome,
     StageWrite, Store, StoreError, TransitionWrite, Verdict,
 };
-use registry_types::event::{self as ev, priority, subject};
+use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, VerdictId};
 use registry_types::time::SharedClock;
 use registry_types::{DecisionState, Digest, Error, Principal, RegistryCode, Result, Transition};
@@ -50,14 +50,40 @@ pub struct NewArtifact {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Upload,
+    /// A first request through a proxy repository.
+    ProxyFetch,
+    /// A pre-scan after a proxy index was served.
+    Prescan,
+    /// `openseat-registry seed`.
+    Seed,
 }
 
 impl Source {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Source::Upload => "upload",
+            Source::ProxyFetch => "proxy_fetch",
+            Source::Prescan => "prescan",
+            Source::Seed => "seed",
         }
     }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "upload" => Some(Source::Upload),
+            "proxy_fetch" => Some(Source::ProxyFetch),
+            "prescan" => Some(Source::Prescan),
+            "seed" => Some(Source::Seed),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a repository declared `allow_unscanned = true` (OQ-28): with no
+/// required adapter covering a file it publishes unscanned instead of
+/// quarantining. Never the default; reported as fail-open.
+pub fn allows_unscanned(repo: &Repository) -> bool {
+    repo.config.get("allow_unscanned").and_then(Value::as_bool) == Some(true)
 }
 
 /// The outcome of staging.
@@ -96,11 +122,15 @@ pub struct Lifecycle<S> {
     scanners: Arc<Vec<ScannerReg>>,
     clock: SharedClock,
     on_enqueue: Arc<dyn Fn() + Send + Sync>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// The note on a decision quarantined because no required adapter covers
 /// its media type.
 const NO_ADAPTER: &str = "no required adapter covers the media type";
+
+/// The note on a decision published unscanned under `allow_unscanned`.
+const UNSCANNED: &str = "published unscanned: the repository allows unscanned files (fail-open)";
 
 /// How often a lost compare-and-set is retried before giving up.
 const RETRIES: usize = 5;
@@ -130,7 +160,60 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             scanners: Arc::new(scanners),
             clock,
             on_enqueue: Arc::new(|| {}),
+            on_change: Arc::new(|| {}),
         }
+    }
+
+    /// Called after every commit that moved a decision (wakes requests
+    /// held for a first fetch in this process; AD-38).
+    #[must_use]
+    pub fn on_change(mut self, f: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_change = f;
+        self
+    }
+
+    fn changed(&self, enqueued: bool) {
+        if enqueued {
+            (self.on_enqueue)();
+        }
+        (self.on_change)();
+    }
+
+    /// Raises the scan jobs of `artifact` to `prio` (a first request for a
+    /// file pre-scanned at a lower priority; AD-32: priority only rises).
+    pub async fn lift_scans(&self, artifact: &Artifact, prio: i64) -> Result<()> {
+        let mut ob = Outbox::new();
+        for s in self.required_for(&artifact.media_type) {
+            ob.job(self.scan_for(artifact, s, prio));
+        }
+        if ob.jobs.is_empty() {
+            return Ok(());
+        }
+        self.store.write_outbox(ob, self.clock.now()).await?;
+        (self.on_enqueue)();
+        Ok(())
+    }
+
+    fn scan_for(&self, artifact: &Artifact, s: &ScannerReg, prio: i64) -> registry_store::NewJob {
+        scan_job(
+            artifact.digest,
+            &s.name,
+            &s.version,
+            "0",
+            prio,
+            json!({
+                "digest": artifact.digest.to_string(),
+                "media_type": artifact.media_type,
+                "size": artifact.size,
+                "purl": artifact.purl,
+                "facts": artifact.facts,
+                "adapter": s.name,
+                // The signed URL is issued at lease time (its expiry runs
+                // from the grant), so the stored payload holds none.
+                "blob_url": Value::Null,
+            }),
+            s.timeout_ms,
+        )
     }
 
     /// Called after every commit that enqueued jobs (wakes workers).
@@ -268,6 +351,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         repo: &Repository,
         d: &Decision,
         artifact: &Artifact,
+        scan_priority: i64,
     ) -> Result<Decision> {
         let required = self.required_for(&artifact.media_type);
         let names: Vec<String> = required.iter().map(|s| s.name.clone()).collect();
@@ -287,25 +371,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .digest(artifact.digest),
         );
         for s in &required {
-            ob.job(scan_job(
-                artifact.digest,
-                &s.name,
-                &s.version,
-                "0",
-                priority::HOSTED_UPLOAD,
-                json!({
-                    "digest": artifact.digest.to_string(),
-                    "media_type": artifact.media_type,
-                    "size": artifact.size,
-                    "purl": artifact.purl,
-                    "facts": artifact.facts,
-                    "adapter": s.name,
-                    // Signed blob URLs arrive with story 1.2; an embedded
-                    // adapter steers from facts until then.
-                    "blob_url": Value::Null,
-                }),
-                s.timeout_ms,
-            ));
+            ob.job(self.scan_for(artifact, s, scan_priority));
         }
         let enqueued = !ob.jobs.is_empty();
         let write = TransitionWrite {
@@ -322,14 +388,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .transition(&[write], ob, now)
             .await
             .map_err(conflict_or)?;
-        if enqueued {
-            (self.on_enqueue)();
-        }
+        self.changed(enqueued);
         let scanning = out
             .into_iter()
             .next()
             .ok_or_else(|| Error::from(StoreError::NotFound))?;
         if names.is_empty() {
+            if allows_unscanned(repo) {
+                // Declared fail-open (OQ-28): publish without a scan.
+                return self.publish_unscanned(&scanning).await;
+            }
             // No required adapter covers the type any more (OQ-28): fail
             // closed.
             return self.scan_unavailable(&scanning, NO_ADAPTER).await;
@@ -373,6 +441,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .store
             .transition(&[write], ob, self.clock.now())
             .await?;
+        self.changed(false);
         out.into_iter()
             .next()
             .ok_or_else(|| StoreError::NotFound.into())
@@ -440,6 +509,20 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     .iter()
                     .map(|s| s.name.clone())
                     .collect();
+                if required.is_empty() && allows_unscanned(&repo) {
+                    writes.push(self.plan(
+                        &Principal::system(),
+                        &repo,
+                        &d,
+                        Transition::Allow,
+                        None,
+                        None,
+                        Some(UNSCANNED),
+                        None,
+                        &mut ob,
+                    )?);
+                    continue;
+                }
                 if required.is_empty() {
                     // No required adapter covers the type any more (a
                     // scanner was removed or made optional): fail closed,
@@ -485,9 +568,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             };
             match result {
                 Ok(out) => {
-                    if enqueued {
-                        (self.on_enqueue)();
-                    }
+                    self.changed(enqueued);
                     return Ok(out);
                 }
                 Err(StoreError::Conflict) => continue,
@@ -502,6 +583,49 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     pub async fn scan_dead(&self, d: DecisionId) -> Result<Decision> {
         let d = self.store.decision(d).await?.ok_or(StoreError::NotFound)?;
         self.scan_unavailable(&d, "a required scan failed").await
+    }
+
+    /// A scan of `digest` went dead (`max_attempts` reached): every
+    /// decision still waiting on it, in any repository, is quarantined
+    /// with `lifecycle.scanner_unavailable` (R7, INV-6). Returns them.
+    pub async fn scan_dead_digest(&self, digest: Digest) -> Result<Vec<Decision>> {
+        let mut out = Vec::new();
+        for (d, _) in self.store.scanning_for_digest(digest).await? {
+            match self.scan_unavailable(&d, "a required scan failed").await {
+                Ok(q) => out.push(q),
+                // Moved on meanwhile (another verdict arrived): leave it.
+                Err(e) if e.code == RegistryCode::ConflictRevision => {}
+                Err(e) if e.code == RegistryCode::LifecycleInvalidTransition => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn publish_unscanned(&self, d: &Decision) -> Result<Decision> {
+        let repo = self
+            .store
+            .repository(d.repo_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let mut ob = Outbox::new();
+        let w = self.plan(
+            &Principal::system(),
+            &repo,
+            d,
+            Transition::Allow,
+            None,
+            None,
+            Some(UNSCANNED),
+            None,
+            &mut ob,
+        )?;
+        let enqueued = !ob.jobs.is_empty();
+        let out = self.store.transition(&[w], ob, self.clock.now()).await?;
+        self.changed(enqueued);
+        out.into_iter()
+            .next()
+            .ok_or_else(|| StoreError::NotFound.into())
     }
 
     /// Fails closed every `scanning` decision of `repo` that no required
@@ -524,7 +648,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     continue;
                 };
                 if self.required_for(&a.media_type).is_empty() {
-                    match self.scan_unavailable(d, NO_ADAPTER).await {
+                    let moved_on = if allows_unscanned(repo) {
+                        self.publish_unscanned(d).await
+                    } else {
+                        self.scan_unavailable(d, NO_ADAPTER).await
+                    };
+                    match moved_on {
                         Ok(_) => moved += 1,
                         // Moved on meanwhile (a verdict arrived): leave it.
                         Err(e) if e.code == RegistryCode::ConflictRevision => {}
@@ -553,7 +682,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             None,
             &mut ob,
         )?;
+        let enqueued = !ob.jobs.is_empty();
         let out = self.store.transition(&[w], ob, self.clock.now()).await?;
+        self.changed(enqueued);
         out.into_iter()
             .next()
             .ok_or_else(|| StoreError::NotFound.into())
@@ -623,9 +754,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ),
                 other => other.into(),
             })?;
-        if enqueued {
-            (self.on_enqueue)();
-        }
+        self.changed(enqueued);
         out.into_iter()
             .next()
             .ok_or_else(|| StoreError::NotFound.into())
@@ -763,7 +892,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ));
             }
         };
-        if membership != MembershipOp::None {
+        // A proxy in `upstream` index mode lists observed files minus the
+        // rejected and quarantined ones, so those moves re-render too.
+        let proxy_listing_changed = repo.kind == registry_types::RepoKind::Proxy
+            && matches!(to, DecisionState::Rejected | DecisionState::Quarantined);
+        if membership != MembershipOp::None || proxy_listing_changed {
             // Membership changed: re-render that package's docs and the root
             // (AD-13), in the same transaction.
             ob.job(render_job(repo.id, Some(&d.package)));

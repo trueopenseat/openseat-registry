@@ -14,6 +14,8 @@
 //! One implementation over `object_store`, so the filesystem and S3 share
 //! code (story 1.4 adds the S3 constructor).
 
+pub mod signed;
+
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use object_store::local::LocalFileSystem;

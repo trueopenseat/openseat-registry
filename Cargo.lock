@@ -1620,8 +1620,11 @@ name = "registry-blob"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
+ "hex",
+ "hmac",
  "object_store",
  "openseat-error",
  "openseat-telemetry",
