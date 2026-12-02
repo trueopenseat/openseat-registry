@@ -1,0 +1,239 @@
+//! The job table (AD-32, AD-33; job-lease.yaml).
+
+use super::*;
+use crate::repo::StoreError;
+use registry_types::JobState;
+
+pub async fn enqueue_dedupes_and_raises_priority<S: Store>(s: &S) {
+    enqueue(s, vec![new_job("scan", "scan:a", 50, Dedupe::Forever)], T0).await;
+    enqueue(s, vec![new_job("scan", "scan:a", 80, Dedupe::Forever)], T0).await;
+    let j = s.job_by_key("scan", "scan:a").await.unwrap().unwrap();
+    assert_eq!(j.priority, 50, "priority never falls");
+    enqueue(s, vec![new_job("scan", "scan:a", 0, Dedupe::Forever)], T0).await;
+    let j = s.job_by_key("scan", "scan:a").await.unwrap().unwrap();
+    assert_eq!(j.priority, 0, "a first fetch lifts a queued job");
+    assert_eq!(j.state, JobState::Queued);
+    assert_eq!(s.list_jobs(None, Some("scan"), None, 10).await.unwrap().len(), 1);
+    assert_eq!(s.queue_depth("scan").await.unwrap(), 1);
+
+    // Forever: a done job is never queued again.
+    let leased = s.lease_jobs(&lease_query(&["scan"], &[], 1), T0).await.unwrap();
+    s.complete_job(leased[0].id, leased[0].fencing, "scan:a", None, Outbox::new(), T0)
+        .await
+        .unwrap();
+    enqueue(s, vec![new_job("scan", "scan:a", 0, Dedupe::Forever)], T0).await;
+    assert_eq!(
+        s.job_by_key("scan", "scan:a").await.unwrap().unwrap().state,
+        JobState::Done
+    );
+    assert_eq!(s.queue_depth("scan").await.unwrap(), 0);
+}
+
+pub async fn rearm_kinds_run_again<S: Store>(s: &S) {
+    let render = || new_job("index.render", "render:r:/", 20, Dedupe::Rearm);
+    enqueue(s, vec![render()], T0).await;
+    enqueue(s, vec![render()], T0).await;
+    assert_eq!(s.queue_depth("index.render").await.unwrap(), 1, "coalesced");
+    let q = lease_query(&["index.render"], &[], 5);
+    let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    // Enqueued while running: it runs once more after this run.
+    enqueue(s, vec![render()], T0 + 1).await;
+    s.complete_job(j.id, j.fencing, &j.idempotency_key, None, Outbox::new(), T0 + 2)
+        .await
+        .unwrap();
+    let again = s.job(j.id).await.unwrap().unwrap();
+    assert_eq!(again.state, JobState::Queued);
+    assert!(!again.rearm);
+    let j2 = s.lease_jobs(&q, T0 + 3).await.unwrap().remove(0);
+    assert_eq!(j2.id, j.id);
+    assert_eq!(j2.fencing, j.fencing + 1);
+    s.complete_job(j2.id, j2.fencing, &j2.idempotency_key, None, Outbox::new(), T0 + 4)
+        .await
+        .unwrap();
+    assert_eq!(s.job(j.id).await.unwrap().unwrap().state, JobState::Done);
+    // Enqueued after it finished: queued again.
+    enqueue(s, vec![render()], T0 + 5).await;
+    assert_eq!(s.job(j.id).await.unwrap().unwrap().state, JobState::Queued);
+
+    // Rearm-on-dead: only a dead job comes back.
+    let mut fetch = new_job("proxy.fetch", "fetch:x", 50, Dedupe::RearmOnDead);
+    fetch.max_attempts = 1;
+    enqueue(s, vec![fetch.clone()], T0).await;
+    let f = s
+        .lease_jobs(&lease_query(&["proxy.fetch"], &[], 1), T0)
+        .await
+        .unwrap()
+        .remove(0);
+    let dead = s.fail_job(f.id, f.fencing, "boom", 1000, T0).await.unwrap();
+    assert_eq!(dead.state, JobState::Dead);
+    enqueue(s, vec![fetch], T0 + 10).await;
+    let back = s.job(f.id).await.unwrap().unwrap();
+    assert_eq!(back.state, JobState::Queued);
+    assert_eq!(back.attempts, 0);
+}
+
+pub async fn leases_follow_priority_capabilities_and_fencing<S: Store>(s: &S) {
+    let mut needs_stub = new_job("scan", "scan:caps", 0, Dedupe::Forever);
+    needs_stub.capabilities_required = vec!["adapter:stub".to_owned()];
+    enqueue(
+        s,
+        vec![
+            new_job("scan", "scan:low", 80, Dedupe::Forever),
+            new_job("scan", "scan:mid", 10, Dedupe::Forever),
+            needs_stub,
+            new_job("index.render", "render:x", 0, Dedupe::Rearm),
+        ],
+        T0,
+    )
+    .await;
+    // Without the capability the stub-only job is skipped.
+    let got = s
+        .lease_jobs(&lease_query(&["scan"], &[], 1), T0)
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].idempotency_key, "scan:mid");
+    assert_eq!(got[0].state, JobState::Leased);
+    assert_eq!(got[0].fencing, 1);
+    assert_eq!(got[0].attempts, 1);
+    assert_eq!(got[0].lease_holder.as_deref(), Some("worker-1"));
+    assert_eq!(got[0].lease_expires_at, Some(T0 + 60_000));
+    let got = s
+        .lease_jobs(&lease_query(&["scan"], &["adapter:stub"], 5), T0)
+        .await
+        .unwrap();
+    let keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
+    assert_eq!(keys, ["scan:caps", "scan:low"], "priority order");
+    assert!(
+        s.lease_jobs(&lease_query(&["scan"], &["adapter:stub"], 5), T0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a leased job is not leased again"
+    );
+    assert!(
+        s.lease_jobs(&lease_query(&["nothing"], &[], 5), T0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+pub async fn results_are_fenced_and_idempotent<S: Store>(s: &S) {
+    enqueue(s, vec![new_job("scan", "scan:f", 10, Dedupe::Forever)], T0).await;
+    let q = lease_query(&["scan"], &[], 1);
+    let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    let hb = s.heartbeat_job(j.id, j.fencing, 60_000, T0 + 30_000).await.unwrap();
+    assert_eq!(hb.lease_expires_at, Some(T0 + 90_000));
+    assert_eq!(
+        s.heartbeat_job(j.id, j.fencing + 1, 60_000, T0).await,
+        Err(StoreError::LeaseLost {
+            current_fencing: j.fencing
+        })
+    );
+    assert_eq!(
+        s.complete_job(j.id, j.fencing, "scan:f", None, Outbox::new(), T0 + 90_000)
+            .await,
+        Err(StoreError::LeaseLost {
+            current_fencing: j.fencing
+        }),
+        "an expired lease cannot complete"
+    );
+    assert_eq!(
+        s.complete_job(j.id, j.fencing - 1, "scan:f", None, Outbox::new(), T0)
+            .await,
+        Err(StoreError::LeaseLost {
+            current_fencing: j.fencing
+        })
+    );
+    let mut ob = Outbox::new();
+    ob.event(event("verdict.recorded", j.id));
+    let before = s.last_seq().await.unwrap();
+    assert_eq!(
+        s.complete_job(
+            j.id,
+            j.fencing,
+            "scan:f",
+            Some(serde_json::json!({"verdict": "clean"})),
+            ob,
+            T0 + 1
+        )
+        .await,
+        Ok(Completion::Recorded)
+    );
+    assert_eq!(s.last_seq().await.unwrap(), before + 1);
+    let done = s.job(j.id).await.unwrap().unwrap();
+    assert_eq!(done.state, JobState::Done);
+    assert_eq!(done.result, Some(serde_json::json!({"verdict": "clean"})));
+    assert_eq!(done.finished_at, Some(T0 + 1));
+    assert_eq!(
+        s.complete_job(j.id, 999, "scan:f", None, outbox(vec![event("x.y", 1)]), T0 + 2)
+            .await,
+        Ok(Completion::AlreadyDone),
+        "a retried result changes nothing"
+    );
+    assert_eq!(s.last_seq().await.unwrap(), before + 1);
+    assert_eq!(
+        s.complete_job(
+            registry_types::id::JobId::new(),
+            1,
+            "k",
+            None,
+            Outbox::new(),
+            T0
+        )
+        .await,
+        Err(StoreError::NotFound)
+    );
+}
+
+pub async fn failures_back_off_then_die<S: Store>(s: &S) {
+    let mut job = new_job("scan", "scan:d", 10, Dedupe::Forever);
+    job.max_attempts = 2;
+    job.subject_digest = Some(digest(9));
+    enqueue(s, vec![job], T0).await;
+    let q = lease_query(&["scan"], &[], 1);
+    let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    let failed = s.fail_job(j.id, j.fencing, "adapter error", 5_000, T0).await.unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert_eq!(failed.not_before, T0 + 5_000);
+    assert_eq!(failed.last_error.as_deref(), Some("adapter error"));
+    assert!(s.lease_jobs(&q, T0 + 4_999).await.unwrap().is_empty(), "backs off");
+    let j2 = s.lease_jobs(&q, T0 + 5_000).await.unwrap().remove(0);
+    assert_eq!(j2.attempts, 2);
+    let before = s.last_seq().await.unwrap();
+    let dead = s.fail_job(j2.id, j2.fencing, "adapter error", 5_000, T0 + 6_000).await.unwrap();
+    assert_eq!(dead.state, JobState::Dead);
+    let events = s.events_after(before, 10, None, None).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "job.dead");
+    assert_eq!(events[0].digest, Some(digest(9)));
+    assert_eq!(events[0].payload["attempts"], 2);
+    assert!(s.lease_jobs(&q, T0 + 99_999).await.unwrap().is_empty());
+}
+
+pub async fn the_reaper_fails_expired_leases<S: Store>(s: &S) {
+    let mut job = new_job("scan", "scan:r", 10, Dedupe::Forever);
+    job.max_attempts = 2;
+    enqueue(s, vec![job], T0).await;
+    let q = lease_query(&["scan"], &[], 1);
+    let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    let backoff = |attempts: i64, _| attempts * 1_000;
+    assert!(s.reap_expired(T0 + 59_999, &backoff).await.unwrap().is_empty());
+    let reaped = s.reap_expired(T0 + 60_000, &backoff).await.unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].state, JobState::Failed);
+    assert_eq!(reaped[0].not_before, T0 + 61_000);
+    assert_eq!(
+        s.complete_job(j.id, j.fencing, "scan:r", None, Outbox::new(), T0 + 60_001)
+            .await,
+        Err(StoreError::LeaseLost {
+            current_fencing: j.fencing
+        }),
+        "the old holder lost the job"
+    );
+    let j2 = s.lease_jobs(&q, T0 + 61_000).await.unwrap().remove(0);
+    assert_eq!(j2.fencing, j.fencing + 1);
+    let reaped = s.reap_expired(T0 + 200_000, &backoff).await.unwrap();
+    assert_eq!(reaped[0].state, JobState::Dead);
+}

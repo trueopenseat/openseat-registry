@@ -1,0 +1,241 @@
+//! OpenTelemetry set-up, metric names and logging (spine AD-21).
+//!
+//! [`init`] is called once by the server. Without an OTLP endpoint nothing
+//! is exported and the instruments are no-ops; with one, metrics are pushed
+//! over OTLP/HTTP. Logs are `tracing` lines (JSON by default) on stdout.
+//! Tokens never reach a log: callers log [`redact_token`] only.
+
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Gauge, Histogram, Meter, MeterProvider as _};
+use opentelemetry_otlp::{MetricExporter, WithExportConfig};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use std::fmt;
+use std::time::Duration;
+
+/// Metric names (spine AD-21; E01 owns these four).
+pub mod names {
+    pub const FIRST_FETCH_DURATION: &str = "registry.first_fetch.duration";
+    pub const INDEX_SERVE_DURATION: &str = "registry.index.serve.duration";
+    pub const JOBS_QUEUE_DEPTH: &str = "registry.jobs.queue_depth";
+    pub const JOBS_LEASE_AGE: &str = "registry.jobs.lease_age";
+
+    pub const ALL: &[&str] = &[
+        FIRST_FETCH_DURATION,
+        INDEX_SERVE_DURATION,
+        JOBS_QUEUE_DEPTH,
+        JOBS_LEASE_AGE,
+    ];
+}
+
+/// Attribute names.
+pub mod attr {
+    pub const REPO_TYPE: &str = "repo_type";
+    pub const OUTCOME: &str = "outcome";
+    pub const KIND: &str = "kind";
+    pub const STATUS: &str = "status";
+}
+
+const SECONDS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+/// The instruments, created once on a meter.
+#[derive(Clone, Debug)]
+pub struct Metrics {
+    pub first_fetch_duration: Histogram<f64>,
+    pub index_serve_duration: Histogram<f64>,
+    pub jobs_queue_depth: Gauge<i64>,
+    pub jobs_lease_age: Histogram<f64>,
+}
+
+impl Metrics {
+    pub fn new(meter: &Meter) -> Self {
+        let seconds = |name: &'static str, description: &'static str| {
+            meter
+                .f64_histogram(name)
+                .with_unit("s")
+                .with_description(description)
+                .with_boundaries(SECONDS.to_vec())
+                .build()
+        };
+        Metrics {
+            first_fetch_duration: seconds(
+                names::FIRST_FETCH_DURATION,
+                "Time from a first request for an undecided proxied file to its outcome.",
+            ),
+            index_serve_duration: seconds(
+                names::INDEX_SERVE_DURATION,
+                "Time to serve a pre-rendered index document.",
+            ),
+            jobs_queue_depth: meter
+                .i64_gauge(names::JOBS_QUEUE_DEPTH)
+                .with_description("Jobs waiting to be leased, by kind.")
+                .build(),
+            jobs_lease_age: seconds(
+                names::JOBS_LEASE_AGE,
+                "Age of a lease when its job finished.",
+            ),
+        }
+    }
+
+    /// Instruments on the global meter provider.
+    pub fn global() -> Self {
+        Self::new(&opentelemetry::global::meter(SCOPE))
+    }
+
+    /// One served index document.
+    pub fn index_served(&self, duration: Duration, repo_type: &str, status: u16) {
+        self.index_serve_duration.record(
+            duration.as_secs_f64(),
+            &[
+                KeyValue::new(attr::REPO_TYPE, repo_type.to_owned()),
+                KeyValue::new(attr::STATUS, i64::from(status)),
+            ],
+        );
+    }
+
+    /// One finished lease.
+    pub fn lease_finished(&self, age: Duration, kind: &str) {
+        self.jobs_lease_age.record(
+            age.as_secs_f64(),
+            &[KeyValue::new(attr::KIND, kind.to_owned())],
+        );
+    }
+
+    pub fn queue_depth(&self, kind: &str, depth: i64) {
+        self.jobs_queue_depth
+            .record(depth, &[KeyValue::new(attr::KIND, kind.to_owned())]);
+    }
+}
+
+/// The instrumentation scope name.
+pub const SCOPE: &str = "openseat-registry";
+
+/// How to set up telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct TelemetryConfig {
+    /// OTLP/HTTP endpoint; no export when `None`.
+    pub otlp_endpoint: Option<String>,
+    pub service_name: String,
+    /// JSON lines (default) or human text.
+    pub json_logs: bool,
+}
+
+/// Why set-up failed.
+#[derive(Debug)]
+pub struct SetupError(pub String);
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "telemetry set-up failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+/// Live telemetry; shut down before the process ends.
+pub struct Telemetry {
+    provider: Option<SdkMeterProvider>,
+    pub metrics: Metrics,
+}
+
+impl Telemetry {
+    pub fn shutdown(&self) {
+        if let Some(p) = &self.provider {
+            let _ = p.shutdown();
+        }
+    }
+}
+
+/// Sets up logging and, with an endpoint, metric export; installs the
+/// meter provider globally. Logging set-up is skipped if a subscriber is
+/// already installed (tests).
+pub fn init(config: &TelemetryConfig) -> Result<Telemetry, SetupError> {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("OPENSEAT_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
+    let _ = if config.json_logs {
+        builder.json().try_init()
+    } else {
+        builder.try_init()
+    };
+    let provider = match &config.otlp_endpoint {
+        None => None,
+        Some(endpoint) => {
+            let exporter = MetricExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint.clone())
+                .build()
+                .map_err(|e| SetupError(e.to_string()))?;
+            let reader = PeriodicReader::builder(exporter)
+                .with_interval(Duration::from_secs(10))
+                .build();
+            let resource = opentelemetry_sdk::Resource::builder()
+                .with_service_name(config.service_name.clone())
+                .build();
+            let provider = SdkMeterProvider::builder()
+                .with_reader(reader)
+                .with_resource(resource)
+                .build();
+            opentelemetry::global::set_meter_provider(provider.clone());
+            Some(provider)
+        }
+    };
+    let metrics = match &provider {
+        Some(p) => Metrics::new(&p.meter(SCOPE)),
+        None => Metrics::global(),
+    };
+    Ok(Telemetry { provider, metrics })
+}
+
+/// A token as logs may show it: its prefix and last four characters.
+pub fn redact_token(token: &str) -> String {
+    let prefix = token.split_once('_').map_or("", |(p, _)| p);
+    let tail: String = token
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if prefix.is_empty() {
+        format!("…{tail}")
+    } else {
+        format!("{prefix}_…{tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+
+    #[test]
+    fn index_serve_duration_is_exported() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = Metrics::new(&provider.meter(SCOPE));
+        metrics.index_served(Duration::from_millis(3), "stub", 200);
+        provider.force_flush().unwrap();
+        let names: Vec<String> = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .map(|m| m.name().to_owned())
+            .collect();
+        assert!(names.contains(&names::INDEX_SERVE_DURATION.to_owned()), "{names:?}");
+    }
+
+    #[test]
+    fn tokens_show_prefix_and_last_four() {
+        assert_eq!(redact_token("osr_abcdefgh1234"), "osr_…1234");
+        assert_eq!(redact_token("xyz9"), "…xyz9");
+    }
+}

@@ -1,0 +1,558 @@
+//! Create, read, update; ordering and atomicity of the outbox.
+
+use super::*;
+use crate::repo::StoreError;
+use registry_types::id::{MembershipId, RowId, VerdictId};
+
+const SCHEMA_TOML: &str = include_str!("../../schema.toml");
+
+/// Both backends hold exactly the logical schema of `schema.toml` (AD-27).
+pub async fn schema_matches_schema_toml<S: Store>(s: &S) {
+    let table: toml::Table = toml::from_str(SCHEMA_TOML).expect("schema.toml parses");
+    let mut want = Vec::new();
+    for (t, cols) in table["tables"].as_table().expect("[tables]") {
+        for (c, kind) in cols.as_table().expect("columns") {
+            let kind = kind.as_str().expect("kind");
+            want.push(ColumnInfo {
+                table: t.clone(),
+                column: c.clone(),
+                kind: kind.trim_end_matches('?').to_owned(),
+                nullable: kind.ends_with('?'),
+            });
+        }
+    }
+    want.sort();
+    let got = s.describe_schema().await.unwrap();
+    assert_eq!(got, want, "live schema differs from schema.toml");
+}
+
+/// Migrations are forward-only, embedded and recorded with
+/// `min_compatible` (AD-27).
+pub async fn migrations_are_recorded<S: Store>(s: &S) {
+    let applied = s.applied_migrations().await.unwrap();
+    assert!(!applied.is_empty());
+    let numbers: Vec<i64> = applied.iter().map(|m| m.number).collect();
+    let expected: Vec<i64> = (1..=s.schema_version()).collect();
+    assert_eq!(numbers, expected);
+    for m in &applied {
+        assert!(m.min_compatible >= 1 && m.min_compatible <= m.number);
+        assert!(m.applied_at > 0);
+    }
+}
+
+pub async fn organisations<S: Store>(s: &S) {
+    let o = org("default");
+    let mut ob = Outbox::new();
+    ob.event(event("organisation.created", o.id).org(o.id));
+    let seqs = s.insert_org(&o, ob, T0).await.unwrap();
+    assert_eq!(seqs.len(), 1);
+    assert_eq!(s.org(o.id).await.unwrap().as_ref(), Some(&o));
+    assert_eq!(s.org_by_name("default").await.unwrap().as_ref(), Some(&o));
+    assert_eq!(s.org_by_name("nope").await.unwrap(), None);
+    assert_eq!(
+        s.insert_org(&org("default"), Outbox::new(), T0).await,
+        Err(StoreError::NameTaken)
+    );
+    for n in ["b-org", "a-org", "c-org"] {
+        s.insert_org(&org(n), Outbox::new(), T0).await.unwrap();
+    }
+    let page: Vec<String> = s
+        .list_orgs(None, 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.name)
+        .collect();
+    assert_eq!(page, ["a-org", "b-org"]);
+    let next: Vec<String> = s
+        .list_orgs(Some("b-org"), 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.name)
+        .collect();
+    assert_eq!(next, ["c-org", "default"]);
+
+    let mut changed = o.clone();
+    changed.display_name = Some("Default".to_owned());
+    let stored = s.update_org(&changed, Outbox::new(), T0 + 1).await.unwrap();
+    assert_eq!(stored.revision, 2);
+    assert_eq!(stored.updated_at, T0 + 1);
+    assert_eq!(stored.display_name.as_deref(), Some("Default"));
+    assert_eq!(
+        s.update_org(&changed, Outbox::new(), T0 + 2).await,
+        Err(StoreError::Conflict),
+        "a stale revision is refused"
+    );
+    let mut ghost = org("ghost");
+    ghost.revision = 1;
+    assert_eq!(
+        s.update_org(&ghost, Outbox::new(), T0).await,
+        Err(StoreError::NotFound)
+    );
+}
+
+pub async fn repositories<S: Store>(s: &S) {
+    let o = org("acme");
+    s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+    let r = repo(&o, "stubs");
+    let mut ob = Outbox::new();
+    ob.event(event("repository.created", r.id).repo(o.id, r.id));
+    s.insert_repository(&r, ob, T0).await.unwrap();
+    assert_eq!(s.repository(r.id).await.unwrap().as_ref(), Some(&r));
+    assert_eq!(
+        s.repository_by_name(o.id, "stubs").await.unwrap().as_ref(),
+        Some(&r)
+    );
+    assert_eq!(
+        s.insert_repository(&repo(&o, "stubs"), Outbox::new(), T0).await,
+        Err(StoreError::NameTaken)
+    );
+    let other = org("other");
+    s.insert_org(&other, Outbox::new(), T0).await.unwrap();
+    s.insert_repository(&repo(&other, "stubs"), Outbox::new(), T0)
+        .await
+        .expect("names are unique per organisation");
+    assert_eq!(
+        s.insert_repository(&repo(&org("missing"), "x"), Outbox::new(), T0)
+            .await,
+        Err(StoreError::InUse),
+        "a repository needs its organisation"
+    );
+    s.insert_repository(&repo(&o, "alpha"), Outbox::new(), T0)
+        .await
+        .unwrap();
+    let names: Vec<String> = s
+        .list_repositories(o.id, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["alpha", "stubs"]);
+
+    let mut changed = r.clone();
+    changed.visibility = Visibility::Private;
+    changed.config = serde_json::json!({"allowlist": ["a*"]});
+    let stored = s
+        .update_repository(&changed, Outbox::new(), T0 + 5)
+        .await
+        .unwrap();
+    assert_eq!(stored.revision, 2);
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert_eq!(stored.config["allowlist"][0], "a*");
+    assert_eq!(
+        s.update_repository(&changed, Outbox::new(), T0 + 6).await,
+        Err(StoreError::Conflict)
+    );
+}
+
+pub async fn staging_and_file_claims<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "one").await;
+    let (_, r2) = org_and_repo(s, "two").await;
+    let w = stage_write(&r, "pkg", "1.0", digest(1));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("first stage creates");
+    };
+    assert_eq!(d.state, DecisionState::Staged);
+    assert!(d.current);
+    assert_eq!(s.decision(d.id).await.unwrap().as_ref(), Some(&d));
+    assert_eq!(
+        s.artifact(w.artifact.id).await.unwrap().as_ref(),
+        Some(&w.artifact)
+    );
+    assert_eq!(s.blob(digest(1)).await.unwrap().unwrap().size, 10);
+
+    // The same artifact again: the existing decision, nothing new.
+    let mut again = stage_write(&r, "pkg", "1.0", digest(1));
+    again.artifact.id = w.artifact.id;
+    again.decision.artifact_id = w.artifact.id;
+    assert_eq!(
+        s.stage(&again, Outbox::new(), T0).await.unwrap(),
+        StageOutcome::Existing(d.clone())
+    );
+    // A fresh artifact id for a stored artifact is a conflict to re-read.
+    let fresh = stage_write(&r, "pkg", "1.0", digest(1));
+    assert_eq!(
+        s.stage(&fresh, Outbox::new(), T0).await,
+        Err(StoreError::Conflict)
+    );
+
+    // Another digest for the same file is refused while the claim holds.
+    let other = stage_write(&r, "pkg", "1.0", digest(2));
+    match s.stage(&other, Outbox::new(), T0).await.unwrap() {
+        StageOutcome::Claimed { holder, digest: held } => {
+            assert_eq!(holder.id, d.id);
+            assert_eq!(held, digest(1));
+        }
+        o => panic!("expected a claim, got {o:?}"),
+    }
+    assert_eq!(s.artifact(other.artifact.id).await.unwrap(), None);
+
+    // The same bytes in another repository: one blob, one artifact, a new
+    // decision.
+    let mut elsewhere = stage_write(&r2, "pkg", "1.0", digest(1));
+    elsewhere.artifact.id = w.artifact.id;
+    elsewhere.decision.artifact_id = w.artifact.id;
+    assert!(matches!(
+        s.stage(&elsewhere, Outbox::new(), T0).await.unwrap(),
+        StageOutcome::Created(_)
+    ));
+
+    // Only a rejected decision releases the claim.
+    s.transition(
+        &[step(&d, DecisionState::Staged, DecisionState::Rejected, MembershipOp::None)],
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        s.stage(&other, Outbox::new(), T0).await.unwrap(),
+        StageOutcome::Created(_)
+    ));
+    let listed = s
+        .list_decisions(r.id, Some("pkg"), None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    let staged = s
+        .list_decisions(r.id, None, Some(DecisionState::Staged), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].artifact_id, other.artifact.id);
+}
+
+pub async fn transitions_and_membership<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "hosted").await;
+    let d = publish(s, &r, "pkg", "1.0", digest(3)).await;
+    assert_eq!(d.state, DecisionState::Published);
+    assert_eq!(d.revision, 3);
+    let file = s
+        .open_member_file(r.id, "pkg", "1.0", "pkg-1.0.tar.gz")
+        .await
+        .unwrap()
+        .expect("published opens membership");
+    assert_eq!(file.digest, digest(3));
+    assert!(!file.membership.yanked);
+    let head = s.repository(r.id).await.unwrap().unwrap().head_seq;
+    assert_eq!(head, file.membership.added_seq);
+    assert_eq!(head, s.last_seq().await.unwrap());
+
+    // Yank: close and reopen with the flag, in one seq block.
+    let mut ob = Outbox::new();
+    ob.event(event("decision.yanked", d.id));
+    let close = ob.event(event("membership.removed", d.id));
+    let open = ob.event(event("membership.added", d.id));
+    let yanked = s
+        .transition(
+            &[TransitionWrite {
+                decision_id: d.id,
+                from: DecisionState::Published,
+                to: DecisionState::Yanked,
+                reason: None,
+                expected_revision: Some(d.revision),
+                membership: MembershipOp::Reopen {
+                    close_event: close,
+                    id: MembershipId::new(),
+                    open_event: open,
+                    yanked: true,
+                },
+            }],
+            ob,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(yanked[0].state, DecisionState::Yanked);
+    let rows = s.memberships_of_decision(d.id).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].removed_seq, Some(rows[1].added_seq - 1));
+    assert!(rows[1].yanked && rows[1].removed_seq.is_none());
+    let files = s.open_member_files(r.id, "pkg").await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].membership.yanked);
+
+    // A stale revision, or a transition from the wrong state, changes
+    // nothing.
+    let stale = TransitionWrite {
+        decision_id: d.id,
+        from: DecisionState::Yanked,
+        to: DecisionState::Published,
+        reason: None,
+        expected_revision: Some(d.revision),
+        membership: MembershipOp::None,
+    };
+    assert_eq!(
+        s.transition(&[stale], outbox(vec![event("decision.unyanked", d.id)]), T0)
+            .await,
+        Err(StoreError::Conflict)
+    );
+
+    // Quarantine closes the membership; nothing is open any more.
+    let mut ob = Outbox::new();
+    ob.event(event("decision.quarantined", d.id));
+    let close = ob.event(event("membership.removed", d.id));
+    s.transition(
+        &[TransitionWrite {
+            decision_id: d.id,
+            from: DecisionState::Yanked,
+            to: DecisionState::Quarantined,
+            reason: Some("lifecycle.scanner_unavailable".to_owned()),
+            expected_revision: None,
+            membership: MembershipOp::Close { event: close },
+        }],
+        ob,
+        T0 + 2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.open_member_file(r.id, "pkg", "1.0", "pkg-1.0.tar.gz")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(s.open_packages(r.id, None, 10).await.unwrap().is_empty());
+    let q = s.decision(d.id).await.unwrap().unwrap();
+    assert_eq!(q.reason.as_deref(), Some("lifecycle.scanner_unavailable"));
+
+    let _ = publish(s, &r, "b", "1", digest(4)).await;
+    let _ = publish(s, &r, "b", "2", digest(5)).await;
+    let _ = publish(s, &r, "a", "1", digest(6)).await;
+    assert_eq!(
+        s.open_packages(r.id, None, 10).await.unwrap(),
+        [("a".to_owned(), 1), ("b".to_owned(), 2)]
+    );
+    assert_eq!(
+        s.open_packages(r.id, Some("a"), 10).await.unwrap(),
+        [("b".to_owned(), 2)]
+    );
+}
+
+pub async fn verdicts<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "scanned").await;
+    let w = stage_write(&r, "pkg", "1.0", digest(7));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!()
+    };
+    s.transition(
+        &[step(&d, DecisionState::Staged, DecisionState::Scanning, MembershipOp::None)],
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    let scanning = s.scanning_for_digest(digest(7)).await.unwrap();
+    assert_eq!(scanning.len(), 1);
+    assert_eq!(scanning[0].0.id, d.id);
+    assert_eq!(scanning[0].1, w.artifact);
+    let v = Verdict {
+        id: VerdictId::new(),
+        created_at: T0,
+        digest: digest(7),
+        adapter: "stub".to_owned(),
+        adapter_version: "1".to_owned(),
+        db_epoch: "0".to_owned(),
+        status: "completed".to_owned(),
+        verdict: "clean".to_owned(),
+        job_id: None,
+        envelope: serde_json::json!({"verdict": "clean"}),
+    };
+    let mut ob = Outbox::new();
+    ob.event(event("verdict.recorded", v.id));
+    ob.event(event("decision.published", d.id));
+    let e = ob.event(event("membership.added", d.id));
+    let out = s
+        .record_verdict(
+            &v,
+            &[step(
+                &d,
+                DecisionState::Scanning,
+                DecisionState::Published,
+                MembershipOp::Open {
+                    id: MembershipId::new(),
+                    event: e,
+                    yanked: false,
+                },
+            )],
+            ob,
+            T0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out[0].state, DecisionState::Published);
+    assert_eq!(s.verdicts_for_digest(digest(7)).await.unwrap(), [v.clone()]);
+    assert_eq!(s.verdict(v.id).await.unwrap(), Some(v.clone()));
+    assert!(s.scanning_for_digest(digest(7)).await.unwrap().is_empty());
+    let mut dup = v.clone();
+    dup.id = VerdictId::new();
+    assert_eq!(
+        s.record_verdict(&dup, &[], Outbox::new(), T0).await,
+        Err(StoreError::Conflict),
+        "one verdict per digest, adapter, version and db epoch"
+    );
+}
+
+pub async fn events_are_ordered_and_filtered<S: Store>(s: &S) {
+    let (o, r) = org_and_repo(s, "evented").await;
+    let before = s.last_seq().await.unwrap();
+    let mut ob = Outbox::new();
+    for t in ["a.one", "a.two", "a.three"] {
+        ob.event(event(t, r.id).repo(o.id, r.id));
+    }
+    let seqs = s.write_outbox(ob, T0 + 100).await.unwrap();
+    assert_eq!(seqs, [before + 1, before + 2, before + 3]);
+    // A caller whose clock is behind still writes a later `at`.
+    let late = s
+        .write_outbox(outbox(vec![event("b.one", "x")]), T0 + 50)
+        .await
+        .unwrap();
+    assert_eq!(late, [before + 4]);
+    let all = s.events_after(before, 100, None, None).await.unwrap();
+    assert_eq!(all.len(), 4);
+    for pair in all.windows(2) {
+        assert_eq!(pair[1].seq, pair[0].seq + 1, "seqs are gap-free");
+        assert!(pair[1].at >= pair[0].at, "at never moves back");
+    }
+    assert_eq!(all[3].at, T0 + 100);
+    assert_eq!(all[0].principal, Principal::system());
+    assert_eq!(all[0].repo_id, Some(r.id));
+    assert_eq!(
+        s.events_after(before, 100, Some(r.id), None)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    let two = s
+        .events_after(before, 100, None, Some("a.two"))
+        .await
+        .unwrap();
+    assert_eq!(two.len(), 1);
+    assert_eq!(two[0].seq, before + 2);
+    assert_eq!(s.events_after(before, 2, None, None).await.unwrap().len(), 2);
+    assert_eq!(s.last_seq().await.unwrap(), before + 4);
+}
+
+/// A change that fails writes none of its events or jobs (AD-25).
+pub async fn a_failed_change_writes_no_event_or_job<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "atomic").await;
+    let w = stage_write(&r, "pkg", "1.0", digest(8));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!()
+    };
+    let before = s.last_seq().await.unwrap();
+    let ob = Outbox {
+        events: vec![event("decision.published", d.id)],
+        jobs: vec![new_job("index.render", "render:x", 20, Dedupe::Rearm)],
+    };
+    // Off the stored state: staged, not scanning.
+    let r = s
+        .transition(
+            &[step(&d, DecisionState::Scanning, DecisionState::Published, MembershipOp::None)],
+            ob,
+            T0,
+        )
+        .await;
+    assert_eq!(r, Err(StoreError::Conflict));
+    assert_eq!(s.last_seq().await.unwrap(), before);
+    assert_eq!(s.job_by_key("index.render", "render:x").await.unwrap(), None);
+    assert_eq!(
+        s.decision(d.id).await.unwrap().unwrap().state,
+        DecisionState::Staged
+    );
+}
+
+pub async fn index_docs<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "indexed").await;
+    let doc = |seq: i64, d: Digest| IndexDoc {
+        id: RowId::new(),
+        repo_id: r.id,
+        doc_key: "simple/pkg/".to_owned(),
+        variant: "json".to_owned(),
+        digest: d,
+        media_type: "application/json".to_owned(),
+        rendered_seq: seq,
+        script_digest: None,
+        updated_at: T0,
+    };
+    let blob = |d: Digest| Blob {
+        digest: d,
+        size: 2,
+        created_at: T0,
+    };
+    s.put_index_doc(&doc(5, digest(10)), &blob(digest(10)))
+        .await
+        .unwrap();
+    s.put_index_doc(&doc(7, digest(11)), &blob(digest(11)))
+        .await
+        .unwrap();
+    s.put_index_doc(&doc(6, digest(12)), &blob(digest(12)))
+        .await
+        .unwrap();
+    let stored = s
+        .index_doc(r.id, "simple/pkg/", "json")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.digest, digest(11), "an older render never wins");
+    assert_eq!(stored.rendered_seq, 7);
+    assert_eq!(s.list_index_docs(r.id).await.unwrap().len(), 1);
+    s.delete_index_doc(r.id, "simple/pkg/", "json").await.unwrap();
+    assert_eq!(s.index_doc(r.id, "simple/pkg/", "json").await.unwrap(), None);
+}
+
+pub async fn bootstrap_admin<S: Store>(s: &S) {
+    assert_eq!(s.bootstrap_admin_count().await.unwrap(), 0);
+    let a = BootstrapAdmin {
+        id: RowId::new(),
+        created_at: T0,
+        token_hash: "ab".repeat(32),
+        hint: "osr_…wxyz".to_owned(),
+    };
+    s.insert_bootstrap_admin(&a).await.unwrap();
+    s.insert_bootstrap_admin(&a).await.unwrap();
+    assert_eq!(s.bootstrap_admin_count().await.unwrap(), 1);
+    assert_eq!(
+        s.bootstrap_admin_by_hash(&a.token_hash).await.unwrap(),
+        Some(a)
+    );
+    assert_eq!(s.bootstrap_admin_by_hash("00").await.unwrap(), None);
+}
+
+/// Hub lease semantics (AD-20).
+pub async fn leases<S: Store>(s: &S) {
+    let a = s
+        .acquire_lease("scheduler", "a", 15_000, T0)
+        .await
+        .unwrap()
+        .expect("free lease");
+    assert_eq!(a.fencing, 1);
+    let renewed = s
+        .acquire_lease("scheduler", "a", 15_000, T0 + 5_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renewed.fencing, 1, "renewal keeps the fencing number");
+    assert_eq!(
+        s.acquire_lease("scheduler", "b", 15_000, T0 + 6_000)
+            .await
+            .unwrap(),
+        None
+    );
+    let b = s
+        .acquire_lease("scheduler", "b", 15_000, T0 + 20_001)
+        .await
+        .unwrap()
+        .expect("expired lease passes");
+    assert_eq!(b.fencing, 2);
+    s.release_lease("scheduler", "b", T0 + 20_002).await.unwrap();
+    let a2 = s
+        .acquire_lease("scheduler", "a", 15_000, T0 + 20_003)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a2.fencing, 3);
+}

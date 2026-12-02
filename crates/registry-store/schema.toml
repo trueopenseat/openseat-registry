@@ -1,0 +1,165 @@
+# The logical schema every backend must hold after its migrations (AD-27).
+# `text` / `int`; a trailing `?` marks a nullable column. The store
+# conformance suite compares each backend's live schema with this file.
+# Add a table or column here in the same change as its migration pair.
+
+[tables.schema_migrations]
+number = "int"
+applied_at = "int"
+min_compatible = "int"
+
+[tables.leases]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+name = "text"
+holder = "text"
+fencing = "int"
+expires_at = "int"
+
+[tables.event_seq]
+id = "int"
+value = "int"
+last_at = "int"
+
+[tables.events]
+seq = "int"
+id = "text"
+type = "text"
+at = "int"
+principal_kind = "text"
+principal_id = "text?"
+org_id = "text?"
+repo_id = "text?"
+subject_kind = "text"
+subject_id = "text"
+digest = "text?"
+package = "text?"
+reason = "text?"
+payload = "text"
+
+[tables.organisations]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+name = "text"
+display_name = "text?"
+state = "text"
+
+[tables.repositories]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+org_id = "text"
+name = "text"
+kind = "text"
+repo_type = "text"
+visibility = "text"
+state = "text"
+config = "text"
+head_seq = "int"
+observed_from = "text?"
+
+[tables.blobs]
+digest = "text"
+size = "int"
+created_at = "int"
+
+[tables.artifacts]
+id = "text"
+created_at = "int"
+digest = "text"
+repo_type = "text"
+package = "text"
+version = "text"
+filename = "text"
+media_type = "text"
+size = "int"
+purl = "text"
+facts = "text"
+script_digest = "text?"
+
+[tables.decisions]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+repo_id = "text"
+artifact_id = "text"
+policy_revision = "text"
+current = "int"
+state = "text"
+reason = "text?"
+flagged = "int"
+package = "text"
+version = "text"
+filename = "text"
+
+[tables.verdicts]
+id = "text"
+created_at = "int"
+digest = "text"
+adapter = "text"
+adapter_version = "text"
+db_epoch = "text"
+status = "text"
+verdict = "text"
+job_id = "text?"
+envelope = "text"
+
+[tables.membership]
+id = "text"
+repo_id = "text"
+artifact_id = "text"
+decision_id = "text"
+package = "text"
+version = "text"
+filename = "text"
+yanked = "int"
+added_seq = "int"
+removed_seq = "int?"
+
+[tables.index_docs]
+id = "text"
+repo_id = "text"
+doc_key = "text"
+variant = "text"
+digest = "text"
+media_type = "text"
+rendered_seq = "int"
+script_digest = "text?"
+updated_at = "int"
+
+[tables.jobs]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+kind = "text"
+idempotency_key = "text"
+priority = "int"
+state = "text"
+attempts = "int"
+max_attempts = "int"
+not_before = "int"
+capabilities_required = "text"
+payload = "text"
+repo_id = "text?"
+subject_digest = "text?"
+fencing = "int"
+lease_holder = "text?"
+lease_expires_at = "int?"
+timeout_ms = "int"
+rearm = "int"
+result = "text?"
+last_error = "text?"
+finished_at = "int?"
+
+[tables.bootstrap_admin]
+id = "text"
+created_at = "int"
+token_hash = "text"
+hint = "text"

@@ -1,0 +1,522 @@
+//! The SQL implementation of the store, for SQLite and Postgres.
+//!
+//! One body of portable SQL (spine AD-3: `INSERT … ON CONFLICT …
+//! RETURNING`, JSON as text, partial indexes) runs on both backends through
+//! sqlx's `Any` driver, with `$N` placeholders that both accept. The few
+//! dialect differences stay here: `max` versus `GREATEST` in the event
+//! counter, `FOR UPDATE SKIP LOCKED` in the job claim, the advisory lock that
+//! serialises migrations on Postgres, and schema introspection.
+//!
+//! SQLite keeps the Hub's shape: one writer connection (every write waits
+//! its turn here, never `SQLITE_BUSY`), a read-only pool, WAL, and a lock
+//! file that keeps a second process off the database.
+
+mod jobs;
+mod lifecycle;
+mod meta;
+mod orgs;
+mod rows;
+
+use crate::model::{AppliedMigration, NewEvent, Outbox};
+use crate::repo::{StoreError, StoreResult};
+use registry_types::Millis;
+use registry_types::id::EventId;
+use sqlx::any::{AnyPoolOptions, AnyRow};
+use sqlx::{Any, AnyPool, Executor, Row, Transaction};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The migrations of one backend, in order: (number, SQL). Forward-only:
+/// a file is never changed after a release contains it. Each file starts
+/// with `-- min_compatible: N`.
+const SQLITE_MIGRATIONS: &[(i64, &str)] =
+    &[(1, include_str!("../../migrations/sqlite/0001_core.sql"))];
+const POSTGRES_MIGRATIONS: &[(i64, &str)] =
+    &[(1, include_str!("../../migrations/postgres/0001_core.sql"))];
+
+/// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
+const MIGRATION_LOCK: i64 = 0x6f73_7272_6d69_6772;
+
+/// Which database a store runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+impl Backend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Backend::Sqlite => "sqlite",
+            Backend::Postgres => "postgres",
+        }
+    }
+
+    fn migrations(self) -> &'static [(i64, &'static str)] {
+        match self {
+            Backend::Sqlite => SQLITE_MIGRATIONS,
+            Backend::Postgres => POSTGRES_MIGRATIONS,
+        }
+    }
+}
+
+/// Where the store lives.
+#[derive(Clone, Debug)]
+pub enum StoreTarget {
+    /// One SQLite file, used by this process alone.
+    Sqlite { path: PathBuf, readers: u32 },
+    /// A Postgres database (URL with credentials; never logged).
+    Postgres { url: String, max_connections: u32 },
+}
+
+/// A store over SQLite or Postgres.
+#[derive(Clone)]
+pub struct SqlStore {
+    pub(crate) backend: Backend,
+    pub(crate) writer: AnyPool,
+    pub(crate) readers: AnyPool,
+    _process_lock: Option<Arc<File>>,
+}
+
+impl std::fmt::Debug for SqlStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlStore")
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqlStore {
+    /// Opens the store, creating a SQLite file if absent, and applies
+    /// pending migrations. Fails with [`StoreError::SchemaTooNew`] if the
+    /// database holds a migration this binary cannot run on, and with
+    /// [`StoreError::Unavailable`] if another process has the SQLite file.
+    pub async fn open(target: &StoreTarget, now: Millis) -> StoreResult<SqlStore> {
+        sqlx::any::install_default_drivers();
+        match target {
+            StoreTarget::Sqlite { path, readers } => Self::open_sqlite(path, *readers, now).await,
+            StoreTarget::Postgres {
+                url,
+                max_connections,
+            } => Self::open_postgres(url, *max_connections, now).await,
+        }
+    }
+
+    async fn open_sqlite(path: &Path, readers: u32, now: Millis) -> StoreResult<SqlStore> {
+        let process_lock = lock_for_this_process(path)?;
+        let url = format!("sqlite://{}", encode_path(path));
+        let writer = AnyPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    conn.execute(
+                        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
+                         PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect(&format!("{url}?mode=rwc"))
+            .await
+            .map_err(map_error)?;
+        migrate(&writer, Backend::Sqlite, now).await?;
+        let readers = AnyPoolOptions::new()
+            .max_connections(readers.max(1))
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    conn.execute("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&format!("{url}?mode=ro"))
+            .await
+            .map_err(map_error)?;
+        Ok(SqlStore {
+            backend: Backend::Sqlite,
+            writer,
+            readers,
+            _process_lock: Some(Arc::new(process_lock)),
+        })
+    }
+
+    async fn open_postgres(url: &str, max: u32, now: Millis) -> StoreResult<SqlStore> {
+        let pool = AnyPoolOptions::new()
+            .max_connections(max.max(2))
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(url)
+            .await
+            .map_err(|e| StoreError::Unavailable(redact_url_error(&e.to_string(), url)))?;
+        migrate(&pool, Backend::Postgres, now).await?;
+        Ok(SqlStore {
+            backend: Backend::Postgres,
+            writer: pool.clone(),
+            readers: pool,
+            _process_lock: None,
+        })
+    }
+
+    pub fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    /// The newest migration this binary knows.
+    pub fn newest_migration(backend: Backend) -> i64 {
+        let m = backend.migrations();
+        m[m.len() - 1].0
+    }
+
+    /// Closes the connections. Outstanding clones stop working.
+    pub async fn close(&self) {
+        self.writer.close().await;
+        self.readers.close().await;
+    }
+
+    /// For tests of the migration rules: records a migration as applied
+    /// without running it.
+    #[doc(hidden)]
+    pub async fn record_fake_migration(
+        &self,
+        number: i64,
+        min_compatible: i64,
+        now: Millis,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO schema_migrations (number, applied_at, min_compatible) VALUES ($1, $2, $3)",
+        )
+        .bind(number)
+        .bind(now)
+        .bind(min_compatible)
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn begin(&self) -> StoreResult<Transaction<'static, Any>> {
+        self.writer.begin().await.map_err(map_error)
+    }
+
+    /// `max(a, b)` of two integers in this dialect.
+    pub(crate) fn greatest(&self) -> &'static str {
+        match self.backend {
+            Backend::Sqlite => "max",
+            Backend::Postgres => "GREATEST",
+        }
+    }
+}
+
+/// Percent-encodes the characters SQLite URLs treat specially.
+fn encode_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '%' | ' ' | '"' | '#' | '<' | '>' | '?' | '`' | '{' | '}' => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            c if c.is_control() => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Keeps the password of a connection URL out of an error message.
+fn redact_url_error(message: &str, url: &str) -> String {
+    if url.is_empty() {
+        message.to_owned()
+    } else {
+        message.replace(url, "<database url>")
+    }
+}
+
+/// Takes the lock that keeps a second process off the SQLite file (Hub).
+fn lock_for_this_process(path: &Path) -> StoreResult<File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            StoreError::Unavailable(format!(
+                "cannot open the lock file {}: {e}",
+                Path::new(&lock_path).display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StoreError::Unavailable(format!(
+            "another process has the database {} open",
+            path.display()
+        ))),
+        Err(TryLockError::Error(e)) => Err(StoreError::Unavailable(format!(
+            "cannot lock the database {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// The `min_compatible` a migration file declares on its first line.
+fn min_compatible(sql: &str) -> i64 {
+    sql.lines()
+        .next()
+        .and_then(|l| l.strip_prefix("-- min_compatible:"))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(i64::MAX)
+}
+
+/// Applies pending migrations, each with its record in one transaction
+/// (AD-27). On Postgres the whole run holds an advisory lock, so one
+/// replica migrates and the others wait and then find nothing to do.
+async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<()> {
+    let mut tx = pool.begin().await.map_err(map_error)?;
+    if backend == Backend::Postgres {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+    }
+    let int = match backend {
+        Backend::Sqlite => "INTEGER",
+        Backend::Postgres => "BIGINT",
+    };
+    let strict = if backend == Backend::Sqlite { " STRICT" } else { "" };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            number {int} PRIMARY KEY NOT NULL,
+            applied_at {int} NOT NULL,
+            min_compatible {int} NOT NULL
+        ){strict}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .map_err(map_error)?;
+    let applied = applied_migrations_on(&mut *tx).await?;
+    let newest = SqlStore::newest_migration(backend);
+    if let Some(too_new) = applied.iter().find(|m| m.min_compatible > newest) {
+        return Err(StoreError::SchemaTooNew {
+            db: too_new.min_compatible,
+            binary: newest,
+        });
+    }
+    let done: Vec<i64> = applied.iter().map(|m| m.number).collect();
+    for (number, sql) in backend.migrations() {
+        if done.contains(number) {
+            continue;
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        sqlx::query(
+            "INSERT INTO schema_migrations (number, applied_at, min_compatible) VALUES ($1, $2, $3)",
+        )
+        .bind(*number)
+        .bind(now)
+        .bind(min_compatible(sql))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+    }
+    tx.commit().await.map_err(map_error)?;
+    Ok(())
+}
+
+pub(crate) async fn applied_migrations_on<'c, E>(on: E) -> StoreResult<Vec<AppliedMigration>>
+where
+    E: Executor<'c, Database = Any>,
+{
+    let rows = sqlx::query(
+        "SELECT number, applied_at, min_compatible FROM schema_migrations ORDER BY number",
+    )
+    .fetch_all(on)
+    .await
+    .map_err(map_error)?;
+    rows.iter()
+        .map(|r| {
+            Ok(AppliedMigration {
+                number: get(r, "number")?,
+                applied_at: get(r, "applied_at")?,
+                min_compatible: get(r, "min_compatible")?,
+            })
+        })
+        .collect()
+}
+
+/// SQLite's result code for a full disk; Postgres' SQLSTATE `disk_full`.
+const SQLITE_FULL: &str = "13";
+const PG_DISK_FULL: &str = "53100";
+
+pub(crate) fn map_error(e: sqlx::Error) -> StoreError {
+    if let sqlx::Error::Database(db) = &e {
+        if db.is_unique_violation() {
+            return StoreError::NameTaken;
+        }
+        if db.is_foreign_key_violation() {
+            return StoreError::InUse;
+        }
+        let code = db.code();
+        if code.as_deref() == Some(SQLITE_FULL) || code.as_deref() == Some(PG_DISK_FULL) {
+            return StoreError::NoSpace;
+        }
+    }
+    StoreError::Unavailable(e.to_string())
+}
+
+pub(crate) fn get<'r, T>(row: &'r AnyRow, column: &str) -> StoreResult<T>
+where
+    T: sqlx::Decode<'r, Any> + sqlx::Type<Any>,
+{
+    row.try_get(column).map_err(map_error)
+}
+
+/// A stored value that does not have the form its column must have.
+pub(crate) fn corrupt(column: &str, value: &str) -> StoreError {
+    StoreError::Unavailable(format!(
+        "the database holds an invalid value in `{column}`: `{value}`"
+    ))
+}
+
+/// Reads a text column and parses it.
+pub(crate) fn parsed<T: std::str::FromStr>(row: &AnyRow, column: &str) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    text.parse().map_err(|_| corrupt(column, &text))
+}
+
+/// Reads a nullable text column and parses it.
+pub(crate) fn parsed_opt<T: std::str::FromStr>(
+    row: &AnyRow,
+    column: &str,
+) -> StoreResult<Option<T>> {
+    let text: Option<String> = get(row, column)?;
+    text.map(|t| t.parse().map_err(|_| corrupt(column, &t)))
+        .transpose()
+}
+
+/// Reads a text column that holds one of a fixed set of words.
+pub(crate) fn word<T>(row: &AnyRow, column: &str, parse: fn(&str) -> Option<T>) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    parse(&text).ok_or_else(|| corrupt(column, &text))
+}
+
+/// Reads a text column that holds JSON.
+pub(crate) fn json(row: &AnyRow, column: &str) -> StoreResult<serde_json::Value> {
+    let text: String = get(row, column)?;
+    serde_json::from_str(&text).map_err(|_| corrupt(column, &text))
+}
+
+pub(crate) fn json_opt(row: &AnyRow, column: &str) -> StoreResult<Option<serde_json::Value>> {
+    let text: Option<String> = get(row, column)?;
+    text.map(|t| serde_json::from_str(&t).map_err(|_| corrupt(column, &t)))
+        .transpose()
+}
+
+pub(crate) fn flag(row: &AnyRow, column: &str) -> StoreResult<bool> {
+    let v: i64 = get(row, column)?;
+    Ok(v != 0)
+}
+
+/// Writes the outbox inside `tx`: takes `events.len()` consecutive seqs from
+/// the one counter row (AD-26), appends the events with `at` never behind
+/// the previous event's, and enqueues the jobs. Returns the seqs in event
+/// order.
+pub(crate) async fn write_outbox(
+    store: &SqlStore,
+    tx: &mut Transaction<'static, Any>,
+    outbox: &Outbox,
+    now: Millis,
+) -> StoreResult<Vec<i64>> {
+    let mut seqs = Vec::with_capacity(outbox.events.len());
+    if !outbox.events.is_empty() {
+        let n = i64::try_from(outbox.events.len()).unwrap_or(i64::MAX);
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE event_seq SET value = value + $1, last_at = {}(last_at, $2)
+             WHERE id = 1 RETURNING value, last_at",
+            store.greatest()
+        )))
+        .bind(n)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        let last: i64 = get(&row, "value")?;
+        let at: i64 = get(&row, "last_at")?;
+        for (i, e) in outbox.events.iter().enumerate() {
+            let seq = last - n + 1 + i64::try_from(i).unwrap_or(0);
+            insert_event(tx, seq, at, e).await?;
+            seqs.push(seq);
+        }
+    }
+    for job in &outbox.jobs {
+        jobs::enqueue(tx, job, now).await?;
+    }
+    Ok(seqs)
+}
+
+async fn insert_event(
+    tx: &mut Transaction<'static, Any>,
+    seq: i64,
+    at: Millis,
+    e: &NewEvent,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO events (seq, id, type, at, principal_kind, principal_id, org_id, repo_id,
+            subject_kind, subject_id, digest, package, reason, payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    )
+    .bind(seq)
+    .bind(EventId::new().to_string())
+    .bind(e.event_type.clone())
+    .bind(at)
+    .bind(e.principal.kind.as_str())
+    .bind(e.principal.id.clone())
+    .bind(e.org_id.map(|i| i.to_string()))
+    .bind(e.repo_id.map(|i| i.to_string()))
+    .bind(e.subject_kind.clone())
+    .bind(e.subject_id.clone())
+    .bind(e.digest.map(|d| d.to_string()))
+    .bind(e.package.clone())
+    .bind(e.reason.clone())
+    .bind(e.payload.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+/// An outbox holding only a `job.dead` event for `job`.
+pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
+    let mut e = NewEvent::new(
+        registry_types::event::JOB_DEAD,
+        &registry_types::Principal::scheduler(),
+        registry_types::event::subject::JOB,
+        job.id,
+        serde_json::json!({
+            "job_id": job.id.to_string(),
+            "kind": job.kind,
+            "attempts": job.attempts,
+            "last_error": error,
+        }),
+    );
+    e.repo_id = job.repo_id;
+    e.digest = job.subject_digest;
+    e
+}
+
+pub(crate) use rows::*;
+

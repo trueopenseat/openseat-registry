@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/trueopenseat/openseat-registry"
+authors = ["trueseat"]
+publish = false
+
+# Versions are the spine's Stack pins (arch-spine § Stack), checked to build
+# on the pinned toolchain.
+[workspace.dependencies]
+openseat-error = { path = "crates/openseat-error" }
+openseat-telemetry = { path = "crates/openseat-telemetry" }
+registry-types = { path = "crates/registry-types" }
+registry-store = { path = "crates/registry-store" }
+registry-blob = { path = "crates/registry-blob" }
+registry-jobs = { path = "crates/registry-jobs" }
+registry-lifecycle = { path = "crates/registry-lifecycle" }
+registry-repo = { path = "crates/registry-repo" }
+registry-worker-kit = { path = "crates/registry-worker-kit" }
+registry-testkit = { path = "crates/registry-testkit" }
+registry-cli = { path = "crates/registry-cli" }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
+object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
+sha2 = "=0.11.3"
+uuid = { version = "=1.29.3", features = ["v7", "serde"] }
+toml = "=1.2.3"
+flate2 = "=1.1.11"
+tar = { version = "=0.4.46", default-features = false }
+clap = { version = "=4.6.10", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "1"
+opentelemetry = "=0.33.1"
+opentelemetry_sdk = "=0.33.1"
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["stream"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http = "1"
+base64 = "0.22"
+getrandom = "0.3"
+hex = "0.4"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

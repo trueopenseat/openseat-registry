@@ -1,0 +1,336 @@
+//! Repository tasks. `cargo xtask check-deps` enforces the crate graph of
+//! the spine (AD-2) as refined by arch-epic E01 (AD-44): a crate may depend
+//! only on the workspace crates listed for it. It also enforces AD-35: the
+//! HTTP modules of `registry-server` never name the blob store, and a blob
+//! read grant is made only where membership or an index document was
+//! resolved.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+/// The workspace crates each crate may depend on (arch-epic E01, Story seam
+/// contracts, `xtask check-deps` edges). `registry-testkit` is allowed in
+/// `registry-server` only as an optional dependency behind `test-fixtures`.
+const ALLOWED: &[(&str, &[&str])] = &[
+    ("openseat-error", &[]),
+    ("openseat-telemetry", &[]),
+    ("registry-types", &["openseat-error"]),
+    (
+        "registry-store",
+        &["registry-types", "openseat-error", "openseat-telemetry"],
+    ),
+    (
+        "registry-blob",
+        &["registry-types", "openseat-error", "openseat-telemetry"],
+    ),
+    (
+        "registry-jobs",
+        &[
+            "registry-store",
+            "registry-types",
+            "openseat-error",
+            "openseat-telemetry",
+        ],
+    ),
+    (
+        "registry-lifecycle",
+        &[
+            "registry-store",
+            "registry-blob",
+            "registry-types",
+            "openseat-error",
+            "openseat-telemetry",
+        ],
+    ),
+    (
+        "registry-repo",
+        &[
+            "registry-lifecycle",
+            "registry-blob",
+            "registry-store",
+            "registry-types",
+            "openseat-error",
+            "openseat-telemetry",
+        ],
+    ),
+    ("registry-worker-kit", &["registry-types", "openseat-error"]),
+    ("registry-cli", &["registry-types", "openseat-error"]),
+    (
+        "registry-testkit",
+        &[
+            "registry-repo",
+            "registry-worker-kit",
+            "registry-types",
+            "openseat-error",
+        ],
+    ),
+    (
+        "registry-server",
+        &[
+            "openseat-error",
+            "openseat-telemetry",
+            "registry-types",
+            "registry-store",
+            "registry-blob",
+            "registry-jobs",
+            "registry-lifecycle",
+            "registry-repo",
+            "registry-worker-kit",
+            "registry-cli",
+            "registry-testkit",
+        ],
+    ),
+    ("xtask", &[]),
+];
+
+/// Crates that may depend on a workspace crate only optionally (behind a
+/// feature), never in a default build.
+const OPTIONAL_ONLY: &[(&str, &str)] = &[("registry-server", "registry-testkit")];
+
+/// Where `ReadGrant` may be constructed (AD-35).
+const GRANT_MAKERS: &[&str] = &[
+    "crates/registry-blob/",
+    "crates/registry-lifecycle/",
+    "crates/registry-repo/",
+];
+
+fn main() -> ExitCode {
+    let task = std::env::args().nth(1);
+    match task.as_deref() {
+        Some("check-deps") => {
+            let mut problems = check_deps().err().unwrap_or_default();
+            problems.extend(check_sources(&workspace_root()));
+            if problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                for p in problems {
+                    eprintln!("check-deps: {p}");
+                }
+                ExitCode::FAILURE
+            }
+        }
+        _ => {
+            eprintln!("usage: cargo xtask check-deps");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+/// A dependency of a workspace crate: its name and whether it is optional.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Dep {
+    name: String,
+    optional: bool,
+    dev: bool,
+}
+
+fn check_deps() -> Result<(), Vec<String>> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let output = Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .output()
+        .map_err(|e| vec![format!("cannot run cargo metadata: {e}")])?;
+    if !output.status.success() {
+        return Err(vec![format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )]);
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| vec![format!("cannot read cargo metadata: {e}")])?;
+    let mut deps = BTreeMap::new();
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let name = package["name"].as_str().unwrap_or_default().to_owned();
+        let on: BTreeSet<Dep> = package["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                Some(Dep {
+                    name: d["name"].as_str()?.to_owned(),
+                    optional: d["optional"].as_bool().unwrap_or(false),
+                    dev: d["kind"].as_str() == Some("dev"),
+                })
+            })
+            .collect();
+        deps.insert(name, on);
+    }
+    let problems = violations(&deps);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+/// Returns one message per breach of the rule. `deps` maps each workspace
+/// crate to everything it depends on. Dev-dependencies on the crate itself
+/// (to turn on a feature in its own tests) are allowed.
+fn violations(deps: &BTreeMap<String, BTreeSet<Dep>>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, on) in deps {
+        let Some((_, allowed)) = ALLOWED.iter().find(|(n, _)| n == name) else {
+            problems.push(format!(
+                "crate `{name}` is not listed in the dependency rule"
+            ));
+            continue;
+        };
+        for dep in on {
+            if !deps.contains_key(&dep.name) || (dep.dev && dep.name == *name) {
+                continue;
+            }
+            if !allowed.contains(&dep.name.as_str()) {
+                problems.push(format!("crate `{name}` may not depend on `{}`", dep.name));
+                continue;
+            }
+            let optional_only = OPTIONAL_ONLY
+                .iter()
+                .any(|(n, d)| n == name && *d == dep.name);
+            if optional_only && !dep.optional && !dep.dev {
+                problems.push(format!(
+                    "crate `{name}` may depend on `{}` only behind a feature",
+                    dep.name
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Source rules of AD-35, checked by reading the files.
+fn check_sources(root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        problems.extend(source_violations(&rel, &text));
+    }
+    problems
+}
+
+fn source_violations(rel: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if rel.starts_with("crates/registry-server/src/http/") && text.contains("BlobStore") {
+        problems.push(format!(
+            "{rel} names `BlobStore`; HTTP handlers read bytes only through the lifecycle or the index service"
+        ));
+    }
+    let makes_grant = ["ReadGrant::membership(", "ReadGrant::index_doc("]
+        .iter()
+        .any(|c| text.contains(c));
+    if makes_grant && !GRANT_MAKERS.iter().any(|p| rel.starts_with(p)) {
+        problems.push(format!(
+            "{rel} constructs a `ReadGrant`; only registry-blob, registry-lifecycle and registry-repo may"
+        ));
+    }
+    problems
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == "target") {
+                continue;
+            }
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(edges: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<Dep>> {
+        edges
+            .iter()
+            .map(|(n, d)| {
+                (
+                    (*n).to_owned(),
+                    d.iter()
+                        .map(|s| Dep {
+                            name: s.trim_end_matches('?').to_owned(),
+                            optional: s.ends_with('?'),
+                            dev: false,
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn allowed_dependencies_pass() {
+        let g = graph(&[
+            ("openseat-error", &["serde"]),
+            ("registry-types", &["openseat-error"]),
+            ("registry-worker-kit", &["registry-types", "openseat-error"]),
+        ]);
+        assert!(violations(&g).is_empty());
+    }
+
+    #[test]
+    fn a_forbidden_dependency_is_reported() {
+        let g = graph(&[
+            ("registry-types", &[]),
+            ("registry-store", &["registry-types"]),
+            ("registry-worker-kit", &["registry-store"]),
+        ]);
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-worker-kit` may not depend on `registry-store`"]
+        );
+    }
+
+    #[test]
+    fn test_fixtures_only_behind_a_feature() {
+        let g = graph(&[("registry-testkit", &[]), ("registry-server", &["registry-testkit"])]);
+        assert_eq!(violations(&g).len(), 1);
+        let g = graph(&[("registry-testkit", &[]), ("registry-server", &["registry-testkit?"])]);
+        assert!(violations(&g).is_empty());
+    }
+
+    #[test]
+    fn an_unlisted_crate_is_reported() {
+        let g = graph(&[("registry-surprise", &[])]);
+        assert_eq!(violations(&g).len(), 1);
+    }
+
+    #[test]
+    fn http_handlers_may_not_name_the_blob_store() {
+        assert_eq!(
+            source_violations("crates/registry-server/src/http/eco.rs", "use x::BlobStore;").len(),
+            1
+        );
+        assert!(source_violations("crates/registry-server/src/app.rs", "BlobStore").is_empty());
+    }
+
+    #[test]
+    fn grants_are_made_only_where_membership_is_resolved() {
+        let text = "let g = ReadGrant::membership(d, s);";
+        assert!(source_violations("crates/registry-lifecycle/src/lib.rs", text).is_empty());
+        assert_eq!(source_violations("crates/registry-server/src/x.rs", text).len(), 1);
+    }
+}

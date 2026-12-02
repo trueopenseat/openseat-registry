@@ -1,0 +1,83 @@
+//! The registry's error codes: the table of `error-codes.md` (E01 owns
+//! every row below except `auth.*` and `ext.*`, which it uses).
+
+openseat_error::codes! {
+    /// A stable `<area>.<reason>` error code of the registry.
+    pub enum RegistryCode {
+        RequestInvalid => "request.invalid", Some(400), Caller;
+        RequestNotFound => "request.not_found", Some(404), Caller;
+        RequestTooLarge => "request.too_large", Some(413), Caller;
+        RequestMethodNotAllowed => "request.method_not_allowed", Some(405), Caller;
+        ConflictRevision => "conflict.revision", Some(409), Caller;
+        ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
+        OrgInvalidName => "org.invalid_name", Some(400), Caller;
+        OrgDisabled => "org.disabled", Some(403), Operator;
+        RepoInvalidName => "repo.invalid_name", Some(400), Caller;
+        RepoTypeUnknown => "repo.type_unknown", Some(400), Caller;
+        RepoKindMismatch => "repo.kind_mismatch", Some(409), Caller;
+        RepoReadOnly => "repo.read_only", Some(409), Caller;
+        RepoMemberTypeMismatch => "repo.member_type_mismatch", Some(400), Caller;
+        RepoMemberNotFound => "repo.member_not_found", Some(400), Caller;
+        RepoNestedVirtual => "repo.nested_virtual", Some(400), Caller;
+        RepoPrivateMemberInPublicVirtual => "repo.private_member_in_public_virtual", Some(400), Caller;
+        RepoNoRequiredScanner => "repo.no_required_scanner", Some(400), Operator;
+        RepoUpstreamInvalid => "repo.upstream_invalid", Some(400), Caller;
+        ArtifactInvalid => "artifact.invalid", Some(400), Publisher;
+        ArtifactVersionExists => "artifact.version_exists", Some(409), Publisher;
+        ArtifactDigestMismatch => "artifact.digest_mismatch", Some(400), Publisher;
+        ArtifactNotFound => "artifact.not_found", Some(404), Caller;
+        ArtifactQuarantined => "artifact.quarantined", Some(403), Publisher;
+        ArtifactAwaitingReview => "artifact.awaiting_review", Some(403), Caller;
+        ArtifactPurged => "artifact.purged", Some(410), Operator;
+        LifecycleInvalidTransition => "lifecycle.invalid_transition", Some(409), Caller;
+        LifecycleScannerUnavailable => "lifecycle.scanner_unavailable", None, Registry;
+        LifecyclePolicyDenied => "lifecycle.policy_denied", None, Publisher;
+        ProxyFirstFetchPending => "proxy.first_fetch_pending", Some(503), Registry;
+        ProxyUpstreamUnreachable => "proxy.upstream_unreachable", Some(502), Upstream;
+        ProxyUpstreamDigestMismatch => "proxy.upstream_digest_mismatch", Some(502), Upstream;
+        JobsLeaseLost => "jobs.lease_lost", Some(409), Caller;
+        JobsNotFound => "jobs.not_found", Some(404), Caller;
+        JobsUnknownKind => "jobs.unknown_kind", Some(400), Caller;
+        JobsResultInvalid => "jobs.result_invalid", Some(400), Caller;
+        BlobUrlInvalid => "blob.url_invalid", Some(403), Caller;
+        BlobUrlExpired => "blob.url_expired", Some(403), Caller;
+        BlobUnavailable => "blob.unavailable", Some(503), Operator;
+        BlobNoSpace => "blob.no_space", Some(503), Operator;
+        StoreUnavailable => "store.unavailable", Some(503), Operator;
+        StoreNoSpace => "store.no_space", Some(503), Operator;
+        StoreSchemaTooNew => "store.schema_too_new", None, Operator;
+        StoreFencedOut => "store.fenced_out", None, Registry;
+        ConfigInvalid => "config.invalid", None, Operator;
+        ConfigUnknownKey => "config.unknown_key", None, Operator;
+        SnapshotBeforeObservation => "snapshot.before_observation", Some(404), Caller;
+        SnapshotNotClosed => "snapshot.not_closed", Some(404), Caller;
+        SnapshotInvalidDate => "snapshot.invalid_date", Some(400), Caller;
+        AuthUnauthorized => "auth.unauthorized", Some(401), Caller;
+        AuthForbidden => "auth.forbidden", Some(403), Caller;
+        ExtLimitExceeded => "ext.limit_exceeded", None, Publisher;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_error::Fault;
+
+    #[test]
+    fn codes_are_unique_well_formed_and_round_trip() {
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(51));
+    }
+
+    #[test]
+    fn status_and_fault_follow_error_codes_md() {
+        use RegistryCode::*;
+        assert_eq!(RepoInvalidName.http_status(), Some(400));
+        assert_eq!(ArtifactVersionExists.http_status(), Some(409));
+        assert_eq!(ArtifactVersionExists.fault(), Fault::Publisher);
+        assert_eq!(LifecycleInvalidTransition.http_status(), Some(409));
+        assert_eq!(ConfigUnknownKey.http_status(), None);
+        assert_eq!(ConfigUnknownKey.fault(), Fault::Operator);
+        assert_eq!(ProxyUpstreamUnreachable.fault(), Fault::Upstream);
+        assert_eq!(AuthUnauthorized.http_status(), Some(401));
+    }
+}

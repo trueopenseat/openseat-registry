@@ -1,0 +1,407 @@
+//! The rows of the store.
+
+use registry_types::id::{
+    ArtifactId, DecisionId, EventId, JobId, MembershipId, OrgId, RepoId, RowId, VerdictId,
+};
+use registry_types::{
+    DecisionState, Digest, JobState, Millis, OrgState, Principal, RepoKind, RepoState, Visibility,
+};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Organisation {
+    pub id: OrgId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub state: OrgState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Repository {
+    pub id: RepoId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub org_id: OrgId,
+    pub name: String,
+    pub kind: RepoKind,
+    pub repo_type: String,
+    pub visibility: Visibility,
+    pub state: RepoState,
+    /// Per-repository config (config-schema.json `x-repository-config`).
+    pub config: Value,
+    /// `seq` of the last membership change; not part of the revision CAS.
+    pub head_seq: i64,
+    /// `YYYY-MM-DD`: earliest valid snapshot date.
+    pub observed_from: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blob {
+    pub digest: Digest,
+    pub size: i64,
+    pub created_at: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Artifact {
+    pub id: ArtifactId,
+    pub created_at: Millis,
+    pub digest: Digest,
+    pub repo_type: String,
+    pub package: String,
+    pub version: String,
+    pub filename: String,
+    pub media_type: String,
+    pub size: i64,
+    pub purl: String,
+    pub facts: Value,
+    pub script_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decision {
+    pub id: DecisionId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub repo_id: RepoId,
+    pub artifact_id: ArtifactId,
+    pub policy_revision: String,
+    pub current: bool,
+    pub state: DecisionState,
+    pub reason: Option<String>,
+    pub flagged: bool,
+    pub package: String,
+    pub version: String,
+    pub filename: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    pub id: VerdictId,
+    pub created_at: Millis,
+    pub digest: Digest,
+    pub adapter: String,
+    pub adapter_version: String,
+    pub db_epoch: String,
+    /// `completed|failed|unsupported`.
+    pub status: String,
+    /// `clean|findings|malicious|error`.
+    pub verdict: String,
+    pub job_id: Option<JobId>,
+    /// The scan result envelope, stored opaquely.
+    pub envelope: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Membership {
+    pub id: MembershipId,
+    pub repo_id: RepoId,
+    pub artifact_id: ArtifactId,
+    pub decision_id: DecisionId,
+    pub package: String,
+    pub version: String,
+    pub filename: String,
+    pub yanked: bool,
+    pub added_seq: i64,
+    pub removed_seq: Option<i64>,
+}
+
+/// An open membership with the artifact facts a download or a render needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberFile {
+    pub membership: Membership,
+    pub digest: Digest,
+    pub size: i64,
+    pub media_type: String,
+    pub facts: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexDoc {
+    pub id: RowId,
+    pub repo_id: RepoId,
+    pub doc_key: String,
+    pub variant: String,
+    pub digest: Digest,
+    pub media_type: String,
+    pub rendered_seq: i64,
+    pub script_digest: Option<String>,
+    pub updated_at: Millis,
+}
+
+/// An event as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub seq: i64,
+    pub id: EventId,
+    pub event_type: String,
+    pub at: Millis,
+    pub principal: Principal,
+    pub org_id: Option<OrgId>,
+    pub repo_id: Option<RepoId>,
+    pub subject_kind: String,
+    pub subject_id: String,
+    pub digest: Option<Digest>,
+    pub package: Option<String>,
+    pub reason: Option<String>,
+    pub payload: Value,
+}
+
+/// An event to append; `seq` and `at` are assigned in the transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewEvent {
+    pub event_type: String,
+    pub principal: Principal,
+    pub org_id: Option<OrgId>,
+    pub repo_id: Option<RepoId>,
+    pub subject_kind: String,
+    pub subject_id: String,
+    pub digest: Option<Digest>,
+    pub package: Option<String>,
+    pub reason: Option<String>,
+    pub payload: Value,
+}
+
+impl NewEvent {
+    pub fn new(
+        event_type: &str,
+        principal: &Principal,
+        subject_kind: &str,
+        subject_id: impl ToString,
+        payload: Value,
+    ) -> Self {
+        Self {
+            event_type: event_type.to_owned(),
+            principal: principal.clone(),
+            org_id: None,
+            repo_id: None,
+            subject_kind: subject_kind.to_owned(),
+            subject_id: subject_id.to_string(),
+            digest: None,
+            package: None,
+            reason: None,
+            payload,
+        }
+    }
+
+    #[must_use]
+    pub fn org(mut self, org: OrgId) -> Self {
+        self.org_id = Some(org);
+        self
+    }
+
+    #[must_use]
+    pub fn repo(mut self, org: OrgId, repo: RepoId) -> Self {
+        self.org_id = Some(org);
+        self.repo_id = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn digest(mut self, digest: Digest) -> Self {
+        self.digest = Some(digest);
+        self
+    }
+
+    #[must_use]
+    pub fn package(mut self, package: &str) -> Self {
+        self.package = Some(package.to_owned());
+        self
+    }
+
+    #[must_use]
+    pub fn reason(mut self, reason: &str) -> Self {
+        self.reason = Some(reason.to_owned());
+        self
+    }
+}
+
+/// How an enqueue meets an existing job with the same key (AD-32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dedupe {
+    /// The key is enqueued once, ever.
+    Forever,
+    /// A done job is queued again; a leased one is marked to run again.
+    Rearm,
+    /// Only a dead job is queued again.
+    RearmOnDead,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub id: JobId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub kind: String,
+    pub idempotency_key: String,
+    pub priority: i64,
+    pub state: JobState,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub not_before: Millis,
+    pub capabilities_required: Vec<String>,
+    pub payload: Value,
+    pub repo_id: Option<RepoId>,
+    pub subject_digest: Option<Digest>,
+    pub fencing: i64,
+    pub lease_holder: Option<String>,
+    pub lease_expires_at: Option<Millis>,
+    pub timeout_ms: i64,
+    pub rearm: bool,
+    pub result: Option<Value>,
+    pub last_error: Option<String>,
+    pub finished_at: Option<Millis>,
+}
+
+/// A job to enqueue.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewJob {
+    pub kind: String,
+    pub idempotency_key: String,
+    pub priority: i64,
+    pub max_attempts: i64,
+    pub dedupe: Dedupe,
+    pub capabilities_required: Vec<String>,
+    pub payload: Value,
+    pub repo_id: Option<RepoId>,
+    pub subject_digest: Option<Digest>,
+    pub timeout_ms: i64,
+}
+
+/// What a lease request asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeaseQuery {
+    pub kinds: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub max: usize,
+    pub holder: String,
+    pub ttl: Millis,
+}
+
+/// The outcome of a job result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Recorded,
+    AlreadyDone,
+}
+
+/// A named lease with its fencing number (Hub `leases`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub name: String,
+    pub holder: String,
+    pub fencing: i64,
+    pub expires_at: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootstrapAdmin {
+    pub id: RowId,
+    pub created_at: Millis,
+    /// Lowercase hex SHA-256 of the token.
+    pub token_hash: String,
+    /// `osr_…<last4>`.
+    pub hint: String,
+}
+
+/// Events and jobs written in the same transaction as a change (AD-25).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outbox {
+    pub events: Vec<NewEvent>,
+    pub jobs: Vec<NewJob>,
+}
+
+impl Outbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends an event; returns its index, which membership operations
+    /// use to take the event's `seq`.
+    pub fn event(&mut self, e: NewEvent) -> usize {
+        self.events.push(e);
+        self.events.len() - 1
+    }
+
+    pub fn job(&mut self, j: NewJob) {
+        self.jobs.push(j);
+    }
+}
+
+/// The result of staging an artifact into a repository (AD-28).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StageOutcome {
+    /// A new decision was created in state `staged`.
+    Created(Decision),
+    /// The repository already has a current decision for this artifact.
+    Existing(Decision),
+    /// The (package, version, filename) is claimed by another digest.
+    Claimed { holder: Decision, digest: Digest },
+}
+
+/// What to stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageWrite {
+    pub blob: Blob,
+    /// Inserted unless an artifact with the same key exists; then the
+    /// existing id must equal this one (else [`crate::StoreError::Conflict`]).
+    pub artifact: Artifact,
+    pub decision: Decision,
+}
+
+/// A membership change made with a decision transition (AD-29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MembershipOp {
+    None,
+    /// Opens a row; `added_seq` is the seq of outbox event `event`.
+    Open {
+        id: MembershipId,
+        event: usize,
+        yanked: bool,
+    },
+    /// Closes the decision's open row at the seq of outbox event `event`.
+    Close { event: usize },
+    /// Closes the open row and opens a new one with `yanked` set.
+    Reopen {
+        close_event: usize,
+        id: MembershipId,
+        open_event: usize,
+        yanked: bool,
+    },
+}
+
+/// A decision state change, compare-and-set on the state (and the revision
+/// when given).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitionWrite {
+    pub decision_id: DecisionId,
+    pub from: DecisionState,
+    pub to: DecisionState,
+    pub reason: Option<String>,
+    pub expected_revision: Option<i64>,
+    pub membership: MembershipOp,
+}
+
+/// One column of the live schema, for the parity check (AD-27).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ColumnInfo {
+    pub table: String,
+    pub column: String,
+    /// `text` or `int`.
+    pub kind: String,
+    pub nullable: bool,
+}
+
+/// A row of `schema_migrations`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub number: i64,
+    pub applied_at: Millis,
+    pub min_compatible: i64,
+}

@@ -1,0 +1,245 @@
+//! The store conformance suite (spine AD-3; arch-epic E01 Verification
+//! plan, story 1): the contract every backend keeps. A backend's test calls
+//! [`run`] with a way to open a fresh, empty store; CI runs it on SQLite
+//! and Postgres on every merge.
+//!
+//! Failures are panics, as in any test.
+
+pub mod concurrency;
+pub mod crud;
+pub mod jobs;
+
+use crate::model::*;
+use crate::repo::Store;
+use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
+use registry_types::{
+    DecisionState, Digest, OrgState, Principal, RepoKind, RepoState, Visibility,
+};
+use std::future::Future;
+
+/// Runs every case, each on a store of its own.
+pub async fn run<S, F, Fut>(open: F)
+where
+    S: Store + Send + Sync,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    crud::schema_matches_schema_toml(&open().await).await;
+    crud::migrations_are_recorded(&open().await).await;
+    crud::organisations(&open().await).await;
+    crud::repositories(&open().await).await;
+    crud::staging_and_file_claims(&open().await).await;
+    crud::transitions_and_membership(&open().await).await;
+    crud::verdicts(&open().await).await;
+    crud::events_are_ordered_and_filtered(&open().await).await;
+    crud::a_failed_change_writes_no_event_or_job(&open().await).await;
+    crud::index_docs(&open().await).await;
+    crud::bootstrap_admin(&open().await).await;
+    crud::leases(&open().await).await;
+    jobs::enqueue_dedupes_and_raises_priority(&open().await).await;
+    jobs::rearm_kinds_run_again(&open().await).await;
+    jobs::leases_follow_priority_capabilities_and_fencing(&open().await).await;
+    jobs::results_are_fenced_and_idempotent(&open().await).await;
+    jobs::failures_back_off_then_die(&open().await).await;
+    jobs::the_reaper_fails_expired_leases(&open().await).await;
+    concurrency::one_row_two_writers(&open().await).await;
+    concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
+    concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
+    concurrency::one_file_two_digests_one_claim(&open().await).await;
+    concurrency::one_lease_two_holders(&open().await).await;
+}
+
+pub(crate) const T0: i64 = 1_800_000_000_000;
+
+pub(crate) fn digest(n: u8) -> Digest {
+    Digest::from_bytes([n; 32])
+}
+
+pub(crate) fn org(name: &str) -> Organisation {
+    Organisation {
+        id: OrgId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        name: name.to_owned(),
+        display_name: None,
+        state: OrgState::Active,
+    }
+}
+
+pub(crate) fn repo(org: &Organisation, name: &str) -> Repository {
+    Repository {
+        id: RepoId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        org_id: org.id,
+        name: name.to_owned(),
+        kind: RepoKind::Hosted,
+        repo_type: "stub".to_owned(),
+        visibility: Visibility::Public,
+        state: RepoState::Active,
+        config: serde_json::json!({}),
+        head_seq: 0,
+        observed_from: Some("2027-01-15".to_owned()),
+    }
+}
+
+pub(crate) fn event(t: &str, subject: impl ToString) -> NewEvent {
+    NewEvent::new(t, &Principal::system(), "repository", subject, serde_json::json!({}))
+}
+
+pub(crate) fn outbox(events: Vec<NewEvent>) -> Outbox {
+    Outbox {
+        events,
+        jobs: vec![],
+    }
+}
+
+/// An org and a hosted repository, stored.
+pub(crate) async fn org_and_repo<S: Store>(s: &S, name: &str) -> (Organisation, Repository) {
+    let o = match s.org_by_name("acme").await.unwrap() {
+        Some(o) => o,
+        None => {
+            let o = org("acme");
+            s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+            o
+        }
+    };
+    let r = repo(&o, name);
+    s.insert_repository(&r, Outbox::new(), T0).await.unwrap();
+    (o, r)
+}
+
+/// What to stage for (package, version) of `d` into `repo`.
+pub(crate) fn stage_write(repo: &Repository, package: &str, version: &str, d: Digest) -> StageWrite {
+    let filename = format!("{package}-{version}.tar.gz");
+    let artifact = Artifact {
+        id: ArtifactId::new(),
+        created_at: T0,
+        digest: d,
+        repo_type: repo.repo_type.clone(),
+        package: package.to_owned(),
+        version: version.to_owned(),
+        filename: filename.clone(),
+        media_type: "application/vnd.openseat.stub.archive".to_owned(),
+        size: 10,
+        purl: format!("pkg:generic/{package}@{version}"),
+        facts: serde_json::json!({"verdict": "clean"}),
+        script_digest: None,
+    };
+    StageWrite {
+        blob: Blob {
+            digest: d,
+            size: 10,
+            created_at: T0,
+        },
+        decision: Decision {
+            id: DecisionId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: artifact.id,
+            policy_revision: "builtin:required-clean@1".to_owned(),
+            current: true,
+            state: DecisionState::Staged,
+            reason: None,
+            flagged: false,
+            package: package.to_owned(),
+            version: version.to_owned(),
+            filename,
+        },
+        artifact,
+    }
+}
+
+pub(crate) fn step(d: &Decision, from: DecisionState, to: DecisionState, m: MembershipOp) -> TransitionWrite {
+    TransitionWrite {
+        decision_id: d.id,
+        from,
+        to,
+        reason: None,
+        expected_revision: None,
+        membership: m,
+    }
+}
+
+/// Stages and publishes (package, version) of `d`; returns the decision.
+pub(crate) async fn publish<S: Store>(
+    s: &S,
+    repo: &Repository,
+    package: &str,
+    version: &str,
+    d: Digest,
+) -> Decision {
+    let w = stage_write(repo, package, version, d);
+    let StageOutcome::Created(dec) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("expected a new decision");
+    };
+    s.transition(
+        &[step(&dec, DecisionState::Staged, DecisionState::Scanning, MembershipOp::None)],
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    let mut ob = Outbox::new();
+    ob.event(event("decision.published", dec.id));
+    let e = ob.event(event("membership.added", dec.id));
+    let out = s
+        .transition(
+            &[step(
+                &dec,
+                DecisionState::Scanning,
+                DecisionState::Published,
+                MembershipOp::Open {
+                    id: registry_types::id::MembershipId::new(),
+                    event: e,
+                    yanked: false,
+                },
+            )],
+            ob,
+            T0,
+        )
+        .await
+        .unwrap();
+    out.into_iter().next().unwrap()
+}
+
+pub(crate) fn new_job(kind: &str, key: &str, priority: i64, dedupe: Dedupe) -> NewJob {
+    NewJob {
+        kind: kind.to_owned(),
+        idempotency_key: key.to_owned(),
+        priority,
+        max_attempts: 3,
+        dedupe,
+        capabilities_required: vec![],
+        payload: serde_json::json!({"key": key}),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 60_000,
+    }
+}
+
+pub(crate) fn lease_query(kinds: &[&str], caps: &[&str], max: usize) -> LeaseQuery {
+    LeaseQuery {
+        kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
+        capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+        max,
+        holder: "worker-1".to_owned(),
+        ttl: 60_000,
+    }
+}
+
+pub(crate) async fn enqueue<S: Store>(s: &S, jobs: Vec<NewJob>, now: i64) {
+    s.write_outbox(
+        Outbox {
+            events: vec![],
+            jobs,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+}
