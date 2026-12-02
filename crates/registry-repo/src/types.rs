@@ -156,8 +156,6 @@ pub struct ValidatedArtifact {
     pub filename: String,
     pub media_type: String,
     pub purl: String,
-    /// ADR-003 facts (fixed schema plus `extra`).
-    pub facts: Value,
 }
 
 /// A type's refusal: its own code and message, carried in
@@ -233,6 +231,8 @@ pub trait RepoType: Send + Sync + 'static {
         up: &UploadInput,
         archive: &dyn ArchiveReader,
     ) -> Result<ValidatedArtifact, TypeError>;
+    /// ADR-003 facts of a validated artifact (fixed schema plus `extra`).
+    fn facts(&self, a: &ValidatedArtifact, archive: &dyn ArchiveReader) -> Value;
     fn render_package(
         &self,
         ctx: &RenderCtx,

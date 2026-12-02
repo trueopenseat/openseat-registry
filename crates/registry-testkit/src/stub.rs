@@ -199,19 +199,29 @@ impl RepoType for StubType {
                 "verdict must be clean, findings or malicious",
             ));
         }
-        let purl = format!("pkg:generic/{}@{}", up.package, up.version);
         Ok(ValidatedArtifact {
             package: up.package.clone(),
             version: up.version.clone(),
             filename: up.filename.clone(),
             media_type: STUB_MEDIA_TYPE.to_owned(),
-            purl: purl.clone(),
-            facts: json!({
-                "purl": purl,
-                "name": up.package,
-                "version": up.version,
-                "extra": { "verdict": verdict, "scan_delay_ms": m.scan_delay_ms.unwrap_or(0) },
-            }),
+            purl: format!("pkg:generic/{}@{}", up.package, up.version),
+        })
+    }
+
+    fn facts(&self, a: &ValidatedArtifact, archive: &dyn ArchiveReader) -> serde_json::Value {
+        let m = read_manifest(archive.bytes())
+            .ok()
+            .and_then(|t| toml::from_str::<StubToml>(&t).ok());
+        let verdict = m
+            .as_ref()
+            .and_then(|m| m.verdict.clone())
+            .unwrap_or_else(|| "clean".to_owned());
+        let delay = m.and_then(|m| m.scan_delay_ms).unwrap_or(0);
+        json!({
+            "purl": a.purl,
+            "name": a.package,
+            "version": a.version,
+            "extra": { "verdict": verdict, "scan_delay_ms": delay },
         })
     }
 
@@ -325,8 +335,9 @@ mod tests {
             .validate(&up("demo", "1.0"), &BytesArchive(&bytes))
             .unwrap();
         assert_eq!(v.purl, "pkg:generic/demo@1.0");
-        assert_eq!(v.facts["extra"]["verdict"], "findings");
-        assert_eq!(v.facts["extra"]["scan_delay_ms"], 5);
+        let facts = t.facts(&v, &BytesArchive(&bytes));
+        assert_eq!(facts["extra"]["verdict"], "findings");
+        assert_eq!(facts["extra"]["scan_delay_ms"], 5);
     }
 
     #[test]

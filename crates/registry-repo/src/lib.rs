@@ -186,7 +186,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     media_type: v.media_type.clone(),
                     purl: v.purl.clone(),
                 },
-                v.facts.clone(),
+                t.facts(v, &BytesArchive(&bytes)),
             ),
             Err(_) => (
                 NewArtifact {
