@@ -540,17 +540,38 @@ impl SnapshotRepo for SqlStore {
         to: Option<&str>,
         limit: i64,
     ) -> StoreResult<Vec<SnapshotDay>> {
-        // Dates are fixed-width `YYYY-MM-DD`, so text order is date order.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DAY_COLS} FROM snapshot_day WHERE date >= $1 AND date <= $2
-             ORDER BY date LIMIT $3"
-        )))
-        .bind(from.unwrap_or("").to_owned())
-        .bind(to.unwrap_or("~").to_owned())
-        .bind(limit)
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+        // Dates are fixed-width `YYYY-MM-DD` (digits and hyphens at fixed
+        // places), so text order is date order under any collation. An
+        // open bound adds no condition: a sentinel such as "~" for "after
+        // every date" holds only under bytewise collation (SQLite, a
+        // Postgres database created with C), not under a linguistic one
+        // such as en_US.UTF-8, where punctuation sorts before digits.
+        let mut bounds = Vec::new();
+        let mut binds = Vec::new();
+        for (op, bound) in [(">=", from), ("<=", to)] {
+            if let Some(d) = bound {
+                binds.push(d.to_owned());
+                bounds.push(format!("date {op} ${}", binds.len()));
+            }
+        }
+        let filter = if bounds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", bounds.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {DAY_COLS} FROM snapshot_day {filter} ORDER BY date LIMIT ${}",
+            binds.len() + 1
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for d in binds {
+            q = q.bind(d);
+        }
+        let rows = q
+            .bind(limit)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
         rows.iter().map(day_from).collect()
     }
 
