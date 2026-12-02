@@ -442,6 +442,7 @@ async fn seed_runs_through_the_binary() {
         .unwrap();
     assert_eq!(code, 0, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["state"], "done", "{v}");
     assert_eq!(v["enqueued"], 1, "{v}");
     reg.wait_file_state("px", "popular", "1.0", "published")
         .await;

@@ -14,16 +14,22 @@ use crate::upstream::{resolve, unreachable};
 use crate::{Repos, Served};
 use registry_blob::ByteRange;
 use registry_lifecycle::Source;
-use registry_store::kinds::fetch_job;
-use registry_store::{Job, ObservedFile, Outbox, Repository, Store, StoreError, UpstreamFile};
+use registry_store::kinds::{fetch_job, seed_job, seed_package_job};
+use registry_store::{
+    Job, NewEvent, ObservedFile, Outbox, Repository, Seed, SeedItem, SeedOutcome, SeedProgress,
+    Store, StoreError, UpstreamFile,
+};
 use registry_types::event::{kind, priority};
-use registry_types::id::RepoId;
+use registry_types::id::{RepoId, RowId};
 use registry_types::{
-    DecisionState, Digest, Error, JobState, Principal, RegistryCode, RepoKind, Result,
+    DecisionState, Digest, Error, JobState, Millis, Principal, RegistryCode, RepoKind, Result,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Proxy limits and timings (config-schema.json `[first_fetch]`,
 /// `[events]`).
@@ -59,8 +65,13 @@ impl Default for ProxyConfig {
 }
 
 /// The shortest gap between two upstream reads of one package caused by
-/// requests for files it does not list.
+/// requests for files it does not list (found upstream or not).
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
+
+/// Upstream metadata reads in progress on this process, one per (repo,
+/// package): every request that needs one waits on the same read.
+pub(crate) type Refreshes =
+    Arc<Mutex<HashMap<(RepoId, String), watch::Receiver<Option<Result<bool>>>>>>;
 
 /// `registry.first_fetch.duration` outcomes.
 pub mod outcome {
@@ -76,12 +87,16 @@ pub mod outcome {
     pub const SERVED_FAIL_OPEN: &str = "served_fail_open";
 }
 
-/// What a seed did (api-v1 `seedRepo`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SeedReport {
-    pub enqueued: u64,
-    pub already_known: u64,
-    pub unknown: Vec<String>,
+/// A seed as `getSeed` reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedStatus {
+    pub seed: Seed,
+    /// `queued` (its packages are not listed yet), `running`, `done` or
+    /// `failed` (its list could not be read).
+    pub state: &'static str,
+    pub progress: SeedProgress,
+    /// Why it failed.
+    pub error: Option<String>,
 }
 
 /// A package to seed: its name and, optionally, one version.
@@ -128,6 +143,21 @@ fn codec(t: &Arc<dyn RepoType>) -> Result<&dyn UpstreamCodec> {
     })
 }
 
+fn ms(d: Duration) -> Millis {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn seed_payload(job: &Job) -> Result<(RowId, Option<i64>)> {
+    let bad = || Error::new(RegistryCode::RequestInvalid, "seed job payload");
+    let id = job
+        .payload
+        .get("seed_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(bad)?;
+    Ok((id, job.payload.get("idx").and_then(Value::as_i64)))
+}
+
 impl<S: Store + Send + Sync> Repos<S> {
     /// `Retry-After` seconds of `proxy.first_fetch_pending`.
     pub fn retry_after_secs(&self) -> u64 {
@@ -138,9 +168,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         RepoSettings::parse(repo.kind, &repo.config)
     }
 
-    /// Fetches one package's upstream document and records what it lists,
-    /// with a re-render of the package and the root in the same commit.
-    /// `false` when the upstream has no such package.
+    /// Fetches one package's upstream document and records what it lists
+    /// (nothing, when the upstream has no such package), with a re-render
+    /// of the package and the root in the same commit. Either way the
+    /// package counts as checked now. `false` when the upstream has no
+    /// such package, or lists no file of it.
     pub async fn refresh_package(&self, repo: &Repository, package: &str) -> Result<bool> {
         let s = self.settings(repo)?;
         let t = self.repo_type(repo)?.clone();
@@ -150,24 +182,24 @@ impl<S: Store + Send + Sync> Repos<S> {
             .as_deref()
             .ok_or_else(|| kind_mismatch(repo))?;
         let url = codec.package_url(base, package);
-        let Some(body) = self.upstream.get_doc(&url, self.proxy.max_doc).await? else {
-            return Ok(false);
+        let files: Vec<ObservedFile> = match self.upstream.get_doc(&url, self.proxy.max_doc).await?
+        {
+            None => Vec::new(),
+            Some(body) => codec
+                .parse_package(package, &body)
+                .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?
+                .into_iter()
+                .map(|e| ObservedFile {
+                    url: resolve(&url, &e.url),
+                    version: e.version,
+                    filename: e.filename,
+                    upstream_sha256: e
+                        .sha256
+                        .map(|h| h.to_ascii_lowercase())
+                        .filter(|h| Digest::from_hex(h).is_some()),
+                })
+                .collect(),
         };
-        let entries = codec
-            .parse_package(package, &body)
-            .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
-        let files: Vec<ObservedFile> = entries
-            .into_iter()
-            .map(|e| ObservedFile {
-                url: resolve(&url, &e.url),
-                version: e.version,
-                filename: e.filename,
-                upstream_sha256: e
-                    .sha256
-                    .map(|h| h.to_ascii_lowercase())
-                    .filter(|h| Digest::from_hex(h).is_some()),
-            })
-            .collect();
         let mut ob = Outbox::new();
         ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
         ob.job(registry_store::kinds::render_job(repo.id, None));
@@ -179,48 +211,115 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(found)
     }
 
-    /// The package's observations, refreshed when never seen or older than
-    /// `metadata_ttl`. A failed refresh falls back to what is known.
-    async fn observed(&self, repo: &Repository, package: &str) -> Result<Vec<UpstreamFile>> {
-        let known = self.store.upstream_files(repo.id, package).await?;
-        let ttl = i64::try_from(self.proxy.metadata_ttl.as_millis()).unwrap_or(i64::MAX);
-        let fresh = known
-            .iter()
-            .map(|f| f.refreshed_at)
-            .max()
-            .is_some_and(|at| self.clock.now().saturating_sub(at) < ttl);
-        if fresh {
-            return Ok(known);
+    /// The package's metadata read, shared with every other request of
+    /// this process that needs it now. It runs on a task of its own, so a
+    /// caller that stops waiting (its hold ran out) does not stop it.
+    fn refresh_shared(
+        &self,
+        repo: &Repository,
+        package: &str,
+    ) -> watch::Receiver<Option<Result<bool>>> {
+        let key = (repo.id, package.to_owned());
+        let mut running = self.refreshes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = running.get(&key) {
+            return rx.clone();
         }
-        match self.refresh_package(repo, package).await {
-            Ok(_) => Ok(self.store.upstream_files(repo.id, package).await?),
-            Err(e) if !known.is_empty() => {
-                tracing::warn!(repo = %repo.id, package, error = %e, "upstream refresh failed; serving what is known");
-                Ok(known)
+        let (tx, rx) = watch::channel(None);
+        running.insert(key.clone(), rx.clone());
+        drop(running);
+        let this = self.clone();
+        let repo = repo.clone();
+        tokio::spawn(async move {
+            let out = this.refresh_package(&repo, &key.1).await;
+            this.refreshes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            let _ = tx.send(Some(out));
+        });
+        rx
+    }
+
+    /// Waits for a shared metadata read, until `deadline` when one is
+    /// given (`None` once it passed).
+    async fn await_refresh(
+        mut rx: watch::Receiver<Option<Result<bool>>>,
+        deadline: Option<Instant>,
+    ) -> Option<Result<bool>> {
+        let wait = async move {
+            match rx.wait_for(Option::is_some).await {
+                Ok(v) => v.clone().unwrap_or(Ok(false)),
+                Err(_) => Err(Error::new(
+                    RegistryCode::ProxyUpstreamUnreachable,
+                    "the upstream metadata read stopped",
+                )),
             }
-            Err(e) => Err(e),
+        };
+        match deadline {
+            None => Some(wait.await),
+            Some(d) => tokio::time::timeout_at(d, wait).await.ok(),
+        }
+    }
+
+    /// Whether the package was asked upstream less than `gap` ago (found
+    /// or not).
+    async fn checked_within(
+        &self,
+        repo: &Repository,
+        package: &str,
+        gap: Duration,
+    ) -> Result<bool> {
+        let at = self.store.upstream_checked_at(repo.id, package).await?;
+        Ok(at.is_some_and(|at| self.clock.now().saturating_sub(at) < ms(gap)))
+    }
+
+    /// The package's observations, refreshed when it was never asked
+    /// upstream or last asked more than `metadata_ttl` ago (found or not);
+    /// `true` with them when they were refreshed. A failed refresh falls
+    /// back to what is known.
+    async fn observed(
+        &self,
+        repo: &Repository,
+        package: &str,
+    ) -> Result<(Vec<UpstreamFile>, bool)> {
+        let known = self.store.upstream_files(repo.id, package).await?;
+        if self
+            .checked_within(repo, package, self.proxy.metadata_ttl)
+            .await?
+        {
+            return Ok((known, false));
+        }
+        match Self::await_refresh(self.refresh_shared(repo, package), None).await {
+            Some(Ok(_)) => Ok((self.store.upstream_files(repo.id, package).await?, true)),
+            Some(Err(e)) if !known.is_empty() => {
+                tracing::warn!(repo = %repo.id, package, error = %e, "upstream refresh failed; serving what is known");
+                Ok((known, false))
+            }
+            Some(Err(e)) => Err(e),
+            None => Ok((known, false)),
         }
     }
 
     /// Before a proxy's package document is served: bring its upstream
-    /// observations up to date and render it, so the first read finds it.
-    /// Unknown upstream → `request.not_found` (no document).
+    /// observations up to date and, when they were read again, render it,
+    /// so the first read finds it. Unknown upstream → `request.not_found`
+    /// (no document).
     pub async fn prepare_proxy_index(&self, repo: &Repository, package: &str) -> Result<()> {
         let t = self.repo_type(repo)?.clone();
         let package = t
             .normalise_name(package)
             .map_err(|_| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
-        let before = self.store.upstream_files(repo.id, &package).await?;
-        let after = self.observed(repo, &package).await?;
-        if before != after || after.is_empty() {
+        let (_, refreshed) = self.observed(repo, &package).await?;
+        if refreshed {
             self.render_docs(repo, Some(&package)).await?;
         }
         Ok(())
     }
 
-    /// After a proxy's package document was served: queue low-priority
+    /// After a proxy's package document was asked for: queue low-priority
     /// fetch-and-scan of its newest `prescan_versions` versions not yet
-    /// decided (AD-38; spine OQ-19 depth).
+    /// decided (AD-38; spine OQ-19 depth). A file whose fetch is dead is
+    /// left to a first request to try again.
     pub async fn prescan(&self, repo: &Repository, package: &str) -> Result<u64> {
         let t = self.repo_type(repo)?.clone();
         let Ok(package) = t.normalise_name(package) else {
@@ -228,9 +327,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let files = self.store.upstream_files(repo.id, &package).await?;
         let picked = self.newest(&t, &files, self.proxy.prescan_versions);
-        let (n, _) = self
-            .enqueue_fetches(repo, &picked, priority::PRESCAN, Source::Prescan)
+        let (ob, n, _) = self
+            .plan_fetches(repo, &picked, priority::PRESCAN, Source::Prescan, true)
             .await?;
+        if n > 0 {
+            self.store.write_outbox(ob, self.clock.now()).await?;
+            (self.notify_jobs)();
+        }
         Ok(n)
     }
 
@@ -254,15 +357,17 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect()
     }
 
-    /// Queues a fetch for each file without a decision; returns (queued,
-    /// already decided).
-    async fn enqueue_fetches(
+    /// A fetch for each file without a decision (unless `skip_dead` and
+    /// its fetch is dead): the outbox, how many it queues, and how many
+    /// were decided already.
+    async fn plan_fetches(
         &self,
         repo: &Repository,
         files: &[&UpstreamFile],
         prio: i64,
         source: Source,
-    ) -> Result<(u64, u64)> {
+        skip_dead: bool,
+    ) -> Result<(Outbox, u64, u64)> {
         let mut ob = Outbox::new();
         let mut known = 0;
         for f in files {
@@ -274,50 +379,129 @@ impl<S: Store + Send + Sync> Repos<S> {
                 known += 1;
                 continue;
             }
-            ob.job(fetch_job(
+            let job = fetch_job(
                 repo.id,
                 &f.package,
                 &f.version,
                 &f.filename,
                 prio,
                 source.as_str(),
-            ));
+            );
+            if skip_dead
+                && self
+                    .store
+                    .job_by_key(kind::PROXY_FETCH, &job.idempotency_key)
+                    .await?
+                    .is_some_and(|j| j.state == JobState::Dead)
+            {
+                continue;
+            }
+            ob.job(job);
         }
         let n = u64::try_from(ob.jobs.len()).unwrap_or(u64::MAX);
-        if n > 0 {
-            self.store.write_outbox(ob, self.clock.now()).await?;
-            (self.notify_jobs)();
-        }
-        Ok((n, known))
+        Ok((ob, n, known))
     }
 
-    /// `openseat-registry seed`: queues the same fetch-and-scan a pre-scan
-    /// does for each listed package (its given version, else the newest
-    /// `prescan_versions`), or for the upstream's top `top` packages.
-    pub async fn seed(
+    /// `POST …/seed` (api-v1 `seedRepo`): records a seed of the listed
+    /// packages (each at its given version, else its newest
+    /// `prescan_versions`), or of the upstream's top `top`, and queues its
+    /// planning; the work runs as jobs (`proxy.seed`, then one
+    /// `proxy.seed_package` per package), followed through
+    /// [`Repos::seed_status`].
+    pub async fn start_seed(
         &self,
+        p: &Principal,
         repo: &Repository,
         packages: Vec<SeedPackage>,
         top: Option<u32>,
-    ) -> Result<SeedReport> {
+    ) -> Result<Seed> {
         if repo.kind != RepoKind::Proxy {
             return Err(kind_mismatch(repo));
         }
-        let t = self.repo_type(repo)?.clone();
-        let mut list = packages;
         if let Some(n) = top {
             let s = self.settings(repo)?;
-            let codec = codec(&t)?;
+            let t = self.repo_type(repo)?.clone();
             let base = s
                 .upstream_url
                 .as_deref()
                 .ok_or_else(|| kind_mismatch(repo))?;
+            if codec(&t)?.top_url(base, n).is_none() {
+                return Err(Error::new(
+                    RegistryCode::RequestInvalid,
+                    "this repository type's upstream has no top list",
+                )
+                .with_detail(json!({ "field": "top", "problem": "not supported by the type" })));
+            }
+        }
+        let request = match top {
+            Some(n) => json!({ "top": n }),
+            None => json!({
+                "packages": packages
+                    .iter()
+                    .map(|p| json!({ "name": p.name, "version": p.version }))
+                    .collect::<Vec<_>>(),
+            }),
+        };
+        let now = self.clock.now();
+        let seed = Seed {
+            id: RowId::new(),
+            created_at: now,
+            updated_at: now,
+            repo_id: repo.id,
+            request,
+            planned: false,
+            total: 0,
+        };
+        let mut ob = Outbox::new();
+        ob.event(
+            NewEvent::new(
+                registry_types::event::SEED_STARTED,
+                p,
+                registry_types::event::subject::SEED,
+                seed.id,
+                json!({
+                    "seed_id": seed.id.to_string(),
+                    "top": top,
+                    "packages": top.is_none().then_some(packages.len()),
+                }),
+            )
+            .repo(repo.org_id, repo.id),
+        );
+        ob.job(seed_job(repo.id, seed.id));
+        self.store.insert_seed(&seed, ob, now).await?;
+        (self.notify_jobs)();
+        Ok(seed)
+    }
+
+    /// The `proxy.seed` handler: reads the top list when the seed asks for
+    /// one (an upstream failure fails the job, retried), then lists the
+    /// seed's packages with one `proxy.seed_package` job each.
+    pub async fn plan_seed(&self, job: &Job) -> Result<Outbox> {
+        let (id, _) = seed_payload(job)?;
+        let Some(seed) = self.store.seed(id).await? else {
+            return Ok(Outbox::new());
+        };
+        if seed.planned {
+            return Ok(Outbox::new());
+        }
+        let Some(repo) = self.store.repository(seed.repo_id).await? else {
+            return Ok(Outbox::new());
+        };
+        let mut list: Vec<SeedPackage> = Vec::new();
+        if let Some(n) = seed.request.get("top").and_then(Value::as_u64) {
+            let n = u32::try_from(n).unwrap_or(u32::MAX);
+            let s = self.settings(&repo)?;
+            let t = self.repo_type(&repo)?.clone();
+            let codec = codec(&t)?;
+            let base = s
+                .upstream_url
+                .as_deref()
+                .ok_or_else(|| kind_mismatch(&repo))?;
             let url = codec.top_url(base, n).ok_or_else(|| {
                 Error::new(
                     RegistryCode::RequestInvalid,
                     "this repository type's upstream has no top list",
                 )
-                .with_detail(json!({ "field": "top", "problem": "not supported by the type" }))
             })?;
             let body = self
                 .upstream
@@ -337,52 +521,162 @@ impl<S: Store + Send + Sync> Repos<S> {
                     }),
             );
         }
-        let mut report = SeedReport::default();
-        for p in list {
-            let label = match &p.version {
-                Some(v) => format!("{}=={v}", p.name),
-                None => p.name.clone(),
-            };
-            let Ok(name) = t.normalise_name(&p.name) else {
-                report.unknown.push(label);
-                continue;
-            };
-            match self.refresh_package(repo, &name).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    report.unknown.push(label);
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(package = %name, error = %e, "seed: upstream metadata failed");
-                    report.unknown.push(label);
-                    continue;
-                }
+        for p in seed
+            .request
+            .get("packages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = p.get("name").and_then(Value::as_str) {
+                list.push(SeedPackage {
+                    name: name.to_owned(),
+                    version: p.get("version").and_then(Value::as_str).map(str::to_owned),
+                });
             }
-            let files = self.store.upstream_files(repo.id, &name).await?;
-            let picked: Vec<&UpstreamFile> = match &p.version {
-                Some(v) => files.iter().filter(|f| &f.version == v).collect(),
-                None => self.newest(&t, &files, self.proxy.prescan_versions.max(1)),
-            };
-            if picked.is_empty() {
-                report.unknown.push(label);
-                continue;
-            }
-            let (n, known) = self
-                .enqueue_fetches(repo, &picked, priority::PRESCAN, Source::Seed)
-                .await?;
-            report.enqueued += n;
-            report.already_known += known;
         }
-        Ok(report)
+        let mut ob = Outbox::new();
+        let items: Vec<SeedItem> = list
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let idx = i64::try_from(i).unwrap_or(i64::MAX);
+                let job = seed_package_job(repo.id, seed.id, idx);
+                let item = SeedItem {
+                    idx,
+                    label: match &p.version {
+                        Some(v) => format!("{}=={v}", p.name),
+                        None => p.name.clone(),
+                    },
+                    package: p.name,
+                    version: p.version,
+                    job_key: job.idempotency_key.clone(),
+                };
+                ob.job(job);
+                item
+            })
+            .collect();
+        if self
+            .store
+            .plan_seed(seed.id, &items, ob, self.clock.now())
+            .await?
+        {
+            (self.notify_jobs)();
+        }
+        Ok(Outbox::new())
+    }
+
+    /// The `proxy.seed_package` handler: the same fetch-and-scan a pre-scan
+    /// queues, for one package of a seed (its given version, else its
+    /// newest `prescan_versions`); a package the upstream does not have,
+    /// or cannot tell about, is `unknown`.
+    pub async fn seed_package(&self, job: &Job) -> Result<Outbox> {
+        let (id, idx) = seed_payload(job)?;
+        let idx =
+            idx.ok_or_else(|| Error::new(RegistryCode::RequestInvalid, "seed job payload"))?;
+        let (Some(seed), Some(item)) = (
+            self.store.seed(id).await?,
+            self.store.seed_item(id, idx).await?,
+        ) else {
+            return Ok(Outbox::new());
+        };
+        let unknown = SeedOutcome {
+            unknown: true,
+            ..SeedOutcome::default()
+        };
+        let repo = self
+            .store
+            .repository(seed.repo_id)
+            .await?
+            .filter(|r| r.kind == RepoKind::Proxy);
+        let (outcome, ob) = match repo {
+            None => (unknown, Outbox::new()),
+            Some(repo) => self.seed_one(&repo, &item).await?,
+        };
+        self.store
+            .finish_seed_item(seed.id, idx, outcome, ob, self.clock.now())
+            .await?;
+        (self.notify_jobs)();
+        Ok(Outbox::new())
+    }
+
+    async fn seed_one(&self, repo: &Repository, item: &SeedItem) -> Result<(SeedOutcome, Outbox)> {
+        let unknown = SeedOutcome {
+            unknown: true,
+            ..SeedOutcome::default()
+        };
+        let t = self.repo_type(repo)?.clone();
+        let Ok(name) = t.normalise_name(&item.package) else {
+            return Ok((unknown, Outbox::new()));
+        };
+        match self.refresh_package(repo, &name).await {
+            Ok(true) => {}
+            Ok(false) => return Ok((unknown, Outbox::new())),
+            Err(e) => {
+                tracing::warn!(package = %name, error = %e, "seed: upstream metadata failed");
+                return Ok((unknown, Outbox::new()));
+            }
+        }
+        let files = self.store.upstream_files(repo.id, &name).await?;
+        let picked: Vec<&UpstreamFile> = match &item.version {
+            Some(v) => files.iter().filter(|f| &f.version == v).collect(),
+            None => self.newest(&t, &files, self.proxy.prescan_versions.max(1)),
+        };
+        if picked.is_empty() {
+            return Ok((unknown, Outbox::new()));
+        }
+        let (ob, n, known) = self
+            .plan_fetches(repo, &picked, priority::PRESCAN, Source::Seed, false)
+            .await?;
+        Ok((
+            SeedOutcome {
+                enqueued: i64::try_from(n).unwrap_or(i64::MAX),
+                already_known: i64::try_from(known).unwrap_or(i64::MAX),
+                unknown: false,
+            },
+            ob,
+        ))
+    }
+
+    /// A seed of `repo` and how far it got (api-v1 `getSeed`).
+    pub async fn seed_status(&self, repo: &Repository, id: RowId) -> Result<Option<SeedStatus>> {
+        let Some(seed) = self.store.seed(id).await?.filter(|s| s.repo_id == repo.id) else {
+            return Ok(None);
+        };
+        let progress = self.store.seed_progress(id).await?;
+        let (state, error) = if seed.planned {
+            let state = if progress.processed >= seed.total {
+                "done"
+            } else {
+                "running"
+            };
+            (state, None)
+        } else {
+            match self
+                .store
+                .job_by_key(kind::PROXY_SEED, &seed_job(repo.id, id).idempotency_key)
+                .await?
+            {
+                Some(j) if j.state == JobState::Dead => ("failed", j.last_error),
+                _ => ("queued", None),
+            }
+        };
+        Ok(Some(SeedStatus {
+            seed,
+            state,
+            progress,
+            error,
+        }))
     }
 
     /// The `proxy.fetch` handler: GET the upstream file, stage and hash it
     /// (checked against the digest the upstream announced), let the type
     /// validate it, stage its decision and move it to scanning, with scans
-    /// at the fetch's priority. A refusal by the type or a file claimed by
-    /// other bytes is recorded and ends the job; upstream failures fail it
-    /// (retried with backoff, `dead` after `max_attempts`).
+    /// at the fetch's priority (as it is now: a first request may have
+    /// lifted it since this run was leased). A refusal by the type or a
+    /// file claimed by other bytes is recorded and ends the job; upstream
+    /// failures fail it (retried with backoff, `dead` after
+    /// `max_attempts`), and so does a file the upstream no longer lists.
     pub async fn fetch(&self, job: &Job) -> Result<Outbox> {
         let text = |k: &str| {
             job.payload
@@ -434,6 +728,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Err(e) => return Err(e),
         };
+        // The priority now, not at lease time: a first request that came
+        // while this ran lifted the job to 0, and its scans follow.
+        let prio = self
+            .store
+            .job(job.id)
+            .await?
+            .map_or(job.priority, |j| j.priority.min(job.priority));
         let done = self
             .ingest(
                 &Principal::scheduler(),
@@ -442,7 +743,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 &blob,
                 (&package, &version, &filename),
                 source,
-                job.priority,
+                prio,
             )
             .await;
         match done {
@@ -463,6 +764,9 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// A download from a proxy repository: decided files go through
     /// membership and the live gate; an undecided one is a first fetch.
+    /// The hold runs from the request's arrival, upstream metadata reads
+    /// included, so a client never waits longer than the hold.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn proxy_download(
         &self,
         repo: &Repository,
@@ -471,10 +775,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         version: &str,
         filename: &str,
         range: Option<ByteRange>,
+        head: bool,
     ) -> Result<Served> {
-        // The hold runs from the request's arrival, upstream metadata
-        // reads included, so a client never waits longer than the hold.
-        let arrived = tokio::time::Instant::now();
+        let arrived = Instant::now();
         match self
             .lifecycle
             .resolve_download(repo, package, version, filename, range)
@@ -487,39 +790,58 @@ impl<S: Store + Send + Sync> Repos<S> {
         if let Some(refusal) = self.refusal(repo, package, version, filename).await? {
             return Err(refusal);
         }
-        let observed = match self
+        let s = self.settings(repo)?;
+        let deadline = arrived + s.effective_hold(t.as_ref());
+        let out = match self
             .store
             .upstream_file(repo.id, package, version, filename)
             .await?
         {
-            Some(f) => Some(f),
+            Some(file) => {
+                self.first_fetch(repo, &s, &file, range, head, deadline)
+                    .await
+            }
             None => {
                 // Not seen (yet): read the package's upstream document
                 // now, since a new version may be there, unless it was read
-                // moments ago (requests for absent files do not each reach
-                // the upstream).
-                let last = self
-                    .store
-                    .upstream_files(repo.id, package)
-                    .await?
-                    .iter()
-                    .map(|f| f.refreshed_at)
-                    .max();
-                let gap = i64::try_from(MIN_REFRESH_GAP.as_millis()).unwrap_or(i64::MAX);
-                if last.is_none_or(|at| self.clock.now().saturating_sub(at) >= gap) {
-                    self.refresh_package(repo, package).await?;
+                // moments ago (requests for absent files, of known
+                // packages or not, do not each reach the upstream).
+                if !self.checked_within(repo, package, MIN_REFRESH_GAP).await? {
+                    let read = self.refresh_shared(repo, package);
+                    match Self::await_refresh(read.clone(), Some(deadline)).await {
+                        Some(r) => {
+                            r?;
+                        }
+                        None => {
+                            // The hold ran out first: the read goes on, and
+                            // queues the file's fetch if it lists the file.
+                            self.fetch_when_listed(repo, read, (package, version, filename));
+                            let out = Err(pending(false, None));
+                            self.record_first_fetch(repo, arrived, &out);
+                            return out;
+                        }
+                    }
                 }
-                self.store
+                match self
+                    .store
                     .upstream_file(repo.id, package, version, filename)
                     .await?
+                {
+                    Some(file) => {
+                        self.first_fetch(repo, &s, &file, range, head, deadline)
+                            .await
+                    }
+                    None => return Err(not_found()),
+                }
             }
         };
-        let Some(file) = observed else {
-            return Err(not_found());
-        };
-        let started = Instant::now();
-        let out = self.first_fetch(repo, t, &file, range, arrived).await;
-        let label = match &out {
+        self.record_first_fetch(repo, arrived, &out);
+        out
+    }
+
+    /// `registry.first_fetch.duration`, from the request's arrival.
+    fn record_first_fetch(&self, repo: &Repository, arrived: Instant, out: &Result<Served>) {
+        let label = match out {
             Ok(Served::Blob(_)) => outcome::SERVED,
             Ok(Served::Upstream { .. }) => outcome::SERVED_FAIL_OPEN,
             Err(e) if e.code == RegistryCode::ProxyFirstFetchPending => outcome::PENDING_503,
@@ -535,8 +857,45 @@ impl<S: Store + Send + Sync> Repos<S> {
             Err(_) => outcome::REFUSED,
         };
         self.metrics
-            .first_fetch(started.elapsed(), &repo.repo_type, label);
-        out
+            .first_fetch(arrived.elapsed(), &repo.repo_type, label);
+    }
+
+    /// After a hold ran out during the metadata read: once the read is
+    /// done, queue the file's first fetch if the upstream lists it, as the
+    /// request would have.
+    fn fetch_when_listed(
+        &self,
+        repo: &Repository,
+        read: watch::Receiver<Option<Result<bool>>>,
+        (package, version, filename): (&str, &str, &str),
+    ) {
+        let this = self.clone();
+        let repo = repo.clone();
+        let (package, version, filename) =
+            (package.to_owned(), version.to_owned(), filename.to_owned());
+        tokio::spawn(async move {
+            if !matches!(Self::await_refresh(read, None).await, Some(Ok(true))) {
+                return;
+            }
+            let listed = this
+                .store
+                .upstream_file(repo.id, &package, &version, &filename)
+                .await;
+            if let Ok(Some(f)) = listed {
+                let mut ob = Outbox::new();
+                ob.job(fetch_job(
+                    repo.id,
+                    &f.package,
+                    &f.version,
+                    &f.filename,
+                    priority::FIRST_FETCH,
+                    Source::ProxyFetch.as_str(),
+                ));
+                if this.store.write_outbox(ob, this.clock.now()).await.is_ok() {
+                    (this.notify_jobs)();
+                }
+            }
+        });
     }
 
     /// The refusal for a file whose current decision is final and not
@@ -568,12 +927,12 @@ impl<S: Store + Send + Sync> Repos<S> {
     async fn first_fetch(
         &self,
         repo: &Repository,
-        t: &Arc<dyn RepoType>,
+        s: &RepoSettings,
         file: &UpstreamFile,
         range: Option<ByteRange>,
-        arrived: tokio::time::Instant,
+        head: bool,
+        deadline: Instant,
     ) -> Result<Served> {
-        let s = self.settings(repo)?;
         let job = fetch_job(
             repo.id,
             &file.package,
@@ -589,19 +948,30 @@ impl<S: Store + Send + Sync> Repos<S> {
         (self.notify_jobs)();
         if s.serve_then_scan {
             // Declared fail-open: the bytes go out now; the fetch just
-            // queued still takes the file through the gate.
+            // queued still takes the file through the gate. A HEAD needs
+            // no bytes, so it costs the upstream nothing.
+            if head {
+                return Ok(Served::Upstream {
+                    body: registry_blob::bytes_stream(bytes::Bytes::new()),
+                    length: None,
+                });
+            }
             let (body, length) = self.upstream.get_stream(&file.url).await?;
+            // Bytes that are not what the upstream announced are cut off
+            // before their end, as the gate's own fetch would refuse them.
+            let body = match file.upstream_sha256.as_deref().and_then(Digest::from_hex) {
+                Some(expect) => registry_blob::verify_digest(body, expect),
+                None => body,
+            };
             return Ok(Served::Upstream { body, length });
         }
-        self.lift_pending_scans(repo, file).await?;
-        let hold = s.effective_hold(t.as_ref());
-        if hold.is_zero() {
+        let mut lifted = self.lift_pending_scans(repo, file).await?;
+        if deadline <= Instant::now() {
             return Err(pending(false, None));
         }
         let Ok(_permit) = self.held.clone().try_acquire_owned() else {
             return Err(pending(false, None));
         };
-        let deadline = arrived + hold;
         loop {
             let woken = self.wake.notified();
             tokio::pin!(woken);
@@ -625,20 +995,40 @@ impl<S: Store + Send + Sync> Repos<S> {
             {
                 return Err(r);
             }
-            if current.is_none()
-                && let Some(j) = self.store.job_by_key(kind::PROXY_FETCH, &key).await?
-                && j.state == JobState::Dead
+            // A pre-scan fetch already running when this request came
+            // creates its scans at its own priority: lift them once they
+            // are there.
+            if !lifted
+                && current
+                    .as_ref()
+                    .is_some_and(|d| d.state == DecisionState::Scanning)
             {
-                return Err(Error::new(
-                    RegistryCode::ProxyUpstreamUnreachable,
-                    "fetching the file from the upstream failed",
-                )
-                .with_detail(json!({
-                    "upstream": crate::upstream::redact(&file.url),
-                    "last_error": j.last_error,
-                })));
+                lifted = self.lift_pending_scans(repo, file).await?;
             }
-            let now = tokio::time::Instant::now();
+            if current.is_none() {
+                if self
+                    .store
+                    .upstream_file(repo.id, &file.package, &file.version, &file.filename)
+                    .await?
+                    .is_none()
+                {
+                    // The upstream stopped listing the file meanwhile.
+                    return Err(not_found());
+                }
+                if let Some(j) = self.store.job_by_key(kind::PROXY_FETCH, &key).await?
+                    && j.state == JobState::Dead
+                {
+                    return Err(Error::new(
+                        RegistryCode::ProxyUpstreamUnreachable,
+                        "fetching the file from the upstream failed",
+                    )
+                    .with_detail(json!({
+                        "upstream": crate::upstream::redact(&file.url),
+                        "last_error": j.last_error,
+                    })));
+                }
+            }
+            let now = Instant::now();
             if now >= deadline {
                 return Err(pending(true, current.map(|d| d.id.to_string())));
             }
@@ -648,20 +1038,22 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// A first request for a file pre-scanned at low priority lifts its
-    /// scans to first-fetch priority.
-    async fn lift_pending_scans(&self, repo: &Repository, file: &UpstreamFile) -> Result<()> {
+    /// scans to first-fetch priority; `true` once there were scans to
+    /// lift (the decision is scanning).
+    async fn lift_pending_scans(&self, repo: &Repository, file: &UpstreamFile) -> Result<bool> {
         let d = self
             .store
             .current_decision_for_file(repo.id, &file.package, &file.version, &file.filename)
             .await?;
-        if let Some(d) = d.filter(|d| d.state == DecisionState::Scanning) {
-            let a = self
-                .store
-                .artifact(d.artifact_id)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-            self.lifecycle.lift_scans(&a, priority::FIRST_FETCH).await?;
-        }
-        Ok(())
+        let Some(d) = d.filter(|d| d.state == DecisionState::Scanning) else {
+            return Ok(false);
+        };
+        let a = self
+            .store
+            .artifact(d.artifact_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        self.lifecycle.lift_scans(&a, priority::FIRST_FETCH).await?;
+        Ok(true)
     }
 }

@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -22,6 +22,12 @@ struct Inner {
     doc_hits: AtomicUsize,
     file_hits: AtomicUsize,
     down: AtomicBool,
+    /// Files answer 500 (documents still answer).
+    files_down: AtomicBool,
+    /// Milliseconds a package document takes to answer.
+    doc_delay_ms: AtomicU64,
+    /// Milliseconds a file takes to answer.
+    file_delay_ms: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -88,6 +94,42 @@ impl StubUpstream {
             .insert(filename.to_owned(), "00".repeat(32));
     }
 
+    /// Announces no sha256 for a file.
+    pub fn hide_digest(&self, filename: &str) {
+        self.inner
+            .lies
+            .lock()
+            .unwrap()
+            .insert(filename.to_owned(), String::new());
+    }
+
+    /// Files (not documents) answer 500 while `down`.
+    pub fn set_files_down(&self, down: bool) {
+        self.inner.files_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Announces a file's true sha256 again.
+    pub fn tell_truth(&self, filename: &str) {
+        self.inner.lies.lock().unwrap().remove(filename);
+    }
+
+    /// Removes a version from upstream.
+    pub fn remove(&self, name: &str, version: &str) {
+        if let Some(v) = self.inner.packages.lock().unwrap().get_mut(name) {
+            v.remove(version);
+        }
+    }
+
+    /// Package documents answer after `ms`.
+    pub fn set_doc_delay(&self, ms: u64) {
+        self.inner.doc_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Files answer after `ms`.
+    pub fn set_file_delay(&self, ms: u64) {
+        self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
     pub fn set_down(&self, down: bool) {
         self.inner.down.store(down, Ordering::SeqCst);
     }
@@ -123,6 +165,10 @@ async fn package(State(s): State<Arc<Inner>>, Path(name): Path<String>) -> Respo
         return down();
     }
     s.doc_hits.fetch_add(1, Ordering::SeqCst);
+    let delay = s.doc_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let packages = s.packages.lock().unwrap();
     let Some(versions) = packages.get(&name) else {
         return (StatusCode::NOT_FOUND, "no such package").into_response();
@@ -135,7 +181,11 @@ async fn package(State(s): State<Arc<Inner>>, Path(name): Path<String>) -> Respo
             json!({
                 "version": v,
                 "filename": filename,
-                "sha256": lies.get(&filename).cloned().unwrap_or_else(|| sha(bytes)),
+                "sha256": match lies.get(&filename) {
+                    Some(l) if l.is_empty() => serde_json::Value::Null,
+                    Some(l) => json!(l),
+                    None => json!(sha(bytes)),
+                },
                 "url": format!("/files/{name}/{v}/{filename}"),
                 "yanked": false,
             })
@@ -152,6 +202,13 @@ async fn file(
         return down();
     }
     s.file_hits.fetch_add(1, Ordering::SeqCst);
+    if s.files_down.load(Ordering::SeqCst) {
+        return down();
+    }
+    let delay = s.file_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     match s
         .packages
         .lock()

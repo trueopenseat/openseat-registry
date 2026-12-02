@@ -62,8 +62,9 @@ pub enum RepoCommand {
 }
 
 /// `openseat-registry seed <org> <repo> --from lockfile <file>` or
-/// `--from top-<N>`: queues fetch-and-scan of a proxy's packages before
-/// anyone asks for them (api-v1 `seedRepo`).
+/// `--from top-<N>`: starts a background seed that queues fetch-and-scan
+/// of a proxy's packages before anyone asks for them (api-v1 `seedRepo`),
+/// then follows it (`getSeed`) until it is done.
 #[derive(Args, Clone, Debug)]
 pub struct SeedCommand {
     pub org: String,
@@ -85,11 +86,12 @@ pub fn parse_lockfile(text: &str) -> Result<Vec<Value>> {
         if line.is_empty() {
             continue;
         }
+        let word = |w: &str| !w.is_empty() && !w.contains(char::is_whitespace) && !w.contains('=');
         let entry = match line.split_once("==") {
-            Some((name, version)) if !name.trim().is_empty() && !version.trim().is_empty() => {
+            Some((name, version)) if word(name.trim()) && word(version.trim()) => {
                 json!({ "name": name.trim(), "version": version.trim() })
             }
-            None if !line.contains(char::is_whitespace) => json!({ "name": line }),
+            None if word(line) => json!({ "name": line }),
             _ => {
                 return Err(Error::new(
                     RegistryCode::RequestInvalid,
@@ -127,7 +129,48 @@ pub fn run_seed(client: &Client, cmd: &SeedCommand) -> Result<Value> {
             format!("`{}` is not lockfile or top-<N>", cmd.from),
         ));
     };
-    client.post(&format!("/orgs/{}/repos/{}/seed", cmd.org, cmd.repo), &body)
+    run_seed_polling(client, cmd, &body, Duration::from_millis(500))
+}
+
+/// Starts the seed and polls it every `every` until it is `done` (its
+/// report) or `failed` (an error).
+pub fn run_seed_polling(
+    client: &Client,
+    cmd: &SeedCommand,
+    body: &Value,
+    every: Duration,
+) -> Result<Value> {
+    let base = format!("/orgs/{}/repos/{}/seeds", cmd.org, cmd.repo);
+    let started = client.post(&base, body)?;
+    let id = started["id"].as_str().ok_or_else(|| {
+        Error::new(
+            RegistryCode::StoreUnavailable,
+            "the registry did not name the seed it started",
+        )
+    })?;
+    let mut last = started.clone();
+    loop {
+        match last["state"].as_str() {
+            Some("done") => return Ok(last),
+            Some("failed") => {
+                return Err(Error::new(
+                    RegistryCode::ProxyUpstreamUnreachable,
+                    format!(
+                        "seed {id} failed: {}",
+                        last["error"]
+                            .as_str()
+                            .unwrap_or("its package list could not be read")
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        if let (Some(done), Some(total)) = (last["processed"].as_i64(), last["total"].as_i64()) {
+            eprintln!("seed {id}: {done}/{total} packages");
+        }
+        std::thread::sleep(every);
+        last = client.get(&format!("{base}/{id}"))?;
+    }
 }
 
 /// A client of the management API.
@@ -292,5 +335,9 @@ mod tests {
         );
         assert!(parse_lockfile("a b c").is_err());
         assert!(parse_lockfile("==1").is_err());
+        for bad in ["a b==1", "a==b==c", "a==1 0", "a==", "a=b", "a==1=2"] {
+            let e = parse_lockfile(&format!("ok==1\n{bad}\n")).unwrap_err();
+            assert!(e.message.contains("line 2"), "{bad}: {}", e.message);
+        }
     }
 }

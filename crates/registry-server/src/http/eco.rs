@@ -154,13 +154,12 @@ async fn index(
     let proxied = (r.kind == RepoKind::Proxy)
         .then(|| m.params.get("package").cloned())
         .flatten();
-    if let Some(package) = &proxied {
-        // Observe the upstream (and render) before the first read.
-        state.repos.prepare_proxy_index(r, package).await?;
-    }
-    let served = state.repos.serve_index(r, &key, inm).await?;
     if let Some(package) = proxied {
-        // Serving an index pre-scans its newest version (AD-38).
+        // Observe the upstream (and render) before the first read.
+        state.repos.prepare_proxy_index(r, &package).await?;
+        // Asking for a package's index pre-scans its newest version
+        // (AD-38), whether or not the document exists yet: in
+        // `scanned_only` mode it lists nothing until a file is published.
         let repos = state.repos.clone();
         let repo = r.clone();
         tokio::spawn(async move {
@@ -169,6 +168,7 @@ async fn index(
             }
         });
     }
+    let served = state.repos.serve_index(r, &key, inm).await?;
     match served {
         IndexResponse::NotModified { etag } => Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -229,6 +229,7 @@ async fn download(
             m.param("version"),
             m.param("filename"),
             range(headers),
+            head,
         )
         .await?;
     let dl = match served {

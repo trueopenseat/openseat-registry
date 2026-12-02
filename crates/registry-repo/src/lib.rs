@@ -110,6 +110,9 @@ pub struct Repos<S> {
     /// Woken after every decision move in this process (AD-38).
     wake: Arc<Notify>,
     upstream: upstream::Upstream,
+    /// Upstream metadata reads in progress, shared by the requests that
+    /// wait on them.
+    refreshes: proxy::Refreshes,
     signer: Option<Signer>,
     /// Wakes this process's job workers after an enqueue.
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
@@ -147,6 +150,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             held: Arc::new(Semaphore::new(proxy::ProxyConfig::default().max_held)),
             wake: Arc::new(Notify::new()),
             upstream: upstream::Upstream::new(),
+            refreshes: proxy::Refreshes::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
         }
@@ -467,7 +471,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.blobs.open(&grant, range).await
     }
 
-    /// Downloads a file through membership and the live gate.
+    /// Downloads a file through membership and the live gate. `head`: the
+    /// caller wants no body (a fail-open proxy then reads nothing
+    /// upstream).
     pub async fn download(
         &self,
         repo: &Repository,
@@ -475,6 +481,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         version: &str,
         filename: &str,
         range: Option<ByteRange>,
+        head: bool,
     ) -> Result<Served> {
         let t = self.repo_type(repo)?.clone();
         let package = t.normalise_name(package).map_err(|_| {
@@ -485,7 +492,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         })?;
         if repo.kind == RepoKind::Proxy {
             return self
-                .proxy_download(repo, &t, &package, version, filename, range)
+                .proxy_download(repo, &t, &package, version, filename, range, head)
                 .await;
         }
         self.lifecycle

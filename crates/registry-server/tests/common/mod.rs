@@ -228,7 +228,7 @@ impl Reg {
         self.dir.path().join("data").join("blobs")
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder) -> Resp {
+    pub async fn send(&self, rb: reqwest::RequestBuilder) -> Resp {
         let r = rb.send().await.unwrap();
         Resp {
             status: r.status(),

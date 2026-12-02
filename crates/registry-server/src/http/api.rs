@@ -10,14 +10,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
-use registry_repo::proxy::SeedPackage;
+use registry_repo::proxy::{SeedPackage, SeedStatus};
 use registry_repo::settings::RepoSettings;
 use registry_store::{
     Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox,
-    Repository, RepositoryRepo, StoreError, StoreMeta,
+    Repository, RepositoryRepo, StoreError, StoreMeta, UpstreamRepo,
 };
 use registry_types::event::{self as ev, subject};
-use registry_types::id::{DecisionId, JobId, OrgId, RepoId};
+use registry_types::id::{DecisionId, JobId, OrgId, RepoId, RowId};
 use registry_types::name::{self, NameKind};
 use registry_types::time::{format_duration, rfc3339, utc_date};
 use registry_types::{
@@ -42,7 +42,10 @@ pub fn router() -> Router<State> {
         .route("/decisions/{id}", get(get_decision))
         .route("/decisions/{id}/transitions", post(transition))
         .route("/events", get(list_events))
+        .route("/orgs/{org}/repos/{repo}/seeds", post(seed))
+        // The story 1.2 path of `seedRepo`, kept for clients of it.
         .route("/orgs/{org}/repos/{repo}/seed", post(seed))
+        .route("/orgs/{org}/repos/{repo}/seeds/{id}", get(get_seed))
         .route("/jobs", get(list_jobs))
         .route("/jobs/lease", post(super::jobs::lease))
         .route("/jobs/{id}/heartbeat", post(super::jobs::heartbeat))
@@ -614,6 +617,23 @@ async fn update_repo(
             StoreError::Conflict => revision_conflict(r.revision),
             e => e.into(),
         })?;
+    let upstream = |x: &Repository| {
+        RepoSettings::parse(x.kind, &x.config)
+            .ok()
+            .and_then(|s| s.upstream_url)
+    };
+    if r.kind == RepoKind::Proxy && upstream(&r) != upstream(&stored) {
+        // A new upstream: what the old one listed (and where its files
+        // were) no longer counts; packages are read again on their next
+        // request, and the root lists none until then.
+        let mut ob = Outbox::new();
+        ob.job(registry_store::kinds::render_job(r.id, None));
+        state
+            .store
+            .forget_upstream(r.id, ob, state.clock.now())
+            .await?;
+        state.jobs.notify_enqueued();
+    }
     Ok(json_response(
         StatusCode::OK,
         repo_json(&state, &o, &stored),
@@ -906,8 +926,28 @@ struct SeedReq {
     top: Option<u32>,
 }
 
-/// `POST /orgs/{org}/repos/{repo}/seed` (api-v1 `seedRepo`): queues
-/// low-priority fetch-and-scan for listed packages or the upstream's top N.
+fn seed_json(org: &str, repo: &str, st: &SeedStatus) -> Value {
+    json!({
+        "id": st.seed.id.to_string(),
+        "org": org,
+        "repo": repo,
+        "state": st.state,
+        "total": st.seed.planned.then_some(st.seed.total),
+        "processed": st.progress.processed,
+        "enqueued": st.progress.enqueued,
+        "already_known": st.progress.already_known,
+        "unknown": st.progress.unknown,
+        "failed": st.progress.failed,
+        "error": st.error,
+        "created_at": rfc3339(st.seed.created_at),
+        "updated_at": rfc3339(st.seed.updated_at),
+    })
+}
+
+/// `POST /orgs/{org}/repos/{repo}/seeds` (api-v1 `seedRepo`): records a
+/// background seed of listed packages or of the upstream's top N and
+/// answers `202` at once; the metadata reads and fetches run as jobs,
+/// followed with `GET …/seeds/{id}`.
 async fn seed(
     St(state): St<State>,
     headers: HeaderMap,
@@ -916,7 +956,7 @@ async fn seed(
 ) -> ApiResult {
     let p = admin(&state, &headers).await?;
     let req: SeedReq = body(&raw)?;
-    let (_, r) = find_repo(&state, &p, &org, &repo).await?;
+    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
     if r.kind != RepoKind::Proxy {
         return Err(Error::new(
             RegistryCode::RepoKindMismatch,
@@ -932,9 +972,10 @@ async fn seed(
         (None, Some(_)) => return Err(invalid("top", "an integer from 1 to 10000").into()),
         _ => return Err(invalid("packages", "exactly one of packages and top").into()),
     };
-    let report = state
+    let seed = state
         .repos
-        .seed(
+        .start_seed(
+            &p,
             &r,
             packages
                 .into_iter()
@@ -946,12 +987,38 @@ async fn seed(
             req.top,
         )
         .await?;
+    let status = state
+        .repos
+        .seed_status(&r, seed.id)
+        .await?
+        .ok_or_else(|| not_found("seed"))?;
+    let mut resp = json_response(StatusCode::ACCEPTED, seed_json(&o.name, &r.name, &status));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
+        "/api/v1/orgs/{}/repos/{}/seeds/{}",
+        o.name, r.name, seed.id
+    )) {
+        resp.headers_mut().insert(axum::http::header::LOCATION, v);
+    }
+    Ok(resp)
+}
+
+/// `GET /orgs/{org}/repos/{repo}/seeds/{id}` (api-v1 `getSeed`): how far a
+/// seed got, and its report once `done`.
+async fn get_seed(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo, id)): Path<(String, String, String)>,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    let id: RowId = id.parse().map_err(|_| not_found("seed"))?;
+    let status = state
+        .repos
+        .seed_status(&r, id)
+        .await?
+        .ok_or_else(|| not_found("seed"))?;
     Ok(json_response(
-        StatusCode::ACCEPTED,
-        json!({
-            "enqueued": report.enqueued,
-            "already_known": report.already_known,
-            "unknown": report.unknown,
-        }),
+        StatusCode::OK,
+        seed_json(&o.name, &r.name, &status),
     ))
 }

@@ -40,6 +40,30 @@ impl InternalHandler for FetchHandler {
     }
 }
 
+/// `proxy.seed`: lists a background seed's packages, one job each.
+struct SeedPlanHandler(Repos<SqlStore>);
+
+impl InternalHandler for SeedPlanHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.plan_seed(job))
+    }
+}
+
+/// `proxy.seed_package`: one package of a seed, read and queued.
+struct SeedPackageHandler(Repos<SqlStore>);
+
+impl InternalHandler for SeedPackageHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.seed_package(job))
+    }
+}
+
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -115,10 +139,14 @@ fn start_workers(
     let (tx, rx) = watch::channel(false);
     let render: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.repos.clone()));
     let fetch: Arc<dyn InternalHandler> = Arc::new(FetchHandler(state.repos.clone()));
+    let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
+    let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
         (kind::PROXY_FETCH, "fetch", fetch),
+        (kind::PROXY_SEED, "seed", seed),
+        (kind::PROXY_SEED_PACKAGE, "seed-package", seed_package),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

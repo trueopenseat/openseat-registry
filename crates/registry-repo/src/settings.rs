@@ -100,6 +100,52 @@ fn upstream_invalid(url: &str) -> Error {
     .with_detail(json!({ "url": url }))
 }
 
+/// The longest first-fetch hold a repository may set: a held request
+/// keeps a `max_held` permit, and clients rarely wait longer.
+pub const MAX_HOLD: Duration = Duration::from_secs(120);
+
+/// Checks an upstream base URL: `http` or `https`, a host (with an optional
+/// port), no user info, query or fragment (the type appends paths to it).
+/// Returns it without a trailing `/`.
+fn upstream_base(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    if url.contains(char::is_whitespace) || url.contains(['?', '#', '@', '\\']) {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (addr, after) = v6.split_once(']')?;
+            let literal = addr
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+            if addr.is_empty() || !literal {
+                return None;
+            }
+            let port = if after.is_empty() {
+                None
+            } else {
+                Some(after.strip_prefix(':')?)
+            };
+            (addr, port)
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    let host_ok = !host.is_empty()
+        && (authority.starts_with('[')
+            || host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')));
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    (host_ok && port_ok).then(|| url.trim_end_matches('/').to_owned())
+}
+
 impl RepoSettings {
     /// Reads and checks `config` for a repository of `kind`.
     pub fn parse(kind: RepoKind, config: &Value) -> Result<Self, Error> {
@@ -129,15 +175,7 @@ impl RepoSettings {
         let upstream_url = match (kind, &raw.upstream) {
             (RepoKind::Proxy, None) => return Err(upstream_invalid("")),
             (RepoKind::Proxy, Some(u)) => {
-                let url = u.url.trim();
-                let rest = url
-                    .strip_prefix("https://")
-                    .or_else(|| url.strip_prefix("http://"));
-                let host = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or(""));
-                if host.is_none_or(str::is_empty) || url.contains(char::is_whitespace) {
-                    return Err(upstream_invalid(&u.url));
-                }
-                Some(url.trim_end_matches('/').to_owned())
+                Some(upstream_base(&u.url).ok_or_else(|| upstream_invalid(&u.url))?)
             }
             _ => None,
         };
@@ -147,13 +185,16 @@ impl RepoSettings {
                 let hold = f
                     .hold
                     .as_deref()
-                    .map(|h| {
-                        parse_duration(h).ok_or_else(|| {
-                            invalid(
-                                "config.first_fetch.hold",
-                                "a duration like 0s, 2s, 12s or 500ms",
-                            )
-                        })
+                    .map(|h| match parse_duration(h) {
+                        None => Err(invalid(
+                            "config.first_fetch.hold",
+                            "a duration like 0s, 2s, 12s or 500ms",
+                        )),
+                        Some(d) if d > MAX_HOLD => Err(invalid(
+                            "config.first_fetch.hold",
+                            &format!("at most {}s", MAX_HOLD.as_secs()),
+                        )),
+                        Some(d) => Ok(d),
                     })
                     .transpose()?;
                 (hold, f.serve_then_scan.unwrap_or(false))
@@ -226,6 +267,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.upstream_url.as_deref(), Some("http://127.0.0.1:9/up"));
+        for good in [
+            "https://pypi.example",
+            "https://pypi.example:8443/simple",
+            "http://[::1]:8080/up",
+            "http://[::1]/",
+            "http://up_stream.local/",
+        ] {
+            let s = RepoSettings::parse(RepoKind::Proxy, &json!({ "upstream": { "url": good } }));
+            assert!(s.is_ok(), "{good}: {s:?}");
+        }
         assert_eq!(ok.index_mode, IndexMode::Upstream);
         assert!(!ok.fail_open());
         for bad in [
@@ -233,6 +284,16 @@ mod tests {
             json!({ "upstream": { "url": "ftp://x" } }),
             json!({ "upstream": { "url": "https://" } }),
             json!({ "upstream": { "url": "http:// x" } }),
+            json!({ "upstream": { "url": "http://@" } }),
+            json!({ "upstream": { "url": "http://user:pw@host/" } }),
+            json!({ "upstream": { "url": "https://h/?a=b" } }),
+            json!({ "upstream": { "url": "https://h/simple#top" } }),
+            json!({ "upstream": { "url": "https://h:/x" } }),
+            json!({ "upstream": { "url": "https://h:99999/x" } }),
+            json!({ "upstream": { "url": "https://h:0" } }),
+            json!({ "upstream": { "url": "https://ho%st/" } }),
+            json!({ "upstream": { "url": "https://[zz]/" } }),
+            json!({ "upstream": { "url": "https://:8080/" } }),
         ] {
             assert_eq!(
                 field(RepoKind::Proxy, bad.clone()).0,
@@ -303,6 +364,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.hold, Some(Duration::ZERO));
+        // The hold is capped at 120 s, reported like any other bad value.
+        let at = |hold: &str| {
+            RepoSettings::parse(
+                RepoKind::Proxy,
+                &json!({ "upstream": { "url": "https://u" }, "first_fetch": { "hold": hold } }),
+            )
+        };
+        assert_eq!(at("120s").unwrap().hold, Some(MAX_HOLD));
+        for too_long in ["121s", "2h", "999h", "120001ms"] {
+            let e = at(too_long).unwrap_err();
+            assert_eq!(e.code, RegistryCode::RequestInvalid, "{too_long}");
+            let d = e.detail.unwrap();
+            assert_eq!(d["field"], "config.first_fetch.hold");
+            assert_eq!(d["problem"], "at most 120s");
+        }
         assert!(s.serve_then_scan && s.fail_open());
         assert_eq!(s.index_mode, IndexMode::ScannedOnly);
         let v = s.effective(RepoKind::Proxy, None);
