@@ -32,6 +32,14 @@ pub const TOKEN_ISSUED: &str = "token.issued";
 /// E02: a token was revoked.
 pub const TOKEN_REVOKED: &str = "token.revoked";
 
+/// E03: start-up saw a scanner registration `scanner_registrations` did
+/// not hold (scanner-adapter.yaml; story 3.1 crit 1).
+pub const SCANNER_REGISTERED: &str = "scanner.registered";
+/// E03: a registration changed since the last start.
+pub const SCANNER_UPDATED: &str = "scanner.updated";
+/// E03: a registration is gone from the config.
+pub const SCANNER_REMOVED: &str = "scanner.removed";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";
@@ -46,6 +54,8 @@ pub mod subject {
     pub const USER: &str = "user";
     pub const ROLE_BINDING: &str = "role_binding";
     pub const TOKEN: &str = "token";
+    /// E03: an adapter registration (id = its name).
+    pub const SCANNER: &str = "scanner";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

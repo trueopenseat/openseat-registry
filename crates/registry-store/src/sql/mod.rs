@@ -17,6 +17,7 @@ mod lifecycle;
 mod meta;
 mod orgs;
 mod rows;
+mod scanners;
 mod seeds;
 mod upstream;
 mod views;
@@ -51,6 +52,7 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0005_virtual_config_history.sql"),
     ),
     (6, include_str!("../../migrations/sqlite/0006_identity.sql")),
+    (7, include_str!("../../migrations/sqlite/0007_trust.sql")),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -71,6 +73,7 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../../migrations/postgres/0006_identity.sql"),
     ),
+    (7, include_str!("../../migrations/postgres/0007_trust.sql")),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).

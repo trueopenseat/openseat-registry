@@ -401,6 +401,18 @@ pub enum Egress {
     Content,
 }
 
+impl Egress {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Egress::None => "none",
+            Egress::Metadata => "metadata",
+            Egress::Content => "content",
+        }
+    }
+}
+
+/// `[scanners.<name>]`: one adapter registration (scanner-adapter.yaml
+/// `registration`; arch-epic E03 AD-59).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScannerCfg {
@@ -414,10 +426,48 @@ pub struct ScannerCfg {
     pub egress: Egress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// E03: where a `content` adapter sends content (required iff
+    /// `egress = "content"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_hosts: Vec<String>,
+    /// E03: the job pool of its scans (E02 AD-56).
+    #[serde(default = "scanners_pool")]
+    pub pool: String,
+    /// E03: fan out rescans when its data epoch changes (story 3.3).
+    #[serde(default = "yes")]
+    pub rescan: bool,
+    /// E03: reporting label for registrations served by one binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// E03: an embedded adapter's own settings (the OSV adapter's
+    /// database directory, feed URLs, refresh interval, ecosystem map).
+    /// Read by that adapter, strictly; only with `embedded = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<toml::Table>,
 }
 
 fn sixty_seconds() -> Dur {
     Dur::secs(60)
+}
+
+fn scanners_pool() -> String {
+    registry_store::kinds::SCAN_POOL.to_owned()
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A scanner name or pool: `^[a-z0-9][a-z0-9-]{0,62}$` (names; pools also
+/// allow `.` and `_`).
+fn well_formed(text: &str, extra: &[u8]) -> bool {
+    let b = text.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || extra.contains(c)
+        })
 }
 
 /// The whole file.
@@ -697,14 +747,11 @@ impl Config {
         }
         for (name, s) in &self.scanners {
             let key = format!("scanners.{name}");
-            if s.media_types.is_empty() {
+            if !well_formed(name, &[]) {
                 return Err(invalid(
-                    &format!("{key}.media_types"),
-                    "at least one media type",
+                    &key,
+                    "an adapter name matches ^[a-z0-9][a-z0-9-]{0,62}$",
                 ));
-            }
-            if s.timeout.0.is_zero() {
-                return Err(invalid(&format!("{key}.timeout"), "must be longer than 0"));
             }
             if s.embedded {
                 if s.egress == Egress::Content {
@@ -719,6 +766,51 @@ impl Config {
                         "this binary has no embedded adapter of that name",
                     ));
                 }
+            }
+            if s.media_types.is_empty() {
+                return Err(invalid(
+                    &format!("{key}.media_types"),
+                    "at least one media type",
+                ));
+            }
+            if s.timeout.0.is_zero() {
+                return Err(invalid(&format!("{key}.timeout"), "must be longer than 0"));
+            }
+            match (s.egress, s.egress_hosts.is_empty()) {
+                (Egress::Content, true) => {
+                    return Err(invalid(
+                        &format!("{key}.egress_hosts"),
+                        "at least one host with egress = \"content\"",
+                    ));
+                }
+                (Egress::None | Egress::Metadata, false) => {
+                    return Err(invalid(
+                        &format!("{key}.egress_hosts"),
+                        "only with egress = \"content\"",
+                    ));
+                }
+                _ => {}
+            }
+            if s.egress_hosts
+                .iter()
+                .any(|h| h.is_empty() || h.contains(['/', ' ', ':', '@']))
+            {
+                return Err(invalid(
+                    &format!("{key}.egress_hosts"),
+                    "host names like scanner.example.com",
+                ));
+            }
+            if !well_formed(&s.pool, b"._") {
+                return Err(invalid(
+                    &format!("{key}.pool"),
+                    "a pool name matches ^[a-z0-9][a-z0-9._-]{0,62}$",
+                ));
+            }
+            if s.settings.is_some() && !s.embedded {
+                return Err(invalid(
+                    &format!("{key}.settings"),
+                    "only an embedded adapter reads settings; an external one takes its own flags",
+                ));
             }
         }
         Ok(())
@@ -926,6 +1018,64 @@ mod tests {
         assert_eq!(
             refused_key("[blobs]\nstaging_ttl = \"10m\"\n"),
             "blobs.staging_ttl"
+        );
+    }
+
+    /// Story 3.1 crit 1 (AD-59): registrations take egress hosts only
+    /// with `content`, need them with it, never embed `content`, and keep
+    /// names and pools well formed; settings belong to embedded adapters.
+    #[test]
+    fn scanner_registrations_are_checked() {
+        let reg =
+            |extra: &str| format!("[scanners.x]\nrequired = false\nmedia_types = [\"m\"]\n{extra}");
+        assert_eq!(
+            refused_key(&reg("egress = \"content\"\n")),
+            "scanners.x.egress_hosts"
+        );
+        assert_eq!(
+            refused_key(&reg("egress_hosts = [\"a.example\"]\n")),
+            "scanners.x.egress_hosts"
+        );
+        assert_eq!(
+            refused_key(&reg(
+                "egress = \"content\"\negress_hosts = [\"https://a\"]\n"
+            )),
+            "scanners.x.egress_hosts"
+        );
+        assert_eq!(
+            refused_key(&reg("pool = \"Bad Pool\"\n")),
+            "scanners.x.pool"
+        );
+        assert_eq!(
+            refused_key(&reg("[scanners.x.settings]\ndb_dir = \"/x\"\n")),
+            "scanners.x.settings"
+        );
+        assert_eq!(
+            refused_key("[scanners.Bad]\nrequired = true\nmedia_types = [\"m\"]\n"),
+            "scanners.Bad"
+        );
+        // Embedded content is refused naming `embedded`, hosts or not.
+        assert_eq!(
+            refused_key(
+                "[scanners.stub]\nrequired = true\nmedia_types = [\"m\"]\nembedded = true\negress = \"content\"\negress_hosts = [\"a.example\"]\n"
+            ),
+            "scanners.stub.embedded"
+        );
+        let ok = parse(&reg(
+            "egress = \"content\"\negress_hosts = [\"scanner.example\"]\npool = \"saas.scanners\"\ngroup = \"g\"\nrescan = false\n",
+        ))
+        .unwrap();
+        assert!(ok.check(&["stub"]).is_ok());
+        let x = &ok.scanners["x"];
+        assert_eq!((x.pool.as_str(), x.rescan), ("saas.scanners", false));
+        let d = parse(&reg("")).unwrap();
+        assert_eq!(d.scanners["x"].pool, "scanners");
+        assert!(d.scanners["x"].rescan);
+        assert_eq!(d.scanners["x"].egress, Egress::Metadata);
+        assert_eq!(
+            parse(&d.effective_toml()).unwrap(),
+            d,
+            "check prints a file that reads back"
         );
     }
 

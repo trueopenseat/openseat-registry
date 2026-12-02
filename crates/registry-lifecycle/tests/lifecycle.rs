@@ -75,6 +75,7 @@ async fn setup() -> (
             media_types: vec![MEDIA.into()],
             version: "1".into(),
             timeout_ms: 60_000,
+            ..ScannerReg::default()
         }],
         Arc::new(SystemClock),
     );
@@ -353,35 +354,73 @@ fn verdict(digest: registry_types::Digest, word: &str) -> NewVerdict {
 }
 
 #[tokio::test]
-async fn a_findings_or_malicious_verdict_rejects_with_policy_denied() {
-    for (word, body) in [("findings", &b"bad-1"[..]), ("malicious", &b"bad-2"[..])] {
-        let (_dir, lc, blobs, repo) = setup().await;
-        let p = Principal::bootstrap_admin();
-        let (d, a) = staged(&lc, &blobs, &repo, "1.0", body).await;
-        lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
-        let out = lc
-            .record_verdict(None, verdict(a.digest, word))
+async fn a_findings_verdict_rejects_with_policy_denied() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"bad-1").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let out = lc
+        .record_verdict(None, verdict(a.digest, "findings"))
+        .await
+        .unwrap();
+    assert_eq!(out[0].state, DecisionState::Rejected);
+    assert_eq!(out[0].reason.as_deref(), Some("lifecycle.policy_denied"));
+    let e = lc
+        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, RegistryCode::ArtifactNotFound, "never served");
+    let rejected = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.rejected"))
+        .await
+        .unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(
+        rejected[0].reason.as_deref(),
+        Some("lifecycle.policy_denied")
+    );
+    assert_eq!(rejected[0].payload["detail"]["adapters"][0], "stub");
+}
+
+/// Owner ruling OQ-31 (story 3.1): a malicious first scan ends
+/// `quarantined` with `policy.malicious`, never published, never rejected.
+#[tokio::test]
+async fn a_malicious_first_scan_is_quarantined_with_policy_malicious() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"bad-2").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let mut v = verdict(a.digest, "malicious");
+    v.envelope = serde_json::json!({
+        "findings": [{ "id": "MAL-1", "kind": "malware", "severity": "critical", "message": "m" }]
+    });
+    let out = lc.record_verdict(None, v).await.unwrap();
+    assert_eq!(out[0].state, DecisionState::Quarantined);
+    assert_eq!(out[0].reason.as_deref(), Some("policy.malicious"));
+    let e = lc
+        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, RegistryCode::ArtifactQuarantined, "never served");
+    let q = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.quarantined"))
+        .await
+        .unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].payload["from"], "scanning");
+    assert_eq!(q[0].payload["detail"]["findings"][0]["id"], "MAL-1");
+    assert!(
+        lc.store()
+            .events_after(0, 100, None, Some("membership.added"))
             .await
-            .unwrap();
-        assert_eq!(out[0].state, DecisionState::Rejected, "{word}");
-        assert_eq!(out[0].reason.as_deref(), Some("lifecycle.policy_denied"));
-        let e = lc
-            .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(e.code, RegistryCode::ArtifactNotFound, "never served");
-        let rejected = lc
-            .store()
-            .events_after(0, 100, None, Some("decision.rejected"))
-            .await
-            .unwrap();
-        assert_eq!(rejected.len(), 1);
-        assert_eq!(
-            rejected[0].reason.as_deref(),
-            Some("lifecycle.policy_denied")
-        );
-    }
+            .unwrap()
+            .is_empty(),
+        "no membership was ever opened"
+    );
 }
 
 fn lifecycle_without_scanners(lc: &Lifecycle<SqlStore>, blobs: &BlobStore) -> Lifecycle<SqlStore> {

@@ -1,9 +1,15 @@
-//! The embedded `none`-class stub scanner adapter. It reads no bytes and
-//! has no egress: its verdict comes from the artifact's facts
-//! (`STUB.toml` `verdict`, `scan_delay_ms`), so tests steer it.
+//! The embedded `none`-class stub scanner adapter. It has no egress: it
+//! reads the job's bytes by their signed URL only to check the digest, and
+//! its verdict comes from the artifact's facts (`STUB.toml` `verdict`,
+//! `scan_delay_ms`), so tests steer it. It answers with the full v1 result
+//! envelope (result-envelope.schema.json), and `unsupported` for a media
+//! type other than the stub type's. A scripted stub ([`Script`]) answers
+//! as told instead, under any adapter name (advisory and egress tests).
+
+use crate::stub::STUB_MEDIA_TYPE;
+use registry_worker_kit::envelope::{Envelope, Finding, FindingKind, Severity, malware};
 
 use registry_worker_kit::{JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob};
-use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -11,6 +17,42 @@ use tokio::sync::watch;
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// A fixed answer, for tests that need an adapter other than the stub's
+/// facts to steer: its verdict, a delay, or a failure on every attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Script {
+    /// `clean`, `findings` or `malicious`; `None`: from the facts.
+    pub verdict: Option<String>,
+    /// Waits this long first (heartbeating).
+    pub delay: Option<Duration>,
+    /// Every attempt fails (`outcome: failed`).
+    pub fail: bool,
+}
+
+/// The findings a stub verdict stands for.
+fn findings_for(verdict: &str) -> Vec<Finding> {
+    match verdict {
+        "malicious" => vec![malware(
+            "STUB-MAL-1",
+            "the stub archive declares itself malicious",
+        )],
+        "findings" => vec![Finding {
+            id: "STUB-VULN-1".to_owned(),
+            aliases: Vec::new(),
+            kind: FindingKind::Vuln,
+            severity: Severity::High,
+            cvss: None,
+            location: None,
+            message: "the stub archive declares a finding".to_owned(),
+            fixed_in: Vec::new(),
+            url: None,
+            stage: None,
+            extra: serde_json::Map::new(),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 /// How waiting out a scan ended.
@@ -25,6 +67,7 @@ pub struct StubAdapter {
     name: String,
     version: String,
     worker: String,
+    script: Option<Script>,
 }
 
 impl StubAdapter {
@@ -34,7 +77,15 @@ impl StubAdapter {
             name: name.to_owned(),
             version: version.to_owned(),
             worker: worker.to_owned(),
+            script: None,
         }
+    }
+
+    /// Answers as `script` says instead of from the facts.
+    #[must_use]
+    pub fn scripted(mut self, script: Script) -> Self {
+        self.script = Some(script);
+        self
     }
 
     /// Waits out a scan of `delay`, heartbeating at a third of the lease
@@ -129,13 +180,16 @@ impl StubAdapter {
                     }
                 }
                 let extra = &job.payload["facts"]["extra"];
-                let verdict = extra["verdict"].as_str().unwrap_or("clean").to_owned();
-                let delay = extra["scan_delay_ms"].as_u64().unwrap_or(0);
-                if delay > 0 {
-                    match self
-                        .scan_for(&job, Duration::from_millis(delay), &mut stop)
-                        .await
-                    {
+                let script = self.script.clone().unwrap_or_default();
+                let verdict = script
+                    .verdict
+                    .clone()
+                    .unwrap_or_else(|| extra["verdict"].as_str().unwrap_or("clean").to_owned());
+                let delay = script.delay.unwrap_or(Duration::from_millis(
+                    extra["scan_delay_ms"].as_u64().unwrap_or(0),
+                ));
+                if !delay.is_zero() {
+                    match self.scan_for(&job, delay, &mut stop).await {
                         Waited::Done => {}
                         // Stopping, or the lease is gone: post nothing.
                         Waited::Stopped => continue,
@@ -153,17 +207,29 @@ impl StubAdapter {
                         }
                     }
                 }
-                let result = JobResult {
-                    fencing: job.fencing,
-                    idempotency_key: job.idempotency_key.clone(),
-                    outcome: JobOutcome::Done,
-                    result: Some(json!({
-                        "scanner": { "name": self.name, "version": self.version, "db_version": "0" },
-                        "status": "completed",
-                        "verdict": verdict,
-                    })),
-                    error: None,
+                if script.fail {
+                    let failed = JobResult {
+                        fencing: job.fencing,
+                        idempotency_key: job.idempotency_key.clone(),
+                        outcome: JobOutcome::Failed,
+                        result: None,
+                        error: Some(registry_worker_kit::JobError {
+                            code: "stub.scripted_failure".to_owned(),
+                            message: "this stub is scripted to fail".to_owned(),
+                        }),
+                    };
+                    let _ = self.client.result(&job.id, failed).await;
+                    continue;
+                }
+                let envelope = Envelope::for_job(&job, &self.name, &self.version, "0");
+                let envelope = if self.script.is_none()
+                    && job.payload["media_type"].as_str() != Some(STUB_MEDIA_TYPE)
+                {
+                    envelope.unsupported("the stub adapter scans stub archives only")
+                } else {
+                    envelope.completed(findings_for(&verdict))
                 };
+                let result = envelope.into_result(&job);
                 if let Err(e) = self.client.result(&job.id, result).await {
                     tracing::warn!(job = %job.id, error = %e, "stub adapter could not post a result");
                 }
@@ -177,6 +243,7 @@ mod tests {
     use super::*;
     use registry_types::Result;
     use registry_worker_kit::{BoxFuture, Heartbeat, ResultStatus};
+    use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

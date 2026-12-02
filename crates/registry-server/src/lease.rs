@@ -6,14 +6,17 @@
 //! and idempotent (AD-33); a scan that goes dead quarantines what waits on
 //! it (R7).
 
+use openseat_telemetry::Metrics;
+use registry_blob::BlobStore;
 use registry_jobs::{Executor, Jobs, spec};
 use registry_lifecycle::{Lifecycle, NewVerdict};
 use registry_repo::Repos;
-use registry_store::{Completion, Job, JobRepo, LifecycleRepo, Outbox, SqlStore};
+use registry_store::{Blob, Completion, Job, JobRepo, LifecycleRepo, Outbox, SqlStore};
 use registry_types::event::kind;
 use registry_types::id::JobId;
 use registry_types::time::{SharedClock, rfc3339};
 use registry_types::{Error, JobState, RegistryCode, Result};
+use registry_worker_kit::envelope::{Envelope, ScanStatus};
 use registry_worker_kit::{
     BlobLimits, BoxFuture, Heartbeat, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
     ResultStatus, parse_wait,
@@ -29,10 +32,14 @@ pub struct LeaseBackend {
     pub clock: SharedClock,
     /// Added to a job's timeout for its blob URL's lifetime.
     pub url_margin: Duration,
+    /// Where scan reports are written (AD-61).
+    pub blobs: BlobStore,
+    pub metrics: Metrics,
 }
 
-/// After a job went `dead`: a dead scan quarantines every decision still
-/// waiting on its digest (`lifecycle.scanner_unavailable`, INV-6).
+/// After a job went `dead`: a dead scan by a required adapter quarantines
+/// every decision still waiting on its verdict (`lifecycle.scanner_unavailable`,
+/// INV-6); an advisory adapter's dead scan moves nothing (R1).
 pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
     if job.state != JobState::Dead || job.kind != kind::SCAN {
         return;
@@ -40,7 +47,11 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
     let Some(digest) = job.subject_digest else {
         return;
     };
-    match lifecycle.scan_dead_digest(digest).await {
+    let quarantined = match job.payload["adapter"].as_str() {
+        Some(adapter) => lifecycle.scan_dead_for(digest, adapter).await,
+        None => lifecycle.scan_dead_digest(digest).await,
+    };
+    match quarantined {
         Ok(q) if !q.is_empty() => {
             tracing::warn!(job = %job.id, %digest, quarantined = q.len(), "a required scan went dead; quarantined what waited on it");
         }
@@ -99,66 +110,7 @@ impl LeaseBackend {
                 Ok(ResultStatus::Recorded)
             }
             JobOutcome::Done if job.kind == registry_types::event::kind::SCAN => {
-                let result = r.result.clone().ok_or_else(|| result_invalid("result"))?;
-                let text = |v: &Value, f: &str| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| result_invalid(f))
-                };
-                let version = text(&result["scanner"]["version"], "scanner.version")?;
-                let db = result["scanner"]["db_version"]
-                    .as_str()
-                    .unwrap_or("0")
-                    .to_owned();
-                let status = text(&result["status"], "status")?;
-                let verdict = text(&result["verdict"], "verdict")?;
-                if !["completed", "failed", "unsupported"].contains(&status.as_str()) {
-                    return Err(result_invalid("status"));
-                }
-                if !["clean", "findings", "malicious", "error"].contains(&verdict.as_str()) {
-                    return Err(result_invalid("verdict"));
-                }
-                if status != "completed" || verdict == "error" {
-                    // An error result is retried as a job failure (AD-31).
-                    let after = self.jobs.fail(&job, r.fencing, "scan.error").await?;
-                    after_dead(&self.lifecycle, &after).await;
-                    return Ok(ResultStatus::Recorded);
-                }
-                let adapter = job.payload["adapter"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let digest = job.subject_digest.ok_or_else(|| result_invalid("digest"))?;
-                // The verdict first: a crash before the completion leaves a
-                // job that is retried and finds the verdict stored.
-                self.lifecycle
-                    .record_verdict(
-                        Some(job.id),
-                        NewVerdict {
-                            digest,
-                            adapter,
-                            adapter_version: version,
-                            db_epoch: db,
-                            status,
-                            verdict,
-                            envelope: result.clone(),
-                        },
-                    )
-                    .await?;
-                let done = self
-                    .jobs
-                    .complete(
-                        &job,
-                        r.fencing,
-                        &r.idempotency_key,
-                        Some(result),
-                        Outbox::new(),
-                    )
-                    .await?;
-                Ok(match done {
-                    Completion::Recorded => ResultStatus::Recorded,
-                    Completion::AlreadyDone => ResultStatus::AlreadyDone,
-                })
+                self.scan_result(&job, &r).await
             }
             JobOutcome::Done => {
                 self.jobs
@@ -167,6 +119,135 @@ impl LeaseBackend {
                 Ok(ResultStatus::Recorded)
             }
         }
+    }
+}
+
+impl LeaseBackend {
+    /// A scan job's `done` result (AD-61): the whole envelope is checked
+    /// against result-envelope.schema.json and the job; `failed` is a job
+    /// failure (retried, then dead); `unsupported` completes the job with
+    /// no verdict and fails closed what waits on a required adapter;
+    /// `completed` stores its reports as blobs, then the verdict (with the
+    /// reports replaced by `{media_type, digest, size}`), then completes.
+    async fn scan_result(&self, job: &Job, r: &JobResult) -> Result<ResultStatus> {
+        let result = r.result.clone().ok_or_else(|| result_invalid("result"))?;
+        let env = Envelope::parse(&result).map_err(|f| result_invalid(&f))?;
+        let adapter = job.payload["adapter"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let digest = job.subject_digest.ok_or_else(|| result_invalid("digest"))?;
+        if env.subject.digest != digest.to_string() {
+            return Err(result_invalid("subject.digest"));
+        }
+        if env.scanner.name != adapter {
+            return Err(result_invalid("scanner.name"));
+        }
+        if env.job_id != job.id.to_string() {
+            return Err(result_invalid("job_id"));
+        }
+        let complete = |stored: Value| async move {
+            let done = self
+                .jobs
+                .complete(
+                    job,
+                    r.fencing,
+                    &r.idempotency_key,
+                    Some(stored),
+                    Outbox::new(),
+                )
+                .await?;
+            Ok::<_, Error>(match done {
+                Completion::Recorded => ResultStatus::Recorded,
+                Completion::AlreadyDone => ResultStatus::AlreadyDone,
+            })
+        };
+        match env.status {
+            ScanStatus::Failed => {
+                // A scanner error is retried as a job failure (AD-31).
+                let after = self.jobs.fail(job, r.fencing, "scan.error").await?;
+                after_dead(&self.lifecycle, &after).await;
+                Ok(ResultStatus::Recorded)
+            }
+            ScanStatus::Unsupported => {
+                // Not retried: the same file stays unsupported. Fail closed
+                // first; a crash before the completion repeats it.
+                self.lifecycle.scan_unsupported(digest, &adapter).await?;
+                complete(result).await
+            }
+            ScanStatus::Completed => {
+                let stored = self.store_reports(&env, &result).await?;
+                // The verdict first: a crash before the completion leaves a
+                // job that is retried and finds the verdict stored.
+                self.lifecycle
+                    .record_verdict(
+                        Some(job.id),
+                        NewVerdict {
+                            digest,
+                            adapter: adapter.clone(),
+                            adapter_version: env.scanner.version.clone(),
+                            db_epoch: env.scanner.db_version.clone(),
+                            status: env.status.as_str().to_owned(),
+                            verdict: env.verdict.as_str().to_owned(),
+                            envelope: stored.clone(),
+                        },
+                    )
+                    .await?;
+                let waited = self.clock.now().saturating_sub(job.created_at);
+                let egress = self
+                    .lifecycle
+                    .scanner(&adapter)
+                    .map_or("unknown", |s| s.egress.as_str());
+                self.metrics.scan_finished(
+                    Duration::from_millis(u64::try_from(waited).unwrap_or(0)),
+                    &adapter,
+                    egress,
+                    band(job.priority),
+                );
+                complete(stored).await
+            }
+        }
+    }
+
+    /// Writes each report as a blob and returns the envelope to store,
+    /// its reports replaced by `{media_type, digest, size}`.
+    async fn store_reports(&self, env: &Envelope, result: &Value) -> Result<Value> {
+        let mut stored = result.clone();
+        if env.reports.is_empty() {
+            return Ok(stored);
+        }
+        let now = self.clock.now();
+        let mut rows = Vec::new();
+        let mut refs = Vec::new();
+        for report in &env.reports {
+            let bytes = report.bytes().ok_or_else(|| result_invalid("reports"))?;
+            let blob = self.blobs.put_doc(bytes::Bytes::from(bytes)).await?;
+            let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
+            rows.push(Blob {
+                digest: blob.digest(),
+                size,
+                created_at: now,
+            });
+            refs.push(serde_json::json!({
+                "media_type": report.media_type,
+                "digest": blob.digest().to_string(),
+                "size": size,
+            }));
+        }
+        self.store.put_blobs(&rows).await?;
+        stored["reports"] = Value::from(refs);
+        Ok(stored)
+    }
+}
+
+/// The priority band of a scan job, as the metric labels it.
+fn band(priority: i64) -> &'static str {
+    use registry_types::event::priority as p;
+    match priority {
+        x if x <= p::FIRST_FETCH => "first_fetch",
+        x if x <= p::HOSTED_UPLOAD => "upload",
+        x if x <= p::PRESCAN => "prescan",
+        _ => "rescan",
     }
 }
 
@@ -224,10 +305,49 @@ impl LeaseBackend {
         payload
     }
 
+    /// The lease-time egress re-check (AD-60, INV-10): a `content`
+    /// adapter's scan whose digest no eligible repository holds any more
+    /// (made private, opt-in removed) is moved to `dead` with
+    /// `jobs.egress_refused` instead of being handed out; the dead-scan
+    /// path then fails closed what waits on it.
+    async fn egress_refused(&self, j: &Job) -> Result<bool> {
+        if j.kind != kind::SCAN || j.payload["egress"].as_str() != Some("content") {
+            return Ok(false);
+        }
+        let (Some(digest), Some(adapter)) = (j.subject_digest, j.payload["adapter"].as_str())
+        else {
+            return Ok(false);
+        };
+        if self.lifecycle.content_eligible(digest, adapter).await? {
+            return Ok(false);
+        }
+        let dead = self
+            .store
+            .kill_job(
+                j.id,
+                j.fencing,
+                RegistryCode::JobsEgressRefused.as_str(),
+                self.clock.now(),
+            )
+            .await?;
+        tracing::warn!(job = %j.id, %adapter, "a content scan may no longer receive its file; moved to dead");
+        after_dead(&self.lifecycle, &dead).await;
+        Ok(true)
+    }
+
     /// Whether the work of a leased job is no longer needed: a scan whose
     /// digest no decision waits on any more.
     async fn cancelled(&self, j: &Job) -> Result<bool> {
         if j.kind != kind::SCAN {
+            return Ok(false);
+        }
+        // An advisory verdict is recorded whenever it arrives (R1), so an
+        // advisory scan is never called off.
+        let advisory = j.payload["adapter"]
+            .as_str()
+            .and_then(|a| self.lifecycle.scanner(a))
+            .is_some_and(|s| !s.required);
+        if advisory {
             return Ok(false);
         }
         let Some(digest) = j.subject_digest else {
@@ -275,7 +395,14 @@ impl LeaseBackend {
             )
             .await?;
         let ttl = i64::try_from(self.jobs.config().lease_ttl.as_millis()).unwrap_or(i64::MAX);
-        Ok(jobs
+        let mut granted = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            if self.egress_refused(&j).await? {
+                continue;
+            }
+            granted.push(j);
+        }
+        Ok(granted
             .into_iter()
             .map(|j| LeasedJob {
                 id: j.id.to_string(),

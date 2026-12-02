@@ -96,7 +96,19 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-testkit",
             "registry-auth",
             "openseat-token",
+            // E03 AD-71: the embedded OSV adapter (feature embedded-osv).
+            "registry-adapter-osv",
         ],
+    ),
+    // E03 (arch-epic-e03 Crate boundaries): adapters and the kit reach the
+    // server only through the lease API.
+    (
+        "registry-adapter-osv",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    (
+        "registry-adapter-kit",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
     ),
     ("openseat-starlark-host", &[]),
     (
@@ -117,10 +129,23 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// `starlark_map`, …).
 const EXTERNAL_ONLY: &[(&str, &[&str])] = &[("starlark", &["openseat-starlark-host"])];
 
+/// Workspace crates a crate's tests may use beyond [`ALLOWED`]: an
+/// adapter's tests start a registry in process to drive it, and run the
+/// conformance kit over it (E03 AD-72). Never a normal dependency.
+const DEV_ALLOWED: &[(&str, &[&str])] = &[(
+    "registry-adapter-osv",
+    &[
+        "registry-server",
+        "registry-testkit",
+        "registry-adapter-kit",
+    ],
+)];
+
 /// Crates that may depend on a workspace crate only optionally (behind a
 /// feature), never in a default build.
 const OPTIONAL_ONLY: &[(&str, &str)] = &[
     ("registry-server", "registry-testkit"),
+    ("registry-server", "registry-adapter-osv"),
     ("registry-ext", "registry-testkit"),
 ];
 
@@ -240,6 +265,12 @@ fn violations(deps: &BTreeMap<String, BTreeSet<Dep>>) -> Vec<String> {
                 continue;
             }
             if dep.dev && dep.name == *name {
+                continue;
+            }
+            let dev_allowed = DEV_ALLOWED
+                .iter()
+                .any(|(n, d)| n == name && d.contains(&dep.name.as_str()));
+            if dep.dev && dev_allowed {
                 continue;
             }
             if !allowed.contains(&dep.name.as_str()) {
@@ -364,6 +395,46 @@ mod tests {
             ("registry-worker-kit", &["registry-types", "openseat-error"]),
         ]);
         assert!(violations(&g).is_empty());
+    }
+
+    /// E03: an adapter reaches the server only through the lease API; its
+    /// tests may start one; the server links the OSV adapter only behind
+    /// its feature.
+    #[test]
+    fn adapters_never_link_the_server() {
+        let mut g = graph(&[
+            ("registry-server", &["registry-adapter-osv?"]),
+            (
+                "registry-adapter-osv",
+                &["registry-worker-kit", "registry-server"],
+            ),
+            ("registry-worker-kit", &[]),
+        ]);
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-adapter-osv` may not depend on `registry-server`"]
+        );
+        let osv = g.get_mut("registry-adapter-osv").unwrap();
+        osv.retain(|d| d.name != "registry-server");
+        osv.insert(Dep {
+            name: "registry-server".into(),
+            optional: false,
+            dev: true,
+        });
+        assert!(violations(&g).is_empty(), "a test may start a registry");
+        g.insert(
+            "registry-server".into(),
+            [Dep {
+                name: "registry-adapter-osv".into(),
+                optional: false,
+                dev: false,
+            }]
+            .into(),
+        );
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-server` may depend on `registry-adapter-osv` only behind a feature"]
+        );
     }
 
     #[test]

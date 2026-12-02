@@ -118,7 +118,16 @@ async fn crit3_orgs_and_repositories_through_the_api() {
             .iter()
             .map(|e| e["type"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(types, ["organisation.created", "repository.created"]);
+        // The scanner registration was recorded at the first start (story
+        // 3.1 crit 1).
+        assert_eq!(
+            types,
+            [
+                "scanner.registered",
+                "organisation.created",
+                "repository.created"
+            ]
+        );
         reg.stop().await;
     }
 }
@@ -241,7 +250,7 @@ async fn crit4_upload_moves_through_the_gate_and_appears_only_when_published() {
         let d = reg.decision(&id).await;
         assert_eq!(d["verdicts"][0]["adapter"], "stub");
         assert_eq!(d["verdicts"][0]["verdict"], "clean");
-        assert_eq!(d["policy_revision"], "builtin:required-clean@1");
+        assert_eq!(d["policy_revision"], "builtin:required-clean@2");
         reg.stop().await;
     }
 }
@@ -962,7 +971,24 @@ async fn declared_digests_and_the_upload_limit_are_enforced() {
 async fn a_bad_verdict_rejects_the_upload() {
     let reg: Reg = start(Backend::Sqlite).await;
     reg.repo("stubs").await;
-    for (name, verdict) in [("found", "findings"), ("evil", "malicious")] {
+    // A finding rejects; a malicious verdict quarantines (owner ruling
+    // OQ-31, story 3.1). Neither is ever served or listed.
+    for (name, verdict, state, reason, status) in [
+        (
+            "found",
+            "findings",
+            "rejected",
+            "lifecycle.policy_denied",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "evil",
+            "malicious",
+            "quarantined",
+            "policy.malicious",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
         let r = reg
             .upload(
                 "stubs",
@@ -973,14 +999,14 @@ async fn a_bad_verdict_rejects_the_upload() {
             .await;
         assert_eq!(r.status, StatusCode::CREATED);
         let id = r.json()["decision_id"].as_str().unwrap().to_owned();
-        let d = reg.wait_state(&id, "rejected").await;
-        assert_eq!(d["reason"], "lifecycle.policy_denied");
+        let d = reg.wait_state(&id, state).await;
+        assert_eq!(d["reason"], reason);
         let r = reg
             .get(&format!(
                 "/default/stubs/files/{name}/1.0/{name}-1.0.tar.gz"
             ))
             .await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.status, status);
     }
     assert_eq!(
         reg.get("/default/stubs/simple/").await.json()["packages"],

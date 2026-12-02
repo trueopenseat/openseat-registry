@@ -248,6 +248,16 @@ pub trait LifecycleRepo: Send + Sync {
         &self,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
+    /// Current decisions, in any state, whose artifact has `digest`, in
+    /// any repository (E03 AD-60: egress eligibility at lease time).
+    fn current_for_digest(
+        &self,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
+    /// Records blob rows (idempotent by digest) for bytes already written
+    /// to the blob store that no membership holds: scan reports (E03
+    /// AD-61).
+    fn put_blobs(&self, blobs: &[Blob]) -> impl Future<Output = StoreResult<()>> + Send;
     fn verdicts_for_digest(
         &self,
         digest: Digest,
@@ -632,6 +642,17 @@ pub trait JobRepo: Send + Sync {
         backoff: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Job>> + Send;
+    /// Moves a leased job straight to `dead` (with a `job.dead` event),
+    /// whatever its attempts: work that may never run, such as a content
+    /// scan the digest's repositories may no longer send (E03 AD-60,
+    /// `jobs.egress_refused`).
+    fn kill_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        error: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Job>> + Send;
     /// Turns expired leases into `failed` or `dead`; `backoff(attempts,
     /// id)` gives each retry's delay. Returns the jobs changed. With a
     /// `fence` (the scheduler's, AD-40) it changes nothing and returns
@@ -667,6 +688,24 @@ pub trait JobRepo: Send + Sync {
         &self,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<registry_types::Digest>>> + Send;
+}
+
+/// Scanner registrations as last seen at start (E03 AD-59).
+pub trait ScannerRepo: Send + Sync {
+    /// Every stored registration: name → registration JSON text.
+    fn scanner_registrations(
+        &self,
+    ) -> impl Future<Output = StoreResult<std::collections::BTreeMap<String, String>>> + Send;
+    /// Replaces the stored registrations with `next`, with the outbox,
+    /// if they still equal `expected`; else [`StoreError::Conflict`]
+    /// (another replica wrote them first: read again).
+    fn replace_scanner_registrations(
+        &self,
+        expected: &std::collections::BTreeMap<String, String>,
+        next: &std::collections::BTreeMap<String, String>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
 /// Named fenced leases (Hub `LeaseRepo`, verbatim semantics).
@@ -804,7 +843,8 @@ pub trait StoreMeta: Send + Sync {
 
 /// Everything a registry store provides.
 pub trait Store:
-    OrgRepo
+    ScannerRepo
+    + OrgRepo
     + RepositoryRepo
     + LifecycleRepo
     + IndexDocRepo
@@ -824,7 +864,8 @@ pub trait Store:
 }
 
 impl<T> Store for T where
-    T: OrgRepo
+    T: ScannerRepo
+        + OrgRepo
         + RepositoryRepo
         + LifecycleRepo
         + IndexDocRepo

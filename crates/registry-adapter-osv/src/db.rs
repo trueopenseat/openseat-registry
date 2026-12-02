@@ -1,0 +1,466 @@
+//! A local copy of OSV data (osv.dev ecosystem dumps and the
+//! ossf/malicious-packages `osv/` tree share the OSV schema): every
+//! `*.json` file under a directory, indexed by (ecosystem, package name).
+//! Lookups never leave the host; only feed refreshes do (egress
+//! `metadata`).
+
+use registry_worker_kit::envelope::{Finding, FindingKind, Severity};
+use serde_json::{Map, Value};
+use sha2::Digest as _;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Files larger than this are not read (a feed is many small entries).
+const MAX_ENTRY_BYTES: u64 = 16 << 20;
+
+/// One affected range (OSV `affected[].ranges[]`, types `ECOSYSTEM` and
+/// `SEMVER`; `GIT` ranges name commits and are ignored).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Introduced(String),
+    Fixed(String),
+    LastAffected(String),
+}
+
+/// One advisory's entry for one package.
+#[derive(Clone, Debug)]
+pub struct Advisory {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub summary: String,
+    /// From the malicious-packages feed (a `MAL-` id or its origins).
+    pub malicious: bool,
+    pub severity: Severity,
+    versions: Vec<String>,
+    ranges: Vec<Vec<Event>>,
+    pub fixed: Vec<String>,
+    /// The entry as read, for the raw report.
+    pub raw: Value,
+}
+
+impl Advisory {
+    /// Whether `version` is affected.
+    pub fn affects(&self, version: &str) -> bool {
+        if self.versions.iter().any(|v| v == version) {
+            return true;
+        }
+        self.ranges.iter().any(|events| {
+            let mut affected = false;
+            for e in events {
+                match e {
+                    Event::Introduced(i) => {
+                        if i == "0" || compare(version, i).is_ge() {
+                            affected = true;
+                        }
+                    }
+                    Event::Fixed(f) => {
+                        if compare(version, f).is_ge() {
+                            affected = false;
+                        }
+                    }
+                    Event::LastAffected(l) => {
+                        if compare(version, l).is_gt() {
+                            affected = false;
+                        }
+                    }
+                }
+            }
+            affected
+        })
+    }
+
+    /// The envelope finding for this advisory on `package@version`.
+    pub fn finding(&self, package: &str, version: &str) -> Finding {
+        let message = if self.summary.is_empty() {
+            if self.malicious {
+                "listed as a malicious package".to_owned()
+            } else {
+                "listed as vulnerable".to_owned()
+            }
+        } else {
+            self.summary.chars().take(2000).collect()
+        };
+        Finding {
+            id: self.id.chars().take(200).collect(),
+            aliases: self.aliases.clone(),
+            kind: if self.malicious {
+                FindingKind::Malware
+            } else {
+                FindingKind::Vuln
+            },
+            severity: self.severity,
+            cvss: None,
+            location: Some(format!("{package}@{version}")),
+            message,
+            fixed_in: self.fixed.clone(),
+            url: Some(format!("https://osv.dev/vulnerability/{}", self.id)),
+            stage: None,
+            extra: Map::new(),
+        }
+    }
+}
+
+/// Compares two versions token by token: digit runs numerically, other
+/// runs as text; a missing token sorts first (`1.0 < 1.0.1`). A generic
+/// order, right for the dotted versions of the fixture ecosystems and the
+/// common cases of real ones; explicit `versions` lists are matched
+/// exactly.
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    fn tokens(s: &str) -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for c in s.chars() {
+            if !c.is_ascii_alphanumeric() {
+                out.push((false, String::new()));
+                continue;
+            }
+            let digit = c.is_ascii_digit();
+            match out.last_mut() {
+                Some((d, t)) if !t.is_empty() && *d == digit => t.push(c),
+                Some((d, t)) if t.is_empty() => {
+                    *d = digit;
+                    t.push(c);
+                }
+                _ => out.push((digit, c.to_string())),
+            }
+        }
+        out.retain(|(_, t)| !t.is_empty());
+        out
+    }
+    let (ta, tb) = (tokens(a), tokens(b));
+    for i in 0..ta.len().max(tb.len()) {
+        let ord = match (ta.get(i), tb.get(i)) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some((true, x)), Some((true, y))) => {
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+            }
+            // A number sorts after text (1.0rc1 < 1.0.1).
+            (Some((true, _)), Some((false, _))) => std::cmp::Ordering::Greater,
+            (Some((false, _)), Some((true, _))) => std::cmp::Ordering::Less,
+            (Some((false, x)), Some((false, y))) => x.cmp(y),
+        };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// A package name as its ecosystem compares names: PyPI's normal form
+/// (PEP 503), others as written.
+pub fn normalise(ecosystem: &str, name: &str) -> String {
+    if ecosystem == "PyPI" {
+        let mut out = String::new();
+        let mut sep = false;
+        for c in name.chars() {
+            if matches!(c, '-' | '_' | '.') {
+                sep = true;
+                continue;
+            }
+            if sep && !out.is_empty() {
+                out.push('-');
+            }
+            sep = false;
+            out.extend(c.to_lowercase());
+        }
+        out
+    } else {
+        name.to_owned()
+    }
+}
+
+fn severity_of(entry: &Value, malicious: bool) -> Severity {
+    if malicious {
+        return Severity::Critical;
+    }
+    let word = entry["database_specific"]["severity"]
+        .as_str()
+        .or_else(|| {
+            entry["affected"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|a| a["ecosystem_specific"]["severity"].as_str())
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match word.as_str() {
+        "critical" => Severity::Critical,
+        "high" => Severity::High,
+        "moderate" | "medium" => Severity::Medium,
+        "low" => Severity::Low,
+        _ => Severity::Unknown,
+    }
+}
+
+fn texts(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The data: advisories by (ecosystem, normalised name), and its epoch.
+#[derive(Clone, Debug, Default)]
+pub struct OsvDb {
+    by_package: HashMap<(String, String), Vec<Advisory>>,
+    epoch: String,
+    entries: usize,
+}
+
+impl OsvDb {
+    /// No data: every lookup is clean. Its epoch says so.
+    pub fn empty() -> Self {
+        Self {
+            by_package: HashMap::new(),
+            epoch: "osv:empty".to_owned(),
+            entries: 0,
+        }
+    }
+
+    /// The data epoch (scanner-adapter.yaml `epochs`): equal strings mean
+    /// the same data. A digest of every entry file's path and bytes.
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    /// How many OSV entries were read.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// Reads every `*.json` under `dir` (directories whose name starts
+    /// with `.` are skipped: they hold a refresh in progress). A file that
+    /// is not an OSV entry, or a withdrawn one, is skipped. A missing
+    /// directory is an empty database.
+    pub fn load(dir: &Path) -> Result<OsvDb, String> {
+        let mut files = Vec::new();
+        collect(dir, &mut files)?;
+        files.sort();
+        let mut hasher = sha2::Sha256::new();
+        let mut db = OsvDb::default();
+        for path in &files {
+            let rel = path.strip_prefix(dir).unwrap_or(path);
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            hasher.update(rel.to_string_lossy().as_bytes());
+            hasher.update([0]);
+            hasher.update(sha2::Sha256::digest(&bytes));
+            let Ok(entry) = serde_json::from_slice::<Value>(&bytes) else {
+                tracing::debug!(file = %path.display(), "not JSON; skipped");
+                continue;
+            };
+            // A dump file may hold one entry or an array of them.
+            let list = match entry {
+                Value::Array(a) => a,
+                one => vec![one],
+            };
+            for e in list {
+                if db.add(e) {
+                    db.entries += 1;
+                }
+            }
+        }
+        db.epoch = if db.entries == 0 {
+            "osv:empty".to_owned()
+        } else {
+            format!(
+                "osv:{}:{}",
+                &hex::encode(hasher.finalize())[..16],
+                db.entries
+            )
+        };
+        Ok(db)
+    }
+
+    /// Indexes one OSV entry; `false` when it is not one (or withdrawn).
+    fn add(&mut self, entry: Value) -> bool {
+        let Some(id) = entry["id"].as_str().map(str::to_owned) else {
+            return false;
+        };
+        if entry.get("withdrawn").is_some_and(|w| !w.is_null()) {
+            return false;
+        }
+        let Some(affected) = entry["affected"].as_array().cloned() else {
+            return false;
+        };
+        let origins = |v: &Value| v["database_specific"]["malicious-packages-origins"].is_array();
+        let malicious = id.starts_with("MAL-") || origins(&entry) || affected.iter().any(origins);
+        let severity = severity_of(&entry, malicious);
+        let summary = entry["summary"]
+            .as_str()
+            .or_else(|| entry["details"].as_str())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let mut any = false;
+        for a in &affected {
+            let (Some(eco), Some(name)) = (
+                a["package"]["ecosystem"].as_str(),
+                a["package"]["name"].as_str(),
+            ) else {
+                continue;
+            };
+            // `PyPI:3.11`-style suffixes name a release line; the base
+            // ecosystem is what packages are filed under.
+            let eco = eco.split(':').next().unwrap_or(eco).to_owned();
+            let mut ranges = Vec::new();
+            let mut fixed = Vec::new();
+            for r in a["ranges"].as_array().into_iter().flatten() {
+                if !matches!(r["type"].as_str(), Some("ECOSYSTEM" | "SEMVER")) {
+                    continue;
+                }
+                let mut events = Vec::new();
+                for ev in r["events"].as_array().into_iter().flatten() {
+                    if let Some(v) = ev["introduced"].as_str() {
+                        events.push(Event::Introduced(v.to_owned()));
+                    } else if let Some(v) = ev["fixed"].as_str() {
+                        fixed.push(v.to_owned());
+                        events.push(Event::Fixed(v.to_owned()));
+                    } else if let Some(v) = ev["last_affected"].as_str() {
+                        events.push(Event::LastAffected(v.to_owned()));
+                    }
+                }
+                ranges.push(events);
+            }
+            let adv = Advisory {
+                id: id.clone(),
+                aliases: texts(&entry["aliases"]),
+                summary: summary.clone(),
+                malicious,
+                severity,
+                versions: texts(&a["versions"]),
+                ranges,
+                fixed,
+                raw: entry.clone(),
+            };
+            let key = (eco.clone(), normalise(&eco, name));
+            self.by_package.entry(key).or_default().push(adv);
+            any = true;
+        }
+        any
+    }
+
+    /// The advisories affecting `name@version` in `ecosystem`, one per id,
+    /// in id order.
+    pub fn matches(&self, ecosystem: &str, name: &str, version: &str) -> Vec<&Advisory> {
+        let key = (ecosystem.to_owned(), normalise(ecosystem, name));
+        let mut by_id: BTreeMap<&str, &Advisory> = BTreeMap::new();
+        for a in self.by_package.get(&key).into_iter().flatten() {
+            if a.affects(version) {
+                by_id.entry(a.id.as_str()).or_insert(a);
+            }
+        }
+        by_id.into_values().collect()
+    }
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+    };
+    for e in read {
+        let e = e.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let name = e.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = e.path();
+        let meta = e
+            .metadata()
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            collect(&path, out)?;
+        } else if path.extension().is_some_and(|x| x == "json") && meta.len() <= MAX_ENTRY_BYTES {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write(dir: &Path, name: &str, v: &Value) {
+        std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn versions_compare_token_by_token() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare("1.10", "1.9"), Greater);
+        assert_eq!(compare("1.0", "1.0.0"), Less);
+        assert_eq!(compare("2.0", "2.0"), Equal);
+        assert_eq!(compare("1.0rc1", "1.0.1"), Less);
+        assert_eq!(compare("01.2", "1.2"), Equal);
+    }
+
+    #[test]
+    fn entries_match_by_versions_and_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "MAL-1.json",
+            &json!({
+                "id": "MAL-2026-1", "summary": "Malicious code in evil (PyPI)",
+                "affected": [{ "package": { "ecosystem": "PyPI", "name": "Evil_Pkg" },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }] }]
+            }),
+        );
+        write(
+            dir.path(),
+            "GHSA.json",
+            &json!({
+                "id": "GHSA-xxxx", "aliases": ["CVE-2026-1"], "summary": "bad parse",
+                "database_specific": { "severity": "MODERATE" },
+                "affected": [{ "package": { "ecosystem": "npm", "name": "lib" },
+                    "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "1.0.0" }, { "fixed": "1.2.0" }] }],
+                    "versions": ["0.9.0"] }]
+            }),
+        );
+        write(
+            dir.path(),
+            "withdrawn.json",
+            &json!({ "id": "W-1", "withdrawn": "2026-01-01T00:00:00Z",
+                "affected": [{ "package": { "ecosystem": "npm", "name": "lib" }, "versions": ["5.0.0"] }] }),
+        );
+        std::fs::write(dir.path().join("notes.json"), b"not json").unwrap();
+        let db = OsvDb::load(dir.path()).unwrap();
+        assert_eq!(db.entries(), 2);
+        assert!(db.epoch().starts_with("osv:") && db.epoch().ends_with(":2"));
+        let m = db.matches("PyPI", "evil-pkg", "3.1");
+        assert_eq!(m.len(), 1);
+        assert!(m[0].malicious);
+        assert_eq!(m[0].finding("evil-pkg", "3.1").kind, FindingKind::Malware);
+        assert_eq!(db.matches("npm", "lib", "1.1.5").len(), 1);
+        assert!(db.matches("npm", "lib", "1.2.0").is_empty(), "fixed");
+        assert_eq!(db.matches("npm", "lib", "0.9.0").len(), 1, "listed");
+        assert!(db.matches("npm", "lib", "5.0.0").is_empty(), "withdrawn");
+        let f = db.matches("npm", "lib", "1.0.0")[0].finding("lib", "1.0.0");
+        assert_eq!((f.kind, f.severity), (FindingKind::Vuln, Severity::Medium));
+        assert_eq!(f.fixed_in, ["1.2.0"]);
+        // The epoch follows the data.
+        let again = OsvDb::load(dir.path()).unwrap();
+        assert_eq!(again.epoch(), db.epoch());
+        write(
+            dir.path(),
+            "more.json",
+            &json!({ "id": "MAL-2", "affected": [{ "package": { "ecosystem": "npm", "name": "x" }, "versions": ["1"] }] }),
+        );
+        assert_ne!(OsvDb::load(dir.path()).unwrap().epoch(), db.epoch());
+        assert_eq!(
+            OsvDb::load(&dir.path().join("missing")).unwrap().epoch(),
+            "osv:empty"
+        );
+    }
+}

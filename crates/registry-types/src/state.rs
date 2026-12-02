@@ -57,6 +57,8 @@ words! {
         NeedsReview => "needs_review",
         Deny => "deny",
         ScannerFailed => "scanner_failed",
+        // malicious: a malicious verdict on a first scan (OQ-31; E03).
+        Malicious => "malicious",
         Approve => "approve",
         ReviewReject => "review_reject",
         Quarantine => "quarantine",

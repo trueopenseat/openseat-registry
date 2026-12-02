@@ -35,16 +35,25 @@ async fn lease(reg: &Reg, worker: &str, wait: &str) -> Vec<Value> {
     r.json()["jobs"].as_array().cloned().unwrap()
 }
 
+/// A v1 result envelope (result-envelope.schema.json) for a leased job.
+fn envelope(job: &Value, status: &str, verdict: &str) -> Value {
+    json!({
+        "schema": "openseat.scan-result/v1",
+        "job_id": job["id"],
+        "subject": { "digest": job["payload"]["digest"] },
+        "scanner": { "name": "stub", "version": "1", "db_version": "0" },
+        "status": status,
+        "verdict": verdict,
+        "findings": [],
+    })
+}
+
 fn clean_result(job: &Value, fencing: &Value) -> Value {
     json!({
         "fencing": fencing,
         "idempotency_key": job["idempotency_key"],
         "outcome": "done",
-        "result": {
-            "scanner": { "name": "stub", "version": "1", "db_version": "0" },
-            "status": "completed",
-            "verdict": "clean",
-        },
+        "result": envelope(job, "completed", "clean"),
     })
 }
 
@@ -251,6 +260,9 @@ async fn crit7_workers_read_through_signed_expiring_urls() {
                     "purl",
                     "facts",
                     "adapter",
+                    "egress",
+                    "db_epoch",
+                    "cause",
                     "blob_url"
                 ]
                 .contains(k),
@@ -401,11 +413,7 @@ async fn a_scan_failed_until_dead_quarantines_its_file() {
                     "fencing": job["fencing"],
                     "idempotency_key": job["idempotency_key"],
                     "outcome": "done",
-                    "result": {
-                        "scanner": { "name": "stub", "version": "1", "db_version": "0" },
-                        "status": "failed",
-                        "verdict": "error",
-                    },
+                    "result": envelope(&job, "failed", "error"),
                 })
             };
             let r = reg

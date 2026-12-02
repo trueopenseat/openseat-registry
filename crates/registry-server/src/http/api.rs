@@ -199,7 +199,18 @@ async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Resu
             .verdicts_for_digest(a.digest)
             .await?
             .into_iter()
-            .map(|x| json!({ "adapter": x.adapter, "verdict": x.verdict, "at": rfc3339(x.created_at) }))
+            .map(|x| {
+                json!({
+                    "adapter": x.adapter,
+                    "adapter_version": x.adapter_version,
+                    "db_epoch": x.db_epoch,
+                    "status": x.status,
+                    "verdict": x.verdict,
+                    "job_id": x.job_id.map(|j| j.to_string()),
+                    "envelope": x.envelope,
+                    "at": rfc3339(x.created_at),
+                })
+            })
             .collect();
         v["verdicts"] = json!(verdicts);
     }
@@ -509,6 +520,22 @@ fn check_repo_config(
     config: &Value,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
+    // An opt-in names registered content adapters only (AD-60).
+    if let Some(bad) = settings.content_opt_in.iter().find(|n| {
+        state
+            .lifecycle()
+            .scanner(n)
+            .is_none_or(|s| s.egress != registry_lifecycle::Egress::Content)
+    }) {
+        return Err(
+            Error::new(RegistryCode::RequestInvalid, "the request is not valid").with_detail(
+                json!({
+                    "field": "config.scanning.content_opt_in",
+                    "problem": format!("`{bad}` is not a registered content adapter"),
+                }),
+            ),
+        );
+    }
     if let Some(t) = state.repos.types().get(repo_type) {
         // Names are matched normalised (AD-45): a pattern the type would
         // write otherwise could never match (review F6).
@@ -829,6 +856,16 @@ async fn update_repo(
             .ok()
             .and_then(|s| s.upstream_url)
     };
+    if r.kind != RepoKind::Virtual
+        && (stored.visibility != r.visibility
+            || registry_lifecycle::content_opt_in(&stored)
+                != registry_lifecycle::content_opt_in(&r))
+    {
+        // A content adapter may now receive files it could not before
+        // (opt-in added, made public): offer the scans the waiting files
+        // may now have (AD-60). Removals are enforced at lease time.
+        state.lifecycle().enqueue_eligible(&stored).await?;
+    }
     if r.kind == RepoKind::Proxy && upstream(&r) != upstream(&stored) {
         // A new upstream: what the old one listed (and where its files
         // were) no longer counts; packages are read again on their next

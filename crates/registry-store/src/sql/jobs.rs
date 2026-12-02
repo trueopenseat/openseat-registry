@@ -401,6 +401,22 @@ impl JobRepo for SqlStore {
         Ok(out)
     }
 
+    async fn kill_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        error: &str,
+        now: Millis,
+    ) -> StoreResult<Job> {
+        let mut tx = self.begin_write().await?;
+        let mut job = Self::leased_job(&mut tx, id, fencing, now).await?;
+        // Dead at once: the attempt count no longer matters.
+        job.attempts = job.attempts.max(job.max_attempts);
+        let out = self.fail_in(&mut tx, &job, error, 0, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
     async fn reap_expired(
         &self,
         now: Millis,

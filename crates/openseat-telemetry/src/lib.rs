@@ -23,6 +23,9 @@ pub mod names {
     pub const AUTH_LOOKUP_DURATION: &str = "registry.auth.lookup.duration";
     /// Refused credentials, by reason.
     pub const AUTH_FAILURES: &str = "registry.auth.failures";
+    /// E03 (AD-72, R14): a scan from enqueue to its verdict recorded,
+    /// by adapter, egress class and priority band.
+    pub const SCAN_DURATION: &str = "registry.scan.duration";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -31,6 +34,7 @@ pub mod names {
         JOBS_LEASE_AGE,
         AUTH_LOOKUP_DURATION,
         AUTH_FAILURES,
+        SCAN_DURATION,
     ];
 }
 
@@ -42,6 +46,9 @@ pub mod attr {
     pub const STATUS: &str = "status";
     pub const RESULT: &str = "result";
     pub const REASON: &str = "reason";
+    pub const ADAPTER: &str = "adapter";
+    pub const EGRESS: &str = "egress";
+    pub const PRIORITY_BAND: &str = "priority_band";
 }
 
 const SECONDS: &[f64] = &[
@@ -63,6 +70,7 @@ pub struct Metrics {
     pub jobs_lease_age: Histogram<f64>,
     pub auth_lookup_duration: Histogram<f64>,
     pub auth_failures: Counter<u64>,
+    pub scan_duration: Histogram<f64>,
 }
 
 impl Metrics {
@@ -104,6 +112,10 @@ impl Metrics {
                 .u64_counter(names::AUTH_FAILURES)
                 .with_description("Refused credentials, by reason.")
                 .build(),
+            scan_duration: seconds(
+                names::SCAN_DURATION,
+                "Time from a scan's enqueue to its verdict recorded (queue wait and execution).",
+            ),
         }
     }
 
@@ -156,6 +168,18 @@ impl Metrics {
     pub fn auth_failed(&self, reason: &str) {
         self.auth_failures
             .add(1, &[KeyValue::new(attr::REASON, reason.to_owned())]);
+    }
+
+    /// One scan verdict recorded, `duration` after its job was enqueued.
+    pub fn scan_finished(&self, duration: Duration, adapter: &str, egress: &str, band: &str) {
+        self.scan_duration.record(
+            duration.as_secs_f64(),
+            &[
+                KeyValue::new(attr::ADAPTER, adapter.to_owned()),
+                KeyValue::new(attr::EGRESS, egress.to_owned()),
+                KeyValue::new(attr::PRIORITY_BAND, band.to_owned()),
+            ],
+        );
     }
 
     pub fn queue_depth(&self, kind: &str, depth: i64) {
