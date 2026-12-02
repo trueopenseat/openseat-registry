@@ -637,6 +637,19 @@ impl Config {
                 return Err(invalid("blobs.s3.endpoint", "an http:// or https:// URL"));
             }
         }
+        if self
+            .auth
+            .tokens
+            .personal_max_ttl
+            .is_some_and(|d| d.0 < Duration::from_secs(60))
+        {
+            // expires_in counts in minutes at least; a shorter maximum
+            // would issue every default personal token already expired.
+            return Err(invalid(
+                "auth.tokens.personal_max_ttl",
+                "at least 1m (or absent for no maximum)",
+            ));
+        }
         if self.blobs.staging_ttl.0 < Duration::from_secs(3600) {
             return Err(invalid(
                 "blobs.staging_ttl",
@@ -815,6 +828,21 @@ mod tests {
         let ok = parse("[scheduler]\nrenew_every = \"14s\"\nlease_ttl = \"15s\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
     }
+    /// Story 2.1: a personal token maximum shorter than a minute is
+    /// refused (every default token would be born expired).
+    #[test]
+    fn the_personal_token_maximum_is_at_least_a_minute() {
+        for short in ["0s", "59s", "500ms"] {
+            assert_eq!(
+                refused_key(&format!("[auth.tokens]\npersonal_max_ttl = \"{short}\"\n")),
+                "auth.tokens.personal_max_ttl",
+                "{short}"
+            );
+        }
+        let ok = parse("[auth.tokens]\npersonal_max_ttl = \"1m\"\n").unwrap();
+        assert!(ok.check(&[]).is_ok());
+    }
+
     /// Story 1.4: S3 blobs are configured by `[blobs.s3]`; the bucket is
     /// required and credentials are never inline.
     #[test]

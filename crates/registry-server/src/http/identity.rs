@@ -309,14 +309,9 @@ async fn me(St(state): St<State>, headers: HeaderMap) -> ApiResult {
     if c.is_anonymous() {
         return Err(super::unauthorized().into());
     }
-    // The token's grants that the owner's current rights still allow
-    // (AD-50): what this credential can do now.
-    let rights: Vec<Grant> = c
-        .token_grants()
-        .iter()
-        .filter(|g| c.covers(std::slice::from_ref(g)).is_ok())
-        .cloned()
-        .collect();
+    // The token's grants ∩ the owner's current rights (AD-50): what this
+    // credential can do now.
+    let rights = c.effective_grants();
     let p = &c.principal;
     Ok((
         StatusCode::OK,
@@ -661,34 +656,35 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
                     .into());
                 }
             };
-            let owner = find_user(&state, &owner_id).await?;
-            if owner.state != "active" {
-                return Err(invalid("owner", "the user is disabled").into());
-            }
             if own_user(&c) != Some(owner_id.as_str()) {
                 // Issuing for someone else needs admin on every granted
-                // resource.
+                // resource, checked before the owner is looked up: no
+                // caller without it learns which users exist.
                 let admin: Vec<Grant> = grants
                     .iter()
                     .map(|g| Grant::new(Action::Admin, g.resource.clone()))
                     .collect();
                 c.covers(&admin)?;
             }
+            let owner = find_user(&state, &owner_id).await?;
+            if owner.state != "active" {
+                return Err(invalid("owner", "the user is disabled").into());
+            }
             // Within the owner's current rights, and the caller's.
             let bindings = state.store.role_bindings(owner.id).await?;
             within(&owner_rights(&bindings), &grants)?;
             c.covers(&grants)?;
-            let max = state
-                .config
-                .auth
-                .tokens
-                .personal_max_ttl
-                .map(|d| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX));
+            let max_cfg = state.config.auth.tokens.personal_max_ttl;
+            let max = max_cfg.map(|d| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX));
             let ttl = match (ttl, max) {
                 (Some(t), Some(m)) if t > m => {
+                    let shown = max_cfg
+                        .and_then(|d| serde_json::to_value(d).ok())
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
                     return Err(invalid(
                         "expires_in",
-                        &format!("at most auth.tokens.personal_max_ttl ({}h)", m / 3_600_000),
+                        &format!("at most auth.tokens.personal_max_ttl ({shown})"),
                     )
                     .into());
                 }
@@ -823,4 +819,32 @@ async fn revoke_token(
         .revoke_token(t.id, &c.principal, ob, state.clock.now())
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_expires_in;
+
+    #[test]
+    fn expires_in_counts_minutes_hours_and_days() {
+        assert_eq!(parse_expires_in("1m"), Some(60_000));
+        assert_eq!(parse_expires_in("30m"), Some(1_800_000));
+        assert_eq!(parse_expires_in("12h"), Some(43_200_000));
+        assert_eq!(parse_expires_in("90d"), Some(7_776_000_000));
+        for bad in [
+            "",
+            "d",
+            "0d",
+            "0m",
+            "1w",
+            "1s",
+            "1.5h",
+            "-1d",
+            "1 d",
+            "1dd",
+            "99999999999999999999d",
+        ] {
+            assert_eq!(parse_expires_in(bad), None, "{bad:?}");
+        }
+    }
 }

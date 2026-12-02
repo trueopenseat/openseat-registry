@@ -340,7 +340,14 @@ async fn upload(
     req: Request,
 ) -> Result<Response, Error> {
     let raw = m.param("package");
-    let package = t.normalise_name(raw).unwrap_or_else(|_| raw.to_owned());
+    // Rights are matched against the type-normalised name only; a name
+    // the type refuses is that refusal (after the anonymous 401), never
+    // a rights check on the raw text.
+    let package = match t.normalise_name(raw) {
+        Ok(n) => n,
+        Err(_) if c.is_anonymous() => return Err(unauthorized()),
+        Err(e) => return Err(e.into_error()),
+    };
     let target = Target::Package {
         org: &o.name,
         repo: &r.name,

@@ -38,9 +38,11 @@ fn read_token(path: &Path) -> Result<String, Error> {
     let t = std::fs::read_to_string(path)
         .map_err(|e| config_error(format!("cannot read {}: {e}", path.display())))?;
     let t = t.trim().to_owned();
-    if !t.starts_with(TOKEN_PREFIX) || t.len() < TOKEN_PREFIX.len() + 32 {
+    // The resolver refuses anything `plausible` refuses without a lookup:
+    // a file it could never match is a start-up error, not a lockout.
+    if !openseat_token::plausible(&t) {
         return Err(config_error(format!(
-            "{} does not hold an osr_ token of at least 32 characters",
+            "{} does not hold an osr_ token of 32 to 512 visible ASCII characters (no spaces)",
             path.display()
         )));
     }
@@ -150,5 +152,29 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(loose_mode(&f), loose.then_some(mode), "{mode:o}");
         }
+    }
+
+    /// A token file the credential resolver could never match is refused
+    /// at start (a space, non-ASCII, or over 512 characters), while the
+    /// E01 rule (osr_ and 32 visible characters) still holds.
+    #[test]
+    fn a_token_file_the_resolver_cannot_match_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("t");
+        let long = format!("osr_{}", "a".repeat(513));
+        for bad in [
+            "osr_short",
+            "osr_has a space in it 1234567890abcdef",
+            "osr_nön-ascii-1234567890abcdefghijklmnop",
+            long.as_str(),
+        ] {
+            std::fs::write(&f, bad).unwrap();
+            assert!(read_token(&f).is_err(), "{bad}");
+        }
+        std::fs::write(&f, "osr_operator.chosen+token:1234567890abcdef\n").unwrap();
+        assert_eq!(
+            read_token(&f).unwrap(),
+            "osr_operator.chosen+token:1234567890abcdef"
+        );
     }
 }

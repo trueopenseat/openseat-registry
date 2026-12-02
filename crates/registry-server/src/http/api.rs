@@ -251,7 +251,9 @@ async fn find_repo(
 
 /// A decision and the organisation and repository it lies in, for a
 /// caller who must hold `action` there (on the decision's package for
-/// package actions). An anonymous caller gets `401` before any lookup.
+/// package actions). An anonymous caller gets `401` before any lookup;
+/// an unknown id is the same `401` as a decision the caller may not see,
+/// unless the caller reads the whole installation (INV-7: no oracle).
 async fn find_decision(
     state: &State,
     c: &Caller,
@@ -261,11 +263,15 @@ async fn find_decision(
     if c.is_anonymous() {
         return Err(super::unauthorized());
     }
-    let d = state
-        .store
-        .decision(decision_id(id)?)
-        .await?
-        .ok_or_else(|| not_found("decision"))?;
+    let Some(d) = state.store.decision(decision_id(id)?).await? else {
+        return Err(
+            if c.kind != CallerKind::Worker && c.can(Action::Read, &Target::Installation) {
+                not_found("decision")
+            } else {
+                super::unauthorized()
+            },
+        );
+    };
     let r = state
         .store
         .repository(d.repo_id)
@@ -533,20 +539,37 @@ fn check_repo_config(
 /// The members a virtual's settings list, as repository ids, checked at
 /// save (AD-12, AD-45): each exists in the organisation, is hosted or
 /// proxy, has the virtual's repository type, and is not private when the
-/// virtual is public. The first offending member is named.
+/// virtual is public. The first offending member is named. A member not
+/// in `before` (the members already saved) is one `c` adds: it must pass
+/// `c`'s read gate, or a virtual's admin would read another private
+/// repository through it; a missing one answers the same `401` unless
+/// `c` reads the organisation (no name oracle).
 async fn virtual_members(
     state: &State,
+    c: &Caller,
     org: &Organisation,
     repo_type: &str,
     visibility: Visibility,
-    settings: &RepoSettings,
+    (settings, before): (&RepoSettings, &[String]),
 ) -> Result<Vec<RepoId>, Error> {
     let mut ids = Vec::new();
     for name in settings.member_names() {
         let refuse = |code, message: &str| {
             Error::new(code, message.to_owned()).with_detail(json!({ "member": name }))
         };
-        let Some(m) = state.store.repository_by_name(org.id, name).await? else {
+        let found = state.store.repository_by_name(org.id, name).await?;
+        if !before.contains(name) {
+            match &found {
+                Some(m) => c.read_gate(&repo_target(org, m))?,
+                None if c.kind == CallerKind::Worker
+                    || !c.can(Action::Read, &Target::Org(&org.name)) =>
+                {
+                    return Err(super::unauthorized());
+                }
+                None => {}
+            }
+        }
+        let Some(m) = found else {
             return Err(refuse(
                 RegistryCode::RepoMemberNotFound,
                 "a member does not exist in the organisation",
@@ -601,9 +624,7 @@ async fn create_repo(
     Path(org): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let p = require(&state, &headers, Action::Admin, &Target::Org(&org))
-        .await?
-        .principal;
+    let c = require(&state, &headers, Action::Admin, &Target::Org(&org)).await?;
     let req: RepoCreate = body(&raw)?;
     name::validate(NameKind::Repo, &req.name)?;
     let o = find_org(&state, &org).await?;
@@ -622,7 +643,7 @@ async fn create_repo(
     let settings = check_repo_config(&state, req.kind, &req.repo_type, &config)?;
     let visibility = req.visibility.unwrap_or(Visibility::Public);
     let members = if req.kind == RepoKind::Virtual {
-        Some(virtual_members(&state, &o, &req.repo_type, visibility, &settings).await?)
+        Some(virtual_members(&state, &c, &o, &req.repo_type, visibility, (&settings, &[])).await?)
     } else {
         None
     };
@@ -647,7 +668,7 @@ async fn create_repo(
     ob.event(
         NewEvent::new(
             ev::REPOSITORY_CREATED,
-            &p,
+            &c.principal,
             subject::REPOSITORY,
             r.id,
             json!({
@@ -715,7 +736,7 @@ async fn update_repo(
     let c = caller(&state, &headers).await?;
     let (o, r) = find_repo(&state, &c, &org, &repo).await?;
     c.require(Action::Admin, &repo_target(&o, &r))?;
-    let p = c.principal;
+    let p = c.principal.clone();
     let req: RepoPatch = body(&raw)?;
     if r.revision != req.revision {
         return Err(revision_conflict(r.revision).into());
@@ -733,7 +754,18 @@ async fn update_repo(
     }
     let members = if r.kind == RepoKind::Virtual {
         let settings = RepoSettings::parse(next.kind, &next.config)?;
-        Some(virtual_members(&state, &o, &r.repo_type, next.visibility, &settings).await?)
+        let saved = RepoSettings::parse(r.kind, &r.config)?;
+        Some(
+            virtual_members(
+                &state,
+                &c,
+                &o,
+                &r.repo_type,
+                next.visibility,
+                (&settings, saved.member_names()),
+            )
+            .await?,
+        )
     } else {
         if next.visibility == Visibility::Private && r.visibility != Visibility::Private {
             refuse_private_member(&state, &r).await?;

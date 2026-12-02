@@ -49,6 +49,14 @@ impl Refusal {
     }
 }
 
+/// Basic credentials in the standard alphabet, padded or not (some
+/// clients leave the `=` off).
+const BASIC: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
 /// The token in an `Authorization` value: `Bearer <token>`, or `Basic`
 /// with the token as the password and any username. Scheme names are
 /// matched without regard to case (RFC 9110 §11.1). `None`: malformed.
@@ -59,9 +67,7 @@ pub fn credential(value: &[u8]) -> Option<String> {
     let token = if scheme.eq_ignore_ascii_case("bearer") {
         rest.to_owned()
     } else if scheme.eq_ignore_ascii_case("basic") {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(rest)
-            .ok()?;
+        let raw = BASIC.decode(rest).ok()?;
         let pair = String::from_utf8(raw).ok()?;
         let (_, password) = pair.split_once(':')?;
         password.to_owned()
@@ -157,7 +163,11 @@ impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
         if row.expires_at.is_some_and(|e| now >= e) {
             return Err(Ok(Refusal::Expired));
         }
-        let grants = Grant::parse_list(&row.grants, "grants").map_err(|_| Ok(Refusal::Unknown))?;
+        let grants = Grant::parse_list(&row.grants, "grants").map_err(|e| {
+            // A data problem, not a caller's mistake: say so, then refuse.
+            tracing::warn!(token = %row.id, error = %e.message, "a stored token's grants do not parse; refused");
+            Ok(Refusal::Unknown)
+        })?;
         let token_id = row.id.to_string();
         match (row.kind.as_str(), row.owner_kind.as_str()) {
             (kinds::PERSONAL, "user") => {
@@ -196,7 +206,7 @@ impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 
     const T: &str = "osr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -209,6 +219,8 @@ mod tests {
             format!("Basic {}", STANDARD.encode(format!("anyone:{T}"))),
             format!("bAsIc {}", STANDARD.encode(format!(":{T}"))),
             format!("Basic {}", STANDARD.encode(format!("__token__:{T}"))),
+            // Without the `=` padding.
+            format!("Basic {}", STANDARD_NO_PAD.encode(format!("ab:{T}"))),
         ] {
             assert_eq!(credential(v.as_bytes()).as_deref(), Some(T), "{v}");
         }

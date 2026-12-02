@@ -165,6 +165,48 @@ impl Caller {
         &self.grants
     }
 
+    /// The effective rights as grants (`/users/me`, AD-50): the token's
+    /// grants intersected with every other rights set, grant by grant
+    /// (the narrower action on the narrower resource where both nest),
+    /// without the ones another result already includes.
+    pub fn effective_grants(&self) -> Vec<Grant> {
+        let sets = match &self.rights {
+            Rights::None => return Vec::new(),
+            Rights::All => return vec![Grant::new(Action::Admin, Resource::Installation)],
+            Rights::Sets(sets) => sets,
+        };
+        let Some((first, rest)) = sets.split_first() else {
+            return Vec::new();
+        };
+        let mut out = first.clone();
+        for set in rest {
+            let mut next = Vec::new();
+            for a in &out {
+                for b in set {
+                    if let Some(m) = meet(a, b)
+                        && !next.contains(&m)
+                    {
+                        next.push(m);
+                    }
+                }
+            }
+            out = next;
+        }
+        let keep: Vec<bool> = out
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                !out.iter()
+                    .enumerate()
+                    .any(|(j, h)| j != i && h != g && h.includes(g))
+            })
+            .collect();
+        out.into_iter()
+            .zip(keep)
+            .filter_map(|(g, k)| k.then_some(g))
+            .collect()
+    }
+
     /// Whether the caller may do `a` on `t` (pure: rights are loaded).
     pub fn can(&self, a: Action, t: &Target) -> bool {
         match &self.rights {
@@ -194,19 +236,6 @@ impl Caller {
 
     /// The read gate, then `a` on `t`: an anonymous caller gets `401`
     /// (so clients send their credential), anyone else lacking `a` gets
-    /// Whether every grant in `grants` lies inside `rights` (an owner's
-    /// current rights, when issuing a token for them); else `403
-    /// auth.grant_exceeds_rights` naming the first that does not.
-    pub fn within(rights: &[Grant], grants: &[Grant]) -> Result<(), Error> {
-        match grants
-            .iter()
-            .find(|g| !rights.iter().any(|h| h.includes(g)))
-        {
-            Some(g) => Err(exceeds(g)),
-            None => Ok(()),
-        }
-    }
-
     /// `403 auth.forbidden {action, resource}`.
     pub fn require(&self, a: Action, t: &Target) -> Result<(), Error> {
         if self.is_anonymous() {
@@ -259,6 +288,30 @@ impl Caller {
         pools.dedup();
         Some(pools)
     }
+}
+
+/// What two grants both allow, when it is itself a grant: the narrower
+/// action on the narrower resource (a package-level `read` allows nothing
+/// and is dropped).
+fn meet(a: &Grant, b: &Grant) -> Option<Grant> {
+    let action = if a.action.implies(b.action) {
+        b.action
+    } else if b.action.implies(a.action) {
+        a.action
+    } else {
+        return None;
+    };
+    let resource = if a.resource.includes(&b.resource) {
+        b.resource.clone()
+    } else if b.resource.includes(&a.resource) {
+        a.resource.clone()
+    } else {
+        return None;
+    };
+    if action == Action::Read && matches!(resource, Resource::Package(..)) {
+        return None;
+    }
+    Some(Grant::new(action, resource))
 }
 
 /// Whether every grant in `grants` lies inside `rights` (an owner's
@@ -412,6 +465,39 @@ mod tests {
         assert!(admin.require(Action::Admin, &PRIVATE).is_ok());
         assert_eq!(admin.lease_pools(), None);
         assert_eq!(alice(vec![g("read", "acme/*")]).lease_pools(), Some(vec![]));
+    }
+
+    #[test]
+    fn effective_grants_are_the_intersection() {
+        // The token reads the whole organisation; the owner only
+        // acme/internal: the credential reads acme/internal.
+        let c = alice(vec![g("read", "acme/*"), g("admin", "acme/internal")]);
+        assert_eq!(
+            c.effective_grants(),
+            vec![
+                g("read", "acme/internal"),
+                g("stage", "acme/internal/acme*"),
+                g("publish", "acme/internal/acme*"),
+                g("dist_tag", "acme/internal/acme*"),
+            ]
+        );
+        assert_eq!(
+            alice(vec![g("read", "acme/internal")]).effective_grants(),
+            vec![g("read", "acme/internal")]
+        );
+        assert_eq!(
+            alice(vec![g("read", "beta/*")]).effective_grants(),
+            Vec::<Grant>::new()
+        );
+        assert_eq!(
+            Caller::bootstrap_admin().effective_grants(),
+            vec![g("admin", "*")]
+        );
+        let w = vec![g("jobs:lease", "pool/scanners")];
+        assert_eq!(
+            Caller::worker(Principal::worker_token("w"), w.clone()).effective_grants(),
+            w
+        );
     }
 
     #[test]

@@ -104,7 +104,8 @@ impl Resource {
     }
 
     /// Whether everything `other` names lies inside `self` (a package
-    /// glob only covers the same glob, or is covered by `*`).
+    /// glob covers another when every name the other matches, it matches:
+    /// [`glob_includes`]).
     pub fn includes(&self, other: &Resource) -> bool {
         use Resource::*;
         match (self, other) {
@@ -114,7 +115,7 @@ impl Resource {
             (Org(o), Org(p)) => o == p,
             (Org(o), Repo(p, _) | Package(p, _, _)) => o == p,
             (Repo(o, r), Repo(p, s) | Package(p, s, _)) => o == p && r == s,
-            (Package(o, r, g), Package(p, s, h)) => o == p && r == s && (g == h || g == "*"),
+            (Package(o, r, g), Package(p, s, h)) => o == p && r == s && glob_includes(g, h),
             _ => false,
         }
     }
@@ -164,6 +165,29 @@ pub fn glob_match(glob: &str, name: &str) -> bool {
         }
     }
     g[gi..].iter().all(|c| *c == '*')
+}
+
+/// Whether every name `narrow` matches, `wide` matches too (so a grant
+/// on `narrow` lies inside one on `wide`). Sound, not complete: `wide`'s
+/// `*` takes any run of `narrow`, its `?` one literal or `?`, and a
+/// literal only the same literal; when no such reading exists the answer
+/// is no, even in the rare cases where the sets still nest.
+pub fn glob_includes(wide: &str, narrow: &str) -> bool {
+    let w: Vec<char> = wide.chars().collect();
+    let n: Vec<char> = narrow.chars().collect();
+    // ok[i][j]: w[i..] covers n[j..].
+    let mut ok = vec![vec![false; n.len() + 1]; w.len() + 1];
+    ok[w.len()][n.len()] = true;
+    for i in (0..w.len()).rev() {
+        for j in (0..=n.len()).rev() {
+            ok[i][j] = match w[i] {
+                '*' => ok[i + 1][j] || (j < n.len() && ok[i][j + 1]),
+                '?' => j < n.len() && n[j] != '*' && ok[i + 1][j + 1],
+                c => j < n.len() && n[j] == c && ok[i + 1][j + 1],
+            };
+        }
+    }
+    ok[0][0]
 }
 
 /// One grant.
@@ -335,6 +359,34 @@ mod tests {
     }
 
     #[test]
+    fn glob_inclusion() {
+        for (wide, narrow) in [
+            ("acme*", "acme*"),
+            ("acme*", "acmeutils"),
+            ("acme*", "acme-x*"),
+            ("acme*", "acme?"),
+            ("*", "anything*"),
+            ("a?c*", "abc*"),
+            ("a*b*c", "aXbYc"),
+            ("a*c", "a*b*c"),
+            ("*utils", "acme*utils"),
+        ] {
+            assert!(glob_includes(wide, narrow), "{wide} ⊇ {narrow}");
+        }
+        for (wide, narrow) in [
+            ("acme*", "acm*"),
+            ("acme*", "*"),
+            ("acme?", "acme*"),
+            ("a?c", "a*c"),
+            ("acmeutils", "acme*"),
+            ("acme", "acmeutils"),
+            ("*utils", "acme*"),
+        ] {
+            assert!(!glob_includes(wide, narrow), "{wide} ⊉ {narrow}");
+        }
+    }
+
+    #[test]
     fn coverage_follows_the_resource_ladder() {
         let g = |a, r| Grant::parse(a, r, "g").unwrap();
         assert!(g("admin", "*").includes(&g("read", "acme/internal")));
@@ -346,6 +398,13 @@ mod tests {
         assert!(g("publish", "acme/internal").includes(&g("publish", "acme/internal/acme*")));
         assert!(g("publish", "acme/internal/*").includes(&g("publish", "acme/internal/acme*")));
         assert!(!g("publish", "acme/internal/acme*").includes(&g("publish", "acme/internal/*")));
+        // A narrower glob, or one package, under a wider glob.
+        assert!(g("stage", "acme/internal/acme*").includes(&g("stage", "acme/internal/acmeutils")));
+        assert!(g("stage", "acme/internal/acme*").includes(&g("stage", "acme/internal/acme-x*")));
+        assert!(!g("stage", "acme/internal/acme*").includes(&g("stage", "acme/internal/acm*")));
+        assert!(
+            !g("stage", "acme/internal/acme*").includes(&g("stage", "beta/internal/acmeutils"))
+        );
         assert!(!g("stage", "acme/internal").includes(&g("publish", "acme/internal")));
         assert!(g("jobs:lease", "pool/a").includes(&g("jobs:lease", "pool/a")));
         assert!(!g("jobs:lease", "pool/a").includes(&g("jobs:lease", "pool/b")));
