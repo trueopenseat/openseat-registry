@@ -317,7 +317,7 @@ async fn crit4_replicas_stay_consistent() {
     assert!(etags.windows(2).all(|w| w[0] == w[1]), "{etags:?}");
     up.add_stub("pkg", "2.0", None, 0);
     fetch_until_served(
-        &[rc.base.clone()],
+        std::slice::from_ref(&rc.base),
         0,
         &file_path("px", "pkg", "2.0"),
         Duration::from_secs(30),

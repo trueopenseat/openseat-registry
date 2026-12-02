@@ -501,8 +501,13 @@ async fn load_suite_v2() {
         "load suite v2: {}",
         serde_json::to_string_pretty(&report).unwrap()
     );
-    // First-fetch p95 is reported per backend, type and outcome.
-    for backend in ["sqlite+fs"] {
+    // First-fetch p95 is reported per backend, type and outcome: SQLite
+    // always, Postgres + S3 when the HA install ran.
+    let mut backends = vec!["sqlite+fs"];
+    if report.get("event_commit").is_some() {
+        backends.push("postgres+s3 (3 replicas)");
+    }
+    for backend in backends {
         assert!(
             first_fetch_p95
                 .iter()

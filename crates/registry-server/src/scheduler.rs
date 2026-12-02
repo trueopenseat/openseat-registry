@@ -72,6 +72,8 @@ fn ms(d: Duration) -> i64 {
 /// sweep) runs every this many ticks: once a minute at the default tick.
 const HOUSEKEEPING_EVERY: u64 = 6;
 
+const SHUTTING_DOWN: &str = "shutting down";
+
 /// Stops the scheduler's work on this process (lease lost or fenced out).
 async fn stand_down(
     state: &AppState,
@@ -79,7 +81,11 @@ async fn stand_down(
     why: &str,
 ) {
     if let Some((tx, handles)) = workers.take() {
-        tracing::warn!(instance = %state.instance, why, "scheduler stopping its work");
+        if why == SHUTTING_DOWN {
+            tracing::info!(instance = %state.instance, why, "scheduler stopping its work");
+        } else {
+            tracing::warn!(instance = %state.instance, why, "scheduler stopping its work");
+        }
         let _ = tx.send(true);
         for h in handles {
             let _ = h.await;
@@ -128,7 +134,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
             }
         }
     }
-    stand_down(&state, &mut workers, "shutting down").await;
+    stand_down(&state, &mut workers, SHUTTING_DOWN).await;
     let _ = state
         .store
         .release_lease(LEASE, &state.instance, state.clock.now())
