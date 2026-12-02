@@ -328,8 +328,16 @@ async fn crit5_a_dead_scan_quarantines_and_never_serves_bytes() {
                 "lifecycle.scanner_unavailable"
             );
         }
-        // Quarantined files leave the upstream-mode listing.
-        let doc = reg.get("/default/px/simple/never/").await;
+        // Quarantined files leave the upstream-mode listing (re-rendered
+        // by a background index.render job, so wait for it).
+        let mut doc = reg.get("/default/px/simple/never/").await;
+        for _ in 0..200 {
+            if doc.status == StatusCode::NOT_FOUND {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            doc = reg.get("/default/px/simple/never/").await;
+        }
         assert_eq!(doc.status, StatusCode::NOT_FOUND, "{:?}", doc.json());
         reg.stop().await;
         up.stop();
