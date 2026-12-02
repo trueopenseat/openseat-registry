@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"packages\":[\"alpha\",\"beta.two\",\"gamma-3\"]}",
+      "key": "simple/",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

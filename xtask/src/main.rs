@@ -3,7 +3,8 @@
 //! only on the workspace crates listed for it. It also enforces AD-35: the
 //! HTTP modules of `registry-server` never name the blob store, and a blob
 //! read grant is made only where membership or an index document was
-//! resolved.
+//! resolved. And it enforces AD-11 as spike 4.1 rules it: only
+//! `openseat-starlark-host` imports `starlark`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -92,18 +93,38 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-repo",
             "registry-worker-kit",
             "registry-cli",
+            "registry-ext",
             "registry-testkit",
             "registry-auth",
             "openseat-token",
             "openseat-oidc",
         ],
     ),
+    ("openseat-starlark-host", &[]),
+    (
+        "registry-ext",
+        &[
+            "openseat-starlark-host",
+            "registry-repo",
+            "registry-types",
+            "registry-testkit",
+        ],
+    ),
     ("xtask", &[]),
 ];
 
+/// External crates only the listed workspace crates may depend on: the
+/// pinned `starlark` sits behind one facade (AD-11, AD-24; spike 4.1). An
+/// entry also covers its family, `<name>_*` (`starlark_syntax`,
+/// `starlark_map`, …).
+const EXTERNAL_ONLY: &[(&str, &[&str])] = &[("starlark", &["openseat-starlark-host"])];
+
 /// Crates that may depend on a workspace crate only optionally (behind a
 /// feature), never in a default build.
-const OPTIONAL_ONLY: &[(&str, &str)] = &[("registry-server", "registry-testkit")];
+const OPTIONAL_ONLY: &[(&str, &str)] = &[
+    ("registry-server", "registry-testkit"),
+    ("registry-ext", "registry-testkit"),
+];
 
 /// Where `ReadGrant` may be constructed (AD-35).
 const GRANT_MAKERS: &[&str] = &[
@@ -201,7 +222,26 @@ fn violations(deps: &BTreeMap<String, BTreeSet<Dep>>) -> Vec<String> {
             continue;
         };
         for dep in on {
-            if !deps.contains_key(&dep.name) || (dep.dev && dep.name == *name) {
+            if !deps.contains_key(&dep.name) {
+                let fenced = |e: &str| {
+                    dep.name == e
+                        || dep
+                            .name
+                            .strip_prefix(e)
+                            .is_some_and(|rest| rest.starts_with('_'))
+                };
+                if let Some((_, only)) = EXTERNAL_ONLY.iter().find(|(e, _)| fenced(e))
+                    && !only.contains(&name.as_str())
+                {
+                    problems.push(format!(
+                        "crate `{name}` may not depend on `{}`; only {} may",
+                        dep.name,
+                        only.join(", ")
+                    ));
+                }
+                continue;
+            }
+            if dep.dev && dep.name == *name {
                 continue;
             }
             if !allowed.contains(&dep.name.as_str()) {
@@ -353,6 +393,36 @@ mod tests {
             ("registry-server", &["registry-testkit?"]),
         ]);
         assert!(violations(&g).is_empty());
+    }
+
+    #[test]
+    fn only_the_facade_imports_starlark() {
+        let g = graph(&[
+            ("openseat-starlark-host", &["starlark"]),
+            ("registry-ext", &["openseat-starlark-host"]),
+        ]);
+        assert!(violations(&g).is_empty());
+        let g = graph(&[
+            ("openseat-starlark-host", &["starlark"]),
+            ("registry-ext", &["openseat-starlark-host", "starlark"]),
+        ]);
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-ext` may not depend on `starlark`; only openseat-starlark-host may"]
+        );
+        let g = graph(&[
+            ("openseat-starlark-host", &["starlark", "starlark_map"]),
+            (
+                "registry-ext",
+                &["openseat-starlark-host", "starlark_syntax", "starlarkish"],
+            ),
+        ]);
+        assert_eq!(
+            violations(&g),
+            [
+                "crate `registry-ext` may not depend on `starlark_syntax`; only openseat-starlark-host may"
+            ]
+        );
     }
 
     #[test]

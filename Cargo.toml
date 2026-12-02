@@ -15,6 +15,7 @@ publish = false
 [workspace.dependencies]
 openseat-error = { path = "crates/openseat-error" }
 openseat-telemetry = { path = "crates/openseat-telemetry" }
+openseat-starlark-host = { path = "crates/openseat-starlark-host" }
 openseat-token = { path = "crates/openseat-token" }
 openseat-oidc = { path = "crates/openseat-oidc" }
 registry-auth = { path = "crates/registry-auth" }
@@ -27,6 +28,7 @@ registry-repo = { path = "crates/registry-repo" }
 registry-worker-kit = { path = "crates/registry-worker-kit" }
 registry-testkit = { path = "crates/registry-testkit" }
 registry-cli = { path = "crates/registry-cli" }
+registry-ext = { path = "crates/registry-ext" }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
@@ -58,9 +60,17 @@ hex = "0.4"
 ring = "0.17"
 tempfile = "3"
 serde_path_to_error = "=0.1.20"
+# Exact: no stability promise across 0.x; imported only by
+# openseat-starlark-host (AD-11, AD-24; `xtask check-deps`).
+starlark = "=0.14.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Starlark evaluation is ~10x slower unoptimised; tests that measure ticks
+# and wall-clock limits want the evaluator as it runs in a release build.
+[profile.dev.package.starlark]
+opt-level = 3

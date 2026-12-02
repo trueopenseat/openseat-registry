@@ -11,6 +11,7 @@ use registry_jobs::{JobConfig, Jobs};
 use registry_lifecycle::policy::RequiredClean;
 use registry_lifecycle::{Lifecycle, ScannerReg};
 use registry_repo::proxy::ProxyConfig;
+use registry_repo::types::RepoType;
 use registry_repo::{Repos, TypeRegistry};
 use registry_store::{SqlStore, StoreMeta, StoreTarget};
 use registry_types::time::{SharedClock, SystemClock};
@@ -39,6 +40,40 @@ pub fn type_registry() -> TypeRegistry {
     #[cfg(feature = "test-fixtures")]
     types.register(Arc::new(registry_testkit::StubType::new()));
     types
+}
+
+/// Adds the Starlark repository types of `[extensions.repo_types]` to
+/// `types` (E04; spike 4.1): each script is read and loaded now, so a
+/// type is added or replaced by config and a restart, never a release.
+pub fn load_extension_types(config: &Config, types: &mut TypeRegistry) -> Result<(), Error> {
+    for (name, ext) in &config.extensions.repo_types {
+        let key = format!("extensions.repo_types.{name}.script");
+        let bad = |problem: String| {
+            Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {problem}"))
+                .with_detail(serde_json::json!({ "key": key, "problem": problem }))
+        };
+        let text = std::fs::read_to_string(&ext.script)
+            .map_err(|e| bad(format!("cannot read {}: {e}", ext.script.display())))?;
+        let file_name = ext
+            .script
+            .file_name()
+            .map_or_else(|| name.clone(), |f| f.to_string_lossy().into_owned());
+        let t =
+            registry_ext::StarlarkType::load(&file_name, &text, registry_ext::ExtLimits::default())
+                .map_err(bad)?;
+        if t.manifest().name != *name {
+            return Err(bad(format!(
+                "the script declares type `{}`, not `{name}`",
+                t.manifest().name
+            )));
+        }
+        if types.get(name).is_some() {
+            return Err(bad(format!("`{name}` is already a type of this binary")));
+        }
+        tracing::info!(repo_type = %name, script_digest = %t.digest(), "loaded a Starlark repository type");
+        types.register(Arc::new(t));
+    }
+    Ok(())
 }
 
 /// Everything a request handler can reach.
@@ -354,10 +389,11 @@ pub async fn start_with_types(config: Config, types: TypeRegistry) -> Result<Run
 /// move time across midnight with it).
 pub async fn start_with_clock(
     config: Config,
-    types: TypeRegistry,
+    mut types: TypeRegistry,
     clock: SharedClock,
 ) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
+    load_extension_types(&config, &mut types)?;
     registry_blob::install_crypto_provider();
     let fresh = !config.data.dir.exists();
     std::fs::create_dir_all(&config.data.dir).map_err(|e| {

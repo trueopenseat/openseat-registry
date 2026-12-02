@@ -1,0 +1,200 @@
+use super::*;
+use serde_json::json;
+
+/// A host with `echo`, `fail`, `charge` and `big`.
+struct TestHost;
+
+impl Host for TestHost {
+    fn call(
+        &mut self,
+        name: &str,
+        args: Vec<Json>,
+        _kwargs: serde_json::Map<String, Json>,
+        meter: &Meter<'_>,
+    ) -> Result<Json, HostFault> {
+        match name {
+            "echo" => Ok(Json::Array(args)),
+            "fail" => Err(HostFault::Fail {
+                code: args[0].as_str().unwrap_or_default().to_owned(),
+                message: args[1].as_str().unwrap_or_default().to_owned(),
+            }),
+            "charge" => {
+                meter.charge(args[0].as_u64().unwrap_or(0))?;
+                Ok(Json::Null)
+            }
+            other => Err(HostFault::Error(format!("no host function `{other}`"))),
+        }
+    }
+}
+
+const PRELUDE: &str = r#"
+echo = lambda *a: _host("echo", *a)
+fail = lambda code, message: _host("fail", code, message)
+charge = lambda n: _host("charge", n)
+"#;
+
+fn limits() -> Limits {
+    Limits {
+        ticks: 100_000,
+        heap: 8 << 20,
+        wall: Duration::from_millis(500),
+        result_nodes: 1000,
+        result_text: 64 << 10,
+    }
+}
+
+fn load(text: &str) -> Result<Script, Failure> {
+    Script::load("t.star", text, PRELUDE, &["f"], &limits(), TestHost)
+        .result
+        .map(|(s, _)| s)
+}
+
+fn run(text: &str, args: Vec<Json>) -> Result<Json, Failure> {
+    load(text)?.call("f", args, &limits(), TestHost).result
+}
+
+fn limit_kind(r: Result<Json, Failure>) -> LimitKind {
+    match r {
+        Err(Failure::Limit { kind, .. }) => kind,
+        other => panic!("expected a limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn json_in_json_out_through_host_functions() {
+    let r = run(
+        "def f(x):\n    return {'got': x, 'echo': echo(1, 'a', [True, None])}\n",
+        vec![json!({"k": [1, 2]})],
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        json!({"got": {"k": [1, 2]}, "echo": [1, "a", [true, null]]})
+    );
+}
+
+#[test]
+fn fail_carries_code_and_message() {
+    let r = run("def f():\n    fail('t.bad', 'no')\n", vec![]);
+    assert_eq!(
+        r,
+        Err(Failure::Fail {
+            code: "t.bad".into(),
+            message: "no".into()
+        })
+    );
+}
+
+#[test]
+fn each_limit_is_named() {
+    let spin =
+        "def f():\n    n = 0\n    for i in range(100000000):\n        n += i\n    return n\n";
+    let patient = Limits {
+        wall: Duration::from_secs(30),
+        ..limits()
+    };
+    let s = load(spin).unwrap();
+    assert_eq!(
+        limit_kind(s.call("f", vec![], &patient, TestHost).result),
+        LimitKind::Ticks
+    );
+
+    let grow = "def f():\n    a = []\n    for i in range(1000):\n        a.append('x' * 100000)\n    return len(a)\n";
+    assert_eq!(limit_kind(run(grow, vec![])), LimitKind::Heap);
+
+    let charged = "def f():\n    charge(1 << 30)\n";
+    assert_eq!(limit_kind(run(charged, vec![])), LimitKind::Heap);
+
+    // Few ticks, a lot of time: one builtin call per tick that is slow.
+    let slow = "def f():\n    s = 'x' * 1000000\n    for i in range(90000):\n        s.replace('y', 'z')\n    return 1\n";
+    let s = load(slow).unwrap();
+    let wide = Limits {
+        ticks: u64::MAX / 2,
+        heap: u64::MAX / 2,
+        ..limits()
+    };
+    assert_eq!(
+        limit_kind(s.call("f", vec![], &wide, TestHost).result),
+        LimitKind::WallClock
+    );
+
+    let big = "def f():\n    return list(range(5000))\n";
+    assert_eq!(limit_kind(run(big, vec![])), LimitKind::Result);
+}
+
+#[test]
+fn the_sandbox_has_no_io_clock_randomness_or_load() {
+    for (src, what) in [
+        ("load('x.star', 'y')\ndef f():\n    pass\n", "load"),
+        ("def f():\n    return time.now()\n", "time"),
+        ("def f():\n    return random()\n", "random"),
+        ("def f():\n    return open('/etc/passwd')\n", "open"),
+        ("def f():\n    print('x')\n", "print"),
+        ("def f():\n    return http.get('http://x')\n", "http"),
+        ("def f():\n    return getenv('HOME')\n", "getenv"),
+        ("def f():\n    return _host('echo', 1)\n", "_host"),
+    ] {
+        // Refused because the name is not bound, not for any other error.
+        let r = run(src, vec![]);
+        let unbound = match &r {
+            Err(Failure::Script(m)) if what == "load" => m.contains("load"),
+            Err(Failure::Script(m)) => m.contains("not found") && m.contains(what),
+            _ => false,
+        };
+        assert!(unbound, "{what}: {r:?}");
+    }
+}
+
+#[test]
+fn a_missing_function_is_refused_at_load() {
+    assert!(matches!(load("def g():\n    pass\n"), Err(Failure::Script(m)) if m.contains("`f`")));
+    assert!(matches!(load("f = 1\n"), Err(Failure::Script(m)) if m.contains("function")));
+}
+
+#[test]
+fn ticks_are_calls_plus_loop_iterations() {
+    let s = load("def g(x):\n    return x + 1\ndef f(n):\n    for i in range(n):\n        g(i)\n    return n\n").unwrap();
+    let out = s.call("f", vec![json!(10_000)], &limits(), TestHost);
+    assert_eq!(out.result.unwrap(), json!(10_000));
+    // 10 000 iterations + 10 000 calls of g: each call costs a tick.
+    assert!(
+        (19_000..=21_000).contains(&out.usage.ticks),
+        "{:?}",
+        out.usage
+    );
+}
+
+#[test]
+fn the_digest_is_the_scripts_sha256() {
+    let s = load("def f():\n    pass\n").unwrap();
+    assert_eq!(s.digest().len(), 64);
+    assert_eq!(s.digest(), sha256_hex(b"def f():\n    pass\n"));
+}
+
+#[test]
+fn a_load_over_a_limit_in_its_last_statement_is_refused() {
+    // One statement allocates far more than the heap limit and no statement
+    // follows it: the evaluator's checks at the end of the module catch it.
+    let r = load("def f():\n    pass\nX = [0] * 4000000\n");
+    assert!(
+        matches!(
+            r,
+            Err(Failure::Limit {
+                kind: LimitKind::Heap,
+                ..
+            })
+        ),
+        "{:?}",
+        r.err()
+    );
+}
+
+#[test]
+fn a_wall_clock_limit_too_large_for_the_clock_does_not_panic() {
+    let s = load("def f():\n    return 1\n").unwrap();
+    let huge = Limits {
+        wall: Duration::MAX,
+        ..limits()
+    };
+    assert_eq!(s.call("f", vec![], &huge, TestHost).result, Ok(json!(1)));
+}

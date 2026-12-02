@@ -450,8 +450,31 @@ pub struct Config {
     pub download_log: DownloadLogCfg,
     /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).
     pub signin: SigninCfg,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extensions: Option<toml::Table>,
+    /// E04 (spike 4.1): Starlark repository types loaded at start.
+    #[serde(skip_serializing_if = "ExtensionsCfg::is_empty")]
+    pub extensions: ExtensionsCfg,
+}
+
+/// `[extensions]` (E04): Starlark extensions loaded at start, without a
+/// release (AD-11). Spike 4.1 has repository types only.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExtensionsCfg {
+    /// `[extensions.repo_types.<name>]`: the type the script at `script`
+    /// declares; `<name>` must match its `repo_type(name = …)`.
+    pub repo_types: BTreeMap<String, ExtRepoTypeCfg>,
+}
+
+impl ExtensionsCfg {
+    fn is_empty(&self) -> bool {
+        self.repo_types.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtRepoTypeCfg {
+    pub script: PathBuf,
 }
 
 /// `[auth]`: tokens (story 2.1) and console sign-in (story 2.2);

@@ -688,7 +688,8 @@ async fn create_repo(
         Some(ids) => state.store.insert_virtual(&r, ids, ob, now).await,
         None => {
             // The root index answers from the start: rendered with no
-            // packages.
+            // packages, below, before the creation is acknowledged. The
+            // job is the backstop if that render fails.
             ob.job(registry_store::kinds::render_job(r.id, None));
             state.store.insert_repository(&r, ob, now).await
         }
@@ -696,6 +697,20 @@ async fn create_repo(
     match inserted {
         Ok(_) => {
             state.jobs.notify_enqueued();
+            // Not left to the queued job alone: the scheduler's internal
+            // workers can be arbitrarily late (no leader yet, a busy or
+            // stalled queue, a failed attempt's backoff), and until they
+            // ran the new repository's root answered 404.
+            if members.is_none()
+                && let Err(e) = state.repos.render_root(&r).await
+            {
+                tracing::warn!(
+                    repo = %r.id,
+                    code = %e.code,
+                    error = %e.message,
+                    "rendering a new repository's root failed; its render job will retry"
+                );
+            }
             Ok(json_response(
                 StatusCode::CREATED,
                 repo_json(&state, &o, &r),

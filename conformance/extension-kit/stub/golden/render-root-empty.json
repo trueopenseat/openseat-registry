@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"packages\":[]}",
+      "key": "simple/",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

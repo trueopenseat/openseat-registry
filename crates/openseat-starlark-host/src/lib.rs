@@ -1,0 +1,660 @@
+//! The one facade over the `starlark` crate (spine AD-11, AD-24).
+//!
+//! `starlark` is pinned exactly and has no stability promise across 0.x,
+//! so this is the only crate that names it (`cargo xtask check-deps`).
+//! Everything that crosses this crate's API is JSON ([`Json`]): arguments,
+//! results, host-function calls and the declaration a script makes when it
+//! is loaded. An embedder (the Registry's `registry-ext`, later the Hub)
+//! supplies the vocabulary: a *prelude* (Starlark text that binds the names
+//! a script may use to calls of the host) and a [`Host`] that answers those
+//! calls.
+//!
+//! The evaluation pattern is the Hub's (`openseat-content/src/engine.rs`):
+//! each evaluation runs on a thread of its own, so a host-side wall-clock
+//! deadline can abandon it; host functions charge the bytes they hand to a
+//! script against the heap limit; the result is copied out of the script's
+//! heap within bounds. Ticks and heap use the evaluator's own counters
+//! (`set_max_tick_count`, `set_max_heap_size`), which `starlark` 0.14.3 has.
+//!
+//! A script has no `load`, no `print`, no clock, no randomness, no file,
+//! network or environment access: the globals are the Starlark standard
+//! functions, `struct`, and whatever the prelude binds.
+
+mod convert;
+
+use starlark::codemap::FileSpanRef;
+use starlark::collections::SmallMap;
+use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
+use starlark::eval::{BeforeStmtFunc, BeforeStmtFuncDyn, Evaluator};
+use starlark::starlark_module;
+use starlark::syntax::{AstModule, Dialect, DialectTypes};
+use starlark::values::tuple::UnpackTuple;
+use starlark::values::{Heap, Value};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+pub use serde_json::Value as Json;
+
+/// The deepest call chain of a script. Starlark has no recursion.
+const MAX_CALL_DEPTH: usize = 64;
+
+/// The stack of an evaluation thread.
+const THREAD_STACK: usize = 8 * 1024 * 1024;
+
+/// Bounds on the arguments of one host-function call.
+const ARG_NODES: usize = 10_000;
+const ARG_TEXT: usize = 1 << 20;
+
+/// How long the caller waits beyond the wall-clock limit for the
+/// evaluation to report the limit itself before abandoning it.
+const GRACE: Duration = Duration::from_millis(100);
+
+/// Limits of one evaluation (a load or a call).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Function calls plus loop iterations (the evaluator's ticks; checked
+    /// every thousand).
+    pub ticks: u64,
+    /// Peak bytes of the script's heap plus bytes charged by host
+    /// functions.
+    pub heap: u64,
+    /// Host-side wall clock, from the start of the evaluation.
+    pub wall: Duration,
+    /// Parts (values) of the returned value.
+    pub result_nodes: usize,
+    /// Bytes of text in the returned value.
+    pub result_text: usize,
+}
+
+/// Which limit was reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitKind {
+    Ticks,
+    Heap,
+    WallClock,
+    /// The returned value is larger than `result_nodes` / `result_text`.
+    Result,
+}
+
+impl LimitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitKind::Ticks => "ticks",
+            LimitKind::Heap => "heap",
+            LimitKind::WallClock => "wall_clock",
+            LimitKind::Result => "result",
+        }
+    }
+}
+
+/// Why an evaluation produced no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// A limit was reached.
+    Limit { kind: LimitKind, message: String },
+    /// A host function refused on the script's behalf (`fail(code, msg)`).
+    Fail { code: String, message: String },
+    /// Anything else: the script is wrong. First line says what.
+    Script(String),
+}
+
+/// What an evaluation used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub ticks: u64,
+    /// Peak bytes of the script's heap.
+    pub peak_heap: u64,
+    /// Bytes charged by host functions.
+    pub charged: u64,
+    pub elapsed: Duration,
+}
+
+/// A host function's error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostFault {
+    /// End the evaluation with [`Failure::Fail`].
+    Fail { code: String, message: String },
+    /// A script error with this message (wrong arguments, not available
+    /// here, …).
+    Error(String),
+    /// A charge went over the heap limit ([`Meter::charge`]).
+    Limit(String),
+}
+
+/// Charges host-side memory handed to the script.
+pub struct Meter<'a>(&'a State);
+
+impl Meter<'_> {
+    /// Counts `bytes` against the heap limit; an error ends the evaluation
+    /// with [`LimitKind::Heap`].
+    pub fn charge(&self, bytes: u64) -> Result<(), HostFault> {
+        let total = self.0.charged.get().saturating_add(bytes);
+        self.0.charged.set(total);
+        if total > self.0.limits.heap {
+            let message = format!(
+                "host functions handed more than {} bytes to the script",
+                self.0.limits.heap
+            );
+            self.0.hit(LimitKind::Heap, &message);
+            return Err(HostFault::Limit(message));
+        }
+        Ok(())
+    }
+}
+
+/// Answers the calls the prelude makes through `_host(name, *args, **kw)`.
+/// One host serves one evaluation, on the evaluation's thread.
+pub trait Host: Send + 'static {
+    fn call(
+        &mut self,
+        name: &str,
+        args: Vec<Json>,
+        kwargs: serde_json::Map<String, Json>,
+        meter: &Meter<'_>,
+    ) -> Result<Json, HostFault>;
+}
+
+/// A loaded script: its functions, frozen.
+#[derive(Clone)]
+pub struct Script {
+    module: FrozenModule,
+    digest: String,
+}
+
+/// The result of an evaluation and what it used.
+pub struct Outcome<T> {
+    pub result: Result<T, Failure>,
+    pub usage: Usage,
+}
+
+impl Script {
+    /// Evaluates `prelude` (which alone sees `_host`) and then the script
+    /// `text` with the prelude's public names bound, under `limits`. Checks
+    /// that every name in `functions` is a function. Returns the script and
+    /// the host (which may have recorded declarations).
+    pub fn load<H: Host>(
+        file_name: &str,
+        text: &str,
+        prelude: &str,
+        functions: &[&str],
+        limits: &Limits,
+        host: H,
+    ) -> Outcome<(Script, H)> {
+        let file_name = file_name.to_owned();
+        let text = text.to_owned();
+        let prelude = prelude.to_owned();
+        let functions: Vec<String> = functions.iter().map(|f| (*f).to_owned()).collect();
+        let digest = sha256_hex(text.as_bytes());
+        on_thread(limits, host, move |state| {
+            load_on_thread(&file_name, text, &prelude, &functions, state)
+                .map(|module| Script { module, digest })
+        })
+    }
+
+    /// Lowercase hex sha256 of the script text (recorded with artifacts and
+    /// docs, AD-11).
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Calls `function(*args)` under `limits`.
+    pub fn call<H: Host>(
+        &self,
+        function: &str,
+        args: Vec<Json>,
+        limits: &Limits,
+        host: H,
+    ) -> Outcome<Json> {
+        let module = self.module.clone();
+        let function = function.to_owned();
+        let out = on_thread(limits, host, move |state| {
+            call_on_thread(&module, &function, &args, state)
+        });
+        Outcome {
+            result: out.result.map(|(json, _)| json),
+            usage: out.usage,
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// What the evaluation thread shares with the `_host` builtin and the
+/// cancellation hook.
+struct State {
+    limits: Limits,
+    deadline: Instant,
+    abandoned: Arc<AtomicBool>,
+    charged: Cell<u64>,
+    limit_hit: RefCell<Option<(LimitKind, String)>>,
+    failure: RefCell<Option<(String, String)>>,
+    host: Rc<RefCell<dyn Host>>,
+}
+
+impl State {
+    fn hit(&self, kind: LimitKind, message: &str) {
+        let mut hit = self.limit_hit.borrow_mut();
+        if hit.is_none() {
+            *hit = Some((kind, message.to_owned()));
+        }
+    }
+
+    /// The cancellation hook: true stops the evaluation.
+    fn over(&self, heap: Heap<'_>) -> bool {
+        if self.limit_hit.borrow().is_some() {
+            return true;
+        }
+        // Heap first: when both are over, the heap is the cause.
+        let used = (heap.peak_allocated_bytes() as u64).saturating_add(self.charged.get());
+        if used > self.limits.heap {
+            self.hit(
+                LimitKind::Heap,
+                &format!("the evaluation used more than {} bytes", self.limits.heap),
+            );
+            return true;
+        }
+        if self.abandoned.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
+            self.hit(
+                LimitKind::WallClock,
+                &format!(
+                    "the evaluation ran longer than {} ms",
+                    self.limits.wall.as_millis()
+                ),
+            );
+            return true;
+        }
+        false
+    }
+
+    /// The reason that matters most for an evaluator error.
+    fn classify(
+        &self,
+        error: &starlark::Error,
+        eval: &Evaluator<'_, '_, '_>,
+        heap: Heap<'_>,
+    ) -> Failure {
+        if let Some((kind, message)) = self.limit_hit.borrow().clone() {
+            return Failure::Limit { kind, message };
+        }
+        if eval.get_total_tick_count() > self.limits.ticks {
+            return Failure::Limit {
+                kind: LimitKind::Ticks,
+                message: format!("the evaluation ran more than {} ticks", self.limits.ticks),
+            };
+        }
+        // The evaluator's own heap check counts the frozen heap too.
+        let used = (heap.peak_allocated_bytes() as u64)
+            .saturating_add(eval.frozen_heap().allocated_bytes() as u64)
+            .saturating_add(self.charged.get());
+        if used > self.limits.heap {
+            return Failure::Limit {
+                kind: LimitKind::Heap,
+                message: format!("the evaluation used more than {} bytes", self.limits.heap),
+            };
+        }
+        if let Some((code, message)) = self.failure.borrow().clone() {
+            return Failure::Fail { code, message };
+        }
+        if matches!(error.kind(), starlark::ErrorKind::StackOverflow(_)) {
+            return Failure::Script(format!("calls are nested more than {MAX_CALL_DEPTH} deep"));
+        }
+        Failure::Script(describe(error))
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
+}
+
+fn current() -> Rc<State> {
+    CURRENT
+        .with(|c| c.borrow().clone())
+        .expect("scripts run only on an evaluation thread")
+}
+
+fn describe(error: &starlark::Error) -> String {
+    let what = format!("{}", error.without_diagnostic());
+    let what = what.lines().next().unwrap_or_default().trim().to_owned();
+    let full = format!("{error}");
+    let full = full.trim_end();
+    if full == what {
+        what
+    } else {
+        format!("{what}\n{full}")
+    }
+}
+
+/// A host function's error as the evaluator sees it.
+#[derive(Debug)]
+struct Fault(String);
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Fault {}
+
+fn fault<T>(message: impl Into<String>) -> starlark::Result<T> {
+    Err(starlark::Error::new_other(Fault(message.into())))
+}
+
+/// Starlark without `load`, types or f-strings (the Hub's dialect).
+fn dialect() -> Dialect {
+    Dialect {
+        enable_def: true,
+        enable_lambda: true,
+        enable_load: false,
+        enable_keyword_only_arguments: true,
+        enable_positional_only_arguments: false,
+        enable_types: DialectTypes::Disable,
+        enable_load_reexport: false,
+        enable_top_level_stmt: false,
+        enable_f_strings: false,
+        ..Dialect::Standard
+    }
+}
+
+/// What a script sees: standard functions and `struct`.
+fn script_globals() -> &'static Globals {
+    static G: OnceLock<Globals> = OnceLock::new();
+    G.get_or_init(|| GlobalsBuilder::extended_by(&[LibraryExtension::StructType]).build())
+}
+
+/// What the prelude sees: the script's globals plus `_host`.
+fn prelude_globals() -> &'static Globals {
+    static G: OnceLock<Globals> = OnceLock::new();
+    G.get_or_init(|| {
+        GlobalsBuilder::extended_by(&[LibraryExtension::StructType])
+            .with(host_builtin)
+            .build()
+    })
+}
+
+#[starlark_module]
+fn host_builtin(builder: &mut GlobalsBuilder) {
+    /// Calls the embedder's host function `name`.
+    fn _host<'v>(
+        #[starlark(require = pos)] name: &str,
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let state = current();
+        let mut budget = convert::Budget::new(ARG_NODES, ARG_TEXT);
+        let mut json_args = Vec::with_capacity(args.items.len());
+        for a in args.items {
+            match convert::to_json(a, 0, &mut budget) {
+                Ok(j) => json_args.push(j),
+                Err(e) => return fault(format!("{name}(): an argument {e}")),
+            }
+        }
+        let mut json_kwargs = serde_json::Map::new();
+        for (k, v) in kwargs {
+            match convert::to_json(v, 0, &mut budget) {
+                Ok(j) => {
+                    json_kwargs.insert(k, j);
+                }
+                Err(e) => return fault(format!("{name}(): argument `{k}` {e}")),
+            }
+        }
+        let meter = Meter(&state);
+        let answer = state
+            .host
+            .borrow_mut()
+            .call(name, json_args, json_kwargs, &meter);
+        match answer {
+            Ok(json) => Ok(eval.heap().alloc(&json)),
+            Err(HostFault::Fail { code, message }) => {
+                *state.failure.borrow_mut() = Some((code.clone(), message.clone()));
+                fault(format!("{code}: {message}"))
+            }
+            Err(HostFault::Error(message)) | Err(HostFault::Limit(message)) => fault(message),
+        }
+    }
+}
+
+/// Checks the heap before each statement, as the Hub does: the evaluator's
+/// own check runs only every thousand ticks, and a few statements can
+/// allocate a lot.
+struct HeapWatch;
+
+impl<'e> BeforeStmtFuncDyn<'e> for HeapWatch {
+    fn call<'v>(
+        &mut self,
+        _span: FileSpanRef,
+        _continued: bool,
+        eval: &mut Evaluator<'v, '_, 'e>,
+    ) -> starlark::Result<()> {
+        let state = current();
+        let used = (eval.heap().peak_allocated_bytes() as u64).saturating_add(state.charged.get());
+        if used > state.limits.heap {
+            let message = format!("the evaluation used more than {} bytes", state.limits.heap);
+            state.hit(LimitKind::Heap, &message);
+            return fault(message);
+        }
+        Ok(())
+    }
+}
+
+fn evaluator<'v, 'a>(module: &'a Module<'v>, state: &'a State) -> Evaluator<'v, 'a, 'a> {
+    let mut eval = Evaluator::new(module);
+    let heap = module.heap();
+    eval.set_check_cancelled(Box::new(move || state.over(heap)));
+    eval.before_stmt_for_dap(BeforeStmtFunc::from_dyn(Box::new(HeapWatch)));
+    eval.set_max_callstack_size(MAX_CALL_DEPTH)
+        .expect("set once, not zero");
+    eval.set_max_tick_count(state.limits.ticks.max(1))
+        .expect("set once, not zero");
+    eval.set_max_heap_size(usize::try_from(state.limits.heap.max(1)).unwrap_or(usize::MAX))
+        .expect("set once, not zero");
+    eval
+}
+
+fn usage_of(eval: &Evaluator<'_, '_, '_>, heap: Heap<'_>, state: &State, start: Instant) -> Usage {
+    Usage {
+        ticks: eval.get_total_tick_count(),
+        peak_heap: heap.peak_allocated_bytes() as u64,
+        charged: state.charged.get(),
+        elapsed: start.elapsed(),
+    }
+}
+
+thread_local! {
+    static USAGE: Cell<Usage> = const { Cell::new(Usage { ticks: 0, peak_heap: 0, charged: 0, elapsed: Duration::ZERO }) };
+}
+
+fn record_usage(u: Usage) {
+    USAGE.with(|c| c.set(u));
+}
+
+fn load_on_thread(
+    file_name: &str,
+    text: String,
+    prelude: &str,
+    functions: &[String],
+    state: &State,
+) -> Result<FrozenModule, Failure> {
+    let start = Instant::now();
+    let prelude_ast = AstModule::parse("prelude.star", prelude.to_owned(), &dialect())
+        .map_err(|e| Failure::Script(format!("the prelude: {}", describe(&e))))?;
+    let prelude = Module::with_temp_heap(|module| {
+        {
+            let mut eval = evaluator(&module, state);
+            eval.eval_module(prelude_ast, prelude_globals())
+                .map_err(|e| Failure::Script(format!("the prelude: {}", describe(&e))))?;
+        }
+        module
+            .freeze()
+            .map_err(|e| Failure::Script(format!("the prelude could not be kept: {e:?}")))
+    })?;
+    let ast =
+        AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::Script(describe(&e)))?;
+    if !ast.loads().is_empty() {
+        return Err(Failure::Script(
+            "`load` is not available in a script".to_owned(),
+        ));
+    }
+    Module::with_temp_heap(|module| {
+        let heap = module.heap();
+        for name in prelude.names() {
+            let name = name.as_str();
+            if name.starts_with('_') {
+                continue;
+            }
+            let value = prelude
+                .get(name)
+                .map_err(|e| Failure::Script(format!("the prelude: {e}")))?;
+            module.set(name, heap.access_owned_frozen_value(&value));
+        }
+        {
+            let mut eval = evaluator(&module, state);
+            let r = eval.eval_module(ast, script_globals());
+            record_usage(usage_of(&eval, heap, state, start));
+            r.map_err(|e| state.classify(&e, &eval, heap))?;
+        }
+        for name in functions {
+            match module.get(name) {
+                Some(v) if v.get_type() == "function" => {}
+                Some(v) => {
+                    return Err(Failure::Script(format!(
+                        "`{name}` is a {}; it must be a function",
+                        v.get_type()
+                    )));
+                }
+                None => {
+                    return Err(Failure::Script(format!(
+                        "the script has no function `{name}`"
+                    )));
+                }
+            }
+        }
+        module
+            .freeze()
+            .map_err(|e| Failure::Script(format!("the script could not be kept: {e:?}")))
+    })
+}
+
+fn call_on_thread(
+    frozen: &FrozenModule,
+    function: &str,
+    args: &[Json],
+    state: &State,
+) -> Result<Json, Failure> {
+    let start = Instant::now();
+    let f = frozen
+        .get(function)
+        .map_err(|_| Failure::Script(format!("the script has no function `{function}`")))?;
+    Module::with_temp_heap(|module| {
+        let heap = module.heap();
+        let f = heap.access_owned_frozen_value(&f);
+        let args: Vec<Value> = args.iter().map(|a| heap.alloc(a)).collect();
+        let mut eval = evaluator(&module, state);
+        let returned = eval.eval_function(f, &args, &[]);
+        record_usage(usage_of(&eval, heap, state, start));
+        let returned = returned.map_err(|e| state.classify(&e, &eval, heap))?;
+        // A limit may have been reached in the last steps without an error.
+        if state.over(heap) {
+            let (kind, message) = state
+                .limit_hit
+                .borrow()
+                .clone()
+                .unwrap_or((LimitKind::Heap, "a limit was reached".to_owned()));
+            return Err(Failure::Limit { kind, message });
+        }
+        let mut budget = convert::Budget::new(state.limits.result_nodes, state.limits.result_text);
+        convert::to_json(returned, 0, &mut budget).map_err(|e| Failure::Limit {
+            kind: LimitKind::Result,
+            message: format!("`{function}` returned a value that {e}"),
+        })
+    })
+}
+
+/// Runs `job` on a new thread with a fresh [`State`] holding `host`, and
+/// waits for it at most the wall-clock limit plus [`GRACE`].
+fn on_thread<H: Host, T: Send + 'static>(
+    limits: &Limits,
+    host: H,
+    job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
+) -> Outcome<(T, H)> {
+    let (tx, rx) = mpsc::channel::<(Result<(T, H), Failure>, Usage)>();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    // A limit too large for the clock means no deadline in practice.
+    let deadline = started
+        .checked_add(limits.wall)
+        .unwrap_or_else(|| started + Duration::from_secs(100 * 365 * 24 * 3600));
+    let thread_limits = limits.clone();
+    let thread_abandoned = Arc::clone(&abandoned);
+    let spawned = std::thread::Builder::new()
+        .name("openseat-starlark".to_owned())
+        .stack_size(THREAD_STACK)
+        .spawn(move || {
+            let host = Rc::new(RefCell::new(host));
+            let state = Rc::new(State {
+                limits: thread_limits,
+                deadline,
+                abandoned: thread_abandoned,
+                charged: Cell::new(0),
+                limit_hit: RefCell::new(None),
+                failure: RefCell::new(None),
+                host: host.clone(),
+            });
+            CURRENT.with(|c| *c.borrow_mut() = Some(Rc::clone(&state)));
+            record_usage(Usage::default());
+            let result = job(&state);
+            let usage = USAGE.with(Cell::get);
+            CURRENT.with(|c| *c.borrow_mut() = None);
+            drop(state);
+            let result = match (result, Rc::try_unwrap(host)) {
+                (Ok(t), Ok(h)) => Ok((t, h.into_inner())),
+                (Err(f), _) => Err(f),
+                (Ok(_), Err(_)) => Err(Failure::Script("the host is still in use".to_owned())),
+            };
+            let _ = tx.send((result, usage));
+        });
+    if let Err(e) = spawned {
+        return Outcome {
+            result: Err(Failure::Script(format!(
+                "could not start an evaluation thread: {e}"
+            ))),
+            usage: Usage::default(),
+        };
+    }
+    let wait = limits.wall.saturating_add(GRACE);
+    match rx.recv_timeout(wait) {
+        Ok((result, usage)) => Outcome { result, usage },
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            abandoned.store(true, Ordering::Relaxed);
+            Outcome {
+                result: Err(Failure::Limit {
+                    kind: LimitKind::WallClock,
+                    message: format!(
+                        "the evaluation ran longer than {} ms and did not stop when asked",
+                        limits.wall.as_millis()
+                    ),
+                }),
+                usage: Usage {
+                    elapsed: started.elapsed(),
+                    ..Usage::default()
+                },
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Outcome {
+            result: Err(Failure::Script(
+                "the evaluation thread stopped without a result".to_owned(),
+            )),
+            usage: Usage::default(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;
