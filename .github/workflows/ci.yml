@@ -58,11 +58,12 @@ jobs:
         run: test "$(id -u)" -ne 0
       - name: Test
         run: cargo test --workspace --all-features --locked
-      # Story 1.2 crit 10 and story 1.3 crit 8 (R13): the client
-      # conformance harness (hold versus client timeout, 503 retry, dated
-      # snapshot scenarios, per pinned client and scenario) and the load
-      # suite (first-fetch p95 per repository type and outcome) ran in the
-      # step above; publish their reports.
+      # Story 1.2 crit 10, story 1.3 crit 8 and story 2.1 crit 7 (R13, E02
+      # R9): the client conformance harness (hold versus client timeout,
+      # 503 retry, dated snapshot and auth scenarios, per pinned client and
+      # scenario) and the load suite (first-fetch p95 per repository type
+      # and outcome, auth lookup p95) ran in the step above; publish their
+      # reports.
       - name: Client conformance and load reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -72,12 +73,14 @@ jobs:
           if-no-files-found: warn
 
   # The suites that can run on Postgres (story 1.1 crit 9, story 1.2 crit
-  # 1-9, story 1.3 crit 1-7; spine Stack range 16–18): the store
-  # conformance suite, the end-to-end suite, the proxy suite, the lease API
-  # suite and the virtual and snapshot suite. They are the
-  # only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle, binary,
-  # metrics, harness and load tests run on SQLite only); without it their
-  # Postgres runs are skipped, so this job is what proves Postgres.
+  # 1-9, story 1.3 crit 1-7, story 2.1 crit 1-7; spine Stack range 16–18):
+  # the store conformance suite, the end-to-end suite, the proxy suite, the
+  # lease API suite, the virtual and snapshot suite, the auth suite (with
+  # its route sweep), the client harness's auth scenarios and the load
+  # suite's auth lookup run. They are the only ones that read
+  # REGISTRY_TEST_POSTGRES_URL (the lifecycle, binary, metrics, other
+  # harness and load tests run on SQLite only); without it their Postgres
+  # runs are skipped, so this job is what proves Postgres.
   test-postgres:
     runs-on: ubuntu-24.04
     strategy:
@@ -113,3 +116,20 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test lease_api --locked
       - name: Virtual repositories and snapshots on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test virtual_snapshots --locked
+      - name: Tokens, grants and the uniform 401 on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test auth --locked
+      # Story 2.1 crit 7: the harness's auth scenarios and the auth lookup
+      # p95, on Postgres (the SQLite runs are in test-sqlite).
+      - name: Client conformance auth scenarios on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test client_conformance --locked -- auth_conformance_harness
+      - name: Auth lookup load run on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test load_auth --locked -- --nocapture
+      - name: Auth reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auth-reports-postgres-${{ matrix.postgres }}
+          path: |
+            target/tmp/conformance/auth-report.json
+            target/tmp/conformance/load-auth-report.json
+          if-no-files-found: warn

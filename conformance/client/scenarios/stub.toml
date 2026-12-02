@@ -38,6 +38,23 @@
 #                                    is snapshot.before_observation, and
 #                                    no upstream is contacted
 
+#
+# `[[auth_scenarios]]` (story 2.1 crit 7, E02 R9) run on SQLite and on
+# Postgres against a private and a public repository each holding the
+# type's fixture `pkg==1.0`, with a reader token, a token of another
+# organisation (`no_grant`), an expired and a revoked token. `expect` is
+# one of:
+#   served_with_credential   - the private index, package index and file
+#                              answer 200 to the token sent with `scheme`
+#                              (as written: case is the client's) and, for
+#                              Basic, `username` (any username works)
+#   identical_401            - for each of `cases`, every private path and
+#                              a missing repository answer the same 401
+#                              bytes (status, headers but Date, body) with
+#                              the Basic/Bearer challenge
+#   expired_is_not_anonymous - an expired token gets 401 on the public
+#                              repository too, never the anonymous answer
+
 repo_type = "stub"
 
 [[clients]]
@@ -103,3 +120,34 @@ view = "proxy"
 package = "pkg"
 before = ["pkg==1.0"]
 expect = "before_observation_is_an_error"
+
+[[auth_scenarios]]
+name = "basic-any-username"
+expect = "served_with_credential"
+scheme = "Basic"
+username = "any-user-name"
+
+[[auth_scenarios]]
+name = "basic-token-username-lowercase-scheme"
+expect = "served_with_credential"
+scheme = "basic"
+username = "__token__"
+
+[[auth_scenarios]]
+name = "bearer"
+expect = "served_with_credential"
+scheme = "Bearer"
+
+[[auth_scenarios]]
+name = "bearer-mixed-case-scheme"
+expect = "served_with_credential"
+scheme = "bEaReR"
+
+[[auth_scenarios]]
+name = "identical-401-existing-and-missing-private-paths"
+expect = "identical_401"
+cases = ["anonymous", "malformed", "unknown", "expired", "revoked", "no_grant"]
+
+[[auth_scenarios]]
+name = "expired-token-is-not-anonymous"
+expect = "expired_is_not_anonymous"
