@@ -141,6 +141,23 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
             assert_eq!(r.json()["detail"]["type_code"], "stub.missing_manifest");
         }
 
+        // The script's facts reach the scanner: a `findings` verdict is
+        // seen (the stub scanner reads a missing verdict as clean) and the
+        // upload ends rejected, as the native one does.
+        let found = stub_archive("demo", "3.0", Some("findings"), None);
+        for repo in ["stubs", "stars"] {
+            let r = reg.upload(repo, "demo", "3.0", found.clone()).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{repo}: {}", r.json());
+            let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+            let d = reg.wait_state(&id, "rejected").await;
+            assert_eq!(d["reason"], "lifecycle.policy_denied", "{repo}: {d}");
+            assert_eq!(d["verdicts"][0]["verdict"], "findings", "{repo}: {d}");
+            let r = reg
+                .get(&format!("/default/{repo}/files/demo/3.0/demo-3.0.tar.gz"))
+                .await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{repo}");
+        }
+
         // A breach is fatal: rejected, never listed, never served.
         let r = reg.upload("spins", "demo", "1.0", archive.clone()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());

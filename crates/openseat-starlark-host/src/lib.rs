@@ -288,7 +288,11 @@ impl State {
                 message: format!("the evaluation ran more than {} ticks", self.limits.ticks),
             };
         }
-        if heap.peak_allocated_bytes() as u64 > self.limits.heap {
+        // The evaluator's own heap check counts the frozen heap too.
+        let used = (heap.peak_allocated_bytes() as u64)
+            .saturating_add(eval.frozen_heap().allocated_bytes() as u64)
+            .saturating_add(self.charged.get());
+        if used > self.limits.heap {
             return Failure::Limit {
                 kind: LimitKind::Heap,
                 message: format!("the evaluation used more than {} bytes", self.limits.heap),
@@ -583,7 +587,10 @@ fn on_thread<H: Host, T: Send + 'static>(
     let (tx, rx) = mpsc::channel::<(Result<(T, H), Failure>, Usage)>();
     let abandoned = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
-    let deadline = started + limits.wall;
+    // A limit too large for the clock means no deadline in practice.
+    let deadline = started
+        .checked_add(limits.wall)
+        .unwrap_or_else(|| started + Duration::from_secs(100 * 365 * 24 * 3600));
     let thread_limits = limits.clone();
     let thread_abandoned = Arc::clone(&abandoned);
     let spawned = std::thread::Builder::new()
@@ -621,7 +628,7 @@ fn on_thread<H: Host, T: Send + 'static>(
             usage: Usage::default(),
         };
     }
-    let wait = limits.wall + GRACE;
+    let wait = limits.wall.saturating_add(GRACE);
     match rx.recv_timeout(wait) {
         Ok((result, usage)) => Outcome { result, usage },
         Err(mpsc::RecvTimeoutError::Timeout) => {

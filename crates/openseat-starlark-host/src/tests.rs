@@ -134,8 +134,14 @@ fn the_sandbox_has_no_io_clock_randomness_or_load() {
         ("def f():\n    return getenv('HOME')\n", "getenv"),
         ("def f():\n    return _host('echo', 1)\n", "_host"),
     ] {
+        // Refused because the name is not bound, not for any other error.
         let r = run(src, vec![]);
-        assert!(matches!(r, Err(Failure::Script(_))), "{what}: {r:?}");
+        let unbound = match &r {
+            Err(Failure::Script(m)) if what == "load" => m.contains("load"),
+            Err(Failure::Script(m)) => m.contains("not found") && m.contains(what),
+            _ => false,
+        };
+        assert!(unbound, "{what}: {r:?}");
     }
 }
 
@@ -150,8 +156,7 @@ fn ticks_are_calls_plus_loop_iterations() {
     let s = load("def g(x):\n    return x + 1\ndef f(n):\n    for i in range(n):\n        g(i)\n    return n\n").unwrap();
     let out = s.call("f", vec![json!(10_000)], &limits(), TestHost);
     assert_eq!(out.result.unwrap(), json!(10_000));
-    // 10 000 iterations + 10 000 calls of g (a trivial `g` is inlined by
-    // the compiler and costs no tick).
+    // 10 000 iterations + 10 000 calls of g: each call costs a tick.
     assert!(
         (19_000..=21_000).contains(&out.usage.ticks),
         "{:?}",
@@ -164,4 +169,32 @@ fn the_digest_is_the_scripts_sha256() {
     let s = load("def f():\n    pass\n").unwrap();
     assert_eq!(s.digest().len(), 64);
     assert_eq!(s.digest(), sha256_hex(b"def f():\n    pass\n"));
+}
+
+#[test]
+fn a_load_over_a_limit_in_its_last_statement_is_refused() {
+    // One statement allocates far more than the heap limit and no statement
+    // follows it: the evaluator's checks at the end of the module catch it.
+    let r = load("def f():\n    pass\nX = [0] * 4000000\n");
+    assert!(
+        matches!(
+            r,
+            Err(Failure::Limit {
+                kind: LimitKind::Heap,
+                ..
+            })
+        ),
+        "{:?}",
+        r.err()
+    );
+}
+
+#[test]
+fn a_wall_clock_limit_too_large_for_the_clock_does_not_panic() {
+    let s = load("def f():\n    return 1\n").unwrap();
+    let huge = Limits {
+        wall: Duration::MAX,
+        ..limits()
+    };
+    assert_eq!(s.call("f", vec![], &huge, TestHost).result, Ok(json!(1)));
 }

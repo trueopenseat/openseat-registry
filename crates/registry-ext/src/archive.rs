@@ -8,7 +8,9 @@
 
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::Read;
+use std::rc::Rc;
 
 /// Most members walked, and most bytes unpacked, per walk.
 pub const MAX_ENTRIES: usize = 10_000;
@@ -42,11 +44,51 @@ fn kind(t: tar::EntryType) -> &'static str {
     }
 }
 
+/// Gives at most `left` bytes of `inner`, and records whether `inner`
+/// had more: a stream cut at a header boundary otherwise reads as a
+/// complete archive.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    over: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            if !buf.is_empty() && self.inner.read(&mut [0u8; 1])? > 0 {
+                self.over.set(true);
+            }
+            return Ok(0);
+        }
+        let n = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..n])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 /// Walks the archive, calling `visit` per member until it returns `false`.
-/// `None` when the bytes are not a readable `.tar.gz` or hold more than
-/// [`MAX_ENTRIES`] members.
-fn walk(bytes: &[u8], mut visit: impl FnMut(&Entry, &mut dyn Read) -> bool) -> Option<()> {
-    let gz = GzDecoder::new(bytes).take(MAX_UNPACKED);
+/// `None` when the bytes are not a readable `.tar.gz`, hold more than
+/// [`MAX_ENTRIES`] members or unpack to more than [`MAX_UNPACKED`] bytes
+/// before the walk ends.
+fn walk(bytes: &[u8], visit: impl FnMut(&Entry, &mut dyn Read) -> bool) -> Option<()> {
+    walk_within(bytes, MAX_UNPACKED, visit)
+}
+
+fn walk_within(
+    bytes: &[u8],
+    max_unpacked: u64,
+    mut visit: impl FnMut(&Entry, &mut dyn Read) -> bool,
+) -> Option<()> {
+    let over = Rc::new(Cell::new(false));
+    let gz = Capped {
+        inner: GzDecoder::new(bytes),
+        left: max_unpacked,
+        over: Rc::clone(&over),
+    };
     let mut archive = tar::Archive::new(gz);
     let entries = archive.entries().ok()?;
     for (i, entry) in entries.enumerate() {
@@ -64,7 +106,8 @@ fn walk(bytes: &[u8], mut visit: impl FnMut(&Entry, &mut dyn Read) -> bool) -> O
             return Some(());
         }
     }
-    Some(())
+    // The members seen so far may not be all of them.
+    (!over.get()).then_some(())
 }
 
 /// Every member, in archive order; `None` when unreadable.
@@ -98,4 +141,45 @@ pub fn read(bytes: &[u8], path: &str) -> Option<String> {
         false
     })?;
     found.flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tar_gz(entries: &[(&str, usize)]) -> Vec<u8> {
+        let owned: Vec<(&str, Vec<u8>)> =
+            entries.iter().map(|(p, n)| (*p, vec![b'x'; *n])).collect();
+        let refs: Vec<(&str, &[u8])> = owned.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        crate::kit::tar_gz(&refs)
+    }
+
+    fn paths(bytes: &[u8], max: u64) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        walk_within(bytes, max, |e, _| {
+            out.push(e.path.clone());
+            true
+        })?;
+        Some(out)
+    }
+
+    #[test]
+    fn a_stream_cut_at_a_header_boundary_is_not_a_complete_list() {
+        // Each member is one header block plus one data block: the cap
+        // falls exactly after the first member.
+        let bytes = tar_gz(&[("a", 512), ("b", 512)]);
+        assert_eq!(paths(&bytes, 1 << 20).unwrap(), ["a", "b"]);
+        assert_eq!(paths(&bytes, 1024), None);
+    }
+
+    #[test]
+    fn a_walk_that_stops_early_within_the_cap_is_complete() {
+        let bytes = tar_gz(&[("a", 512), ("b", 512)]);
+        let mut seen = Vec::new();
+        let r = walk_within(&bytes, 1024, |e, _| {
+            seen.push(e.path.clone());
+            false
+        });
+        assert_eq!((r, seen), (Some(()), vec!["a".to_owned()]));
+    }
 }

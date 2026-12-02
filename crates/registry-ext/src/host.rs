@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// the text (the Hub's factor).
 const PARSED_COST: u64 = 4;
 
-/// How deep parsed brackets may nest (the parsers recurse).
+/// How deep a parsed value may nest. Both parsers also bound their own
+/// recursion (below 128), so deep text cannot exhaust the stack.
 const MAX_NESTING: usize = 64;
 
 /// What the script is being asked.
@@ -49,21 +50,31 @@ fn text_arg(name: &str, args: &[Json]) -> Result<String, HostFault> {
     }
 }
 
-fn nests_too_deep(text: &str) -> bool {
-    let mut depth = 0usize;
-    for b in text.bytes() {
-        match b {
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_NESTING {
-                    return true;
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
+/// Whether `value`, a list or dict at nesting `level` (1 for the
+/// outermost), nests more than `MAX_NESTING` deep. Measured on the parsed
+/// value, so brackets inside strings never count.
+fn nests_too_deep(value: &Json, level: usize) -> bool {
+    let children: Box<dyn Iterator<Item = &Json>> = match value {
+        Json::Array(items) => Box::new(items.iter()),
+        Json::Object(map) => Box::new(map.values()),
+        _ => return false,
+    };
+    level > MAX_NESTING || children.into_iter().any(|v| nests_too_deep(v, level + 1))
+}
+
+/// Starlark gets no floats from the host: a number that is not a 64-bit
+/// integer arrives as its text, as `parse.toml` gives floats.
+fn json_without_floats(value: Json) -> Json {
+    match value {
+        Json::Number(n) if n.as_i64().is_none() => Json::String(n.to_string()),
+        Json::Array(items) => Json::Array(items.into_iter().map(json_without_floats).collect()),
+        Json::Object(map) => Json::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, json_without_floats(v)))
+                .collect(),
+        ),
+        other => other,
     }
-    false
 }
 
 fn toml_to_json(value: toml::Value) -> Json {
@@ -109,6 +120,13 @@ impl Host for RegistryHost {
                 Ok(Json::Null)
             }
             "fail" => match args.as_slice() {
+                // `ext.*` codes are the host's (ext.limit_exceeded, …): a
+                // script cannot claim one, nor refuse with no code.
+                [Json::String(code), _] if code.is_empty() || code.starts_with("ext.") => {
+                    Err(HostFault::Error(format!(
+                        "fail(): `{code}` is not a code a type may use; `ext.*` codes are the host's"
+                    )))
+                }
                 [Json::String(code), Json::String(message)] if self.phase != Phase::Load => {
                     Err(HostFault::Fail {
                         code: code.clone(),
@@ -150,15 +168,19 @@ impl Host for RegistryHost {
             "parse.toml" | "parse.json" => {
                 let text = text_arg(name, &args)?;
                 meter.charge(text.len() as u64 * PARSED_COST)?;
-                if nests_too_deep(&text) {
-                    return Ok(Json::Null);
-                }
-                Ok(if name == "parse.toml" {
-                    text.parse::<toml::Table>()
-                        .map(|t| toml_to_json(toml::Value::Table(t)))
-                        .unwrap_or(Json::Null)
+                // A TOML document's top table has no bracket of its own.
+                let (parsed, outer) = if name == "parse.toml" {
+                    let t = text.parse::<toml::Table>().ok();
+                    (t.map(|t| toml_to_json(toml::Value::Table(t))), 0)
                 } else {
-                    serde_json::from_str(&text).unwrap_or(Json::Null)
+                    let v = serde_json::from_str(&text).ok();
+                    (v.map(json_without_floats), 1)
+                };
+                let parsed = parsed.unwrap_or(Json::Null);
+                Ok(if nests_too_deep(&parsed, outer) {
+                    Json::Null
+                } else {
+                    parsed
                 })
             }
             "name.normalise" => {

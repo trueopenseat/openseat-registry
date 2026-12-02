@@ -173,13 +173,23 @@ impl StarlarkType {
         }
     }
 
-    /// Calls `function` directly (the kit and the timing run use it).
+    /// Calls `function`, one of the four Host API functions, directly (the
+    /// kit and the timing run use it). Any other name is a script error.
     pub fn call(&self, function: &str, args: Vec<Json>, archive: Option<&[u8]>) -> Outcome<Json> {
         let (phase, limits) = match function {
             "validate" => (Phase::Validate, &self.limits.validate),
             "facts" => (Phase::Facts, &self.limits.facts),
             "render_package" => (Phase::Render, &self.limits.render_package),
-            _ => (Phase::Render, &self.limits.render_root),
+            "render_root" => (Phase::Render, &self.limits.render_root),
+            other => {
+                return Outcome {
+                    result: Err(Failure::Script(format!(
+                        "`{other}` is not a Host API function; the host calls only {}",
+                        FUNCTIONS.join(", ")
+                    ))),
+                    usage: Default::default(),
+                };
+            }
         };
         let host = self.host(phase, archive.map(Arc::from));
         self.script.call(function, args, limits, host)

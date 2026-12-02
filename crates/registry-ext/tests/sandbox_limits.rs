@@ -1,9 +1,11 @@
 //! Spike 4.1 crit 2: the sandbox, and each limit of each function failing
 //! with `ext.limit_exceeded`; manifest and api checks at load.
 
+use openseat_starlark_host::Failure;
 use openseat_starlark_host::Limits;
-use registry_ext::{ExtLimits, LIMIT_EXCEEDED, SCRIPT_ERROR, StarlarkType, kit};
+use registry_ext::{BAD_RESULT, ExtLimits, LIMIT_EXCEEDED, SCRIPT_ERROR, StarlarkType, kit};
 use registry_repo::types::*;
+use serde_json::json;
 use std::time::Duration;
 
 const HEAD: &str = r#"
@@ -179,6 +181,8 @@ fn inputs_carry_no_principal_and_no_other_package() {
 
 #[test]
 fn no_io_clock_randomness_load_or_print() {
+    // Each name is refused because it is not bound (or, for `repo_type`,
+    // because the host refuses it in a function), not for another error.
     for (probe_expr, what) in [
         ("time.now()", "time"),
         ("random.random()", "random"),
@@ -187,16 +191,19 @@ fn no_io_clock_randomness_load_or_print() {
         ("http.get('http://example.com')", "http"),
         ("getenv('HOME')", "getenv"),
         ("_host('archive.list')", "_host"),
-        ("repo_type(name = 'x')", "repo_type in a function"),
     ] {
         let body = script(probe_expr, "pass", "pass", "pass");
-        let r = probe(1, &body, ExtLimits::default());
-        let refused = match r {
-            Err(_) => true,
-            Ok(t) => refusal(&t, "validate").code == SCRIPT_ERROR,
-        };
-        assert!(refused, "{what} is reachable");
+        let e = probe(1, &body, ExtLimits::default()).expect_err(what);
+        assert!(
+            e.contains("not found") && e.contains(&format!("`{what}`")),
+            "{what}: {e}"
+        );
     }
+    let body = script("repo_type(name = 'x')", "pass", "pass", "pass");
+    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let e = refusal(&t, "validate");
+    assert_eq!(e.code, SCRIPT_ERROR);
+    assert!(e.message.contains("called once"), "{}", e.message);
     let e = StarlarkType::load(
         "l.star",
         &format!(
@@ -227,7 +234,20 @@ fn a_script_cannot_move_an_upload_or_skip_its_functions() {
         ExtLimits::default(),
     )
     .unwrap();
-    assert_eq!(refusal(&t, "validate").code, "ext.bad_result");
+    assert_eq!(refusal(&t, "validate").code, BAD_RESULT);
+    for moved in [
+        "u = dict(u, version = '9')",
+        "u = dict(u, filename = 'x.tar.gz')",
+        "return dict(_art(u), media_type = 'text/html')",
+    ] {
+        let t = probe(
+            1,
+            &script(moved, "pass", "pass", "pass"),
+            ExtLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(refusal(&t, "validate").code, BAD_RESULT, "{moved}");
+    }
     let e = probe(1, "def validate(u):\n    pass\n", ExtLimits::default()).unwrap_err();
     assert!(e.contains("no function `facts`"), "{e}");
 }
@@ -251,4 +271,118 @@ fn names_and_doc_keys_are_declared_not_scripted() {
     );
     assert_eq!(t.manifest().default_hold, Duration::from_secs(30));
     assert!(t.upstream().is_none());
+}
+
+#[test]
+fn a_doc_has_one_body_and_text_is_served_as_given() {
+    let render = |body: &str| {
+        let t = probe(
+            1,
+            &script("pass", "pass", "pass", &format!("return [{body}]")),
+            ExtLimits::default(),
+        )
+        .unwrap();
+        t.render_root(&ctx(), &["demo".into()])
+    };
+    let docs = render("doc(key = 'simple/', media_type = 'text/html', text = '<a>x</a>')").unwrap();
+    assert_eq!(docs[0].bytes, b"<a>x</a>");
+    assert_eq!(
+        (docs[0].media_type.as_str(), docs[0].variant.as_str()),
+        ("text/html", "default")
+    );
+    let docs = render(
+        "doc(key = 'simple/', media_type = 'application/json', json = {'b': 1, 'a': [True]})",
+    )
+    .unwrap();
+    assert_eq!(docs[0].bytes, br#"{"a":[true],"b":1}"#);
+    for bad in [
+        "doc(key = 'simple/', media_type = 'text/html', text = 'x', json = {})",
+        "doc(key = 'simple/', media_type = 'text/html')",
+        "doc(key = 'simple/', media_type = None, json = {})",
+        "doc(key = None, media_type = 'text/html', text = 'x')",
+        "'not a doc'",
+    ] {
+        let e = render(bad).unwrap_err();
+        assert_eq!(e.code, BAD_RESULT, "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn host_codes_are_the_hosts() {
+    for code in ["ext.limit_exceeded", "ext.bad_result", ""] {
+        let t = probe(
+            1,
+            &script(&format!("fail('{code}', 'x')"), "pass", "pass", "pass"),
+            ExtLimits::default(),
+        )
+        .unwrap();
+        let e = refusal(&t, "validate");
+        assert_eq!(e.code, SCRIPT_ERROR, "{code:?}: {e:?}");
+    }
+    let t = probe(
+        1,
+        &script("fail('probe.no', 'x')", "pass", "pass", "pass"),
+        ExtLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(refusal(&t, "validate").code, "probe.no");
+}
+
+#[test]
+fn parsers_hand_no_floats_and_count_nesting_outside_strings() {
+    let t = probe(
+        1,
+        &script(
+            "fail('probe.out', ','.join([str(x) for x in [\n        \
+             type(parse.json('{\"a\": 1.5}')['a']), parse.json('{\"a\": 1.5}')['a'],\n        \
+             parse.json('[18446744073709551615]')[0], parse.json('[-3]')[0],\n        \
+             parse.toml('a = \"' + '[' * 100 + '\"') != None,\n        \
+             parse.json('[\"' + '{' * 100 + '\"]') != None,\n        \
+             parse.json('[' * 64 + ']' * 64) != None, parse.json('[' * 65 + ']' * 65) != None,\n        \
+             parse.toml('a = ' + '[' * 64 + ']' * 64) != None, parse.toml('a = ' + '[' * 65 + ']' * 65) != None,\n    ]]))",
+            "pass",
+            "pass",
+            "pass",
+        ),
+        ExtLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        refusal(&t, "validate").message,
+        "string,1.5,18446744073709551615,-3,True,True,True,False,True,False"
+    );
+}
+
+#[test]
+fn two_uploads_of_one_file_keep_their_own_facts() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/extension-kit/stub");
+    let text = std::fs::read_to_string(dir.join("stub.star")).unwrap();
+    let t = StarlarkType::load("stub.star", &text, ExtLimits::default()).unwrap();
+    let bytes = |verdict: &str| {
+        kit::archive(&json!({"stub": {"name": "demo", "version": "1.0", "verdict": verdict}}))
+    };
+    let (a, b) = (bytes("malicious"), bytes("clean"));
+    let va = t.validate(&upload(), &BytesArchive(&a)).unwrap();
+    let vb = t.validate(&upload(), &BytesArchive(&b)).unwrap();
+    assert_eq!(va, vb, "same coordinates");
+    let verdict = |v: &ValidatedArtifact, bytes: &[u8]| {
+        t.facts(v, &BytesArchive(bytes))["extra"]["verdict"].clone()
+    };
+    assert_eq!(verdict(&vb, &b), "clean");
+    assert_eq!(verdict(&va, &a), "malicious");
+}
+
+#[test]
+fn only_the_four_functions_can_be_called() {
+    let body = format!(
+        "{}def helper():\n    return 1\n",
+        script("pass", "pass", "pass", "pass")
+    );
+    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let r = t.call("helper", vec![], None).result;
+    assert!(
+        matches!(&r, Err(Failure::Script(m)) if m.contains("not a Host API function")),
+        "{r:?}"
+    );
 }
