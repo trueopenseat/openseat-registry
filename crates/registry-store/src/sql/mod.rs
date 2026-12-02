@@ -200,6 +200,22 @@ impl SqlStore {
         self.writer.begin().await.map_err(map_error)
     }
 
+    /// Begins a transaction that may write events. On Postgres it takes the
+    /// event counter row's lock first, so every such transaction locks rows
+    /// in one order (counter, then domain rows) and two of them can never
+    /// deadlock; commit order stays `seq` order (AD-26). SQLite has one
+    /// writer and needs nothing.
+    pub(crate) async fn begin_write(&self) -> StoreResult<Transaction<'static, Any>> {
+        let mut tx = self.begin().await?;
+        if self.backend == Backend::Postgres {
+            sqlx::query("SELECT value FROM event_seq WHERE id = 1 FOR UPDATE")
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        }
+        Ok(tx)
+    }
+
     /// `max(a, b)` of two integers in this dialect.
     pub(crate) fn greatest(&self) -> &'static str {
         match self.backend {

@@ -13,7 +13,7 @@ impl OrgRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Vec<i64>> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO organisations (id, created_at, updated_at, revision, name, display_name, state)
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -73,7 +73,7 @@ impl OrgRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Organisation> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE organisations SET display_name = $1, state = $2, updated_at = $3,
                 revision = revision + 1
@@ -121,7 +121,7 @@ impl RepositoryRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Vec<i64>> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO repositories (id, created_at, updated_at, revision, org_id, name, kind,
                 repo_type, visibility, state, config, head_seq, observed_from)
@@ -196,7 +196,7 @@ impl RepositoryRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Repository> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE repositories SET visibility = $1, state = $2, config = $3, updated_at = $4,
                 revision = revision + 1

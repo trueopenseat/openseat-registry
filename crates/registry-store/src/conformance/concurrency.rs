@@ -141,3 +141,39 @@ pub async fn one_lease_two_holders<S: Store + Send + Sync>(s: &S) {
     }
     assert_eq!(holders, 1);
 }
+
+/// Event-writing transactions on one repository (a config change and
+/// publications that move its `head_seq`) never deadlock: every one locks
+/// the event counter first.
+pub async fn writers_of_one_repository_do_not_deadlock<S: Store + Send + Sync>(s: &S) {
+    let (_, r) = org_and_repo(s, "busy").await;
+    let mut tasks = Vec::new();
+    for i in 0..6u8 {
+        let s = s.clone();
+        let r = r.clone();
+        tasks.push(tokio::spawn(async move {
+            publish(&s, &r, &format!("p{i}"), "1", digest(40 + i)).await;
+        }));
+    }
+    for i in 0..6 {
+        let s = s.clone();
+        let id = r.id;
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let mut cur = s.repository(id).await.unwrap().unwrap();
+                cur.config = serde_json::json!({ "allowlist": [format!("p{i}*")] });
+                let ob = outbox(vec![event("repository.updated", id)]);
+                match s.update_repository(&cur, ob, T0).await {
+                    Ok(_) => break,
+                    Err(StoreError::Conflict) => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.expect("no writer failed");
+    }
+    assert_eq!(s.open_packages(r.id, None, 100).await.unwrap().len(), 6);
+    assert_eq!(s.repository(r.id).await.unwrap().unwrap().revision, 7);
+}

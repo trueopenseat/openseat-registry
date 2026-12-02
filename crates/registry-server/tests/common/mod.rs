@@ -206,6 +206,16 @@ impl Reg {
         .await
     }
 
+    pub async fn send_patch(&self, path: &str, body: Value) -> Resp {
+        self.send(
+            self.http
+                .patch(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .json(&body),
+        )
+        .await
+    }
+
     pub async fn post_anonymous(&self, path: &str, body: Value) -> Resp {
         self.send(self.http.post(format!("{}{path}", self.base)).json(&body))
             .await

@@ -598,3 +598,38 @@ async fn private_and_missing_repositories_answer_the_same_401() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     reg.stop().await;
 }
+
+/// error-codes.md `org.disabled`: a disabled organisation's repositories
+/// refuse writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_organisation_takes_no_uploads() {
+    let reg: Reg = start(Backend::Sqlite).await;
+    reg.repo("stubs").await;
+    let org = reg.get("/api/v1/orgs/default").await.json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default",
+            json!({ "revision": org["revision"], "state": "disabled" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let r = reg
+        .upload(
+            "stubs",
+            "demo",
+            "1.0",
+            stub_archive("demo", "1.0", None, None),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.header("x-openseat-error"), Some("org.disabled"));
+    let stale = reg
+        .send_patch(
+            "/api/v1/orgs/default",
+            json!({ "revision": org["revision"], "state": "active" }),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.json()["code"], "conflict.revision");
+    reg.stop().await;
+}

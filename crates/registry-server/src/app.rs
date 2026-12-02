@@ -169,6 +169,7 @@ fn store_target(config: &Config) -> Result<StoreTarget, Error> {
 pub async fn start(config: Config) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
     let clock: SharedClock = Arc::new(SystemClock);
+    let fresh = !config.data.dir.exists();
     std::fs::create_dir_all(&config.data.dir).map_err(|e| {
         Error::new(
             RegistryCode::ConfigInvalid,
@@ -178,8 +179,10 @@ pub async fn start(config: Config) -> Result<Running, Error> {
             ),
         )
     })?;
+    // A data directory this process creates is its own (0700); one that
+    // exists keeps the permissions its owner gave it.
     #[cfg(unix)]
-    {
+    if fresh {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&config.data.dir, std::fs::Permissions::from_mode(0o700));
     }

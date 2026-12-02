@@ -503,6 +503,25 @@ impl Config {
         if self.server.roles.is_empty() {
             return Err(invalid("server.roles", "at least one role"));
         }
+        for (key, d) in [
+            ("jobs.lease_ttl", self.jobs.lease_ttl),
+            ("jobs.poll_interval", self.jobs.poll_interval),
+            ("jobs.backoff_base", self.jobs.backoff_base),
+            ("scheduler.lease_ttl", self.scheduler.lease_ttl),
+            ("scheduler.renew_every", self.scheduler.renew_every),
+            ("scheduler.tick", self.scheduler.tick),
+            ("events.follow_interval", self.events.follow_interval),
+        ] {
+            if d.0.is_zero() {
+                return Err(invalid(key, "must be longer than 0"));
+            }
+        }
+        if self.scheduler.renew_every.0 >= self.scheduler.lease_ttl.0 {
+            return Err(invalid(
+                "scheduler.renew_every",
+                "must be shorter than scheduler.lease_ttl",
+            ));
+        }
         if self.jobs.long_poll_max.0 > Duration::from_secs(30) {
             return Err(invalid("jobs.long_poll_max", "at most 30s"));
         }

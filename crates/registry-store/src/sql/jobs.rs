@@ -307,7 +307,7 @@ impl JobRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Completion> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let job = Self::job_in(&mut tx, id)
             .await?
             .ok_or(StoreError::NotFound)?;
@@ -348,7 +348,7 @@ impl JobRepo for SqlStore {
         backoff: Millis,
         now: Millis,
     ) -> StoreResult<Job> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let job = Self::leased_job(&mut tx, id, fencing, now).await?;
         let out = self.fail_in(&mut tx, &job, error, backoff, now).await?;
         tx.commit().await.map_err(map_error)?;
@@ -360,7 +360,7 @@ impl JobRepo for SqlStore {
         now: Millis,
         backoff: &(dyn Fn(i64, JobId) -> Millis + Send + Sync),
     ) -> StoreResult<Vec<Job>> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
              ORDER BY id LIMIT 500"

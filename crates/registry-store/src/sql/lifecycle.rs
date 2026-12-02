@@ -170,7 +170,7 @@ impl LifecycleRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<StageOutcome> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let b = &write.blob;
         sqlx::query(
             "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
@@ -299,7 +299,7 @@ impl LifecycleRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Vec<Decision>> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let out = self
             .apply_transitions(&mut tx, writes, &outbox, now)
             .await?;
@@ -314,7 +314,7 @@ impl LifecycleRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<Vec<Decision>> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO verdicts (id, created_at, digest, adapter, adapter_version, db_epoch,
                 status, verdict, job_id, envelope)
@@ -344,7 +344,7 @@ impl LifecycleRepo for SqlStore {
     }
 
     async fn write_outbox(&self, outbox: Outbox, now: Millis) -> StoreResult<Vec<i64>> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let seqs = write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(seqs)

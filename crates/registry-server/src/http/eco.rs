@@ -13,9 +13,9 @@ use futures_util::StreamExt;
 use registry_blob::ByteRange;
 use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
 use registry_repo::{IndexResponse, etag};
-use registry_store::{OrgRepo, Repository, RepositoryRepo};
+use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
 use registry_types::name::RESERVED;
-use registry_types::{Digest, Error, Principal, RegistryCode, Visibility};
+use registry_types::{Digest, Error, OrgState, Principal, RegistryCode, Visibility};
 
 /// The header carrying the error code on ecosystem routes.
 pub const ERROR_HEADER: &str = "x-openseat-error";
@@ -67,8 +67,8 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         Ok(p) => p,
         Err(e) => return envelope_response(&e),
     };
-    let r = match resolve(&state, &p, org, repo).await {
-        Ok(r) => r,
+    let (o, r) = match resolve(&state, &p, org, repo).await {
+        Ok(found) => found,
         Err(e) => return envelope_response(&e),
     };
     let t = match state.repos.repo_type(&r) {
@@ -102,6 +102,10 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let out = match matched.kind.clone() {
         RouteKind::IndexDoc { .. } => index(&state, &r, &matched, req.headers(), head).await,
         RouteKind::Blob => download(&state, &r, &matched, req.headers(), head).await,
+        RouteKind::Upload if o.state == OrgState::Disabled => Err(Error::new(
+            RegistryCode::OrgDisabled,
+            "the organisation is disabled; its repositories take no writes",
+        )),
         RouteKind::Upload => upload(&state, &p, &r, &matched, req).await,
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
@@ -110,14 +114,19 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
 
 /// The repository, or the uniform `401` for an anonymous caller when it
 /// is private or does not exist (INV-7): nothing is revealed before auth.
-async fn resolve(state: &State, p: &Principal, org: &str, repo: &str) -> Result<Repository, Error> {
+async fn resolve(
+    state: &State,
+    p: &Principal,
+    org: &str,
+    repo: &str,
+) -> Result<(Organisation, Repository), Error> {
     let o = state.store.org_by_name(org).await?;
     let r = match &o {
         Some(o) => state.store.repository_by_name(o.id, repo).await?,
         None => None,
     };
-    match r {
-        Some(r) if r.visibility == Visibility::Public || p.is_admin() => Ok(r),
+    match (o, r) {
+        (Some(o), Some(r)) if r.visibility == Visibility::Public || p.is_admin() => Ok((o, r)),
         _ if !p.is_admin() => Err(unauthorized()),
         _ => Err(no_route()),
     }

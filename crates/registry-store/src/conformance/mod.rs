@@ -45,6 +45,7 @@ where
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
     concurrency::one_file_two_digests_one_claim(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;
+    concurrency::writers_of_one_repository_do_not_deadlock(&open().await).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
