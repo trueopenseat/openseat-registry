@@ -390,6 +390,31 @@ pub struct TransitionWrite {
     pub membership: MembershipOp,
 }
 
+/// A file of a proxy repository's upstream, as last observed (AD-38).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamFile {
+    pub id: RowId,
+    pub repo_id: RepoId,
+    pub package: String,
+    pub version: String,
+    pub filename: String,
+    /// Absolute URL of the file upstream.
+    pub url: String,
+    /// Lowercase hex sha256 the upstream announced, if it did.
+    pub upstream_sha256: Option<String>,
+    pub observed_at: Millis,
+    pub refreshed_at: Millis,
+}
+
+/// A file seen in an upstream package document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedFile {
+    pub version: String,
+    pub filename: String,
+    pub url: String,
+    pub upstream_sha256: Option<String>,
+}
+
 /// One column of the live schema, for the parity check (AD-27).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ColumnInfo {

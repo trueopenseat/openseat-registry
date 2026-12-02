@@ -258,6 +258,54 @@ pub trait LifecycleRepo: Send + Sync {
         &self,
         decision: DecisionId,
     ) -> impl Future<Output = StoreResult<Vec<Membership>>> + Send;
+    /// The current decision of a file: the one holding its claim, or else
+    /// the most recently changed `rejected` one; `None` when the
+    /// repository never staged the file.
+    fn current_decision_for_file(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Option<Decision>>> + Send;
+}
+
+/// What proxy repositories observed upstream (AD-38).
+pub trait UpstreamRepo: Send + Sync {
+    /// Records the files of one package as seen upstream now: new files
+    /// are inserted, known ones get the announced url and digest and
+    /// `refreshed_at = now`; files no longer listed stay. The repository's
+    /// `observed_from` is set to today's UTC date if it has none. The
+    /// outbox commits with it.
+    fn observe_upstream(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn upstream_file(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Option<UpstreamFile>>> + Send;
+    /// The observed files of one package, by version then filename.
+    fn upstream_files(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// Packages with at least one observed file, by name, names after
+    /// `after`.
+    fn upstream_packages(
+        &self,
+        repo: RepoId,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
 }
 
 /// Pre-rendered index documents (AD-13, AD-37).
@@ -423,6 +471,7 @@ pub trait Store:
     + RepositoryRepo
     + LifecycleRepo
     + IndexDocRepo
+    + UpstreamRepo
     + EventRepo
     + JobRepo
     + LeaseRepo
@@ -438,6 +487,7 @@ impl<T> Store for T where
         + RepositoryRepo
         + LifecycleRepo
         + IndexDocRepo
+        + UpstreamRepo
         + EventRepo
         + JobRepo
         + LeaseRepo

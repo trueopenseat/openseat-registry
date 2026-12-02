@@ -334,3 +334,48 @@ pub async fn the_reaper_fails_expired_leases<S: Store>(s: &S) {
     let reaped = s.reap_expired(T0 + 200_000, &backoff).await.unwrap();
     assert_eq!(reaped[0].state, JobState::Dead);
 }
+
+/// A first-fetch scan (priority 0) is leased before queued rescans (80),
+/// pre-scans (50) and internal work (20), whatever their age; a first
+/// fetch lifts a pre-scan's fetch to 0 (story 1.2 crit 6, AD-32).
+pub async fn first_fetch_work_outranks_everything<S: Store>(s: &S) {
+    enqueue(
+        s,
+        vec![
+            new_job("scan", "scan:rescan", 80, Dedupe::Forever),
+            new_job("scan", "scan:prescan", 50, Dedupe::Forever),
+            new_job("index.render", "render:r:/", 20, Dedupe::Rearm),
+        ],
+        T0 - 10_000,
+    )
+    .await;
+    enqueue(
+        s,
+        vec![new_job("scan", "scan:first", 0, Dedupe::Forever)],
+        T0,
+    )
+    .await;
+    let got = s
+        .lease_jobs(&lease_query(&["scan", "index.render"], &[], 1), T0)
+        .await
+        .unwrap();
+    assert_eq!(got[0].idempotency_key, "scan:first");
+    let got = s
+        .lease_jobs(&lease_query(&["scan", "index.render"], &[], 1), T0)
+        .await
+        .unwrap();
+    assert_eq!(got[0].idempotency_key, "render:r:/");
+
+    let repo = registry_types::id::RepoId::new();
+    let pre = crate::kinds::fetch_job(repo, "p", "1", "p-1.tar.gz", 50, "prescan");
+    enqueue(s, vec![pre.clone()], T0).await;
+    let first = crate::kinds::fetch_job(repo, "p", "1", "p-1.tar.gz", 0, "proxy_fetch");
+    enqueue(s, vec![first], T0).await;
+    let j = s
+        .job_by_key("proxy.fetch", &pre.idempotency_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j.priority, 0, "a first request lifts a pre-scan's fetch");
+    assert_eq!(j.max_attempts, 3);
+}

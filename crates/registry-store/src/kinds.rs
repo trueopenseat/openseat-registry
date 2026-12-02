@@ -93,3 +93,34 @@ pub fn render_job(repo: RepoId, package: Option<&str>) -> NewJob {
         timeout_ms: 60_000,
     }
 }
+
+/// A fetch of one upstream file into a proxy repository (key
+/// `fetch:<repo_id>:<package>:<version>:<filename>`): one fetch per file
+/// across replicas (AD-38). `source` is `proxy_fetch`, `prescan` or `seed`.
+pub fn fetch_job(
+    repo: RepoId,
+    package: &str,
+    version: &str,
+    filename: &str,
+    prio: i64,
+    source: &str,
+) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_FETCH.to_owned(),
+        idempotency_key: format!("fetch:{repo}:{package}:{version}:{filename}"),
+        priority: prio,
+        max_attempts: spec(kind::PROXY_FETCH).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::RearmOnDead,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "package": package,
+            "version": version,
+            "filename": filename,
+            "source": source,
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+    }
+}

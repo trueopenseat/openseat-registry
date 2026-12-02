@@ -531,6 +531,32 @@ impl LifecycleRepo for SqlStore {
             .collect()
     }
 
+    async fn current_decision_for_file(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> StoreResult<Option<Decision>> {
+        // The claim holder first (at most one, `decisions_file_claim`),
+        // then the latest rejected one.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions
+             WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4
+               AND current = 1
+             ORDER BY CASE WHEN state = 'rejected' THEN 1 ELSE 0 END, updated_at DESC, id DESC
+             LIMIT 1"
+        )))
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .bind(version.to_owned())
+        .bind(filename.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(decision_from).transpose()
+    }
+
     async fn memberships_of_decision(&self, decision: DecisionId) -> StoreResult<Vec<Membership>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLS} FROM membership m WHERE m.decision_id = $1

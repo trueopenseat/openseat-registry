@@ -1,0 +1,126 @@
+//! `upstream_files`: what proxy repositories observed upstream (AD-38).
+
+use super::{SqlStore, get, map_error, parsed, write_outbox};
+use crate::model::{ObservedFile, Outbox, UpstreamFile};
+use crate::repo::{StoreResult, UpstreamRepo};
+use registry_types::Millis;
+use registry_types::id::{RepoId, RowId};
+use registry_types::time::utc_date;
+use sqlx::any::AnyRow;
+
+const UPSTREAM_COLS: &str = "id, repo_id, package, version, filename, url, upstream_sha256, \
+    observed_at, refreshed_at";
+
+fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
+    Ok(UpstreamFile {
+        id: parsed(r, "id")?,
+        repo_id: parsed(r, "repo_id")?,
+        package: get(r, "package")?,
+        version: get(r, "version")?,
+        filename: get(r, "filename")?,
+        url: get(r, "url")?,
+        upstream_sha256: get(r, "upstream_sha256")?,
+        observed_at: get(r, "observed_at")?,
+        refreshed_at: get(r, "refreshed_at")?,
+    })
+}
+
+impl UpstreamRepo for SqlStore {
+    async fn observe_upstream(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        for f in files {
+            sqlx::query(
+                "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
+                    upstream_sha256, observed_at, refreshed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+                 ON CONFLICT (repo_id, package, version, filename) DO UPDATE
+                    SET url = excluded.url, upstream_sha256 = excluded.upstream_sha256,
+                        refreshed_at = excluded.refreshed_at",
+            )
+            .bind(RowId::new().to_string())
+            .bind(repo.to_string())
+            .bind(package.to_owned())
+            .bind(f.version.clone())
+            .bind(f.filename.clone())
+            .bind(f.url.clone())
+            .bind(f.upstream_sha256.clone())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        if !files.is_empty() {
+            sqlx::query(
+                "UPDATE repositories SET observed_from = $1 WHERE id = $2 AND observed_from IS NULL",
+            )
+            .bind(utc_date(now))
+            .bind(repo.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn upstream_file(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> StoreResult<Option<UpstreamFile>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {UPSTREAM_COLS} FROM upstream_files
+             WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4"
+        )))
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .bind(version.to_owned())
+        .bind(filename.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(upstream_from).transpose()
+    }
+
+    async fn upstream_files(&self, repo: RepoId, package: &str) -> StoreResult<Vec<UpstreamFile>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {UPSTREAM_COLS} FROM upstream_files WHERE repo_id = $1 AND package = $2
+             ORDER BY version, filename"
+        )))
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(upstream_from).collect()
+    }
+
+    async fn upstream_packages(
+        &self,
+        repo: RepoId,
+        after: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT package FROM upstream_files WHERE repo_id = $1 AND package > $2
+             ORDER BY package LIMIT $3",
+        )
+        .bind(repo.to_string())
+        .bind(after.unwrap_or("").to_owned())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(|r| get(r, "package")).collect()
+    }
+}

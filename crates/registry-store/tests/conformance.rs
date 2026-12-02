@@ -60,8 +60,8 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     let applied = s.applied_migrations().await.unwrap();
     assert_eq!(applied[0].applied_at, T0, "0001 is not applied again");
     assert_eq!(
-        applied.len(),
-        2,
+        applied.iter().map(|m| m.number).collect::<Vec<_>>(),
+        [1, 2, 99],
         "an additive newer migration is compatible"
     );
     s.record_fake_migration(100, 100, T0).await.unwrap();
@@ -69,7 +69,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     drop(s);
     assert_eq!(
         SqlStore::open(&target, T0).await.err(),
-        Some(StoreError::SchemaTooNew { db: 100, binary: 1 })
+        Some(StoreError::SchemaTooNew { db: 100, binary: 2 })
     );
 }
 
@@ -90,7 +90,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
     s.record_fake_migration(100, 100, T0).await.unwrap();
     assert_eq!(
         SqlStore::open(&target, T0).await.err(),
-        Some(StoreError::SchemaTooNew { db: 100, binary: 1 })
+        Some(StoreError::SchemaTooNew { db: 100, binary: 2 })
     );
 }
 
