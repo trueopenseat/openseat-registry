@@ -1,0 +1,26 @@
+#!/bin/sh
+# After installation: start the registry as a dynamic, unprivileged user.
+# With no /etc/openseat-registry/registry.toml it runs with every default
+# (one process, SQLite, 127.0.0.1:8470). An upgrade restarts it.
+set -e
+
+case "$1" in
+configure)
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable openseat-registry.service
+        if [ -n "$2" ]; then
+            systemctl try-restart openseat-registry.service
+        else
+            systemctl start openseat-registry.service
+        fi
+    fi
+    ;;
+abort-upgrade | abort-remove | abort-deconfigure) ;;
+*)
+    echo "postinst called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

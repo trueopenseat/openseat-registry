@@ -1,0 +1,12 @@
+# The OCI image: the static binary on an empty base, run as a non-root
+# user (65532). Built by scripts/build-release.sh with the files it
+# stages next to this file; nothing is downloaded.
+FROM scratch
+COPY openseat-registry /usr/bin/openseat-registry
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chown=65532:65532 data/ /var/lib/openseat-registry/
+USER 65532:65532
+EXPOSE 8470
+VOLUME ["/var/lib/openseat-registry"]
+ENTRYPOINT ["/usr/bin/openseat-registry"]
+CMD ["serve", "--data", "/var/lib/openseat-registry", "--listen", "0.0.0.0:8470"]
