@@ -178,11 +178,10 @@ impl SqlStore {
         doc_key: &str,
         variant: &str,
     ) -> StoreResult<Option<ViewDoc>> {
-        let row = sqlx::query(
-            "SELECT id, repo_id, view_key, doc_key, variant, digest, media_type, created_at,
-                last_used_at
-             FROM view_cache WHERE repo_id = $1 AND view_key = $2 AND doc_key = $3 AND variant = $4",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {VIEW_DOC_COLS}
+             FROM view_cache WHERE repo_id = $1 AND view_key = $2 AND doc_key = $3 AND variant = $4"
+        )))
         .bind(repo.to_string())
         .bind(view_key.to_owned())
         .bind(doc_key.to_owned())
@@ -190,22 +189,71 @@ impl SqlStore {
         .fetch_optional(&self.readers)
         .await
         .map_err(map_error)?;
-        row.as_ref()
-            .map(|r| {
-                Ok(ViewDoc {
-                    id: parsed(r, "id")?,
-                    repo_id: parsed(r, "repo_id")?,
-                    view_key: get(r, "view_key")?,
-                    doc_key: get(r, "doc_key")?,
-                    variant: get(r, "variant")?,
-                    digest: parsed(r, "digest")?,
-                    media_type: get(r, "media_type")?,
-                    created_at: get(r, "created_at")?,
-                    last_used_at: get(r, "last_used_at")?,
-                })
-            })
-            .transpose()
+        row.as_ref().map(view_doc_from).transpose()
     }
+
+    pub(crate) async fn list_view_docs_impl(&self, repo: RepoId) -> StoreResult<Vec<ViewDoc>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {VIEW_DOC_COLS} FROM view_cache WHERE repo_id = $1
+             ORDER BY view_key, doc_key, variant"
+        )))
+        .bind(repo.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(view_doc_from).collect()
+    }
+
+    pub(crate) async fn touch_view_doc_impl(&self, id: RowId, now: Millis) -> StoreResult<()> {
+        let mut tx = self.begin().await?;
+        sqlx::query("UPDATE view_cache SET last_used_at = $2 WHERE id = $1 AND last_used_at < $2")
+            .bind(id.to_string())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn evict_view_docs_impl(
+        &self,
+        unused_before: Millis,
+        limit: i64,
+    ) -> StoreResult<u64> {
+        let mut tx = self.begin().await?;
+        let n = sqlx::query(
+            "DELETE FROM view_cache WHERE id IN (
+                SELECT id FROM view_cache
+                WHERE view_key LIKE 'v:%' AND last_used_at < $1
+                ORDER BY last_used_at, id LIMIT $2)",
+        )
+        .bind(unused_before)
+        .bind(limit)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?
+        .rows_affected();
+        tx.commit().await.map_err(map_error)?;
+        Ok(n)
+    }
+}
+
+const VIEW_DOC_COLS: &str = "id, repo_id, view_key, doc_key, variant, digest, media_type, \
+    created_at, last_used_at";
+
+fn view_doc_from(r: &AnyRow) -> StoreResult<ViewDoc> {
+    Ok(ViewDoc {
+        id: parsed(r, "id")?,
+        repo_id: parsed(r, "repo_id")?,
+        view_key: get(r, "view_key")?,
+        doc_key: get(r, "doc_key")?,
+        variant: get(r, "variant")?,
+        digest: parsed(r, "digest")?,
+        media_type: get(r, "media_type")?,
+        created_at: get(r, "created_at")?,
+        last_used_at: get(r, "last_used_at")?,
+    })
 }
 
 /// Replaces the members of `virtual_id` with `members`, in order.

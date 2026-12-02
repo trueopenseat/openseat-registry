@@ -116,6 +116,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
                     }
                     state.jobs.record_queue_depths().await;
                     close_days(&state).await;
+                    evict_view_cache(&state, cfg.view_cache_idle.0).await;
                 }
             }
         }
@@ -153,6 +154,19 @@ async fn close_days(state: &AppState) {
         }
         Err(e) => {
             tracing::warn!(code = %e.code, error = %e.message, "closing snapshot days failed")
+        }
+    }
+}
+
+/// Live virtual view docs unused for `idle` are evicted, a bounded batch
+/// per tick (story 1.3 review F5); dated docs stay, and blobs are left to
+/// blob garbage collection.
+async fn evict_view_cache(state: &AppState, idle: Duration) {
+    match state.repos.evict_view_docs(idle, 500).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(evicted = n, "unused view cache docs evicted"),
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "evicting view cache docs failed")
         }
     }
 }

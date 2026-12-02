@@ -4,6 +4,8 @@
 -- each member's config) by event `seq`, so a dated virtual view resolves
 -- through the configuration in force at its day's `last_seq` (AD-17 "the
 -- index is history"). A row holds from its `seq` until the next row's.
+-- Also an index for the scheduler's eviction of unused live view docs
+-- (review F5).
 -- Virtuals saved before this migration have no row until their next save;
 -- their dated views read the current configuration until then. Additive:
 -- a binary of schema 1 to 4 still runs on it. Forward-only: never edit
@@ -16,3 +18,5 @@ CREATE TABLE virtual_config (
     config TEXT NOT NULL,
     UNIQUE (virtual_id, seq)
 ) STRICT;
+
+CREATE INDEX view_cache_last_used ON view_cache (last_used_at);

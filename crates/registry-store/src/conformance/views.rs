@@ -234,6 +234,43 @@ pub async fn view_cache<S: Store>(s: &S) {
             .unwrap(),
         None
     );
+
+    // Hits and eviction (review F5): a touch moves last_used_at forward
+    // only; eviction removes live (`v:`) docs unused before the cutoff,
+    // oldest first and at most `limit`, and keeps dated ones.
+    for (key, used) in [
+        ("v:old", T0),
+        ("v:older", T0 - 10),
+        ("v:hot", T0),
+        ("d:2027-01-14", T0 - 20),
+    ] {
+        let mut d = doc(digest(7));
+        d.view_key = key.to_owned();
+        d.last_used_at = used;
+        s.put_view_doc(&d, &blob(digest(7))).await.unwrap();
+    }
+    let key_of = |key: &'static str| s.view_doc(r.id, key, "simple/", "default");
+    let hot = key_of("v:hot").await.unwrap().unwrap();
+    s.touch_view_doc(hot.id, T0 + 100).await.unwrap();
+    s.touch_view_doc(hot.id, T0 + 50).await.unwrap();
+    assert_eq!(
+        key_of("v:hot").await.unwrap().unwrap().last_used_at,
+        T0 + 100
+    );
+    assert_eq!(s.evict_view_docs(T0 + 1, 1).await.unwrap(), 1);
+    assert_eq!(key_of("v:older").await.unwrap(), None, "oldest first");
+    assert!(key_of("v:old").await.unwrap().is_some());
+    assert_eq!(s.evict_view_docs(T0 + 1, 100).await.unwrap(), 1);
+    let left: Vec<String> = s
+        .list_view_docs(r.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.view_key)
+        .collect();
+    assert_eq!(left, ["d:2027-01-14", "d:2027-01-15", "v:hot"]);
+    assert_eq!(s.evict_view_docs(T0 + 1, 100).await.unwrap(), 0);
+    assert!(s.blob(digest(7)).await.unwrap().is_some(), "blobs stay");
 }
 
 /// A day closes once, with `last_seq` the highest event before its next

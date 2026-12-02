@@ -1144,3 +1144,93 @@ async fn a_quarantined_name_never_falls_through_to_a_later_member() {
         up.stop();
     }
 }
+
+/// Review F5 (resolved (a)): a hit refreshes a cached view doc's
+/// `last_used_at`, so a live virtual doc in use survives the scheduler's
+/// eviction; one unused for `scheduler.view_cache_idle` is evicted on the
+/// tick (and rendered again on its next read); dated docs stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_live_view_docs_are_evicted_and_hits_keep_them() {
+    use registry_store::{IndexDocRepo, OrgRepo, RepositoryRepo};
+    for b in backends() {
+        let clock = Arc::new(OffsetClock::at(midnight() + 22 * HOUR));
+        let dir = tempfile::tempdir().unwrap();
+        let timings = format!("{}view_cache_idle = \"3h\"\n", common::TIMINGS);
+        let text = common::config_text_timed(b, dir.path(), common::STUB_SCANNER, &timings).await;
+        let reg = start_text_clocked(
+            b,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await;
+        reg.repo("h").await;
+        let r = reg.create_virtual("v", &["h"], json!({})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.publish("h", "pkg", "1.0").await;
+        let t0 = midnight() + DAY_MS + HOUR;
+        clock.set(t0);
+        reg.wait_closed(DAY).await;
+
+        let state = reg.state();
+        let org = state.store.org_by_name("default").await.unwrap().unwrap();
+        let v = state
+            .store
+            .repository_by_name(org.id, "v")
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = || async {
+            let mut out: Vec<(String, i64)> = state
+                .store
+                .list_view_docs(v.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.view_key[..2].to_owned(),
+                        (d.last_used_at - t0).div_euclid(HOUR),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let live = "/default/v/simple/pkg/";
+        assert_eq!(reg.get(live).await.status, StatusCode::OK);
+        let dated = reg.get(&format!("/default/v@{DAY}/simple/pkg/")).await;
+        assert_eq!(dated.status, StatusCode::OK, "{}", dated.json());
+        let renders = state.repos.view_renders();
+        // Last used, in whole hours since t0 (the clock runs on).
+        assert_eq!(rows().await, [("d:".to_owned(), 0), ("v:".to_owned(), 0)]);
+
+        // A hit two hours on refreshes the live doc's use; two hours later
+        // (past the idle time since its render, not since its hit) it is
+        // still there.
+        clock.set(t0 + 2 * HOUR);
+        assert_eq!(reg.get(live).await.status, StatusCode::OK);
+        assert_eq!(state.repos.view_renders(), renders, "a cache hit");
+        assert_eq!(rows().await, [("d:".to_owned(), 0), ("v:".to_owned(), 2)]);
+        clock.set(t0 + 4 * HOUR);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(reg.get(live).await.status, StatusCode::OK);
+        assert_eq!(state.repos.view_renders(), renders, "kept by its hit");
+
+        // Unused past the idle time: evicted on a tick; the dated doc stays.
+        clock.set(t0 + 10 * HOUR);
+        let mut left = rows().await;
+        for _ in 0..100 {
+            if left.iter().all(|(k, _)| k != "v:") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            left = rows().await;
+        }
+        assert_eq!(left, [("d:".to_owned(), 0)]);
+        assert_eq!(reg.get(live).await.status, StatusCode::OK);
+        assert_eq!(state.repos.view_renders(), renders + 1, "rendered again");
+        reg.stop().await;
+    }
+}

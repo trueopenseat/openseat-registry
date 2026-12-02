@@ -36,6 +36,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+/// How often a hit on a cached view doc refreshes its `last_used_at`
+/// (review F5): eviction idle times must be well above it.
+pub const VIEW_TOUCH_EVERY_MS: i64 = 3_600_000;
+
 /// Which state of a repository a request reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum View {
@@ -181,6 +185,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .view_doc(repo.id, key, &doc_key, DEFAULT_VARIANT)
                 .await?
         {
+            self.touch(&hit).await;
             return self.serve_view_doc(&hit, if_none_match).await;
         }
         let input = match (view, &package) {
@@ -219,6 +224,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .view_doc(repo.id, &key, &doc_key, DEFAULT_VARIANT)
                     .await?
                 {
+                    self.touch(&hit).await;
                     return self.serve_view_doc(&hit, if_none_match).await;
                 }
                 key
@@ -282,6 +288,29 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         wanted.ok_or_else(no_doc)
+    }
+
+    /// Records a hit on a cached view doc, at most once per
+    /// [`VIEW_TOUCH_EVERY_MS`], so the scheduler's eviction of unused live
+    /// docs keeps the ones in use (review F5). A failed write is logged and
+    /// the doc served all the same.
+    async fn touch(&self, doc: &ViewDoc) {
+        let now = self.clock.now();
+        if now.saturating_sub(doc.last_used_at) < VIEW_TOUCH_EVERY_MS {
+            return;
+        }
+        if let Err(e) = self.store.touch_view_doc(doc.id, now).await {
+            tracing::warn!(doc = %doc.id, error = %e, "recording a view cache hit failed");
+        }
+    }
+
+    /// Evicts live virtual view docs unused for `idle` (review F5): the
+    /// scheduler's tick step, at most `limit` rows per call. Returns how
+    /// many were removed; their blobs are left to blob garbage collection.
+    pub async fn evict_view_docs(&self, idle: std::time::Duration, limit: i64) -> Result<u64> {
+        let idle = i64::try_from(idle.as_millis()).unwrap_or(i64::MAX);
+        let before = self.clock.now().saturating_sub(idle);
+        Ok(self.store.evict_view_docs(before, limit).await?)
     }
 
     async fn serve_view_doc(

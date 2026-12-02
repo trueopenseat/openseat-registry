@@ -478,6 +478,27 @@ pub trait IndexDocRepo: Send + Sync {
         doc_key: &str,
         variant: &str,
     ) -> impl Future<Output = StoreResult<Option<ViewDoc>>> + Send;
+    /// A repository's view docs, by view key, doc key and variant.
+    fn list_view_docs(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<ViewDoc>>> + Send;
+    /// Records a hit on a view doc: `last_used_at` moves forward to `now`
+    /// (never back).
+    fn touch_view_doc(
+        &self,
+        id: RowId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes at most `limit` live virtual view docs (`v:` keys) last
+    /// used before `unused_before`, oldest first, and returns how many.
+    /// Dated docs stay (a closed day's docs never change). Their blobs are
+    /// left to blob garbage collection.
+    fn evict_view_docs(
+        &self,
+        unused_before: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
 /// The ordered members of virtual repositories (AD-45).
