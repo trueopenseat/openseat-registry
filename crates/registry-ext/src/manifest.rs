@@ -63,6 +63,103 @@ fn is_type_name(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Refuses a key of `d` outside `keys`: a key the host does not know is
+/// refused, so a newer script fails closed on an older host.
+fn known_keys(d: &serde_json::Map<String, Json>, what: &str, keys: &[&str]) -> Result<(), String> {
+    match d.keys().find(|k| !keys.contains(&k.as_str())) {
+        Some(k) => Err(format!("repo_type(): {what} has no key `{k}`")),
+        None => Ok(()),
+    }
+}
+
+/// The placeholders a route may use.
+const PLACEHOLDERS: &[&str] = &["{package}", "{version}", "{filename}"];
+
+/// Checks a route pattern: relative, and each `{…}` a whole segment naming
+/// a known placeholder.
+fn check_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.starts_with('/') || pattern.split('/').any(|s| s == "..") {
+        return Err(format!("repo_type(): route `{pattern}` must be relative"));
+    }
+    for seg in pattern.split('/') {
+        if (seg.contains('{') || seg.contains('}')) && !PLACEHOLDERS.contains(&seg) {
+            return Err(format!(
+                "repo_type(): route `{pattern}`: `{seg}` is not one of {}",
+                PLACEHOLDERS.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a doc key: relative, not empty, and `{package}` its only
+/// placeholder (the only one the host fills in).
+fn check_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.starts_with('/') || key.split('/').any(|s| s == "..") {
+        return Err(format!(
+            "repo_type(): doc key `{key}` must be relative and not empty"
+        ));
+    }
+    if key.replace("{package}", "").contains(['{', '}']) {
+        return Err(format!(
+            "repo_type(): doc key `{key}` may hold no placeholder but {{package}}"
+        ));
+    }
+    Ok(())
+}
+
+/// The punctuation a name rule may allow besides letters and digits: the
+/// characters that need no escaping in a URL path segment and mean nothing to
+/// the router (RFC 3986 unreserved and sub-delims, plus `:` and `@`). `/`, `?`,
+/// `#`, `%`, `\`, `"`, `<`, `>`, `` ` `` and brackets are never allowed.
+const NAME_EXTRA: &str = "-._~+@:!$&'()*,;=";
+
+/// Checks and parses `names = {...}`.
+fn name_rule(type_name: &str, n: &serde_json::Map<String, Json>) -> Result<NameRule, String> {
+    known_keys(n, "`names`", &["lowercase", "max_len", "extra", "code"])?;
+    let lowercase = match n.get("lowercase") {
+        None => true,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err("repo_type(): `names.lowercase` must be a bool".to_owned()),
+    };
+    let max_len = match n.get("max_len") {
+        None => 100,
+        // The host caps it at 256.
+        Some(m) => match m.as_u64() {
+            Some(m) if m > 0 => m.min(256) as usize,
+            _ => return Err("repo_type(): `names.max_len` must be a positive integer".to_owned()),
+        },
+    };
+    let extra = match n.get("extra") {
+        None => "._-".to_owned(),
+        Some(Json::String(e)) => {
+            if let Some(c) = e.chars().find(|c| !NAME_EXTRA.contains(*c)) {
+                return Err(format!(
+                    "repo_type(): `names.extra` may hold only `{NAME_EXTRA}`, not `{c}`"
+                ));
+            }
+            e.clone()
+        }
+        Some(_) => return Err("repo_type(): `names.extra` must be a string".to_owned()),
+    };
+    let code = match n.get("code") {
+        None => format!("{type_name}.invalid_name"),
+        Some(Json::String(c)) if !c.is_empty() && !c.starts_with("ext.") => c.clone(),
+        Some(_) => {
+            return Err(
+                "repo_type(): `names.code` must be a code: a non-empty string outside `ext.*`"
+                    .to_owned(),
+            );
+        }
+    };
+    Ok(NameRule {
+        lowercase,
+        max_len,
+        extra,
+        code,
+    })
+}
+
 /// Checks and parses `repo_type(...)`'s keyword arguments.
 pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
     const KEYS: &[&str] = &["name", "api", "media_types", "purl_type", "names", "routes"];
@@ -85,12 +182,12 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
     let media_types: Vec<String> = d
         .get("media_types")
         .and_then(Json::as_array)
-        .map(|a| {
+        .and_then(|a| {
             a.iter()
-                .filter_map(|m| m.as_str().map(str::to_owned))
-                .collect()
+                .map(|m| m.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
         })
-        .filter(|v: &Vec<String>| !v.is_empty())
+        .filter(|v| !v.is_empty())
         .ok_or("repo_type(): `media_types` must be a non-empty list of strings")?;
     let purl_type = str_of(d, "purl_type")?.to_owned();
 
@@ -101,24 +198,7 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
             extra: "._-".to_owned(),
             code: format!("{name}.invalid_name"),
         },
-        Some(Json::Object(n)) => NameRule {
-            lowercase: n.get("lowercase").and_then(Json::as_bool).unwrap_or(true),
-            max_len: n
-                .get("max_len")
-                .and_then(Json::as_u64)
-                .map_or(100, |m| m.min(256) as usize),
-            extra: n
-                .get("extra")
-                .and_then(Json::as_str)
-                .unwrap_or("._-")
-                .chars()
-                .filter(|c| c.is_ascii_punctuation() && *c != '/')
-                .collect(),
-            code: n
-                .get("code")
-                .and_then(Json::as_str)
-                .map_or_else(|| format!("{name}.invalid_name"), str::to_owned),
-        },
+        Some(Json::Object(n)) => name_rule(name, n)?,
         Some(_) => return Err("repo_type(): `names` must be a dict".to_owned()),
     };
 
@@ -129,6 +209,16 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
         .ok_or("repo_type(): `routes` must be a list of dicts")?
     {
         let r = r.as_object().ok_or("repo_type(): each route is a dict")?;
+        let extra_key = match r.get("kind").and_then(Json::as_str) {
+            Some("index_doc") => Some("key"),
+            Some("json_api") => Some("name"),
+            _ => None,
+        };
+        let keys: Vec<&str> = ["method", "pattern", "kind"]
+            .into_iter()
+            .chain(extra_key)
+            .collect();
+        known_keys(r, "a route", &keys)?;
         let method = match str_of(r, "method")? {
             "GET" => Method::Get,
             "PUT" => Method::Put,
@@ -136,13 +226,22 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
             m => return Err(format!("repo_type(): method {m} is not GET, PUT or POST")),
         };
         let pattern = str_of(r, "pattern")?.to_owned();
-        if pattern.starts_with('/') || pattern.split('/').any(|s| s == "..") {
-            return Err(format!("repo_type(): route `{pattern}` must be relative"));
+        check_pattern(&pattern)?;
+        if routes
+            .iter()
+            .any(|x: &Route| x.method == method && x.pattern == pattern)
+        {
+            return Err(format!(
+                "repo_type(): route {} `{pattern}` is declared twice",
+                str_of(r, "method")?
+            ));
         }
         let kind = match str_of(r, "kind")? {
-            "index_doc" => RouteKind::IndexDoc {
-                key: str_of(r, "key")?.to_owned(),
-            },
+            "index_doc" => {
+                let key = str_of(r, "key")?.to_owned();
+                check_key(&key)?;
+                RouteKind::IndexDoc { key }
+            }
             "blob" => RouteKind::Blob,
             "upload" => RouteKind::Upload,
             "json_api" => RouteKind::JsonApi {
@@ -167,4 +266,115 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
         routes,
         names,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn declared(patch: Json) -> serde_json::Map<String, Json> {
+        let mut d = json!({
+            "name": "probe",
+            "api": 1,
+            "media_types": ["application/x-probe"],
+            "purl_type": "generic",
+            "routes": [
+                {"method": "GET", "pattern": "simple/{package}/", "kind": "index_doc", "key": "simple/{package}/"},
+                {"method": "PUT", "pattern": "upload/{package}/{version}/{filename}", "kind": "upload"},
+            ],
+        });
+        for (k, v) in patch.as_object().unwrap() {
+            d[k] = v.clone();
+        }
+        d.as_object().unwrap().clone()
+    }
+
+    fn refused(patch: Json) -> String {
+        match parse(&declared(patch)) {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn a_plain_declaration_loads() {
+        let d = parse(&declared(json!({}))).unwrap();
+        assert_eq!(d.names.code, "probe.invalid_name");
+        assert_eq!(d.routes.len(), 2);
+    }
+
+    #[test]
+    fn unknown_keys_fail_closed() {
+        assert!(refused(json!({"names": {"lowercase": true, "fold": "-_."}})).contains("`fold`"));
+        let e = refused(json!({"routes": [
+            {"method": "GET", "pattern": "simple/", "kind": "index_doc", "key": "simple/", "cache": 1},
+        ]}));
+        assert!(e.contains("`cache`"), "{e}");
+        let e = refused(json!({"routes": [
+            {"method": "GET", "pattern": "f/{package}", "kind": "blob", "key": "x"},
+        ]}));
+        assert!(e.contains("`key`"), "{e}");
+        assert!(
+            refused(json!({"media_types": ["application/x-probe", 1]})).contains("media_types")
+        );
+    }
+
+    #[test]
+    fn the_name_rule_is_checked() {
+        for names in [
+            json!({"max_len": 0}),
+            json!({"max_len": "8"}),
+            json!({"lowercase": "yes"}),
+            json!({"extra": "._a"}),
+            json!({"extra": "._/"}),
+            json!({"extra": "._?"}),
+            json!({"extra": "#"}),
+            json!({"extra": "%"}),
+            json!({"extra": "\\"}),
+            json!({"extra": 1}),
+            json!({"code": ""}),
+            json!({"code": "ext.limit_exceeded"}),
+        ] {
+            let e = refused(json!({ "names": names.clone() }));
+            assert!(e.contains("names."), "{names}: {e}");
+        }
+        let d = parse(&declared(
+            json!({"names": {"max_len": 1000, "extra": "-~"}}),
+        ))
+        .unwrap();
+        assert_eq!((d.names.max_len, d.names.extra.as_str()), (256, "-~"));
+        let all = parse(&declared(json!({"names": {"extra": NAME_EXTRA}}))).unwrap();
+        assert_eq!(all.names.extra, NAME_EXTRA);
+    }
+
+    #[test]
+    fn routes_are_checked() {
+        let route = |pattern: &str, key: &str| json!({"routes": [{"method": "GET", "pattern": pattern, "kind": "index_doc", "key": key}]});
+        for (patch, why) in [
+            (route("simple/{name}/", "simple/x/"), "not one of"),
+            (route("simple/x{package}/", "simple/x/"), "not one of"),
+            (route("/simple/", "simple/"), "relative"),
+            (route("simple/", "/simple/"), "relative"),
+            (route("simple/", "simple/../x"), "relative"),
+            (route("simple/", ""), "relative"),
+            (
+                route("simple/{package}/", "simple/{version}/"),
+                "placeholder",
+            ),
+        ] {
+            let e = refused(patch.clone());
+            assert!(e.contains(why), "{patch}: {e}");
+        }
+        let twice = json!({"routes": [
+            {"method": "GET", "pattern": "simple/", "kind": "index_doc", "key": "simple/"},
+            {"method": "GET", "pattern": "simple/", "kind": "blob"},
+        ]});
+        assert!(refused(twice).contains("twice"));
+        let both = json!({"routes": [
+            {"method": "GET", "pattern": "simple/", "kind": "index_doc", "key": "simple/"},
+            {"method": "PUT", "pattern": "simple/", "kind": "upload"},
+        ]});
+        assert!(parse(&declared(both)).is_ok());
+    }
 }
