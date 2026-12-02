@@ -913,8 +913,6 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         })
     }
 
-    /// The `artifact.quarantined` refusal for a path whose current decision
-    /// is quarantined, if it is.
     /// The live gate's refusal for a file whose current decision is
     /// quarantined (its membership closed by the quarantine), if it is.
     pub async fn quarantined_file(
