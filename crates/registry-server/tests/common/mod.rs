@@ -99,7 +99,7 @@ log_format = "text"
             "osr_testtesttesttesttesttesttesttesttesttest",
         )
         .unwrap();
-        std::fs::write(dir.join("k1.key"), "not used before story 1.2").unwrap();
+        std::fs::write(dir.join("k1.key"), "ab".repeat(32)).unwrap();
         text.push_str(&format!(
             r#"
 [store]

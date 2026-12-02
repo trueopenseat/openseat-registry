@@ -4,13 +4,18 @@
 //! documents on membership events, and serving them by digest-addressed
 //! ETag.
 
+pub mod proxy;
+pub mod settings;
 pub mod types;
+pub mod upstream;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
-use registry_blob::{BlobBody, BlobStore, ByteRange, ByteStream, ReadGrant};
+use registry_blob::signed::Signer;
+use registry_blob::{BlobBody, BlobStore, ByteRange, ByteStream, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
 use registry_store::{Blob, Decision, IndexDoc, Job, Outbox, Repository, Store, StoreError};
+use registry_types::event::priority;
 use registry_types::id::{RepoId, RowId};
 use registry_types::time::SharedClock;
 use registry_types::{
@@ -19,7 +24,7 @@ use registry_types::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use types::{BytesArchive, MemberFileView, RenderCtx, RepoType, UploadInput};
 
 /// The repository types compiled into this binary.
@@ -99,6 +104,15 @@ pub struct Repos<S> {
     uploads: Arc<Semaphore>,
     max_concurrent_uploads: usize,
     public_url: String,
+    proxy: proxy::ProxyConfig,
+    /// One permit per request held for a first fetch (`first_fetch.max_held`).
+    held: Arc<Semaphore>,
+    /// Woken after every decision move in this process (AD-38).
+    wake: Arc<Notify>,
+    upstream: upstream::Upstream,
+    signer: Option<Signer>,
+    /// Wakes this process's job workers after an enqueue.
+    notify_jobs: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
@@ -129,7 +143,51 @@ impl<S: Store + Send + Sync> Repos<S> {
             uploads: Arc::new(Semaphore::new(max_concurrent_uploads)),
             max_concurrent_uploads,
             public_url,
+            proxy: proxy::ProxyConfig::default(),
+            held: Arc::new(Semaphore::new(proxy::ProxyConfig::default().max_held)),
+            wake: Arc::new(Notify::new()),
+            upstream: upstream::Upstream::new(),
+            signer: None,
+            notify_jobs: Arc::new(|| {}),
         }
+    }
+
+    /// Proxy behaviour: first-fetch limits, the wake-up shared with the
+    /// lifecycle's change hook, and the job workers' wake-up.
+    #[must_use]
+    pub fn with_proxy(
+        mut self,
+        cfg: proxy::ProxyConfig,
+        wake: Arc<Notify>,
+        notify_jobs: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.held = Arc::new(Semaphore::new(cfg.max_held));
+        self.proxy = cfg;
+        self.wake = wake;
+        self.notify_jobs = notify_jobs;
+        self
+    }
+
+    /// The signer of blob URLs for leased jobs (signed-blob-url.md).
+    #[must_use]
+    pub fn with_signer(mut self, signer: Signer) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    pub fn signer(&self) -> Option<&Signer> {
+        self.signer.as_ref()
+    }
+
+    pub fn public_url(&self) -> &str {
+        &self.public_url
+    }
+
+    /// Requests held for a first fetch now (at most `first_fetch.max_held`).
+    pub fn held_now(&self) -> usize {
+        self.proxy
+            .max_held
+            .saturating_sub(self.held.available_permits())
     }
 
     /// Uploads holding a permit now (at most `limits.max_concurrent_uploads`).
@@ -199,13 +257,41 @@ impl<S: Store + Send + Sync> Repos<S> {
         })?;
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let blob = self.blobs.promote(staged, declared).await?;
+        self.ingest(
+            p,
+            repo,
+            &t,
+            &blob,
+            (&package, up.1, up.2),
+            Source::Upload,
+            priority::HOSTED_UPLOAD,
+        )
+        .await
+    }
+
+    /// Lets the type validate promoted bytes (it parses, never runs), then
+    /// stages the decision and moves it to `scanning` (scans at `prio`) or
+    /// `rejected`. Shared by hosted uploads and proxy fetches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ingest(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        blob: &PromotedBlob,
+        names: (&str, &str, &str),
+        source: Source,
+        prio: i64,
+    ) -> Result<Uploaded> {
+        let (package, version, filename) = names;
+        let package = package.to_owned();
         let input = UploadInput {
             package: package.clone(),
-            version: up.1.to_owned(),
-            filename: up.2.to_owned(),
+            version: version.to_owned(),
+            filename: filename.to_owned(),
             size: blob.size(),
         };
-        let bytes = self.blobs.read_promoted(&blob, self.max_upload).await?;
+        let bytes = self.blobs.read_promoted(blob, self.max_upload).await?;
         let checked = t.validate(&input, &BytesArchive(&bytes));
         let manifest = t.manifest();
         let (artifact, facts) = match &checked {
@@ -235,7 +321,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let digest = blob.digest();
         let (decision, art, created) = match self
             .lifecycle
-            .stage(p, repo, artifact, &blob, facts, Source::Upload)
+            .stage(p, repo, artifact, blob, facts, source)
             .await?
         {
             Staged::New(d, a) => (d, *a, true),
@@ -267,13 +353,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let moved = match checked {
             Ok(_) => {
                 self.lifecycle
-                    .validated(
-                        p,
-                        repo,
-                        &decision,
-                        &art,
-                        registry_types::event::priority::HOSTED_UPLOAD,
-                    )
+                    .validated(p, repo, &decision, &art, prio)
                     .await
             }
             Err(te) => {
@@ -370,6 +450,23 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
+    /// A blob read by signed URL (signed-blob-url.md): without all four
+    /// query parameters the path matches no route (`request.not_found`,
+    /// like any unknown path); then signature, then expiry; only then the
+    /// blob.
+    pub async fn open_signed(
+        &self,
+        hex: &str,
+        query: Option<&str>,
+        range: Option<ByteRange>,
+    ) -> Result<BlobBody> {
+        let no_route = || Error::new(RegistryCode::RequestNotFound, "no such route");
+        let q = registry_blob::signed::SignedQuery::parse(query).ok_or_else(no_route)?;
+        let signer = self.signer.as_ref().ok_or_else(no_route)?;
+        let grant = signer.verify(hex, &q, self.clock.now())?;
+        self.blobs.open(&grant, range).await
+    }
+
     /// Downloads a file through membership and the live gate.
     pub async fn download(
         &self,
@@ -378,21 +475,28 @@ impl<S: Store + Send + Sync> Repos<S> {
         version: &str,
         filename: &str,
         range: Option<ByteRange>,
-    ) -> Result<Download> {
-        let t = self.repo_type(repo)?;
+    ) -> Result<Served> {
+        let t = self.repo_type(repo)?.clone();
         let package = t.normalise_name(package).map_err(|_| {
             Error::new(
                 RegistryCode::ArtifactNotFound,
                 "no such file in this repository",
             )
         })?;
+        if repo.kind == RepoKind::Proxy {
+            return self
+                .proxy_download(repo, &t, &package, version, filename, range)
+                .await;
+        }
         self.lifecycle
             .resolve_download(repo, &package, version, filename, range)
             .await
+            .map(|d| Served::Blob(Box::new(d)))
     }
 
     /// The `index.render` handler: re-renders one package's docs, or the
-    /// root, from current open membership.
+    /// root, from current open membership (and, for a proxy in `upstream`
+    /// index mode, its upstream observations).
     pub async fn render(&self, job: &Job) -> Result<Outbox> {
         let repo_id: RepoId = job
             .payload
@@ -408,12 +512,25 @@ impl<S: Store + Send + Sync> Repos<S> {
             .repository(repo_id)
             .await?
             .ok_or(StoreError::NotFound)?;
+        self.render_docs(&repo, package).await?;
+        Ok(Outbox::new())
+    }
+
+    /// Renders and stores one package's docs, or the root's.
+    pub(crate) async fn render_docs(&self, repo: &Repository, package: Option<&str>) -> Result<()> {
         let org = self
             .store
             .org(repo.org_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let t = self.repo_type(&repo)?.clone();
+        let t = self.repo_type(repo)?.clone();
+        let mode = if repo.kind == RepoKind::Proxy {
+            settings::RepoSettings::parse(repo.kind, &repo.config)
+                .map(|s| s.index_mode)
+                .unwrap_or_default()
+        } else {
+            settings::IndexMode::ScannedOnly
+        };
         // Read the seq first: everything read after it is at least as new.
         let seq = self.store.last_seq().await?;
         let ctx = RenderCtx {
@@ -422,32 +539,22 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let docs = match package {
             Some(pkg) => {
-                let files: Vec<MemberFileView> = self
-                    .store
-                    .open_member_files(repo.id, pkg)
-                    .await?
-                    .into_iter()
-                    .map(|f| MemberFileView {
-                        version: f.membership.version,
-                        filename: f.membership.filename,
-                        digest: f.digest,
-                        size: f.size,
-                        yanked: f.membership.yanked,
-                        facts: f.facts,
-                    })
-                    .collect();
+                let files = match mode {
+                    settings::IndexMode::ScannedOnly => self.member_views(repo, pkg).await?,
+                    settings::IndexMode::Upstream => self.upstream_views(repo, pkg).await?,
+                };
                 if files.is_empty() {
                     for (key, variant) in t.package_doc_keys(pkg) {
                         self.store
                             .delete_index_doc(repo.id, &key, &variant, seq)
                             .await?;
                     }
-                    return Ok(Outbox::new());
+                    return Ok(());
                 }
                 t.render_package(&ctx, pkg, &files)
             }
             None => {
-                let mut names = Vec::new();
+                let mut names = std::collections::BTreeSet::new();
                 let mut after: Option<String> = None;
                 loop {
                     let page = self
@@ -461,6 +568,22 @@ impl<S: Store + Send + Sync> Repos<S> {
                         None => break,
                     }
                 }
+                if mode == settings::IndexMode::Upstream {
+                    let mut after: Option<String> = None;
+                    loop {
+                        let page = self
+                            .store
+                            .upstream_packages(repo.id, after.as_deref(), 1000)
+                            .await?;
+                        let last = page.last().cloned();
+                        names.extend(page);
+                        match last {
+                            Some(l) => after = Some(l),
+                            None => break,
+                        }
+                    }
+                }
+                let names: Vec<String> = names.into_iter().collect();
                 t.render_root(&ctx, &names)
             }
         }
@@ -489,8 +612,85 @@ impl<S: Store + Send + Sync> Repos<S> {
                 )
                 .await?;
         }
-        Ok(Outbox::new())
+        Ok(())
     }
+
+    async fn member_views(&self, repo: &Repository, pkg: &str) -> Result<Vec<MemberFileView>> {
+        Ok(self
+            .store
+            .open_member_files(repo.id, pkg)
+            .await?
+            .into_iter()
+            .map(|f| MemberFileView {
+                version: f.membership.version,
+                filename: f.membership.filename,
+                digest: f.digest,
+                size: f.size,
+                yanked: f.membership.yanked,
+                facts: f.facts,
+            })
+            .collect())
+    }
+
+    /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
+    /// observed upstream or held, minus those whose current decision is
+    /// rejected or quarantined. An observed file not yet fetched is listed
+    /// with the digest its upstream announced (size 0: unknown until
+    /// fetched); one without an announced digest is left out until fetched.
+    async fn upstream_views(&self, repo: &Repository, pkg: &str) -> Result<Vec<MemberFileView>> {
+        let mut out: BTreeMap<(String, String), MemberFileView> = self
+            .member_views(repo, pkg)
+            .await?
+            .into_iter()
+            .map(|f| ((f.version.clone(), f.filename.clone()), f))
+            .collect();
+        for u in self.store.upstream_files(repo.id, pkg).await? {
+            let key = (u.version.clone(), u.filename.clone());
+            if out.contains_key(&key) {
+                continue;
+            }
+            let refused = self
+                .store
+                .current_decision_for_file(repo.id, pkg, &u.version, &u.filename)
+                .await?
+                .is_some_and(|d| {
+                    matches!(
+                        d.state,
+                        DecisionState::Rejected | DecisionState::Quarantined
+                    )
+                });
+            let Some(digest) = u.upstream_sha256.as_deref().and_then(Digest::from_hex) else {
+                continue;
+            };
+            if refused {
+                continue;
+            }
+            out.insert(
+                key,
+                MemberFileView {
+                    version: u.version,
+                    filename: u.filename,
+                    digest,
+                    size: 0,
+                    yanked: false,
+                    facts: serde_json::json!({}),
+                },
+            );
+        }
+        Ok(out.into_values().collect())
+    }
+}
+
+/// What a download serves.
+pub enum Served {
+    /// Bytes of a decided file, through membership and the live gate.
+    Blob(Box<Download>),
+    /// Bytes straight from the upstream, for a proxy that declared
+    /// `serve_then_scan` (audited fail-open; the gate still decides after).
+    Upstream {
+        body: ByteStream,
+        length: Option<u64>,
+    },
 }
 
 #[cfg(test)]

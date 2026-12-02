@@ -10,6 +10,76 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// The first-fetch hold a repository type's proxies get when the
+/// repository sets none (AD-7, ADR-001): `pypi` 12 s, every other type
+/// 30 s. Types declare it through [`Manifest::default_hold`] with this.
+pub fn default_hold(type_name: &str) -> Duration {
+    if type_name == "pypi" {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
+/// Orders two version strings: dot-, dash- and plus-separated parts,
+/// numeric parts by value, others by text, a numeric part above a textual
+/// one (`1.10 > 1.9`, `1.0 > 1.0rc1` is not attempted). Types with real
+/// version rules override [`UpstreamCodec::version_order`].
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let parts = |v: &str| -> Vec<String> {
+        v.split(['.', '-', '+'])
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i), pb.get(i));
+        let o = match (x, y) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(n), Ok(m)) => n.cmp(&m),
+                (Ok(_), Err(_)) => Ordering::Greater,
+                (Err(_), Ok(_)) => Ordering::Less,
+                (Err(_), Err(_)) => x.cmp(y),
+            },
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.cmp(b)
+}
+
+/// One file of an upstream package document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamEntry {
+    pub version: String,
+    pub filename: String,
+    /// As the document gives it: absolute, or relative to the document.
+    pub url: String,
+    /// Lowercase hex sha256, when the upstream announces one.
+    pub sha256: Option<String>,
+}
+
+/// How a type reads its ecosystem's upstream metadata (arch-epic E01
+/// `UpstreamCodec`; a native-only hook pending E04, OQ-24). Pure: the host
+/// does the HTTP.
+pub trait UpstreamCodec: Send + Sync {
+    /// The URL of one package's document under the upstream `base`.
+    fn package_url(&self, base: &str, package: &str) -> String;
+    fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError>;
+    /// The URL listing the upstream's most popular packages, if it has one.
+    fn top_url(&self, base: &str, n: u32) -> Option<String>;
+    fn parse_top(&self, body: &[u8]) -> Result<Vec<String>, TypeError>;
+    /// Version order, oldest first.
+    fn version_order(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        compare_versions(a, b)
+    }
+}
+
 /// What a type declares about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -243,6 +313,10 @@ pub trait RepoType: Send + Sync + 'static {
     /// The doc key of a package's docs (to delete them when it empties).
     fn package_doc_keys(&self, package: &str) -> Vec<(String, String)>;
     fn shape_error(&self, e: &Error) -> ShapedError;
+    /// Proxy metadata; `None` for a type that cannot be proxied.
+    fn upstream(&self) -> Option<&dyn UpstreamCodec> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +345,21 @@ mod tests {
                 kind: RouteKind::Blob,
             },
         ]
+    }
+
+    #[test]
+    fn hold_defaults_and_version_order() {
+        assert_eq!(default_hold("pypi"), Duration::from_secs(12));
+        assert_eq!(default_hold("stub"), Duration::from_secs(30));
+        assert_eq!(default_hold("cran"), Duration::from_secs(30));
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("1.10", "1.9"), Greater);
+        assert_eq!(compare_versions("1.0", "1.0.1"), Less);
+        assert_eq!(compare_versions("2.0", "2.0"), Equal);
+        assert_eq!(compare_versions("1.0", "1.a"), Greater);
+        let mut v = vec!["1.10", "1.2", "0.9", "1.9"];
+        v.sort_by(|a, b| compare_versions(a, b));
+        assert_eq!(v, ["0.9", "1.2", "1.9", "1.10"]);
     }
 
     #[test]

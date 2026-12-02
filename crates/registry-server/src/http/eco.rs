@@ -12,25 +12,25 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use registry_blob::ByteRange;
 use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
-use registry_repo::{IndexResponse, etag};
+use registry_repo::{IndexResponse, Served, etag};
 use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
 use registry_types::name::RESERVED;
-use registry_types::{Digest, Error, OrgState, Principal, RegistryCode, Visibility};
+use registry_types::{Digest, Error, OrgState, Principal, RegistryCode, RepoKind, Visibility};
 
 /// The header carrying the error code on ecosystem routes.
 pub const ERROR_HEADER: &str = "x-openseat-error";
 
-fn envelope_response(e: &Error) -> Response {
+pub(super) fn envelope_response(e: &Error, pending: Option<u64>) -> Response {
     let mut resp = (status_of(e), axum::Json(e)).into_response();
-    decorate(&mut resp, e);
+    decorate(&mut resp, e, pending);
     resp
 }
 
-fn decorate(resp: &mut Response, e: &Error) {
+fn decorate(resp: &mut Response, e: &Error, pending: Option<u64>) {
     if let Ok(v) = HeaderValue::from_str(e.code.as_str()) {
         resp.headers_mut().insert(ERROR_HEADER, v);
     }
-    super::retry_after(resp, e);
+    super::retry_after(resp, e, pending);
     if e.code == RegistryCode::AuthUnauthorized {
         resp.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -39,13 +39,13 @@ fn decorate(resp: &mut Response, e: &Error) {
     }
 }
 
-fn shaped(t: &dyn RepoType, e: &Error) -> Response {
+fn shaped(t: &dyn RepoType, e: &Error, pending: Option<u64>) -> Response {
     let s = t.shape_error(e);
     let mut resp = (status_of(e), s.body).into_response();
     if let Ok(v) = HeaderValue::from_str(&s.content_type) {
         resp.headers_mut().insert(header::CONTENT_TYPE, v);
     }
-    decorate(&mut resp, e);
+    decorate(&mut resp, e, pending);
     resp
 }
 
@@ -57,24 +57,24 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let path = req.uri().path().trim_start_matches('/').to_owned();
     let mut parts = path.splitn(3, '/');
     let (Some(org), Some(repo)) = (parts.next(), parts.next()) else {
-        return envelope_response(&no_route());
+        return envelope_response(&no_route(), None);
     };
     let rest = parts.next().unwrap_or("").to_owned();
     if org.is_empty() || RESERVED.contains(&org) || repo.is_empty() || repo.contains('@') {
         // Reserved segments, and dated views (story 1.3), have no route here.
-        return envelope_response(&no_route());
+        return envelope_response(&no_route(), None);
     }
     let p = match principal(&state, req.headers()).await {
         Ok(p) => p,
-        Err(e) => return envelope_response(&e),
+        Err(e) => return envelope_response(&e, None),
     };
     let (o, r) = match resolve(&state, &p, org, repo).await {
         Ok(found) => found,
-        Err(e) => return envelope_response(&e),
+        Err(e) => return envelope_response(&e, None),
     };
     let t = match state.repos.repo_type(&r) {
         Ok(t) => t.clone(),
-        Err(e) => return envelope_response(&e),
+        Err(e) => return envelope_response(&e, None),
     };
     let method = match *req.method() {
         HttpMethod::GET | HttpMethod::HEAD => Method::Get,
@@ -85,7 +85,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 RegistryCode::RequestMethodNotAllowed,
                 "the route does not take this method",
             );
-            return shaped(t.as_ref(), &e);
+            return shaped(t.as_ref(), &e, None);
         }
     };
     let matched = match match_route(t.routes(), method, &rest) {
@@ -95,9 +95,9 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 RegistryCode::RequestMethodNotAllowed,
                 "the route does not take this method",
             );
-            return shaped(t.as_ref(), &e);
+            return shaped(t.as_ref(), &e, None);
         }
-        Err(false) => return shaped(t.as_ref(), &no_route()),
+        Err(false) => return shaped(t.as_ref(), &no_route(), None),
     };
     let head = req.method() == HttpMethod::HEAD;
     let out = match matched.kind.clone() {
@@ -110,7 +110,8 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::Upload => upload(&state, &p, &r, &matched, req).await,
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
-    out.unwrap_or_else(|e| shaped(t.as_ref(), &e))
+    let pending = Some(state.repos.retry_after_secs());
+    out.unwrap_or_else(|e| shaped(t.as_ref(), &e, pending))
 }
 
 /// The repository, or the uniform `401` for an anonymous caller when it
@@ -144,7 +145,25 @@ async fn index(
     let inm = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
-    match state.repos.serve_index(r, &key, inm).await? {
+    let proxied = (r.kind == RepoKind::Proxy)
+        .then(|| m.params.get("package").cloned())
+        .flatten();
+    if let Some(package) = &proxied {
+        // Observe the upstream (and render) before the first read.
+        state.repos.prepare_proxy_index(r, package).await?;
+    }
+    let served = state.repos.serve_index(r, &key, inm).await?;
+    if let Some(package) = proxied {
+        // Serving an index pre-scans its newest version (AD-38).
+        let repos = state.repos.clone();
+        let repo = r.clone();
+        tokio::spawn(async move {
+            if let Err(e) = repos.prescan(&repo, &package).await {
+                tracing::warn!(repo = %repo.id, package, error = %e, "pre-scan failed");
+            }
+        });
+    }
+    match served {
         IndexResponse::NotModified { etag } => Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
@@ -173,7 +192,7 @@ async fn index(
 }
 
 /// `Range: bytes=a-b` or `bytes=a-` (one range); anything else is ignored.
-fn range(headers: &HeaderMap) -> Option<ByteRange> {
+pub(super) fn range(headers: &HeaderMap) -> Option<ByteRange> {
     let v = headers.get(header::RANGE)?.to_str().ok()?;
     let spec = v.strip_prefix("bytes=")?;
     if spec.contains(',') {
@@ -196,7 +215,7 @@ async fn download(
     headers: &HeaderMap,
     head: bool,
 ) -> Result<Response, Error> {
-    let dl = state
+    let served = state
         .repos
         .download(
             r,
@@ -206,6 +225,24 @@ async fn download(
             range(headers),
         )
         .await?;
+    let dl = match served {
+        Served::Blob(dl) => *dl,
+        Served::Upstream { body, length } => {
+            // serve_then_scan (declared fail-open): straight from upstream.
+            let mut b = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream");
+            if let Some(n) = length {
+                b = b.header(header::CONTENT_LENGTH, n);
+            }
+            let body = if head {
+                Body::empty()
+            } else {
+                Body::from_stream(body)
+            };
+            return Ok(b.body(body).unwrap_or_default());
+        }
+    };
     let b = &dl.body;
     let partial = b.range.start > 0 || b.range.end < b.total;
     let mut builder = Response::builder()

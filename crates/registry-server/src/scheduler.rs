@@ -28,6 +28,18 @@ impl InternalHandler for RenderHandler {
     }
 }
 
+/// `proxy.fetch`: upstream → staging → validation → scans (AD-38).
+struct FetchHandler(Repos<SqlStore>);
+
+impl InternalHandler for FetchHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.fetch(job))
+    }
+}
+
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -70,8 +82,13 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
             }
             _ = tick.tick() => {
                 if state.scheduler_active.load(Ordering::SeqCst) {
-                    if let Err(e) = state.jobs.reap().await {
-                        tracing::warn!(error = %e, "reaping expired leases failed");
+                    match state.jobs.reap().await {
+                        Ok(reaped) => {
+                            for j in &reaped {
+                                crate::lease::after_dead(state.lifecycle(), j).await;
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "reaping expired leases failed"),
                     }
                     state.jobs.record_queue_depths().await;
                 }
@@ -96,18 +113,22 @@ fn start_workers(
     n: u32,
 ) -> (watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>) {
     let (tx, rx) = watch::channel(false);
-    let handler: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.repos.clone()));
-    let handles = (0..n.max(1))
-        .map(|i| {
+    let render: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.repos.clone()));
+    let fetch: Arc<dyn InternalHandler> = Arc::new(FetchHandler(state.repos.clone()));
+    let mut handles = Vec::new();
+    for (k, name, handler) in [
+        (kind::INDEX_RENDER, "render", render),
+        (kind::PROXY_FETCH, "fetch", fetch),
+    ] {
+        for i in 0..n.max(1) {
             let jobs = state.jobs.clone();
             let handler = handler.clone();
             let rx = rx.clone();
-            let holder = format!("{}/render-{i}", state.instance);
-            tokio::spawn(async move {
-                jobs.run_internal(kind::INDEX_RENDER, &holder, handler, rx)
-                    .await;
-            })
-        })
-        .collect();
+            let holder = format!("{}/{name}-{i}", state.instance);
+            handles.push(tokio::spawn(async move {
+                jobs.run_internal(k, &holder, handler, rx).await;
+            }));
+        }
+    }
     (tx, handles)
 }

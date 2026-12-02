@@ -6,9 +6,11 @@ use crate::config::{Config, Role, StoreBackend};
 use crate::{bootstrap, http, scheduler};
 use openseat_telemetry::Metrics;
 use registry_blob::BlobStore;
+use registry_blob::signed::{Signer, SigningKey};
 use registry_jobs::{JobConfig, Jobs};
 use registry_lifecycle::policy::RequiredClean;
 use registry_lifecycle::{Lifecycle, ScannerReg};
+use registry_repo::proxy::ProxyConfig;
 use registry_repo::{Repos, TypeRegistry};
 use registry_store::{SqlStore, StoreMeta, StoreTarget};
 use registry_types::time::{SharedClock, SystemClock};
@@ -18,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 /// Adapters this binary can run in process.
@@ -52,6 +54,8 @@ pub struct AppState {
     pub scheduler_active: AtomicBool,
     pub scheduler_fencing: AtomicI64,
     pub token_file: PathBuf,
+    /// The lease contract, served in process and over `/api/v1/jobs/*`.
+    pub lease: Arc<crate::lease::LeaseBackend>,
 }
 
 impl AppState {
@@ -206,8 +210,67 @@ async fn fail_closed_uncovered(
     }
 }
 
+fn key_error(path: &std::path::Path, e: impl std::fmt::Display) -> Error {
+    Error::new(
+        RegistryCode::ConfigInvalid,
+        format!("blob URL key {}: {e}", path.display()),
+    )
+    .with_detail(serde_json::json!({ "key": "blob_urls.keys", "problem": e.to_string() }))
+}
+
+/// The blob URL signer (signed-blob-url.md § Keys): the configured key
+/// files, or with none a key generated once at
+/// `{data}/keys/blob-url-k1.key` (0600, 32 random bytes as hex).
+pub fn blob_url_signer(config: &Config) -> Result<Signer, Error> {
+    let mut keys = Vec::new();
+    if config.blob_urls.keys.is_empty() {
+        let dir = config.data.dir.join("keys");
+        let path = dir.join("blob-url-k1.key");
+        if !path.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| key_error(&dir, e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let mut raw = [0u8; 32];
+            getrandom::fill(&mut raw).map_err(|e| key_error(&path, e))?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            use std::io::Write;
+            let mut f = opts.open(&path).map_err(|e| key_error(&path, e))?;
+            writeln!(f, "{}", hex::encode(raw)).map_err(|e| key_error(&path, e))?;
+            tracing::info!(path = %path.display(), "generated the blob URL signing key");
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| key_error(&path, e))?;
+        keys.push(
+            SigningKey::from_file_text("k1", &text).map_err(|e| key_error(&path, e.message))?,
+        );
+    } else {
+        for k in &config.blob_urls.keys {
+            let text = std::fs::read_to_string(&k.file).map_err(|e| key_error(&k.file, e))?;
+            keys.push(
+                SigningKey::from_file_text(&k.kid, &text)
+                    .map_err(|e| key_error(&k.file, e.message))?,
+            );
+        }
+    }
+    Signer::new(keys)
+}
+
 /// Starts the registry with `config` (already checked).
 pub async fn start(config: Config) -> Result<Running, Error> {
+    start_with_types(config, type_registry()).await
+}
+
+/// Starts the registry with these repository types instead of the
+/// binary's own (tests prove per-type behaviour with test-fixture types).
+pub async fn start_with_types(config: Config, types: TypeRegistry) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
     let clock: SharedClock = Arc::new(SystemClock);
     let fresh = !config.data.dir.exists();
@@ -237,7 +300,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     )
     .await?;
 
-    let types = type_registry();
+    let signer = blob_url_signer(&config)?;
     let scanners: Vec<ScannerReg> = config
         .scanners
         .iter()
@@ -263,6 +326,10 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         metrics.clone(),
     );
     let notify_jobs = jobs.clone();
+    // Held first fetches on this replica wake on every decision move here;
+    // other replicas' moves reach them by polling (AD-38).
+    let wake = Arc::new(Notify::new());
+    let woken = wake.clone();
     let lifecycle = Lifecycle::new(
         store.clone(),
         blobs.clone(),
@@ -270,7 +337,8 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         scanners,
         clock.clone(),
     )
-    .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()));
+    .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()))
+    .on_change(Arc::new(move || woken.notify_waiters()));
 
     fail_closed_uncovered(&store, &lifecycle).await?;
 
@@ -304,7 +372,31 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.limits.max_upload.0,
         usize::try_from(config.limits.max_concurrent_uploads).unwrap_or(usize::MAX),
         public_url.clone(),
-    );
+    )
+    .with_proxy(
+        ProxyConfig {
+            max_held: usize::try_from(config.first_fetch.max_held).unwrap_or(usize::MAX),
+            retry_after: config.first_fetch.retry_after.0,
+            prescan_versions: usize::try_from(config.first_fetch.prescan_versions)
+                .unwrap_or(usize::MAX),
+            follow_interval: config.events.follow_interval.0,
+            ..ProxyConfig::default()
+        },
+        wake,
+        {
+            let jobs = jobs.clone();
+            Arc::new(move || jobs.notify_enqueued())
+        },
+    )
+    .with_signer(signer);
+    let lease = Arc::new(crate::lease::LeaseBackend {
+        store: store.clone(),
+        jobs: jobs.clone(),
+        lifecycle: repos.lifecycle().clone(),
+        repos: repos.clone(),
+        clock: clock.clone(),
+        url_margin: config.blob_urls.margin.0,
+    });
     let instance = instance_name(&config);
     let state = Arc::new(AppState {
         config: config.clone(),
@@ -318,6 +410,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
         token_file: token_file.clone(),
+        lease,
     });
 
     let (stop, stop_rx) = watch::channel(false);
@@ -350,13 +443,9 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     #[cfg(feature = "test-fixtures")]
     for (name, s) in &config.scanners {
         if s.embedded && name == "stub" {
-            let backend = Arc::new(crate::lease::LeaseBackend {
-                store: store.clone(),
-                jobs: jobs.clone(),
-                lifecycle: state.lifecycle().clone(),
-                clock: clock.clone(),
-            });
-            let client = Arc::new(registry_worker_kit::InProcessLeaseClient::new(backend));
+            let client = Arc::new(registry_worker_kit::InProcessLeaseClient::new(
+                state.lease.clone(),
+            ));
             let adapter = registry_testkit::StubAdapter::new(
                 client,
                 name,

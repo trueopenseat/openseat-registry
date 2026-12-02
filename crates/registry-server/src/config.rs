@@ -516,6 +516,7 @@ impl Config {
             ("scheduler.renew_every", self.scheduler.renew_every),
             ("scheduler.tick", self.scheduler.tick),
             ("events.follow_interval", self.events.follow_interval),
+            ("first_fetch.retry_after", self.first_fetch.retry_after),
         ] {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));

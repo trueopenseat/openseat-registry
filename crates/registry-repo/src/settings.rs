@@ -1,0 +1,312 @@
+//! Per-repository settings (config-schema.json `x-repository-config`),
+//! read strictly: an unknown or mistyped field is `request.invalid`
+//! naming it as `config.<field>`.
+
+use crate::types::RepoType;
+use registry_types::time::{format_duration, parse_duration};
+use registry_types::{Error, RegistryCode, RepoKind};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// What a proxy's package documents list (PRD v1.4.5 INV-4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexMode {
+    /// Files observed upstream, minus rejected and quarantined ones; bytes
+    /// are gated at download.
+    #[default]
+    Upstream,
+    /// Only published files.
+    ScannedOnly,
+}
+
+impl IndexMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IndexMode::Upstream => "upstream",
+            IndexMode::ScannedOnly => "scanned_only",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Upstream {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstFetch {
+    #[serde(default)]
+    hold: Option<String>,
+    #[serde(default)]
+    serve_then_scan: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proxy {
+    #[serde(default)]
+    index_mode: Option<IndexMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    #[serde(default)]
+    upstream: Option<Upstream>,
+    #[serde(default)]
+    first_fetch: Option<FirstFetch>,
+    #[serde(default)]
+    proxy: Option<Proxy>,
+    #[serde(default)]
+    allow_unscanned: Option<bool>,
+    #[serde(default)]
+    allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    members: Option<Vec<String>>,
+}
+
+/// A repository's settings, checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoSettings {
+    /// Proxy: the upstream base URL, without a trailing `/`.
+    pub upstream_url: Option<String>,
+    /// Proxy: the hold, when the repository sets one.
+    pub hold: Option<Duration>,
+    /// Proxy: serve undecided bytes at once and gate afterwards (audited
+    /// fail-open).
+    pub serve_then_scan: bool,
+    pub index_mode: IndexMode,
+    /// Publish without a scan when no required adapter covers a file
+    /// (OQ-28; audited fail-open).
+    pub allow_unscanned: bool,
+    pub allowlist: Option<Vec<String>>,
+    pub members: Option<Vec<String>>,
+}
+
+fn invalid(field: &str, problem: &str) -> Error {
+    Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+        .with_detail(json!({ "field": field, "problem": problem }))
+}
+
+fn upstream_invalid(url: &str) -> Error {
+    Error::new(
+        RegistryCode::RepoUpstreamInvalid,
+        "a proxy repository needs an http or https upstream URL",
+    )
+    .with_detail(json!({ "url": url }))
+}
+
+impl RepoSettings {
+    /// Reads and checks `config` for a repository of `kind`.
+    pub fn parse(kind: RepoKind, config: &Value) -> Result<Self, Error> {
+        if !config.is_object() {
+            return Err(invalid("config", "an object"));
+        }
+        let raw: Raw = serde_path_to_error::deserialize(config)
+            .map_err(|e| invalid(&format!("config.{}", e.path()), &e.inner().to_string()))?;
+        let not_for = |field: &str, set: bool| -> Result<(), Error> {
+            if set {
+                Err(invalid(
+                    &format!("config.{field}"),
+                    &format!("not for a {} repository", kind.as_str()),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        if kind != RepoKind::Proxy {
+            not_for("upstream", raw.upstream.is_some())?;
+            not_for("first_fetch", raw.first_fetch.is_some())?;
+            not_for("proxy", raw.proxy.is_some())?;
+        }
+        if kind != RepoKind::Virtual {
+            not_for("members", raw.members.is_some())?;
+        }
+        let upstream_url = match (kind, &raw.upstream) {
+            (RepoKind::Proxy, None) => return Err(upstream_invalid("")),
+            (RepoKind::Proxy, Some(u)) => {
+                let url = u.url.trim();
+                let rest = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"));
+                let host = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or(""));
+                if host.is_none_or(str::is_empty) || url.contains(char::is_whitespace) {
+                    return Err(upstream_invalid(&u.url));
+                }
+                Some(url.trim_end_matches('/').to_owned())
+            }
+            _ => None,
+        };
+        let (hold, serve_then_scan) = match &raw.first_fetch {
+            None => (None, false),
+            Some(f) => {
+                let hold = f
+                    .hold
+                    .as_deref()
+                    .map(|h| {
+                        parse_duration(h).ok_or_else(|| {
+                            invalid(
+                                "config.first_fetch.hold",
+                                "a duration like 0s, 2s, 12s or 500ms",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                (hold, f.serve_then_scan.unwrap_or(false))
+            }
+        };
+        Ok(RepoSettings {
+            upstream_url,
+            hold,
+            serve_then_scan,
+            index_mode: raw.proxy.and_then(|p| p.index_mode).unwrap_or_default(),
+            allow_unscanned: raw.allow_unscanned.unwrap_or(false),
+            allowlist: raw.allowlist,
+            members: raw.members,
+        })
+    }
+
+    /// The hold a first fetch gets: the repository's, else its type's.
+    pub fn effective_hold(&self, t: &dyn RepoType) -> Duration {
+        self.hold.unwrap_or(t.manifest().default_hold)
+    }
+
+    /// Whether the repository serves anything ungated: `serve_then_scan`
+    /// or `allow_unscanned` (both audited, never default).
+    pub fn fail_open(&self) -> bool {
+        self.serve_then_scan || self.allow_unscanned
+    }
+
+    /// The resolved values the API reports as `effective` (api-v1 `Repo`),
+    /// apart from the ones that need the store.
+    pub fn effective(&self, kind: RepoKind, t: Option<&dyn RepoType>) -> Value {
+        let mut v = json!({
+            "fail_open": self.fail_open(),
+            "allowlist": self.allowlist,
+        });
+        if kind == RepoKind::Proxy {
+            if let Some(t) = t {
+                v["hold"] = json!(format_duration(self.effective_hold(t)));
+            }
+            v["index_mode"] = json!(self.index_mode.as_str());
+            v["serve_then_scan"] = json!(self.serve_then_scan);
+        }
+        if self.allow_unscanned {
+            v["allow_unscanned"] = json!(true);
+        }
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(kind: RepoKind, config: Value) -> (RegistryCode, String) {
+        let e = RepoSettings::parse(kind, &config).unwrap_err();
+        let f = e
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("field").or_else(|| d.get("url")))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        (e.code, f)
+    }
+
+    #[test]
+    fn a_proxy_needs_an_http_upstream() {
+        let ok = RepoSettings::parse(
+            RepoKind::Proxy,
+            &json!({ "upstream": { "url": "http://127.0.0.1:9/up/" } }),
+        )
+        .unwrap();
+        assert_eq!(ok.upstream_url.as_deref(), Some("http://127.0.0.1:9/up"));
+        assert_eq!(ok.index_mode, IndexMode::Upstream);
+        assert!(!ok.fail_open());
+        for bad in [
+            json!({}),
+            json!({ "upstream": { "url": "ftp://x" } }),
+            json!({ "upstream": { "url": "https://" } }),
+            json!({ "upstream": { "url": "http:// x" } }),
+        ] {
+            assert_eq!(
+                field(RepoKind::Proxy, bad.clone()).0,
+                RegistryCode::RepoUpstreamInvalid,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn fields_are_strict_and_kind_bound() {
+        assert_eq!(
+            field(
+                RepoKind::Hosted,
+                json!({ "upstream": { "url": "http://x" } })
+            ),
+            (RegistryCode::RequestInvalid, "config.upstream".into())
+        );
+        assert_eq!(
+            field(RepoKind::Hosted, json!({ "first_fetch": {} })),
+            (RegistryCode::RequestInvalid, "config.first_fetch".into())
+        );
+        assert_eq!(
+            field(
+                RepoKind::Proxy,
+                json!({ "upstream": { "url": "http://x", "y": 1 } })
+            )
+            .1,
+            "config.upstream.y"
+        );
+        assert_eq!(
+            field(
+                RepoKind::Proxy,
+                json!({ "upstream": { "url": "http://x" }, "first_fetch": { "hold": "soon" } })
+            ),
+            (
+                RegistryCode::RequestInvalid,
+                "config.first_fetch.hold".into()
+            )
+        );
+        assert_eq!(
+            field(
+                RepoKind::Proxy,
+                json!({ "upstream": { "url": "http://x" }, "proxy": { "index_mode": "all" } })
+            )
+            .1,
+            "config.proxy.index_mode"
+        );
+        assert_eq!(
+            field(RepoKind::Hosted, json!({ "colour": 1 })).1,
+            "config.colour"
+        );
+        assert_eq!(field(RepoKind::Hosted, json!([])).1, "config");
+        let hosted =
+            RepoSettings::parse(RepoKind::Hosted, &json!({ "allow_unscanned": true })).unwrap();
+        assert!(hosted.allow_unscanned && hosted.fail_open());
+    }
+
+    #[test]
+    fn holds_and_modes() {
+        let s = RepoSettings::parse(
+            RepoKind::Proxy,
+            &json!({
+                "upstream": { "url": "https://pypi.example" },
+                "first_fetch": { "hold": "0s", "serve_then_scan": true },
+                "proxy": { "index_mode": "scanned_only" },
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.hold, Some(Duration::ZERO));
+        assert!(s.serve_then_scan && s.fail_open());
+        assert_eq!(s.index_mode, IndexMode::ScannedOnly);
+        let v = s.effective(RepoKind::Proxy, None);
+        assert_eq!(v["fail_open"], true);
+        assert_eq!(v["index_mode"], "scanned_only");
+    }
+}

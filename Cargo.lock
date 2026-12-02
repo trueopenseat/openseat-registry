@@ -1683,15 +1683,20 @@ name = "registry-repo"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "openseat-error",
  "openseat-telemetry",
  "registry-blob",
  "registry-lifecycle",
  "registry-store",
  "registry-types",
+ "rustls",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "tokio",
  "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -1751,12 +1756,14 @@ name = "registry-testkit"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "hex",
  "openseat-error",
  "registry-repo",
  "registry-types",
  "registry-worker-kit",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "tokio",
  "toml",
@@ -1778,10 +1785,13 @@ dependencies = [
 name = "registry-worker-kit"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "openseat-error",
  "registry-types",
+ "rustls",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

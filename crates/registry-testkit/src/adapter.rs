@@ -8,6 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
 pub struct StubAdapter {
     client: Arc<dyn LeaseClient>,
     name: String,
@@ -78,6 +83,37 @@ impl StubAdapter {
                 }
             };
             for job in jobs {
+                // Read the bytes the way a real adapter does, by the job's
+                // signed URL, and check they are the digest scanned.
+                if let Some(url) = job.payload["blob_url"].as_str() {
+                    let want = job.payload["digest"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let read = self.client.read_blob(url).await;
+                    let ok = match &read {
+                        Ok(bytes) => format!("sha256:{}", sha256_hex(bytes)) == want,
+                        Err(_) => false,
+                    };
+                    if !ok {
+                        tracing::warn!(job = %job.id, "the signed blob URL did not give the job's bytes");
+                        let failed = JobResult {
+                            fencing: job.fencing,
+                            idempotency_key: job.idempotency_key.clone(),
+                            outcome: JobOutcome::Failed,
+                            result: None,
+                            error: Some(registry_worker_kit::JobError {
+                                code: "stub.blob_unreadable".to_owned(),
+                                message: read
+                                    .err()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_else(|| "digest mismatch".to_owned()),
+                            }),
+                        };
+                        let _ = self.client.result(&job.id, failed).await;
+                        continue;
+                    }
+                }
                 let extra = &job.payload["facts"]["extra"];
                 let verdict = extra["verdict"].as_str().unwrap_or("clean").to_owned();
                 let delay = extra["scan_delay_ms"].as_u64().unwrap_or(0);
@@ -159,6 +195,10 @@ mod tests {
         fn result(&self, _job: &str, _r: JobResult) -> BoxFuture<'_, Result<ResultStatus>> {
             self.results.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(ResultStatus::Recorded) })
+        }
+
+        fn read_blob(&self, _url: &str) -> BoxFuture<'_, Result<Vec<u8>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 

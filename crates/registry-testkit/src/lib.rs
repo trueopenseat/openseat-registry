@@ -12,4 +12,4 @@ pub mod adapter;
 pub mod stub;
 
 pub use adapter::StubAdapter;
-pub use stub::{STUB_MEDIA_TYPE, StubType, stub_archive, tar_gz};
+pub use stub::{STUB_MEDIA_TYPE, StubCodec, StubType, stub_archive, tar_gz};
