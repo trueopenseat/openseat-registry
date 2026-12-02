@@ -3,8 +3,10 @@
 //! requests, 8 at a time) on SQLite and on Postgres
 //! (`REGISTRY_TEST_POSTGRES_URL`). Reports, per backend, the p95 of
 //! `registry.download_log.commit.duration` against AD-19's 50 ms budget,
-//! and the cached-index p95 alone and while the downloads run (the index
-//! path never waits on the log), to
+//! and the cached-index p95 alone, during as many unlogged downloads
+//! (anonymous, public: counted, never committed) and during the logged
+//! ones: logged against unlogged is what download logging costs the index
+//! (the index path never waits on the log), to
 //! `<CARGO_TARGET_TMPDIR>/conformance/load-download-log-report.json`.
 //! Its own test binary: it installs the process-wide meter provider.
 
@@ -74,7 +76,8 @@ fn p95_ms(mut ms: Vec<f64>) -> f64 {
     ms[rank - 1]
 }
 
-/// `n` GETs of `url`, `conc` at a time; each request's time in ms.
+/// `n` GETs of `url`, `conc` at a time (anonymous with an empty token);
+/// each request's time in ms.
 async fn run(http: &reqwest::Client, url: &str, token: &str, n: usize, conc: usize) -> Vec<f64> {
     let token = Arc::new(token.to_owned());
     let mut tasks = Vec::new();
@@ -84,12 +87,11 @@ async fn run(http: &reqwest::Client, url: &str, token: &str, n: usize, conc: usi
             let mut ms = Vec::new();
             for _ in (w..n).step_by(conc) {
                 let t = Instant::now();
-                let r = http
-                    .get(&url)
-                    .bearer_auth(token.as_str())
-                    .send()
-                    .await
-                    .unwrap();
+                let mut rb = http.get(&url);
+                if !token.is_empty() {
+                    rb = rb.bearer_auth(token.as_str());
+                }
+                let r = rb.send().await.unwrap();
                 assert_eq!(r.status(), StatusCode::OK);
                 r.bytes().await.unwrap();
                 ms.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -126,6 +128,14 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
             .await;
         assert_eq!(r.status, StatusCode::CREATED);
         reg.publish("internal", "pkg", "1.0").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "open", "kind": "hosted", "repo_type": "stub", "visibility": "public" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        reg.publish("open", "pkg", "1.0").await;
         let user = reg
             .post("/api/v1/users", json!({ "login": "load" }))
             .await
@@ -155,6 +165,23 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
         run(&reg.http, &file, &token, 4, 1).await;
         run(&reg.http, &index, &token, 20, 1).await;
         let alone = p95_ms(run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY).await);
+
+        // The same download load, unlogged: anonymous public downloads are
+        // only counted.
+        let open_file = format!("{}/default/open/files/pkg/1.0/pkg-1.0.tar.gz", reg.base);
+        provider.force_flush().unwrap();
+        let (u0, _, _) = hist(&exporter, commit);
+        let (_, during_unlogged) = tokio::join!(
+            run(&reg.http, &open_file, "", DOWNLOADS, CONCURRENCY),
+            run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY),
+        );
+        provider.force_flush().unwrap();
+        assert_eq!(
+            hist(&exporter, commit).0,
+            u0,
+            "{b:?}: anonymous public downloads commit nothing"
+        );
+        let unlogged_p95 = p95_ms(during_unlogged);
 
         provider.force_flush().unwrap();
         let (c0, _, before) = hist(&exporter, commit);
@@ -187,17 +214,23 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
             "commit_budget_p95_ms": BUDGET_MS,
             "download_client_p95_ms": p95_ms(downloads),
             "index_p95_ms_alone": alone,
+            "index_p95_ms_during_unlogged_downloads": unlogged_p95,
             "index_p95_ms_during_downloads": during_p95,
             "wall_ms": u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
         });
         eprintln!("download log: {run}");
         let p95 = commit_p95.unwrap_or(f64::INFINITY);
         assert!(p95 <= BUDGET_MS, "{b:?}: commit p95 over budget: {run}");
-        // Index serving does not wait for the log: its p95 stays near its
-        // baseline (lenient bound for shared CI machines).
+        // Index serving does not wait for the log: under the same
+        // download load its p95 with logging stays near its p95 without
+        // (lenient bound for shared CI machines), and near its baseline.
+        assert!(
+            during_p95 <= unlogged_p95 * 2.0 + 10.0,
+            "{b:?}: cached index slowed by download logging: {run}"
+        );
         assert!(
             during_p95 <= alone * 3.0 + 10.0,
-            "{b:?}: cached index slowed by download logging: {run}"
+            "{b:?}: cached index slowed under download load: {run}"
         );
         runs.push(run);
         reg.stop().await;

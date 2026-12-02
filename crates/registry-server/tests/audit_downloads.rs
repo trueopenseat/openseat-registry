@@ -625,3 +625,325 @@ async fn a_refused_download_writes_no_row() {
     assert!(rows["items"].as_array().unwrap().is_empty());
     reg.stop().await;
 }
+
+/// Crit 4, by person: the audit log finds a user's change by
+/// `principal_id` and by the `token_id` the change was made with.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit4_audit_finds_a_persons_changes_by_user_and_token() {
+    for b in common::backends() {
+        let reg = common::start(b).await;
+        reg.repo("pub").await;
+        let (uid, token, tid) = person(
+            &reg,
+            "maker",
+            &[("admin", "default/*")],
+            json!([{ "action": "admin", "resource": "default/*" }]),
+        )
+        .await;
+        let (_, other, _) = person(
+            &reg,
+            "other",
+            &[("admin", "default/*")],
+            json!([{ "action": "admin", "resource": "default/*" }]),
+        )
+        .await;
+        let start = reg.last_seq().await;
+        for (t, name) in [(&token, "by-maker"), (&other, "by-other")] {
+            let r = reg
+                .http
+                .post(format!("{}/api/v1/orgs/default/repos", reg.base))
+                .bearer_auth(t)
+                .json(&json!({ "name": name, "kind": "hosted", "repo_type": "stub" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::CREATED);
+        }
+        let made: Vec<Value> = reg
+            .events(start)
+            .await
+            .into_iter()
+            .filter(|e| e["principal"]["id"] == uid.as_str())
+            .collect();
+        assert!(!made.is_empty());
+        let want: Vec<i64> = made.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        for q in [
+            format!("principal_id={uid}&after={start}"),
+            format!("principal_kind=user&principal_id={uid}&after={start}"),
+            format!("token_id={tid}&after={start}"),
+        ] {
+            let (s, got) = audit(&reg, &reg.token, &q).await;
+            assert_eq!(s, StatusCode::OK, "{got}");
+            assert_eq!(seqs(&got), want, "{b:?} {q}");
+            for item in got["items"].as_array().unwrap() {
+                assert_eq!(item["principal"]["token_id"], tid.as_str());
+            }
+        }
+        reg.stop().await;
+    }
+}
+
+/// `source_ip` (AD-53): the TCP peer unless it is a trusted proxy, then
+/// the first untrusted `X-Forwarded-For` hop from the right; a hop the
+/// client wrote itself is never believed.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_ip_believes_only_trusted_proxies() {
+    for b in common::backends() {
+        for (extra, want) in [
+            ("", "127.0.0.1"),
+            (
+                "[download_log]\ntrust_forwarded = [\"127.0.0.0/8\"]\n",
+                "203.0.113.9",
+            ),
+        ] {
+            let reg = common::start_with(b, extra).await;
+            private_repo(&reg, "internal").await;
+            let (_, digest) = reg.publish("internal", "pkg", "1.0").await;
+            let r = reg
+                .http
+                .get(format!("{}{}", reg.base, file("internal")))
+                .bearer_auth(&reg.token)
+                .header("x-forwarded-for", "198.51.100.66, 203.0.113.9")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let rows = downloads(&reg, &format!("digest={digest}&aggregates=false")).await;
+            assert_eq!(rows["items"][0]["source_ip"], want, "{b:?} {extra:?}");
+            reg.stop().await;
+        }
+    }
+}
+
+/// A ranged download is logged with `range: true`; a User-Agent longer
+/// than `download_log.client_max` is cut on a character boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_record_ranges_and_cut_clients() {
+    for b in common::backends() {
+        let reg = common::start_with(b, "[download_log]\nclient_max = \"16B\"\n").await;
+        private_repo(&reg, "internal").await;
+        let (_, digest) = reg.publish("internal", "pkg", "1.0").await;
+        // 15 ASCII bytes, then a 2-byte character across the 16-byte cut.
+        let ua = format!("{}é-tail", "x".repeat(15));
+        let r = reg
+            .http
+            .get(format!("{}{}", reg.base, file("internal")))
+            .bearer_auth(&reg.token)
+            .header("range", "bytes=0-3")
+            .header("user-agent", ua.as_bytes())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.bytes().await.unwrap().len(), 4);
+        let rows = downloads(&reg, &format!("digest={digest}&aggregates=false")).await;
+        let row = &rows["items"][0];
+        assert_eq!(row["range"], true, "{b:?}");
+        assert_eq!(row["client"], "x".repeat(15), "{b:?}");
+        assert_eq!(row["view"], Value::Null);
+        reg.stop().await;
+    }
+}
+
+fn stored_row(org: &str, repo: &str, at: i64, digest: &str) -> registry_store::DownloadRow {
+    let repo: registry_types::id::RepoId = repo.parse().unwrap();
+    registry_store::DownloadRow {
+        id: registry_types::id::RowId::new(),
+        at,
+        principal: registry_types::Principal::user("someone", None),
+        org_id: org.parse().unwrap(),
+        repo_id: repo,
+        served_repo_id: repo,
+        view: None,
+        digest: Some(digest.parse().unwrap()),
+        path: "files/pkg/1.0/pkg-1.0.tar.gz".into(),
+        decision_id: None,
+        client: UA.into(),
+        source_ip: "127.0.0.1".into(),
+        ranged: false,
+    }
+}
+
+/// `/downloads` pages over rows the caller cannot see without gaps or
+/// repeats, never reads more than its bound per request, and both JSONL
+/// exports run past one store page.
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_page_past_hidden_rows_and_exports_past_one_store_page() {
+    use registry_store::{DownloadRepo, LifecycleRepo, NewEvent, Outbox};
+    for b in common::backends() {
+        let reg = common::start(b).await;
+        private_repo(&reg, "seen").await;
+        private_repo(&reg, "hidden").await;
+        let org = reg.admin_get("/api/v1/orgs/default").await.json()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let id = |r: &str| {
+            let reg = &reg;
+            let r = r.to_owned();
+            async move {
+                reg.admin_get(&format!("/api/v1/orgs/default/repos/{r}"))
+                    .await
+                    .json()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        let (seen, hidden) = (id("seen").await, id("hidden").await);
+        let (_, admin, _) = person(
+            &reg,
+            "seen-admin",
+            &[("repository_maintainer", "default/seen")],
+            json!([{ "action": "admin", "resource": "default/seen" }]),
+        )
+        .await;
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        let store = reg.state().store.clone();
+        let t0 = registry_types::time::now_ms() - 3_600_000;
+
+        // Mixed: hidden rows between visible ones.
+        let mut rows = Vec::new();
+        for i in 0..12 {
+            let r = if i % 3 == 1 { &seen } else { &hidden };
+            rows.push(stored_row(&org, r, t0 + i, &digest));
+        }
+        store.insert_downloads(&rows).await.unwrap();
+        let page = |cursor: Option<String>, extra: String| {
+            let (reg, admin, digest) = (&reg, &admin, &digest);
+            async move {
+                let mut url = format!(
+                    "{}/api/v1/downloads?digest={digest}&limit=1&aggregates=false{extra}",
+                    reg.base
+                );
+                if let Some(c) = cursor {
+                    url.push_str(&format!("&cursor={c}"));
+                }
+                let r = reg.http.get(url).bearer_auth(admin).send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                r.json::<Value>().await.unwrap()
+            }
+        };
+        let walk = |extra: String| async move {
+            let (mut got, mut cursor, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let v = page(cursor, extra.clone()).await;
+                got.extend(v["items"].as_array().unwrap().iter().cloned());
+                pages += 1;
+                assert!(pages < 100, "paging ends");
+                match v["next_cursor"].as_str() {
+                    Some(c) => cursor = Some(c.to_owned()),
+                    None => break,
+                }
+            }
+            got
+        };
+        let got = walk(String::new()).await;
+        assert_eq!(got.len(), 4, "{b:?}: the visible rows only");
+        assert!(got.iter().all(|r| r["repo"] == "seen"));
+        let ats: Vec<&str> = got.iter().map(|r| r["at"].as_str().unwrap()).collect();
+        let mut sorted = ats.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ats, sorted, "in order, no repeats");
+
+        // More hidden rows than one request reads, then a visible one:
+        // a short page with a cursor, and the walk still finds it.
+        let t1 = t0 + 1_000;
+        let many: Vec<_> = (0..5_100)
+            .map(|i| stored_row(&org, &hidden, t1 + i, &digest))
+            .collect();
+        for chunk in many.chunks(1_000) {
+            store.insert_downloads(chunk).await.unwrap();
+        }
+        store
+            .insert_downloads(&[stored_row(&org, &seen, t1 + 10_000, &digest)])
+            .await
+            .unwrap();
+        let from = format!("&from={}", registry_types::time::rfc3339(t1));
+        let first = page(None, from.clone()).await;
+        assert!(first["items"].as_array().unwrap().is_empty(), "{b:?}");
+        assert!(first["next_cursor"].is_string(), "the bound stops the page");
+        let late = walk(from).await;
+        assert_eq!(late.len(), 1, "{b:?}");
+        assert_eq!(walk(String::new()).await.len(), 5, "{b:?}");
+
+        // The JSONL export of more than one store page (500 rows) holds
+        // every row once, in order, as the paged JSON does.
+        let export = reg
+            .http
+            .get(format!(
+                "{}/api/v1/downloads?digest={digest}&format=jsonl",
+                reg.base
+            ))
+            .bearer_auth(&reg.token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let lines: Vec<Value> = export
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 12 + 5_100 + 1, "{b:?}");
+        let mut paged = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut q = format!("digest={digest}&limit=500&aggregates=false");
+            if let Some(c) = &cursor {
+                q.push_str(&format!("&cursor={c}"));
+            }
+            let v = downloads(&reg, &q).await;
+            paged.extend(v["items"].as_array().unwrap().iter().cloned());
+            match v["next_cursor"].as_str() {
+                Some(c) => cursor = Some(c.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(lines, paged, "{b:?}");
+
+        // The audit export past one store page (1000 events).
+        let start = reg.last_seq().await;
+        let mut ob = Outbox::new();
+        let who = registry_types::Principal::user("bulk", None);
+        for i in 0..1_100 {
+            ob.event(NewEvent::new(
+                "role.granted",
+                &who,
+                "role_binding",
+                format!("rb-{i}"),
+                json!({ "n": i }),
+            ));
+        }
+        store
+            .write_outbox(ob, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let text = reg
+            .http
+            .get(format!(
+                "{}/api/v1/audit?principal_id=bulk&after={start}&format=jsonl",
+                reg.base
+            ))
+            .bearer_auth(&reg.token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let seqs: Vec<i64> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["seq"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(seqs.len(), 1_100, "{b:?}");
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "in seq order, once");
+        reg.stop().await;
+    }
+}

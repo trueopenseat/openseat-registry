@@ -28,8 +28,27 @@ fn location(r: &reqwest::Response) -> String {
         .to_owned()
 }
 
-/// `/oauth/login` → the IdP's authorization URL.
-async fn start_login(reg: &Reg) -> String {
+/// A started sign-in: the IdP's authorization URL, and the sign-in
+/// cookie's value the browser keeps for the callback.
+struct Login {
+    authorize: String,
+    bind: String,
+}
+
+/// The value of the cookie `name` a response sets.
+fn set_cookie(r: &reqwest::Response, name: &str) -> Option<(String, String)> {
+    r.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| {
+            let value = c.strip_prefix(&format!("{name}="))?;
+            Some((value.split(';').next().unwrap().to_owned(), c.to_owned()))
+        })
+}
+
+/// `/oauth/login` → the IdP's authorization URL and the sign-in cookie.
+async fn start_login(reg: &Reg) -> Login {
     let r = browser()
         .get(format!("{}/oauth/login?return_to=/ui/repos", reg.base))
         .send()
@@ -43,7 +62,21 @@ async fn start_login(reg: &Reg) -> String {
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["code_challenge"].len(), 43);
     assert!(q["scope"].split(' ').any(|s| s == "openid"));
-    to
+    let (bind, attrs) = set_cookie(&r, "__Host-osr_signin").expect("the sign-in cookie");
+    for attr in [
+        "Path=/",
+        "Secure",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=600",
+    ] {
+        assert!(attrs.contains(attr), "{attrs}");
+    }
+    assert_eq!(bind, q["state"], "the browser holds the sign-in's state");
+    Login {
+        authorize: to,
+        bind,
+    }
 }
 
 /// The IdP signs the current user in → the registry callback URL.
@@ -53,26 +86,33 @@ async fn at_idp(authorize: &str) -> String {
     location(&r)
 }
 
-async fn callback(url: &str) -> reqwest::Response {
-    browser().get(url).send().await.unwrap()
+/// The browser comes back to `url` holding the sign-in cookie `bind`.
+async fn callback(url: &str, bind: Option<&str>) -> reqwest::Response {
+    let mut rb = browser().get(url);
+    if let Some(b) = bind {
+        rb = rb.header("cookie", format!("__Host-osr_signin={b}"));
+    }
+    rb.send().await.unwrap()
+}
+
+/// The whole flow in one browser → the callback's answer.
+async fn flow(reg: &Reg) -> reqwest::Response {
+    let l = start_login(reg).await;
+    callback(&at_idp(&l.authorize).await, Some(&l.bind)).await
 }
 
 /// The whole flow; the session cookie's value.
 async fn sign_in(reg: &Reg) -> String {
-    let r = callback(&at_idp(&start_login(reg).await).await).await;
+    let r = flow(reg).await;
     assert_eq!(r.status(), StatusCode::FOUND);
     assert_eq!(location(&r), "/ui/repos");
-    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_owned();
+    let (value, cookie) = set_cookie(&r, "__Host-osr_session").expect("the session cookie");
     for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"] {
         assert!(cookie.contains(attr), "{cookie}");
     }
-    cookie
-        .strip_prefix("__Host-osr_session=")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned()
+    let (cleared, _) = set_cookie(&r, "__Host-osr_signin").expect("the sign-in cookie cleared");
+    assert!(cleared.is_empty());
+    value
 }
 
 /// A request signed in with the session cookie (and this registry's
@@ -143,14 +183,30 @@ async fn sessions(reg: &Reg) -> Vec<std::collections::BTreeMap<String, Option<St
 /// A registry signing in through a fresh test IdP, with orgs `acme`
 /// (repository `internal`, private) and `beta`.
 async fn setup(b: Backend) -> (Reg, Idp) {
+    setup_with(b, "", None).await
+}
+
+/// As [`setup`], with `oidc` keys added to `[auth.oidc]` and the registry
+/// on `clock`.
+async fn setup_with(
+    b: Backend,
+    oidc: &str,
+    clock: Option<registry_types::time::SharedClock>,
+) -> (Reg, Idp) {
     let idp = Idp::start().await;
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
         "{}\n{}",
         common::config_text(b, dir.path()).await,
-        idp.config(dir.path())
+        idp.config_with(dir.path(), oidc)
     );
-    let reg = common::start_text(b, dir, &text).await;
+    let reg = match clock {
+        None => common::start_text(b, dir, &text).await,
+        Some(c) => {
+            common::start_text_clocked(b, dir, &text, registry_server::app::type_registry(), c)
+                .await
+        }
+    };
     for o in ["acme", "beta"] {
         assert_eq!(
             reg.post("/api/v1/orgs", json!({ "name": o })).await.status,
@@ -171,6 +227,7 @@ fn person(login: &str, groups: &[&str]) -> IdpUser {
         sub: format!("sub-{login}"),
         login: login.to_owned(),
         email: format!("{login}@corp.example"),
+        email_verified: true,
         groups: groups.iter().map(|g| (*g).to_owned()).collect(),
     }
 }
@@ -286,34 +343,41 @@ async fn crit1_sign_in_through_the_idp_creates_a_hashed_session_with_group_roles
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // A wrong state: 401, no session.
-        let cb = at_idp(&start_login(&reg).await).await;
+        let cb = at_idp(&start_login(&reg).await.authorize).await;
         let q = query_of(&cb);
         let forged = format!(
             "{}/oauth/callback?code={}&state=forged-state",
             reg.base, q["code"]
         );
-        let r = callback(&forged).await;
+        let r = callback(&forged, Some("forged-state")).await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(r.headers()["x-openseat-error"], "auth.unauthorized");
         assert!(r.headers().get("set-cookie").is_none());
         // The same state twice: the first wins, the second is refused.
-        let fresh = at_idp(&start_login(&reg).await).await;
-        assert_eq!(callback(&fresh).await.status(), StatusCode::FOUND);
-        let again = callback(&fresh).await;
+        let l = start_login(&reg).await;
+        let fresh = at_idp(&l.authorize).await;
+        assert_eq!(
+            callback(&fresh, Some(&l.bind)).await.status(),
+            StatusCode::FOUND
+        );
+        let again = callback(&fresh, Some(&l.bind)).await;
         assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(sessions(&reg).await.len(), 2);
 
         // A wrong PKCE verifier: login B's code delivered with login A's
         // state, so the registry sends A's verifier for B's code.
         let a = start_login(&reg).await;
-        let b_cb = at_idp(&start_login(&reg).await).await;
-        let state_a = query_of(&a)["state"].clone();
+        let b_cb = at_idp(&start_login(&reg).await.authorize).await;
+        let state_a = query_of(&a.authorize)["state"].clone();
         let code_b = query_of(&b_cb)["code"].clone();
         let before = idp.token_requests();
-        let r = callback(&format!(
-            "{}/oauth/callback?code={}&state={}",
-            reg.base, code_b, state_a
-        ))
+        let r = callback(
+            &format!(
+                "{}/oauth/callback?code={}&state={}",
+                reg.base, code_b, state_a
+            ),
+            Some(&a.bind),
+        )
         .await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -325,9 +389,17 @@ async fn crit1_sign_in_through_the_idp_creates_a_hashed_session_with_group_roles
 
         // A token from another issuer.
         idp.issue_as(Some("http://127.0.0.1:1/other-issuer"));
-        let r = callback(&at_idp(&start_login(&reg).await).await).await;
+        let r = flow(&reg).await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         idp.issue_as(None);
+
+        // An ID token carrying a nonce other than the one this sign-in
+        // sent (a replayed token): 401, no session.
+        idp.nonce_as(Some("a-nonce-from-another-sign-in"));
+        let r = flow(&reg).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert!(r.headers().get("set-cookie").is_none());
+        idp.nonce_as(None);
         assert_eq!(
             sessions(&reg).await.len(),
             2,
@@ -584,4 +656,240 @@ async fn a_local_user_is_linked_by_login() {
         .json();
     assert_eq!(user["idp"]["subject"], "sub-carla");
     reg.stop().await;
+}
+
+/// Login CSRF (AD-51): a callback is only finished by the browser that
+/// started its sign-in (the sign-in cookie holds the state). Refused
+/// callbacks take nothing, so the right browser still finishes.
+#[tokio::test]
+async fn a_sign_in_is_finished_only_by_the_browser_that_started_it() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        idp.sign_in_as(person("ana", &["registry-admins"]));
+        let victim = start_login(&reg).await;
+        let attacker = start_login(&reg).await;
+        let cb = at_idp(&attacker.authorize).await;
+        let before = idp.token_requests();
+        for bind in [None, Some(victim.bind.as_str()), Some("")] {
+            let r = callback(&cb, bind).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{b:?} {bind:?}");
+            assert_eq!(r.headers()["x-openseat-error"], "auth.unauthorized");
+            assert!(r.headers().get("set-cookie").is_none());
+        }
+        assert_eq!(idp.token_requests(), before, "nothing reached the IdP");
+        assert!(sessions(&reg).await.is_empty());
+        let r = callback(&cb, Some(&attacker.bind)).await;
+        assert_eq!(r.status(), StatusCode::FOUND, "{b:?}");
+        assert_eq!(sessions(&reg).await.len(), 1);
+        reg.stop().await;
+    }
+}
+
+/// First sign-in links a local user by verified email (AD-51), never by
+/// an unverified one, refuses when several local users share it, and
+/// refuses a subject that is another user's login.
+#[tokio::test]
+async fn a_local_user_is_linked_by_verified_email_only_when_unambiguous() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        let user = |login: &str, email: &str| {
+            reg.post("/api/v1/users", json!({ "login": login, "email": email }))
+        };
+        let dana = user("dana", "dana@corp.example").await.json();
+        user("eve", "eve@corp.example").await;
+        user("fay1", "fay@corp.example").await;
+        user("fay2", "fay@corp.example").await;
+        user("sub-gus", "gus@other.example").await;
+
+        // Verified email, another login: linked.
+        let seq = reg.last_seq().await;
+        idp.sign_in_as(IdpUser {
+            login: "dana-anderson".into(),
+            ..person("dana", &[])
+        });
+        let cookie = sign_in(&reg).await;
+        let (_, me) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        assert_eq!(me["principal"]["id"], dana["id"], "{b:?}");
+        let events = reg.events(seq).await;
+        assert_eq!(events[0]["type"], "user.linked");
+        assert_eq!(events[0]["payload"]["matched_on"], "email");
+
+        // The same email, unverified: a new user, never eve.
+        idp.sign_in_as(IdpUser {
+            login: "eve-idp".into(),
+            email_verified: false,
+            ..person("eve", &[])
+        });
+        let cookie = sign_in(&reg).await;
+        let (_, me) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        let created = reg
+            .admin_get(&format!(
+                "/api/v1/users/{}",
+                me["principal"]["id"].as_str().unwrap()
+            ))
+            .await
+            .json();
+        assert_eq!(created["login"], "eve-idp", "{b:?}");
+        assert_eq!(
+            created["email"],
+            Value::Null,
+            "an unverified email is not kept"
+        );
+
+        // Two local users share the verified email: refused.
+        let n = sessions(&reg).await.len();
+        idp.sign_in_as(IdpUser {
+            login: "fay-idp".into(),
+            ..person("fay", &[])
+        });
+        assert_eq!(flow(&reg).await.status(), StatusCode::UNAUTHORIZED, "{b:?}");
+        // No login claim: the subject would be the login, and it is taken.
+        idp.sign_in_as(IdpUser {
+            login: String::new(),
+            sub: "sub-gus".into(),
+            ..person("gus", &[])
+        });
+        assert_eq!(flow(&reg).await.status(), StatusCode::UNAUTHORIZED, "{b:?}");
+        assert_eq!(sessions(&reg).await.len(), n, "no session from a refusal");
+        let logins: Vec<String> = reg.admin_get("/api/v1/users?limit=100").await.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["login"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!logins.iter().any(|l| l == "fay-idp"), "{logins:?}");
+        reg.stop().await;
+    }
+}
+
+/// With `create_users = false` a person with no local user is refused
+/// and nothing is created; a local user still links.
+#[tokio::test]
+async fn without_create_users_only_local_users_sign_in() {
+    let (reg, idp) = setup_with(Backend::Sqlite, "create_users = false", None).await;
+    reg.post("/api/v1/users", json!({ "login": "ivy" })).await;
+    let seq = reg.last_seq().await;
+    idp.sign_in_as(person("hal", &["registry-admins"]));
+    let r = flow(&reg).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(sessions(&reg).await.is_empty());
+    assert!(reg.events(seq).await.is_empty(), "nothing written");
+    idp.sign_in_as(person("ivy", &[]));
+    sign_in(&reg).await;
+    assert_eq!(reg.events(seq).await[0]["type"], "user.linked");
+    reg.stop().await;
+}
+
+/// A sign-in left at the IdP past `login_ttl` is refused before the code
+/// is exchanged; a session past `session_ttl` is the 401, never
+/// anonymous.
+#[tokio::test]
+async fn sign_ins_and_sessions_expire() {
+    for b in common::backends() {
+        let clock = std::sync::Arc::new(registry_types::time::OffsetClock::at(
+            registry_types::time::now_ms(),
+        ));
+        let (reg, idp) = setup_with(b, "", Some(clock.clone())).await;
+        idp.sign_in_as(person("ana", &["registry-admins"]));
+        let cookie = sign_in(&reg).await;
+        let (s, _) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        assert_eq!(s, StatusCode::OK);
+
+        let l = start_login(&reg).await;
+        let cb = at_idp(&l.authorize).await;
+        clock.set(registry_types::time::now_ms() + 11 * 60_000);
+        let before = idp.token_requests();
+        let r = callback(&cb, Some(&l.bind)).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{b:?}");
+        assert_eq!(idp.token_requests(), before, "refused before the exchange");
+
+        // Eleven minutes on, the session still works; past 12 h it ends.
+        let (s, _) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        assert_eq!(s, StatusCode::OK);
+        clock.set(registry_types::time::now_ms() + 12 * 3_600_000 + 1_000);
+        for path in ["/api/v1/users/me", "/api/v1/orgs"] {
+            let (s, _) = session_get(&reg, &cookie, path).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{b:?} {path}");
+        }
+        reg.stop().await;
+    }
+}
+
+/// `Authorization` wins over the session cookie (AD-46, AD-51): the
+/// request acts as the token, and only then does the Origin check stand
+/// aside; a refused token is the 401 even beside a live session.
+#[tokio::test]
+async fn authorization_wins_over_the_session_cookie() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        idp.sign_in_as(person("ana", &["registry-admins"]));
+        let cookie = sign_in(&reg).await;
+        let both = |rb: reqwest::RequestBuilder, token: &str| {
+            rb.header("cookie", format!("__Host-osr_session={cookie}"))
+                .bearer_auth(token)
+        };
+        let r = both(
+            reg.http.get(format!("{}/api/v1/users/me", reg.base)),
+            &reg.token,
+        )
+        .send()
+        .await
+        .unwrap();
+        let me: Value = r.json().await.unwrap();
+        assert_eq!(me["principal"]["kind"], "bootstrap_admin", "{b:?}");
+        assert_eq!(me["session"], Value::Null);
+        // No Origin: allowed only because the token is the credential;
+        // the repository is the token's doing (beta is beyond ana).
+        let r = both(
+            reg.http
+                .post(format!("{}/api/v1/orgs/beta/repos", reg.base))
+                .json(&repo("by-token")),
+            &reg.token,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "{b:?}");
+        let made = reg
+            .events(0)
+            .await
+            .into_iter()
+            .rfind(|e| e["type"] == "repository.created")
+            .unwrap();
+        assert_eq!(made["principal"]["kind"], "bootstrap_admin");
+        // A refused token beside a live session: the 401.
+        let r = both(
+            reg.http.get(format!("{}/api/v1/users/me", reg.base)),
+            &format!("osr_{}", "A".repeat(43)),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{b:?}");
+        reg.stop().await;
+    }
+}
+
+/// An empty client secret file is refused at startup, naming its key.
+#[tokio::test]
+async fn an_empty_client_secret_is_refused_at_startup() {
+    let idp = Idp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{}\n{}",
+        common::config_text(Backend::Sqlite, dir.path()).await,
+        idp.config(dir.path())
+    );
+    std::fs::write(dir.path().join("oidc-client-secret"), " \n").unwrap();
+    let c = registry_server::config::parse(&text).unwrap();
+    let e = registry_server::start_with_clock(
+        c,
+        registry_server::app::type_registry(),
+        std::sync::Arc::new(registry_types::time::SystemClock),
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert_eq!(e.code.as_str(), "config.invalid");
+    assert_eq!(e.detail.unwrap()["key"], "auth.oidc.client_secret_file");
 }

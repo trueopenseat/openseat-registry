@@ -26,8 +26,10 @@ pub const CLIENT_SECRET: &str = "test-client-secret";
 #[derive(Clone, Debug)]
 pub struct IdpUser {
     pub sub: String,
+    /// `preferred_username`; empty sends none.
     pub login: String,
     pub email: String,
+    pub email_verified: bool,
     pub groups: Vec<String>,
 }
 
@@ -45,6 +47,8 @@ struct Inner {
     codes: HashMap<String, Grant>,
     /// Signs ID tokens with this `iss` instead of the issuer's own.
     iss_override: Option<String>,
+    /// Signs ID tokens with this `nonce` instead of the request's.
+    nonce_override: Option<String>,
     /// Token requests seen.
     token_requests: usize,
 }
@@ -123,6 +127,7 @@ impl Idp {
                 user: None,
                 codes: HashMap::new(),
                 iss_override: None,
+                nonce_override: None,
                 token_requests: 0,
             })),
             issuer,
@@ -154,6 +159,10 @@ impl Idp {
         self.inner.lock().unwrap().iss_override = iss.map(str::to_owned);
     }
 
+    pub fn nonce_as(&self, nonce: Option<&str>) {
+        self.inner.lock().unwrap().nonce_override = nonce.map(str::to_owned);
+    }
+
     pub fn token_requests(&self) -> usize {
         self.inner.lock().unwrap().token_requests
     }
@@ -161,6 +170,11 @@ impl Idp {
     /// The `[auth.oidc]` table of a registry using this IdP, its secret
     /// written under `dir`.
     pub fn config(&self, dir: &std::path::Path) -> String {
+        self.config_with(dir, "")
+    }
+
+    /// As [`Idp::config`], with `extra` keys in `[auth.oidc]`.
+    pub fn config_with(&self, dir: &std::path::Path, extra: &str) -> String {
         let secret = dir.join("oidc-client-secret");
         std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).unwrap();
         format!(
@@ -169,6 +183,7 @@ impl Idp {
 issuer = "{}"
 client_id = "{CLIENT_ID}"
 client_secret_file = "{}"
+{extra}
 [[auth.oidc.roles]]
 group = "registry-admins"
 role = "admin"
@@ -288,18 +303,20 @@ async fn token(State(idp): State<Idp>, headers: HeaderMap, body: Bytes) -> Respo
         .unwrap()
         .as_secs();
     let u = &grant.user;
-    let claims: Value = json!({
+    let mut claims: Value = json!({
         "iss": inner.iss_override.clone().unwrap_or_else(|| inner.issuer.clone()),
         "sub": u.sub,
         "aud": CLIENT_ID,
         "iat": now,
         "exp": now + 300,
-        "nonce": grant.nonce,
-        "preferred_username": u.login,
+        "nonce": inner.nonce_override.clone().unwrap_or_else(|| grant.nonce.clone()),
         "email": u.email,
-        "email_verified": true,
+        "email_verified": u.email_verified,
         "groups": u.groups,
     });
+    if !u.login.is_empty() {
+        claims["preferred_username"] = json!(u.login);
+    }
     let input = format!(
         "{}.{}",
         b64(json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" })
