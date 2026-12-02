@@ -21,6 +21,7 @@ test-fixtures = ["dep:registry-testkit"]
 openseat-error.workspace = true
 openseat-telemetry.workspace = true
 openseat-token.workspace = true
+openseat-oidc.workspace = true
 registry-auth.workspace = true
 registry-types.workspace = true
 registry-store.workspace = true
@@ -49,6 +50,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+ring.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true

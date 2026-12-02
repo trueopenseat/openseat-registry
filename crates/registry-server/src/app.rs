@@ -60,6 +60,12 @@ pub struct AppState {
     pub lease: Arc<crate::lease::LeaseBackend>,
     /// The credential resolver (E02 AD-46).
     pub auth: registry_auth::Authn<SqlStore>,
+    /// Console sign-in (AD-51), when `[auth.oidc]` is configured.
+    pub signin: Option<registry_auth::signin::SignIn<SqlStore>>,
+    /// The download log writer (AD-53).
+    pub downloads: registry_auth::download_log::DownloadLog,
+    /// `download_log.trust_forwarded`, parsed.
+    pub trusted_proxies: Vec<crate::config::Cidr>,
 }
 
 impl AppState {
@@ -267,6 +273,58 @@ pub fn blob_url_signer(config: &Config) -> Result<Signer, Error> {
     Signer::new(keys)
 }
 
+/// The console sign-in service of `[auth.oidc]` (its client secret read
+/// from its file now).
+fn oidc_signin(
+    o: &crate::config::OidcCfg,
+    store: &SqlStore,
+    public_url: &str,
+) -> Result<registry_auth::signin::SignIn<SqlStore>, Error> {
+    let secret = std::fs::read_to_string(&o.client_secret_file)
+        .map(|s| s.trim().to_owned())
+        .map_err(|e| {
+            Error::new(
+                RegistryCode::ConfigInvalid,
+                format!(
+                    "cannot read auth.oidc.client_secret_file {}: {e}",
+                    o.client_secret_file.display()
+                ),
+            )
+            .with_detail(serde_json::json!({ "key": "auth.oidc.client_secret_file", "problem": e.to_string() }))
+        })?;
+    let ms = |d: crate::config::Dur| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX);
+    let roles = o
+        .roles
+        .iter()
+        .filter_map(|r| {
+            Some(registry_auth::signin::GroupRole {
+                group: r.group.clone(),
+                role: registry_auth::Role::parse(&r.role)?,
+                resource: registry_auth::Resource::parse(&r.resource)?,
+            })
+        })
+        .collect();
+    Ok(registry_auth::signin::SignIn::new(
+        store.clone(),
+        registry_auth::signin::OidcSettings {
+            issuer: o.issuer.clone(),
+            client_id: o.client_id.clone(),
+            client_secret: secret,
+            redirect_uri: format!("{}/oauth/callback", public_url.trim_end_matches('/')),
+            scopes: o.scopes.clone(),
+            login_claim: o.login_claim.clone(),
+            group_claim: o.group_claim.clone(),
+            create_users: o.create_users,
+            session_ttl: ms(o.session_ttl),
+            login_ttl: ms(o.login_ttl),
+            roles,
+            algorithms: vec!["RS256".to_owned(), "ES256".to_owned()],
+        },
+        Arc::new(openseat_oidc::UreqFetch::default()),
+        Metrics::global(),
+    ))
+}
+
 /// Starts the registry with `config` (already checked).
 pub async fn start(config: Config) -> Result<Running, Error> {
     start_with_types(config, type_registry()).await
@@ -416,6 +474,29 @@ pub async fn start_with_clock(
         url_margin: config.blob_urls.margin.0,
     });
     let instance = instance_name(&config);
+    let (stop, stop_rx) = watch::channel(false);
+    let mut tasks = Vec::new();
+    let signin = match &config.auth.oidc {
+        None => None,
+        Some(o) => Some(oidc_signin(o, &store, &public_url)?),
+    };
+    let (downloads, writers) = registry_auth::download_log::DownloadLog::start(
+        store.clone(),
+        registry_auth::download_log::WriterConfig {
+            window: config.download_log.commit_window.0,
+            max_batch: usize::try_from(config.download_log.max_batch).unwrap_or(512),
+            flush_every: Duration::from_secs(1),
+        },
+        Metrics::global(),
+        stop_rx.clone(),
+    );
+    tasks.extend(writers);
+    let trusted_proxies = config
+        .download_log
+        .trust_forwarded
+        .iter()
+        .filter_map(|c| crate::config::Cidr::parse(c))
+        .collect();
     let state = Arc::new(AppState {
         config: config.clone(),
         store: store.clone(),
@@ -428,12 +509,12 @@ pub async fn start_with_clock(
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
         auth,
+        signin,
+        downloads,
+        trusted_proxies,
         token_file: token_file.clone(),
         lease,
     });
-
-    let (stop, stop_rx) = watch::channel(false);
-    let mut tasks = Vec::new();
 
     // Without the serve role the listener answers the health probes only.
     let router = if state.has_role(Role::Serve) {
@@ -443,11 +524,14 @@ pub async fn start_with_clock(
     };
     let mut http_stop = stop_rx.clone();
     tasks.push(tokio::spawn(async move {
-        let served = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = http_stop.wait_for(|s| *s).await;
-            })
-            .await;
+        let served = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = http_stop.wait_for(|s| *s).await;
+        })
+        .await;
         if let Err(e) = served {
             tracing::error!(error = %e, "the HTTP server stopped");
         }

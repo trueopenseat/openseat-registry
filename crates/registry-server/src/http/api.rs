@@ -54,6 +54,7 @@ pub fn router() -> Router<State> {
         .route("/jobs/{id}/result", post(super::jobs::result))
         .route("/meta", get(meta))
         .merge(super::identity::router())
+        .merge(super::audit::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -992,6 +993,28 @@ async fn transition(
     ))
 }
 
+/// An event as the API shows it (events.yaml envelope).
+pub(super) fn event_json(e: &registry_store::Event) -> Value {
+    json!({
+        "seq": e.seq,
+        "id": e.id.to_string(),
+        "type": e.event_type,
+        "at": rfc3339(e.at),
+        "principal": {
+            "kind": e.principal.kind.as_str(),
+            "id": e.principal.id,
+            "token_id": e.principal.token_id,
+        },
+        "org_id": e.org_id.map(|i| i.to_string()),
+        "repo_id": e.repo_id.map(|i| i.to_string()),
+        "subject": { "kind": e.subject_kind, "id": e.subject_id },
+        "digest": e.digest.map(|d| d.to_string()),
+        "package": e.package,
+        "reason": e.reason,
+        "payload": e.payload,
+    })
+}
+
 async fn list_events(
     St(state): St<State>,
     headers: HeaderMap,
@@ -1016,29 +1039,7 @@ async fn list_events(
         .events_after(after, lim, repo, q.get("type").map(String::as_str))
         .await?;
     let last_seq = events.last().map_or(after, |e| e.seq);
-    let items: Vec<Value> = events
-        .into_iter()
-        .map(|e| {
-            json!({
-                "seq": e.seq,
-                "id": e.id.to_string(),
-                "type": e.event_type,
-                "at": rfc3339(e.at),
-                "principal": {
-                    "kind": e.principal.kind.as_str(),
-                    "id": e.principal.id,
-                    "token_id": e.principal.token_id,
-                },
-                "org_id": e.org_id.map(|i| i.to_string()),
-                "repo_id": e.repo_id.map(|i| i.to_string()),
-                "subject": { "kind": e.subject_kind, "id": e.subject_id },
-                "digest": e.digest.map(|d| d.to_string()),
-                "package": e.package,
-                "reason": e.reason,
-                "payload": e.payload,
-            })
-        })
-        .collect();
+    let items: Vec<Value> = events.iter().map(event_json).collect();
     Ok(json_response(
         StatusCode::OK,
         json!({ "items": items, "last_seq": last_seq }),

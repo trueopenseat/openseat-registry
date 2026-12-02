@@ -1411,6 +1411,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "openseat-oidc"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "ring",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
 name = "openseat-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -1726,6 +1739,7 @@ name = "registry-auth"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "openseat-oidc",
  "openseat-telemetry",
  "openseat-token",
  "registry-store",
@@ -1836,6 +1850,7 @@ dependencies = [
  "hex",
  "http",
  "openseat-error",
+ "openseat-oidc",
  "openseat-telemetry",
  "openseat-token",
  "opentelemetry",
@@ -1851,6 +1866,7 @@ dependencies = [
  "registry-types",
  "registry-worker-kit",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_path_to_error",

@@ -129,7 +129,16 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let head = req.method() == HttpMethod::HEAD;
     let out = match matched.kind.clone() {
         RouteKind::IndexDoc { .. } => index(&state, &r, &view, &matched, req.headers(), head).await,
-        RouteKind::Blob => download(&state, &r, &view, &matched, req.headers(), head).await,
+        RouteKind::Blob => {
+            let who = Downloader {
+                caller: &c,
+                org: &o,
+                path: &rest,
+                date: date.as_deref(),
+                source_ip: source_ip(&state, &req),
+            };
+            download(&state, &r, &view, &matched, req.headers(), head, &who).await
+        }
         RouteKind::Upload => upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await,
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
@@ -242,6 +251,110 @@ pub(super) fn range(headers: &HeaderMap) -> Option<ByteRange> {
     Some(ByteRange { start, end })
 }
 
+/// Who downloads what, for the download log (AD-53).
+struct Downloader<'a> {
+    caller: &'a Caller,
+    org: &'a Organisation,
+    /// The path inside the repository.
+    path: &'a str,
+    /// The dated view (`YYYY-MM-DD`) of an `@date` path.
+    date: Option<&'a str>,
+    source_ip: String,
+}
+
+/// The TCP peer, or the first `X-Forwarded-For` hop when the peer is a
+/// trusted proxy (`download_log.trust_forwarded`).
+fn source_ip(state: &State, req: &Request) -> String {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let Some(peer) = peer else {
+        return "unknown".to_owned();
+    };
+    if state.trusted_proxies.iter().any(|c| c.contains(peer))
+        && let Some(first) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return first.to_string();
+    }
+    peer.to_canonical().to_string()
+}
+
+/// `User-Agent`, cut to `download_log.client_max` bytes on a character
+/// boundary.
+fn client(state: &State, headers: &HeaderMap) -> String {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .unwrap_or_default();
+    let max = usize::try_from(state.config.download_log.client_max.0).unwrap_or(usize::MAX);
+    if ua.len() <= max {
+        return ua;
+    }
+    let mut end = max;
+    while !ua.is_char_boundary(end) {
+        end -= 1;
+    }
+    ua[..end].to_owned()
+}
+
+/// The download log before the first byte (AD-53): an authenticated
+/// caller, a private repository, or `download_log.anonymous = "full"`
+/// waits for its row's commit (a failure refuses the download: nothing
+/// is sent); an anonymous download of a public repository is counted.
+async fn log_download(
+    state: &State,
+    r: &Repository,
+    who: &Downloader<'_>,
+    headers: &HeaderMap,
+    (served, digest, decision): (
+        registry_types::id::RepoId,
+        Option<Digest>,
+        Option<registry_types::id::DecisionId>,
+    ),
+) -> Result<(), Error> {
+    let now = state.clock.now();
+    let full = state.config.download_log.anonymous == crate::config::AnonymousLog::Full;
+    if who.caller.is_anonymous() && r.visibility == Visibility::Public && !full {
+        if let Some(d) = digest {
+            state
+                .downloads
+                .count(registry_types::time::utc_date(now), r.id, d, decision);
+        }
+        return Ok(());
+    }
+    state
+        .downloads
+        .commit(registry_store::DownloadRow {
+            id: registry_types::id::RowId::new(),
+            at: now,
+            principal: who.caller.principal.clone(),
+            org_id: who.org.id,
+            repo_id: r.id,
+            served_repo_id: served,
+            view: who.date.map(str::to_owned),
+            digest,
+            path: who.path.to_owned(),
+            decision_id: decision,
+            client: client(state, headers),
+            source_ip: who.source_ip.clone(),
+            ranged: headers.contains_key(header::RANGE),
+        })
+        .await?;
+    // The high-risk check of story 2.2: a process killed between the
+    // commit and the first body byte leaves the row and sends nothing.
+    #[cfg(feature = "test-fixtures")]
+    if std::env::var_os("OPENSEAT_TEST_ABORT_AFTER_DOWNLOAD_LOG").is_some() {
+        std::process::abort();
+    }
+    Ok(())
+}
+
 async fn download(
     state: &State,
     r: &Repository,
@@ -249,6 +362,7 @@ async fn download(
     m: &Matched,
     headers: &HeaderMap,
     head: bool,
+    who: &Downloader<'_>,
 ) -> Result<Response, Error> {
     let served = state
         .repos
@@ -262,6 +376,19 @@ async fn download(
             head,
         )
         .await?;
+    // HEAD sends no bytes and is not logged.
+    if !head {
+        let key = match &served {
+            Served::Blob(dl) => (
+                dl.file.membership.repo_id,
+                Some(dl.file.digest),
+                Some(dl.file.membership.decision_id),
+            ),
+            // serve_then_scan bytes: no decision yet, and no digest known.
+            Served::Upstream { .. } => (r.id, None, None),
+        };
+        log_download(state, r, who, headers, key).await?;
+    }
     let dl = match served {
         Served::Blob(dl) => *dl,
         Served::Upstream { body, length } => {

@@ -1,0 +1,587 @@
+//! Story 2.2 crit 1–3 (E02 R4; AD-49, AD-50, AD-51): staff sign in
+//! through the organisation's OIDC IdP — here a local test issuer with
+//! its own JWKS (`common::idp`), never a real IdP — get roles from their
+//! groups, and manage their own tokens within their rights. On SQLite and
+//! (with `REGISTRY_TEST_POSTGRES_URL`) Postgres.
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use common::idp::{Idp, IdpUser, query_of};
+use common::{Backend, Reg};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+fn browser() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn location(r: &reqwest::Response) -> String {
+    r.headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_else(|| panic!("no Location on {}", r.status()))
+        .to_owned()
+}
+
+/// `/oauth/login` → the IdP's authorization URL.
+async fn start_login(reg: &Reg) -> String {
+    let r = browser()
+        .get(format!("{}/oauth/login?return_to=/ui/repos", reg.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let to = location(&r);
+    let q = query_of(&to);
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["code_challenge"].len(), 43);
+    assert!(q["scope"].split(' ').any(|s| s == "openid"));
+    to
+}
+
+/// The IdP signs the current user in → the registry callback URL.
+async fn at_idp(authorize: &str) -> String {
+    let r = browser().get(authorize).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FOUND, "{}", r.text().await.unwrap());
+    location(&r)
+}
+
+async fn callback(url: &str) -> reqwest::Response {
+    browser().get(url).send().await.unwrap()
+}
+
+/// The whole flow; the session cookie's value.
+async fn sign_in(reg: &Reg) -> String {
+    let r = callback(&at_idp(&start_login(reg).await).await).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(location(&r), "/ui/repos");
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_owned();
+    for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"] {
+        assert!(cookie.contains(attr), "{cookie}");
+    }
+    cookie
+        .strip_prefix("__Host-osr_session=")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// A request signed in with the session cookie (and this registry's
+/// Origin unless `origin` says otherwise).
+fn with_session(
+    reg: &Reg,
+    rb: reqwest::RequestBuilder,
+    cookie: &str,
+    origin: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let rb = rb.header("cookie", format!("__Host-osr_session={cookie}"));
+    match origin {
+        Some("") => rb,
+        Some(o) => rb.header("origin", o),
+        None => rb.header("origin", reg.base.as_str()),
+    }
+}
+
+async fn session_post(reg: &Reg, cookie: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let r = with_session(
+        reg,
+        reg.http.post(format!("{}{path}", reg.base)).json(&body),
+        cookie,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    let s = r.status();
+    (s, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn session_get(reg: &Reg, cookie: &str, path: &str) -> (StatusCode, Value) {
+    let r = with_session(
+        reg,
+        reg.http.get(format!("{}{path}", reg.base)),
+        cookie,
+        Some(""),
+    )
+    .send()
+    .await
+    .unwrap();
+    let s = r.status();
+    (s, r.json().await.unwrap_or(Value::Null))
+}
+
+fn repo(name: &str) -> Value {
+    json!({ "name": name, "kind": "hosted", "repo_type": "stub", "visibility": "private" })
+}
+
+async fn bearer_post(reg: &Reg, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let r = reg
+        .http
+        .post(format!("{}{path}", reg.base))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let s = r.status();
+    (s, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn sessions(reg: &Reg) -> Vec<std::collections::BTreeMap<String, Option<String>>> {
+    common::text_rows(reg, "sessions", &["id", "hash", "user_id", "idp_issuer"]).await
+}
+
+/// A registry signing in through a fresh test IdP, with orgs `acme`
+/// (repository `internal`, private) and `beta`.
+async fn setup(b: Backend) -> (Reg, Idp) {
+    let idp = Idp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{}\n{}",
+        common::config_text(b, dir.path()).await,
+        idp.config(dir.path())
+    );
+    let reg = common::start_text(b, dir, &text).await;
+    for o in ["acme", "beta"] {
+        assert_eq!(
+            reg.post("/api/v1/orgs", json!({ "name": o })).await.status,
+            StatusCode::CREATED
+        );
+    }
+    assert_eq!(
+        reg.post("/api/v1/orgs/acme/repos", repo("internal"))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    (reg, idp)
+}
+
+fn person(login: &str, groups: &[&str]) -> IdpUser {
+    IdpUser {
+        sub: format!("sub-{login}"),
+        login: login.to_owned(),
+        email: format!("{login}@corp.example"),
+        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+    }
+}
+
+fn types_since(events: &[Value]) -> Vec<(String, Value)> {
+    events
+        .iter()
+        .map(|e| (e["type"].as_str().unwrap().to_owned(), e["payload"].clone()))
+        .collect()
+}
+
+/// Crit 1: sign-in with PKCE, a hashed session, group → admin on `acme`;
+/// a wrong state, a wrong verifier or another issuer → 401 and no
+/// session; the Origin check; sign-out.
+#[tokio::test]
+async fn crit1_sign_in_through_the_idp_creates_a_hashed_session_with_group_roles() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        let seq = reg.last_seq().await;
+        idp.sign_in_as(person("ana", &["registry-admins", "unmapped"]));
+        let cookie = sign_in(&reg).await;
+
+        // Stored only as SHA-256.
+        let rows = sessions(&reg).await;
+        assert_eq!(rows.len(), 1, "{b:?}");
+        assert_eq!(
+            rows[0]["hash"].as_deref(),
+            Some(common::sha256_hex(cookie.as_bytes()).as_str())
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.values().all(|v| v.as_deref() != Some(cookie.as_str())))
+        );
+        assert_eq!(rows[0]["idp_issuer"].as_deref(), Some(idp.issuer.as_str()));
+        let user_id = rows[0]["user_id"].clone().unwrap();
+
+        // The user's calls act as admin on acme.
+        let (s, me) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        assert_eq!(s, StatusCode::OK, "{me}");
+        assert_eq!(me["principal"]["kind"], "user");
+        assert_eq!(me["principal"]["id"], user_id.as_str());
+        assert_eq!(me["principal"]["token_id"], Value::Null);
+        assert_eq!(me["session"]["id"], rows[0]["id"].clone().unwrap().as_str());
+        assert_eq!(
+            me["rights"],
+            json!([{ "action": "admin", "resource": "acme/*" }])
+        );
+        let (s, body) = session_post(
+            &reg,
+            &cookie,
+            "/api/v1/orgs/acme/repos",
+            repo("made-by-ana"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let (s, body) = session_post(&reg, &cookie, "/api/v1/orgs/beta/repos", repo("nope")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "auth.forbidden");
+
+        // Events: user.created (oidc), role.granted (idp), session.created,
+        // then the repository the session made, with the user as principal.
+        let events = reg.events(seq).await;
+        let types = types_since(&events);
+        assert_eq!(types[0].0, "user.created");
+        assert_eq!(types[0].1["source"], "oidc");
+        assert_eq!(types[1].0, "role.granted");
+        assert_eq!(types[1].1["source"], "idp");
+        assert_eq!(types[1].1["resource"], "acme/*");
+        assert_eq!(types[2].0, "session.created");
+        assert_eq!(types[2].1["groups"], json!(["registry-admins"]));
+        assert_eq!(events[2]["subject"]["kind"], "session");
+        let made = events
+            .iter()
+            .find(|e| e["type"] == "repository.created")
+            .unwrap();
+        assert_eq!(made["principal"]["kind"], "user");
+        assert_eq!(made["principal"]["id"], user_id.as_str());
+        assert_eq!(made["principal"]["token_id"], Value::Null);
+
+        // CSRF: a cookie mutation without this registry's Origin.
+        for origin in ["", "https://evil.example"] {
+            let r = with_session(
+                &reg,
+                reg.http
+                    .post(format!("{}/api/v1/orgs/acme/repos", reg.base))
+                    .json(&repo("csrf")),
+                &cookie,
+                Some(origin),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{origin:?}");
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["code"], "auth.forbidden");
+            assert_eq!(body["detail"]["reason"], "origin");
+        }
+        assert_eq!(
+            reg.admin_get("/api/v1/orgs/acme/repos/csrf").await.status,
+            StatusCode::NOT_FOUND
+        );
+        // A session is never a Bearer token.
+        let r = reg
+            .http
+            .get(format!("{}/api/v1/users/me", reg.base))
+            .bearer_auth(&cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // An unknown session cookie is the 401, never anonymous.
+        let (s, _) = session_get(&reg, &"x".repeat(43), "/api/v1/orgs").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // A wrong state: 401, no session.
+        let cb = at_idp(&start_login(&reg).await).await;
+        let q = query_of(&cb);
+        let forged = format!(
+            "{}/oauth/callback?code={}&state=forged-state",
+            reg.base, q["code"]
+        );
+        let r = callback(&forged).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers()["x-openseat-error"], "auth.unauthorized");
+        assert!(r.headers().get("set-cookie").is_none());
+        // The same state twice: the first wins, the second is refused.
+        let fresh = at_idp(&start_login(&reg).await).await;
+        assert_eq!(callback(&fresh).await.status(), StatusCode::FOUND);
+        let again = callback(&fresh).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(sessions(&reg).await.len(), 2);
+
+        // A wrong PKCE verifier: login B's code delivered with login A's
+        // state, so the registry sends A's verifier for B's code.
+        let a = start_login(&reg).await;
+        let b_cb = at_idp(&start_login(&reg).await).await;
+        let state_a = query_of(&a)["state"].clone();
+        let code_b = query_of(&b_cb)["code"].clone();
+        let before = idp.token_requests();
+        let r = callback(&format!(
+            "{}/oauth/callback?code={}&state={}",
+            reg.base, code_b, state_a
+        ))
+        .await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            idp.token_requests(),
+            before + 1,
+            "the IdP refused the verifier"
+        );
+        assert_eq!(sessions(&reg).await.len(), 2);
+
+        // A token from another issuer.
+        idp.issue_as(Some("http://127.0.0.1:1/other-issuer"));
+        let r = callback(&at_idp(&start_login(&reg).await).await).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        idp.issue_as(None);
+        assert_eq!(
+            sessions(&reg).await.len(),
+            2,
+            "{b:?}: no session from a refused sign-in"
+        );
+
+        // Sign-out ends the session.
+        let r = with_session(
+            &reg,
+            reg.http.post(format!("{}/oauth/logout", reg.base)),
+            &cookie,
+            None,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert!(
+            r.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        let (s, _) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(
+            reg.events(seq)
+                .await
+                .iter()
+                .any(|e| e["type"] == "session.ended" && e["payload"]["cause"] == "logout")
+        );
+        reg.stop().await;
+    }
+}
+
+/// Without `[auth.oidc]` the sign-in routes do not exist.
+#[tokio::test]
+async fn without_oidc_the_sign_in_routes_are_404() {
+    let reg = common::start(Backend::Sqlite).await;
+    for path in ["/oauth/login", "/oauth/callback?state=x&code=y"] {
+        let r = reg.get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(r.json()["code"], "request.not_found");
+    }
+    reg.stop().await;
+}
+
+/// Crit 2: when the IdP drops the group, the next sign-in removes the
+/// `idp` binding; the old session, the new one and a personal token
+/// lose `admin` on the next request. API bindings stay.
+#[tokio::test]
+async fn crit2_group_changes_follow_the_person() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        idp.sign_in_as(person("ana", &["registry-admins"]));
+        let first = sign_in(&reg).await;
+        let (s, t) = session_post(
+            &reg,
+            &first,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "laptop",
+                    "grants": [{ "action": "admin", "resource": "acme/*" }] }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        let token = t["token"].as_str().unwrap().to_owned();
+        assert_eq!(t["created_by"]["kind"], "user");
+        let (s, body) = bearer_post(&reg, &token, "/api/v1/orgs/acme/repos", repo("one")).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        // An admin binds a role through the API: sign-in never touches it.
+        let user_id = t["owner"]["id"].as_str().unwrap().to_owned();
+        let r = reg
+            .post(
+                &format!("/api/v1/users/{user_id}/roles"),
+                json!({ "role": "reader", "resource": "acme/internal" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+
+        let seq = reg.last_seq().await;
+        idp.set_groups(&[]);
+        let second = sign_in(&reg).await;
+        let revoked: Vec<Value> = reg
+            .events(seq)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "role.revoked")
+            .collect();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0]["payload"]["source"], "idp");
+        assert_eq!(revoked[0]["payload"]["resource"], "acme/*");
+        let bindings = reg
+            .admin_get(&format!("/api/v1/users/{user_id}/roles"))
+            .await
+            .json();
+        let kept: Vec<(&str, &str)> = bindings["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["role"].as_str().unwrap(), b["source"].as_str().unwrap()))
+            .collect();
+        assert_eq!(kept, [("reader", "api")]);
+
+        let (s, body) = bearer_post(&reg, &token, "/api/v1/orgs/acme/repos", repo("two")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b:?} token: {body}");
+        for cookie in [&first, &second] {
+            let (s, body) =
+                session_post(&reg, cookie, "/api/v1/orgs/acme/repos", repo("three")).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{b:?} session: {body}");
+        }
+        // The group comes back: so do the rights, on the same token.
+        idp.set_groups(&["registry-admins"]);
+        sign_in(&reg).await;
+        let (s, _) = bearer_post(&reg, &token, "/api/v1/orgs/acme/repos", repo("four")).await;
+        assert_eq!(s, StatusCode::CREATED);
+        reg.stop().await;
+    }
+}
+
+/// Crit 3: a signed-in reader issues a `read` token (shown once), is
+/// refused a `publish` token, and lists and revokes only their own.
+#[tokio::test]
+async fn crit3_people_manage_only_their_own_tokens_within_their_rights() {
+    for b in common::backends() {
+        let (reg, idp) = setup(b).await;
+        idp.sign_in_as(person("ana", &["registry-admins"]));
+        let ana = sign_in(&reg).await;
+        let (_, ana_token) = session_post(
+            &reg,
+            &ana,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "ana-ci",
+                    "grants": [{ "action": "read", "resource": "acme/internal" }] }),
+        )
+        .await;
+        idp.sign_in_as(person("bo", &["internal-readers"]));
+        let bo = sign_in(&reg).await;
+
+        let (s, t) = session_post(
+            &reg,
+            &bo,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "bo-read",
+                    "grants": [{ "action": "read", "resource": "acme/internal" }] }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        let value = t["token"].as_str().unwrap().to_owned();
+        let id = t["id"].as_str().unwrap().to_owned();
+        let (_, shown) = session_get(&reg, &bo, &format!("/api/v1/tokens/{id}")).await;
+        assert_eq!(shown["token"], Value::Null, "shown once");
+        assert_eq!(shown["hint"], format!("osr_…{}", &value[value.len() - 4..]));
+        let r = reg
+            .http
+            .get(format!("{}/acme/internal/simple/", reg.base))
+            .bearer_auth(&value)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let (s, refused) = session_post(
+            &reg,
+            &bo,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "bo-publish",
+                    "grants": [{ "action": "publish", "resource": "acme/internal" }] }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "auth.grant_exceeds_rights");
+
+        // Listing: only bo's own token.
+        let (s, list) = session_get(&reg, &bo, "/api/v1/tokens").await;
+        assert_eq!(s, StatusCode::OK);
+        let names: Vec<&str> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bo-read"]);
+        let ana_id = ana_token["id"].as_str().unwrap();
+        let (s, _) = session_get(&reg, &bo, &format!("/api/v1/tokens/{ana_id}")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = session_get(
+            &reg,
+            &bo,
+            &format!(
+                "/api/v1/tokens?owner={}",
+                ana_token["owner"]["id"].as_str().unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let del = |tid: String| {
+            with_session(
+                &reg,
+                reg.http.delete(format!("{}/api/v1/tokens/{tid}", reg.base)),
+                &bo,
+                None,
+            )
+            .send()
+        };
+        assert_eq!(
+            del(ana_id.to_owned()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            del(id.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let r = reg
+            .http
+            .get(format!("{}/acme/internal/simple/", reg.base))
+            .bearer_auth(&value)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // Ana's token is untouched.
+        let r = reg
+            .http
+            .get(format!("{}/acme/internal/simple/", reg.base))
+            .bearer_auth(ana_token["token"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        reg.stop().await;
+    }
+}
+
+/// First sign-in links a local user (story 2.1) by login instead of
+/// creating a second one (AD-51).
+#[tokio::test]
+async fn a_local_user_is_linked_by_login() {
+    let (reg, idp) = setup(Backend::Sqlite).await;
+    let local = reg
+        .post("/api/v1/users", json!({ "login": "carla" }))
+        .await
+        .json();
+    let seq = reg.last_seq().await;
+    idp.sign_in_as(person("carla", &[]));
+    let cookie = sign_in(&reg).await;
+    let (_, me) = session_get(&reg, &cookie, "/api/v1/users/me").await;
+    assert_eq!(me["principal"]["id"], local["id"]);
+    let events = reg.events(seq).await;
+    assert_eq!(events[0]["type"], "user.linked");
+    assert_eq!(events[0]["payload"]["matched_on"], "login");
+    let user = reg
+        .admin_get(&format!("/api/v1/users/{}", local["id"].as_str().unwrap()))
+        .await
+        .json();
+    assert_eq!(user["idp"]["subject"], "sub-carla");
+    reg.stop().await;
+}

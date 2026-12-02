@@ -1,7 +1,10 @@
 //! `users`, `role_bindings` and `tokens` (E02 AD-47..AD-50).
 
 use super::{SqlStore, get, json, map_error, parsed, write_outbox};
-use crate::model::{Outbox, RoleBinding, TokenFilter, TokenRow, User};
+use crate::model::{
+    OidcLogin, Outbox, RoleBinding, SessionRow, SignInUser, SignInWrite, TokenFilter, TokenRow,
+    User,
+};
 use crate::repo::{IdentityRepo, StoreError, StoreResult};
 use registry_types::id::RowId;
 use registry_types::{Millis, Principal};
@@ -28,6 +31,81 @@ fn user_from(r: &AnyRow) -> StoreResult<User> {
         idp_subject: get(r, "idp_subject")?,
         last_login_at: get(r, "last_login_at")?,
     })
+}
+
+const SESSION_COLS: &str = "id, hash, user_id, created_at, expires_at, ended_at, idp_issuer";
+const LOGIN_COLS: &str = "state_hash, created_at, expires_at, nonce_hash, code_verifier, return_to";
+
+fn session_from(r: &AnyRow) -> StoreResult<SessionRow> {
+    Ok(SessionRow {
+        id: parsed(r, "id")?,
+        hash: get(r, "hash")?,
+        user_id: parsed(r, "user_id")?,
+        created_at: get(r, "created_at")?,
+        expires_at: get(r, "expires_at")?,
+        ended_at: get(r, "ended_at")?,
+        idp_issuer: get(r, "idp_issuer")?,
+    })
+}
+
+fn login_from(r: &AnyRow) -> StoreResult<OidcLogin> {
+    Ok(OidcLogin {
+        state_hash: get(r, "state_hash")?,
+        created_at: get(r, "created_at")?,
+        expires_at: get(r, "expires_at")?,
+        nonce_hash: get(r, "nonce_hash")?,
+        code_verifier: get(r, "code_verifier")?,
+        return_to: get(r, "return_to")?,
+    })
+}
+
+async fn insert_user_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+    u: &User,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO users (id, created_at, updated_at, revision, login, display_name, email,
+            state, idp_issuer, idp_subject, last_login_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(u.id.to_string())
+    .bind(u.created_at)
+    .bind(u.updated_at)
+    .bind(u.revision)
+    .bind(u.login.clone())
+    .bind(u.display_name.clone())
+    .bind(u.email.clone())
+    .bind(u.state.clone())
+    .bind(u.idp_issuer.clone())
+    .bind(u.idp_subject.clone())
+    .bind(u.last_login_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+async fn insert_binding_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+    b: &RoleBinding,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO role_bindings (id, created_at, user_id, role, resource, source,
+            granted_by_kind, granted_by_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(b.id.to_string())
+    .bind(b.created_at)
+    .bind(b.user_id.to_string())
+    .bind(b.role.clone())
+    .bind(b.resource.clone())
+    .bind(b.source.clone())
+    .bind(b.granted_by_kind.clone())
+    .bind(b.granted_by_id.clone())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
 }
 
 fn binding_from(r: &AnyRow) -> StoreResult<RoleBinding> {
@@ -66,25 +144,7 @@ fn token_from(r: &AnyRow) -> StoreResult<TokenRow> {
 impl IdentityRepo for SqlStore {
     async fn insert_user(&self, u: &User, outbox: Outbox, now: Millis) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        sqlx::query(
-            "INSERT INTO users (id, created_at, updated_at, revision, login, display_name, email,
-                state, idp_issuer, idp_subject, last_login_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(u.id.to_string())
-        .bind(u.created_at)
-        .bind(u.updated_at)
-        .bind(u.revision)
-        .bind(u.login.clone())
-        .bind(u.display_name.clone())
-        .bind(u.email.clone())
-        .bind(u.state.clone())
-        .bind(u.idp_issuer.clone())
-        .bind(u.idp_subject.clone())
-        .bind(u.last_login_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        insert_user_tx(&mut tx, u).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())
@@ -153,22 +213,7 @@ impl IdentityRepo for SqlStore {
         if user.is_none() {
             return Err(StoreError::InUse);
         }
-        sqlx::query(
-            "INSERT INTO role_bindings (id, created_at, user_id, role, resource, source,
-                granted_by_kind, granted_by_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(b.id.to_string())
-        .bind(b.created_at)
-        .bind(b.user_id.to_string())
-        .bind(b.role.clone())
-        .bind(b.resource.clone())
-        .bind(b.source.clone())
-        .bind(b.granted_by_kind.clone())
-        .bind(b.granted_by_id.clone())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        insert_binding_tx(&mut tx, b).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())
@@ -320,6 +365,203 @@ impl IdentityRepo for SqlStore {
             } else {
                 Err(StoreError::NotFound)
             };
+        }
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
+    async fn user_by_idp(&self, issuer: &str, subject: &str) -> StoreResult<Option<User>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {USER_COLS} FROM users WHERE idp_issuer = $1 AND idp_subject = $2"
+        )))
+        .bind(issuer.to_owned())
+        .bind(subject.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(user_from).transpose()
+    }
+
+    async fn user_by_login(&self, login: &str) -> StoreResult<Option<User>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {USER_COLS} FROM users WHERE login = $1"
+        )))
+        .bind(login.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(user_from).transpose()
+    }
+
+    async fn users_by_email(&self, email: &str) -> StoreResult<Vec<User>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {USER_COLS} FROM users WHERE email = $1 ORDER BY created_at, id"
+        )))
+        .bind(email.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(user_from).collect()
+    }
+
+    async fn insert_oidc_login(&self, l: &OidcLogin) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO oidc_logins (state_hash, created_at, expires_at, nonce_hash,
+                code_verifier, return_to)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(l.state_hash.clone())
+        .bind(l.created_at)
+        .bind(l.expires_at)
+        .bind(l.nonce_hash.clone())
+        .bind(l.code_verifier.clone())
+        .bind(l.return_to.clone())
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn take_oidc_login(
+        &self,
+        state_hash: &str,
+        now: Millis,
+    ) -> StoreResult<Option<OidcLogin>> {
+        // One statement: two callbacks with the same state cannot both
+        // take it.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM oidc_logins WHERE state_hash = $1 RETURNING {LOGIN_COLS}"
+        )))
+        .bind(state_hash.to_owned())
+        .fetch_optional(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(row
+            .as_ref()
+            .map(login_from)
+            .transpose()?
+            .filter(|l| l.expires_at > now))
+    }
+
+    async fn sweep_sign_ins(&self, now: Millis, sessions_before: Millis) -> StoreResult<()> {
+        sqlx::query("DELETE FROM oidc_logins WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&self.writer)
+            .await
+            .map_err(map_error)?;
+        sqlx::query(
+            "DELETE FROM sessions WHERE expires_at < $1 OR (ended_at IS NOT NULL AND ended_at < $1)",
+        )
+        .bind(sessions_before)
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn sign_in(&self, w: &SignInWrite, outbox: Outbox, now: Millis) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let conflict = |e: StoreError| match e {
+            StoreError::NameTaken | StoreError::NotFound => StoreError::Conflict,
+            other => other,
+        };
+        match &w.user {
+            SignInUser::Create(u) => insert_user_tx(&mut tx, u).await.map_err(conflict)?,
+            SignInUser::Link {
+                id,
+                issuer,
+                subject,
+            } => {
+                let n = sqlx::query(
+                    "UPDATE users SET idp_issuer = $1, idp_subject = $2, last_login_at = $3,
+                        updated_at = $3, revision = revision + 1
+                     WHERE id = $4 AND idp_issuer IS NULL AND state = 'active'",
+                )
+                .bind(issuer.clone())
+                .bind(subject.clone())
+                .bind(now)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| conflict(map_error(e)))?
+                .rows_affected();
+                if n == 0 {
+                    return Err(StoreError::Conflict);
+                }
+            }
+            SignInUser::Existing(id) => {
+                let n = sqlx::query(
+                    "UPDATE users SET last_login_at = $1 WHERE id = $2 AND state = 'active'",
+                )
+                .bind(now)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?
+                .rows_affected();
+                if n == 0 {
+                    return Err(StoreError::Conflict);
+                }
+            }
+        }
+        for id in &w.remove {
+            let n = sqlx::query("DELETE FROM role_bindings WHERE id = $1 AND source = 'idp'")
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?
+                .rows_affected();
+            if n == 0 {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for b in &w.add {
+            insert_binding_tx(&mut tx, b).await.map_err(conflict)?;
+        }
+        let ses = &w.session;
+        sqlx::query(
+            "INSERT INTO sessions (id, hash, user_id, created_at, expires_at, ended_at, idp_issuer)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(ses.id.to_string())
+        .bind(ses.hash.clone())
+        .bind(ses.user_id.to_string())
+        .bind(ses.created_at)
+        .bind(ses.expires_at)
+        .bind(ses.ended_at)
+        .bind(ses.idp_issuer.clone())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn session_by_hash(&self, hash: &str) -> StoreResult<Option<SessionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE hash = $1"
+        )))
+        .bind(hash.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(session_from).transpose()
+    }
+
+    async fn end_session(&self, id: RowId, outbox: Outbox, now: Millis) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let n = sqlx::query("UPDATE sessions SET ended_at = $1 WHERE id = $2 AND ended_at IS NULL")
+            .bind(now)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?
+            .rows_affected();
+        if n == 0 {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(false);
         }
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;

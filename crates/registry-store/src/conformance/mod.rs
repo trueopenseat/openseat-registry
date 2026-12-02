@@ -9,6 +9,7 @@ pub mod concurrency;
 pub mod crud;
 pub mod identity;
 pub mod jobs;
+pub mod signin_logs;
 pub mod upstream;
 pub mod views;
 
@@ -49,6 +50,10 @@ where
     jobs::first_fetch_work_outranks_everything(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
+    signin_logs::sign_in_writes_user_bindings_and_session_together(&open().await).await;
+    signin_logs::pending_sign_ins_are_single_use_and_expire(&open().await).await;
+    signin_logs::download_rows_and_aggregates(&open().await).await;
+    signin_logs::audit_search_filters_the_event_log(&open().await).await;
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;
     upstream::seeds(&open().await).await;

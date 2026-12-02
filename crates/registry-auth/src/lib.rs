@@ -7,16 +7,24 @@
 //!   effective rights are the token's grants intersected with the owner's
 //!   current rights, tested per request and never materialised.
 //! * [`authn`]: the one credential resolver (Bearer, or Basic with the
-//!   token as password and any username). A malformed, unknown, expired or
-//!   revoked credential is a `401`, never anonymous access.
+//!   token as password and any username, or the console session cookie).
+//!   A malformed, unknown, expired or revoked credential is a `401`, never
+//!   anonymous access.
+//! * [`signin`]: console sign-in through the organisation's OIDC IdP
+//!   (authorization code + PKCE, hashed sessions, group-mapped roles).
+//! * [`download_log`]: the group-commit download log writer and the
+//!   anonymous download counts (AD-53).
 //!
 //! Nothing here reads HTTP types or caches rights: the server hands over
-//! the `Authorization` header's bytes and gets a [`Caller`].
+//! the `Authorization` header's bytes (or the session cookie's value) and
+//! gets a [`Caller`].
 
 pub mod authn;
 pub mod caller;
+pub mod download_log;
 pub mod grant;
 pub mod role;
+pub mod signin;
 
 pub use authn::Authn;
 pub use caller::{Caller, CallerKind, Rights, Target};

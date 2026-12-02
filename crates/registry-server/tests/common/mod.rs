@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod idp;
 pub mod replica;
 pub mod upstream;
 
@@ -613,4 +614,43 @@ impl Reg {
             self.get("/api/v1/snapshots").await.json()
         );
     }
+}
+
+/// A connection to the registry's own database (read-only on SQLite).
+pub async fn db(reg: &Reg) -> sqlx::AnyConnection {
+    use sqlx::Connection;
+    sqlx::any::install_default_drivers();
+    let url = match reg.backend {
+        Backend::Sqlite => format!(
+            "sqlite://{}?mode=ro",
+            reg.dir.path().join("data").join("registry.db").display()
+        ),
+        Backend::Postgres => std::fs::read_to_string(reg.dir.path().join("db-url")).unwrap(),
+    };
+    sqlx::AnyConnection::connect(&url).await.unwrap()
+}
+
+/// The text columns `cols` of every row of `table`, as stored.
+pub async fn text_rows(
+    reg: &Reg,
+    table: &str,
+    cols: &[&str],
+) -> Vec<std::collections::BTreeMap<String, Option<String>>> {
+    use sqlx::{Connection, Row};
+    let mut conn = db(reg).await;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM {table}",
+        cols.join(", ")
+    )))
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    rows.iter()
+        .map(|r| {
+            cols.iter()
+                .map(|c| ((*c).to_owned(), r.try_get::<Option<String>, _>(*c).unwrap()))
+                .collect()
+        })
+        .collect()
 }

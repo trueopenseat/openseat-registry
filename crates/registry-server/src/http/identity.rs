@@ -318,7 +318,7 @@ async fn me(St(state): St<State>, headers: HeaderMap) -> ApiResult {
         axum::Json(json!({
             "principal": { "kind": p.kind.as_str(), "id": p.id, "token_id": p.token_id },
             "rights": to_json(&rights),
-            "session": null,
+            "session": c.session_id().map(|id| json!({ "id": id })),
         })),
     )
         .into_response())

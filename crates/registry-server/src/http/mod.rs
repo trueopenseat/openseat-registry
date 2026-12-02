@@ -5,10 +5,12 @@
 //! `X-OpenSeat-Error` (ecosystem routes).
 
 mod api;
+mod audit;
 mod blobs;
 mod eco;
 mod identity;
 mod jobs;
+mod oauth;
 
 use crate::app::AppState;
 use axum::Router;
@@ -27,8 +29,71 @@ pub fn router(state: State) -> Router {
         .route("/readyz", get(readyz))
         .route("/-/blobs/sha256/{hex}", get(blobs::signed))
         .nest("/api/v1", api::router())
+        .merge(oauth::router())
         .fallback(eco::handle)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            session_origin,
+        ))
         .with_state(state)
+}
+
+/// The console session cookie (AD-51; tokens-federation.yaml `x-session`).
+pub const SESSION_COOKIE: &str = "__Host-osr_session";
+
+/// The session cookie's value, if the request carries one.
+pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value.trim())
+}
+
+/// The origin (`scheme://host[:port]`) of a URL.
+pub fn origin_of(url: &str) -> &str {
+    match url.find("://") {
+        Some(i) => {
+            let rest = &url[i + 3..];
+            let end = rest.find(['/', '?', '#']).map_or(url.len(), |j| i + 3 + j);
+            &url[..end]
+        }
+        None => url,
+    }
+}
+
+/// CSRF (AD-51): a mutating request authenticated by the session cookie
+/// (no `Authorization`) must carry an `Origin` equal to
+/// `server.public_url`'s origin, else `403 auth.forbidden {reason:
+/// origin}`; nothing runs.
+async fn session_origin(
+    axum::extract::State(state): axum::extract::State<State>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let safe = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let h = req.headers();
+    if !safe && !h.contains_key(header::AUTHORIZATION) && session_cookie(h).is_some() {
+        let want = origin_of(&state.public_url);
+        let sent = h.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        if sent != Some(want) {
+            return ApiError(
+                Error::new(
+                    RegistryCode::AuthForbidden,
+                    "a request signed in with a session needs this registry's Origin",
+                )
+                .with_detail(serde_json::json!({ "reason": "origin" })),
+            )
+            .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// The router of a process without the `serve` role: the health probes,
@@ -126,14 +191,18 @@ pub fn not_found(kind: &str) -> Error {
         .with_detail(serde_json::json!({ "kind": kind }))
 }
 
-/// The caller of a request (AD-46): anonymous without credentials, else
-/// the credential's caller; a malformed, unknown, expired or revoked one
-/// is the identical `401`.
+/// The caller of a request (AD-46, AD-51): anonymous without credentials,
+/// else the credential's caller (`Authorization`, or else the session
+/// cookie); a malformed, unknown, expired or revoked one is the identical
+/// `401`.
 pub async fn caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, Error> {
     let value = headers
         .get(header::AUTHORIZATION)
         .map(HeaderValue::as_bytes);
-    state.auth.resolve(value, state.clock.now()).await
+    state
+        .auth
+        .resolve_request(value, session_cookie(headers), state.clock.now())
+        .await
 }
 
 /// The caller, who must hold `action` on `target`.

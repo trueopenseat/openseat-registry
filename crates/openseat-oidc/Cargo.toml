@@ -1,0 +1,21 @@
+[package]
+name = "openseat-oidc"
+description = "OpenID Connect for the registry and the Hub: issuer discovery, JWKS, JWS verification (RS/PS/ES), PKCE S256 and the authorization code exchange (spine AD-15, AD-24; arch-epic-e02 AD-51)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

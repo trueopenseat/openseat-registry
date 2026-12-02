@@ -446,20 +446,22 @@ pub struct Config {
     pub build: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rescan: Option<toml::Table>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub download_log: Option<toml::Table>,
+    /// `[download_log]` (E02 AD-53).
+    pub download_log: DownloadLogCfg,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<toml::Table>,
 }
 
-/// `[auth]`: tokens in story 2.1; `oidc`, `federation` and `metrics` are
-/// read by later stories and only reserved here.
+/// `[auth]`: tokens (story 2.1) and console sign-in (story 2.2);
+/// `federation` and `metrics` are read by later stories and only
+/// reserved here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthCfg {
     pub tokens: TokensCfg,
+    /// Console sign-in (AD-51); absent = off.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub oidc: Option<toml::Table>,
+    pub oidc: Option<OidcCfg>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub federation: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,6 +477,148 @@ pub struct TokensCfg {
     /// set, a personal token issued without `expires_in` gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub personal_max_ttl: Option<Dur>,
+}
+
+fn default_scopes() -> Vec<String> {
+    ["profile", "email", "groups"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn default_login_claim() -> String {
+    "preferred_username".to_owned()
+}
+
+fn default_group_claim() -> String {
+    "groups".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_session_ttl() -> Dur {
+    Dur::secs(12 * 3600)
+}
+
+fn default_login_ttl() -> Dur {
+    Dur::secs(600)
+}
+
+/// `[auth.oidc]` (config-schema.json E02; AD-51). The client secret is
+/// read from a file only (AD-42: no secrets in the file).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcCfg {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret_file: PathBuf,
+    #[serde(default = "default_scopes")]
+    pub scopes: Vec<String>,
+    /// Matched against `users.login` when linking a local user.
+    #[serde(default = "default_login_claim")]
+    pub login_claim: String,
+    #[serde(default = "default_group_claim")]
+    pub group_claim: String,
+    #[serde(default = "default_true")]
+    pub create_users: bool,
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl: Dur,
+    #[serde(default = "default_login_ttl")]
+    pub login_ttl: Dur,
+    /// Group → role bindings applied at each sign-in (source `idp`).
+    #[serde(default)]
+    pub roles: Vec<OidcRoleCfg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcRoleCfg {
+    pub group: String,
+    pub role: String,
+    pub resource: String,
+}
+
+/// `download_log.anonymous`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonymousLog {
+    /// Counts per (day, repository, digest, decision).
+    #[default]
+    Aggregate,
+    /// One row each, before the body, like authenticated downloads.
+    Full,
+}
+
+/// `[download_log]` (config-schema.json E02; AD-53).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DownloadLogCfg {
+    pub anonymous: AnonymousLog,
+    pub commit_window: Dur,
+    pub max_batch: u64,
+    /// User-Agent bytes kept.
+    pub client_max: Size,
+    /// Proxies whose `X-Forwarded-For` first hop is the source address.
+    pub trust_forwarded: Vec<String>,
+}
+
+impl Default for DownloadLogCfg {
+    fn default() -> Self {
+        Self {
+            anonymous: AnonymousLog::Aggregate,
+            commit_window: Dur(Duration::from_millis(20)),
+            max_batch: 512,
+            client_max: Size(256),
+            trust_forwarded: Vec::new(),
+        }
+    }
+}
+
+/// An address range written `<ip>/<bits>` (or one address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    pub net: std::net::IpAddr,
+    pub bits: u8,
+}
+
+impl Cidr {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (ip, bits) = match text.split_once('/') {
+            Some((ip, b)) => (
+                ip.parse::<std::net::IpAddr>().ok()?,
+                Some(b.parse::<u8>().ok()?),
+            ),
+            None => (text.parse().ok()?, None),
+        };
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let bits = bits.unwrap_or(max);
+        (bits <= max).then_some(Self { net: ip, bits })
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        fn prefix(a: &[u8], b: &[u8], bits: u8) -> bool {
+            let full = usize::from(bits / 8);
+            let rest = bits % 8;
+            if a[..full] != b[..full] {
+                return false;
+            }
+            rest == 0 || {
+                let mask = 0xffu8 << (8 - rest);
+                (a[full] & mask) == (b[full] & mask)
+            }
+        }
+        match (self.net, ip.to_canonical()) {
+            (std::net::IpAddr::V4(n), std::net::IpAddr::V4(i)) => {
+                prefix(&n.octets(), &i.octets(), self.bits)
+            }
+            (std::net::IpAddr::V6(n), std::net::IpAddr::V6(i)) => {
+                prefix(&n.octets(), &i.octets(), self.bits)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn invalid(key: &str, problem: impl Into<String>) -> Error {
@@ -650,6 +794,68 @@ impl Config {
                 "at least 1m (or absent for no maximum)",
             ));
         }
+        if let Some(o) = &self.auth.oidc {
+            if !openseat_oidc::acceptable_url(&o.issuer) {
+                return Err(invalid(
+                    "auth.oidc.issuer",
+                    "an https:// URL (http:// only on a loopback host)",
+                ));
+            }
+            if o.client_id.trim().is_empty() {
+                return Err(invalid("auth.oidc.client_id", "must not be empty"));
+            }
+            if o.login_claim.is_empty() || o.group_claim.is_empty() {
+                return Err(invalid(
+                    "auth.oidc.login_claim",
+                    "claim names must not be empty",
+                ));
+            }
+            if o.session_ttl.0 < Duration::from_secs(60) {
+                return Err(invalid("auth.oidc.session_ttl", "at least 1m"));
+            }
+            if o.login_ttl.0.is_zero() {
+                return Err(invalid("auth.oidc.login_ttl", "must be longer than 0"));
+            }
+            for r in &o.roles {
+                let role = registry_auth::Role::parse(&r.role).ok_or_else(|| {
+                    invalid(
+                        "auth.oidc.roles.role",
+                        format!("`{}` is not a role", r.role),
+                    )
+                })?;
+                let on = registry_auth::Resource::parse(&r.resource).ok_or_else(|| {
+                    invalid(
+                        "auth.oidc.roles.resource",
+                        format!("`{}` is not a resource", r.resource),
+                    )
+                })?;
+                role.expand(&on).map_err(|e| {
+                    invalid(
+                        "auth.oidc.roles.resource",
+                        format!("{} on {}: {}", r.role, r.resource, e.message),
+                    )
+                })?;
+            }
+        }
+        let dl = &self.download_log;
+        if dl.max_batch == 0 {
+            return Err(invalid("download_log.max_batch", "at least 1"));
+        }
+        if dl.commit_window.0 > Duration::from_secs(1) {
+            return Err(invalid(
+                "download_log.commit_window",
+                "at most 1s (the AD-19 budget is 50ms)",
+            ));
+        }
+        if dl.client_max.0 == 0 {
+            return Err(invalid("download_log.client_max", "at least 1B"));
+        }
+        if let Some(bad) = dl.trust_forwarded.iter().find(|c| Cidr::parse(c).is_none()) {
+            return Err(invalid(
+                "download_log.trust_forwarded",
+                format!("`{bad}` is not an address or a CIDR like 10.0.0.0/8"),
+            ));
+        }
         if self.blobs.staging_ttl.0 < Duration::from_secs(3600) {
             return Err(invalid(
                 "blobs.staging_ttl",
@@ -726,6 +932,70 @@ mod tests {
             c,
             "check prints a file that reads back"
         );
+    }
+
+    #[test]
+    fn oidc_and_download_log_are_read_and_checked() {
+        let c = parse(
+            "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"registry\"\nclient_secret_file = \"/run/secret\"\n[[auth.oidc.roles]]\ngroup = \"admins\"\nrole = \"admin\"\nresource = \"acme/*\"\n[download_log]\nanonymous = \"full\"\ntrust_forwarded = [\"10.0.0.0/8\"]\n",
+        )
+        .unwrap();
+        let o = c.auth.oidc.as_ref().unwrap();
+        assert_eq!(o.scopes, ["profile", "email", "groups"]);
+        assert_eq!(o.login_claim, "preferred_username");
+        assert!(o.create_users);
+        assert_eq!(o.session_ttl, Dur::secs(12 * 3600));
+        assert_eq!(c.download_log.anonymous, AnonymousLog::Full);
+        assert_eq!(c.download_log.commit_window, Dur(Duration::from_millis(20)));
+        assert!(c.check(&[]).is_ok());
+        assert_eq!(parse(&c.effective_toml()).unwrap(), c);
+        for (text, key) in [
+            (
+                "[auth.oidc]\nissuer = \"http://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\n",
+                "auth.oidc.issuer",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\n[[auth.oidc.roles]]\ngroup = \"g\"\nrole = \"reader\"\nresource = \"acme/internal/pkg*\"\n",
+                "auth.oidc.roles.resource",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\n[[auth.oidc.roles]]\ngroup = \"g\"\nrole = \"owner\"\nresource = \"*\"\n",
+                "auth.oidc.roles.role",
+            ),
+            (
+                "[download_log]\ntrust_forwarded = [\"10.0.0.0/33\"]\n",
+                "download_log.trust_forwarded",
+            ),
+            ("[download_log]\nmax_batch = 0\n", "download_log.max_batch"),
+        ] {
+            let e = parse(text).unwrap().check(&[]).unwrap_err();
+            assert_eq!(e.detail.unwrap()["key"], key, "{text}");
+        }
+        assert_eq!(
+            parse("[auth.oidc]\nissuer = \"https://i\"\nclient_id = \"r\"\n")
+                .unwrap_err()
+                .code,
+            RegistryCode::ConfigInvalid,
+            "client_secret_file is required"
+        );
+    }
+
+    #[test]
+    fn cidrs_match_addresses() {
+        let c = Cidr::parse("10.1.0.0/16").unwrap();
+        assert!(c.contains("10.1.200.3".parse().unwrap()));
+        assert!(c.contains("::ffff:10.1.0.9".parse().unwrap()));
+        assert!(!c.contains("10.2.0.1".parse().unwrap()));
+        let one = Cidr::parse("127.0.0.1").unwrap();
+        assert!(one.contains("127.0.0.1".parse().unwrap()));
+        assert!(!one.contains("127.0.0.2".parse().unwrap()));
+        assert!(
+            Cidr::parse("fd00::/8")
+                .unwrap()
+                .contains("fd12::1".parse().unwrap())
+        );
+        assert!(Cidr::parse("10.0.0.0/33").is_none());
+        assert!(Cidr::parse("nope").is_none());
     }
 
     #[test]
