@@ -52,7 +52,8 @@ pub fn backoff(attempts: i64, id: JobId, base: Duration, max: Duration) -> Milli
     let raw = ms(base).saturating_mul(1i64 << exp).min(ms(max));
     let bytes = id.as_uuid().as_u128();
     let spread = i64::try_from((bytes ^ (bytes >> 64)) % 401).unwrap_or(200) - 200; // -200..=200
-    raw + raw * spread / 1000
+    // Saturating: a huge configured duration caps instead of wrapping.
+    raw.saturating_add(raw.saturating_mul(spread) / 1000).max(0)
 }
 
 /// Handles one internal job; the outbox commits with its completion.
@@ -218,8 +219,11 @@ impl<S: Store + Send + Sync> Jobs<S> {
                 }
             };
             for job in jobs {
-                match handler.handle(&job).await {
-                    Ok(outbox) => {
+                match self.handle_with_heartbeat(handler.as_ref(), &job).await {
+                    None => {
+                        tracing::warn!(kind, job = %job.id, "lost the lease while running; the job runs again elsewhere");
+                    }
+                    Some(Ok(outbox)) => {
                         if let Err(e) = self
                             .complete(&job, job.fencing, &job.idempotency_key, None, outbox)
                             .await
@@ -227,9 +231,37 @@ impl<S: Store + Send + Sync> Jobs<S> {
                             tracing::warn!(kind, job = %job.id, error = %e, "completing a job failed");
                         }
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         tracing::warn!(kind, job = %job.id, error = %e, "internal job failed");
                         let _ = self.fail(&job, job.fencing, e.code.as_str()).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `handler` on `job`, renewing the lease every third of its TTL
+    /// so a long run is not reaped and run twice. `None` when the lease was
+    /// lost anyway: the run is dropped, so its effects stop.
+    async fn handle_with_heartbeat(
+        &self,
+        handler: &dyn InternalHandler,
+        job: &Job,
+    ) -> Option<Result<Outbox>> {
+        let every = (self.cfg.lease_ttl / 3).max(Duration::from_millis(1));
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        let run = handler.handle(job);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                out = &mut run => return Some(out),
+                _ = beat.tick() => {
+                    match self.heartbeat(job.id, job.fencing).await {
+                        Ok(_) => {}
+                        Err(e) if e.code == RegistryCode::JobsLeaseLost => return None,
+                        Err(e) => {
+                            tracing::warn!(job = %job.id, error = %e, "heartbeat failed; retrying");
+                        }
                     }
                 }
             }
@@ -259,6 +291,16 @@ mod tests {
     }
 
     #[test]
+    fn backoff_saturates_on_huge_durations() {
+        let huge = Duration::from_secs(u64::MAX / 2);
+        for _ in 0..50 {
+            let d = backoff(30, JobId::new(), huge, huge);
+            assert!(d > 0, "{d}");
+        }
+        assert!(backoff(1, JobId::new(), Duration::ZERO, Duration::ZERO) == 0);
+    }
+
+    #[test]
     fn the_kind_registry_matches_job_lease_yaml() {
         assert_eq!(spec("scan").unwrap().dedupe, Dedupe::Forever);
         assert_eq!(spec("scan").unwrap().executor, Executor::External);
@@ -279,5 +321,84 @@ mod tests {
             format!("scan:sha256:{}:stub:1:0", "01".repeat(32))
         );
         assert_eq!(j.capabilities_required, ["adapter:stub"]);
+    }
+
+    struct Slow(Duration);
+
+    impl InternalHandler for Slow {
+        fn handle<'a>(
+            &'a self,
+            _job: &'a Job,
+        ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.0).await;
+                Ok(Outbox::new())
+            })
+        }
+    }
+
+    /// A run longer than the lease keeps its lease: it is neither reaped
+    /// nor run a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_internal_run_heartbeats_and_runs_once() {
+        use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
+        use registry_types::JobState;
+        use registry_types::time::SystemClock;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqlStore::open(
+            &StoreTarget::Sqlite {
+                path: dir.path().join("registry.db"),
+                readers: 2,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let cfg = JobConfig {
+            lease_ttl: Duration::from_millis(300),
+            poll_interval: Duration::from_millis(20),
+            ..JobConfig::default()
+        };
+        let jobs = Jobs::new(store.clone(), cfg, Arc::new(SystemClock), Metrics::global());
+        let repo = registry_types::id::RepoId::new();
+        let mut ob = Outbox::new();
+        ob.job(render_job(repo, None));
+        store
+            .write_outbox(ob, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let worker = {
+            let jobs = jobs.clone();
+            tokio::spawn(async move {
+                jobs.run_internal(
+                    "index.render",
+                    "render-0",
+                    Arc::new(Slow(Duration::from_millis(1200))),
+                    stop_rx,
+                )
+                .await;
+            })
+        };
+        // The reaper runs as the scheduler's tick would.
+        let key = render_job(repo, None).idempotency_key;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let done = loop {
+            jobs.reap().await.unwrap();
+            let j = store
+                .job_by_key("index.render", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            if j.state == JobState::Done || tokio::time::Instant::now() > deadline {
+                break j;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let _ = stop_tx.send(true);
+        worker.await.unwrap();
+        assert_eq!(done.state, JobState::Done);
+        assert_eq!(done.attempts, 1, "never reaped and leased again");
+        assert_eq!(done.fencing, 1);
     }
 }

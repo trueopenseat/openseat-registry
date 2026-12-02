@@ -528,7 +528,20 @@ pub async fn index_docs<S: Store>(s: &S) {
     assert_eq!(stored.digest, digest(11), "an older render never wins");
     assert_eq!(stored.rendered_seq, 7);
     assert_eq!(s.list_index_docs(r.id).await.unwrap().len(), 1);
-    s.delete_index_doc(r.id, "simple/pkg/", "json")
+    // A delete from a render older than the stored doc leaves it alone
+    // (a stale render run never removes a newer one's doc).
+    s.delete_index_doc(r.id, "simple/pkg/", "json", 6)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.index_doc(r.id, "simple/pkg/", "json")
+            .await
+            .unwrap()
+            .map(|d| d.digest),
+        Some(digest(11)),
+        "an older delete never wins"
+    );
+    s.delete_index_doc(r.id, "simple/pkg/", "json", 7)
         .await
         .unwrap();
     assert_eq!(
@@ -545,14 +558,38 @@ pub async fn bootstrap_admin<S: Store>(s: &S) {
         token_hash: "ab".repeat(32),
         hint: "osr_…wxyz".to_owned(),
     };
-    s.insert_bootstrap_admin(&a).await.unwrap();
-    s.insert_bootstrap_admin(&a).await.unwrap();
+    s.replace_bootstrap_admin(&a).await.unwrap();
+    let again = BootstrapAdmin {
+        id: RowId::new(),
+        ..a.clone()
+    };
+    s.replace_bootstrap_admin(&again).await.unwrap();
     assert_eq!(s.bootstrap_admin_count().await.unwrap(), 1);
     assert_eq!(
         s.bootstrap_admin_by_hash(&a.token_hash).await.unwrap(),
-        Some(a)
+        Some(a.clone()),
+        "the same token keeps its row"
     );
     assert_eq!(s.bootstrap_admin_by_hash("00").await.unwrap(), None);
+    // A new token replaces the old one: the old hash stops working.
+    let rotated = BootstrapAdmin {
+        id: RowId::new(),
+        created_at: T0 + 1,
+        token_hash: "cd".repeat(32),
+        hint: "osr_…abcd".to_owned(),
+    };
+    s.replace_bootstrap_admin(&rotated).await.unwrap();
+    assert_eq!(s.bootstrap_admin_count().await.unwrap(), 1);
+    assert_eq!(
+        s.bootstrap_admin_by_hash(&a.token_hash).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        s.bootstrap_admin_by_hash(&rotated.token_hash)
+            .await
+            .unwrap(),
+        Some(rotated)
+    );
 }
 
 /// Hub lease semantics (AD-20).

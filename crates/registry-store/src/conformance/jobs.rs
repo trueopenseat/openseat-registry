@@ -85,6 +85,26 @@ pub async fn rearm_kinds_run_again<S: Store>(s: &S) {
     enqueue(s, vec![render()], T0 + 5).await;
     assert_eq!(s.job(j.id).await.unwrap().unwrap().state, JobState::Queued);
 
+    // Rearm: a dead render is queued again by the next enqueue, so a run of
+    // failures never freezes its index.
+    let mut doomed = new_job("index.render", "render:r:pkg", 20, Dedupe::Rearm);
+    doomed.max_attempts = 1;
+    enqueue(s, vec![doomed.clone()], T0).await;
+    let d = s
+        .lease_jobs(&q, T0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.idempotency_key == "render:r:pkg")
+        .unwrap();
+    let dead = s.fail_job(d.id, d.fencing, "boom", 1000, T0).await.unwrap();
+    assert_eq!(dead.state, JobState::Dead);
+    enqueue(s, vec![doomed], T0 + 10).await;
+    let back = s.job(d.id).await.unwrap().unwrap();
+    assert_eq!(back.state, JobState::Queued);
+    assert_eq!(back.attempts, 0);
+    assert_eq!(back.last_error, None);
+
     // Rearm-on-dead: only a dead job comes back.
     let mut fetch = new_job("proxy.fetch", "fetch:x", 50, Dedupe::RearmOnDead);
     fetch.max_attempts = 1;
@@ -147,6 +167,29 @@ pub async fn leases_follow_priority_capabilities_and_fencing<S: Store>(s: &S) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Jobs the caller cannot run, however many and however urgent, never
+/// hide the ones it can.
+pub async fn unleasable_jobs_never_starve_leasable_ones<S: Store>(s: &S) {
+    let blocked: Vec<NewJob> = (0..450)
+        .map(|i| {
+            let mut j = new_job("scan", &format!("scan:other:{i}"), 0, Dedupe::Forever);
+            j.capabilities_required = vec!["adapter:other".to_owned()];
+            j
+        })
+        .collect();
+    enqueue(s, blocked, T0).await;
+    let mut mine = new_job("scan", "scan:mine", 90, Dedupe::Forever);
+    mine.capabilities_required = vec!["adapter:stub".to_owned()];
+    enqueue(s, vec![mine], T0).await;
+    let got = s
+        .lease_jobs(&lease_query(&["scan"], &["adapter:stub"], 4), T0)
+        .await
+        .unwrap();
+    let keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
+    assert_eq!(keys, ["scan:mine"]);
+    assert_eq!(s.queue_depth("scan").await.unwrap(), 450);
 }
 
 pub async fn results_are_fenced_and_idempotent<S: Store>(s: &S) {

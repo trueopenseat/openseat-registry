@@ -269,11 +269,14 @@ pub trait IndexDocRepo: Send + Sync {
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes the doc, unless it was rendered at a seq later than
+    /// `rendered_seq` (a newer render wins over an older delete).
     fn delete_index_doc(
         &self,
         repo: RepoId,
         doc_key: &str,
         variant: &str,
+        rendered_seq: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn index_doc(
         &self,
@@ -386,7 +389,10 @@ pub trait LeaseRepo: Send + Sync {
 
 /// The bootstrap admin credential (AD-43).
 pub trait BootstrapRepo: Send + Sync {
-    fn insert_bootstrap_admin(
+    /// Makes `admin` the only stored credential: rows of any other token
+    /// are deleted (a replaced token stops working), and a row already
+    /// holding this token's hash is kept as it is.
+    fn replace_bootstrap_admin(
         &self,
         admin: &BootstrapAdmin,
     ) -> impl Future<Output = StoreResult<()>> + Send;

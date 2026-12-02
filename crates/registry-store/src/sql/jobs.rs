@@ -100,12 +100,14 @@ pub(crate) async fn enqueue(
     .execute(&mut **tx)
     .await
     .map_err(map_error)?;
-    let requeue_from = match job.dedupe {
-        Dedupe::Forever => None,
-        Dedupe::Rearm => Some("done"),
-        Dedupe::RearmOnDead => Some("dead"),
+    // A dead render is re-armed too: otherwise one run of failures would
+    // freeze its index for good (job-lease.yaml `enqueue_rules`).
+    let requeue_from: &[&str] = match job.dedupe {
+        Dedupe::Forever => &[],
+        Dedupe::Rearm => &["done", "dead"],
+        Dedupe::RearmOnDead => &["dead"],
     };
-    if let Some(from) = requeue_from {
+    for from in requeue_from {
         sqlx::query(
             "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $1, payload = $2,
                 lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
@@ -116,7 +118,7 @@ pub(crate) async fn enqueue(
         .bind(job.payload.to_string())
         .bind(job.kind.clone())
         .bind(job.idempotency_key.clone())
-        .bind(from)
+        .bind(*from)
         .execute(&mut **tx)
         .await
         .map_err(map_error)?;
@@ -217,55 +219,80 @@ impl JobRepo for SqlStore {
         if q.kinds.is_empty() || q.max == 0 {
             return Ok(Vec::new());
         }
-        let mut tx = self.begin().await?;
-        let kinds: Vec<String> = (0..q.kinds.len()).map(|i| format!("${}", i + 2)).collect();
-        let lock = match self.backend {
-            Backend::Postgres => " FOR UPDATE SKIP LOCKED",
-            Backend::Sqlite => "",
-        };
-        let sql = format!(
-            "SELECT id, capabilities_required FROM jobs
+        // Candidates are read page by page in lease order without locks;
+        // only a job that fits the caller's capabilities is claimed, and on
+        // Postgres only that row is locked (`SKIP LOCKED`), so jobs nobody
+        // here can run never hide the ones behind them, and concurrent
+        // leasers never block each other on rows they do not take.
+        const PAGE: i64 = 200;
+        let kinds: Vec<String> = (0..q.kinds.len()).map(|i| format!("${}", i + 6)).collect();
+        let page_sql = format!(
+            "SELECT id, priority, not_before, capabilities_required FROM jobs
              WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({})
-             ORDER BY priority, not_before, id LIMIT 200{lock}",
+                AND ($2 = 0 OR priority > $3 OR (priority = $3 AND (not_before > $4
+                    OR (not_before = $4 AND id > $5))))
+             ORDER BY priority, not_before, id LIMIT {PAGE}",
             kinds.join(", ")
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
-        for k in &q.kinds {
-            query = query.bind(k.clone());
-        }
-        let candidates = query.fetch_all(&mut *tx).await.map_err(map_error)?;
+        let claim_target = match self.backend {
+            Backend::Postgres => {
+                "(SELECT id FROM jobs WHERE id = $4 AND state IN ('queued', 'failed')
+                    FOR UPDATE SKIP LOCKED)"
+            }
+            Backend::Sqlite => "$4",
+        };
+        let claim_sql = format!(
+            "UPDATE jobs SET state = 'leased', fencing = fencing + 1, attempts = attempts + 1,
+                lease_holder = $1, lease_expires_at = $2, updated_at = $3,
+                revision = revision + 1
+             WHERE id = {claim_target} AND state IN ('queued', 'failed')
+             RETURNING {JOB_COLS}"
+        );
+        let mut tx = self.begin().await?;
         let mut leased = Vec::new();
-        for row in &candidates {
-            if leased.len() >= q.max {
+        let mut after: Option<(i64, i64, String)> = None;
+        'pages: loop {
+            let (p, nb, id) = after.clone().unwrap_or((0, 0, String::new()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(page_sql.clone()))
+                .bind(now)
+                .bind(i64::from(after.is_some()))
+                .bind(p)
+                .bind(nb)
+                .bind(id);
+            for k in &q.kinds {
+                query = query.bind(k.clone());
+            }
+            let candidates = query.fetch_all(&mut *tx).await.map_err(map_error)?;
+            for row in &candidates {
+                if leased.len() >= q.max {
+                    break 'pages;
+                }
+                let id: String = get(row, "id")?;
+                after = Some((get(row, "priority")?, get(row, "not_before")?, id.clone()));
+                let caps = json(row, "capabilities_required")?;
+                let fits = caps
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .all(|c| q.capabilities.iter().any(|have| have == c));
+                if !fits {
+                    continue;
+                }
+                let row = sqlx::query(sqlx::AssertSqlSafe(claim_sql.clone()))
+                    .bind(q.holder.clone())
+                    .bind(now.saturating_add(q.ttl))
+                    .bind(now)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+                if let Some(row) = row {
+                    leased.push(job_from(&row)?);
+                }
+            }
+            if leased.len() >= q.max || i64::try_from(candidates.len()).unwrap_or(0) < PAGE {
                 break;
-            }
-            let caps = json(row, "capabilities_required")?;
-            let fits = caps
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .all(|c| q.capabilities.iter().any(|have| have == c));
-            if !fits {
-                continue;
-            }
-            let id: String = get(row, "id")?;
-            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE jobs SET state = 'leased', fencing = fencing + 1, attempts = attempts + 1,
-                    lease_holder = $1, lease_expires_at = $2, updated_at = $3,
-                    revision = revision + 1
-                 WHERE id = $4 AND state IN ('queued', 'failed')
-                 RETURNING {JOB_COLS}"
-            )))
-            .bind(q.holder.clone())
-            .bind(now.saturating_add(q.ttl))
-            .bind(now)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_error)?;
-            if let Some(row) = row {
-                leased.push(job_from(&row)?);
             }
         }
         tx.commit().await.map_err(map_error)?;

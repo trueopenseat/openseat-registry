@@ -4,7 +4,10 @@
 //! generated, written to `{data}/bootstrap-admin.token` (0600), and only its
 //! SHA-256 is stored. Logs show its path and `osr_…<last4>` only. With
 //! `bootstrap.admin_token_file` (required on Postgres) the operator's token
-//! is used.
+//! is used, and should be readable by its owner only (0600): a looser mode
+//! is logged as a warning. Each start makes the token in use the only
+//! stored credential, so replacing the file and restarting revokes the old
+//! token.
 
 use base64::Engine;
 use openseat_telemetry::redact_token;
@@ -50,6 +53,28 @@ fn read_token(path: &Path) -> Result<String, Error> {
     Ok(t)
 }
 
+/// Warns when an operator's token file is readable or writable by others.
+fn warn_if_not_private(path: &Path) {
+    #[cfg(unix)]
+    if let Some(mode) = loose_mode(path) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = %format!("{mode:o}"),
+            "the bootstrap admin token file is not private: run chmod 600 on it"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The file's permission bits when group or others have any access.
+#[cfg(unix)]
+pub fn loose_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
 fn write_private(path: &Path, token: &str) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -75,6 +100,9 @@ pub async fn ensure<S: BootstrapRepo>(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| data_dir.join("bootstrap-admin.token"));
     let token = if path.exists() {
+        if configured.is_some() {
+            warn_if_not_private(&path);
+        }
         read_token(&path)?
     } else if configured.is_some() {
         return Err(config_error(format!("{} does not exist", path.display())));
@@ -95,8 +123,10 @@ pub async fn ensure<S: BootstrapRepo>(
         );
         token
     };
+    // The token in use becomes the only credential: a replaced token file
+    // revokes the token it held.
     store
-        .insert_bootstrap_admin(&BootstrapAdmin {
+        .replace_bootstrap_admin(&BootstrapAdmin {
             id: RowId::new(),
             created_at: now,
             token_hash: token_hash(&token),
@@ -104,4 +134,27 @@ pub async fn ensure<S: BootstrapRepo>(
         })
         .await?;
     Ok(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_token_file_others_can_read_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("t");
+        std::fs::write(&f, "x").unwrap();
+        for (mode, loose) in [
+            (0o600, false),
+            (0o400, false),
+            (0o640, true),
+            (0o644, true),
+            (0o606, true),
+        ] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(loose_mode(&f), loose.then_some(mode), "{mode:o}");
+        }
+    }
 }

@@ -346,7 +346,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .collect();
                 if files.is_empty() {
                     for (key, variant) in t.package_doc_keys(pkg) {
-                        self.store.delete_index_doc(repo.id, &key, &variant).await?;
+                        self.store
+                            .delete_index_doc(repo.id, &key, &variant, seq)
+                            .await?;
                     }
                     return Ok(Outbox::new());
                 }

@@ -37,12 +37,14 @@ where
     jobs::enqueue_dedupes_and_raises_priority(&open().await).await;
     jobs::rearm_kinds_run_again(&open().await).await;
     jobs::leases_follow_priority_capabilities_and_fencing(&open().await).await;
+    jobs::unleasable_jobs_never_starve_leasable_ones(&open().await).await;
     jobs::results_are_fenced_and_idempotent(&open().await).await;
     jobs::failures_back_off_then_die(&open().await).await;
     jobs::the_reaper_fails_expired_leases(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
+    concurrency::concurrent_leasers_each_get_a_job(&open().await).await;
     concurrency::one_file_two_digests_one_claim(&open().await).await;
     concurrency::one_lease_two_holders(&open().await).await;
     concurrency::writers_of_one_repository_do_not_deadlock(&open().await).await;

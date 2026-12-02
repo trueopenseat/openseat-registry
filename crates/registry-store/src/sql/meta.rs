@@ -54,14 +54,19 @@ impl IndexDocRepo for SqlStore {
         repo: RepoId,
         doc_key: &str,
         variant: &str,
+        rendered_seq: i64,
     ) -> StoreResult<()> {
-        sqlx::query("DELETE FROM index_docs WHERE repo_id = $1 AND doc_key = $2 AND variant = $3")
-            .bind(repo.to_string())
-            .bind(doc_key.to_owned())
-            .bind(variant.to_owned())
-            .execute(&self.writer)
-            .await
-            .map_err(map_error)?;
+        sqlx::query(
+            "DELETE FROM index_docs
+             WHERE repo_id = $1 AND doc_key = $2 AND variant = $3 AND rendered_seq <= $4",
+        )
+        .bind(repo.to_string())
+        .bind(doc_key.to_owned())
+        .bind(variant.to_owned())
+        .bind(rendered_seq)
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
         Ok(())
     }
 
@@ -192,7 +197,13 @@ impl LeaseRepo for SqlStore {
 }
 
 impl BootstrapRepo for SqlStore {
-    async fn insert_bootstrap_admin(&self, admin: &BootstrapAdmin) -> StoreResult<()> {
+    async fn replace_bootstrap_admin(&self, admin: &BootstrapAdmin) -> StoreResult<()> {
+        let mut tx = self.begin().await?;
+        sqlx::query("DELETE FROM bootstrap_admin WHERE token_hash <> $1")
+            .bind(admin.token_hash.clone())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
         sqlx::query(
             "INSERT INTO bootstrap_admin (id, created_at, token_hash, hint) VALUES ($1, $2, $3, $4)
              ON CONFLICT (token_hash) DO NOTHING",
@@ -201,9 +212,10 @@ impl BootstrapRepo for SqlStore {
         .bind(admin.created_at)
         .bind(admin.token_hash.clone())
         .bind(admin.hint.clone())
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
         Ok(())
     }
 
