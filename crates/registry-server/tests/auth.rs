@@ -795,8 +795,10 @@ async fn crit4_crit5_every_non_public_path_answers_the_same_401() {
                 );
                 assert_eq!(r.header("etag"), anon.header("etag"));
             }
+            let unknown = format!("osr_{}", "A".repeat(43));
             for auth in [
                 Auth::Raw("Bearer not-a-token"),
+                Auth::Bearer(&unknown),
                 Auth::Bearer(&expiring),
                 Auth::Bearer(&revoked),
             ] {
