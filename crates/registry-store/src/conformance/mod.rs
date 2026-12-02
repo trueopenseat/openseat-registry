@@ -43,6 +43,8 @@ where
     jobs::results_are_fenced_and_idempotent(&open().await).await;
     jobs::failures_back_off_then_die(&open().await).await;
     jobs::the_reaper_fails_expired_leases(&open().await).await;
+    jobs::a_stale_scheduler_cannot_reap(&open().await).await;
+    jobs::dead_scans_with_waiting_decisions_are_found(&open().await).await;
     jobs::first_fetch_work_outranks_everything(&open().await).await;
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;

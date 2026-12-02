@@ -386,8 +386,12 @@ impl JobRepo for SqlStore {
         &self,
         now: Millis,
         backoff: &(dyn Fn(i64, JobId) -> Millis + Send + Sync),
+        fence: Option<crate::model::Fence<'_>>,
     ) -> StoreResult<Vec<Job>> {
         let mut tx = self.begin_write().await?;
+        if let Some(f) = fence {
+            self.check_fence(&mut tx, f, now).await?;
+        }
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
              ORDER BY id LIMIT 500"
@@ -462,5 +466,26 @@ impl JobRepo for SqlStore {
         .fetch_one(&self.readers)
         .await
         .map_err(map_error)
+    }
+
+    async fn dead_scans_waiting(&self, limit: i64) -> StoreResult<Vec<registry_types::Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT j.subject_digest FROM jobs j
+             WHERE j.kind = 'scan' AND j.state = 'dead' AND j.subject_digest IS NOT NULL
+                AND EXISTS (SELECT 1 FROM artifacts a JOIN decisions d ON d.artifact_id = a.id
+                    WHERE a.digest = j.subject_digest AND d.current = 1
+                        AND d.state = 'scanning')
+                AND NOT EXISTS (SELECT 1 FROM jobs k
+                    WHERE k.kind = 'scan' AND k.subject_digest = j.subject_digest
+                        AND k.state IN ('queued', 'leased', 'failed'))
+             ORDER BY j.subject_digest LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|t| t.parse().map_err(|_| super::corrupt("subject_digest", t)))
+            .collect()
     }
 }

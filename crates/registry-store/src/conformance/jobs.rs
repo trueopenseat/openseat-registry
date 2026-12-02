@@ -312,12 +312,12 @@ pub async fn the_reaper_fails_expired_leases<S: Store>(s: &S) {
     let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
     let backoff = |attempts: i64, _| attempts * 1_000;
     assert!(
-        s.reap_expired(T0 + 59_999, &backoff)
+        s.reap_expired(T0 + 59_999, &backoff, None)
             .await
             .unwrap()
             .is_empty()
     );
-    let reaped = s.reap_expired(T0 + 60_000, &backoff).await.unwrap();
+    let reaped = s.reap_expired(T0 + 60_000, &backoff, None).await.unwrap();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].state, JobState::Failed);
     assert_eq!(reaped[0].not_before, T0 + 61_000);
@@ -331,8 +331,116 @@ pub async fn the_reaper_fails_expired_leases<S: Store>(s: &S) {
     );
     let j2 = s.lease_jobs(&q, T0 + 61_000).await.unwrap().remove(0);
     assert_eq!(j2.fencing, j.fencing + 1);
-    let reaped = s.reap_expired(T0 + 200_000, &backoff).await.unwrap();
+    let reaped = s.reap_expired(T0 + 200_000, &backoff, None).await.unwrap();
     assert_eq!(reaped[0].state, JobState::Dead);
+}
+
+/// AD-40, story 1.4 crit 3: the reaper is a scheduler-only write. Under a
+/// fencing number that no longer holds the scheduler lease it changes
+/// nothing; under the current one it reaps.
+pub async fn a_stale_scheduler_cannot_reap<S: Store>(s: &S) {
+    use crate::model::Fence;
+    let job = new_job("scan", "scan:fenced", 10, Dedupe::Forever);
+    enqueue(s, vec![job], T0).await;
+    let q = lease_query(&["scan"], &[], 1);
+    let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    let backoff = |_: i64, _| 1_000;
+    let old = s
+        .acquire_lease("scheduler", "a", 15_000, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    // `a` stops renewing; `b` takes over after the lease expired.
+    let new = s
+        .acquire_lease("scheduler", "b", 15_000, T0 + 15_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new.fencing, old.fencing + 1);
+    let stale = Fence {
+        lease: "scheduler",
+        fencing: old.fencing,
+    };
+    assert_eq!(
+        s.reap_expired(T0 + 70_000, &backoff, Some(stale)).await,
+        Err(StoreError::FencedOut)
+    );
+    let still = s.job(j.id).await.unwrap().unwrap();
+    assert_eq!(still.state, JobState::Leased, "nothing changed");
+    assert_eq!(still.revision, j.revision);
+    // An expired lease fences out its own holder too.
+    let current = Fence {
+        lease: "scheduler",
+        fencing: new.fencing,
+    };
+    assert_eq!(
+        s.reap_expired(T0 + 30_000, &backoff, Some(current)).await,
+        Err(StoreError::FencedOut),
+        "b's lease expired at T0+30s"
+    );
+    s.acquire_lease("scheduler", "b", 60_000, T0 + 29_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let reaped = s
+        .reap_expired(T0 + 70_000, &backoff, Some(current))
+        .await
+        .unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].state, JobState::Failed);
+}
+
+/// Story 1.2 note: a digest whose scan died while a decision still waits
+/// on it is found by the scheduler's sweep; one whose scan is still to
+/// run, or with nothing waiting, is not.
+pub async fn dead_scans_with_waiting_decisions_are_found<S: Store>(s: &S) {
+    use crate::model::{MembershipOp, StageOutcome};
+    use registry_types::DecisionState;
+    let (_o, r) = super::org_and_repo(s, "dead-sweep").await;
+    // Digest 21 waits in scanning; 22 waits too, but a retry is queued;
+    // 23's scan died with nothing waiting (published).
+    for (n, pkg) in [(21u8, "a"), (22, "b")] {
+        let w = super::stage_write(&r, pkg, "1.0", digest(n));
+        let StageOutcome::Created(dec) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+            panic!("staged");
+        };
+        s.transition(
+            &[super::step(
+                &dec,
+                DecisionState::Staged,
+                DecisionState::Scanning,
+                MembershipOp::None,
+            )],
+            Outbox::new(),
+            T0,
+        )
+        .await
+        .unwrap();
+    }
+    super::publish(s, &r, "c", "1.0", digest(23)).await;
+    let mut jobs = Vec::new();
+    for (n, key) in [
+        (21u8, "scan:21"),
+        (22, "scan:22"),
+        (22, "scan:22b"),
+        (23, "scan:23"),
+    ] {
+        let mut j = new_job("scan", key, 10, Dedupe::Forever);
+        // 22b fails into a retry still to run; the others die at once.
+        j.max_attempts = if key == "scan:22b" { 3 } else { 1 };
+        j.subject_digest = Some(digest(n));
+        jobs.push(j);
+    }
+    enqueue(s, jobs, T0).await;
+    assert!(s.dead_scans_waiting(10).await.unwrap().is_empty());
+    let q = lease_query(&["scan"], &[], 10);
+    for j in s.lease_jobs(&q, T0).await.unwrap() {
+        s.fail_job(j.id, j.fencing, "boom", 1_000, T0)
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.dead_scans_waiting(10).await.unwrap(), [digest(21)]);
+    assert!(s.dead_scans_waiting(0).await.unwrap().is_empty());
 }
 
 /// A first-fetch scan (priority 0) is leased before queued rescans (80),

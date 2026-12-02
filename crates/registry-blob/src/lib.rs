@@ -12,8 +12,11 @@
 //! [`BlobStore`]. There is no read by bare digest.
 //!
 //! One implementation over `object_store`, so the filesystem and S3 share
-//! code (story 1.4 adds the S3 constructor).
+//! code: [`BlobStore::local`] and [`BlobStore::s3`] differ only in the
+//! object store they wrap, and [`conformance`] runs the same blob criteria
+//! against each (story 1.4 crit 2).
 
+pub mod conformance;
 pub mod signed;
 
 use bytes::Bytes;
@@ -145,6 +148,30 @@ fn store_error(e: object_store::Error) -> Error {
     unavailable(text)
 }
 
+/// Where S3 credentials come from (config-schema.json `blobs.s3.credentials`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3Credentials {
+    /// `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and
+    /// `AWS_SESSION_TOKEN` when set) from the environment.
+    Env,
+    /// The instance or task role (EC2/ECS metadata, web identity).
+    Instance,
+}
+
+/// An S3 or S3-compatible bucket (config-schema.json `blobs.s3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Options {
+    pub bucket: String,
+    /// Keys live under this prefix (empty: the bucket root).
+    pub prefix: String,
+    /// An S3-compatible endpoint (MinIO, SeaweedFS, …); `None` is AWS.
+    pub endpoint: Option<String>,
+    pub region: String,
+    /// `https://host/bucket/key` instead of `https://bucket.host/key`.
+    pub path_style: bool,
+    pub credentials: S3Credentials,
+}
+
 /// The blob store.
 #[derive(Clone, Debug)]
 pub struct BlobStore {
@@ -165,9 +192,59 @@ impl BlobStore {
         })
     }
 
-    /// Over any object store (S3 in story 1.4, memory in tests).
+    /// Over any object store (memory in tests).
     pub fn with_store(inner: Arc<dyn ObjectStore>) -> Self {
         Self { inner, root: None }
+    }
+
+    /// Blobs in an S3 or S3-compatible bucket. Nothing is contacted here;
+    /// [`BlobStore::probe`] (`/readyz`) tells whether the bucket answers.
+    pub fn s3(o: &S3Options) -> Result<Self> {
+        use object_store::aws::AmazonS3Builder;
+        if o.bucket.is_empty() {
+            return Err(unavailable("blobs.s3.bucket is empty"));
+        }
+        // TLS for the S3 client: rustls with ring, as everywhere else in
+        // the binary. Installing fails only when a provider is already
+        // installed, which is as good.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut b = AmazonS3Builder::new()
+            .with_bucket_name(&o.bucket)
+            .with_region(&o.region)
+            .with_virtual_hosted_style_request(!o.path_style)
+            // Bounded: a store that does not answer fails a request within
+            // seconds (and `/readyz` reports it) instead of minutes.
+            .with_retry(object_store::RetryConfig {
+                max_retries: 3,
+                retry_timeout: std::time::Duration::from_secs(10),
+                ..object_store::RetryConfig::default()
+            });
+        if let Some(endpoint) = &o.endpoint {
+            b = b
+                .with_endpoint(endpoint)
+                .with_allow_http(endpoint.starts_with("http://"));
+        }
+        if o.credentials == S3Credentials::Env {
+            let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let (Some(id), Some(secret)) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"))
+            else {
+                return Err(unavailable(
+                    "blobs.s3.credentials = \"env\" needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY",
+                ));
+            };
+            b = b.with_access_key_id(id).with_secret_access_key(secret);
+            if let Some(token) = var("AWS_SESSION_TOKEN") {
+                b = b.with_token(token);
+            }
+        }
+        let s3 = b.build().map_err(store_error)?;
+        let prefix = o.prefix.trim_matches('/');
+        let inner: Arc<dyn ObjectStore> = if prefix.is_empty() {
+            Arc::new(s3)
+        } else {
+            Arc::new(object_store::prefix::PrefixStore::new(s3, prefix))
+        };
+        Ok(Self { inner, root: None })
     }
 
     /// Streams `body` into staging, hashing as it goes. Refuses more than
@@ -394,6 +471,58 @@ impl BlobStore {
         Ok(())
     }
 
+    /// Deletes staging objects last modified before `cutoff`: what a
+    /// write interrupted by a crash left behind (`blobs.staging_ttl`, run
+    /// by the scheduler tick). A staging object being written now is
+    /// younger than any sensible TTL. Returns how many were deleted.
+    pub async fn sweep_staging(&self, cutoff: std::time::SystemTime) -> Result<u64> {
+        let prefix = ObjPath::from("staging");
+        let mut listing = self.inner.list(Some(&prefix));
+        let mut old = Vec::new();
+        while let Some(meta) = listing.next().await {
+            let meta = meta.map_err(store_error)?;
+            if std::time::SystemTime::from(meta.last_modified) < cutoff {
+                old.push(meta.location);
+            }
+        }
+        let mut n = 0;
+        for key in old {
+            match self.inner.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => n += 1,
+                Err(e) => return Err(store_error(e)),
+            }
+        }
+        // A local store keeps the parts of an unfinished multipart write
+        // as `staging/<uuid>#<n>`, which listings skip.
+        if let Some(root) = &self.root
+            && let Ok(entries) = std::fs::read_dir(root.join("staging"))
+        {
+            for e in entries.flatten() {
+                let part = e.file_name().to_string_lossy().contains('#');
+                let modified = e.metadata().and_then(|m| m.modified()).ok();
+                if part
+                    && modified.is_some_and(|m| m < cutoff)
+                    && std::fs::remove_file(e.path()).is_ok()
+                {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Every key in the store, sorted (tests and conformance only).
+    #[doc(hidden)]
+    pub async fn list_keys(&self) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut listing = self.inner.list(None);
+        while let Some(meta) = listing.next().await {
+            keys.push(meta.map_err(store_error)?.location.to_string());
+        }
+        keys.sort();
+        Ok(keys)
+    }
+
     /// Whether a blob is stored at its content address.
     pub async fn exists(&self, digest: &Digest) -> Result<bool> {
         match self.inner.head(&content_key(digest)).await {
@@ -482,6 +611,47 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// Story 1.4 crit 2: the blob criteria on a local directory and on an
+    /// in-memory object store (S3 runs in `tests/s3.rs`).
+    #[tokio::test]
+    async fn conformance_on_a_local_directory() {
+        let dirs = std::sync::Mutex::new(Vec::new());
+        crate::conformance::run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let s = BlobStore::local(dir.path()).unwrap();
+            dirs.lock().unwrap().push(dir);
+            async move { s }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn conformance_in_memory() {
+        crate::conformance::run(|| async {
+            BlobStore::with_store(Arc::new(object_store::memory::InMemory::new()))
+        })
+        .await;
+    }
+
+    #[test]
+    fn s3_needs_a_bucket_and_env_credentials_need_the_variables() {
+        let mut o = S3Options {
+            bucket: String::new(),
+            prefix: String::new(),
+            endpoint: Some("http://127.0.0.1:1".to_owned()),
+            region: "us-east-1".to_owned(),
+            path_style: true,
+            credentials: S3Credentials::Instance,
+        };
+        assert_eq!(
+            BlobStore::s3(&o).unwrap_err().code,
+            RegistryCode::BlobUnavailable
+        );
+        o.bucket = "b".to_owned();
+        // Instance credentials are looked up on first use, not here.
+        assert!(BlobStore::s3(&o).is_ok());
     }
 
     #[tokio::test]

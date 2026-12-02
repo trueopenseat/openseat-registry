@@ -501,6 +501,23 @@ impl Config {
             .unwrap_or_else(|| self.data.dir.join("blobs"))
     }
 
+    /// The S3 options of `[blobs.s3]` (checked by [`Config::check`]).
+    pub fn s3_options(&self) -> Option<registry_blob::S3Options> {
+        let s3 = self.blobs.s3.as_ref()?;
+        Some(registry_blob::S3Options {
+            bucket: s3.bucket.clone(),
+            prefix: s3.prefix.clone(),
+            endpoint: s3.endpoint.clone(),
+            region: s3.region.clone(),
+            path_style: s3.path_style,
+            credentials: if s3.credentials == "instance" {
+                registry_blob::S3Credentials::Instance
+            } else {
+                registry_blob::S3Credentials::Env
+            },
+        })
+    }
+
     /// Cross-key rules (AD-42). `embeddable` names the adapters this binary
     /// can run in process.
     pub fn check(&self, embeddable: &[&str]) -> Result<(), Error> {
@@ -571,9 +588,31 @@ impl Config {
             }
         }
         if self.blobs.backend == BlobBackend::S3 {
+            let Some(s3) = &self.blobs.s3 else {
+                return Err(invalid(
+                    "blobs.s3.bucket",
+                    "required with blobs.backend = \"s3\"",
+                ));
+            };
+            if s3.bucket.trim().is_empty() {
+                return Err(invalid("blobs.s3.bucket", "must not be empty"));
+            }
+            if !matches!(s3.credentials.as_str(), "env" | "instance") {
+                return Err(invalid(
+                    "blobs.s3.credentials",
+                    "one of \"env\" (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY) or \"instance\"",
+                ));
+            }
+            if let Some(e) = &s3.endpoint
+                && !(e.starts_with("http://") || e.starts_with("https://"))
+            {
+                return Err(invalid("blobs.s3.endpoint", "an http:// or https:// URL"));
+            }
+        }
+        if self.blobs.staging_ttl.0 < Duration::from_secs(3600) {
             return Err(invalid(
-                "blobs.backend",
-                "s3 arrives with a later release (story 1.4)",
+                "blobs.staging_ttl",
+                "at least 1h (a slow upload must not lose its staging object)",
             ));
         }
         for k in &self.blob_urls.keys {
@@ -748,6 +787,56 @@ mod tests {
         let ok = parse("[scheduler]\nrenew_every = \"14s\"\nlease_ttl = \"15s\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
     }
+    /// Story 1.4: S3 blobs are configured by `[blobs.s3]`; the bucket is
+    /// required and credentials are never inline.
+    #[test]
+    fn s3_blobs_need_a_bucket() {
+        assert_eq!(
+            refused_key("[blobs]\nbackend = \"s3\"\n"),
+            "blobs.s3.bucket"
+        );
+        assert_eq!(
+            refused_key("[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \" \"\n"),
+            "blobs.s3.bucket"
+        );
+        assert_eq!(
+            refused_key(
+                "[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"b\"\ncredentials = \"inline\"\n"
+            ),
+            "blobs.s3.credentials"
+        );
+        assert_eq!(
+            refused_key(
+                "[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"b\"\nendpoint = \"minio:9000\"\n"
+            ),
+            "blobs.s3.endpoint"
+        );
+        let e =
+            parse("[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"b\"\nsecret_key = \"x\"\n")
+                .unwrap_err();
+        assert_eq!(e.code, RegistryCode::ConfigUnknownKey);
+        let ok = parse(
+            "[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"b\"\nprefix = \"reg\"\nendpoint = \"http://127.0.0.1:8333\"\npath_style = true\n",
+        )
+        .unwrap();
+        assert!(ok.check(&[]).is_ok());
+        let o = ok.s3_options().unwrap();
+        assert_eq!(
+            (
+                o.bucket.as_str(),
+                o.prefix.as_str(),
+                o.region.as_str(),
+                o.path_style
+            ),
+            ("b", "reg", "us-east-1", true)
+        );
+        assert_eq!(o.credentials, registry_blob::S3Credentials::Env);
+        assert_eq!(
+            refused_key("[blobs]\nstaging_ttl = \"10m\"\n"),
+            "blobs.staging_ttl"
+        );
+    }
+
     /// Story 1.3 review F5: unused live view docs are evicted after a week
     /// by default; an idle time at or below the hourly hit refresh is
     /// refused.

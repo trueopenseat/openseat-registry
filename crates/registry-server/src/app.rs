@@ -2,7 +2,7 @@
 //! bootstrap admin, embedded adapters, the HTTP listener and the scheduler
 //! into one process (spine AD-1).
 
-use crate::config::{Config, Role, StoreBackend};
+use crate::config::{BlobBackend, Config, Role, StoreBackend};
 use crate::{bootstrap, http, scheduler};
 use openseat_telemetry::Metrics;
 use registry_blob::BlobStore;
@@ -45,7 +45,9 @@ pub fn type_registry() -> TypeRegistry {
 pub struct AppState {
     pub config: Config,
     pub store: SqlStore,
-    blobs: BlobStore,
+    /// Only the scheduler's housekeeping (staging sweep) and `/readyz`
+    /// use it here; reads go through grants (AD-35).
+    pub(crate) blobs: BlobStore,
     pub repos: Repos<SqlStore>,
     pub jobs: Jobs<SqlStore>,
     pub clock: SharedClock,
@@ -300,7 +302,10 @@ pub async fn start_with_clock(
         let _ = std::fs::set_permissions(&config.data.dir, std::fs::Permissions::from_mode(0o700));
     }
     let store = SqlStore::open(&store_target(&config)?, clock.now()).await?;
-    let blobs = BlobStore::local(&config.blob_dir())?;
+    let blobs = match (config.blobs.backend, config.s3_options()) {
+        (BlobBackend::S3, Some(o)) => BlobStore::s3(&o)?,
+        _ => BlobStore::local(&config.blob_dir())?,
+    };
     let token_file = bootstrap::ensure(
         &store,
         &config.data.dir,
