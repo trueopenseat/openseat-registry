@@ -1,0 +1,11 @@
+{
+  "ok": {
+    "extra": {
+      "scan_delay_ms": 0,
+      "verdict": "malicious"
+    },
+    "name": "demo",
+    "purl": "pkg:generic/demo@1.0",
+    "version": "1.0"
+  }
+}

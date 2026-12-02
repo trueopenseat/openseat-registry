@@ -30,6 +30,7 @@ registry-lifecycle.workspace = true
 registry-repo.workspace = true
 registry-worker-kit.workspace = true
 registry-cli.workspace = true
+registry-ext.workspace = true
 registry-testkit = { workspace = true, optional = true }
 axum.workspace = true
 base64.workspace = true

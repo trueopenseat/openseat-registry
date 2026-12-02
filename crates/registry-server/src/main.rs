@@ -111,12 +111,20 @@ fn main() -> ExitCode {
             if let Err(e) = c.check(registry_server::app::embeddable_adapters()) {
                 return fail(&e);
             }
+            // `[extensions.repo_types]` are loaded as `serve` loads them, so
+            // `check` refuses what `serve` would.
+            let mut types = registry_server::app::type_registry();
+            if let Err(e) = registry_server::app::load_extension_types(&c, &mut types) {
+                return fail(&e);
+            }
             println!("# the configuration is valid; effective values:");
             print!("{}", c.effective_toml());
             // Per-type first-fetch hold defaults (a proxy's own
             // first_fetch.hold wins).
-            println!("# repository types in this binary (default first-fetch hold):");
-            for t in registry_server::app::type_registry().all() {
+            println!(
+                "# repository types in this binary and [extensions] (default first-fetch hold):"
+            );
+            for t in types.all() {
                 let m = t.manifest();
                 println!(
                     "#   {} {}",
