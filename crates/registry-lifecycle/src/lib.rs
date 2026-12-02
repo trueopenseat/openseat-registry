@@ -803,14 +803,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             match result {
                 Ok(out) => {
                     self.changed(enqueued);
-                    if new.is_some() && writes.is_empty() {
-                        // Verdicts of one digest can be recorded at once by
-                        // two adapters, each seeing only its own (the
-                        // other's not yet committed) and both leaving the
-                        // decision pending. Whoever commits last sees both
-                        // here, after its commit (story 3.1: two required
-                        // adapters on Postgres).
-                        return Box::pin(self.evaluate_digest(digest, None)).await;
+                    if new.is_some() {
+                        // The reads above ran before this commit: a
+                        // decision that entered `scanning`, or a verdict of
+                        // another adapter that committed, in between was
+                        // not seen, and its own evaluation may not have
+                        // seen this verdict either. Evaluating once more
+                        // after the commit closes the gap: whichever of two
+                        // racing writers commits last sees both (story
+                        // 3.1: two required adapters; one file uploaded to
+                        // two repositories at once).
+                        let mut out = out;
+                        out.extend(Box::pin(self.evaluate_digest(digest, None)).await?);
+                        return Ok(out);
                     }
                     return Ok(out);
                 }

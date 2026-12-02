@@ -187,6 +187,25 @@ fn config(s: &Subject, kitx_script: &Path, running: bool) -> String {
     c
 }
 
+/// Waits up to [`WAIT`] for `adapter`'s scan job of `digest` to reach
+/// `state` (a verdict is recorded before its job completes); returns the
+/// job as last seen.
+async fn wait_job(c: &Client, digest: &str, adapter: &str, state: &str) -> Value {
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let job = c
+            .scans_of(digest, adapter)
+            .await
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        if job["state"] == state || tokio::time::Instant::now() >= end {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The verdicts of `adapter` on a decision's digest.
 fn verdicts_by(d: &Value, adapter: &str) -> Vec<Value> {
     d["verdicts"]
@@ -290,9 +309,9 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     scenarios.insert("envelope", envelope);
 
     // idempotency
-    let jobs = c.scans_of(&clean_digest, &subject.name).await;
-    let idempotency = match jobs.iter().find(|j| j["state"] == "done") {
-        None => fail("no done scan job for the clean fixture"),
+    let done = wait_job(&c, &clean_digest, &subject.name, "done").await;
+    let idempotency = match Some(&done).filter(|j| j["state"] == "done") {
+        None => fail(format!("no done scan job for the clean fixture: {done}")),
         Some(j) => {
             let r = c
                 .post_result(
@@ -417,8 +436,9 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
         .await;
     let unsupported = match c.wait_state(&x_id, "quarantined", WAIT).await {
         Ok(d) => {
-            let jobs = c.scans_of(&x_digest, &subject.name).await;
-            let job = jobs.first().cloned().unwrap_or_default();
+            // The decision fails closed before the job completes (a crash
+            // in between repeats both): wait for the job too.
+            let job = wait_job(&c, &x_digest, &subject.name, "done").await;
             let n = verdicts_by(&d, &subject.name).len();
             let status = job["result"]["status"].clone();
             if d["reason"] == "lifecycle.scanner_unavailable"
