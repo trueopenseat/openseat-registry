@@ -5,7 +5,9 @@
 //! `X-OpenSeat-Error` (ecosystem routes).
 
 mod api;
+mod blobs;
 mod eco;
+mod jobs;
 
 use crate::app::AppState;
 use axum::Router;
@@ -22,6 +24,7 @@ pub fn router(state: State) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/-/blobs/sha256/{hex}", get(blobs::signed))
         .nest("/api/v1", api::router())
         .fallback(eco::handle)
         .with_state(state)
@@ -72,7 +75,7 @@ impl IntoResponse for ApiError {
             tracing::warn!(code = %self.0.code, message = %self.0.message, "request failed");
         }
         let mut resp = (status, axum::Json(&self.0)).into_response();
-        retry_after(&mut resp, &self.0);
+        retry_after(&mut resp, &self.0, None);
         if self.0.code == RegistryCode::AuthUnauthorized {
             resp.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -85,12 +88,16 @@ impl IntoResponse for ApiError {
 
 /// Adds `Retry-After` (seconds) to a response whose error asks the caller
 /// to come back (error-codes.md: every `503` that can clear by itself).
-pub fn retry_after(resp: &mut Response, e: &Error) {
-    if e.code == RegistryCode::RequestBusy {
-        resp.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from(registry_repo::UPLOAD_RETRY_AFTER_SECS),
-        );
+/// `pending` is `first_fetch.retry_after` for `proxy.first_fetch_pending`.
+pub fn retry_after(resp: &mut Response, e: &Error, pending: Option<u64>) {
+    let secs = match e.code {
+        RegistryCode::RequestBusy => Some(registry_repo::UPLOAD_RETRY_AFTER_SECS),
+        RegistryCode::ProxyFirstFetchPending => Some(pending.unwrap_or(5)),
+        _ => None,
+    };
+    if let Some(secs) = secs {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
     }
 }
 

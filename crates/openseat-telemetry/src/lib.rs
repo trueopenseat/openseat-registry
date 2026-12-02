@@ -94,6 +94,18 @@ impl Metrics {
         );
     }
 
+    /// One first fetch through a proxy: from the request that found the
+    /// file undecided to its outcome (`served`, `pending_503`, …).
+    pub fn first_fetch(&self, duration: Duration, repo_type: &str, outcome: &str) {
+        self.first_fetch_duration.record(
+            duration.as_secs_f64(),
+            &[
+                KeyValue::new(attr::REPO_TYPE, repo_type.to_owned()),
+                KeyValue::new(attr::OUTCOME, outcome.to_owned()),
+            ],
+        );
+    }
+
     /// One finished lease.
     pub fn lease_finished(&self, age: Duration, kind: &str) {
         self.jobs_lease_age.record(

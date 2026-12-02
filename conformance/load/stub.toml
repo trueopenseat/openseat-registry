@@ -1,0 +1,21 @@
+# Load suite v1 for the stub repository type (E01, R13): first fetches of
+# never-seen files through a proxy, measured per repository type and
+# outcome. The suite (crates/registry-server/tests/load.rs) reads every file
+# here; ecosystem epics add one per type. Story 1.4 adds cached-index p95
+# during rescans (load suite v2).
+
+repo_type = "stub"
+
+[[runs]]
+name = "first-fetch-within-hold"
+files = 24
+concurrency = 6
+hold = "30s"
+scan_delay = "200ms"
+
+[[runs]]
+name = "first-fetch-past-hold"
+files = 12
+concurrency = 6
+hold = "300ms"
+scan_delay = "2s"

@@ -8,7 +8,6 @@ use registry_types::Error;
 use serde::Deserialize;
 use serde_json::json;
 use std::io::Read;
-use std::time::Duration;
 
 pub const STUB_MEDIA_TYPE: &str = "application/vnd.openseat.stub.archive";
 
@@ -31,7 +30,15 @@ impl Default for StubType {
 }
 
 impl StubType {
+    /// The stub type, named `stub`.
     pub fn new() -> Self {
+        Self::named("stub")
+    }
+
+    /// The stub type under another name, with that name's default
+    /// first-fetch hold (`pypi` → 12 s): lets tests prove per-type hold
+    /// defaults without a real ecosystem type. Test fixtures only.
+    pub fn named(name: &str) -> Self {
         let route = |method, pattern: &str, kind| Route {
             method,
             pattern: pattern.to_owned(),
@@ -39,10 +46,10 @@ impl StubType {
         };
         Self {
             manifest: Manifest {
-                name: "stub".to_owned(),
+                name: name.to_owned(),
                 api: 1,
                 media_types: vec![STUB_MEDIA_TYPE.to_owned()],
-                default_hold: Duration::from_secs(30),
+                default_hold: default_hold(name),
                 purl_type: "generic".to_owned(),
             },
             routes: vec![
@@ -273,6 +280,70 @@ impl RepoType for StubType {
             body: serde_json::to_vec(e).unwrap_or_default(),
         }
     }
+
+    fn upstream(&self) -> Option<&dyn UpstreamCodec> {
+        Some(&StubCodec)
+    }
+}
+
+/// The stub upstream protocol: the stub's own index documents. A package
+/// document is `{name, files: [{version, filename, sha256?, url}]}` at
+/// `{base}/simple/{package}/`; the top list is the root `{packages}`.
+pub struct StubCodec;
+
+#[derive(Deserialize)]
+struct UpstreamDoc {
+    files: Vec<UpstreamDocFile>,
+}
+
+#[derive(Deserialize)]
+struct UpstreamDocFile {
+    version: String,
+    filename: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct UpstreamRoot {
+    packages: Vec<String>,
+}
+
+impl UpstreamCodec for StubCodec {
+    fn package_url(&self, base: &str, package: &str) -> String {
+        format!("{}/simple/{package}/", base.trim_end_matches('/'))
+    }
+
+    fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError> {
+        let doc: UpstreamDoc = serde_json::from_slice(body)
+            .map_err(|e| TypeError::new("stub.bad_upstream", e.to_string()))?;
+        let mut out: Vec<UpstreamEntry> = doc
+            .files
+            .into_iter()
+            .filter(|f| {
+                is_version(&f.version) && f.filename == format!("{package}-{}.tar.gz", f.version)
+            })
+            .map(|f| UpstreamEntry {
+                version: f.version,
+                filename: f.filename,
+                url: f.url,
+                sha256: f.sha256,
+            })
+            .collect();
+        out.sort_by(|a, b| compare_versions(&a.version, &b.version));
+        Ok(out)
+    }
+
+    fn top_url(&self, base: &str, _n: u32) -> Option<String> {
+        Some(format!("{}/simple/", base.trim_end_matches('/')))
+    }
+
+    fn parse_top(&self, body: &[u8]) -> Result<Vec<String>, TypeError> {
+        let root: UpstreamRoot = serde_json::from_slice(body)
+            .map_err(|e| TypeError::new("stub.bad_upstream", e.to_string()))?;
+        Ok(root.packages)
+    }
 }
 
 /// A `.tar.gz` of the given entries.
@@ -370,6 +441,33 @@ mod tests {
             code(&stub_archive("demo", "1.0", None, None), u),
             "stub.invalid_filename"
         );
+    }
+
+    #[test]
+    fn the_codec_reads_upstream_documents_oldest_first() {
+        let c = StubCodec;
+        assert_eq!(
+            c.package_url("http://u/x/", "demo"),
+            "http://u/x/simple/demo/"
+        );
+        let body = br#"{"name":"demo","files":[
+            {"version":"1.10","filename":"demo-1.10.tar.gz","sha256":"ab","url":"/f/1.10"},
+            {"version":"1.9","filename":"demo-1.9.tar.gz","url":"/f/1.9"},
+            {"version":"2","filename":"../evil","url":"/f/x"}]}"#;
+        let e = c.parse_package("demo", body).unwrap();
+        let v: Vec<&str> = e.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(v, ["1.9", "1.10"], "ordered, mismatched names dropped");
+        assert_eq!(e[1].sha256.as_deref(), Some("ab"));
+        assert!(c.parse_package("demo", b"nope").is_err());
+        assert_eq!(
+            c.parse_top(br#"{"packages":["a","b"]}"#).unwrap(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            StubType::named("pypi").manifest().default_hold.as_secs(),
+            12
+        );
+        assert_eq!(StubType::new().manifest().default_hold.as_secs(), 30);
     }
 
     #[test]

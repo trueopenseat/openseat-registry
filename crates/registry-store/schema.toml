@@ -163,3 +163,42 @@ id = "text"
 created_at = "int"
 token_hash = "text"
 hint = "text"
+
+[tables.upstream_files]
+id = "text"
+repo_id = "text"
+package = "text"
+version = "text"
+filename = "text"
+url = "text"
+upstream_sha256 = "text?"
+observed_at = "int"
+refreshed_at = "int"
+
+[tables.upstream_checks]
+repo_id = "text"
+package = "text"
+checked_at = "int"
+found = "int"
+
+[tables.seeds]
+id = "text"
+created_at = "int"
+updated_at = "int"
+repo_id = "text"
+request = "text"
+planned = "int"
+total = "int"
+
+[tables.seed_items]
+seed_id = "text"
+idx = "int"
+label = "text"
+package = "text"
+version = "text?"
+job_key = "text"
+done = "int"
+enqueued = "int"
+already_known = "int"
+unknown = "int"
+updated_at = "int"

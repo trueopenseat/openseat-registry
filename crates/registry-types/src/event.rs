@@ -19,6 +19,8 @@ pub const MEMBERSHIP_REMOVED: &str = "membership.removed";
 pub const ARTIFACT_PURGED: &str = "artifact.purged";
 pub const JOB_DEAD: &str = "job.dead";
 pub const SNAPSHOT_CLOSED: &str = "snapshot.closed";
+/// An admin started a background seed of a proxy repository.
+pub const SEED_STARTED: &str = "seed.started";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
@@ -29,6 +31,7 @@ pub mod subject {
     pub const MEMBERSHIP: &str = "membership";
     pub const VERDICT: &str = "verdict";
     pub const JOB: &str = "job";
+    pub const SEED: &str = "seed";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).
@@ -36,6 +39,10 @@ pub mod kind {
     pub const SCAN: &str = "scan";
     pub const PROXY_FETCH: &str = "proxy.fetch";
     pub const INDEX_RENDER: &str = "index.render";
+    /// Plans a background seed: lists its packages, one job each.
+    pub const PROXY_SEED: &str = "proxy.seed";
+    /// Handles one package of a seed: metadata read, then fetches.
+    pub const PROXY_SEED_PACKAGE: &str = "proxy.seed_package";
 }
 
 /// Job priority bands: lower runs first (AD-32).

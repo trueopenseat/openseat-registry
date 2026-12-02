@@ -61,6 +61,118 @@ pub enum RepoCommand {
     List { org: String },
 }
 
+/// `openseat-registry seed <org> <repo> --from lockfile <file>` or
+/// `--from top-<N>`: starts a background seed that queues fetch-and-scan
+/// of a proxy's packages before anyone asks for them (api-v1 `seedRepo`),
+/// then follows it (`getSeed`) until it is done.
+#[derive(Args, Clone, Debug)]
+pub struct SeedCommand {
+    pub org: String,
+    pub repo: String,
+    /// `lockfile` (then give the file) or `top-<N>`, e.g. `top-100`.
+    #[arg(long)]
+    pub from: String,
+    /// The lockfile, with `--from lockfile`.
+    pub file: Option<PathBuf>,
+}
+
+/// Parses a stub lockfile (E01 ships the stub format only; ecosystem
+/// epics add theirs): one `name==version` or bare `name` per line, `#`
+/// comments and blank lines ignored.
+pub fn parse_lockfile(text: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let word = |w: &str| !w.is_empty() && !w.contains(char::is_whitespace) && !w.contains('=');
+        let entry = match line.split_once("==") {
+            Some((name, version)) if word(name.trim()) && word(version.trim()) => {
+                json!({ "name": name.trim(), "version": version.trim() })
+            }
+            None if word(line) => json!({ "name": line }),
+            _ => {
+                return Err(Error::new(
+                    RegistryCode::RequestInvalid,
+                    format!("lockfile line {}: expected name==version or name", n + 1),
+                ));
+            }
+        };
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// Runs `seed`; returns what to print.
+pub fn run_seed(client: &Client, cmd: &SeedCommand) -> Result<Value> {
+    let body = if cmd.from == "lockfile" {
+        let path = cmd.file.as_ref().ok_or_else(|| {
+            Error::new(RegistryCode::RequestInvalid, "--from lockfile needs a file")
+        })?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::new(
+                RegistryCode::RequestInvalid,
+                format!("cannot read {}: {e}", path.display()),
+            )
+        })?;
+        json!({ "packages": parse_lockfile(&text)? })
+    } else if let Some(n) = cmd
+        .from
+        .strip_prefix("top-")
+        .and_then(|n| n.parse::<u32>().ok())
+    {
+        json!({ "top": n })
+    } else {
+        return Err(Error::new(
+            RegistryCode::RequestInvalid,
+            format!("`{}` is not lockfile or top-<N>", cmd.from),
+        ));
+    };
+    run_seed_polling(client, cmd, &body, Duration::from_millis(500))
+}
+
+/// Starts the seed and polls it every `every` until it is `done` (its
+/// report) or `failed` (an error).
+pub fn run_seed_polling(
+    client: &Client,
+    cmd: &SeedCommand,
+    body: &Value,
+    every: Duration,
+) -> Result<Value> {
+    let base = format!("/orgs/{}/repos/{}/seeds", cmd.org, cmd.repo);
+    let started = client.post(&base, body)?;
+    let id = started["id"].as_str().ok_or_else(|| {
+        Error::new(
+            RegistryCode::StoreUnavailable,
+            "the registry did not name the seed it started",
+        )
+    })?;
+    let mut last = started.clone();
+    loop {
+        match last["state"].as_str() {
+            Some("done") => return Ok(last),
+            Some("failed") => {
+                return Err(Error::new(
+                    RegistryCode::ProxyUpstreamUnreachable,
+                    format!(
+                        "seed {id} failed: {}",
+                        last["error"]
+                            .as_str()
+                            .unwrap_or("its package list could not be read")
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        if let (Some(done), Some(total)) = (last["processed"].as_i64(), last["total"].as_i64()) {
+            eprintln!("seed {id}: {done}/{total} packages");
+        }
+        std::thread::sleep(every);
+        last = client.get(&format!("{base}/{id}"))?;
+    }
+}
+
 /// A client of the management API.
 pub struct Client {
     agent: ureq::Agent,
@@ -203,5 +315,29 @@ pub fn run_repo(client: &Client, cmd: &RepoCommand) -> Result<Value> {
             &json!({ "name": name, "kind": kind, "repo_type": repo_type, "visibility": visibility }),
         ),
         RepoCommand::List { org } => list_all(client, &format!("/orgs/{org}/repos")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stub_lockfiles_parse() {
+        let got = parse_lockfile("# pinned\nalpha==1.0\n\nbeta  # latest\n gamma == 2 \n").unwrap();
+        assert_eq!(
+            got,
+            vec![
+                json!({ "name": "alpha", "version": "1.0" }),
+                json!({ "name": "beta" }),
+                json!({ "name": "gamma", "version": "2" }),
+            ]
+        );
+        assert!(parse_lockfile("a b c").is_err());
+        assert!(parse_lockfile("==1").is_err());
+        for bad in ["a b==1", "a==b==c", "a==1 0", "a==", "a=b", "a==1=2"] {
+            let e = parse_lockfile(&format!("ok==1\n{bad}\n")).unwrap_err();
+            assert!(e.message.contains("line 2"), "{bad}: {}", e.message);
+        }
     }
 }

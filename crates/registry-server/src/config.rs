@@ -516,6 +516,7 @@ impl Config {
             ("scheduler.renew_every", self.scheduler.renew_every),
             ("scheduler.tick", self.scheduler.tick),
             ("events.follow_interval", self.events.follow_interval),
+            ("first_fetch.retry_after", self.first_fetch.retry_after),
         ] {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));
@@ -571,6 +572,14 @@ impl Config {
                 && k.kid[1..].bytes().all(|b| b.is_ascii_digit());
             if !ok {
                 return Err(invalid("blob_urls.keys.kid", "must match ^k[0-9]+$"));
+            }
+        }
+        for (i, k) in self.blob_urls.keys.iter().enumerate() {
+            if self.blob_urls.keys[..i].iter().any(|o| o.kid == k.kid) {
+                return Err(invalid(
+                    "blob_urls.keys.kid",
+                    format!("{} is listed twice; each key needs a kid of its own", k.kid),
+                ));
             }
         }
         for (name, s) in &self.scanners {
@@ -660,6 +669,15 @@ mod tests {
         assert_eq!(
             emb.check(&[]).unwrap_err().code,
             RegistryCode::ConfigInvalid
+        );
+        let twice = parse(
+            "[[blob_urls.keys]]\nkid = \"k1\"\nfile = \"/a\"\n[[blob_urls.keys]]\nkid = \"k1\"\nfile = \"/b\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            twice.check(&[]).unwrap_err().detail.unwrap()["key"],
+            "blob_urls.keys.kid",
+            "a kid listed twice"
         );
     }
 

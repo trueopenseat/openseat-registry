@@ -8,6 +8,7 @@
 pub mod concurrency;
 pub mod crud;
 pub mod jobs;
+pub mod upstream;
 
 use crate::model::*;
 use crate::repo::Store;
@@ -41,6 +42,10 @@ where
     jobs::results_are_fenced_and_idempotent(&open().await).await;
     jobs::failures_back_off_then_die(&open().await).await;
     jobs::the_reaper_fails_expired_leases(&open().await).await;
+    jobs::first_fetch_work_outranks_everything(&open().await).await;
+    upstream::upstream_observations(&open().await).await;
+    upstream::current_decision_of_a_file(&open().await).await;
+    upstream::seeds(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

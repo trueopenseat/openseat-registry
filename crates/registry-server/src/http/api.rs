@@ -10,14 +10,16 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use registry_repo::proxy::{SeedPackage, SeedStatus};
+use registry_repo::settings::RepoSettings;
 use registry_store::{
     Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox,
-    Repository, RepositoryRepo, StoreError, StoreMeta,
+    Repository, RepositoryRepo, StoreError, StoreMeta, UpstreamRepo,
 };
 use registry_types::event::{self as ev, subject};
-use registry_types::id::{DecisionId, JobId, OrgId, RepoId};
+use registry_types::id::{DecisionId, JobId, OrgId, RepoId, RowId};
 use registry_types::name::{self, NameKind};
-use registry_types::time::{rfc3339, utc_date};
+use registry_types::time::{format_duration, rfc3339, utc_date};
 use registry_types::{
     DecisionState, Error, JobState, OrgState, Principal, RegistryCode, RepoKind, RepoState,
     Transition, Visibility,
@@ -40,7 +42,14 @@ pub fn router() -> Router<State> {
         .route("/decisions/{id}", get(get_decision))
         .route("/decisions/{id}/transitions", post(transition))
         .route("/events", get(list_events))
+        .route("/orgs/{org}/repos/{repo}/seeds", post(seed))
+        // The story 1.2 path of `seedRepo`, kept for clients of it.
+        .route("/orgs/{org}/repos/{repo}/seed", post(seed))
+        .route("/orgs/{org}/repos/{repo}/seeds/{id}", get(get_seed))
         .route("/jobs", get(list_jobs))
+        .route("/jobs/lease", post(super::jobs::lease))
+        .route("/jobs/{id}/heartbeat", post(super::jobs::heartbeat))
+        .route("/jobs/{id}/result", post(super::jobs::result))
         .route("/meta", get(meta))
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
@@ -128,6 +137,17 @@ fn org_json(o: &Organisation) -> Value {
 }
 
 fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
+    let t = state.repos.types().get(&r.repo_type).map(|t| t.as_ref());
+    let mut effective = RepoSettings::parse(r.kind, &r.config)
+        .map(|s| s.effective(r.kind, t))
+        .unwrap_or_else(|_| json!({ "fail_open": false }));
+    effective["observed_from"] = json!(r.observed_from);
+    effective["base_url"] = json!(format!(
+        "{}/{}/{}",
+        state.public_url.trim_end_matches('/'),
+        org.name,
+        r.name
+    ));
     json!({
         "id": r.id.to_string(),
         "org": org.name,
@@ -138,12 +158,7 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
         "state": r.state.as_str(),
         "revision": r.revision,
         "config": r.config,
-        "effective": {
-            "fail_open": false,
-            "allowlist": r.config.get("allowlist").cloned().unwrap_or(Value::Null),
-            "observed_from": r.observed_from,
-            "base_url": format!("{}/{}/{}", state.public_url.trim_end_matches('/'), org.name, r.name),
-        },
+        "effective": effective,
         "created_at": rfc3339(r.created_at),
         "updated_at": rfc3339(r.updated_at),
     })
@@ -414,47 +429,37 @@ struct RepoCreate {
     config: Option<Value>,
 }
 
-/// config-schema.json `x-repository-config`, strict.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct RepoConfig {
-    #[serde(default)]
-    upstream: Option<Value>,
-    #[serde(default)]
-    first_fetch: Option<Value>,
-    #[serde(default)]
-    allowlist: Option<Vec<String>>,
-    #[serde(default)]
-    members: Option<Vec<String>>,
-}
-
-fn check_repo_config(kind: RepoKind, config: &Value) -> Result<(), Error> {
-    if !config.is_object() {
-        return Err(invalid("config", "an object"));
-    }
-    let bytes = Bytes::from(config.to_string());
-    let c: RepoConfig = body(&bytes).map_err(|mut e| {
-        if let Some(d) = e.detail.as_mut() {
-            d["field"] = json!(format!("config.{}", d["field"].as_str().unwrap_or("")));
+/// config-schema.json `x-repository-config`, strict, plus the save-time
+/// rule of OQ-28: a repository whose type no enabled required scanner
+/// covers is refused unless it declares `allow_unscanned = true`.
+fn check_repo_config(
+    state: &State,
+    kind: RepoKind,
+    repo_type: &str,
+    config: &Value,
+) -> Result<RepoSettings, Error> {
+    let settings = RepoSettings::parse(kind, config)?;
+    if let Some(t) = state.repos.types().get(repo_type) {
+        if kind == RepoKind::Proxy && t.upstream().is_none() {
+            return Err(Error::new(
+                RegistryCode::RepoKindMismatch,
+                "this repository type cannot be proxied",
+            )
+            .with_detail(json!({ "kind": kind.as_str() })));
         }
-        e
-    })?;
-    if kind == RepoKind::Hosted {
-        for (f, set) in [
-            ("upstream", c.upstream.is_some()),
-            ("first_fetch", c.first_fetch.is_some()),
-            ("members", c.members.is_some()),
-        ] {
-            if set {
-                return Err(invalid(
-                    &format!("config.{f}"),
-                    "not for a hosted repository",
-                ));
-            }
+        let media_types = t.manifest().media_types.clone();
+        let covered = media_types
+            .iter()
+            .any(|m| !state.lifecycle().required_for(m).is_empty());
+        if !covered && !settings.allow_unscanned {
+            return Err(Error::new(
+                RegistryCode::RepoNoRequiredScanner,
+                "no enabled required scanner covers this repository type; set allow_unscanned = true to publish unscanned (fail-open)",
+            )
+            .with_detail(json!({ "media_types": media_types })));
         }
     }
-    Ok(())
+    Ok(settings)
 }
 
 async fn create_repo(
@@ -470,39 +475,25 @@ async fn create_repo(
     if o.state == OrgState::Disabled {
         return Err(Error::new(RegistryCode::OrgDisabled, "the organisation is disabled").into());
     }
-    let Some(t) = state.repos.types().get(&req.repo_type) else {
+    if state.repos.types().get(&req.repo_type).is_none() {
         return Err(Error::new(
             RegistryCode::RepoTypeUnknown,
             "the repository type is not registered in this binary",
         )
         .with_detail(json!({ "repo_type": req.repo_type }))
         .into());
-    };
-    if req.kind != RepoKind::Hosted {
-        // Proxy repositories arrive with story 1.2, virtual ones with 1.3.
+    }
+    if req.kind == RepoKind::Virtual {
+        // Virtual repositories arrive with story 1.3.
         return Err(Error::new(
             RegistryCode::RepoKindMismatch,
-            "this release creates hosted repositories only",
+            "this release creates hosted and proxy repositories only",
         )
         .with_detail(json!({ "kind": req.kind.as_str() }))
         .into());
     }
     let config = req.config.unwrap_or_else(|| json!({}));
-    check_repo_config(req.kind, &config)?;
-    let media_types = t.manifest().media_types.clone();
-    if media_types
-        .iter()
-        .all(|m| state.lifecycle().required_for(m).is_empty())
-    {
-        // OQ-28: a type no required scanner covers would publish nothing,
-        // or publish unscanned.
-        return Err(Error::new(
-            RegistryCode::RepoNoRequiredScanner,
-            "no enabled required scanner covers this repository type",
-        )
-        .with_detail(json!({ "media_types": media_types }))
-        .into());
-    }
+    let settings = check_repo_config(&state, req.kind, &req.repo_type, &config)?;
     let now = state.clock.now();
     let visibility = req.visibility.unwrap_or(Visibility::Public);
     let r = Repository {
@@ -518,7 +509,8 @@ async fn create_repo(
         state: RepoState::Active,
         config: config.clone(),
         head_seq: 0,
-        observed_from: Some(utc_date(now)),
+        // A proxy is observed from its first upstream observation (AD-39).
+        observed_from: (req.kind != RepoKind::Proxy).then(|| utc_date(now)),
     };
     let mut ob = Outbox::new();
     ob.event(
@@ -533,6 +525,7 @@ async fn create_repo(
                 "repo_type": r.repo_type,
                 "visibility": visibility.as_str(),
                 "config": config,
+                "fail_open": settings.fail_open(),
             }),
         )
         .repo(o.id, r.id),
@@ -594,9 +587,12 @@ async fn update_repo(
         next.state = s;
     }
     if let Some(c) = req.config {
-        check_repo_config(r.kind, &c)?;
+        check_repo_config(&state, r.kind, &r.repo_type, &c)?;
         next.config = c;
     }
+    let fail_open = RepoSettings::parse(next.kind, &next.config)
+        .map(|s| s.fail_open())
+        .unwrap_or(false);
     if next.visibility == r.visibility && next.state == r.state && next.config == r.config {
         // Nothing to change: no event, no new revision.
         return Ok(json_response(StatusCode::OK, repo_json(&state, &o, &r)));
@@ -609,7 +605,7 @@ async fn update_repo(
             &p,
             subject::REPOSITORY,
             r.id,
-            json!({ "revision": r.revision + 1, "before": view(&r), "after": view(&next), "fail_open": false }),
+            json!({ "revision": r.revision + 1, "before": view(&r), "after": view(&next), "fail_open": fail_open }),
         )
         .repo(o.id, r.id),
     );
@@ -621,6 +617,23 @@ async fn update_repo(
             StoreError::Conflict => revision_conflict(r.revision),
             e => e.into(),
         })?;
+    let upstream = |x: &Repository| {
+        RepoSettings::parse(x.kind, &x.config)
+            .ok()
+            .and_then(|s| s.upstream_url)
+    };
+    if r.kind == RepoKind::Proxy && upstream(&r) != upstream(&stored) {
+        // A new upstream: what the old one listed (and where its files
+        // were) no longer counts; packages are read again on their next
+        // request, and the root lists none until then.
+        let mut ob = Outbox::new();
+        ob.job(registry_store::kinds::render_job(r.id, None));
+        state
+            .store
+            .forget_upstream(r.id, ob, state.clock.now())
+            .await?;
+        state.jobs.notify_enqueued();
+    }
     Ok(json_response(
         StatusCode::OK,
         repo_json(&state, &o, &stored),
@@ -869,7 +882,7 @@ async fn meta(St(state): St<State>) -> ApiResult {
         .all()
         .map(|t| {
             let m = t.manifest();
-            json!({ "name": m.name, "default_hold": format!("{}s", m.default_hold.as_secs()) })
+            json!({ "name": m.name, "default_hold": format_duration(m.default_hold) })
         })
         .collect();
     let roles: Vec<&str> = state
@@ -893,5 +906,119 @@ async fn meta(St(state): St<State>) -> ApiResult {
             "scheduler_active": state.scheduler_active.load(std::sync::atomic::Ordering::SeqCst),
             "repo_types": types,
         }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedEntry {
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedReq {
+    #[serde(default)]
+    packages: Option<Vec<SeedEntry>>,
+    #[serde(default)]
+    top: Option<u32>,
+}
+
+fn seed_json(org: &str, repo: &str, st: &SeedStatus) -> Value {
+    json!({
+        "id": st.seed.id.to_string(),
+        "org": org,
+        "repo": repo,
+        "state": st.state,
+        "total": st.seed.planned.then_some(st.seed.total),
+        "processed": st.progress.processed,
+        "enqueued": st.progress.enqueued,
+        "already_known": st.progress.already_known,
+        "unknown": st.progress.unknown,
+        "failed": st.progress.failed,
+        "error": st.error,
+        "created_at": rfc3339(st.seed.created_at),
+        "updated_at": rfc3339(st.seed.updated_at),
+    })
+}
+
+/// `POST /orgs/{org}/repos/{repo}/seeds` (api-v1 `seedRepo`): records a
+/// background seed of listed packages or of the upstream's top N and
+/// answers `202` at once; the metadata reads and fetches run as jobs,
+/// followed with `GET …/seeds/{id}`.
+async fn seed(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let req: SeedReq = body(&raw)?;
+    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    if r.kind != RepoKind::Proxy {
+        return Err(Error::new(
+            RegistryCode::RepoKindMismatch,
+            "only a proxy repository can be seeded",
+        )
+        .with_detail(json!({ "kind": r.kind.as_str() }))
+        .into());
+    }
+    let packages = match (req.packages, req.top) {
+        (Some(p), None) if p.len() <= 10_000 => p,
+        (None, Some(n)) if (1..=10_000).contains(&n) => Vec::new(),
+        (Some(_), None) => return Err(invalid("packages", "at most 10000").into()),
+        (None, Some(_)) => return Err(invalid("top", "an integer from 1 to 10000").into()),
+        _ => return Err(invalid("packages", "exactly one of packages and top").into()),
+    };
+    let seed = state
+        .repos
+        .start_seed(
+            &p,
+            &r,
+            packages
+                .into_iter()
+                .map(|e| SeedPackage {
+                    name: e.name,
+                    version: e.version,
+                })
+                .collect(),
+            req.top,
+        )
+        .await?;
+    let status = state
+        .repos
+        .seed_status(&r, seed.id)
+        .await?
+        .ok_or_else(|| not_found("seed"))?;
+    let mut resp = json_response(StatusCode::ACCEPTED, seed_json(&o.name, &r.name, &status));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
+        "/api/v1/orgs/{}/repos/{}/seeds/{}",
+        o.name, r.name, seed.id
+    )) {
+        resp.headers_mut().insert(axum::http::header::LOCATION, v);
+    }
+    Ok(resp)
+}
+
+/// `GET /orgs/{org}/repos/{repo}/seeds/{id}` (api-v1 `getSeed`): how far a
+/// seed got, and its report once `done`.
+async fn get_seed(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo, id)): Path<(String, String, String)>,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    let id: RowId = id.parse().map_err(|_| not_found("seed"))?;
+    let status = state
+        .repos
+        .seed_status(&r, id)
+        .await?
+        .ok_or_else(|| not_found("seed"))?;
+    Ok(json_response(
+        StatusCode::OK,
+        seed_json(&o.name, &r.name, &status),
     ))
 }

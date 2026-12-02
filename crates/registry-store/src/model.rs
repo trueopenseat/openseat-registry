@@ -390,6 +390,31 @@ pub struct TransitionWrite {
     pub membership: MembershipOp,
 }
 
+/// A file of a proxy repository's upstream, as last observed (AD-38).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamFile {
+    pub id: RowId,
+    pub repo_id: RepoId,
+    pub package: String,
+    pub version: String,
+    pub filename: String,
+    /// Absolute URL of the file upstream.
+    pub url: String,
+    /// Lowercase hex sha256 the upstream announced, if it did.
+    pub upstream_sha256: Option<String>,
+    pub observed_at: Millis,
+    pub refreshed_at: Millis,
+}
+
+/// A file seen in an upstream package document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedFile {
+    pub version: String,
+    pub filename: String,
+    pub url: String,
+    pub upstream_sha256: Option<String>,
+}
+
 /// One column of the live schema, for the parity check (AD-27).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ColumnInfo {
@@ -406,4 +431,54 @@ pub struct AppliedMigration {
     pub number: i64,
     pub applied_at: Millis,
     pub min_compatible: i64,
+}
+
+/// A background seed of a proxy repository (api-v1 `seedRepo`, `getSeed`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seed {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub repo_id: RepoId,
+    /// The request as accepted: `{packages: [...]}` or `{top: n}`.
+    pub request: Value,
+    /// Whether its packages are listed (`seed_items`) and queued.
+    pub planned: bool,
+    /// How many packages it lists, once planned.
+    pub total: i64,
+}
+
+/// One package of a seed, as planned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedItem {
+    /// Position in the seed, from 0.
+    pub idx: i64,
+    /// `name` or `name==version`, as reported in `unknown`.
+    pub label: String,
+    pub package: String,
+    pub version: Option<String>,
+    /// The idempotency key of the `proxy.seed_package` job that handles it.
+    pub job_key: String,
+}
+
+/// What handling one package of a seed did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeedOutcome {
+    pub enqueued: i64,
+    pub already_known: i64,
+    /// The upstream does not have the package (or the listed version).
+    pub unknown: bool,
+}
+
+/// A seed's progress, summed over its packages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeedProgress {
+    /// Packages handled, failed ones included.
+    pub processed: i64,
+    pub enqueued: i64,
+    pub already_known: i64,
+    /// Labels of packages the upstream does not have, in seed order.
+    pub unknown: Vec<String>,
+    /// Labels of packages whose job went dead, in seed order.
+    pub failed: Vec<String>,
 }

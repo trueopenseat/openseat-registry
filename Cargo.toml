@@ -29,6 +29,7 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", 
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
 sha2 = "=0.11.3"
+hmac = "=0.13.0"
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }
 toml = "=1.2.3"
 flate2 = "=1.1.11"
@@ -49,8 +50,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
 base64 = "0.22"
 getrandom = "0.3"
+futures-channel = "0.3"
 hex = "0.4"
 tempfile = "3"
+serde_path_to_error = "=0.1.20"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

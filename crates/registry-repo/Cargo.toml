@@ -19,6 +19,11 @@ bytes.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_path_to_error.workspace = true
+ureq.workspace = true
+rustls.workspace = true
 
 [lints]
 workspace = true

@@ -5,7 +5,7 @@
 use crate::model::{Dedupe, NewJob};
 use registry_types::Digest;
 use registry_types::event::{kind, priority};
-use registry_types::id::RepoId;
+use registry_types::id::{RepoId, RowId};
 use serde_json::Value;
 
 /// Who runs a kind.
@@ -46,6 +46,18 @@ pub const KINDS: &[KindSpec] = &[
         executor: Executor::Internal,
         dedupe: Dedupe::Rearm,
         max_attempts: 5,
+    },
+    KindSpec {
+        name: kind::PROXY_SEED,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Forever,
+        max_attempts: 3,
+    },
+    KindSpec {
+        name: kind::PROXY_SEED_PACKAGE,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Forever,
+        max_attempts: 3,
     },
 ];
 
@@ -91,5 +103,115 @@ pub fn render_job(repo: RepoId, package: Option<&str>) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 60_000,
+    }
+}
+
+/// One part of an idempotency key: `%` and `:` percent-encoded, so a `:`
+/// inside a part can never make two keys of different parts equal.
+pub fn key_part(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A fetch of one upstream file into a proxy repository (key
+/// `fetch:<repo_id>:<package>:<version>:<filename>`, each part through
+/// [`key_part`]): one fetch per file across replicas (AD-38). `source` is
+/// `proxy_fetch`, `prescan` or `seed`.
+pub fn fetch_job(
+    repo: RepoId,
+    package: &str,
+    version: &str,
+    filename: &str,
+    prio: i64,
+    source: &str,
+) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_FETCH.to_owned(),
+        idempotency_key: format!(
+            "fetch:{repo}:{}:{}:{}",
+            key_part(package),
+            key_part(version),
+            key_part(filename)
+        ),
+        priority: prio,
+        max_attempts: spec(kind::PROXY_FETCH).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::RearmOnDead,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "package": package,
+            "version": version,
+            "filename": filename,
+            "source": source,
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+    }
+}
+
+/// Plans a background seed (key `seed:<seed_id>`): reads the top list if
+/// it asks for one, then lists its packages, each with a
+/// [`seed_package_job`].
+pub fn seed_job(repo: RepoId, seed: RowId) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_SEED.to_owned(),
+        idempotency_key: format!("seed:{seed}"),
+        priority: priority::PRESCAN,
+        max_attempts: spec(kind::PROXY_SEED).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Forever,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string(), "seed_id": seed.to_string() }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+    }
+}
+
+/// Handles package `idx` of a seed (key `seed:<seed_id>:<idx>`).
+pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_SEED_PACKAGE.to_owned(),
+        idempotency_key: format!("seed:{seed}:{idx}"),
+        priority: priority::PRESCAN,
+        max_attempts: spec(kind::PROXY_SEED_PACKAGE).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Forever,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "seed_id": seed.to_string(),
+            "idx": idx,
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_keys_are_injective_over_their_parts() {
+        let repo = RepoId::new();
+        let a = fetch_job(repo, "a:b", "1", "f", 0, "seed").idempotency_key;
+        let b = fetch_job(repo, "a", "b:1", "f", 0, "seed").idempotency_key;
+        assert_ne!(a, b, "a ':' inside a part never collides");
+        let c = fetch_job(repo, "a%3Ab", "1", "f", 0, "seed").idempotency_key;
+        assert_ne!(a, c, "nor does a literal escape");
+        assert_eq!(
+            fetch_job(repo, "demo", "1.0", "demo-1.0.tar.gz", 0, "seed").idempotency_key,
+            format!("fetch:{repo}:demo:1.0:demo-1.0.tar.gz"),
+            "plain parts are unchanged"
+        );
+        assert_eq!(key_part("1:2.0%"), "1%3A2.0%25");
     }
 }

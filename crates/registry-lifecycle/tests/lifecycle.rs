@@ -135,7 +135,7 @@ async fn the_happy_path_writes_five_events_in_order() {
     let (_dir, lc, blobs, repo) = setup().await;
     let p = Principal::bootstrap_admin();
     let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"one").await;
-    let d = lc.validated(&p, &repo, &d, &a).await.unwrap();
+    let d = lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
     assert_eq!(d.state, DecisionState::Scanning);
     let scan = lc
         .store()
@@ -209,7 +209,7 @@ async fn off_diagram_transitions_are_refused_with_no_event() {
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
     assert_eq!(e.detail.as_ref().unwrap()["from"], "staged");
     assert_eq!(lc.store().last_seq().await.unwrap(), before);
-    let d = lc.validated(&p, &repo, &d, &a).await.unwrap();
+    let d = lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
     lc.record_verdict(None, clean(a.digest)).await.unwrap();
     let d = lc.store().decision(d.id).await.unwrap().unwrap();
     assert_eq!(d.state, DecisionState::Published);
@@ -238,7 +238,7 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
     let (_dir, lc, blobs, repo) = setup().await;
     let p = Principal::bootstrap_admin();
     let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"three").await;
-    lc.validated(&p, &repo, &d, &a).await.unwrap();
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
     lc.record_verdict(None, clean(a.digest)).await.unwrap();
     let d = lc.store().decision(d.id).await.unwrap().unwrap();
     assert!(
@@ -326,7 +326,7 @@ async fn a_second_repository_reuses_the_verdict() {
     let (_dir, lc, blobs, repo) = setup().await;
     let p = Principal::bootstrap_admin();
     let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"shared").await;
-    lc.validated(&p, &repo, &d, &a).await.unwrap();
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
     lc.record_verdict(None, clean(a.digest)).await.unwrap();
     let mut other = repo.clone();
     other.id = RepoId::new();
@@ -337,7 +337,7 @@ async fn a_second_repository_reuses_the_verdict() {
         .unwrap();
     let (d2, a2) = staged(&lc, &blobs, &other, "1.0", b"shared").await;
     assert_eq!(a2.id, a.id, "one artifact row for the same file and bytes");
-    let d2 = lc.validated(&p, &other, &d2, &a2).await.unwrap();
+    let d2 = lc.validated(&p, &other, &d2, &a2, 10).await.unwrap();
     assert_eq!(
         d2.state,
         DecisionState::Published,
@@ -358,7 +358,7 @@ async fn a_findings_or_malicious_verdict_rejects_with_policy_denied() {
         let (_dir, lc, blobs, repo) = setup().await;
         let p = Principal::bootstrap_admin();
         let (d, a) = staged(&lc, &blobs, &repo, "1.0", body).await;
-        lc.validated(&p, &repo, &d, &a).await.unwrap();
+        lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
         let out = lc
             .record_verdict(None, verdict(a.digest, word))
             .await
@@ -401,9 +401,9 @@ async fn a_scan_no_required_adapter_covers_any_more_fails_closed() {
     let (_dir, lc, blobs, repo) = setup().await;
     let p = Principal::bootstrap_admin();
     let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"orphan-1").await;
-    lc.validated(&p, &repo, &d, &a).await.unwrap();
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
     let (d2, a2) = staged(&lc, &blobs, &repo, "2.0", b"orphan-2").await;
-    lc.validated(&p, &repo, &d2, &a2).await.unwrap();
+    lc.validated(&p, &repo, &d2, &a2, 10).await.unwrap();
 
     // Restarted without the scanner: a verdict that still arrives for the
     // first digest quarantines it rather than skipping it.
@@ -430,6 +430,158 @@ async fn a_scan_no_required_adapter_covers_any_more_fails_closed() {
     assert!(events.iter().all(|e| e.payload["note"].is_string()));
     // A covered scanning decision is left alone by the sweep.
     let (d3, a3) = staged(&lc, &blobs, &repo, "3.0", b"covered").await;
-    lc.validated(&p, &repo, &d3, &a3).await.unwrap();
+    lc.validated(&p, &repo, &d3, &a3, 10).await.unwrap();
     assert_eq!(lc.fail_closed_uncovered(&repo).await.unwrap(), 0);
+}
+
+/// OQ-28: a repository that declared `allow_unscanned = true` publishes a
+/// file no required adapter covers (fail-open, audited in the decision's
+/// event note); without the flag the same file is quarantined.
+#[tokio::test]
+async fn allow_unscanned_publishes_without_a_scan() {
+    let (_dir, lc, blobs, mut repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let bare = lifecycle_without_scanners(&lc, &blobs);
+    repo.config = serde_json::json!({ "allow_unscanned": true });
+    repo = lc
+        .store()
+        .update_repository(&repo, Outbox::new(), 2)
+        .await
+        .unwrap();
+    assert!(registry_lifecycle::allows_unscanned(&repo));
+    let (d, a) = staged(&bare, &blobs, &repo, "1.0", b"unscanned").await;
+    let d = bare.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    assert_eq!(d.state, DecisionState::Published);
+    let published = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.published"))
+        .await
+        .unwrap();
+    assert!(
+        published[0].payload["note"]
+            .as_str()
+            .unwrap()
+            .contains("fail-open")
+    );
+    repo.config = serde_json::json!({});
+    let repo = lc
+        .store()
+        .update_repository(&repo, Outbox::new(), 3)
+        .await
+        .unwrap();
+    assert!(!registry_lifecycle::allows_unscanned(&repo));
+    let (d2, a2) = staged(&bare, &blobs, &repo, "2.0", b"refused").await;
+    let d2 = bare.validated(&p, &repo, &d2, &a2, 10).await.unwrap();
+    assert_eq!(d2.state, DecisionState::Quarantined);
+}
+
+/// OQ-28, G5: in a repository that declared `allow_unscanned = true`, a
+/// decision left scanning when its scanner went away is published, not
+/// quarantined, both when a late verdict arrives (`record_verdict`) and by
+/// the start-up sweep (`fail_closed_uncovered`).
+#[tokio::test]
+async fn allow_unscanned_publishes_what_a_removed_scanner_left_behind() {
+    let (_dir, lc, blobs, mut repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    repo.config = serde_json::json!({ "allow_unscanned": true });
+    repo = lc
+        .store()
+        .update_repository(&repo, Outbox::new(), 2)
+        .await
+        .unwrap();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"late-verdict").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let (d2, a2) = staged(&lc, &blobs, &repo, "2.0", b"swept").await;
+    lc.validated(&p, &repo, &d2, &a2, 10).await.unwrap();
+
+    // Restarted without the scanner.
+    let after = lifecycle_without_scanners(&lc, &blobs);
+    let out = after.record_verdict(None, clean(a.digest)).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].state, DecisionState::Published, "the verdict path");
+    assert_eq!(after.fail_closed_uncovered(&repo).await.unwrap(), 1);
+    let d2 = lc.store().decision(d2.id).await.unwrap().unwrap();
+    assert_eq!(d2.state, DecisionState::Published, "the start-up sweep");
+    assert_eq!(d2.reason, None);
+    let published = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.published"))
+        .await
+        .unwrap();
+    assert_eq!(published.len(), 2);
+    assert!(
+        published.iter().all(|e| e.payload["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("fail-open"))),
+        "both audited as fail-open"
+    );
+    for digest in [a.digest, a2.digest] {
+        assert!(
+            lc.store()
+                .open_member_files(repo.id, "pkg")
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.digest == digest),
+            "served"
+        );
+    }
+}
+
+/// R7: a dead required scan quarantines every decision waiting on that
+/// digest with `lifecycle.scanner_unavailable`; a published one is left.
+#[tokio::test]
+async fn a_dead_scan_quarantines_what_waits_on_it() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = changes.clone();
+    let lc = lc.on_change(Arc::new(move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"dead-scan").await;
+    lc.validated(&p, &repo, &d, &a, 0).await.unwrap();
+    let before = changes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(before >= 1, "the change hook ran");
+    let job = lc
+        .store()
+        .job_by_key("scan", &format!("scan:{}:stub:1:0", a.digest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.priority, 0, "the scan runs at the fetch's priority");
+    assert!(job.payload["blob_url"].is_null(), "no URL or bytes stored");
+    let out = lc.scan_dead_digest(a.digest).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].state, DecisionState::Quarantined);
+    assert_eq!(
+        out[0].reason.as_deref(),
+        Some("lifecycle.scanner_unavailable")
+    );
+    assert!(changes.load(std::sync::atomic::Ordering::SeqCst) > before);
+    assert!(lc.scan_dead_digest(a.digest).await.unwrap().is_empty());
+}
+
+/// A first request lifts a pre-scan's scan to priority 0; it never
+/// lowers one.
+#[tokio::test]
+async fn lift_scans_only_raises_priority() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"prescanned").await;
+    lc.validated(&p, &repo, &d, &a, 50).await.unwrap();
+    let key = format!("scan:{}:stub:1:0", a.digest);
+    let prio = || async {
+        lc.store()
+            .job_by_key("scan", &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .priority
+    };
+    assert_eq!(prio().await, 50);
+    lc.lift_scans(&a, 80).await.unwrap();
+    assert_eq!(prio().await, 50);
+    lc.lift_scans(&a, 0).await.unwrap();
+    assert_eq!(prio().await, 0);
 }

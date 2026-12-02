@@ -16,6 +16,8 @@ mod lifecycle;
 mod meta;
 mod orgs;
 mod rows;
+mod seeds;
+mod upstream;
 
 use crate::model::{AppliedMigration, NewEvent, Outbox};
 use crate::repo::{StoreError, StoreResult};
@@ -31,10 +33,22 @@ use std::time::Duration;
 /// The migrations of one backend, in order: (number, SQL). Forward-only:
 /// a file is never changed after a release contains it. Each file starts
 /// with `-- min_compatible: N`.
-const SQLITE_MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("../../migrations/sqlite/0001_core.sql"))];
-const POSTGRES_MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("../../migrations/postgres/0001_core.sql"))];
+const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/sqlite/0001_core.sql")),
+    (2, include_str!("../../migrations/sqlite/0002_proxy.sql")),
+    (
+        3,
+        include_str!("../../migrations/sqlite/0003_upstream_checks_and_seeds.sql"),
+    ),
+];
+const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/postgres/0001_core.sql")),
+    (2, include_str!("../../migrations/postgres/0002_proxy.sql")),
+    (
+        3,
+        include_str!("../../migrations/postgres/0003_upstream_checks_and_seeds.sql"),
+    ),
+];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
 const MIGRATION_LOCK: i64 = 0x6f73_7272_6d69_6772;

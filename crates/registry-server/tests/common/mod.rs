@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod upstream;
+
 use registry_server::Running;
 use registry_server::config::{self, Config};
 use reqwest::StatusCode;
@@ -72,22 +74,52 @@ pub struct Reg {
     pub backend: Backend,
 }
 
+/// A required stub scanner served by an external worker over
+/// `/api/v1/jobs/*` (see [`Reg::spawn_adapter`]).
+pub const EXTERNAL_STUB_SCANNER: &str = r#"
+[scanners.stub]
+required = true
+media_types = ["application/vnd.openseat.stub.archive"]
+egress = "none"
+"#;
+
 /// The config text for a test registry in `dir`.
 pub async fn config_text(backend: Backend, dir: &Path) -> String {
+    config_text_with(backend, dir, STUB_SCANNER).await
+}
+
+/// The job and scheduler timings of test registries.
+pub const TIMINGS: &str = r#"
+[jobs]
+poll_interval = "50ms"
+[scheduler]
+renew_every = "200ms"
+tick = "500ms"
+"#;
+
+/// As [`config_text`], with `scanners` as the scanner tables.
+pub async fn config_text_with(backend: Backend, dir: &Path, scanners: &str) -> String {
+    config_text_timed(backend, dir, scanners, TIMINGS).await
+}
+
+/// As [`config_text_with`], with `timings` (`[jobs]`, `[scheduler]`, …) in
+/// place of [`TIMINGS`].
+pub async fn config_text_timed(
+    backend: Backend,
+    dir: &Path,
+    scanners: &str,
+    timings: &str,
+) -> String {
     let mut text = format!(
         r#"
 [server]
 listen = "127.0.0.1:0"
 [data]
 dir = "{data}"
-[jobs]
-poll_interval = "50ms"
-[scheduler]
-renew_every = "200ms"
-tick = "500ms"
+{timings}
 [telemetry]
 log_format = "text"
-{STUB_SCANNER}
+{scanners}
 "#,
         data = dir.join("data").display()
     );
@@ -99,7 +131,7 @@ log_format = "text"
             "osr_testtesttesttesttesttesttesttesttesttest",
         )
         .unwrap();
-        std::fs::write(dir.join("k1.key"), "not used before story 1.2").unwrap();
+        std::fs::write(dir.join("k1.key"), "ab".repeat(32)).unwrap();
         text.push_str(&format!(
             r#"
 [store]
@@ -129,10 +161,36 @@ pub async fn start_with(backend: Backend, extra: &str) -> Reg {
     start_text(backend, dir, &text).await
 }
 
+/// Starts a registry whose stub scanner is an external worker, with
+/// `extra` config appended (an `extra` holding `[jobs]` replaces
+/// [`TIMINGS`]); spawn the worker with [`Reg::spawn_adapter`].
+pub async fn start_external(backend: Backend, extra: &str) -> Reg {
+    let dir = tempfile::tempdir().unwrap();
+    let text = if extra.contains("[jobs]") {
+        config_text_timed(backend, dir.path(), EXTERNAL_STUB_SCANNER, extra).await
+    } else {
+        format!(
+            "{}\n{extra}",
+            config_text_with(backend, dir.path(), EXTERNAL_STUB_SCANNER).await
+        )
+    };
+    start_text(backend, dir, &text).await
+}
+
 /// Starts a registry in `dir` with exactly this config text.
 pub async fn start_text(backend: Backend, dir: tempfile::TempDir, text: &str) -> Reg {
+    start_text_with_types(backend, dir, text, registry_server::app::type_registry()).await
+}
+
+/// As [`start_text`], with these repository types.
+pub async fn start_text_with_types(
+    backend: Backend,
+    dir: tempfile::TempDir,
+    text: &str,
+    types: registry_repo::TypeRegistry,
+) -> Reg {
     let c: Config = config::parse(text).unwrap();
-    let running = registry_server::start(c)
+    let running = registry_server::start_with_types(c, types)
         .await
         .expect("the registry starts");
     let token = std::fs::read_to_string(&running.token_file)
@@ -170,7 +228,7 @@ impl Reg {
         self.dir.path().join("data").join("blobs")
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder) -> Resp {
+    pub async fn send(&self, rb: reqwest::RequestBuilder) -> Resp {
         let r = rb.send().await.unwrap();
         Resp {
             status: r.status(),
@@ -357,6 +415,94 @@ impl Reg {
     /// The running registry's state.
     pub fn state(&self) -> std::sync::Arc<registry_server::app::AppState> {
         self.running.as_ref().unwrap().state.clone()
+    }
+
+    /// Starts the stub scanner adapter as an external worker: it leases
+    /// over HTTP, reads each blob by its signed URL and answers after the
+    /// archive's `scan_delay_ms`. Stops with the returned sender.
+    pub fn spawn_adapter(&self) -> tokio::sync::watch::Sender<bool> {
+        let client = std::sync::Arc::new(registry_worker_kit::HttpLeaseClient::new(
+            &self.base,
+            &self.token,
+        ));
+        let adapter = registry_testkit::StubAdapter::new(client, "stub", "1", "external-stub");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(adapter.run(rx));
+        tx
+    }
+
+    /// Creates org `default` (once) and a proxy repository over `upstream`
+    /// with extra config fields merged in.
+    pub async fn proxy(&self, name: &str, upstream: &str, config: Value) -> Value {
+        let r = self
+            .post("/api/v1/orgs", json!({ "name": "default" }))
+            .await;
+        assert!(
+            r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT,
+            "{:?}",
+            r.json()
+        );
+        let mut c = json!({ "upstream": { "url": upstream } });
+        if let (Some(c), Some(extra)) = (c.as_object_mut(), config.as_object()) {
+            for (k, v) in extra {
+                c.insert(k.clone(), v.clone());
+            }
+        }
+        let r = self
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": name, "kind": "proxy", "repo_type": "stub", "config": c }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        r.json()
+    }
+
+    /// A job by kind and key, from the admin jobs list.
+    pub async fn jobs(&self, kind: &str) -> Vec<Value> {
+        self.admin_get(&format!("/api/v1/jobs?kind={kind}&limit=500"))
+            .await
+            .json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The current decisions of a repository's package.
+    pub async fn files(&self, repo: &str, package: &str) -> Vec<Value> {
+        self.admin_get(&format!(
+            "/api/v1/orgs/default/repos/{repo}/files?package={package}"
+        ))
+        .await
+        .json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Waits until the file's decision in `repo` reaches `state`.
+    pub async fn wait_file_state(
+        &self,
+        repo: &str,
+        package: &str,
+        version: &str,
+        state: &str,
+    ) -> Value {
+        for _ in 0..600 {
+            if let Some(d) = self
+                .files(repo, package)
+                .await
+                .into_iter()
+                .find(|d| d["artifact"]["version"] == version && d["state"] == state)
+            {
+                return d;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "{package} {version} in {repo} never reached {state}: {:?}",
+            self.files(repo, package).await
+        );
     }
 }
 

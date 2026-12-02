@@ -14,6 +14,8 @@
 //! One implementation over `object_store`, so the filesystem and S3 share
 //! code (story 1.4 adds the S3 constructor).
 
+pub mod signed;
+
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use object_store::local::LocalFileSystem;
@@ -321,6 +323,11 @@ impl BlobStore {
     /// Opens a granted blob, whole or a range of it.
     pub async fn open(&self, grant: &ReadGrant, range: Option<ByteRange>) -> Result<BlobBody> {
         let key = content_key(&grant.digest);
+        if let Some(r) = range
+            && r.end.is_some_and(|end| end < r.start)
+        {
+            return Err(self.unsatisfiable(&key, None).await);
+        }
         let options = GetOptions {
             range: range.map(|r| match r.end {
                 Some(end) => GetRange::Bounded(r.start..end.saturating_add(1)),
@@ -336,6 +343,9 @@ impl BlobStore {
                     grant.digest
                 )));
             }
+            // A range the blob cannot satisfy is the caller's, not the
+            // store's, fault.
+            Err(e) if range.is_some() => return Err(self.unsatisfiable(&key, Some(e)).await),
             Err(e) => return Err(store_error(e)),
         };
         let total = got.meta.size;
@@ -350,6 +360,19 @@ impl BlobStore {
             range: served,
             stream,
         })
+    }
+
+    /// `request.range_not_satisfiable` with the blob's size, when the blob
+    /// is there; else the store's error.
+    async fn unsatisfiable(&self, key: &ObjPath, cause: Option<object_store::Error>) -> Error {
+        match self.inner.head(key).await {
+            Ok(meta) => Error::new(
+                RegistryCode::RequestRangeNotSatisfiable,
+                "the range is outside the blob",
+            )
+            .with_detail(serde_json::json!({ "size": meta.size })),
+            Err(e) => store_error(cause.unwrap_or(e)),
+        }
     }
 
     /// Whether the store answers: writes and removes a probe object.
@@ -379,6 +402,54 @@ impl BlobStore {
             Err(e) => Err(store_error(e)),
         }
     }
+}
+
+/// Passes `stream` through while hashing it, and fails it at its end when
+/// the bytes are not `expect`. The last chunk is held back until the hash
+/// is known, so a reader never receives the whole of a mismatching body.
+pub fn verify_digest(stream: ByteStream, expect: Digest) -> ByteStream {
+    struct State {
+        inner: ByteStream,
+        hasher: Option<Sha256>,
+        held: Option<Bytes>,
+    }
+    let state = State {
+        inner: stream,
+        hasher: Some(Sha256::new()),
+        held: None,
+    };
+    futures_util::stream::unfold(state, move |mut st| async move {
+        loop {
+            let hasher = st.hasher.as_mut()?;
+            match st.inner.next().await {
+                Some(Ok(chunk)) => {
+                    hasher.update(&chunk);
+                    if let Some(prev) = st.held.replace(chunk) {
+                        return Some((Ok(prev), st));
+                    }
+                }
+                Some(Err(e)) => {
+                    st.hasher = None;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    let out: [u8; 32] = st.hasher.take()?.finalize().into();
+                    let actual = Digest::from_bytes(out);
+                    if actual != expect {
+                        return Some((
+                            Err(std::io::Error::other(format!(
+                                "the bytes are {actual}, not the announced {expect}"
+                            ))),
+                            st,
+                        ));
+                    }
+                    let last = st.held.take()?;
+                    return Some((Ok(last), st));
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 /// A [`ByteStream`] over bytes in memory.
@@ -449,6 +520,78 @@ mod tests {
         assert_eq!(
             r.stream.next().await.unwrap().unwrap(),
             Bytes::from_static(b"blo")
+        );
+    }
+
+    /// A range the blob cannot satisfy is the caller's 416, with the size;
+    /// a missing blob stays the store's error.
+    #[tokio::test]
+    async fn an_unsatisfiable_range_is_416_not_a_store_error() {
+        let (_dir, s) = store();
+        let body = Bytes::from_static(b"hello blob");
+        let staged = s.stage(bytes_stream(body.clone()), 1024).await.unwrap();
+        let p = s.promote(staged, None).await.unwrap();
+        let grant = ReadGrant::membership(p.digest());
+        for (start, end) in [(10, None), (50, Some(60)), (5, Some(2))] {
+            let e = s
+                .open(&grant, Some(ByteRange { start, end }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                e.code,
+                RegistryCode::RequestRangeNotSatisfiable,
+                "{start}-{end:?}"
+            );
+            assert_eq!(e.detail.unwrap()["size"], 10);
+        }
+        let missing = ReadGrant::membership(digest_of(b"absent"));
+        let e = s
+            .open(
+                &missing,
+                Some(ByteRange {
+                    start: 1,
+                    end: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable);
+    }
+
+    async fn collect(mut s: ByteStream) -> (Vec<u8>, Option<std::io::Error>) {
+        let mut got = Vec::new();
+        while let Some(c) = s.next().await {
+            match c {
+                Ok(b) => got.extend_from_slice(&b),
+                Err(e) => return (got, Some(e)),
+            }
+        }
+        (got, None)
+    }
+
+    /// A verified stream passes matching bytes whole, and fails a
+    /// mismatching one before its last chunk.
+    #[tokio::test]
+    async fn verify_digest_never_hands_out_a_whole_mismatching_body() {
+        let chunks = || {
+            futures_util::stream::iter(vec![
+                Ok(Bytes::from_static(b"one ")),
+                Ok(Bytes::from_static(b"two ")),
+                Ok(Bytes::from_static(b"three")),
+            ])
+            .boxed()
+        };
+        let good = digest_of(b"one two three");
+        let (got, err) = collect(verify_digest(chunks(), good)).await;
+        assert_eq!(got, b"one two three");
+        assert!(err.is_none());
+        let (got, err) = collect(verify_digest(chunks(), digest_of(b"other"))).await;
+        assert_eq!(got, b"one two ", "the last chunk is withheld");
+        assert!(err.unwrap().to_string().contains("not the announced"));
+        let (got, err) = collect(verify_digest(bytes_stream(Bytes::new()), good)).await;
+        assert!(
+            got.is_empty() && err.is_some(),
+            "an empty body is checked too"
         );
     }
 

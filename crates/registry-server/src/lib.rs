@@ -9,4 +9,4 @@ pub mod http;
 pub mod lease;
 pub mod scheduler;
 
-pub use app::{Running, start};
+pub use app::{Running, start, start_with_types};

@@ -1,17 +1,21 @@
-//! The server side of the lease contract for embedded adapters: an
+//! The server side of the lease contract (job-lease.yaml): one
 //! implementation of the worker kit's `LeaseClient` over the job service
-//! and the lifecycle (job-lease.yaml semantics, in process). Story 1.2
-//! serves the same backend over `/api/v1/jobs/*`.
-#![cfg_attr(not(feature = "test-fixtures"), allow(dead_code))]
+//! and the lifecycle, used in process by embedded adapters and over
+//! `/api/v1/jobs/*` by external workers. Scan jobs leave with a signed,
+//! expiring, digest-bound blob URL (signed-blob-url.md); results are fenced
+//! and idempotent (AD-33); a scan that goes dead quarantines what waits on
+//! it (R7).
 
-use registry_jobs::Jobs;
+use registry_jobs::{Executor, Jobs, spec};
 use registry_lifecycle::{Lifecycle, NewVerdict};
-use registry_store::{Completion, JobRepo, Outbox, SqlStore};
+use registry_repo::Repos;
+use registry_store::{Completion, Job, JobRepo, LifecycleRepo, Outbox, SqlStore};
+use registry_types::event::kind;
 use registry_types::id::JobId;
 use registry_types::time::{SharedClock, rfc3339};
 use registry_types::{Error, JobState, RegistryCode, Result};
 use registry_worker_kit::{
-    BoxFuture, Heartbeat, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
+    BlobLimits, BoxFuture, Heartbeat, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
     ResultStatus, parse_wait,
 };
 use serde_json::Value;
@@ -21,7 +25,30 @@ pub struct LeaseBackend {
     pub store: SqlStore,
     pub jobs: Jobs<SqlStore>,
     pub lifecycle: Lifecycle<SqlStore>,
+    pub repos: Repos<SqlStore>,
     pub clock: SharedClock,
+    /// Added to a job's timeout for its blob URL's lifetime.
+    pub url_margin: Duration,
+}
+
+/// After a job went `dead`: a dead scan quarantines every decision still
+/// waiting on its digest (`lifecycle.scanner_unavailable`, INV-6).
+pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
+    if job.state != JobState::Dead || job.kind != kind::SCAN {
+        return;
+    }
+    let Some(digest) = job.subject_digest else {
+        return;
+    };
+    match lifecycle.scan_dead_digest(digest).await {
+        Ok(q) if !q.is_empty() => {
+            tracing::warn!(job = %job.id, %digest, quarantined = q.len(), "a required scan went dead; quarantined what waited on it");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(job = %job.id, error = %e, "quarantining after a dead scan failed")
+        }
+    }
 }
 
 fn job_id(text: &str) -> Result<JobId> {
@@ -61,7 +88,8 @@ impl LeaseBackend {
         match r.outcome {
             JobOutcome::Failed => {
                 let why = r.error.map_or_else(|| "failed".to_owned(), |e| e.code);
-                self.jobs.fail(&job, r.fencing, &why).await?;
+                let after = self.jobs.fail(&job, r.fencing, &why).await?;
+                after_dead(&self.lifecycle, &after).await;
                 Ok(ResultStatus::Recorded)
             }
             JobOutcome::Cancelled => {
@@ -92,7 +120,8 @@ impl LeaseBackend {
                 }
                 if status != "completed" || verdict == "error" {
                     // An error result is retried as a job failure (AD-31).
-                    self.jobs.fail(&job, r.fencing, "scan.error").await?;
+                    let after = self.jobs.fail(&job, r.fencing, "scan.error").await?;
+                    after_dead(&self.lifecycle, &after).await;
                     return Ok(ResultStatus::Recorded);
                 }
                 let adapter = job.payload["adapter"]
@@ -141,10 +170,77 @@ impl LeaseBackend {
     }
 }
 
+fn request_invalid(field: &str, problem: &str) -> Error {
+    Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+        .with_detail(serde_json::json!({ "field": field, "problem": problem }))
+}
+
+/// Checks a lease request against job-lease.yaml `LeaseRequest`: external
+/// kinds only (internal ones are claimed in process), `max` 1–32, `wait`
+/// `<int>(ms|s)`, a worker name of at most 128 characters.
+pub fn check_lease_request(req: &LeaseRequest) -> Result<Duration> {
+    if req.kinds.is_empty() {
+        return Err(request_invalid("kinds", "at least one kind"));
+    }
+    for k in &req.kinds {
+        if spec(k).is_none_or(|s| s.executor != Executor::External) {
+            return Err(Error::new(
+                RegistryCode::JobsUnknownKind,
+                "the kind is not leasable here",
+            )
+            .with_detail(serde_json::json!({ "kind": k })));
+        }
+    }
+    if !(1..=32).contains(&req.max) {
+        return Err(request_invalid("max", "an integer from 1 to 32"));
+    }
+    if req.worker.is_empty() || req.worker.chars().count() > 128 {
+        return Err(request_invalid("worker", "1 to 128 characters"));
+    }
+    parse_wait(&req.wait).ok_or_else(|| request_invalid("wait", "a duration like 250ms or 30s"))
+}
+
+impl LeaseBackend {
+    /// A scan job's payload with its signed blob URL: valid for the job's
+    /// timeout plus `blob_urls.margin` from this grant.
+    fn with_blob_url(&self, j: &Job) -> serde_json::Value {
+        let mut payload = j.payload.clone();
+        if let (Some(signer), Some(digest)) = (self.repos.signer(), j.subject_digest)
+            && j.kind == kind::SCAN
+        {
+            let margin = i64::try_from(self.url_margin.as_millis()).unwrap_or(0);
+            let exp = self
+                .clock
+                .now()
+                .saturating_add(j.timeout_ms)
+                .saturating_add(margin);
+            payload["blob_url"] = serde_json::Value::from(signer.url(
+                self.repos.public_url(),
+                digest,
+                &j.id.to_string(),
+                exp,
+            ));
+        }
+        payload
+    }
+
+    /// Whether the work of a leased job is no longer needed: a scan whose
+    /// digest no decision waits on any more.
+    async fn cancelled(&self, j: &Job) -> Result<bool> {
+        if j.kind != kind::SCAN {
+            return Ok(false);
+        }
+        let Some(digest) = j.subject_digest else {
+            return Ok(false);
+        };
+        Ok(self.store.scanning_for_digest(digest).await?.is_empty())
+    }
+}
+
 impl LeaseClient for LeaseBackend {
     fn lease(&self, req: LeaseRequest) -> BoxFuture<'_, Result<Vec<LeasedJob>>> {
         Box::pin(async move {
-            let wait = parse_wait(&req.wait).unwrap_or(Duration::from_secs(30));
+            let wait = check_lease_request(&req)?;
             let max = usize::try_from(req.max).unwrap_or(1);
             let jobs = self
                 .jobs
@@ -155,6 +251,7 @@ impl LeaseClient for LeaseBackend {
                 .into_iter()
                 .map(|j| LeasedJob {
                     id: j.id.to_string(),
+                    payload: self.with_blob_url(&j),
                     kind: j.kind,
                     fencing: j.fencing,
                     attempt: j.attempts,
@@ -162,7 +259,6 @@ impl LeaseClient for LeaseBackend {
                     lease_ttl_ms: ttl,
                     timeout_ms: j.timeout_ms,
                     idempotency_key: j.idempotency_key,
-                    payload: j.payload,
                 })
                 .collect())
         })
@@ -171,11 +267,59 @@ impl LeaseClient for LeaseBackend {
     fn heartbeat(&self, job: &str, fencing: i64) -> BoxFuture<'_, Result<Heartbeat>> {
         let job = job.to_owned();
         Box::pin(async move {
-            let j = self.jobs.heartbeat(job_id(&job)?, fencing).await?;
+            let id = job_id(&job)?;
+            if self.store.job(id).await?.is_none() {
+                return Err(Error::new(RegistryCode::JobsNotFound, "no such job"));
+            }
+            let j = self.jobs.heartbeat(id, fencing).await?;
             Ok(Heartbeat {
                 lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
-                cancel: false,
+                cancel: self.cancelled(&j).await?,
             })
+        })
+    }
+
+    fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>> {
+        let url = url.to_owned();
+        Box::pin(async move {
+            use futures_util::StreamExt;
+            use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+            let after = url
+                .split_once(registry_blob::signed::PATH_PREFIX)
+                .map(|(_, rest)| rest)
+                .ok_or_else(|| Error::new(RegistryCode::BlobUrlInvalid, "not a blob URL"))?;
+            let (hex, query) = match after.split_once('?') {
+                Some((h, q)) => (h, Some(q)),
+                None => (after, None),
+            };
+            let mut body = self.repos.open_signed(hex, query, None).await?;
+            if body.total > limits.max_bytes {
+                return Err(Error::new(
+                    RegistryCode::RequestTooLarge,
+                    "the blob is larger than its job says",
+                )
+                .with_detail(serde_json::json!({ "limit_bytes": limits.max_bytes })));
+            }
+            let io = |e: std::io::Error| {
+                Error::new(
+                    RegistryCode::BlobUnavailable,
+                    format!("reading the blob: {e}"),
+                )
+            };
+            // To a file, as the HTTP client does: never the whole blob in
+            // memory.
+            let spool = async {
+                let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(io)?);
+                while let Some(chunk) = body.stream.next().await {
+                    file.write_all(&chunk.map_err(io)?).await.map_err(io)?;
+                }
+                file.flush().await.map_err(io)?;
+                file.rewind().await.map_err(io)?;
+                Ok::<_, Error>(file.into_std().await)
+            };
+            tokio::time::timeout(limits.timeout, spool)
+                .await
+                .map_err(|_| io(std::io::Error::other("the job's timeout passed")))?
         })
     }
 

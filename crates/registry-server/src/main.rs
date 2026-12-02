@@ -1,7 +1,7 @@
 //! `openseat-registry`: `serve`, `check` and the admin subcommands.
 
 use clap::{Parser, Subcommand};
-use registry_cli::{Client, Connection, OrgCommand, RepoCommand};
+use registry_cli::{Client, Connection, OrgCommand, RepoCommand, SeedCommand};
 use registry_server::config::{self, Config, LogFormat, Role};
 use registry_types::Error;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,14 @@ enum Command {
         #[command(subcommand)]
         cmd: RepoCommand,
     },
+    /// Queue fetch-and-scan of a proxy's packages from a lockfile or the
+    /// upstream's top N (calls /api/v1).
+    Seed {
+        #[command(flatten)]
+        conn: Connection,
+        #[command(flatten)]
+        cmd: SeedCommand,
+    },
 }
 
 fn fail(e: &Error) -> ExitCode {
@@ -102,6 +110,17 @@ fn main() -> ExitCode {
             }
             println!("# the configuration is valid; effective values:");
             print!("{}", c.effective_toml());
+            // Per-type first-fetch hold defaults (a proxy's own
+            // first_fetch.hold wins).
+            println!("# repository types in this binary (default first-fetch hold):");
+            for t in registry_server::app::type_registry().all() {
+                let m = t.manifest();
+                println!(
+                    "#   {} {}",
+                    m.name,
+                    registry_types::time::format_duration(m.default_hold)
+                );
+            }
             ExitCode::SUCCESS
         }
         Command::Serve {
@@ -137,6 +156,15 @@ fn main() -> ExitCode {
         }
         Command::Org { conn, cmd } => {
             match Client::connect(&conn).and_then(|client| registry_cli::run_org(&client, &cmd)) {
+                Ok(v) => {
+                    print(&v);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        Command::Seed { conn, cmd } => {
+            match Client::connect(&conn).and_then(|client| registry_cli::run_seed(&client, &cmd)) {
                 Ok(v) => {
                     print(&v);
                     ExitCode::SUCCESS

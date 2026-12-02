@@ -402,3 +402,71 @@ fn the_stub_journey_runs_through_the_binary() {
     assert!(term.success());
     assert!(child.wait().unwrap().success());
 }
+
+/// Story 1.2 crit 3: `check` reports each repository type's default
+/// first-fetch hold (pypi 12 s, every other type 30 s).
+#[test]
+fn check_reports_the_default_hold_of_each_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("good.toml");
+    std::fs::write(&good, "[server]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+    let (code, out, err) = run(&["check", "--config", good.to_str().unwrap()], dir.path());
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("default first-fetch hold"), "{out}");
+    assert!(out.contains("#   stub 30s"), "{out}");
+}
+
+/// Story 1.2 crit 8: `seed --from top-<N>` through the binary, against a
+/// proxy over a local stub upstream.
+#[tokio::test(flavor = "multi_thread")]
+async fn seed_runs_through_the_binary() {
+    let up = common::upstream::StubUpstream::start().await;
+    up.add_stub("popular", "1.0", None, 0);
+    let reg = common::start(common::Backend::Sqlite).await;
+    reg.proxy("px", &up.url, serde_json::json!({})).await;
+    let token = reg.running.as_ref().unwrap().token_file.clone();
+    let args: Vec<String> = vec![
+        "seed".into(),
+        "default".into(),
+        "px".into(),
+        "--from".into(),
+        "top-5".into(),
+        "--url".into(),
+        reg.base.clone(),
+        "--token-file".into(),
+        token.to_string_lossy().into_owned(),
+    ];
+    let cwd = reg.dir.path().to_path_buf();
+    let (code, out, err) = tokio::task::spawn_blocking(move || run_owned(&args, &cwd))
+        .await
+        .unwrap();
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["state"], "done", "{v}");
+    assert_eq!(v["enqueued"], 1, "{v}");
+    reg.wait_file_state("px", "popular", "1.0", "published")
+        .await;
+    let mut lock = reg.dir.path().to_path_buf();
+    lock.push("bad.lock");
+    std::fs::write(&lock, "a b\n").unwrap();
+    let args: Vec<String> = vec![
+        "seed".into(),
+        "default".into(),
+        "px".into(),
+        "--from".into(),
+        "lockfile".into(),
+        lock.to_string_lossy().into_owned(),
+        "--url".into(),
+        reg.base.clone(),
+        "--token-file".into(),
+        token.to_string_lossy().into_owned(),
+    ];
+    let cwd = reg.dir.path().to_path_buf();
+    let (code, _, err) = tokio::task::spawn_blocking(move || run_owned(&args, &cwd))
+        .await
+        .unwrap();
+    assert_ne!(code, 0);
+    assert!(err.contains("request.invalid"), "{err}");
+    reg.stop().await;
+    up.stop();
+}

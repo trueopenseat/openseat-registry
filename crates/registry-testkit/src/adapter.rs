@@ -8,6 +8,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// How waiting out a scan ended.
+enum Waited {
+    Done,
+    Cancelled,
+    Stopped,
+}
+
 pub struct StubAdapter {
     client: Arc<dyn LeaseClient>,
     name: String,
@@ -26,14 +38,15 @@ impl StubAdapter {
     }
 
     /// Waits out a scan of `delay`, heartbeating at a third of the lease
-    /// so a long scan keeps its job. False when `stop` turned true or the
-    /// lease was lost (the job is then someone else's).
+    /// so a long scan keeps its job. `Done` when it ran out; `Cancelled`
+    /// when the registry no longer needs it; `Stopped` when `stop` turned
+    /// true or the lease was lost (the job is then someone else's).
     async fn scan_for(
         &self,
         job: &LeasedJob,
         delay: Duration,
         stop: &mut watch::Receiver<bool>,
-    ) -> bool {
+    ) -> Waited {
         let ttl = u64::try_from(job.lease_ttl_ms).unwrap_or(60_000).max(3);
         let every = Duration::from_millis(ttl / 3);
         let done = tokio::time::sleep(delay);
@@ -41,13 +54,13 @@ impl StubAdapter {
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         loop {
             tokio::select! {
-                _ = &mut done => return true,
-                _ = stop.changed() => return false,
+                _ = &mut done => return Waited::Done,
+                _ = stop.changed() => return Waited::Stopped,
                 _ = beat.tick() => {
                     match self.client.heartbeat(&job.id, job.fencing).await {
-                        Ok(h) if h.cancel => return false,
+                        Ok(h) if h.cancel => return Waited::Cancelled,
                         Ok(_) => {}
-                        Err(e) if e.code == registry_types::RegistryCode::JobsLeaseLost => return false,
+                        Err(e) if e.code == registry_types::RegistryCode::JobsLeaseLost => return Waited::Stopped,
                         Err(e) => tracing::warn!(job = %job.id, error = %e, "stub adapter heartbeat failed"),
                     }
                 }
@@ -78,16 +91,67 @@ impl StubAdapter {
                 }
             };
             for job in jobs {
+                // Read the bytes the way a real adapter does, by the job's
+                // signed URL, and check they are the digest scanned.
+                if let Some(url) = job.payload["blob_url"].as_str() {
+                    let want = job.payload["digest"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let read = self
+                        .client
+                        .read_blob(url, registry_worker_kit::BlobLimits::for_job(&job))
+                        .await;
+                    let ok = match read.as_ref().map(|f| {
+                        let mut bytes = Vec::new();
+                        std::io::Read::read_to_end(&mut &*f, &mut bytes).map(|_| bytes)
+                    }) {
+                        Ok(Ok(bytes)) => format!("sha256:{}", sha256_hex(&bytes)) == want,
+                        _ => false,
+                    };
+                    if !ok {
+                        tracing::warn!(job = %job.id, "the signed blob URL did not give the job's bytes");
+                        let failed = JobResult {
+                            fencing: job.fencing,
+                            idempotency_key: job.idempotency_key.clone(),
+                            outcome: JobOutcome::Failed,
+                            result: None,
+                            error: Some(registry_worker_kit::JobError {
+                                code: "stub.blob_unreadable".to_owned(),
+                                message: read
+                                    .err()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_else(|| "digest mismatch".to_owned()),
+                            }),
+                        };
+                        let _ = self.client.result(&job.id, failed).await;
+                        continue;
+                    }
+                }
                 let extra = &job.payload["facts"]["extra"];
                 let verdict = extra["verdict"].as_str().unwrap_or("clean").to_owned();
                 let delay = extra["scan_delay_ms"].as_u64().unwrap_or(0);
-                if delay > 0
-                    && !self
+                if delay > 0 {
+                    match self
                         .scan_for(&job, Duration::from_millis(delay), &mut stop)
                         .await
-                {
-                    // Stopping, or the lease is gone: post nothing.
-                    continue;
+                    {
+                        Waited::Done => {}
+                        // Stopping, or the lease is gone: post nothing.
+                        Waited::Stopped => continue,
+                        // Nothing waits on the digest any more.
+                        Waited::Cancelled => {
+                            let cancelled = JobResult {
+                                fencing: job.fencing,
+                                idempotency_key: job.idempotency_key.clone(),
+                                outcome: JobOutcome::Cancelled,
+                                result: None,
+                                error: None,
+                            };
+                            let _ = self.client.result(&job.id, cancelled).await;
+                            continue;
+                        }
+                    }
                 }
                 let result = JobResult {
                     fencing: job.fencing,
@@ -159,6 +223,14 @@ mod tests {
         fn result(&self, _job: &str, _r: JobResult) -> BoxFuture<'_, Result<ResultStatus>> {
             self.results.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(ResultStatus::Recorded) })
+        }
+
+        fn read_blob(
+            &self,
+            _url: &str,
+            _limits: registry_worker_kit::BlobLimits,
+        ) -> BoxFuture<'_, Result<std::fs::File>> {
+            Box::pin(async { Ok(tempfile::tempfile().unwrap()) })
         }
     }
 

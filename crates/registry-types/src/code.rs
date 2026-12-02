@@ -9,6 +9,7 @@ openseat_error::codes! {
         RequestTooLarge => "request.too_large", Some(413), Caller;
         RequestMethodNotAllowed => "request.method_not_allowed", Some(405), Caller;
         RequestBusy => "request.busy", Some(503), Registry;
+        RequestRangeNotSatisfiable => "request.range_not_satisfiable", Some(416), Caller;
         ConflictRevision => "conflict.revision", Some(409), Caller;
         ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
         OrgInvalidName => "org.invalid_name", Some(400), Caller;
@@ -67,7 +68,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(53));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(54));
     }
 
     #[test]
@@ -84,5 +85,6 @@ mod tests {
         assert_eq!(RequestBusy.http_status(), Some(503));
         assert_eq!(RequestBusy.fault(), Fault::Registry);
         assert_eq!(LifecycleAdminQuarantine.http_status(), None);
+        assert_eq!(RequestRangeNotSatisfiable.http_status(), Some(416));
     }
 }
