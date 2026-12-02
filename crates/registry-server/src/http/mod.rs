@@ -53,16 +53,23 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
         .map(|(_, value)| value.trim())
 }
 
-/// The origin (`scheme://host[:port]`) of a URL.
-pub fn origin_of(url: &str) -> &str {
-    match url.find("://") {
-        Some(i) => {
-            let rest = &url[i + 3..];
-            let end = rest.find(['/', '?', '#']).map_or(url.len(), |j| i + 3 + j);
-            &url[..end]
+/// The origin of a URL as a browser serialises it in `Origin`
+/// (RFC 6454): `scheme://host[:port]`, scheme and host in lowercase, the
+/// scheme's default port left out.
+pub fn origin_of(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return url.to_ascii_lowercase();
+    };
+    let scheme = url[..i].to_ascii_lowercase();
+    let rest = &url[i + 3..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let mut host = authority.to_ascii_lowercase();
+    for (s, port) in [("http", ":80"), ("https", ":443")] {
+        if scheme == s && host.ends_with(port) && !host.ends_with(']') {
+            host.truncate(host.len() - port.len());
         }
-        None => url,
     }
+    format!("{scheme}://{host}")
 }
 
 /// CSRF (AD-51): a mutating request authenticated by the session cookie
@@ -82,7 +89,7 @@ async fn session_origin(
     if !safe && !h.contains_key(header::AUTHORIZATION) && session_cookie(h).is_some() {
         let want = origin_of(&state.public_url);
         let sent = h.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        if sent != Some(want) {
+        if sent != Some(want.as_str()) {
             return ApiError(
                 Error::new(
                     RegistryCode::AuthForbidden,
@@ -234,4 +241,24 @@ async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Res
         axum::Json(serde_json::json!({ "store": word(store), "blobs": word(blobs) })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin_of;
+
+    #[test]
+    fn origins_are_serialised_as_browsers_send_them() {
+        assert_eq!(origin_of("http://127.0.0.1:8470"), "http://127.0.0.1:8470");
+        assert_eq!(
+            origin_of("https://Registry.Example.com:443/base/"),
+            "https://registry.example.com"
+        );
+        assert_eq!(origin_of("http://r.example:80"), "http://r.example");
+        assert_eq!(
+            origin_of("https://r.example:8443/x"),
+            "https://r.example:8443"
+        );
+        assert_eq!(origin_of("http://[::1]:80/"), "http://[::1]");
+    }
 }
