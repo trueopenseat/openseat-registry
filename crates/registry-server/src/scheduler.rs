@@ -1,0 +1,113 @@
+//! The scheduler role (spine AD-1, AD-20): every eligible process competes
+//! for the `scheduler` lease; the holder runs the reaper tick and the
+//! in-process internal workers. A single process trivially wins.
+
+use crate::app::AppState;
+use registry_jobs::InternalHandler;
+use registry_repo::Repos;
+use registry_store::{Job, LeaseRepo, Outbox, SqlStore};
+use registry_types::Result;
+use registry_types::event::kind;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::sync::watch;
+
+pub const LEASE: &str = "scheduler";
+
+struct RenderHandler(Repos<SqlStore>);
+
+impl InternalHandler for RenderHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.render(job))
+    }
+}
+
+fn ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Runs the election and, while this process holds the lease, the
+/// scheduler's work. Returns when `stop` turns true.
+pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
+    let cfg = state.config.scheduler.clone();
+    let mut renew = tokio::time::interval(cfg.renew_every.0);
+    let mut tick = tokio::time::interval(cfg.tick.0);
+    let mut workers: Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)> = None;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = renew.tick() => {
+                let held = state
+                    .store
+                    .acquire_lease(LEASE, &state.instance, ms(cfg.lease_ttl.0), state.clock.now())
+                    .await;
+                match held {
+                    Ok(Some(lease)) => {
+                        state.scheduler_fencing.store(lease.fencing, Ordering::SeqCst);
+                        if workers.is_none() {
+                            tracing::info!(instance = %state.instance, fencing = lease.fencing, "scheduler active");
+                            workers = Some(start_workers(&state, cfg.workers));
+                        }
+                        state.scheduler_active.store(true, Ordering::SeqCst);
+                    }
+                    Ok(None) | Err(_) => {
+                        if let Some((tx, handles)) = workers.take() {
+                            tracing::warn!(instance = %state.instance, "scheduler lease lost; stopping its work");
+                            let _ = tx.send(true);
+                            for h in handles {
+                                let _ = h.await;
+                            }
+                        }
+                        state.scheduler_active.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if state.scheduler_active.load(Ordering::SeqCst) {
+                    if let Err(e) = state.jobs.reap().await {
+                        tracing::warn!(error = %e, "reaping expired leases failed");
+                    }
+                    state.jobs.record_queue_depths().await;
+                }
+            }
+        }
+    }
+    if let Some((tx, handles)) = workers.take() {
+        let _ = tx.send(true);
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+    let _ = state
+        .store
+        .release_lease(LEASE, &state.instance, state.clock.now())
+        .await;
+    state.scheduler_active.store(false, Ordering::SeqCst);
+}
+
+fn start_workers(
+    state: &Arc<AppState>,
+    n: u32,
+) -> (watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>) {
+    let (tx, rx) = watch::channel(false);
+    let handler: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.repos.clone()));
+    let handles = (0..n.max(1))
+        .map(|i| {
+            let jobs = state.jobs.clone();
+            let handler = handler.clone();
+            let rx = rx.clone();
+            let holder = format!("{}/render-{i}", state.instance);
+            tokio::spawn(async move {
+                jobs.run_internal(kind::INDEX_RENDER, &holder, handler, rx)
+                    .await;
+            })
+        })
+        .collect();
+    (tx, handles)
+}

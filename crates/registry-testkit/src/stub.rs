@@ -1,0 +1,402 @@
+//! The stub repository type.
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use registry_repo::types::*;
+use registry_types::Error;
+use serde::Deserialize;
+use serde_json::json;
+use std::io::Read;
+use std::time::Duration;
+
+pub const STUB_MEDIA_TYPE: &str = "application/vnd.openseat.stub.archive";
+
+/// Most bytes read out of an archive, and most entries walked.
+const MAX_UNPACKED: u64 = 16 << 20;
+const MAX_ENTRIES: usize = 1000;
+const MAX_MANIFEST: u64 = 64 << 10;
+
+/// The stub type: routes and archive format of api-v1
+/// `x-non-api-routes.stub_type_routes`.
+pub struct StubType {
+    manifest: Manifest,
+    routes: Vec<Route>,
+}
+
+impl Default for StubType {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StubType {
+    pub fn new() -> Self {
+        let route = |method, pattern: &str, kind| Route {
+            method,
+            pattern: pattern.to_owned(),
+            kind,
+        };
+        Self {
+            manifest: Manifest {
+                name: "stub".to_owned(),
+                api: 1,
+                media_types: vec![STUB_MEDIA_TYPE.to_owned()],
+                default_hold: Duration::from_secs(30),
+                purl_type: "generic".to_owned(),
+            },
+            routes: vec![
+                route(
+                    Method::Get,
+                    "simple/",
+                    RouteKind::IndexDoc {
+                        key: "simple/".to_owned(),
+                    },
+                ),
+                route(
+                    Method::Get,
+                    "simple/{package}/",
+                    RouteKind::IndexDoc {
+                        key: "simple/{package}/".to_owned(),
+                    },
+                ),
+                route(
+                    Method::Get,
+                    "files/{package}/{version}/{filename}",
+                    RouteKind::Blob,
+                ),
+                route(
+                    Method::Put,
+                    "upload/{package}/{version}/{filename}",
+                    RouteKind::Upload,
+                ),
+            ],
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StubToml {
+    name: String,
+    version: String,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    scan_delay_ms: Option<u64>,
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn is_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+
+/// Reads `STUB.toml` out of a `.tar.gz` without extracting anything.
+fn read_manifest(bytes: &[u8]) -> Result<String, TypeError> {
+    let gz = GzDecoder::new(bytes).take(MAX_UNPACKED);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| TypeError::new("stub.not_an_archive", e.to_string()))?;
+    for (i, entry) in entries.enumerate() {
+        if i >= MAX_ENTRIES {
+            return Err(TypeError::new(
+                "stub.too_many_entries",
+                "the archive has too many entries",
+            ));
+        }
+        let entry = entry.map_err(|e| TypeError::new("stub.not_an_archive", e.to_string()))?;
+        let path = entry
+            .path()
+            .map_err(|e| TypeError::new("stub.not_an_archive", e.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        if path != "STUB.toml" {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(TypeError::new(
+                "stub.bad_manifest",
+                "STUB.toml is not a regular file",
+            ));
+        }
+        let mut text = String::new();
+        entry
+            .take(MAX_MANIFEST)
+            .read_to_string(&mut text)
+            .map_err(|e| TypeError::new("stub.bad_manifest", e.to_string()))?;
+        return Ok(text);
+    }
+    Err(TypeError::new(
+        "stub.missing_manifest",
+        "the archive has no STUB.toml",
+    ))
+}
+
+impl RepoType for StubType {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
+        let n = raw.to_ascii_lowercase();
+        if is_name(&n) {
+            Ok(n)
+        } else {
+            Err(TypeError::new(
+                "stub.invalid_name",
+                format!("`{raw}` is not a package name"),
+            ))
+        }
+    }
+
+    fn validate(
+        &self,
+        up: &UploadInput,
+        archive: &dyn ArchiveReader,
+    ) -> Result<ValidatedArtifact, TypeError> {
+        if !is_version(&up.version) {
+            return Err(TypeError::new(
+                "stub.invalid_version",
+                "the version is not valid",
+            ));
+        }
+        let expected = format!("{}-{}.tar.gz", up.package, up.version);
+        if up.filename != expected {
+            return Err(TypeError::new(
+                "stub.invalid_filename",
+                format!("the file must be named {expected}"),
+            ));
+        }
+        let text = read_manifest(archive.bytes())?;
+        let m: StubToml = toml::from_str(&text)
+            .map_err(|e| TypeError::new("stub.bad_manifest", e.message().to_owned()))?;
+        if self.normalise_name(&m.name)? != up.package || m.version != up.version {
+            return Err(TypeError::new(
+                "stub.manifest_mismatch",
+                "STUB.toml names another package or version than the upload path",
+            ));
+        }
+        let verdict = m.verdict.unwrap_or_else(|| "clean".to_owned());
+        if !["clean", "findings", "malicious"].contains(&verdict.as_str()) {
+            return Err(TypeError::new(
+                "stub.bad_manifest",
+                "verdict must be clean, findings or malicious",
+            ));
+        }
+        Ok(ValidatedArtifact {
+            package: up.package.clone(),
+            version: up.version.clone(),
+            filename: up.filename.clone(),
+            media_type: STUB_MEDIA_TYPE.to_owned(),
+            purl: format!("pkg:generic/{}@{}", up.package, up.version),
+        })
+    }
+
+    fn facts(&self, a: &ValidatedArtifact, archive: &dyn ArchiveReader) -> serde_json::Value {
+        let m = read_manifest(archive.bytes())
+            .ok()
+            .and_then(|t| toml::from_str::<StubToml>(&t).ok());
+        let verdict = m
+            .as_ref()
+            .and_then(|m| m.verdict.clone())
+            .unwrap_or_else(|| "clean".to_owned());
+        let delay = m.and_then(|m| m.scan_delay_ms).unwrap_or(0);
+        json!({
+            "purl": a.purl,
+            "name": a.package,
+            "version": a.version,
+            "extra": { "verdict": verdict, "scan_delay_ms": delay },
+        })
+    }
+
+    fn render_package(
+        &self,
+        ctx: &RenderCtx,
+        package: &str,
+        files: &[MemberFileView],
+    ) -> Result<Vec<Doc>, TypeError> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|f| {
+                json!({
+                    "version": f.version,
+                    "filename": f.filename,
+                    "sha256": f.digest.hex(),
+                    "url": format!("{}/files/{}/{}/{}", ctx.base_path, package, f.version, f.filename),
+                    "yanked": f.yanked,
+                })
+            })
+            .collect();
+        let body = json!({ "name": package, "files": files });
+        Ok(vec![Doc {
+            key: format!("simple/{package}/"),
+            variant: "default".to_owned(),
+            media_type: "application/json".to_owned(),
+            bytes: serde_json::to_vec(&body).unwrap_or_default(),
+        }])
+    }
+
+    fn render_root(&self, _ctx: &RenderCtx, packages: &[String]) -> Result<Vec<Doc>, TypeError> {
+        let body = json!({ "packages": packages });
+        Ok(vec![Doc {
+            key: "simple/".to_owned(),
+            variant: "default".to_owned(),
+            media_type: "application/json".to_owned(),
+            bytes: serde_json::to_vec(&body).unwrap_or_default(),
+        }])
+    }
+
+    fn package_doc_keys(&self, package: &str) -> Vec<(String, String)> {
+        vec![(format!("simple/{package}/"), "default".to_owned())]
+    }
+
+    fn shape_error(&self, e: &Error) -> ShapedError {
+        // The stub's native shape is the envelope itself.
+        ShapedError {
+            content_type: "application/json".to_owned(),
+            body: serde_json::to_vec(e).unwrap_or_default(),
+        }
+    }
+}
+
+/// A `.tar.gz` of the given entries.
+pub fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    for (path, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, *data)
+            .expect("in-memory tar");
+    }
+    builder
+        .into_inner()
+        .and_then(|gz| gz.finish())
+        .expect("in-memory gzip")
+}
+
+/// A valid stub archive.
+pub fn stub_archive(
+    name: &str,
+    version: &str,
+    verdict: Option<&str>,
+    delay_ms: Option<u64>,
+) -> Vec<u8> {
+    let mut toml = format!("name = \"{name}\"\nversion = \"{version}\"\n");
+    if let Some(v) = verdict {
+        toml.push_str(&format!("verdict = \"{v}\"\n"));
+    }
+    if let Some(d) = delay_ms {
+        toml.push_str(&format!("scan_delay_ms = {d}\n"));
+    }
+    tar_gz(&[
+        ("STUB.toml", toml.as_bytes()),
+        ("README", b"a stub package\n"),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn up(p: &str, v: &str) -> UploadInput {
+        UploadInput {
+            package: p.into(),
+            version: v.into(),
+            filename: format!("{p}-{v}.tar.gz"),
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn validates_a_stub_archive_by_parsing_only() {
+        let t = StubType::new();
+        let bytes = stub_archive("demo", "1.0", Some("findings"), Some(5));
+        let v = t
+            .validate(&up("demo", "1.0"), &BytesArchive(&bytes))
+            .unwrap();
+        assert_eq!(v.purl, "pkg:generic/demo@1.0");
+        let facts = t.facts(&v, &BytesArchive(&bytes));
+        assert_eq!(facts["extra"]["verdict"], "findings");
+        assert_eq!(facts["extra"]["scan_delay_ms"], 5);
+    }
+
+    #[test]
+    fn refuses_bad_archives() {
+        let t = StubType::new();
+        let code =
+            |bytes: &[u8], u: UploadInput| t.validate(&u, &BytesArchive(bytes)).unwrap_err().code;
+        assert_eq!(code(b"not gzip", up("demo", "1.0")), "stub.not_an_archive");
+        assert_eq!(
+            code(&tar_gz(&[("README", b"x")]), up("demo", "1.0")),
+            "stub.missing_manifest"
+        );
+        assert_eq!(
+            code(&stub_archive("other", "1.0", None, None), up("demo", "1.0")),
+            "stub.manifest_mismatch"
+        );
+        assert_eq!(
+            code(
+                &tar_gz(&[(
+                    "STUB.toml",
+                    b"name = \"demo\"\nversion = \"1.0\"\nrun = \"rm -rf /\"\n"
+                )]),
+                up("demo", "1.0")
+            ),
+            "stub.bad_manifest"
+        );
+        let mut u = up("demo", "1.0");
+        u.filename = "../x".into();
+        assert_eq!(
+            code(&stub_archive("demo", "1.0", None, None), u),
+            "stub.invalid_filename"
+        );
+    }
+
+    #[test]
+    fn renders_are_deterministic_and_relative() {
+        let t = StubType::new();
+        let ctx = RenderCtx {
+            base_path: "/default/stubs".into(),
+            public_url: "http://a".into(),
+        };
+        let f = MemberFileView {
+            version: "1.0".into(),
+            filename: "demo-1.0.tar.gz".into(),
+            digest: registry_types::Digest::from_bytes([1; 32]),
+            size: 3,
+            yanked: false,
+            facts: json!({}),
+        };
+        let a = t
+            .render_package(&ctx, "demo", std::slice::from_ref(&f))
+            .unwrap();
+        let b = t.render_package(&ctx, "demo", &[f]).unwrap();
+        assert_eq!(a, b);
+        let v: serde_json::Value = serde_json::from_slice(&a[0].bytes).unwrap();
+        assert_eq!(
+            v["files"][0]["url"],
+            "/default/stubs/files/demo/1.0/demo-1.0.tar.gz"
+        );
+        assert_eq!(a[0].key, "simple/demo/");
+    }
+}

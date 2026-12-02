@@ -1,0 +1,449 @@
+//! The storage contract (Hub `repo.rs` style, ratified by arch-epic E01).
+//!
+//! Rules every implementation keeps:
+//!
+//! * An insert carries its id. Every mutating method takes an [`Outbox`]
+//!   whose events get consecutive global `seq`s and whose jobs are enqueued
+//!   in the same transaction as the change (AD-25, AD-26).
+//! * An update is a compare-and-set on `revision` (or, for decisions, on
+//!   the state); a lost race is [`StoreError::Conflict`] and nothing is
+//!   written, events included.
+//! * The caller supplies every timestamp. Event `at` never moves backwards
+//!   in `seq` order, whatever the callers' clocks say.
+//! * A method that changes several rows changes all of them or none.
+
+use crate::model::*;
+use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, VerdictId};
+use registry_types::{DecisionState, Digest, Error, JobState, Millis, RegistryCode};
+use serde_json::Value;
+use std::fmt;
+use std::future::Future;
+
+/// Why a storage operation failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    /// The row changed since it was read, or an insert repeated an id with
+    /// different content.
+    Conflict,
+    /// A unique name is already taken.
+    NameTaken,
+    /// The row does not exist.
+    NotFound,
+    /// Other rows still refer to the row, or it refers to a missing one.
+    InUse,
+    /// A job result or heartbeat carried a stale fencing number, or the
+    /// lease expired (AD-33).
+    LeaseLost { current_fencing: i64 },
+    /// A scheduler write carried a stale fencing number (AD-40).
+    FencedOut,
+    /// The disk is full.
+    NoSpace,
+    /// The database holds a migration this binary cannot run on (AD-27).
+    SchemaTooNew { db: i64, binary: i64 },
+    /// The database cannot be used: unreachable, damaged or locked by
+    /// another process.
+    Unavailable(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Conflict => f.write_str("the record changed since it was read"),
+            StoreError::NameTaken => f.write_str("the name is already taken"),
+            StoreError::NotFound => f.write_str("the record does not exist"),
+            StoreError::InUse => f.write_str("other records still refer to the record"),
+            StoreError::LeaseLost { .. } => f.write_str(
+                "the job's lease was lost: the fencing number is stale or the lease expired",
+            ),
+            StoreError::FencedOut => f.write_str("the scheduler lease is held by another process"),
+            StoreError::NoSpace => f.write_str("the database disk is full"),
+            StoreError::SchemaTooNew { db, binary } => write!(
+                f,
+                "the database needs schema {db}, and this binary knows schema {binary}: it was written by a newer release"
+            ),
+            StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<StoreError> for Error {
+    fn from(e: StoreError) -> Error {
+        let message = e.to_string();
+        match e {
+            StoreError::Conflict | StoreError::InUse => {
+                Error::new(RegistryCode::ConflictRevision, message)
+            }
+            StoreError::NameTaken => Error::new(RegistryCode::ConflictNameTaken, message),
+            StoreError::NotFound => Error::new(RegistryCode::RequestNotFound, message),
+            StoreError::LeaseLost { current_fencing } => {
+                Error::new(RegistryCode::JobsLeaseLost, message)
+                    .with_detail(serde_json::json!({ "current_fencing": current_fencing }))
+            }
+            StoreError::FencedOut => Error::new(RegistryCode::StoreFencedOut, message)
+                .with_detail(serde_json::json!({ "lease": "scheduler" })),
+            StoreError::NoSpace => Error::new(RegistryCode::StoreNoSpace, message),
+            StoreError::SchemaTooNew { db, binary } => {
+                Error::new(RegistryCode::StoreSchemaTooNew, message)
+                    .with_detail(serde_json::json!({ "db": db, "binary": binary }))
+            }
+            StoreError::Unavailable(_) => Error::new(RegistryCode::StoreUnavailable, message),
+        }
+    }
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Organisations.
+pub trait OrgRepo: Send + Sync {
+    fn insert_org(
+        &self,
+        org: &Organisation,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
+    fn org(&self, id: OrgId) -> impl Future<Output = StoreResult<Option<Organisation>>> + Send;
+    fn org_by_name(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<Organisation>>> + Send;
+    /// Ordered by name, names after `after`.
+    fn list_orgs(
+        &self,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Organisation>>> + Send;
+    /// Stores `org` if its `revision` is the stored one; returns it with the
+    /// next revision.
+    fn update_org(
+        &self,
+        org: &Organisation,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Organisation>> + Send;
+}
+
+/// Repositories.
+pub trait RepositoryRepo: Send + Sync {
+    fn insert_repository(
+        &self,
+        repo: &Repository,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
+    fn repository(
+        &self,
+        id: RepoId,
+    ) -> impl Future<Output = StoreResult<Option<Repository>>> + Send;
+    fn repository_by_name(
+        &self,
+        org: OrgId,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<Repository>>> + Send;
+    /// Ordered by name, names after `after`.
+    fn list_repositories(
+        &self,
+        org: OrgId,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Repository>>> + Send;
+    /// Compare-and-set on `revision`; `head_seq` is left as stored.
+    fn update_repository(
+        &self,
+        repo: &Repository,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Repository>> + Send;
+}
+
+/// Blobs, artifacts, decisions, verdicts and membership (AD-6, AD-28, AD-29).
+pub trait LifecycleRepo: Send + Sync {
+    /// Records the blob (idempotent), the artifact (idempotent by its
+    /// unique key) and, unless the repository already holds a current
+    /// decision for the artifact or another digest claims the file, the new
+    /// decision with the outbox.
+    fn stage(
+        &self,
+        write: &StageWrite,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<StageOutcome>> + Send;
+    /// Applies decision transitions with their membership changes.
+    fn transition(
+        &self,
+        writes: &[TransitionWrite],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// Appends a verdict (unique per digest, adapter, version, db epoch:
+    /// a repeat is [`StoreError::Conflict`]) and applies the transitions it
+    /// leads to.
+    fn record_verdict(
+        &self,
+        verdict: &Verdict,
+        writes: &[TransitionWrite],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// Writes only the outbox (e.g. a job enqueue with an event).
+    fn write_outbox(
+        &self,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
+
+    fn blob(&self, digest: Digest) -> impl Future<Output = StoreResult<Option<Blob>>> + Send;
+    fn artifact(
+        &self,
+        id: ArtifactId,
+    ) -> impl Future<Output = StoreResult<Option<Artifact>>> + Send;
+    fn artifact_by_key(
+        &self,
+        repo_type: &str,
+        package: &str,
+        version: &str,
+        filename: &str,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Option<Artifact>>> + Send;
+    fn decision(
+        &self,
+        id: DecisionId,
+    ) -> impl Future<Output = StoreResult<Option<Decision>>> + Send;
+    /// Current decisions of a repository, optionally of one package or
+    /// state, ordered by id, ids after `after`.
+    fn list_decisions(
+        &self,
+        repo: RepoId,
+        package: Option<&str>,
+        state: Option<DecisionState>,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// Current decisions in state `scanning` whose artifact has `digest`,
+    /// in any repository.
+    fn scanning_for_digest(
+        &self,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
+    fn verdicts_for_digest(
+        &self,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Vec<Verdict>>> + Send;
+    fn verdict(&self, id: VerdictId) -> impl Future<Output = StoreResult<Option<Verdict>>> + Send;
+    /// The open membership of a file, with its artifact facts.
+    fn open_member_file(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Option<MemberFile>>> + Send;
+    /// Open memberships of one package, ordered by version then filename.
+    fn open_member_files(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<MemberFile>>> + Send;
+    /// Packages with at least one open membership and their file counts,
+    /// ordered by name, names after `after`.
+    fn open_packages(
+        &self,
+        repo: RepoId,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
+    /// Every membership row of a decision, open or closed, by `added_seq`.
+    fn memberships_of_decision(
+        &self,
+        decision: DecisionId,
+    ) -> impl Future<Output = StoreResult<Vec<Membership>>> + Send;
+}
+
+/// Pre-rendered index documents (AD-13, AD-37).
+pub trait IndexDocRepo: Send + Sync {
+    /// Records the doc's blob and points `(repo, doc_key, variant)` at it,
+    /// unless a doc rendered at a later seq is stored.
+    fn put_index_doc(
+        &self,
+        doc: &IndexDoc,
+        blob: &Blob,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes the doc, unless it was rendered at a seq later than
+    /// `rendered_seq` (a newer render wins over an older delete).
+    fn delete_index_doc(
+        &self,
+        repo: RepoId,
+        doc_key: &str,
+        variant: &str,
+        rendered_seq: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn index_doc(
+        &self,
+        repo: RepoId,
+        doc_key: &str,
+        variant: &str,
+    ) -> impl Future<Output = StoreResult<Option<IndexDoc>>> + Send;
+    fn list_index_docs(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+}
+
+/// The event log, read by `seq` cursor (AD-4).
+pub trait EventRepo: Send + Sync {
+    /// Events with `seq > after`, ascending.
+    fn events_after(
+        &self,
+        after: i64,
+        limit: i64,
+        repo: Option<RepoId>,
+        event_type: Option<&str>,
+    ) -> impl Future<Output = StoreResult<Vec<Event>>> + Send;
+    /// The highest `seq` written, 0 when none.
+    fn last_seq(&self) -> impl Future<Output = StoreResult<i64>> + Send;
+}
+
+/// The job table (AD-8, AD-32, AD-33).
+pub trait JobRepo: Send + Sync {
+    /// Leases up to `query.max` jobs of the kinds whose required
+    /// capabilities the caller has, by (priority, not_before, id); each
+    /// grant increments the job's fencing number.
+    fn lease_jobs(
+        &self,
+        query: &LeaseQuery,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<Job>>> + Send;
+    /// Extends the lease by `ttl`.
+    fn heartbeat_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        ttl: Millis,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Job>> + Send;
+    /// Marks a leased job done (or queued again when re-armed). A result for
+    /// a done job with its own idempotency key is [`Completion::AlreadyDone`].
+    fn complete_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        idempotency_key: &str,
+        result: Option<Value>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Completion>> + Send;
+    /// Fails a leased job: `failed` with `not_before = now + backoff`, or
+    /// `dead` (with a `job.dead` event) at `max_attempts`.
+    fn fail_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        error: &str,
+        backoff: Millis,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Job>> + Send;
+    /// Turns expired leases into `failed` or `dead`; `backoff(attempts,
+    /// id)` gives each retry's delay. Returns the jobs changed.
+    fn reap_expired(
+        &self,
+        now: Millis,
+        backoff: &(dyn Fn(i64, JobId) -> Millis + Send + Sync),
+    ) -> impl Future<Output = StoreResult<Vec<Job>>> + Send;
+    fn job(&self, id: JobId) -> impl Future<Output = StoreResult<Option<Job>>> + Send;
+    fn job_by_key(
+        &self,
+        kind: &str,
+        idempotency_key: &str,
+    ) -> impl Future<Output = StoreResult<Option<Job>>> + Send;
+    /// Ordered by id, ids after `after`.
+    fn list_jobs(
+        &self,
+        state: Option<JobState>,
+        kind: Option<&str>,
+        after: Option<JobId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Job>>> + Send;
+    /// Jobs of `kind` in `queued` or `failed`.
+    fn queue_depth(&self, kind: &str) -> impl Future<Output = StoreResult<i64>> + Send;
+}
+
+/// Named fenced leases (Hub `LeaseRepo`, verbatim semantics).
+pub trait LeaseRepo: Send + Sync {
+    /// Takes or renews the lease; `None` while another holder's is valid.
+    /// The fencing number rises only when the lease changes hands.
+    fn acquire_lease(
+        &self,
+        name: &str,
+        holder: &str,
+        ttl: Millis,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<Lease>>> + Send;
+    fn release_lease(
+        &self,
+        name: &str,
+        holder: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// The bootstrap admin credential (AD-43).
+pub trait BootstrapRepo: Send + Sync {
+    /// Makes `admin` the only stored credential: rows of any other token
+    /// are deleted (a replaced token stops working), and a row already
+    /// holding this token's hash is kept as it is.
+    fn replace_bootstrap_admin(
+        &self,
+        admin: &BootstrapAdmin,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn bootstrap_admin_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<BootstrapAdmin>>> + Send;
+    fn bootstrap_admin_count(&self) -> impl Future<Output = StoreResult<i64>> + Send;
+}
+
+/// Facts about the store itself.
+pub trait StoreMeta: Send + Sync {
+    /// Whether the database answers now.
+    fn ping(&self) -> impl Future<Output = bool> + Send;
+    /// `sqlite` or `postgres`.
+    fn backend_name(&self) -> &'static str;
+    /// The newest migration this binary knows.
+    fn schema_version(&self) -> i64;
+    fn applied_migrations(&self)
+    -> impl Future<Output = StoreResult<Vec<AppliedMigration>>> + Send;
+    /// The live schema, for the parity check against `schema.toml`.
+    fn describe_schema(&self) -> impl Future<Output = StoreResult<Vec<ColumnInfo>>> + Send;
+}
+
+/// Everything a registry store provides.
+pub trait Store:
+    OrgRepo
+    + RepositoryRepo
+    + LifecycleRepo
+    + IndexDocRepo
+    + EventRepo
+    + JobRepo
+    + LeaseRepo
+    + BootstrapRepo
+    + StoreMeta
+    + Clone
+    + 'static
+{
+}
+
+impl<T> Store for T where
+    T: OrgRepo
+        + RepositoryRepo
+        + LifecycleRepo
+        + IndexDocRepo
+        + EventRepo
+        + JobRepo
+        + LeaseRepo
+        + BootstrapRepo
+        + StoreMeta
+        + Clone
+        + 'static
+{
+}

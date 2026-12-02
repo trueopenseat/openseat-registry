@@ -1,0 +1,545 @@
+//! Blobs, artifacts, decisions, verdicts and membership.
+
+use super::{
+    ARTIFACT_COLS, DECISION_COLS, MEMBER_FILE_COLS, MEMBERSHIP_COLS, SqlStore, VERDICT_COLS,
+    artifact_from, artifact_prefixed, blob_from, decision_from, get, map_error, member_file_from,
+    membership_from, verdict_from, write_outbox,
+};
+use crate::model::*;
+use crate::repo::{LifecycleRepo, StoreError, StoreResult};
+use registry_types::id::{ArtifactId, DecisionId, RepoId, VerdictId};
+use registry_types::{DecisionState, Digest, Millis};
+use sqlx::{Any, Transaction};
+
+impl SqlStore {
+    async fn decision_in(
+        tx: &mut Transaction<'static, Any>,
+        id: DecisionId,
+    ) -> StoreResult<Option<Decision>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(decision_from).transpose()
+    }
+
+    /// Applies transitions and their membership changes inside `tx`, then
+    /// the outbox. Any lost compare-and-set fails the whole transaction.
+    async fn apply_transitions(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        writes: &[TransitionWrite],
+        outbox: &Outbox,
+        now: Millis,
+    ) -> StoreResult<Vec<Decision>> {
+        for w in writes {
+            let changed = sqlx::query(
+                "UPDATE decisions SET state = $1, reason = $2, updated_at = $3,
+                    revision = revision + 1
+                 WHERE id = $4 AND state = $5 AND current = 1
+                   AND ($6 < 0 OR revision = $6)",
+            )
+            .bind(w.to.as_str())
+            .bind(w.reason.clone())
+            .bind(now)
+            .bind(w.decision_id.to_string())
+            .bind(w.from.as_str())
+            .bind(w.expected_revision.unwrap_or(-1))
+            .execute(&mut **tx)
+            .await
+            .map_err(map_error)?
+            .rows_affected();
+            if changed == 0 {
+                return Err(match Self::decision_in(tx, w.decision_id).await? {
+                    Some(_) => StoreError::Conflict,
+                    None => StoreError::NotFound,
+                });
+            }
+        }
+        let seqs = write_outbox(self, tx, outbox, now).await?;
+        let seq_of = |i: usize| {
+            seqs.get(i)
+                .copied()
+                .ok_or_else(|| StoreError::Unavailable(format!("no outbox event {i}")))
+        };
+        let mut out = Vec::with_capacity(writes.len());
+        for w in writes {
+            let d = Self::decision_in(tx, w.decision_id)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            let mut head = None;
+            match &w.membership {
+                MembershipOp::None => {}
+                MembershipOp::Open { id, event, yanked } => {
+                    let seq = seq_of(*event)?;
+                    open_membership(tx, &d, *id, *yanked, seq).await?;
+                    head = Some(seq);
+                }
+                MembershipOp::Close { event } => {
+                    let seq = seq_of(*event)?;
+                    close_membership(tx, d.id, seq).await?;
+                    head = Some(seq);
+                }
+                MembershipOp::Reopen {
+                    close_event,
+                    id,
+                    open_event,
+                    yanked,
+                } => {
+                    let closed = seq_of(*close_event)?;
+                    let opened = seq_of(*open_event)?;
+                    close_membership(tx, d.id, closed).await?;
+                    open_membership(tx, &d, *id, *yanked, opened).await?;
+                    head = Some(closed.max(opened));
+                }
+            }
+            if let Some(seq) = head {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE repositories SET head_seq = {}(head_seq, $1) WHERE id = $2",
+                    self.greatest()
+                )))
+                .bind(seq)
+                .bind(d.repo_id.to_string())
+                .execute(&mut **tx)
+                .await
+                .map_err(map_error)?;
+            }
+            out.push(d);
+        }
+        Ok(out)
+    }
+}
+
+async fn open_membership(
+    tx: &mut Transaction<'static, Any>,
+    d: &Decision,
+    id: registry_types::id::MembershipId,
+    yanked: bool,
+    seq: i64,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO membership (id, repo_id, artifact_id, decision_id, package, version,
+            filename, yanked, added_seq, removed_seq)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
+    )
+    .bind(id.to_string())
+    .bind(d.repo_id.to_string())
+    .bind(d.artifact_id.to_string())
+    .bind(d.id.to_string())
+    .bind(d.package.clone())
+    .bind(d.version.clone())
+    .bind(d.filename.clone())
+    .bind(i64::from(yanked))
+    .bind(seq)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| match map_error(e) {
+        StoreError::NameTaken => StoreError::Conflict,
+        other => other,
+    })?;
+    Ok(())
+}
+
+async fn close_membership(
+    tx: &mut Transaction<'static, Any>,
+    decision: DecisionId,
+    seq: i64,
+) -> StoreResult<()> {
+    let changed = sqlx::query(
+        "UPDATE membership SET removed_seq = $1 WHERE decision_id = $2 AND removed_seq IS NULL",
+    )
+    .bind(seq)
+    .bind(decision.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?
+    .rows_affected();
+    if changed == 0 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+impl LifecycleRepo for SqlStore {
+    async fn stage(
+        &self,
+        write: &StageWrite,
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<StageOutcome> {
+        let mut tx = self.begin_write().await?;
+        let b = &write.blob;
+        sqlx::query(
+            "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
+             ON CONFLICT (digest) DO NOTHING",
+        )
+        .bind(b.digest.to_string())
+        .bind(b.size)
+        .bind(b.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let a = &write.artifact;
+        sqlx::query(
+            "INSERT INTO artifacts (id, created_at, digest, repo_type, package, version, filename,
+                media_type, size, purl, facts, script_digest)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             ON CONFLICT (repo_type, package, version, filename, digest) DO NOTHING",
+        )
+        .bind(a.id.to_string())
+        .bind(a.created_at)
+        .bind(a.digest.to_string())
+        .bind(a.repo_type.clone())
+        .bind(a.package.clone())
+        .bind(a.version.clone())
+        .bind(a.filename.clone())
+        .bind(a.media_type.clone())
+        .bind(a.size)
+        .bind(a.purl.clone())
+        .bind(a.facts.to_string())
+        .bind(a.script_digest.clone())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let stored: String = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repo_type = $1 AND package = $2 AND version = $3
+                AND filename = $4 AND digest = $5",
+        )
+        .bind(a.repo_type.clone())
+        .bind(a.package.clone())
+        .bind(a.version.clone())
+        .bind(a.filename.clone())
+        .bind(a.digest.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if stored != a.id.to_string() {
+            return Err(StoreError::Conflict);
+        }
+        let d = &write.decision;
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions
+             WHERE repo_id = $1 AND artifact_id = $2 AND current = 1"
+        )))
+        .bind(d.repo_id.to_string())
+        .bind(a.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if let Some(row) = existing {
+            let decision = decision_from(&row)?;
+            tx.commit().await.map_err(map_error)?;
+            return Ok(StageOutcome::Existing(decision));
+        }
+        let holder = sqlx::query(
+            "SELECT d.id AS id, a.digest AS digest FROM decisions d
+             JOIN artifacts a ON a.id = d.artifact_id
+             WHERE d.repo_id = $1 AND d.package = $2 AND d.version = $3 AND d.filename = $4
+               AND d.current = 1 AND d.state <> 'rejected'",
+        )
+        .bind(d.repo_id.to_string())
+        .bind(d.package.clone())
+        .bind(d.version.clone())
+        .bind(d.filename.clone())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if let Some(row) = holder {
+            let id: DecisionId = super::parsed(&row, "id")?;
+            let digest: Digest = super::parsed(&row, "digest")?;
+            let decision = Self::decision_in(&mut tx, id)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(StageOutcome::Claimed {
+                holder: decision,
+                digest,
+            });
+        }
+        sqlx::query(
+            "INSERT INTO decisions (id, created_at, updated_at, revision, repo_id, artifact_id,
+                policy_revision, current, state, reason, flagged, package, version, filename)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        )
+        .bind(d.id.to_string())
+        .bind(d.created_at)
+        .bind(d.updated_at)
+        .bind(d.revision)
+        .bind(d.repo_id.to_string())
+        .bind(a.id.to_string())
+        .bind(d.policy_revision.clone())
+        .bind(i64::from(d.current))
+        .bind(d.state.as_str())
+        .bind(d.reason.clone())
+        .bind(i64::from(d.flagged))
+        .bind(d.package.clone())
+        .bind(d.version.clone())
+        .bind(d.filename.clone())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match map_error(e) {
+            // Another writer claimed the file between the check and here.
+            StoreError::NameTaken => StoreError::Conflict,
+            other => other,
+        })?;
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        let decision = Self::decision_in(&mut tx, d.id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(StageOutcome::Created(decision))
+    }
+
+    async fn transition(
+        &self,
+        writes: &[TransitionWrite],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<Vec<Decision>> {
+        let mut tx = self.begin_write().await?;
+        let out = self
+            .apply_transitions(&mut tx, writes, &outbox, now)
+            .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
+    async fn record_verdict(
+        &self,
+        v: &Verdict,
+        writes: &[TransitionWrite],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<Vec<Decision>> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO verdicts (id, created_at, digest, adapter, adapter_version, db_epoch,
+                status, verdict, job_id, envelope)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(v.id.to_string())
+        .bind(v.created_at)
+        .bind(v.digest.to_string())
+        .bind(v.adapter.clone())
+        .bind(v.adapter_version.clone())
+        .bind(v.db_epoch.clone())
+        .bind(v.status.clone())
+        .bind(v.verdict.clone())
+        .bind(v.job_id.map(|j| j.to_string()))
+        .bind(v.envelope.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match map_error(e) {
+            StoreError::NameTaken => StoreError::Conflict,
+            other => other,
+        })?;
+        let out = self
+            .apply_transitions(&mut tx, writes, &outbox, now)
+            .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
+    async fn write_outbox(&self, outbox: Outbox, now: Millis) -> StoreResult<Vec<i64>> {
+        let mut tx = self.begin_write().await?;
+        let seqs = write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(seqs)
+    }
+
+    async fn blob(&self, digest: Digest) -> StoreResult<Option<Blob>> {
+        let row = sqlx::query("SELECT digest, size, created_at FROM blobs WHERE digest = $1")
+            .bind(digest.to_string())
+            .fetch_optional(&self.readers)
+            .await
+            .map_err(map_error)?;
+        row.as_ref().map(blob_from).transpose()
+    }
+
+    async fn artifact(&self, id: ArtifactId) -> StoreResult<Option<Artifact>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {ARTIFACT_COLS} FROM artifacts WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(artifact_from).transpose()
+    }
+
+    async fn artifact_by_key(
+        &self,
+        repo_type: &str,
+        package: &str,
+        version: &str,
+        filename: &str,
+        digest: Digest,
+    ) -> StoreResult<Option<Artifact>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {ARTIFACT_COLS} FROM artifacts WHERE repo_type = $1 AND package = $2
+                AND version = $3 AND filename = $4 AND digest = $5"
+        )))
+        .bind(repo_type.to_owned())
+        .bind(package.to_owned())
+        .bind(version.to_owned())
+        .bind(filename.to_owned())
+        .bind(digest.to_string())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(artifact_from).transpose()
+    }
+
+    async fn decision(&self, id: DecisionId) -> StoreResult<Option<Decision>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(decision_from).transpose()
+    }
+
+    async fn list_decisions(
+        &self,
+        repo: RepoId,
+        package: Option<&str>,
+        state: Option<DecisionState>,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> StoreResult<Vec<Decision>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions
+             WHERE repo_id = $1 AND current = 1 AND id > $2
+               AND ($3 = '' OR package = $3) AND ($4 = '' OR state = $4)
+             ORDER BY id LIMIT $5"
+        )))
+        .bind(repo.to_string())
+        .bind(after.map(|a| a.to_string()).unwrap_or_default())
+        .bind(package.unwrap_or("").to_owned())
+        .bind(state.map(|s| s.as_str()).unwrap_or(""))
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(decision_from).collect()
+    }
+
+    async fn scanning_for_digest(&self, digest: Digest) -> StoreResult<Vec<(Decision, Artifact)>> {
+        let rows = sqlx::query(
+            "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
+                d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
+                d.filename,
+                a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
+                a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
+                a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
+                a.purl AS a_purl, a.facts AS a_facts, a.script_digest AS a_script_digest
+             FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+             WHERE a.digest = $1 AND d.current = 1 AND d.state = 'scanning'
+             ORDER BY d.id",
+        )
+        .bind(digest.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| Ok((decision_from(r)?, artifact_prefixed(r, "a_")?)))
+            .collect()
+    }
+
+    async fn verdicts_for_digest(&self, digest: Digest) -> StoreResult<Vec<Verdict>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {VERDICT_COLS} FROM verdicts WHERE digest = $1 ORDER BY id"
+        )))
+        .bind(digest.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(verdict_from).collect()
+    }
+
+    async fn verdict(&self, id: VerdictId) -> StoreResult<Option<Verdict>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {VERDICT_COLS} FROM verdicts WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(verdict_from).transpose()
+    }
+
+    async fn open_member_file(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> StoreResult<Option<MemberFile>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBER_FILE_COLS} FROM membership m JOIN artifacts a ON a.id = m.artifact_id
+             WHERE m.repo_id = $1 AND m.package = $2 AND m.version = $3 AND m.filename = $4
+               AND m.removed_seq IS NULL"
+        )))
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .bind(version.to_owned())
+        .bind(filename.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(member_file_from).transpose()
+    }
+
+    async fn open_member_files(&self, repo: RepoId, package: &str) -> StoreResult<Vec<MemberFile>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBER_FILE_COLS} FROM membership m JOIN artifacts a ON a.id = m.artifact_id
+             WHERE m.repo_id = $1 AND m.package = $2 AND m.removed_seq IS NULL
+             ORDER BY m.version, m.filename"
+        )))
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(member_file_from).collect()
+    }
+
+    async fn open_packages(
+        &self,
+        repo: RepoId,
+        after: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<(String, i64)>> {
+        let rows = sqlx::query(
+            "SELECT package, COUNT(*) AS files FROM membership
+             WHERE repo_id = $1 AND removed_seq IS NULL AND package > $2
+             GROUP BY package ORDER BY package LIMIT $3",
+        )
+        .bind(repo.to_string())
+        .bind(after.unwrap_or("").to_owned())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| Ok((get(r, "package")?, get(r, "files")?)))
+            .collect()
+    }
+
+    async fn memberships_of_decision(&self, decision: DecisionId) -> StoreResult<Vec<Membership>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLS} FROM membership m WHERE m.decision_id = $1
+             ORDER BY m.added_seq"
+        )))
+        .bind(decision.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(membership_from).collect()
+    }
+}

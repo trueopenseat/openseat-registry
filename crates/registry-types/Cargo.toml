@@ -1,0 +1,19 @@
+[package]
+name = "registry-types"
+description = "Shared registry types: the error code table, ids, digests, names, states, principals and event names."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+openseat-error.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

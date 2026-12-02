@@ -1,0 +1,384 @@
+//! A registry started in process for a test, on SQLite or (when
+//! `REGISTRY_TEST_POSTGRES_URL` is set) on a fresh Postgres schema.
+
+#![allow(dead_code)]
+
+use registry_server::Running;
+use registry_server::config::{self, Config};
+use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+/// SQLite always; Postgres when the test database is configured.
+pub fn backends() -> Vec<Backend> {
+    let mut b = vec![Backend::Sqlite];
+    if postgres_url().is_some() {
+        b.push(Backend::Postgres);
+    } else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: Postgres run skipped");
+    }
+    b
+}
+
+pub fn postgres_url() -> Option<String> {
+    std::env::var("REGISTRY_TEST_POSTGRES_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+}
+
+pub const STUB_SCANNER: &str = r#"
+[scanners.stub]
+required = true
+media_types = ["application/vnd.openseat.stub.archive"]
+embedded = true
+egress = "none"
+"#;
+
+async fn fresh_schema(base: &str) -> String {
+    use sqlx::Connection;
+    sqlx::any::install_default_drivers();
+    let schema = format!(
+        "e{}{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        std::process::id()
+    );
+    let mut conn = sqlx::AnyConnection::connect(base).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}options=-c%20search_path%3D{schema}")
+}
+
+pub struct Reg {
+    pub running: Option<Running>,
+    pub base: String,
+    pub token: String,
+    pub http: reqwest::Client,
+    pub dir: tempfile::TempDir,
+    pub backend: Backend,
+}
+
+/// The config text for a test registry in `dir`.
+pub async fn config_text(backend: Backend, dir: &Path) -> String {
+    let mut text = format!(
+        r#"
+[server]
+listen = "127.0.0.1:0"
+[data]
+dir = "{data}"
+[jobs]
+poll_interval = "50ms"
+[scheduler]
+renew_every = "200ms"
+tick = "500ms"
+[telemetry]
+log_format = "text"
+{STUB_SCANNER}
+"#,
+        data = dir.join("data").display()
+    );
+    if backend == Backend::Postgres {
+        let url = fresh_schema(&postgres_url().unwrap()).await;
+        std::fs::write(dir.join("db-url"), url).unwrap();
+        std::fs::write(
+            dir.join("admin.token"),
+            "osr_testtesttesttesttesttesttesttesttesttest",
+        )
+        .unwrap();
+        std::fs::write(dir.join("k1.key"), "not used before story 1.2").unwrap();
+        text.push_str(&format!(
+            r#"
+[store]
+backend = "postgres"
+url_file = "{}"
+[bootstrap]
+admin_token_file = "{}"
+[[blob_urls.keys]]
+kid = "k1"
+file = "{}"
+"#,
+            dir.join("db-url").display(),
+            dir.join("admin.token").display(),
+            dir.join("k1.key").display()
+        ));
+    }
+    text
+}
+
+pub async fn start(backend: Backend) -> Reg {
+    start_with(backend, "").await
+}
+
+pub async fn start_with(backend: Backend, extra: &str) -> Reg {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!("{}\n{extra}", config_text(backend, dir.path()).await);
+    start_text(backend, dir, &text).await
+}
+
+/// Starts a registry in `dir` with exactly this config text.
+pub async fn start_text(backend: Backend, dir: tempfile::TempDir, text: &str) -> Reg {
+    let c: Config = config::parse(text).unwrap();
+    let running = registry_server::start(c)
+        .await
+        .expect("the registry starts");
+    let token = std::fs::read_to_string(&running.token_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    Reg {
+        base: format!("http://{}", running.addr),
+        running: Some(running),
+        token,
+        http: reqwest::Client::new(),
+        dir,
+        backend,
+    }
+}
+
+pub struct Resp {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
+impl Reg {
+    pub fn blob_dir(&self) -> PathBuf {
+        self.dir.path().join("data").join("blobs")
+    }
+
+    async fn send(&self, rb: reqwest::RequestBuilder) -> Resp {
+        let r = rb.send().await.unwrap();
+        Resp {
+            status: r.status(),
+            headers: r.headers().clone(),
+            body: r.bytes().await.unwrap().to_vec(),
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> Resp {
+        self.send(self.http.get(format!("{}{path}", self.base)))
+            .await
+    }
+
+    pub async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Resp {
+        let mut rb = self.http.get(format!("{}{path}", self.base));
+        for (k, v) in headers {
+            rb = rb.header(*k, *v);
+        }
+        self.send(rb).await
+    }
+
+    pub async fn admin_get(&self, path: &str) -> Resp {
+        self.send(
+            self.http
+                .get(format!("{}{path}", self.base))
+                .bearer_auth(&self.token),
+        )
+        .await
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> Resp {
+        self.send(
+            self.http
+                .post(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn send_patch(&self, path: &str, body: Value) -> Resp {
+        self.send(
+            self.http
+                .patch(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn post_anonymous(&self, path: &str, body: Value) -> Resp {
+        self.send(self.http.post(format!("{}{path}", self.base)).json(&body))
+            .await
+    }
+
+    pub async fn upload(&self, repo: &str, name: &str, version: &str, bytes: Vec<u8>) -> Resp {
+        self.send(
+            self.http
+                .put(format!(
+                    "{}/default/{repo}/upload/{name}/{version}/{name}-{version}.tar.gz",
+                    self.base
+                ))
+                .bearer_auth(&self.token)
+                .body(bytes),
+        )
+        .await
+    }
+
+    /// Creates org `default` (once) and a hosted stub repository.
+    pub async fn repo(&self, name: &str) {
+        let r = self
+            .post("/api/v1/orgs", json!({ "name": "default" }))
+            .await;
+        assert!(
+            r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT,
+            "{:?}",
+            r.json()
+        );
+        let r = self
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": name, "kind": "hosted", "repo_type": "stub" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    }
+
+    pub async fn decision(&self, id: &str) -> Value {
+        self.admin_get(&format!("/api/v1/decisions/{id}"))
+            .await
+            .json()
+    }
+
+    /// Waits until the decision reaches `state`.
+    pub async fn wait_state(&self, id: &str, state: &str) -> Value {
+        for _ in 0..200 {
+            let d = self.decision(id).await;
+            if d["state"] == state {
+                return d;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "decision {id} never reached {state}: {}",
+            self.decision(id).await
+        );
+    }
+
+    /// Waits until `check` holds for the JSON at `path`.
+    pub async fn wait_json(&self, path: &str, check: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..200 {
+            let r = self.get(path).await;
+            if r.status == StatusCode::OK && check(&r.json()) {
+                return r.json();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{path} never held: {}", self.get(path).await.json());
+    }
+
+    /// Uploads and waits until published; returns the decision id and
+    /// digest.
+    pub async fn publish(&self, repo: &str, name: &str, version: &str) -> (String, String) {
+        let r = self
+            .upload(
+                repo,
+                name,
+                version,
+                registry_testkit::stub_archive(name, version, None, None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        self.wait_state(&id, "published").await;
+        (id, r.json()["digest"].as_str().unwrap().to_owned())
+    }
+
+    pub async fn events(&self, after: i64) -> Vec<Value> {
+        self.admin_get(&format!("/api/v1/events?after={after}&limit=1000"))
+            .await
+            .json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn last_seq(&self) -> i64 {
+        self.admin_get("/api/v1/events?after=0&limit=1000")
+            .await
+            .json()["last_seq"]
+            .as_i64()
+            .unwrap()
+    }
+
+    pub async fn stop(mut self) {
+        if let Some(r) = self.running.take() {
+            r.shutdown().await;
+        }
+    }
+
+    /// Stops the registry and starts it again on the same data with
+    /// `text` as its config (SQLite: `config_text` is the same each time).
+    pub async fn restart(mut self, text: &str) -> Reg {
+        if let Some(r) = self.running.take() {
+            r.shutdown().await;
+        }
+        let backend = self.backend;
+        let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
+        start_text(backend, dir, text).await
+    }
+
+    pub async fn put(&self, path: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> Resp {
+        let mut rb = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .body(body);
+        for (k, v) in headers {
+            rb = rb.header(*k, *v);
+        }
+        self.send(rb).await
+    }
+
+    /// The running registry's state.
+    pub fn state(&self) -> std::sync::Arc<registry_server::app::AppState> {
+        self.running.as_ref().unwrap().state.clone()
+    }
+}
+
+/// Every file under `dir`, relative.
+pub fn files_under(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}

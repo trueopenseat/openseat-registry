@@ -1,0 +1,466 @@
+//! `jobs`: enqueue with dedupe, lease with fencing, results, reaping
+//! (arch-epic E01 AD-32, AD-33; job-lease.yaml).
+
+use super::{
+    Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
+    write_outbox,
+};
+use crate::model::{Completion, Dedupe, Job, LeaseQuery, NewJob, Outbox};
+use crate::repo::{JobRepo, StoreError, StoreResult};
+use registry_types::id::JobId;
+use registry_types::{JobState, Millis};
+use serde_json::Value;
+use sqlx::any::AnyRow;
+use sqlx::{Any, Transaction};
+
+const JOB_COLS: &str = "id, created_at, updated_at, revision, kind, idempotency_key, priority, \
+    state, attempts, max_attempts, not_before, capabilities_required, payload, repo_id, \
+    subject_digest, fencing, lease_holder, lease_expires_at, timeout_ms, rearm, result, \
+    last_error, finished_at";
+
+pub(crate) fn job_from(r: &AnyRow) -> StoreResult<Job> {
+    let caps = json(r, "capabilities_required")?;
+    Ok(Job {
+        id: parsed(r, "id")?,
+        created_at: get(r, "created_at")?,
+        updated_at: get(r, "updated_at")?,
+        revision: get(r, "revision")?,
+        kind: get(r, "kind")?,
+        idempotency_key: get(r, "idempotency_key")?,
+        priority: get(r, "priority")?,
+        state: word(r, "state", JobState::parse)?,
+        attempts: get(r, "attempts")?,
+        max_attempts: get(r, "max_attempts")?,
+        not_before: get(r, "not_before")?,
+        capabilities_required: caps
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        payload: json(r, "payload")?,
+        repo_id: parsed_opt(r, "repo_id")?,
+        subject_digest: parsed_opt(r, "subject_digest")?,
+        fencing: get(r, "fencing")?,
+        lease_holder: get(r, "lease_holder")?,
+        lease_expires_at: get(r, "lease_expires_at")?,
+        timeout_ms: get(r, "timeout_ms")?,
+        rearm: get::<i64>(r, "rearm")? != 0,
+        result: json_opt(r, "result")?,
+        last_error: get(r, "last_error")?,
+        finished_at: get(r, "finished_at")?,
+    })
+}
+
+/// Enqueues inside `tx` (job-lease.yaml `enqueue_rules`): a new key is
+/// inserted; an existing one only has its priority raised (lowered number)
+/// and is re-armed as its dedupe rule says.
+pub(crate) async fn enqueue(
+    tx: &mut Transaction<'static, Any>,
+    job: &NewJob,
+    now: Millis,
+) -> StoreResult<()> {
+    let inserted = sqlx::query(
+        "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key, priority,
+            state, attempts, max_attempts, not_before, capabilities_required, payload, repo_id,
+            subject_digest, fencing, lease_holder, lease_expires_at, timeout_ms, rearm, result,
+            last_error, finished_at)
+         VALUES ($1, $2, $2, 1, $3, $4, $5, 'queued', 0, $6, $2, $7, $8, $9, $10, 0, NULL, NULL,
+            $11, 0, NULL, NULL, NULL)
+         ON CONFLICT (kind, idempotency_key) DO NOTHING",
+    )
+    .bind(JobId::new().to_string())
+    .bind(now)
+    .bind(job.kind.clone())
+    .bind(job.idempotency_key.clone())
+    .bind(job.priority)
+    .bind(job.max_attempts)
+    .bind(Value::from(job.capabilities_required.clone()).to_string())
+    .bind(job.payload.to_string())
+    .bind(job.repo_id.map(|r| r.to_string()))
+    .bind(job.subject_digest.map(|d| d.to_string()))
+    .bind(job.timeout_ms)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE jobs SET priority = $1, updated_at = $2, revision = revision + 1
+         WHERE kind = $3 AND idempotency_key = $4 AND priority > $1",
+    )
+    .bind(job.priority)
+    .bind(now)
+    .bind(job.kind.clone())
+    .bind(job.idempotency_key.clone())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    // A dead render is re-armed too: otherwise one run of failures would
+    // freeze its index for good (job-lease.yaml `enqueue_rules`).
+    let requeue_from: &[&str] = match job.dedupe {
+        Dedupe::Forever => &[],
+        Dedupe::Rearm => &["done", "dead"],
+        Dedupe::RearmOnDead => &["dead"],
+    };
+    for from in requeue_from {
+        sqlx::query(
+            "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $1, payload = $2,
+                lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
+                last_error = NULL, updated_at = $1, revision = revision + 1
+             WHERE kind = $3 AND idempotency_key = $4 AND state = $5",
+        )
+        .bind(now)
+        .bind(job.payload.to_string())
+        .bind(job.kind.clone())
+        .bind(job.idempotency_key.clone())
+        .bind(*from)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    }
+    if job.dedupe == Dedupe::Rearm {
+        // A run in progress may have read the state before this change:
+        // it runs once more when it finishes.
+        sqlx::query(
+            "UPDATE jobs SET rearm = 1, updated_at = $1, revision = revision + 1
+             WHERE kind = $2 AND idempotency_key = $3 AND state = 'leased'",
+        )
+        .bind(now)
+        .bind(job.kind.clone())
+        .bind(job.idempotency_key.clone())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    }
+    Ok(())
+}
+
+impl SqlStore {
+    async fn job_in(tx: &mut Transaction<'static, Any>, id: JobId) -> StoreResult<Option<Job>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLS} FROM jobs WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(job_from).transpose()
+    }
+
+    /// The job, if `fencing` is its current number and its lease is valid.
+    async fn leased_job(
+        tx: &mut Transaction<'static, Any>,
+        id: JobId,
+        fencing: i64,
+        now: Millis,
+    ) -> StoreResult<Job> {
+        let job = Self::job_in(tx, id).await?.ok_or(StoreError::NotFound)?;
+        let valid = job.state == JobState::Leased
+            && job.fencing == fencing
+            && job.lease_expires_at.is_some_and(|e| e > now);
+        if valid {
+            Ok(job)
+        } else {
+            Err(StoreError::LeaseLost {
+                current_fencing: job.fencing,
+            })
+        }
+    }
+
+    /// Fails `job` inside `tx`: retry after `backoff`, or dead at
+    /// `max_attempts` with a `job.dead` event.
+    async fn fail_in(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        job: &Job,
+        error: &str,
+        backoff: Millis,
+        now: Millis,
+    ) -> StoreResult<Job> {
+        let dead = job.attempts >= job.max_attempts;
+        let state = if dead {
+            JobState::Dead
+        } else {
+            JobState::Failed
+        };
+        sqlx::query(
+            "UPDATE jobs SET state = $1, not_before = $2, lease_holder = NULL,
+                lease_expires_at = NULL, last_error = $3, finished_at = $4, rearm = 0,
+                updated_at = $5, revision = revision + 1
+             WHERE id = $6",
+        )
+        .bind(state.as_str())
+        .bind(now.saturating_add(backoff))
+        .bind(error.to_owned())
+        .bind(if dead { Some(now) } else { None })
+        .bind(now)
+        .bind(job.id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        if dead {
+            let outbox = Outbox {
+                events: vec![dead_event(job, error)],
+                jobs: vec![],
+            };
+            write_outbox(self, tx, &outbox, now).await?;
+        }
+        Self::job_in(tx, job.id).await?.ok_or(StoreError::NotFound)
+    }
+}
+
+impl JobRepo for SqlStore {
+    async fn lease_jobs(&self, q: &LeaseQuery, now: Millis) -> StoreResult<Vec<Job>> {
+        if q.kinds.is_empty() || q.max == 0 {
+            return Ok(Vec::new());
+        }
+        // Candidates are read page by page in lease order without locks;
+        // only a job that fits the caller's capabilities is claimed, and on
+        // Postgres only that row is locked (`SKIP LOCKED`), so jobs nobody
+        // here can run never hide the ones behind them, and concurrent
+        // leasers never block each other on rows they do not take.
+        const PAGE: i64 = 200;
+        let kinds: Vec<String> = (0..q.kinds.len()).map(|i| format!("${}", i + 6)).collect();
+        let page_sql = format!(
+            "SELECT id, priority, not_before, capabilities_required FROM jobs
+             WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({})
+                AND ($2 = 0 OR priority > $3 OR (priority = $3 AND (not_before > $4
+                    OR (not_before = $4 AND id > $5))))
+             ORDER BY priority, not_before, id LIMIT {PAGE}",
+            kinds.join(", ")
+        );
+        let claim_target = match self.backend {
+            Backend::Postgres => {
+                "(SELECT id FROM jobs WHERE id = $4 AND state IN ('queued', 'failed')
+                    FOR UPDATE SKIP LOCKED)"
+            }
+            Backend::Sqlite => "$4",
+        };
+        let claim_sql = format!(
+            "UPDATE jobs SET state = 'leased', fencing = fencing + 1, attempts = attempts + 1,
+                lease_holder = $1, lease_expires_at = $2, updated_at = $3,
+                revision = revision + 1
+             WHERE id = {claim_target} AND state IN ('queued', 'failed')
+             RETURNING {JOB_COLS}"
+        );
+        let mut tx = self.begin().await?;
+        let mut leased = Vec::new();
+        let mut after: Option<(i64, i64, String)> = None;
+        'pages: loop {
+            let (p, nb, id) = after.clone().unwrap_or((0, 0, String::new()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(page_sql.clone()))
+                .bind(now)
+                .bind(i64::from(after.is_some()))
+                .bind(p)
+                .bind(nb)
+                .bind(id);
+            for k in &q.kinds {
+                query = query.bind(k.clone());
+            }
+            let candidates = query.fetch_all(&mut *tx).await.map_err(map_error)?;
+            for row in &candidates {
+                if leased.len() >= q.max {
+                    break 'pages;
+                }
+                let id: String = get(row, "id")?;
+                after = Some((get(row, "priority")?, get(row, "not_before")?, id.clone()));
+                let caps = json(row, "capabilities_required")?;
+                let fits = caps
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .all(|c| q.capabilities.iter().any(|have| have == c));
+                if !fits {
+                    continue;
+                }
+                let row = sqlx::query(sqlx::AssertSqlSafe(claim_sql.clone()))
+                    .bind(q.holder.clone())
+                    .bind(now.saturating_add(q.ttl))
+                    .bind(now)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+                if let Some(row) = row {
+                    leased.push(job_from(&row)?);
+                }
+            }
+            if leased.len() >= q.max || i64::try_from(candidates.len()).unwrap_or(0) < PAGE {
+                break;
+            }
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(leased)
+    }
+
+    async fn heartbeat_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        ttl: Millis,
+        now: Millis,
+    ) -> StoreResult<Job> {
+        let mut tx = self.begin().await?;
+        Self::leased_job(&mut tx, id, fencing, now).await?;
+        sqlx::query(
+            "UPDATE jobs SET lease_expires_at = $1, updated_at = $2, revision = revision + 1
+             WHERE id = $3",
+        )
+        .bind(now.saturating_add(ttl))
+        .bind(now)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let job = Self::job_in(&mut tx, id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(job)
+    }
+
+    async fn complete_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        idempotency_key: &str,
+        result: Option<Value>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<Completion> {
+        let mut tx = self.begin_write().await?;
+        let job = Self::job_in(&mut tx, id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if job.state == JobState::Done && job.idempotency_key == idempotency_key {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(Completion::AlreadyDone);
+        }
+        let job = Self::leased_job(&mut tx, id, fencing, now).await?;
+        let (state, finished) = if job.rearm {
+            (JobState::Queued, None)
+        } else {
+            (JobState::Done, Some(now))
+        };
+        sqlx::query(
+            "UPDATE jobs SET state = $1, result = $2, finished_at = $3, lease_holder = NULL,
+                lease_expires_at = NULL, rearm = 0, attempts = CASE WHEN $1 = 'queued' THEN 0
+                ELSE attempts END, not_before = $4, updated_at = $4, revision = revision + 1
+             WHERE id = $5",
+        )
+        .bind(state.as_str())
+        .bind(result.map(|r| r.to_string()))
+        .bind(finished)
+        .bind(now)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(Completion::Recorded)
+    }
+
+    async fn fail_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        error: &str,
+        backoff: Millis,
+        now: Millis,
+    ) -> StoreResult<Job> {
+        let mut tx = self.begin_write().await?;
+        let job = Self::leased_job(&mut tx, id, fencing, now).await?;
+        let out = self.fail_in(&mut tx, &job, error, backoff, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
+    async fn reap_expired(
+        &self,
+        now: Millis,
+        backoff: &(dyn Fn(i64, JobId) -> Millis + Send + Sync),
+    ) -> StoreResult<Vec<Job>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
+             ORDER BY id LIMIT 500"
+        )))
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let expired: Vec<Job> = rows.iter().map(job_from).collect::<StoreResult<_>>()?;
+        let mut out = Vec::with_capacity(expired.len());
+        for job in &expired {
+            let delay = backoff(job.attempts, job.id);
+            out.push(
+                self.fail_in(&mut tx, job, "lease expired", delay, now)
+                    .await?,
+            );
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
+    async fn job(&self, id: JobId) -> StoreResult<Option<Job>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLS} FROM jobs WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(job_from).transpose()
+    }
+
+    async fn job_by_key(&self, kind: &str, key: &str) -> StoreResult<Option<Job>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLS} FROM jobs WHERE kind = $1 AND idempotency_key = $2"
+        )))
+        .bind(kind.to_owned())
+        .bind(key.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(job_from).transpose()
+    }
+
+    async fn list_jobs(
+        &self,
+        state: Option<JobState>,
+        kind: Option<&str>,
+        after: Option<JobId>,
+        limit: i64,
+    ) -> StoreResult<Vec<Job>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLS} FROM jobs
+             WHERE id > $1 AND ($2 = '' OR state = $2) AND ($3 = '' OR kind = $3)
+             ORDER BY id LIMIT $4"
+        )))
+        .bind(after.map(|a| a.to_string()).unwrap_or_default())
+        .bind(state.map(|s| s.as_str()).unwrap_or(""))
+        .bind(kind.unwrap_or("").to_owned())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(job_from).collect()
+    }
+
+    async fn queue_depth(&self, kind: &str) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs WHERE kind = $1 AND state IN ('queued', 'failed')",
+        )
+        .bind(kind.to_owned())
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)
+    }
+}

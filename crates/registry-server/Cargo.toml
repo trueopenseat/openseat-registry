@@ -1,0 +1,57 @@
+[package]
+name = "registry-server"
+description = "The openseat-registry binary: serve and scheduler roles, strict config, bootstrap admin, the management API and ecosystem routes, and the admin subcommands (spine AD-1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openseat-registry"
+path = "src/main.rs"
+
+[features]
+# The stub repository type and the embedded stub adapter (registry-testkit).
+# Never on in a release build (AD-23, AD-36).
+test-fixtures = ["dep:registry-testkit"]
+
+[dependencies]
+openseat-error.workspace = true
+openseat-telemetry.workspace = true
+registry-types.workspace = true
+registry-store.workspace = true
+registry-blob.workspace = true
+registry-jobs.workspace = true
+registry-lifecycle.workspace = true
+registry-repo.workspace = true
+registry-worker-kit.workspace = true
+registry-cli.workspace = true
+registry-testkit = { workspace = true, optional = true }
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error = "0.1.20"
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+reqwest.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+registry-testkit.workspace = true
+
+[lints]
+workspace = true

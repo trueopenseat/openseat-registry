@@ -1,0 +1,21 @@
+[package]
+name = "registry-cli"
+description = "Admin subcommands of openseat-registry; they call only the management API /api/v1 (spine AD-1, AD-2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-types.workspace = true
+openseat-error.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = { workspace = true, features = ["json"] }
+rustls.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "registry-lifecycle"
+description = "The lifecycle shell: the PRD decision state diagram as an edge table, the policy port, verdicts, membership and the live download gate (spine AD-6; arch-epic E01 AD-28..AD-31)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-store.workspace = true
+registry-blob.workspace = true
+registry-types.workspace = true
+openseat-error.workspace = true
+openseat-telemetry.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

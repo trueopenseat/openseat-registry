@@ -1,0 +1,24 @@
+[package]
+name = "registry-repo"
+description = "The RepoType contract, the repository-type registry, hosted uploads, index rendering and serving of pre-rendered index documents (spine AD-12, AD-13; arch-epic E01 AD-36, AD-37)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-lifecycle.workspace = true
+registry-blob.workspace = true
+registry-store.workspace = true
+registry-types.workspace = true
+openseat-error.workspace = true
+openseat-telemetry.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

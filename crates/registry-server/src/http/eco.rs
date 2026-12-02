@@ -1,0 +1,299 @@
+//! Ecosystem routes `/{org}/{repo}/…` (spine AD-14; api-v1
+//! `x-non-api-routes`). The route table is the repository type's; errors
+//! take the type's native shape with the code in `X-OpenSeat-Error`.
+//! There is no route that names a blob by digest alone: bytes are reached
+//! only through `(org, repo, path) → membership` (AD-5, AD-30).
+
+use super::{CHALLENGE, State, principal, status_of, unauthorized};
+use axum::body::Body;
+use axum::extract::{Request, State as St};
+use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use registry_blob::ByteRange;
+use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
+use registry_repo::{IndexResponse, etag};
+use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
+use registry_types::name::RESERVED;
+use registry_types::{Digest, Error, OrgState, Principal, RegistryCode, Visibility};
+
+/// The header carrying the error code on ecosystem routes.
+pub const ERROR_HEADER: &str = "x-openseat-error";
+
+fn envelope_response(e: &Error) -> Response {
+    let mut resp = (status_of(e), axum::Json(e)).into_response();
+    decorate(&mut resp, e);
+    resp
+}
+
+fn decorate(resp: &mut Response, e: &Error) {
+    if let Ok(v) = HeaderValue::from_str(e.code.as_str()) {
+        resp.headers_mut().insert(ERROR_HEADER, v);
+    }
+    super::retry_after(resp, e);
+    if e.code == RegistryCode::AuthUnauthorized {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(CHALLENGE),
+        );
+    }
+}
+
+fn shaped(t: &dyn RepoType, e: &Error) -> Response {
+    let s = t.shape_error(e);
+    let mut resp = (status_of(e), s.body).into_response();
+    if let Ok(v) = HeaderValue::from_str(&s.content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    decorate(&mut resp, e);
+    resp
+}
+
+fn no_route() -> Error {
+    Error::new(RegistryCode::RequestNotFound, "no such route")
+}
+
+pub async fn handle(St(state): St<State>, req: Request) -> Response {
+    let path = req.uri().path().trim_start_matches('/').to_owned();
+    let mut parts = path.splitn(3, '/');
+    let (Some(org), Some(repo)) = (parts.next(), parts.next()) else {
+        return envelope_response(&no_route());
+    };
+    let rest = parts.next().unwrap_or("").to_owned();
+    if org.is_empty() || RESERVED.contains(&org) || repo.is_empty() || repo.contains('@') {
+        // Reserved segments, and dated views (story 1.3), have no route here.
+        return envelope_response(&no_route());
+    }
+    let p = match principal(&state, req.headers()).await {
+        Ok(p) => p,
+        Err(e) => return envelope_response(&e),
+    };
+    let (o, r) = match resolve(&state, &p, org, repo).await {
+        Ok(found) => found,
+        Err(e) => return envelope_response(&e),
+    };
+    let t = match state.repos.repo_type(&r) {
+        Ok(t) => t.clone(),
+        Err(e) => return envelope_response(&e),
+    };
+    let method = match *req.method() {
+        HttpMethod::GET | HttpMethod::HEAD => Method::Get,
+        HttpMethod::PUT => Method::Put,
+        HttpMethod::POST => Method::Post,
+        _ => {
+            let e = Error::new(
+                RegistryCode::RequestMethodNotAllowed,
+                "the route does not take this method",
+            );
+            return shaped(t.as_ref(), &e);
+        }
+    };
+    let matched = match match_route(t.routes(), method, &rest) {
+        Ok(m) => m,
+        Err(true) => {
+            let e = Error::new(
+                RegistryCode::RequestMethodNotAllowed,
+                "the route does not take this method",
+            );
+            return shaped(t.as_ref(), &e);
+        }
+        Err(false) => return shaped(t.as_ref(), &no_route()),
+    };
+    let head = req.method() == HttpMethod::HEAD;
+    let out = match matched.kind.clone() {
+        RouteKind::IndexDoc { .. } => index(&state, &r, &matched, req.headers(), head).await,
+        RouteKind::Blob => download(&state, &r, &matched, req.headers(), head).await,
+        RouteKind::Upload if o.state == OrgState::Disabled => Err(Error::new(
+            RegistryCode::OrgDisabled,
+            "the organisation is disabled; its repositories take no writes",
+        )),
+        RouteKind::Upload => upload(&state, &p, &r, &matched, req).await,
+        RouteKind::JsonApi { .. } => Err(no_route()),
+    };
+    out.unwrap_or_else(|e| shaped(t.as_ref(), &e))
+}
+
+/// The repository, or the uniform `401` for an anonymous caller when it
+/// is private or does not exist (INV-7): nothing is revealed before auth.
+async fn resolve(
+    state: &State,
+    p: &Principal,
+    org: &str,
+    repo: &str,
+) -> Result<(Organisation, Repository), Error> {
+    let o = state.store.org_by_name(org).await?;
+    let r = match &o {
+        Some(o) => state.store.repository_by_name(o.id, repo).await?,
+        None => None,
+    };
+    match (o, r) {
+        (Some(o), Some(r)) if r.visibility == Visibility::Public || p.is_admin() => Ok((o, r)),
+        _ if !p.is_admin() => Err(unauthorized()),
+        _ => Err(no_route()),
+    }
+}
+
+async fn index(
+    state: &State,
+    r: &Repository,
+    m: &Matched,
+    headers: &HeaderMap,
+    head: bool,
+) -> Result<Response, Error> {
+    let key = state.repos.index_doc_key(r, m)?;
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    match state.repos.serve_index(r, &key, inm).await? {
+        IndexResponse::NotModified { etag } => Ok(Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::empty())
+            .unwrap_or_default()),
+        IndexResponse::Body {
+            etag,
+            media_type,
+            body,
+        } => {
+            let b = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CONTENT_TYPE, media_type)
+                .header(header::CONTENT_LENGTH, body.total);
+            let body = if head {
+                Body::empty()
+            } else {
+                Body::from_stream(body.stream)
+            };
+            Ok(b.body(body).unwrap_or_default())
+        }
+    }
+}
+
+/// `Range: bytes=a-b` or `bytes=a-` (one range); anything else is ignored.
+fn range(headers: &HeaderMap) -> Option<ByteRange> {
+    let v = headers.get(header::RANGE)?.to_str().ok()?;
+    let spec = v.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let start = a.parse().ok()?;
+    let end = if b.is_empty() {
+        None
+    } else {
+        Some(b.parse().ok()?)
+    };
+    Some(ByteRange { start, end })
+}
+
+async fn download(
+    state: &State,
+    r: &Repository,
+    m: &Matched,
+    headers: &HeaderMap,
+    head: bool,
+) -> Result<Response, Error> {
+    let dl = state
+        .repos
+        .download(
+            r,
+            m.param("package"),
+            m.param("version"),
+            m.param("filename"),
+            range(headers),
+        )
+        .await?;
+    let b = &dl.body;
+    let partial = b.range.start > 0 || b.range.end < b.total;
+    let mut builder = Response::builder()
+        .status(if partial {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(header::ETAG, etag(&dl.file.digest))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, b.range.end - b.range.start);
+    if partial {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!(
+                "bytes {}-{}/{}",
+                b.range.start,
+                b.range.end.saturating_sub(1),
+                b.total
+            ),
+        );
+    }
+    let body = if head {
+        Body::empty()
+    } else {
+        Body::from_stream(dl.body.stream)
+    };
+    Ok(builder.body(body).unwrap_or_default())
+}
+
+fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
+    let Some(v) = headers.get("x-content-sha256") else {
+        return Ok(None);
+    };
+    let text = v.to_str().unwrap_or("").trim().to_ascii_lowercase();
+    let hex = text.strip_prefix("sha256:").unwrap_or(&text);
+    Digest::from_hex(hex).map(Some).ok_or_else(|| {
+        Error::new(
+            RegistryCode::RequestInvalid,
+            "X-Content-SHA256 is not a sha256",
+        )
+        .with_detail(
+            serde_json::json!({ "field": "X-Content-SHA256", "problem": "64 hex characters" }),
+        )
+    })
+}
+
+async fn upload(
+    state: &State,
+    p: &Principal,
+    r: &Repository,
+    m: &Matched,
+    req: Request,
+) -> Result<Response, Error> {
+    if !p.is_admin() {
+        return Err(unauthorized());
+    }
+    let declared = declared_digest(req.headers())?;
+    let stream = req
+        .into_body()
+        .into_data_stream()
+        .map(|c| c.map_err(std::io::Error::other))
+        .boxed();
+    let up = state
+        .repos
+        .upload(
+            p,
+            r,
+            (m.param("package"), m.param("version"), m.param("filename")),
+            stream,
+            declared,
+        )
+        .await?;
+    let d = &up.decision;
+    let body = serde_json::json!({
+        "decision_id": d.id.to_string(),
+        "state": d.state.as_str(),
+        "revision": d.revision,
+        "package": d.package,
+        "version": d.version,
+        "filename": d.filename,
+        "digest": up.digest.to_string(),
+    });
+    let status = if up.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, axum::Json(body)).into_response())
+}

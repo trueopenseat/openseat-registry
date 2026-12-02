@@ -1,0 +1,299 @@
+//! `index_docs`, `events`, `leases`, `bootstrap_admin` and facts about the
+//! store.
+
+use super::{
+    Backend, EVENT_COLS, INDEX_DOC_COLS, SqlStore, applied_migrations_on, bootstrap_from,
+    event_from, get, index_doc_from, map_error,
+};
+use crate::model::{AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease};
+use crate::repo::{BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult};
+use registry_types::Millis;
+use registry_types::id::{RepoId, RowId};
+
+impl IndexDocRepo for SqlStore {
+    async fn put_index_doc(&self, doc: &IndexDoc, blob: &Blob) -> StoreResult<()> {
+        let mut tx = self.begin().await?;
+        sqlx::query(
+            "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
+             ON CONFLICT (digest) DO NOTHING",
+        )
+        .bind(blob.digest.to_string())
+        .bind(blob.size)
+        .bind(blob.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        sqlx::query(
+            "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
+                rendered_seq, script_digest, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
+                digest = excluded.digest, media_type = excluded.media_type,
+                rendered_seq = excluded.rendered_seq, script_digest = excluded.script_digest,
+                updated_at = excluded.updated_at
+             WHERE index_docs.rendered_seq <= excluded.rendered_seq",
+        )
+        .bind(doc.id.to_string())
+        .bind(doc.repo_id.to_string())
+        .bind(doc.doc_key.clone())
+        .bind(doc.variant.clone())
+        .bind(doc.digest.to_string())
+        .bind(doc.media_type.clone())
+        .bind(doc.rendered_seq)
+        .bind(doc.script_digest.clone())
+        .bind(doc.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn delete_index_doc(
+        &self,
+        repo: RepoId,
+        doc_key: &str,
+        variant: &str,
+        rendered_seq: i64,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "DELETE FROM index_docs
+             WHERE repo_id = $1 AND doc_key = $2 AND variant = $3 AND rendered_seq <= $4",
+        )
+        .bind(repo.to_string())
+        .bind(doc_key.to_owned())
+        .bind(variant.to_owned())
+        .bind(rendered_seq)
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn index_doc(
+        &self,
+        repo: RepoId,
+        doc_key: &str,
+        variant: &str,
+    ) -> StoreResult<Option<IndexDoc>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INDEX_DOC_COLS} FROM index_docs
+             WHERE repo_id = $1 AND doc_key = $2 AND variant = $3"
+        )))
+        .bind(repo.to_string())
+        .bind(doc_key.to_owned())
+        .bind(variant.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(index_doc_from).transpose()
+    }
+
+    async fn list_index_docs(&self, repo: RepoId) -> StoreResult<Vec<IndexDoc>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INDEX_DOC_COLS} FROM index_docs WHERE repo_id = $1 ORDER BY doc_key, variant"
+        )))
+        .bind(repo.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(index_doc_from).collect()
+    }
+}
+
+impl EventRepo for SqlStore {
+    async fn events_after(
+        &self,
+        after: i64,
+        limit: i64,
+        repo: Option<RepoId>,
+        event_type: Option<&str>,
+    ) -> StoreResult<Vec<Event>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLS} FROM events
+             WHERE seq > $1 AND ($2 = '' OR repo_id = $2) AND ($3 = '' OR type = $3)
+             ORDER BY seq LIMIT $4"
+        )))
+        .bind(after)
+        .bind(repo.map(|r| r.to_string()).unwrap_or_default())
+        .bind(event_type.unwrap_or("").to_owned())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(event_from).collect()
+    }
+
+    async fn last_seq(&self) -> StoreResult<i64> {
+        sqlx::query_scalar("SELECT value FROM event_seq WHERE id = 1")
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)
+    }
+}
+
+impl LeaseRepo for SqlStore {
+    async fn acquire_lease(
+        &self,
+        name: &str,
+        holder: &str,
+        ttl: Millis,
+        now: Millis,
+    ) -> StoreResult<Option<Lease>> {
+        let expires_at = now.saturating_add(ttl);
+        // One statement decides (Hub `leases.rs`): it inserts a free lease,
+        // renews the holder's own, takes over an expired one, and changes
+        // nothing while another holder's lease is valid. The fencing number
+        // rises only when the lease passes to a holder.
+        let row = sqlx::query(
+            "INSERT INTO leases (id, created_at, updated_at, revision, name, holder, fencing,
+                expires_at)
+             VALUES ($1, $2, $2, 1, $3, $4, 1, $5)
+             ON CONFLICT (name) DO UPDATE SET
+                fencing = CASE WHEN leases.holder = excluded.holder
+                               AND leases.expires_at > $2
+                          THEN leases.fencing ELSE leases.fencing + 1 END,
+                holder = excluded.holder,
+                expires_at = excluded.expires_at,
+                updated_at = $2,
+                revision = leases.revision + 1
+             WHERE leases.holder = excluded.holder OR leases.expires_at <= $2
+             RETURNING fencing",
+        )
+        .bind(RowId::new().to_string())
+        .bind(now)
+        .bind(name.to_owned())
+        .bind(holder.to_owned())
+        .bind(expires_at)
+        .fetch_optional(&self.writer)
+        .await
+        .map_err(map_error)?;
+        row.map(|r| {
+            Ok(Lease {
+                name: name.to_owned(),
+                holder: holder.to_owned(),
+                fencing: get(&r, "fencing")?,
+                expires_at,
+            })
+        })
+        .transpose()
+    }
+
+    async fn release_lease(&self, name: &str, holder: &str, now: Millis) -> StoreResult<()> {
+        // Released means expired now; the row stays so the fencing number
+        // keeps rising across holders.
+        sqlx::query(
+            "UPDATE leases SET expires_at = $1, updated_at = $1, revision = revision + 1
+             WHERE name = $2 AND holder = $3 AND expires_at > $1",
+        )
+        .bind(now)
+        .bind(name.to_owned())
+        .bind(holder.to_owned())
+        .execute(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(())
+    }
+}
+
+impl BootstrapRepo for SqlStore {
+    async fn replace_bootstrap_admin(&self, admin: &BootstrapAdmin) -> StoreResult<()> {
+        let mut tx = self.begin().await?;
+        sqlx::query("DELETE FROM bootstrap_admin WHERE token_hash <> $1")
+            .bind(admin.token_hash.clone())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        sqlx::query(
+            "INSERT INTO bootstrap_admin (id, created_at, token_hash, hint) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (token_hash) DO NOTHING",
+        )
+        .bind(admin.id.to_string())
+        .bind(admin.created_at)
+        .bind(admin.token_hash.clone())
+        .bind(admin.hint.clone())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
+    }
+
+    async fn bootstrap_admin_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<BootstrapAdmin>> {
+        let row = sqlx::query(
+            "SELECT id, created_at, token_hash, hint FROM bootstrap_admin WHERE token_hash = $1",
+        )
+        .bind(token_hash.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(bootstrap_from).transpose()
+    }
+
+    async fn bootstrap_admin_count(&self) -> StoreResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM bootstrap_admin")
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)
+    }
+}
+
+impl StoreMeta for SqlStore {
+    async fn ping(&self) -> bool {
+        sqlx::query("SELECT 1").execute(&self.readers).await.is_ok()
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.backend.as_str()
+    }
+
+    fn schema_version(&self) -> i64 {
+        SqlStore::newest_migration(self.backend)
+    }
+
+    async fn applied_migrations(&self) -> StoreResult<Vec<AppliedMigration>> {
+        applied_migrations_on(&self.readers).await
+    }
+
+    async fn describe_schema(&self) -> StoreResult<Vec<ColumnInfo>> {
+        let sql = match self.backend {
+            Backend::Sqlite => {
+                "SELECT m.name AS tbl, p.name AS col, p.type AS typ,
+                    CASE WHEN p.\"notnull\" = 0 THEN 'YES' ELSE 'NO' END AS nullable
+                 FROM sqlite_master m JOIN pragma_table_info(m.name) p
+                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'"
+            }
+            Backend::Postgres => {
+                "SELECT table_name::text AS tbl, column_name::text AS col,
+                    data_type::text AS typ, is_nullable::text AS nullable
+                 FROM information_schema.columns WHERE table_schema = current_schema()"
+            }
+        };
+        let rows = sqlx::query(sql)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let typ: String = get(r, "typ")?;
+            let kind = match typ.to_ascii_lowercase().as_str() {
+                "integer" | "bigint" => "int",
+                "text" => "text",
+                other => other,
+            }
+            .to_owned();
+            let nullable: String = get(r, "nullable")?;
+            out.push(ColumnInfo {
+                table: get(r, "tbl")?,
+                column: get(r, "col")?,
+                kind,
+                nullable: nullable == "YES",
+            });
+        }
+        out.sort();
+        Ok(out)
+    }
+}
