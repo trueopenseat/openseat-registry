@@ -40,7 +40,13 @@ renew_every = "500ms"
 tick = "1s"
 [first_fetch]
 retry_after = "1s"
+[events]
+follow_interval = "250ms"
 "#;
+
+/// `events.follow_interval` in [`TIMINGS`], the poll the cross-replica wake
+/// lag is measured against.
+const FOLLOW_INTERVAL_MS: u64 = 250;
 
 /// The cached-index rail (spine SLO rails; counter-metric).
 const INDEX_P95_LIMIT_MS: u64 = 100;
@@ -230,7 +236,12 @@ async fn event_throughput(store: &SqlStore) -> Value {
                         skipped += 1;
                     }
                     cursor = e.seq;
-                    seen += 1;
+                    // Rescans still finishing and the scheduler write
+                    // events in the same window; every seq is checked,
+                    // only this suite's events are counted.
+                    if e.event_type == "load.event" {
+                        seen += 1;
+                    }
                 }
                 if done && page.is_empty() {
                     return (seen, skipped, cursor);
@@ -281,7 +292,7 @@ async fn event_throughput(store: &SqlStore) -> Value {
     let (seen, skipped, last) = consumer.await.unwrap();
     assert_eq!(skipped, 0, "a cursor consumer skipped a seq");
     assert_eq!(seen, events, "the consumer saw every event once");
-    assert_eq!(last, base + i64::try_from(events).unwrap());
+    assert!(last >= base + i64::try_from(events).unwrap());
     json!({
         "backend": "postgres", "writers": WRITERS, "seconds": (elapsed * 10.0).round() / 10.0,
         "transactions": txs, "events": events,
@@ -329,6 +340,7 @@ async fn load_suite_v2() {
     }
 
     let mut report = json!({});
+    let mut index_p95_ms = None;
     if let Some(c) = HaCluster::new("load").await {
         let up = StubUpstream::start().await;
         // r0 serves only (no scheduler, no scanner); r1 and r2 also hold
@@ -356,7 +368,7 @@ async fn load_suite_v2() {
         }
         assert!(!lags.is_empty());
         let wake = json!({ "samples": lags.len(), "p95_ms": p95(lags.clone()),
-                           "max_ms": lags.iter().max(), "follow_interval_ms": 250 });
+                           "max_ms": lags.iter().max(), "follow_interval_ms": FOLLOW_INTERVAL_MS });
 
         // Cached-index p95 while rescans run, once the first-fetch runs'
         // scans (the past-hold run leaves some behind) are done.
@@ -482,12 +494,11 @@ async fn load_suite_v2() {
         up.stop();
         report = json!({ "cached_index_during_rescans": cached_index,
                          "cross_replica_wake": wake, "event_commit": throughput });
-        assert!(
-            index_p95 <= INDEX_P95_LIMIT_MS,
-            "cached-index p95 {index_p95} ms during rescans: {report}"
-        );
+        index_p95_ms = Some(index_p95);
     }
 
+    // The report is written before any limit is asserted, so a failing run
+    // still leaves it for CI to keep.
     report["first_fetch_p95"] = json!(first_fetch_p95);
     report["runs"] = json!(runs);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
@@ -501,6 +512,12 @@ async fn load_suite_v2() {
         "load suite v2: {}",
         serde_json::to_string_pretty(&report).unwrap()
     );
+    if let Some(p95) = index_p95_ms {
+        assert!(
+            p95 <= INDEX_P95_LIMIT_MS,
+            "cached-index p95 {p95} ms during rescans (limit {INDEX_P95_LIMIT_MS} ms)"
+        );
+    }
     // First-fetch p95 is reported per backend, type and outcome: SQLite
     // always, Postgres + S3 when the HA install ran.
     let mut backends = vec!["sqlite+fs"];

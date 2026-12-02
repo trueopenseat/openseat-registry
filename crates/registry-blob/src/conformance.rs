@@ -236,6 +236,27 @@ pub fn s3_test_options(prefix: &str) -> Option<S3Options> {
     })
 }
 
+/// Set (to anything but `0`) where the Postgres and S3 test services must
+/// be there, as in CI's `test-ha` job: a test that would skip for lack of
+/// them fails instead, so a lost variable cannot turn the HA criteria into
+/// silent passes.
+pub const REQUIRE_HA: &str = "REGISTRY_TEST_REQUIRE_HA";
+
+fn required(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Reports a test skipped for want of `what`, or fails it when
+/// [`REQUIRE_HA`] says the services must be there.
+pub fn skip(what: &str) {
+    let why = format!("{what} is not set: run skipped");
+    assert!(
+        !required(std::env::var(REQUIRE_HA).ok().as_deref()),
+        "{why}, but {REQUIRE_HA} requires it"
+    );
+    eprintln!("{why}");
+}
+
 /// A prefix no other test run uses.
 pub fn unique_prefix(label: &str) -> String {
     format!(
@@ -243,4 +264,15 @@ pub fn unique_prefix(label: &str) -> String {
         std::process::id(),
         registry_types::id::RowId::new()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_required_run_cannot_be_skipped() {
+        assert!(!super::required(None));
+        assert!(!super::required(Some("")));
+        assert!(!super::required(Some("0")));
+        assert!(super::required(Some("1")));
+    }
 }

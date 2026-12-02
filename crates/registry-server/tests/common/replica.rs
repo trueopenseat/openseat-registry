@@ -3,9 +3,10 @@
 //! one S3 prefix on the S3-compatible test service. Needs
 //! `REGISTRY_TEST_POSTGRES_URL` and `REGISTRY_TEST_S3_ENDPOINT` (with
 //! `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`), else [`HaCluster::new`]
-//! returns `None` and the caller skips. When the tests run as root the
-//! processes run as `nobody` (65534): the registry is always started as a
-//! non-root user.
+//! returns `None` and the caller skips (it fails instead when
+//! `REGISTRY_TEST_REQUIRE_HA` is set; `registry_blob::conformance::skip`).
+//! When the tests run as root the processes run as `nobody` (65534): the
+//! registry is always started as a non-root user.
 
 use super::{Backend, Reg, postgres_url};
 use std::io::{BufRead, BufReader};
@@ -75,8 +76,8 @@ impl HaCluster {
     /// or S3 configured.
     pub async fn new(label: &str) -> Option<HaCluster> {
         let (Some(base), Some(_)) = (postgres_url(), s3_endpoint()) else {
-            eprintln!(
-                "REGISTRY_TEST_POSTGRES_URL or REGISTRY_TEST_S3_ENDPOINT is not set: HA run skipped"
+            registry_blob::conformance::skip(
+                "REGISTRY_TEST_POSTGRES_URL or REGISTRY_TEST_S3_ENDPOINT",
             );
             return None;
         };

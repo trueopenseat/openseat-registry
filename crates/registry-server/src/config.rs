@@ -597,6 +597,9 @@ impl Config {
             if s3.bucket.trim().is_empty() {
                 return Err(invalid("blobs.s3.bucket", "must not be empty"));
             }
+            if s3.region.trim().is_empty() {
+                return Err(invalid("blobs.s3.region", "must not be empty"));
+            }
             if !matches!(s3.credentials.as_str(), "env" | "instance") {
                 return Err(invalid(
                     "blobs.s3.credentials",
@@ -831,6 +834,19 @@ mod tests {
             ("b", "reg", "us-east-1", true)
         );
         assert_eq!(o.credentials, registry_blob::S3Credentials::Env);
+        let instance = parse(
+            "[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"b\"\ncredentials = \"instance\"\n",
+        )
+        .unwrap();
+        assert!(instance.check(&[]).is_ok());
+        assert_eq!(
+            instance.s3_options().unwrap().credentials,
+            registry_blob::S3Credentials::Instance
+        );
+        assert_eq!(
+            refused_key("[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"b\"\nregion = \"\"\n"),
+            "blobs.s3.region"
+        );
         assert_eq!(
             refused_key("[blobs]\nstaging_ttl = \"10m\"\n"),
             "blobs.staging_ttl"

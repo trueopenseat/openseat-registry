@@ -3,12 +3,12 @@
 //! `registry_blob::conformance::s3_test_options`); never a real cloud.
 
 use registry_blob::BlobStore;
-use registry_blob::conformance::{run, s3_test_options, unique_prefix};
+use registry_blob::conformance::{run, s3_test_options, skip, unique_prefix};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conformance_on_s3() {
     if s3_test_options("probe").is_none() {
-        eprintln!("REGISTRY_TEST_S3_ENDPOINT is not set: S3 run skipped");
+        skip("REGISTRY_TEST_S3_ENDPOINT");
         return;
     }
     run(|| async {
@@ -23,7 +23,7 @@ async fn conformance_on_s3() {
 #[tokio::test]
 async fn an_unreachable_endpoint_fails_the_probe() {
     let Some(mut o) = s3_test_options(&unique_prefix("gone")) else {
-        eprintln!("REGISTRY_TEST_S3_ENDPOINT is not set: S3 run skipped");
+        skip("REGISTRY_TEST_S3_ENDPOINT");
         return;
     };
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

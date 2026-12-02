@@ -493,7 +493,9 @@ impl BlobStore {
         let mut n = 0;
         for key in old {
             match self.inner.delete(&key).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => n += 1,
+                Ok(()) => n += 1,
+                // Gone meanwhile (promoted, discarded or swept elsewhere).
+                Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(store_error(e)),
             }
         }
@@ -657,6 +659,117 @@ mod tests {
         o.bucket = "b".to_owned();
         // Instance credentials are looked up on first use, not here.
         assert!(BlobStore::s3(&o).is_ok());
+    }
+
+    /// The child side of [`env_credentials_need_both_variables`]: runs only
+    /// in a child process whose environment that test set.
+    const ENV_CHILD: &str = "REGISTRY_BLOB_TEST_ENV_CHILD";
+
+    /// `credentials = "env"` refuses to build without both variables (or
+    /// with an empty one) and builds with both. Each case runs this test
+    /// again in a child process with its own environment, so the shared
+    /// environment of the test threads is never changed.
+    #[test]
+    fn env_credentials_need_both_variables() {
+        let o = S3Options {
+            bucket: "b".to_owned(),
+            prefix: String::new(),
+            endpoint: Some("http://127.0.0.1:1".to_owned()),
+            region: "us-east-1".to_owned(),
+            path_style: true,
+            credentials: S3Credentials::Env,
+        };
+        if let Ok(case) = std::env::var(ENV_CHILD) {
+            let built = BlobStore::s3(&o);
+            if case == "present" {
+                assert!(built.is_ok(), "{built:?}");
+            } else {
+                let e = built.unwrap_err();
+                assert_eq!(e.code, RegistryCode::BlobUnavailable);
+                let problem = e.detail.unwrap()["problem"].as_str().unwrap().to_owned();
+                assert!(problem.contains("AWS_ACCESS_KEY_ID"), "{problem}");
+                assert!(problem.contains("AWS_SECRET_ACCESS_KEY"), "{problem}");
+            }
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        for (case, id, secret) in [
+            ("missing", None, None),
+            ("no-secret", Some("id"), None),
+            ("empty-secret", Some("id"), Some("")),
+            ("present", Some("id"), Some("secret")),
+        ] {
+            let mut cmd = std::process::Command::new(&me);
+            cmd.args([
+                "--exact",
+                "tests::env_credentials_need_both_variables",
+                "--test-threads=1",
+            ])
+            .env(ENV_CHILD, case)
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN");
+            if let Some(v) = id {
+                cmd.env("AWS_ACCESS_KEY_ID", v);
+            }
+            if let Some(v) = secret {
+                cmd.env("AWS_SECRET_ACCESS_KEY", v);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "case {case}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// A local store keeps the parts of an unfinished multipart write as
+    /// `staging/<id>#<n>`, which listings skip: the sweep removes those
+    /// older than the cutoff by their mtime and keeps younger ones.
+    #[tokio::test]
+    async fn the_sweep_removes_old_local_part_files() {
+        let (dir, s) = store();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let old = staging.join("01a00000-0000-7000-8000-000000000001#1");
+        let young = staging.join("01a00000-0000-7000-8000-000000000002#1");
+        std::fs::write(&old, b"part").unwrap();
+        std::fs::write(&young, b"part").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        assert!(
+            s.list_keys().await.unwrap().is_empty(),
+            "listings skip parts"
+        );
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        assert_eq!(s.sweep_staging(hour_ago).await.unwrap(), 1);
+        assert!(!old.exists(), "the old part is removed");
+        assert!(young.exists(), "a part being written now stays");
+    }
+
+    /// A key that is gone by the time the sweep deletes it is not counted.
+    #[tokio::test]
+    async fn the_sweep_counts_only_what_it_removed() {
+        let s = BlobStore::with_store(Arc::new(Failing {
+            inner: object_store::memory::InMemory::new(),
+            fail_copy: false,
+            fail_complete: false,
+            gone_on_delete: true,
+        }));
+        let abandoned = s
+            .stage(bytes_stream(Bytes::from_static(b"abandoned")), 100)
+            .await
+            .unwrap();
+        drop(abandoned);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(s.sweep_staging(later).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -834,6 +947,8 @@ mod tests {
         inner: object_store::memory::InMemory,
         fail_copy: bool,
         fail_complete: bool,
+        /// Deletes, then answers NotFound (someone else deleted first).
+        gone_on_delete: bool,
     }
 
     impl std::fmt::Display for Failing {
@@ -907,7 +1022,17 @@ mod tests {
             &self,
             locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
         ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
-            self.inner.delete_stream(locations)
+            let gone = self.gone_on_delete;
+            self.inner
+                .delete_stream(locations)
+                .map(move |r| match r {
+                    Ok(path) if gone => Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "deleted by another sweeper".into(),
+                    }),
+                    other => other,
+                })
+                .boxed()
         }
         fn list(
             &self,
@@ -951,6 +1076,7 @@ mod tests {
             inner: object_store::memory::InMemory::new(),
             fail_copy: true,
             fail_complete: false,
+            gone_on_delete: false,
         });
         let s = BlobStore::with_store(inner.clone());
         let st = s
@@ -969,6 +1095,7 @@ mod tests {
             inner: object_store::memory::InMemory::new(),
             fail_copy: false,
             fail_complete: true,
+            gone_on_delete: false,
         });
         let s = BlobStore::with_store(inner.clone());
         let e = s
