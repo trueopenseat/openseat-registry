@@ -74,6 +74,13 @@ impl Input {
     }
 }
 
+/// A short hash of the render context, for dated view keys: a document
+/// rendered for one `public_url` is not served for another.
+fn ctx_tag(ctx: &RenderCtx) -> String {
+    let text = json!([ctx.base_path, ctx.public_url]).to_string();
+    registry_blob::digest_of(text.as_bytes()).hex()[..16].to_owned()
+}
+
 impl<S: Store + Send + Sync> Repos<S> {
     /// The closed day a dated request for `repo` reads (AD-39 order:
     /// invalid date, today or later, before observation, not closed). Never
@@ -139,16 +146,18 @@ impl<S: Store + Send + Sync> Repos<S> {
             public_url: self.public_url.clone(),
         };
         // A dated view never changes once its day is closed (memberships
-        // only gain a close), so its key is known before any read; a
-        // virtual's also names its members' configuration.
+        // only gain a close), so its key is known before any read: the day
+        // and the render context (documents embed it); a virtual's also
+        // names its members' configuration.
         let fixed_key = match (view, repo.kind) {
             (View::Live, _) => None,
             (View::Dated(d), RepoKind::Virtual) => Some(format!(
-                "d:{}:{}",
+                "d:{}:{}:{}",
                 d.date,
+                ctx_tag(&ctx),
                 self.members_fingerprint(repo).await?
             )),
-            (View::Dated(d), _) => Some(format!("d:{}", d.date)),
+            (View::Dated(d), _) => Some(format!("d:{}:{}", d.date, ctx_tag(&ctx))),
         };
         if let Some(key) = &fixed_key
             && let Some(hit) = self

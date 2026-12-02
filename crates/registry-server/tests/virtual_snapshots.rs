@@ -676,3 +676,50 @@ async fn an_undecidable_member_does_not_yield_to_a_later_one() {
         up.stop();
     }
 }
+
+/// Review (F19): dated documents are cached per render context, so a
+/// registry whose `public_url` changed renders them again rather than
+/// serving documents made for the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn dated_docs_are_cached_per_render_context() {
+    for b in backends() {
+        let clock = Arc::new(OffsetClock::at(midnight() + 22 * HOUR));
+        let dir = tempfile::tempdir().unwrap();
+        let at = |url: &str, text: &str| {
+            text.replacen(
+                "listen = \"127.0.0.1:0\"",
+                &format!("listen = \"127.0.0.1:0\"\npublic_url = \"{url}\""),
+                1,
+            )
+        };
+        let base = config_text(b, dir.path()).await;
+        let text = at("https://a.registry.test", &base);
+        let types = registry_server::app::type_registry;
+        let mut reg = start_text_clocked(b, dir, &text, types(), clock.clone()).await;
+        history(&reg, &clock).await;
+        let path = format!("/default/h@{DAY}/simple/pkg/");
+        let first = reg.get(&path).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.json());
+        assert_eq!(reg.state().repos.view_renders(), 1);
+
+        // Same context after a restart: the cached doc.
+        let dir = std::mem::replace(&mut reg.dir, tempfile::tempdir().unwrap());
+        reg.stop().await;
+        let mut reg = start_text_clocked(b, dir, &text, types(), clock.clone()).await;
+        assert_eq!(reg.get(&path).await.body, first.body);
+        assert_eq!(reg.state().repos.view_renders(), 0, "a cache hit");
+
+        // Another public_url: rendered again for it.
+        let moved = at("https://b.registry.test", &base);
+        let dir = std::mem::replace(&mut reg.dir, tempfile::tempdir().unwrap());
+        reg.stop().await;
+        let reg = start_text_clocked(b, dir, &moved, types(), clock.clone()).await;
+        assert_eq!(reg.get(&path).await.status, StatusCode::OK);
+        assert_eq!(
+            reg.state().repos.view_renders(),
+            1,
+            "rendered for the new context"
+        );
+        reg.stop().await;
+    }
+}
