@@ -34,7 +34,7 @@
 # Release builds never enable the `test-fixtures` feature (AD-23, AD-36):
 # the script refuses a binary that registers the stub repository type.
 # Needs cargo with the x86_64-unknown-linux-musl target, musl-gcc,
-# dpkg-deb, rpmbuild, sha256sum, tar, gzip and strip; docker buildx for
+# dpkg-deb, rpmbuild, sha256sum, tar, gzip, strip and file; docker buildx for
 # the OCI image; gpg and rpmsign with --sign.
 set -euo pipefail
 
@@ -92,7 +92,7 @@ fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-for tool in cargo dpkg-deb rpmbuild sha256sum tar gzip strip; do
+for tool in cargo dpkg-deb rpmbuild sha256sum tar gzip strip file; do
     command -v "$tool" >/dev/null || die "'$tool' is needed and was not found"
 done
 if [ "$oci" -eq 1 ]; then
@@ -128,10 +128,15 @@ bin="$root/target/$TARGET/release/openseat-registry"
 [ -x "$bin" ] || die "$bin is missing; build without --skip-build"
 reported="$("$bin" --version | awk '{print $NF}')"
 [ "$reported" = "$version" ] || die "$bin reports version $reported, not $version; it is stale"
-if file "$bin" 2>/dev/null | grep -q "dynamically linked"; then
-    die "$bin is not statically linked"
-fi
-if "$bin" check --data "$work/check" | grep -q '^#   stub '; then
+# Each guard reads its command's whole output first: under pipefail a
+# `cmd | grep -q` is false when grep exits early and cmd dies of SIGPIPE,
+# which would skip the guard.
+desc="$(file -b "$bin")" || die "file could not read $bin"
+case "$desc" in
+*"dynamically linked"*) die "$bin is not statically linked: $desc" ;;
+esac
+checked="$("$bin" check --data "$work/check")" || die "$bin check failed"
+if grep -q '^#   stub ' <<<"$checked"; then
     die "$bin was built with the test-fixtures feature; release builds never are"
 fi
 install -m 0755 "$bin" "$work/openseat-registry"

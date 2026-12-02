@@ -9,7 +9,7 @@
 # Without a key only the sums are checked, and the directory must say it
 # is not signed (NOT-SIGNED.txt). With a key every signature must be there
 # and verify against that key alone (a fresh keyring and rpm database).
-# Needs sha256sum; gpg and rpmkeys with a key.
+# Needs sha256sum and tar; gpg and rpmkeys with a key.
 set -euo pipefail
 
 die() {
@@ -30,6 +30,20 @@ for f in "${files[@]}"; do
 done
 echo "verify-release: ${#files[@]} SHA-256 sums match"
 
+# The OCI digest file names the image's manifest: the digest of a
+# descriptor in the archive's index.json.
+for d in *-oci.digest; do
+    [ -e "$d" ] || continue
+    image="${d%.digest}.tar"
+    [ -f "$image" ] || die "$d has no image $image beside it"
+    want="$(tr -d '[:space:]' <"$d")"
+    [[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$d does not hold a sha256 digest"
+    index="$(tar -xOf "$image" index.json)" || die "$image has no index.json"
+    [[ "$index" =~ \"digest\"[[:space:]]*:[[:space:]]*\"$want\" ]] ||
+        die "$d names $want, which is not a manifest in $image"
+    echo "verify-release: $d names the manifest of $image"
+done
+
 if [ -z "$key" ]; then
     [ -f NOT-SIGNED.txt ] || die "no public key given, and the artefacts do not say they are unsigned"
     echo "verify-release: NOT SIGNED (NOT-SIGNED.txt); sums only"
@@ -44,7 +58,11 @@ mkdir -m 0700 "$GNUPGHOME"
 gpg --batch --quiet --import "$key" 2>/dev/null || die "cannot import the key $key"
 for f in SHA256SUMS "${files[@]}"; do
     [ -f "$f.asc" ] || die "$f has no signature ($f.asc)"
-    gpg --batch --status-fd 1 --verify "$f.asc" "$f" 2>/dev/null | grep -q '^\[GNUPG:\] VALIDSIG ' ||
+    # The whole status output first: `gpg | grep -q` under pipefail fails
+    # when grep exits at VALIDSIG and gpg dies of SIGPIPE.
+    status="$(gpg --batch --status-fd 1 --verify "$f.asc" "$f" 2>/dev/null)" ||
+        die "the signature of $f does not verify with $key"
+    grep -q '^\[GNUPG:\] VALIDSIG ' <<<"$status" ||
         die "the signature of $f does not verify with $key"
 done
 echo "verify-release: $((${#files[@]} + 1)) detached signatures verify"

@@ -74,7 +74,7 @@ jobs:
   # The suites that can run on Postgres (story 1.1 crit 9, story 1.2 crit
   # 1-9, story 1.3 crit 1-7; spine Stack range 16–18): the store
   # conformance suite, the end-to-end suite, the proxy suite, the lease API
-  # suite and the virtual and snapshot suite. They are the
+  # suite, the virtual and snapshot suite and the scheduler suite. They are the
   # only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle, binary,
   # metrics, harness and load tests run on SQLite only); without it their
   # Postgres runs are skipped, so this job is what proves Postgres.
@@ -113,6 +113,8 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test lease_api --locked
       - name: Virtual repositories and snapshots on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test virtual_snapshots --locked
+      - name: Scheduler housekeeping and fence on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test scheduler --locked
 
   # Story 1.4 (crit 1–4, 6, 7): the HA install of three `serve` processes
   # over Postgres and an S3-compatible service, the scripted UJ-1 run on
@@ -140,6 +142,8 @@ jobs:
       REGISTRY_TEST_S3_BUCKET: registry-test
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
+      # A test that would skip for want of Postgres or S3 fails here.
+      REGISTRY_TEST_REQUIRE_HA: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (rust-toolchain.toml)
@@ -214,9 +218,10 @@ jobs:
       - name: Packaging tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools rpm
       - uses: docker/setup-buildx-action@v3
+      # RSA: rpm 4.14 (RHEL/Rocky 8) cannot import or check EdDSA keys.
       - name: Throwaway signing key
         run: |
-          gpg --batch --passphrase '' --quick-generate-key "CI throwaway <ci@invalid>" ed25519 sign 1d
+          gpg --batch --passphrase '' --quick-generate-key "CI throwaway <ci@invalid>" rsa3072 sign 1d
           fpr="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ {print $10; exit}')"
           echo "OPENSEAT_SIGNING_KEY=$fpr" >>"$GITHUB_ENV"
           gpg --batch --armor --export "$fpr" >"$RUNNER_TEMP/throwaway.asc"
@@ -224,11 +229,33 @@ jobs:
         run: scripts/build-release.sh --sign --out dist
       - name: Verify sums and signatures
         run: scripts/verify-release.sh dist "$RUNNER_TEMP/throwaway.asc"
+      # Each tampering must fail for its own reason: a changed file at its
+      # sum; a changed file whose sums were redone, at its signature; a
+      # signature by another key, at that signature.
       - name: A tampered artefact fails verification
         run: |
-          cp -r dist "$RUNNER_TEMP/tampered"
-          printf 'x' >>"$RUNNER_TEMP/tampered/$(ls "$RUNNER_TEMP/tampered" | grep '\.deb$')"
-          ! scripts/verify-release.sh "$RUNNER_TEMP/tampered" "$RUNNER_TEMP/throwaway.asc"
+          refused() { # refused <dir> <expected message>
+            if out="$(scripts/verify-release.sh "$1" "$RUNNER_TEMP/throwaway.asc" 2>&1)"; then
+              echo "$1 verified: $out" >&2; return 1
+            fi
+            grep -qF -- "$2" <<<"$out" || { echo "$1: unexpected failure: $out" >&2; return 1; }
+          }
+          deb="$(cd dist && ls ./*.deb)"; deb="${deb#./}"
+          cp -r dist "$RUNNER_TEMP/t-sum"
+          printf 'x' >>"$RUNNER_TEMP/t-sum/$deb"
+          refused "$RUNNER_TEMP/t-sum" "a SHA-256 sum does not match"
+          cp -r dist "$RUNNER_TEMP/t-sig"
+          printf 'x' >>"$RUNNER_TEMP/t-sig/$deb"
+          (cd "$RUNNER_TEMP/t-sig" && sha256sum "$deb" >"$deb.sha256" &&
+            listed="$(awk '{print $2}' SHA256SUMS)" &&
+            for f in $listed; do cat "$f.sha256"; done >SHA256SUMS)
+          refused "$RUNNER_TEMP/t-sig" "the signature of SHA256SUMS does not verify"
+          cp -r dist "$RUNNER_TEMP/t-key"
+          export GNUPGHOME="$RUNNER_TEMP/other-gnupg"
+          mkdir -m 0700 "$GNUPGHOME"
+          gpg --batch --passphrase '' --quick-generate-key "Not the release key <x@invalid>" rsa3072 sign 1d
+          gpg --batch --yes --armor --detach-sign --output "$RUNNER_TEMP/t-key/$deb.asc" "$RUNNER_TEMP/t-key/$deb"
+          refused "$RUNNER_TEMP/t-key" "the signature of $deb does not verify"
       - name: Static binary as the runner's user
         run: |
           test "$(id -u)" -ne 0

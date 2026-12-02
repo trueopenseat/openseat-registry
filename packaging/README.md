@@ -34,11 +34,15 @@ them over as systemd credentials in a drop-in:
 LoadCredential=db-url:/etc/openseat-registry/secrets/db-url
 LoadCredential=admin-token:/etc/openseat-registry/secrets/admin-token
 LoadCredential=blob-url-k1.key:/etc/openseat-registry/secrets/blob-url-k1.key
-Environment=AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
+EnvironmentFile=/etc/openseat-registry/secrets/s3.env
 ```
 
 and name them `/run/credentials/openseat-registry.service/<name>` in the
-configuration.
+configuration. `s3.env` holds `AWS_ACCESS_KEY_ID=…` and
+`AWS_SECRET_ACCESS_KEY=…` (with `blobs.s3.credentials = "env"`); make it
+owned by root with mode 0600. Never put the keys in an `Environment=`
+line: any local user can read those with `systemctl show`. On AWS,
+`credentials = "instance"` needs no keys at all.
 
 ## CI
 
@@ -61,10 +65,11 @@ To add it:
 
 1. Create the release key on a trusted machine, offline if you can, and
    decide who holds it and where its backup lives (record that in the
-   project's decision log):
+   project's decision log). Make it an RSA key: the rpm of RHEL and Rocky
+   Linux 8 (4.14) can neither import nor check EdDSA (ed25519) keys.
 
    ```sh
-   gpg --quick-generate-key "OpenSeat Registry releases <releases@…>" ed25519 sign 2y
+   gpg --quick-generate-key "OpenSeat Registry releases <releases@…>" rsa4096 sign 2y
    gpg --armor --export <fingerprint> > openseat-registry-release-key.asc
    gpg --armor --export-secret-keys <fingerprint> > release-key.secret.asc
    ```
