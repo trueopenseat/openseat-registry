@@ -613,8 +613,8 @@ async fn crit6_the_download_gate_is_live() {
                 assert_eq!(r.json()["detail"]["reason"], "lifecycle.admin_quarantine");
             }
         }
-        // A package whose only version is quarantined: no member holds it
-        // now, yet the virtual still names the quarantine.
+        // A package whose only version is quarantined: the member still
+        // holds the name (F2), and its gate names the quarantine.
         reg.publish("h", "solo", "1.0").await;
         let solo = reg.files("h", "solo").await[0]["id"]
             .as_str()
@@ -1050,5 +1050,69 @@ async fn dated_docs_are_cached_per_render_context() {
             "rendered for the new context"
         );
         reg.stop().await;
+    }
+}
+
+/// Review F2 (resolved (a)): quarantining every version of `pkg` in the
+/// first member keeps the name there. Neither the live nor the dated
+/// virtual lists, resolves or serves the later member's `pkg` (dependency
+/// confusion); the quarantined file answers `artifact.quarantined`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantined_name_never_falls_through_to_a_later_member() {
+    for b in backends() {
+        let up = StubUpstream::start().await;
+        up.add_stub("pkg", "9.0", None, 0);
+        let (reg, clock) = at_day(b).await;
+        reg.repo("internal").await;
+        reg.proxy("upstream", &up.url, json!({})).await;
+        let r = reg
+            .create_virtual("all", &["internal", "upstream"], json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let (one, _) = reg.publish("internal", "pkg", "1.0").await;
+        let r = reg.transition(&one, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        // The proxy holds and serves its own pkg on the day.
+        let own = reg.get(&file("upstream", "pkg", "9.0")).await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.json());
+        reg.wait_file_state("upstream", "pkg", "9.0", "published")
+            .await;
+
+        let check = |dated: bool| {
+            let reg = &reg;
+            async move {
+                let base = if dated {
+                    format!("/default/all@{DAY}")
+                } else {
+                    "/default/all".to_owned()
+                };
+                let doc = reg.get(&format!("{base}/simple/pkg/")).await;
+                refused(&doc, StatusCode::NOT_FOUND, "request.not_found");
+                let root = reg.get(&format!("{base}/simple/")).await;
+                assert_eq!(root.status, StatusCode::OK, "{}", root.json());
+                assert_eq!(root.json()["packages"], json!([]), "dated: {dated}");
+                let r = reg
+                    .get(&format!("{base}/files/pkg/9.0/pkg-9.0.tar.gz"))
+                    .await;
+                refused(&r, StatusCode::NOT_FOUND, "artifact.not_found");
+            }
+        };
+        check(false).await;
+        refused(
+            &reg.get(&file("all", "pkg", "1.0")).await,
+            StatusCode::FORBIDDEN,
+            "artifact.quarantined",
+        );
+        let listed = reg
+            .get("/api/v1/orgs/default/repos/all/packages")
+            .await
+            .json();
+        assert_eq!(listed["items"], json!([]));
+
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        check(true).await;
+        reg.stop().await;
+        up.stop();
     }
 }

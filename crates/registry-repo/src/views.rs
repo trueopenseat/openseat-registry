@@ -5,7 +5,11 @@
 //!
 //! A member *holds* a package when its own allowlist lets the name through
 //! and it has an open membership of it (live) or one open at the day's
-//! `last_seq` (dated); a live proxy also holds what its upstream lists. The
+//! `last_seq` (dated); a live proxy also holds what its upstream lists.
+//! A member also holds a name it *claims*: a file of that name whose
+//! current decision is not `rejected` (quarantined and in-flight files
+//! included; dated: a file added by `last_seq`), so a quarantine never
+//! hands a name to a later member (story 1.3 review F2). The
 //! virtual's allowlist is applied first, so the effective allowlist is the
 //! virtual's intersected with the resolving member's. The first member
 //! holding a name wins it; nothing is merged across members. A member that
@@ -315,13 +319,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let v = RepoSettings::parse(repo.kind, &repo.config)?;
                 if v.allows(&package) {
                     for m in self.members(repo).await? {
-                        if m.settings.allows(&package)
-                            && !self
-                                .store
-                                .member_files_at(m.repo.id, &package, d.last_seq)
-                                .await?
-                                .is_empty()
-                        {
+                        if self.dated_holds(&m, &package, d.last_seq).await? {
                             return self
                                 .lifecycle
                                 .resolve_download_at(&m.repo, file, d.last_seq, range)
@@ -342,27 +340,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                 if !v.allows(&package) {
                     return Err(no_file());
                 }
-                let members = self.members(repo).await?;
-                for m in &members {
+                for m in &self.members(repo).await? {
                     // A member that cannot tell whether it holds the name
                     // (an unreachable upstream) ends the search: a later
                     // member must not win a name an earlier one may hold.
+                    // A quarantined file keeps its name held (F2), so the
+                    // member's own gate answers it by name (INV-5).
                     if self.live_holds(m, &package).await? {
                         return self
                             .download(&m.repo, &package, version, filename, range, head)
                             .await;
-                    }
-                }
-                // No member holds the name any more: a file quarantined
-                // since (its membership closed) is still refused by name
-                // (INV-5), not reported missing.
-                for m in members.iter().filter(|m| m.settings.allows(&package)) {
-                    if let Some(e) = self
-                        .lifecycle
-                        .quarantined_file(&m.repo, &package, version, filename)
-                        .await?
-                    {
-                        return Err(e);
                     }
                 }
                 Err(no_file())
@@ -374,15 +361,62 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// member each resolves to (api-v1 `listPackages`).
     pub async fn virtual_packages(&self, repo: &Repository) -> Result<Vec<(String, i64)>> {
         let v = RepoSettings::parse(repo.kind, &repo.config)?;
-        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        // `None`: held by a member that lists no file of it (every file
+        // quarantined or in flight); the name is not listed, and no later
+        // member wins it (F2).
+        let mut out: BTreeMap<String, Option<i64>> = BTreeMap::new();
         for m in self.members(repo).await? {
             for (name, files) in self.member_live_names(&m).await? {
                 if v.allows(&name) {
-                    out.entry(name).or_insert(files);
+                    out.entry(name).or_insert(Some(files));
+                }
+            }
+            for name in self.claimed_names(&m, None).await? {
+                if v.allows(&name) {
+                    out.entry(name).or_insert(None);
                 }
             }
         }
-        Ok(out.into_iter().collect())
+        Ok(out
+            .into_iter()
+            .filter_map(|(n, files)| files.map(|f| (n, f)))
+            .collect())
+    }
+
+    /// The names a member claims (now, or at `seq`), filtered by its
+    /// allowlist.
+    async fn claimed_names(&self, m: &Member, at: Option<i64>) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .claimed_packages(m.repo.id, at, after.as_deref(), 1000)
+                .await?;
+            let Some(last) = page.last().cloned() else {
+                break;
+            };
+            out.extend(page.into_iter().filter(|n| m.settings.allows(n)));
+            after = Some(last);
+        }
+        Ok(out)
+    }
+
+    /// Whether a member held `package` at `seq`: a membership open then,
+    /// or a claim on it by then.
+    async fn dated_holds(&self, m: &Member, package: &str, seq: i64) -> Result<bool> {
+        if !m.settings.allows(package) {
+            return Ok(false);
+        }
+        Ok(!self
+            .store
+            .member_files_at(m.repo.id, package, seq)
+            .await?
+            .is_empty()
+            || self
+                .store
+                .claims_package(m.repo.id, package, Some(seq))
+                .await?)
     }
 
     /// The members of a virtual, in order. A member that no longer exists
@@ -424,6 +458,12 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .is_empty()
         {
+            return Ok(true);
+        }
+        // A file of the name in any state but rejected keeps it held: a
+        // quarantine closes the membership, yet must not hand the name to
+        // a later member (dependency confusion; F2).
+        if self.store.claims_package(m.repo.id, package, None).await? {
             return Ok(true);
         }
         if m.repo.kind == RepoKind::Proxy {
@@ -543,6 +583,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             if !files.is_empty() {
                 return Ok(views(files));
             }
+            // Claimed then with nothing open (quarantined by then): the
+            // member keeps the name, and lists nothing (F2).
+            if self
+                .store
+                .claims_package(m.repo.id, package, Some(seq))
+                .await?
+            {
+                return Ok(Vec::new());
+            }
         }
         Ok(Vec::new())
     }
@@ -569,14 +618,23 @@ impl<S: Store + Send + Sync> Repos<S> {
             return names_of(repo.id).await;
         }
         let v = RepoSettings::parse(repo.kind, &repo.config)?;
-        let mut names = std::collections::BTreeSet::new();
+        // `false`: held by a member that listed no file of it then (F2).
+        let mut names: BTreeMap<String, bool> = BTreeMap::new();
         for m in self.members(repo).await? {
             for n in names_of(m.repo.id).await? {
                 if m.settings.allows(&n) && v.allows(&n) {
-                    names.insert(n);
+                    names.entry(n).or_insert(true);
+                }
+            }
+            for n in self.claimed_names(&m, Some(seq)).await? {
+                if v.allows(&n) {
+                    names.entry(n).or_insert(false);
                 }
             }
         }
-        Ok(names.into_iter().collect())
+        Ok(names
+            .into_iter()
+            .filter_map(|(n, listed)| listed.then_some(n))
+            .collect())
     }
 }

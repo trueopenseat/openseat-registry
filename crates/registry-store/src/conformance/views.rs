@@ -139,6 +139,55 @@ pub async fn memberships_at_a_seq<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert!(y.membership.yanked);
+
+    // Claims (F2): a quarantined file keeps its name claimed, now and at
+    // any seq from its first membership on; a name never added is not.
+    let solo = publish(s, &r, "solo", "1.0", digest(9)).await;
+    let s4 = s.last_seq().await.unwrap();
+    let mut ob = Outbox::new();
+    let gone = ob.event(event("membership.removed", solo.id));
+    s.transition(
+        &[step(
+            &solo,
+            DecisionState::Published,
+            DecisionState::Quarantined,
+            MembershipOp::Close { event: gone },
+        )],
+        ob,
+        T0 + 2,
+    )
+    .await
+    .unwrap();
+    let s5 = s.last_seq().await.unwrap();
+    assert_eq!(
+        s.packages_at(r.id, s5, Some("pkg"), 10).await.unwrap(),
+        vec![]
+    );
+    for (p, at, want) in [
+        ("solo", None, true),
+        ("solo", Some(s5), true),
+        ("solo", Some(s4), true),
+        ("solo", Some(s3), false),
+        ("pkg", Some(0), false),
+        ("pkg", Some(s1), true),
+        ("none", None, false),
+    ] {
+        assert_eq!(
+            s.claims_package(r.id, p, at).await.unwrap(),
+            want,
+            "{p} at {at:?}"
+        );
+    }
+    assert_eq!(
+        s.claimed_packages(r.id, None, None, 10).await.unwrap(),
+        vec!["other", "pkg", "solo"]
+    );
+    assert_eq!(
+        s.claimed_packages(r.id, Some(s1), Some("other"), 10)
+            .await
+            .unwrap(),
+        vec!["pkg"]
+    );
 }
 
 /// A view doc is stored once per key: a key names fixed content.

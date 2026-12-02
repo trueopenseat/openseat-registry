@@ -285,6 +285,27 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<&str>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
+    /// Whether the repository claims `package` (AD-45 as resolved by the
+    /// story 1.3 review, F2): now (`at` = `None`), it has a current
+    /// decision of a file of that name that is not `rejected`, whatever its
+    /// state (quarantined and in-flight included); at a past `seq`, a file
+    /// of that name had a membership added at or before `seq` and its
+    /// current decision is not `rejected`.
+    fn claims_package(
+        &self,
+        repo: RepoId,
+        package: &str,
+        at: Option<i64>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The packages the repository claims (as [`Self::claims_package`]),
+    /// ordered by name, names after `after`.
+    fn claimed_packages(
+        &self,
+        repo: RepoId,
+        at: Option<i64>,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// The current decision of a file: the one holding its claim, or else
     /// the most recently changed `rejected` one; `None` when the
     /// repository never staged the file.

@@ -540,6 +540,29 @@ impl LifecycleRepo for SqlStore {
         self.packages_at_impl(repo, seq, after, limit).await
     }
 
+    async fn claims_package(
+        &self,
+        repo: RepoId,
+        package: &str,
+        at: Option<i64>,
+    ) -> StoreResult<bool> {
+        Ok(!self
+            .claimed_packages_impl(repo, Some(package), at, None, 1)
+            .await?
+            .is_empty())
+    }
+
+    async fn claimed_packages(
+        &self,
+        repo: RepoId,
+        at: Option<i64>,
+        after: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<String>> {
+        self.claimed_packages_impl(repo, None, at, after, limit)
+            .await
+    }
+
     async fn open_packages(
         &self,
         repo: RepoId,

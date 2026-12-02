@@ -95,6 +95,46 @@ impl SqlStore {
             .collect()
     }
 
+    /// `claims_package` / `claimed_packages`: names with a current decision
+    /// that is not `rejected` (now), or with a membership added by `at`
+    /// whose file's current decision is not `rejected` (at a past `seq`).
+    pub(crate) async fn claimed_packages_impl(
+        &self,
+        repo: RepoId,
+        package: Option<&str>,
+        at: Option<i64>,
+        after: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<String>> {
+        let sql = match at {
+            None => {
+                "SELECT DISTINCT d.package AS package FROM decisions d
+                 WHERE d.repo_id = $1 AND d.current = 1 AND d.state <> 'rejected'
+                   AND ($2 = '' OR d.package = $2) AND d.package > $3
+                 ORDER BY d.package LIMIT $4"
+            }
+            Some(_) => {
+                "SELECT DISTINCT m.package AS package FROM membership m
+                 JOIN decisions d ON d.repo_id = m.repo_id AND d.package = m.package
+                   AND d.version = m.version AND d.filename = m.filename
+                   AND d.current = 1 AND d.state <> 'rejected'
+                 WHERE m.repo_id = $1 AND ($2 = '' OR m.package = $2) AND m.package > $3
+                   AND m.added_seq <= $5
+                 ORDER BY m.package LIMIT $4"
+            }
+        };
+        let mut q = sqlx::query(sql)
+            .bind(repo.to_string())
+            .bind(package.unwrap_or("").to_owned())
+            .bind(after.unwrap_or("").to_owned())
+            .bind(limit);
+        if let Some(seq) = at {
+            q = q.bind(seq);
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
+        rows.iter().map(|r| get(r, "package")).collect()
+    }
+
     pub(crate) async fn put_view_doc_impl(&self, doc: &ViewDoc, blob: &Blob) -> StoreResult<()> {
         let mut tx = self.begin().await?;
         sqlx::query(
