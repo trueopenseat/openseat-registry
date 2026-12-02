@@ -3,7 +3,9 @@
 use super::{flag, get, json, parsed, parsed_opt, word};
 use crate::model::*;
 use crate::repo::StoreResult;
-use registry_types::{DecisionState, OrgState, Principal, PrincipalKind, RepoKind, RepoState, Visibility};
+use registry_types::{
+    DecisionState, OrgState, Principal, PrincipalKind, RepoKind, RepoState, Visibility,
+};
 use sqlx::any::AnyRow;
 
 pub(crate) const ORG_COLS: &str = "id, created_at, updated_at, revision, name, display_name, state";

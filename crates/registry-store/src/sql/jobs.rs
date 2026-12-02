@@ -1,7 +1,10 @@
 //! `jobs`: enqueue with dedupe, lease with fencing, results, reaping
 //! (arch-epic E01 AD-32, AD-33; job-lease.yaml).
 
-use super::{Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
+use super::{
+    Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
+    write_outbox,
+};
 use crate::model::{Completion, Dedupe, Job, LeaseQuery, NewJob, Outbox};
 use crate::repo::{JobRepo, StoreError, StoreResult};
 use registry_types::id::JobId;
@@ -31,7 +34,11 @@ pub(crate) fn job_from(r: &AnyRow) -> StoreResult<Job> {
         not_before: get(r, "not_before")?,
         capabilities_required: caps
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default(),
         payload: json(r, "payload")?,
         repo_id: parsed_opt(r, "repo_id")?,
@@ -174,7 +181,11 @@ impl SqlStore {
         now: Millis,
     ) -> StoreResult<Job> {
         let dead = job.attempts >= job.max_attempts;
-        let state = if dead { JobState::Dead } else { JobState::Failed };
+        let state = if dead {
+            JobState::Dead
+        } else {
+            JobState::Failed
+        };
         sqlx::query(
             "UPDATE jobs SET state = $1, not_before = $2, lease_holder = NULL,
                 lease_expires_at = NULL, last_error = $3, finished_at = $4, rearm = 0,
@@ -280,7 +291,9 @@ impl JobRepo for SqlStore {
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
-        let job = Self::job_in(&mut tx, id).await?.ok_or(StoreError::NotFound)?;
+        let job = Self::job_in(&mut tx, id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
         tx.commit().await.map_err(map_error)?;
         Ok(job)
     }
@@ -295,7 +308,9 @@ impl JobRepo for SqlStore {
         now: Millis,
     ) -> StoreResult<Completion> {
         let mut tx = self.begin().await?;
-        let job = Self::job_in(&mut tx, id).await?.ok_or(StoreError::NotFound)?;
+        let job = Self::job_in(&mut tx, id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
         if job.state == JobState::Done && job.idempotency_key == idempotency_key {
             tx.rollback().await.map_err(map_error)?;
             return Ok(Completion::AlreadyDone);
@@ -358,7 +373,10 @@ impl JobRepo for SqlStore {
         let mut out = Vec::with_capacity(expired.len());
         for job in &expired {
             let delay = backoff(job.attempts, job.id);
-            out.push(self.fail_in(&mut tx, job, "lease expired", delay, now).await?);
+            out.push(
+                self.fail_in(&mut tx, job, "lease expired", delay, now)
+                    .await?,
+            );
         }
         tx.commit().await.map_err(map_error)?;
         Ok(out)

@@ -105,7 +105,8 @@ pub async fn repositories<S: Store>(s: &S) {
         Some(&r)
     );
     assert_eq!(
-        s.insert_repository(&repo(&o, "stubs"), Outbox::new(), T0).await,
+        s.insert_repository(&repo(&o, "stubs"), Outbox::new(), T0)
+            .await,
         Err(StoreError::NameTaken)
     );
     let other = org("other");
@@ -181,7 +182,10 @@ pub async fn staging_and_file_claims<S: Store>(s: &S) {
     // Another digest for the same file is refused while the claim holds.
     let other = stage_write(&r, "pkg", "1.0", digest(2));
     match s.stage(&other, Outbox::new(), T0).await.unwrap() {
-        StageOutcome::Claimed { holder, digest: held } => {
+        StageOutcome::Claimed {
+            holder,
+            digest: held,
+        } => {
             assert_eq!(holder.id, d.id);
             assert_eq!(held, digest(1));
         }
@@ -201,7 +205,12 @@ pub async fn staging_and_file_claims<S: Store>(s: &S) {
 
     // Only a rejected decision releases the claim.
     s.transition(
-        &[step(&d, DecisionState::Staged, DecisionState::Rejected, MembershipOp::None)],
+        &[step(
+            &d,
+            DecisionState::Staged,
+            DecisionState::Rejected,
+            MembershipOp::None,
+        )],
         Outbox::new(),
         T0,
     )
@@ -338,7 +347,12 @@ pub async fn verdicts<S: Store>(s: &S) {
         panic!()
     };
     s.transition(
-        &[step(&d, DecisionState::Staged, DecisionState::Scanning, MembershipOp::None)],
+        &[step(
+            &d,
+            DecisionState::Staged,
+            DecisionState::Scanning,
+            MembershipOp::None,
+        )],
         Outbox::new(),
         T0,
     )
@@ -432,7 +446,10 @@ pub async fn events_are_ordered_and_filtered<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(two.len(), 1);
     assert_eq!(two[0].seq, before + 2);
-    assert_eq!(s.events_after(before, 2, None, None).await.unwrap().len(), 2);
+    assert_eq!(
+        s.events_after(before, 2, None, None).await.unwrap().len(),
+        2
+    );
     assert_eq!(s.last_seq().await.unwrap(), before + 4);
 }
 
@@ -451,14 +468,22 @@ pub async fn a_failed_change_writes_no_event_or_job<S: Store>(s: &S) {
     // Off the stored state: staged, not scanning.
     let r = s
         .transition(
-            &[step(&d, DecisionState::Scanning, DecisionState::Published, MembershipOp::None)],
+            &[step(
+                &d,
+                DecisionState::Scanning,
+                DecisionState::Published,
+                MembershipOp::None,
+            )],
             ob,
             T0,
         )
         .await;
     assert_eq!(r, Err(StoreError::Conflict));
     assert_eq!(s.last_seq().await.unwrap(), before);
-    assert_eq!(s.job_by_key("index.render", "render:x").await.unwrap(), None);
+    assert_eq!(
+        s.job_by_key("index.render", "render:x").await.unwrap(),
+        None
+    );
     assert_eq!(
         s.decision(d.id).await.unwrap().unwrap().state,
         DecisionState::Staged
@@ -500,8 +525,13 @@ pub async fn index_docs<S: Store>(s: &S) {
     assert_eq!(stored.digest, digest(11), "an older render never wins");
     assert_eq!(stored.rendered_seq, 7);
     assert_eq!(s.list_index_docs(r.id).await.unwrap().len(), 1);
-    s.delete_index_doc(r.id, "simple/pkg/", "json").await.unwrap();
-    assert_eq!(s.index_doc(r.id, "simple/pkg/", "json").await.unwrap(), None);
+    s.delete_index_doc(r.id, "simple/pkg/", "json")
+        .await
+        .unwrap();
+    assert_eq!(
+        s.index_doc(r.id, "simple/pkg/", "json").await.unwrap(),
+        None
+    );
 }
 
 pub async fn bootstrap_admin<S: Store>(s: &S) {
@@ -548,7 +578,9 @@ pub async fn leases<S: Store>(s: &S) {
         .unwrap()
         .expect("expired lease passes");
     assert_eq!(b.fencing, 2);
-    s.release_lease("scheduler", "b", T0 + 20_002).await.unwrap();
+    s.release_lease("scheduler", "b", T0 + 20_002)
+        .await
+        .unwrap();
     let a2 = s
         .acquire_lease("scheduler", "a", 15_000, T0 + 20_003)
         .await

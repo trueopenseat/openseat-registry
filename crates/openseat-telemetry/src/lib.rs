@@ -230,7 +230,10 @@ mod tests {
             .flat_map(|sm| sm.metrics())
             .map(|m| m.name().to_owned())
             .collect();
-        assert!(names.contains(&names::INDEX_SERVE_DURATION.to_owned()), "{names:?}");
+        assert!(
+            names.contains(&names::INDEX_SERVE_DURATION.to_owned()),
+            "{names:?}"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! transaction, or none of them does.
 
 pub mod conformance;
+pub mod kinds;
 pub mod model;
 pub mod repo;
 pub mod sql;

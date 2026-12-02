@@ -1,0 +1,26 @@
+[package]
+name = "registry-blob"
+description = "Content-addressed blob storage over object_store: staging, hashing, verified promotion and reads by grant only (spine AD-5; arch-epic E01 AD-35)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-types.workspace = true
+openseat-error.workspace = true
+openseat-telemetry.workspace = true
+object_store.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

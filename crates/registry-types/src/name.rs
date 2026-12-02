@@ -6,7 +6,15 @@ use crate::{Error, RegistryCode};
 use serde::Serialize;
 
 /// Top-level URL segments no organisation or repository may take.
-pub const RESERVED: &[&str] = &["api", "oauth", "ui", ".well-known", "healthz", "readyz", "-"];
+pub const RESERVED: &[&str] = &[
+    "api",
+    "oauth",
+    "ui",
+    ".well-known",
+    "healthz",
+    "readyz",
+    "-",
+];
 
 /// Which kind of object is named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +54,12 @@ pub fn validate(kind: NameKind, name: &str) -> Result<(), Error> {
             NameKind::Repo => (RegistryCode::RepoInvalidName, "repository"),
         };
         let message = match rule {
-            NameRule::Pattern => format!(
-                "the {what} name must match ^[a-z0-9][a-z0-9._-]{{0,62}}$"
-            ),
+            NameRule::Pattern => {
+                format!("the {what} name must match ^[a-z0-9][a-z0-9._-]{{0,62}}$")
+            }
             NameRule::Reserved => format!("the {what} name is a reserved URL segment"),
         };
-        Error::new(code, message)
-            .with_detail(serde_json::json!({ "name": name, "rule": rule }))
+        Error::new(code, message).with_detail(serde_json::json!({ "name": name, "rule": rule }))
     })
 }
 
@@ -69,7 +76,17 @@ mod tests {
 
     #[test]
     fn refuses_pattern_breaks_and_reserved_segments() {
-        for bad in ["", "Default", "-a", ".a", "_a", "a/b", "a@b", "ä", &"a".repeat(64)] {
+        for bad in [
+            "",
+            "Default",
+            "-a",
+            ".a",
+            "_a",
+            "a/b",
+            "a@b",
+            "ä",
+            &"a".repeat(64),
+        ] {
             assert_eq!(check(bad), Err(NameRule::Pattern), "{bad}");
         }
         for reserved in RESERVED {

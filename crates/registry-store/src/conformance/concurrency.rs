@@ -14,8 +14,12 @@ pub async fn one_row_two_writers<S: Store + Send + Sync>(s: &S) {
         let mut mine = o.clone();
         mine.display_name = Some(format!("writer {i}"));
         tasks.push(tokio::spawn(async move {
-            s.update_org(&mine, outbox(vec![event("organisation.updated", mine.id)]), T0)
-                .await
+            s.update_org(
+                &mine,
+                outbox(vec![event("organisation.updated", mine.id)]),
+                T0,
+            )
+            .await
         }));
     }
     let mut won = 0;
@@ -44,7 +48,9 @@ pub async fn concurrent_events_get_distinct_consecutive_seqs<S: Store + Send + S
     for i in 0..16 {
         let s = s.clone();
         tasks.push(tokio::spawn(async move {
-            let events = (0..5).map(|k| event("c.test", format!("{i}-{k}"))).collect();
+            let events = (0..5)
+                .map(|k| event("c.test", format!("{i}-{k}")))
+                .collect();
             s.write_outbox(outbox(events), T0 + i).await.unwrap()
         }));
     }
@@ -102,7 +108,9 @@ pub async fn one_file_two_digests_one_claim<S: Store + Send + Sync>(s: &S) {
     for n in 20..28u8 {
         let s = s.clone();
         let w = stage_write(&r, "pkg", "1.0", digest(n));
-        tasks.push(tokio::spawn(async move { s.stage(&w, Outbox::new(), T0).await }));
+        tasks.push(tokio::spawn(
+            async move { s.stage(&w, Outbox::new(), T0).await },
+        ));
     }
     let mut created = 0;
     for t in tasks {

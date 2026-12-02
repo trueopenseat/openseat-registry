@@ -306,9 +306,15 @@ mod tests {
 
     #[test]
     fn test_fixtures_only_behind_a_feature() {
-        let g = graph(&[("registry-testkit", &[]), ("registry-server", &["registry-testkit"])]);
+        let g = graph(&[
+            ("registry-testkit", &[]),
+            ("registry-server", &["registry-testkit"]),
+        ]);
         assert_eq!(violations(&g).len(), 1);
-        let g = graph(&[("registry-testkit", &[]), ("registry-server", &["registry-testkit?"])]);
+        let g = graph(&[
+            ("registry-testkit", &[]),
+            ("registry-server", &["registry-testkit?"]),
+        ]);
         assert!(violations(&g).is_empty());
     }
 
@@ -321,7 +327,11 @@ mod tests {
     #[test]
     fn http_handlers_may_not_name_the_blob_store() {
         assert_eq!(
-            source_violations("crates/registry-server/src/http/eco.rs", "use x::BlobStore;").len(),
+            source_violations(
+                "crates/registry-server/src/http/eco.rs",
+                "use x::BlobStore;"
+            )
+            .len(),
             1
         );
         assert!(source_violations("crates/registry-server/src/app.rs", "BlobStore").is_empty());
@@ -331,6 +341,9 @@ mod tests {
     fn grants_are_made_only_where_membership_is_resolved() {
         let text = "let g = ReadGrant::membership(d, s);";
         assert!(source_violations("crates/registry-lifecycle/src/lib.rs", text).is_empty());
-        assert_eq!(source_violations("crates/registry-server/src/x.rs", text).len(), 1);
+        assert_eq!(
+            source_violations("crates/registry-server/src/x.rs", text).len(),
+            1
+        );
     }
 }

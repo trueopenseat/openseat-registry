@@ -88,7 +88,11 @@ mod tests {
         let hex = "a".repeat(64);
         let d: Digest = format!("sha256:{hex}").parse().unwrap();
         assert_eq!(d.to_string(), format!("sha256:{hex}"));
-        assert!(format!("sha256:{}", "A".repeat(64)).parse::<Digest>().is_err());
+        assert!(
+            format!("sha256:{}", "A".repeat(64))
+                .parse::<Digest>()
+                .is_err()
+        );
         assert!(hex.parse::<Digest>().is_err());
         assert!("sha256:abc".parse::<Digest>().is_err());
     }

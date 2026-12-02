@@ -12,9 +12,7 @@ pub mod jobs;
 use crate::model::*;
 use crate::repo::Store;
 use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
-use registry_types::{
-    DecisionState, Digest, OrgState, Principal, RepoKind, RepoState, Visibility,
-};
+use registry_types::{DecisionState, Digest, OrgState, Principal, RepoKind, RepoState, Visibility};
 use std::future::Future;
 
 /// Runs every case, each on a store of its own.
@@ -86,7 +84,13 @@ pub(crate) fn repo(org: &Organisation, name: &str) -> Repository {
 }
 
 pub(crate) fn event(t: &str, subject: impl ToString) -> NewEvent {
-    NewEvent::new(t, &Principal::system(), "repository", subject, serde_json::json!({}))
+    NewEvent::new(
+        t,
+        &Principal::system(),
+        "repository",
+        subject,
+        serde_json::json!({}),
+    )
 }
 
 pub(crate) fn outbox(events: Vec<NewEvent>) -> Outbox {
@@ -112,7 +116,12 @@ pub(crate) async fn org_and_repo<S: Store>(s: &S, name: &str) -> (Organisation, 
 }
 
 /// What to stage for (package, version) of `d` into `repo`.
-pub(crate) fn stage_write(repo: &Repository, package: &str, version: &str, d: Digest) -> StageWrite {
+pub(crate) fn stage_write(
+    repo: &Repository,
+    package: &str,
+    version: &str,
+    d: Digest,
+) -> StageWrite {
     let filename = format!("{package}-{version}.tar.gz");
     let artifact = Artifact {
         id: ArtifactId::new(),
@@ -154,7 +163,12 @@ pub(crate) fn stage_write(repo: &Repository, package: &str, version: &str, d: Di
     }
 }
 
-pub(crate) fn step(d: &Decision, from: DecisionState, to: DecisionState, m: MembershipOp) -> TransitionWrite {
+pub(crate) fn step(
+    d: &Decision,
+    from: DecisionState,
+    to: DecisionState,
+    m: MembershipOp,
+) -> TransitionWrite {
     TransitionWrite {
         decision_id: d.id,
         from,
@@ -178,7 +192,12 @@ pub(crate) async fn publish<S: Store>(
         panic!("expected a new decision");
     };
     s.transition(
-        &[step(&dec, DecisionState::Staged, DecisionState::Scanning, MembershipOp::None)],
+        &[step(
+            &dec,
+            DecisionState::Staged,
+            DecisionState::Scanning,
+            MembershipOp::None,
+        )],
         Outbox::new(),
         T0,
     )

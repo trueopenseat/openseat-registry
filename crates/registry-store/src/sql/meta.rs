@@ -6,9 +6,7 @@ use super::{
     event_from, get, index_doc_from, map_error,
 };
 use crate::model::{AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease};
-use crate::repo::{
-    BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult,
-};
+use crate::repo::{BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{RepoId, RowId};
 
@@ -51,7 +49,12 @@ impl IndexDocRepo for SqlStore {
         Ok(())
     }
 
-    async fn delete_index_doc(&self, repo: RepoId, doc_key: &str, variant: &str) -> StoreResult<()> {
+    async fn delete_index_doc(
+        &self,
+        repo: RepoId,
+        doc_key: &str,
+        variant: &str,
+    ) -> StoreResult<()> {
         sqlx::query("DELETE FROM index_docs WHERE repo_id = $1 AND doc_key = $2 AND variant = $3")
             .bind(repo.to_string())
             .bind(doc_key.to_owned())
@@ -204,7 +207,10 @@ impl BootstrapRepo for SqlStore {
         Ok(())
     }
 
-    async fn bootstrap_admin_by_hash(&self, token_hash: &str) -> StoreResult<Option<BootstrapAdmin>> {
+    async fn bootstrap_admin_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<BootstrapAdmin>> {
         let row = sqlx::query(
             "SELECT id, created_at, token_hash, hint FROM bootstrap_admin WHERE token_hash = $1",
         )

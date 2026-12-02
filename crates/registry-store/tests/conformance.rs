@@ -46,17 +46,24 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         readers: 2,
     };
     let s = SqlStore::open(&target, T0).await.unwrap();
-    assert!(matches!(
-        SqlStore::open(&target, T0).await,
-        Err(StoreError::Unavailable(_))
-    ), "a second process is kept off the file");
+    assert!(
+        matches!(
+            SqlStore::open(&target, T0).await,
+            Err(StoreError::Unavailable(_))
+        ),
+        "a second process is kept off the file"
+    );
     s.record_fake_migration(99, 1, T0).await.unwrap();
     s.close().await;
     drop(s);
     let s = SqlStore::open(&target, T0 + 1).await.unwrap();
     let applied = s.applied_migrations().await.unwrap();
     assert_eq!(applied[0].applied_at, T0, "0001 is not applied again");
-    assert_eq!(applied.len(), 2, "an additive newer migration is compatible");
+    assert_eq!(
+        applied.len(),
+        2,
+        "an additive newer migration is compatible"
+    );
     s.record_fake_migration(100, 100, T0).await.unwrap();
     s.close().await;
     drop(s);
@@ -131,5 +138,9 @@ fn uuid_like() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{nanos:x}{}{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "{nanos:x}{}{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }

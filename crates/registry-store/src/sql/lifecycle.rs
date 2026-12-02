@@ -300,7 +300,9 @@ impl LifecycleRepo for SqlStore {
         now: Millis,
     ) -> StoreResult<Vec<Decision>> {
         let mut tx = self.begin().await?;
-        let out = self.apply_transitions(&mut tx, writes, &outbox, now).await?;
+        let out = self
+            .apply_transitions(&mut tx, writes, &outbox, now)
+            .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(out)
     }
@@ -334,7 +336,9 @@ impl LifecycleRepo for SqlStore {
             StoreError::NameTaken => StoreError::Conflict,
             other => other,
         })?;
-        let out = self.apply_transitions(&mut tx, writes, &outbox, now).await?;
+        let out = self
+            .apply_transitions(&mut tx, writes, &outbox, now)
+            .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(out)
     }

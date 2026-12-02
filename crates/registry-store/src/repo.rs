@@ -14,9 +14,7 @@
 
 use crate::model::*;
 use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, VerdictId};
-use registry_types::{
-    DecisionState, Digest, Error, JobState, Millis, RegistryCode,
-};
+use registry_types::{DecisionState, Digest, Error, JobState, Millis, RegistryCode};
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
@@ -54,9 +52,9 @@ impl fmt::Display for StoreError {
             StoreError::NameTaken => f.write_str("the name is already taken"),
             StoreError::NotFound => f.write_str("the record does not exist"),
             StoreError::InUse => f.write_str("other records still refer to the record"),
-            StoreError::LeaseLost { .. } => {
-                f.write_str("the job's lease was lost: the fencing number is stale or the lease expired")
-            }
+            StoreError::LeaseLost { .. } => f.write_str(
+                "the job's lease was lost: the fencing number is stale or the lease expired",
+            ),
             StoreError::FencedOut => f.write_str("the scheduler lease is held by another process"),
             StoreError::NoSpace => f.write_str("the database disk is full"),
             StoreError::SchemaTooNew { db, binary } => write!(
@@ -134,8 +132,10 @@ pub trait RepositoryRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
-    fn repository(&self, id: RepoId)
-    -> impl Future<Output = StoreResult<Option<Repository>>> + Send;
+    fn repository(
+        &self,
+        id: RepoId,
+    ) -> impl Future<Output = StoreResult<Option<Repository>>> + Send;
     fn repository_by_name(
         &self,
         org: OrgId,
@@ -194,8 +194,10 @@ pub trait LifecycleRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
 
     fn blob(&self, digest: Digest) -> impl Future<Output = StoreResult<Option<Blob>>> + Send;
-    fn artifact(&self, id: ArtifactId)
-    -> impl Future<Output = StoreResult<Option<Artifact>>> + Send;
+    fn artifact(
+        &self,
+        id: ArtifactId,
+    ) -> impl Future<Output = StoreResult<Option<Artifact>>> + Send;
     fn artifact_by_key(
         &self,
         repo_type: &str,
@@ -204,8 +206,10 @@ pub trait LifecycleRepo: Send + Sync {
         filename: &str,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Option<Artifact>>> + Send;
-    fn decision(&self, id: DecisionId)
-    -> impl Future<Output = StoreResult<Option<Decision>>> + Send;
+    fn decision(
+        &self,
+        id: DecisionId,
+    ) -> impl Future<Output = StoreResult<Option<Decision>>> + Send;
     /// Current decisions of a repository, optionally of one package or
     /// state, ordered by id, ids after `after`.
     fn list_decisions(
@@ -401,9 +405,8 @@ pub trait StoreMeta: Send + Sync {
     fn backend_name(&self) -> &'static str;
     /// The newest migration this binary knows.
     fn schema_version(&self) -> i64;
-    fn applied_migrations(
-        &self,
-    ) -> impl Future<Output = StoreResult<Vec<AppliedMigration>>> + Send;
+    fn applied_migrations(&self)
+    -> impl Future<Output = StoreResult<Vec<AppliedMigration>>> + Send;
     /// The live schema, for the parity check against `schema.toml`.
     fn describe_schema(&self) -> impl Future<Output = StoreResult<Vec<ColumnInfo>>> + Send;
 }

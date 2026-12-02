@@ -13,14 +13,30 @@ pub async fn enqueue_dedupes_and_raises_priority<S: Store>(s: &S) {
     let j = s.job_by_key("scan", "scan:a").await.unwrap().unwrap();
     assert_eq!(j.priority, 0, "a first fetch lifts a queued job");
     assert_eq!(j.state, JobState::Queued);
-    assert_eq!(s.list_jobs(None, Some("scan"), None, 10).await.unwrap().len(), 1);
+    assert_eq!(
+        s.list_jobs(None, Some("scan"), None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(s.queue_depth("scan").await.unwrap(), 1);
 
     // Forever: a done job is never queued again.
-    let leased = s.lease_jobs(&lease_query(&["scan"], &[], 1), T0).await.unwrap();
-    s.complete_job(leased[0].id, leased[0].fencing, "scan:a", None, Outbox::new(), T0)
+    let leased = s
+        .lease_jobs(&lease_query(&["scan"], &[], 1), T0)
         .await
         .unwrap();
+    s.complete_job(
+        leased[0].id,
+        leased[0].fencing,
+        "scan:a",
+        None,
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
     enqueue(s, vec![new_job("scan", "scan:a", 0, Dedupe::Forever)], T0).await;
     assert_eq!(
         s.job_by_key("scan", "scan:a").await.unwrap().unwrap().state,
@@ -38,18 +54,32 @@ pub async fn rearm_kinds_run_again<S: Store>(s: &S) {
     let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
     // Enqueued while running: it runs once more after this run.
     enqueue(s, vec![render()], T0 + 1).await;
-    s.complete_job(j.id, j.fencing, &j.idempotency_key, None, Outbox::new(), T0 + 2)
-        .await
-        .unwrap();
+    s.complete_job(
+        j.id,
+        j.fencing,
+        &j.idempotency_key,
+        None,
+        Outbox::new(),
+        T0 + 2,
+    )
+    .await
+    .unwrap();
     let again = s.job(j.id).await.unwrap().unwrap();
     assert_eq!(again.state, JobState::Queued);
     assert!(!again.rearm);
     let j2 = s.lease_jobs(&q, T0 + 3).await.unwrap().remove(0);
     assert_eq!(j2.id, j.id);
     assert_eq!(j2.fencing, j.fencing + 1);
-    s.complete_job(j2.id, j2.fencing, &j2.idempotency_key, None, Outbox::new(), T0 + 4)
-        .await
-        .unwrap();
+    s.complete_job(
+        j2.id,
+        j2.fencing,
+        &j2.idempotency_key,
+        None,
+        Outbox::new(),
+        T0 + 4,
+    )
+    .await
+    .unwrap();
     assert_eq!(s.job(j.id).await.unwrap().unwrap().state, JobState::Done);
     // Enqueued after it finished: queued again.
     enqueue(s, vec![render()], T0 + 5).await;
@@ -123,7 +153,10 @@ pub async fn results_are_fenced_and_idempotent<S: Store>(s: &S) {
     enqueue(s, vec![new_job("scan", "scan:f", 10, Dedupe::Forever)], T0).await;
     let q = lease_query(&["scan"], &[], 1);
     let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
-    let hb = s.heartbeat_job(j.id, j.fencing, 60_000, T0 + 30_000).await.unwrap();
+    let hb = s
+        .heartbeat_job(j.id, j.fencing, 60_000, T0 + 30_000)
+        .await
+        .unwrap();
     assert_eq!(hb.lease_expires_at, Some(T0 + 90_000));
     assert_eq!(
         s.heartbeat_job(j.id, j.fencing + 1, 60_000, T0).await,
@@ -167,8 +200,15 @@ pub async fn results_are_fenced_and_idempotent<S: Store>(s: &S) {
     assert_eq!(done.result, Some(serde_json::json!({"verdict": "clean"})));
     assert_eq!(done.finished_at, Some(T0 + 1));
     assert_eq!(
-        s.complete_job(j.id, 999, "scan:f", None, outbox(vec![event("x.y", 1)]), T0 + 2)
-            .await,
+        s.complete_job(
+            j.id,
+            999,
+            "scan:f",
+            None,
+            outbox(vec![event("x.y", 1)]),
+            T0 + 2
+        )
+        .await,
         Ok(Completion::AlreadyDone),
         "a retried result changes nothing"
     );
@@ -194,15 +234,24 @@ pub async fn failures_back_off_then_die<S: Store>(s: &S) {
     enqueue(s, vec![job], T0).await;
     let q = lease_query(&["scan"], &[], 1);
     let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
-    let failed = s.fail_job(j.id, j.fencing, "adapter error", 5_000, T0).await.unwrap();
+    let failed = s
+        .fail_job(j.id, j.fencing, "adapter error", 5_000, T0)
+        .await
+        .unwrap();
     assert_eq!(failed.state, JobState::Failed);
     assert_eq!(failed.not_before, T0 + 5_000);
     assert_eq!(failed.last_error.as_deref(), Some("adapter error"));
-    assert!(s.lease_jobs(&q, T0 + 4_999).await.unwrap().is_empty(), "backs off");
+    assert!(
+        s.lease_jobs(&q, T0 + 4_999).await.unwrap().is_empty(),
+        "backs off"
+    );
     let j2 = s.lease_jobs(&q, T0 + 5_000).await.unwrap().remove(0);
     assert_eq!(j2.attempts, 2);
     let before = s.last_seq().await.unwrap();
-    let dead = s.fail_job(j2.id, j2.fencing, "adapter error", 5_000, T0 + 6_000).await.unwrap();
+    let dead = s
+        .fail_job(j2.id, j2.fencing, "adapter error", 5_000, T0 + 6_000)
+        .await
+        .unwrap();
     assert_eq!(dead.state, JobState::Dead);
     let events = s.events_after(before, 10, None, None).await.unwrap();
     assert_eq!(events.len(), 1);
@@ -219,7 +268,12 @@ pub async fn the_reaper_fails_expired_leases<S: Store>(s: &S) {
     let q = lease_query(&["scan"], &[], 1);
     let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
     let backoff = |attempts: i64, _| attempts * 1_000;
-    assert!(s.reap_expired(T0 + 59_999, &backoff).await.unwrap().is_empty());
+    assert!(
+        s.reap_expired(T0 + 59_999, &backoff)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let reaped = s.reap_expired(T0 + 60_000, &backoff).await.unwrap();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].state, JobState::Failed);

@@ -295,7 +295,11 @@ async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<(
         Backend::Sqlite => "INTEGER",
         Backend::Postgres => "BIGINT",
     };
-    let strict = if backend == Backend::Sqlite { " STRICT" } else { "" };
+    let strict = if backend == Backend::Sqlite {
+        " STRICT"
+    } else {
+        ""
+    };
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             number {int} PRIMARY KEY NOT NULL,
@@ -519,4 +523,3 @@ pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
 }
 
 pub(crate) use rows::*;
-

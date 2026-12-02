@@ -1,6 +1,6 @@
 //! `organisations` and `repositories`.
 
-use super::{SqlStore, map_error, org_from, repo_from, write_outbox, ORG_COLS, REPO_COLS};
+use super::{ORG_COLS, REPO_COLS, SqlStore, map_error, org_from, repo_from, write_outbox};
 use crate::model::{Organisation, Outbox, Repository};
 use crate::repo::{OrgRepo, RepositoryRepo, StoreError, StoreResult};
 use registry_types::Millis;

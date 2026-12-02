@@ -366,7 +366,9 @@ pub enum MembershipOp {
         yanked: bool,
     },
     /// Closes the decision's open row at the seq of outbox event `event`.
-    Close { event: usize },
+    Close {
+        event: usize,
+    },
     /// Closes the open row and opens a new one with `yanked` set.
     Reopen {
         close_event: usize,
