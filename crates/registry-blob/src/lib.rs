@@ -12,8 +12,11 @@
 //! [`BlobStore`]. There is no read by bare digest.
 //!
 //! One implementation over `object_store`, so the filesystem and S3 share
-//! code (story 1.4 adds the S3 constructor).
+//! code: [`BlobStore::local`] and [`BlobStore::s3`] differ only in the
+//! object store they wrap, and [`conformance`] runs the same blob criteria
+//! against each (story 1.4 crit 2).
 
+pub mod conformance;
 pub mod signed;
 
 use bytes::Bytes;
@@ -117,6 +120,14 @@ impl std::fmt::Debug for BlobBody {
     }
 }
 
+/// Installs rustls with ring as the process's TLS provider, once. The S3
+/// client (reqwest without a built-in provider, so no aws-lc) and every
+/// other reqwest client in the process need it before they are built;
+/// installing again is a no-op.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// The sha256 of some bytes.
 pub fn digest_of(bytes: &[u8]) -> Digest {
     let out: [u8; 32] = Sha256::digest(bytes).into();
@@ -145,6 +156,30 @@ fn store_error(e: object_store::Error) -> Error {
     unavailable(text)
 }
 
+/// Where S3 credentials come from (config-schema.json `blobs.s3.credentials`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3Credentials {
+    /// `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and
+    /// `AWS_SESSION_TOKEN` when set) from the environment.
+    Env,
+    /// The instance or task role (EC2/ECS metadata, web identity).
+    Instance,
+}
+
+/// An S3 or S3-compatible bucket (config-schema.json `blobs.s3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Options {
+    pub bucket: String,
+    /// Keys live under this prefix (empty: the bucket root).
+    pub prefix: String,
+    /// An S3-compatible endpoint (MinIO, SeaweedFS, …); `None` is AWS.
+    pub endpoint: Option<String>,
+    pub region: String,
+    /// `https://host/bucket/key` instead of `https://bucket.host/key`.
+    pub path_style: bool,
+    pub credentials: S3Credentials,
+}
+
 /// The blob store.
 #[derive(Clone, Debug)]
 pub struct BlobStore {
@@ -165,9 +200,56 @@ impl BlobStore {
         })
     }
 
-    /// Over any object store (S3 in story 1.4, memory in tests).
+    /// Over any object store (memory in tests).
     pub fn with_store(inner: Arc<dyn ObjectStore>) -> Self {
         Self { inner, root: None }
+    }
+
+    /// Blobs in an S3 or S3-compatible bucket. Nothing is contacted here;
+    /// [`BlobStore::probe`] (`/readyz`) tells whether the bucket answers.
+    pub fn s3(o: &S3Options) -> Result<Self> {
+        use object_store::aws::AmazonS3Builder;
+        if o.bucket.is_empty() {
+            return Err(unavailable("blobs.s3.bucket is empty"));
+        }
+        install_crypto_provider();
+        let mut b = AmazonS3Builder::new()
+            .with_bucket_name(&o.bucket)
+            .with_region(&o.region)
+            .with_virtual_hosted_style_request(!o.path_style)
+            // Bounded: a store that does not answer fails a request within
+            // seconds (and `/readyz` reports it) instead of minutes.
+            .with_retry(object_store::RetryConfig {
+                max_retries: 3,
+                retry_timeout: std::time::Duration::from_secs(10),
+                ..object_store::RetryConfig::default()
+            });
+        if let Some(endpoint) = &o.endpoint {
+            b = b
+                .with_endpoint(endpoint)
+                .with_allow_http(endpoint.starts_with("http://"));
+        }
+        if o.credentials == S3Credentials::Env {
+            let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let (Some(id), Some(secret)) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"))
+            else {
+                return Err(unavailable(
+                    "blobs.s3.credentials = \"env\" needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY",
+                ));
+            };
+            b = b.with_access_key_id(id).with_secret_access_key(secret);
+            if let Some(token) = var("AWS_SESSION_TOKEN") {
+                b = b.with_token(token);
+            }
+        }
+        let s3 = b.build().map_err(store_error)?;
+        let prefix = o.prefix.trim_matches('/');
+        let inner: Arc<dyn ObjectStore> = if prefix.is_empty() {
+            Arc::new(s3)
+        } else {
+            Arc::new(object_store::prefix::PrefixStore::new(s3, prefix))
+        };
+        Ok(Self { inner, root: None })
     }
 
     /// Streams `body` into staging, hashing as it goes. Refuses more than
@@ -394,6 +476,65 @@ impl BlobStore {
         Ok(())
     }
 
+    /// Deletes staging objects last modified before `cutoff`: what a
+    /// write interrupted by a crash left behind (`blobs.staging_ttl`, run
+    /// by the scheduler tick). A staging object being written now is
+    /// younger than any sensible TTL. Returns how many were deleted.
+    ///
+    /// On S3 it sees completed staging objects only: an incomplete
+    /// multipart upload a crash left is not listed, and a bucket lifecycle
+    /// rule `AbortIncompleteMultipartUpload` removes it (packaging/README.md,
+    /// "S3 bucket"; story 1.4 review F4).
+    pub async fn sweep_staging(&self, cutoff: std::time::SystemTime) -> Result<u64> {
+        let prefix = ObjPath::from("staging");
+        let mut listing = self.inner.list(Some(&prefix));
+        let mut old = Vec::new();
+        while let Some(meta) = listing.next().await {
+            let meta = meta.map_err(store_error)?;
+            if std::time::SystemTime::from(meta.last_modified) < cutoff {
+                old.push(meta.location);
+            }
+        }
+        let mut n = 0;
+        for key in old {
+            match self.inner.delete(&key).await {
+                Ok(()) => n += 1,
+                // Gone meanwhile (promoted, discarded or swept elsewhere).
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(store_error(e)),
+            }
+        }
+        // A local store keeps the parts of an unfinished multipart write
+        // as `staging/<uuid>#<n>`, which listings skip.
+        if let Some(root) = &self.root
+            && let Ok(entries) = std::fs::read_dir(root.join("staging"))
+        {
+            for e in entries.flatten() {
+                let part = e.file_name().to_string_lossy().contains('#');
+                let modified = e.metadata().and_then(|m| m.modified()).ok();
+                if part
+                    && modified.is_some_and(|m| m < cutoff)
+                    && std::fs::remove_file(e.path()).is_ok()
+                {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Every key in the store, sorted (tests and conformance only).
+    #[doc(hidden)]
+    pub async fn list_keys(&self) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut listing = self.inner.list(None);
+        while let Some(meta) = listing.next().await {
+            keys.push(meta.map_err(store_error)?.location.to_string());
+        }
+        keys.sort();
+        Ok(keys)
+    }
+
     /// Whether a blob is stored at its content address.
     pub async fn exists(&self, digest: &Digest) -> Result<bool> {
         match self.inner.head(&content_key(digest)).await {
@@ -482,6 +623,158 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// Story 1.4 crit 2: the blob criteria on a local directory and on an
+    /// in-memory object store (S3 runs in `tests/s3.rs`).
+    #[tokio::test]
+    async fn conformance_on_a_local_directory() {
+        let dirs = std::sync::Mutex::new(Vec::new());
+        crate::conformance::run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let s = BlobStore::local(dir.path()).unwrap();
+            dirs.lock().unwrap().push(dir);
+            async move { s }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn conformance_in_memory() {
+        crate::conformance::run(|| async {
+            BlobStore::with_store(Arc::new(object_store::memory::InMemory::new()))
+        })
+        .await;
+    }
+
+    #[test]
+    fn s3_needs_a_bucket_and_env_credentials_need_the_variables() {
+        let mut o = S3Options {
+            bucket: String::new(),
+            prefix: String::new(),
+            endpoint: Some("http://127.0.0.1:1".to_owned()),
+            region: "us-east-1".to_owned(),
+            path_style: true,
+            credentials: S3Credentials::Instance,
+        };
+        assert_eq!(
+            BlobStore::s3(&o).unwrap_err().code,
+            RegistryCode::BlobUnavailable
+        );
+        o.bucket = "b".to_owned();
+        // Instance credentials are looked up on first use, not here.
+        assert!(BlobStore::s3(&o).is_ok());
+    }
+
+    /// The child side of [`env_credentials_need_both_variables`]: runs only
+    /// in a child process whose environment that test set.
+    const ENV_CHILD: &str = "REGISTRY_BLOB_TEST_ENV_CHILD";
+
+    /// `credentials = "env"` refuses to build without both variables (or
+    /// with an empty one) and builds with both. Each case runs this test
+    /// again in a child process with its own environment, so the shared
+    /// environment of the test threads is never changed.
+    #[test]
+    fn env_credentials_need_both_variables() {
+        let o = S3Options {
+            bucket: "b".to_owned(),
+            prefix: String::new(),
+            endpoint: Some("http://127.0.0.1:1".to_owned()),
+            region: "us-east-1".to_owned(),
+            path_style: true,
+            credentials: S3Credentials::Env,
+        };
+        if let Ok(case) = std::env::var(ENV_CHILD) {
+            let built = BlobStore::s3(&o);
+            if case == "present" {
+                assert!(built.is_ok(), "{built:?}");
+            } else {
+                let e = built.unwrap_err();
+                assert_eq!(e.code, RegistryCode::BlobUnavailable);
+                let problem = e.detail.unwrap()["problem"].as_str().unwrap().to_owned();
+                assert!(problem.contains("AWS_ACCESS_KEY_ID"), "{problem}");
+                assert!(problem.contains("AWS_SECRET_ACCESS_KEY"), "{problem}");
+            }
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        for (case, id, secret) in [
+            ("missing", None, None),
+            ("no-secret", Some("id"), None),
+            ("empty-secret", Some("id"), Some("")),
+            ("present", Some("id"), Some("secret")),
+        ] {
+            let mut cmd = std::process::Command::new(&me);
+            cmd.args([
+                "--exact",
+                "tests::env_credentials_need_both_variables",
+                "--test-threads=1",
+            ])
+            .env(ENV_CHILD, case)
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN");
+            if let Some(v) = id {
+                cmd.env("AWS_ACCESS_KEY_ID", v);
+            }
+            if let Some(v) = secret {
+                cmd.env("AWS_SECRET_ACCESS_KEY", v);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "case {case}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// A local store keeps the parts of an unfinished multipart write as
+    /// `staging/<id>#<n>`, which listings skip: the sweep removes those
+    /// older than the cutoff by their mtime and keeps younger ones.
+    #[tokio::test]
+    async fn the_sweep_removes_old_local_part_files() {
+        let (dir, s) = store();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let old = staging.join("01a00000-0000-7000-8000-000000000001#1");
+        let young = staging.join("01a00000-0000-7000-8000-000000000002#1");
+        std::fs::write(&old, b"part").unwrap();
+        std::fs::write(&young, b"part").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        assert!(
+            s.list_keys().await.unwrap().is_empty(),
+            "listings skip parts"
+        );
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        assert_eq!(s.sweep_staging(hour_ago).await.unwrap(), 1);
+        assert!(!old.exists(), "the old part is removed");
+        assert!(young.exists(), "a part being written now stays");
+    }
+
+    /// A key that is gone by the time the sweep deletes it is not counted.
+    #[tokio::test]
+    async fn the_sweep_counts_only_what_it_removed() {
+        let s = BlobStore::with_store(Arc::new(Failing {
+            inner: object_store::memory::InMemory::new(),
+            fail_copy: false,
+            fail_complete: false,
+            gone_on_delete: true,
+        }));
+        let abandoned = s
+            .stage(bytes_stream(Bytes::from_static(b"abandoned")), 100)
+            .await
+            .unwrap();
+        drop(abandoned);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(s.sweep_staging(later).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -659,6 +952,8 @@ mod tests {
         inner: object_store::memory::InMemory,
         fail_copy: bool,
         fail_complete: bool,
+        /// Deletes, then answers NotFound (someone else deleted first).
+        gone_on_delete: bool,
     }
 
     impl std::fmt::Display for Failing {
@@ -732,7 +1027,17 @@ mod tests {
             &self,
             locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
         ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
-            self.inner.delete_stream(locations)
+            let gone = self.gone_on_delete;
+            self.inner
+                .delete_stream(locations)
+                .map(move |r| match r {
+                    Ok(path) if gone => Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "deleted by another sweeper".into(),
+                    }),
+                    other => other,
+                })
+                .boxed()
         }
         fn list(
             &self,
@@ -776,6 +1081,7 @@ mod tests {
             inner: object_store::memory::InMemory::new(),
             fail_copy: true,
             fail_complete: false,
+            gone_on_delete: false,
         });
         let s = BlobStore::with_store(inner.clone());
         let st = s
@@ -794,6 +1100,7 @@ mod tests {
             inner: object_store::memory::InMemory::new(),
             fail_copy: false,
             fail_complete: true,
+            gone_on_delete: false,
         });
         let s = BlobStore::with_store(inner.clone());
         let e = s

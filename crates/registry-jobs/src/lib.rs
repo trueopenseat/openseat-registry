@@ -182,9 +182,15 @@ impl<S: Store + Send + Sync> Jobs<S> {
 
     /// Turns expired leases into retries or dead jobs.
     pub async fn reap(&self) -> Result<Vec<Job>> {
+        self.reap_fenced(None).await
+    }
+
+    /// As [`Jobs::reap`], as the scheduler: only while `fence` holds
+    /// (AD-40), else `store.fenced_out` and nothing changes.
+    pub async fn reap_fenced(&self, fence: Option<registry_store::Fence<'_>>) -> Result<Vec<Job>> {
         let (base, max) = (self.cfg.backoff_base, self.cfg.backoff_max);
         let f = move |attempts: i64, id: JobId| backoff(attempts, id, base, max);
-        Ok(self.store.reap_expired(self.clock.now(), &f).await?)
+        Ok(self.store.reap_expired(self.clock.now(), &f, fence).await?)
     }
 
     /// Reports the queue depth of every kind.

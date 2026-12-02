@@ -633,11 +633,15 @@ pub trait JobRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<Job>> + Send;
     /// Turns expired leases into `failed` or `dead`; `backoff(attempts,
-    /// id)` gives each retry's delay. Returns the jobs changed.
+    /// id)` gives each retry's delay. Returns the jobs changed. With a
+    /// `fence` (the scheduler's, AD-40) it changes nothing and returns
+    /// [`StoreError::FencedOut`] unless that lease is held with that
+    /// fencing number and unexpired.
     fn reap_expired(
         &self,
         now: Millis,
         backoff: &(dyn Fn(i64, JobId) -> Millis + Send + Sync),
+        fence: Option<crate::model::Fence<'_>>,
     ) -> impl Future<Output = StoreResult<Vec<Job>>> + Send;
     fn job(&self, id: JobId) -> impl Future<Output = StoreResult<Option<Job>>> + Send;
     fn job_by_key(
@@ -655,6 +659,14 @@ pub trait JobRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Job>>> + Send;
     /// Jobs of `kind` in `queued` or `failed`.
     fn queue_depth(&self, kind: &str) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// Digests with a `dead` scan job, no scan of them still to run
+    /// (queued, leased or failed), and a current decision still
+    /// `scanning`: what a crash between `job.dead` and the quarantine that
+    /// follows it left waiting (story 1.2 note; INV-6). At most `limit`.
+    fn dead_scans_waiting(
+        &self,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<registry_types::Digest>>> + Send;
 }
 
 /// Named fenced leases (Hub `LeaseRepo`, verbatim semantics).
@@ -674,6 +686,15 @@ pub trait LeaseRepo: Send + Sync {
         holder: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Whether `fence` holds now: its lease is held with its fencing
+    /// number and unexpired. A read that changes nothing; the scheduler
+    /// checks it once before its unfenced, idempotent housekeeping
+    /// (AD-40 amendment, story 1.4 review F5).
+    fn fence_holds(
+        &self,
+        fence: crate::model::Fence<'_>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// The bootstrap admin credential (AD-43).

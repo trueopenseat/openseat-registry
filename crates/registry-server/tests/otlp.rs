@@ -55,6 +55,7 @@ fn collector() -> (String, Received) {
 #[test]
 fn index_serve_duration_is_exported_over_otlp() {
     let (endpoint, got) = collector();
+    registry_blob::install_crypto_provider();
     let telemetry = openseat_telemetry::init(&openseat_telemetry::TelemetryConfig {
         otlp_endpoint: Some(endpoint),
         service_name: "openseat-registry-test".to_owned(),

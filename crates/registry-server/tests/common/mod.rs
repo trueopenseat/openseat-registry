@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod replica;
 pub mod upstream;
 
 use registry_server::Running;
@@ -44,7 +45,7 @@ embedded = true
 egress = "none"
 "#;
 
-async fn fresh_schema(base: &str) -> String {
+pub async fn fresh_schema(base: &str) -> String {
     use sqlx::Connection;
     sqlx::any::install_default_drivers();
     let schema = format!(
@@ -242,6 +243,19 @@ impl Resp {
 }
 
 impl Reg {
+    /// A client of a registry running elsewhere (another process).
+    pub fn remote(base: &str, token: &str, backend: Backend) -> Reg {
+        registry_blob::install_crypto_provider();
+        Reg {
+            running: None,
+            base: base.to_owned(),
+            token: token.to_owned(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            dir: tempfile::tempdir().unwrap(),
+            backend,
+        }
+    }
+
     pub fn blob_dir(&self) -> PathBuf {
         self.dir.path().join("data").join("blobs")
     }

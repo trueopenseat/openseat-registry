@@ -27,7 +27,7 @@ registry-cli = { path = "crates/registry-cli" }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
-object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
+object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
 sha2 = "=0.11.3"
 hmac = "=0.13.0"
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }

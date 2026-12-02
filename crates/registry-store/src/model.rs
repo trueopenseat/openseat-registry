@@ -300,6 +300,15 @@ pub struct Lease {
     pub expires_at: Millis,
 }
 
+/// A scheduler-only write's fence (AD-40): it changes something only
+/// while the lease `lease` is held with `fencing` and unexpired, else
+/// [`crate::StoreError::FencedOut`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fence<'a> {
+    pub lease: &'a str,
+    pub fencing: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootstrapAdmin {
     pub id: RowId,

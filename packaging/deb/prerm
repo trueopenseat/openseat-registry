@@ -1,0 +1,19 @@
+#!/bin/sh
+# Before removal: stop the registry. Its data in /var/lib/openseat-registry
+# (/var/lib/private/openseat-registry) and /etc/openseat-registry are kept.
+set -e
+
+case "$1" in
+remove | deconfigure)
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now openseat-registry.service || true
+    fi
+    ;;
+upgrade | failed-upgrade) ;;
+*)
+    echo "prerm called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

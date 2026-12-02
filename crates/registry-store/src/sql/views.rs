@@ -596,18 +596,8 @@ impl SnapshotRepo for SqlStore {
         // later event is at or after this transaction's `at`, which is not
         // before `before` because the scheduler closes only past days.
         let mut tx = self.begin_write().await?;
-        let held = sqlx::query(
-            "SELECT fencing FROM leases WHERE name = $1 AND fencing = $2 AND expires_at > $3",
-        )
-        .bind(lease.to_owned())
-        .bind(fencing)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        if held.is_none() {
-            return Err(StoreError::FencedOut);
-        }
+        self.check_fence(&mut tx, crate::model::Fence { lease, fencing }, now)
+            .await?;
         let row = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS last FROM events WHERE at < $1")
             .bind(before)
             .fetch_one(&mut *tx)
