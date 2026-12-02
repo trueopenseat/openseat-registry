@@ -8,7 +8,9 @@
 //! `last_seq` (dated); a live proxy also holds what its upstream lists. The
 //! virtual's allowlist is applied first, so the effective allowlist is the
 //! virtual's intersected with the resolving member's. The first member
-//! holding a name wins it; nothing is merged across members.
+//! holding a name wins it; nothing is merged across members. A member that
+//! cannot tell whether it holds a name (an unreachable upstream) ends the
+//! search with its error, so a later member never wins in its place.
 
 use crate::settings::{IndexMode, RepoSettings};
 use crate::types::{Matched, MemberFileView, RenderCtx, RepoType};
@@ -332,16 +334,14 @@ impl<S: Store + Send + Sync> Repos<S> {
                     return Err(no_file());
                 }
                 let members = self.members(repo).await?;
-                let mut failed = None;
                 for m in &members {
-                    match self.live_holds(m, &package).await {
-                        Ok(true) => {
-                            return self
-                                .download(&m.repo, &package, version, filename, range, head)
-                                .await;
-                        }
-                        Ok(false) => {}
-                        Err(e) => failed = failed.or(Some(e)),
+                    // A member that cannot tell whether it holds the name
+                    // (an unreachable upstream) ends the search: a later
+                    // member must not win a name an earlier one may hold.
+                    if self.live_holds(m, &package).await? {
+                        return self
+                            .download(&m.repo, &package, version, filename, range, head)
+                            .await;
                     }
                 }
                 // No member holds the name any more: a file quarantined
@@ -356,7 +356,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         return Err(e);
                     }
                 }
-                Err(failed.unwrap_or_else(no_file))
+                Err(no_file())
             }
         }
     }
@@ -435,27 +435,20 @@ impl<S: Store + Send + Sync> Repos<S> {
         if !v.allows(package) {
             return Ok((Vec::new(), None));
         }
-        let mut failed = None;
         for m in self.members(repo).await? {
-            match self.live_holds(&m, package).await {
-                Ok(true) => {
-                    let files = if m.repo.kind == RepoKind::Proxy
-                        && m.settings.index_mode == IndexMode::Upstream
-                    {
-                        self.upstream_views(&m.repo, package).await?
-                    } else {
-                        self.member_views(&m.repo, package).await?
-                    };
-                    return Ok((files, Some(m.repo)));
-                }
-                Ok(false) => {}
-                Err(e) => failed = failed.or(Some(e)),
+            // As for downloads: an undecidable member ends the search.
+            if self.live_holds(&m, package).await? {
+                let files = if m.repo.kind == RepoKind::Proxy
+                    && m.settings.index_mode == IndexMode::Upstream
+                {
+                    self.upstream_views(&m.repo, package).await?
+                } else {
+                    self.member_views(&m.repo, package).await?
+                };
+                return Ok((files, Some(m.repo)));
             }
         }
-        match failed {
-            Some(e) => Err(e),
-            None => Ok((Vec::new(), None)),
-        }
+        Ok((Vec::new(), None))
     }
 
     /// A member's packages now, as its own root lists them, with open file

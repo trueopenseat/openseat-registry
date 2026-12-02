@@ -642,3 +642,37 @@ async fn crit7_before_observation_is_an_error() {
         up.stop();
     }
 }
+
+/// Review (F1): a member that cannot tell whether it holds a name (its
+/// upstream is unreachable) ends the search with its error; a later member
+/// does not win the name in its place. Once the upstream answers that it
+/// has no such package, the later member resolves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecidable_member_does_not_yield_to_a_later_one() {
+    for b in backends() {
+        let up = StubUpstream::start().await;
+        let reg = common::start(b).await;
+        reg.repo("internal").await;
+        reg.publish("internal", "pkg", "1.0").await;
+        reg.proxy("mirror", &up.url, json!({})).await;
+        let r = reg
+            .create_virtual("v", &["mirror", "internal"], json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        up.set_down(true);
+        for path in ["/default/v/simple/pkg/".to_owned(), file("v", "pkg", "1.0")] {
+            let r = reg.get(&path).await;
+            refused(&r, StatusCode::BAD_GATEWAY, "proxy.upstream_unreachable");
+        }
+        up.set_down(false);
+        let doc = reg.get("/default/v/simple/pkg/").await;
+        assert_eq!(doc.status, StatusCode::OK, "{}", doc.json());
+        assert_eq!(versions(&doc.json()), ["1.0"]);
+        assert_eq!(
+            reg.get(&file("v", "pkg", "1.0")).await.status,
+            StatusCode::OK
+        );
+        reg.stop().await;
+        up.stop();
+    }
+}
