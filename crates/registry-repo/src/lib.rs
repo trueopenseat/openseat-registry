@@ -505,6 +505,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             .map(|d| Served::Blob(Box::new(d)))
     }
 
+    /// Renders and stores `repo`'s root docs now, in the caller's task
+    /// rather than through an `index.render` job: a new repository's root
+    /// answers as soon as its creation is acknowledged, without waiting
+    /// for the scheduler's workers (whose latency is unbounded: leadership,
+    /// backoff, a busy queue). Idempotent with the job, which still runs:
+    /// a doc only ever replaces one rendered at an older `seq`.
+    pub async fn render_root(&self, repo: &Repository) -> Result<()> {
+        self.render_docs(repo, None).await
+    }
+
     /// The `index.render` handler: re-renders one package's docs, or the
     /// root, from current open membership (and, for a proxy in `upstream`
     /// index mode, its upstream observations).

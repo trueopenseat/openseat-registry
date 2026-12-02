@@ -44,11 +44,12 @@ async fn crit3_orgs_and_repositories_through_the_api() {
         assert_eq!(one.status, StatusCode::OK);
         assert_eq!(one.json()["effective"]["fail_open"], false);
 
-        // The repository's routes answer under /{org}/{repo}/…
-        let root = reg
-            .wait_json("/default/stubs/simple/", |v| v["packages"].is_array())
-            .await;
-        assert_eq!(root, json!({ "packages": [] }));
+        // The repository's routes answer under /{org}/{repo}/…, its root
+        // from the moment its creation is acknowledged: not after the
+        // scheduler's workers get round to the render job.
+        let root = reg.get("/default/stubs/simple/").await;
+        assert_eq!(root.status, StatusCode::OK, "{}", root.json());
+        assert_eq!(root.json(), json!({ "packages": [] }));
 
         // Names breaking the pattern, and reserved segments.
         for (bad, rule) in [
