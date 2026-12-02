@@ -226,6 +226,23 @@ fn assert_identical_401(r: &Resp, reference: &Resp, what: &str) {
     );
 }
 
+/// Milliseconds of an RFC 3339 `YYYY-MM-DDTHH:MM:SS.mmmZ` time.
+fn ms_of(text: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| text[r].parse::<i64>().unwrap();
+    registry_types::time::parse_utc_date(&text[..10]).unwrap()
+        + n(11..13) * 3_600_000
+        + n(14..16) * 60_000
+        + n(17..19) * 1000
+        + n(20..23)
+}
+
+/// How long an issued token lives (`expires_at - created_at`), if it
+/// expires.
+fn lifetime_ms(t: &Value) -> Option<i64> {
+    let created = ms_of(t["created_at"].as_str().unwrap());
+    t["expires_at"].as_str().map(|e| ms_of(e) - created)
+}
+
 /// Starts a registry whose clock tests can move.
 async fn start_clocked(b: Backend) -> (Reg, Arc<OffsetClock>) {
     let dir = tempfile::tempdir().unwrap();
@@ -507,7 +524,11 @@ async fn issuing_checks_the_grammar_and_the_owner_rights() {
         )
         .await;
         assert_eq!(own.status, StatusCode::CREATED, "{}", own.json());
-        assert!(own.json()["expires_at"].is_string());
+        assert_eq!(
+            lifetime_ms(&own.json()),
+            Some(30 * 86_400_000),
+            "expires_in 30d is thirty days"
+        );
         let wider = call(
             &reg,
             Method::POST,
@@ -549,10 +570,26 @@ async fn the_installation_maximum_caps_personal_tokens() {
     let r = admin(&reg, Method::POST, "/api/v1/tokens", body(Some("3d"))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["detail"]["field"], "expires_in");
+    assert_eq!(
+        r.json()["message"],
+        "the request is not valid",
+        "{}",
+        r.json()
+    );
+    assert_eq!(
+        r.json()["detail"]["problem"],
+        "at most auth.tokens.personal_max_ttl (48h)"
+    );
     let r = ok_json(&reg, Method::POST, "/api/v1/tokens", body(None)).await;
-    assert!(r["expires_at"].is_string(), "the maximum applies: {r}");
+    assert_eq!(
+        lifetime_ms(&r),
+        Some(48 * 3_600_000),
+        "the maximum applies: {r}"
+    );
     let r = ok_json(&reg, Method::POST, "/api/v1/tokens", body(Some("2d"))).await;
-    assert!(r["expires_at"].is_string());
+    assert_eq!(lifetime_ms(&r), Some(2 * 86_400_000));
+    let r = ok_json(&reg, Method::POST, "/api/v1/tokens", body(Some("90m"))).await;
+    assert_eq!(lifetime_ms(&r), Some(90 * 60_000));
     reg.stop().await;
 }
 
@@ -805,6 +842,31 @@ async fn crit4_crit5_every_non_public_path_answers_the_same_401() {
                 assert_identical_401(&get(&reg, path, auth).await, &reference, path);
             }
         }
+        // The public /api/v1 reads refuse a refused credential too: it is
+        // never served as anonymous (INV-8).
+        for path in [
+            "/api/v1/meta",
+            "/api/v1/snapshots",
+            "/api/v1/orgs",
+            "/api/v1/orgs/acme",
+            "/api/v1/orgs/acme/repos",
+        ] {
+            assert!(
+                get(&reg, path, Auth::None).await.status.is_success(),
+                "{path}"
+            );
+            for (who, auth) in [
+                ("malformed", Auth::Raw("Bearer not-a-token")),
+                ("expired", Auth::Bearer(&expiring)),
+                ("revoked", Auth::Bearer(&revoked)),
+            ] {
+                assert_identical_401(
+                    &get(&reg, path, auth).await,
+                    &reference,
+                    &format!("{who} GET {path}"),
+                );
+            }
+        }
         // A caller who can read a repository still gets 403
         // artifact.quarantined for a quarantined file (E01 AD-30).
         let id = pd.json()["decision_id"].as_str().unwrap().to_owned();
@@ -832,6 +894,29 @@ async fn crit4_crit5_every_non_public_path_answers_the_same_401() {
         )
         .await;
         assert_identical_401(&q, &reference, "quarantined file, no grant");
+        // An organisation's listing shows a private repository only to
+        // whoever reads it.
+        let names = |auth| {
+            let reg = &reg;
+            async move {
+                let r = get(reg, "/api/v1/orgs/acme/repos", auth).await;
+                assert_eq!(r.status, StatusCode::OK);
+                let mut n: Vec<String> = r.json()["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["name"].as_str().unwrap().to_owned())
+                    .collect();
+                n.sort();
+                n
+            }
+        };
+        assert_eq!(names(Auth::Bearer(&nogrant)).await, ["pub"]);
+        assert_eq!(names(Auth::None).await, ["pub"]);
+        assert_eq!(
+            names(Auth::Bearer(&reader)).await,
+            ["internal", "mirror", "pub", "virt"]
+        );
         // Only a reader of the whole organisation learns a repository is
         // missing.
         assert_eq!(
@@ -938,6 +1023,20 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         assert_eq!(r.json()["code"], "jobs.not_found");
+        // Nor can it post that job's result.
+        let r = call(
+            &reg,
+            Method::POST,
+            &format!("/api/v1/jobs/{job}/result"),
+            Auth::Bearer(&builder),
+            Some(json!({ "fencing": 1, "idempotency_key": "k", "outcome": "failed" })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
+        assert_eq!(r.json()["code"], "jobs.not_found");
+        let still = reg.jobs("scan").await;
+        assert_eq!(still[0]["state"], scan[0]["state"], "the job is untouched");
+        assert_eq!(still[0]["attempts"], scan[0]["attempts"]);
 
         // The stub adapter, as an external worker with the worker token.
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
@@ -1418,4 +1517,408 @@ async fn an_operator_bootstrap_token_keeps_working() {
     let r = get(&reg, "/api/v1/jobs", Auth::Basic("admin", &reg.token)).await;
     assert_eq!(r.status, StatusCode::OK);
     reg.stop().await;
+}
+
+/// A user's own token: it issues tokens only within its own grants and
+/// only for its owner, lists and manages only its owner's tokens, and
+/// `/users/me` shows the grants ∩ the owner's current rights. An upload
+/// needs `publish` as well as `stage` in story 2.1; a name the type
+/// refuses is that refusal, not a rights check.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_issue_list_and_revoke_only_their_own_tokens() {
+    for b in backends() {
+        let reg = common::start(b).await;
+        org(&reg, "acme").await;
+        repo(
+            &reg,
+            "acme",
+            json!({ "name": "internal", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+        )
+        .await;
+        let reference = get(&reg, "/nobody/nothing/simple/", Auth::None).await;
+        let alice = user(&reg, "alice").await;
+        bind(&reg, &alice, "reader", "acme/internal").await;
+        bind(&reg, &alice, "publisher", "acme/internal/acme*").await;
+        let bob = user(&reg, "bob").await;
+        bind(&reg, &bob, "reader", "acme/internal").await;
+        let issue = |owner: &str, g: &[(&str, &str)]| json!({ "kind": "personal", "name": "t", "owner": owner, "grants": grants(g) });
+        let (reader, reader_id) = token(&reg, issue(&alice, &[("read", "acme/internal")])).await;
+        let post = |auth: &str, body: Value| {
+            let reg = &reg;
+            let auth = auth.to_owned();
+            async move {
+                call(
+                    reg,
+                    Method::POST,
+                    "/api/v1/tokens",
+                    Auth::Bearer(&auth),
+                    Some(body),
+                )
+                .await
+            }
+        };
+
+        // Within the issuing token's grants, not only the owner's rights.
+        let r = post(
+            &reader,
+            json!({ "kind": "personal", "name": "wider", "grants": grants(&[("stage", "acme/internal/acme*")]) }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.grant_exceeds_rights");
+        // For someone else only with admin on every granted resource; an
+        // unknown owner is answered the same way (no user oracle).
+        let r = post(&reader, issue(&bob, &[("read", "acme/internal")])).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.grant_exceeds_rights");
+        let r = post(
+            &reader,
+            issue(
+                "0190f5d2-0000-7000-8000-0000000000ff",
+                &[("read", "acme/internal")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.grant_exceeds_rights");
+        let bobs = get(
+            &reg,
+            &format!("/api/v1/tokens?owner={bob}"),
+            Auth::Bearer(&reg.token),
+        )
+        .await;
+        assert_eq!(bobs.json()["items"], json!([]), "bob got no token");
+
+        // A narrower glob, or one package, under the owner's glob.
+        let (full, _) = token(
+            &reg,
+            issue(
+                &alice,
+                &[
+                    ("read", "acme/internal"),
+                    ("stage", "acme/internal/acme*"),
+                    ("publish", "acme/internal/acme*"),
+                ],
+            ),
+        )
+        .await;
+        token(
+            &reg,
+            issue(
+                &alice,
+                &[
+                    ("read", "acme/internal"),
+                    ("stage", "acme/internal/acmeutils"),
+                    ("publish", "acme/internal/acmeutils"),
+                ],
+            ),
+        )
+        .await;
+        let r = post(
+            &full,
+            json!({ "kind": "personal", "name": "narrow", "grants": grants(&[("stage", "acme/internal/acme-x*")]) }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+
+        // Stage without publish is refused (fail closed until story 2.3).
+        let (stager, _) = token(
+            &reg,
+            issue(
+                &alice,
+                &[("read", "acme/internal"), ("stage", "acme/internal/acme*")],
+            ),
+        )
+        .await;
+        let seq = reg.last_seq().await;
+        let up = upload(
+            &reg,
+            "acme",
+            "internal",
+            "acmeutils",
+            "1.0",
+            Auth::Bearer(&stager),
+        )
+        .await;
+        assert_eq!(up.status, StatusCode::FORBIDDEN, "{}", up.json());
+        assert_eq!(up.header("x-openseat-error"), Some("auth.forbidden"));
+        assert_eq!(
+            up.json()["detail"],
+            json!({ "action": "publish", "resource": "acme/internal/acmeutils" })
+        );
+        assert!(
+            reg.events(seq)
+                .await
+                .iter()
+                .all(|e| e["type"] != "artifact.staged"),
+            "nothing was staged"
+        );
+        // A name the type refuses: the type's refusal, whatever the glob.
+        let up = upload(
+            &reg,
+            "acme",
+            "internal",
+            "other!",
+            "1.0",
+            Auth::Bearer(&full),
+        )
+        .await;
+        assert_eq!(
+            up.header("x-openseat-error"),
+            Some("artifact.invalid"),
+            "{}",
+            up.json()
+        );
+
+        // carol sees and manages her own tokens only.
+        let carol = user(&reg, "carol").await;
+        bind(&reg, &carol, "reader", "acme/internal").await;
+        let (theirs, theirs_id) = token(&reg, issue(&carol, &[("read", "acme/internal")])).await;
+        let listed = get(&reg, "/api/v1/tokens", Auth::Bearer(&theirs)).await;
+        assert_eq!(listed.status, StatusCode::OK);
+        let items = listed.json()["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["id"], theirs_id.as_str());
+        assert_eq!(items[0]["owner"], json!({ "kind": "user", "id": carol }));
+        let r = get(
+            &reg,
+            &format!("/api/v1/tokens?owner={alice}"),
+            Auth::Bearer(&theirs),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let mine = get(&reg, "/api/v1/tokens", Auth::Bearer(&reader))
+            .await
+            .json();
+        assert!(
+            mine["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["owner"]["id"] == alice.as_str()),
+            "{mine}"
+        );
+
+        // An owner gets and revokes their own token; nobody else sees it.
+        let (spare, spare_id) = token(&reg, issue(&alice, &[("read", "acme/internal")])).await;
+        let path = format!("/api/v1/tokens/{spare_id}");
+        assert_eq!(
+            get(&reg, &path, Auth::Bearer(&reader)).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get(&reg, &path, Auth::Bearer(&theirs)).await.status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&reg, Method::DELETE, &path, Auth::Bearer(&theirs), None)
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        let seq = reg.last_seq().await;
+        let r = call(&reg, Method::DELETE, &path, Auth::Bearer(&reader), None).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let events = reg.events(seq).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["type"], "token.revoked");
+        assert_eq!(
+            events[0]["principal"],
+            json!({ "kind": "user", "id": alice, "token_id": reader_id })
+        );
+        assert_identical_401(
+            &get(&reg, "/acme/internal/simple/", Auth::Bearer(&spare)).await,
+            &reference,
+            "a token its owner revoked",
+        );
+
+        // /users/me: a token on acme/* whose owner now reads acme/internal
+        // only can read acme/internal.
+        let erin = user(&reg, "erin").await;
+        let wide = bind(&reg, &erin, "reader", "acme/*").await;
+        let (erins, _) = token(&reg, issue(&erin, &[("read", "acme/*")])).await;
+        bind(&reg, &erin, "reader", "acme/internal").await;
+        let r = call(
+            &reg,
+            Method::DELETE,
+            &format!("/api/v1/users/{erin}/roles/{wide}"),
+            Auth::Bearer(&reg.token),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            get(&reg, "/acme/internal/simple/", Auth::Bearer(&erins))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let me = get(&reg, "/api/v1/users/me", Auth::Bearer(&erins))
+            .await
+            .json();
+        assert_eq!(me["rights"], grants(&[("read", "acme/internal")]));
+        reg.stop().await;
+    }
+}
+
+/// The roles delegate their management actions: a package maintainer
+/// yanks, a repository maintainer saves and quarantines; a virtual's
+/// admin adds only members it can read; an unknown decision id is the
+/// identical 401 to anyone who cannot read the installation.
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_delegate_management_and_virtuals_take_only_readable_members() {
+    for b in backends() {
+        let reg = common::start(b).await;
+        org(&reg, "acme").await;
+        for body in [
+            json!({ "name": "internal", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+            json!({ "name": "secret", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+            json!({ "name": "virt", "kind": "virtual", "repo_type": "stub", "visibility": "private",
+                    "config": { "members": ["internal"] } }),
+        ] {
+            repo(&reg, "acme", body).await;
+        }
+        let reference = get(&reg, "/nobody/nothing/simple/", Auth::None).await;
+        let up = upload(
+            &reg,
+            "acme",
+            "internal",
+            "acmeutils",
+            "1.0",
+            Auth::Bearer(&reg.token),
+        )
+        .await;
+        assert_eq!(up.status, StatusCode::CREATED, "{}", up.json());
+        let d = up.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&d, "published").await;
+        let transition = |tok: &str, t: &str| {
+            let (reg, tok, t, d) = (&reg, tok.to_owned(), t.to_owned(), d.clone());
+            async move {
+                let rev = reg.decision(&d).await["revision"].clone();
+                call(
+                    reg,
+                    Method::POST,
+                    &format!("/api/v1/decisions/{d}/transitions"),
+                    Auth::Bearer(&tok),
+                    Some(json!({ "transition": t, "revision": rev })),
+                )
+                .await
+            }
+        };
+
+        let pete = user(&reg, "pete").await;
+        bind(
+            &reg,
+            &pete,
+            "package_maintainer",
+            "acme/internal/acmeutils*",
+        )
+        .await;
+        let (pm, _) = token(
+            &reg,
+            json!({ "kind": "personal", "name": "pm", "owner": pete,
+                    "grants": grants(&[("read", "acme/internal"), ("yank", "acme/internal/acmeutils*")]) }),
+        )
+        .await;
+        let r = transition(&pm, "yank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "yanked");
+        let r = transition(&pm, "unyank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "published");
+        let r = transition(&pm, "quarantine").await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "quarantine needs admin on the repository"
+        );
+
+        let mia = user(&reg, "mia").await;
+        bind(&reg, &mia, "repository_maintainer", "acme/internal").await;
+        let (rm, _) = token(
+            &reg,
+            json!({ "kind": "personal", "name": "rm", "owner": mia,
+                    "grants": grants(&[("read", "acme/internal"), ("admin", "acme/internal")]) }),
+        )
+        .await;
+        let rev = reg
+            .admin_get("/api/v1/orgs/acme/repos/internal")
+            .await
+            .json()["revision"]
+            .clone();
+        let r = call(
+            &reg,
+            Method::PATCH,
+            "/api/v1/orgs/acme/repos/internal",
+            Auth::Bearer(&rm),
+            Some(json!({ "revision": rev, "visibility": "private" })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = transition(&rm, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "quarantined");
+
+        // An unknown decision: 404 only to a reader of the installation.
+        let unknown = "/api/v1/decisions/0190f5d2-0000-7000-8000-0000000000ff";
+        assert_identical_401(
+            &get(&reg, unknown, Auth::Bearer(&pm)).await,
+            &reference,
+            "unknown decision",
+        );
+        assert_eq!(
+            get(&reg, unknown, Auth::Bearer(&reg.token)).await.status,
+            StatusCode::NOT_FOUND
+        );
+
+        // vic administers the virtual, reads nothing else.
+        let vic = user(&reg, "vic").await;
+        bind(&reg, &vic, "repository_maintainer", "acme/virt").await;
+        let (va, _) = token(
+            &reg,
+            json!({ "kind": "personal", "name": "va", "owner": vic,
+                    "grants": grants(&[("read", "acme/virt"), ("admin", "acme/virt")]) }),
+        )
+        .await;
+        let save = |tok: &str, members: Value| {
+            let (reg, tok) = (&reg, tok.to_owned());
+            async move {
+                let rev =
+                    reg.admin_get("/api/v1/orgs/acme/repos/virt").await.json()["revision"].clone();
+                call(
+                    reg,
+                    Method::PATCH,
+                    "/api/v1/orgs/acme/repos/virt",
+                    Auth::Bearer(&tok),
+                    Some(json!({ "revision": rev, "config": { "members": members } })),
+                )
+                .await
+            }
+        };
+        assert_identical_401(
+            &save(&va, json!(["internal", "secret"])).await,
+            &reference,
+            "adding a private member the caller cannot read",
+        );
+        assert_identical_401(
+            &save(&va, json!(["internal", "nope"])).await,
+            &reference,
+            "adding a missing member",
+        );
+        let r = save(&va, json!(["internal"])).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "members already saved stay: {}",
+            r.json()
+        );
+        assert_identical_401(
+            &get(&reg, "/acme/secret/simple/", Auth::Bearer(&va)).await,
+            &reference,
+            "vic cannot read secret",
+        );
+        let r = save(&reg.token, json!(["internal", "secret"])).await;
+        assert_eq!(r.status, StatusCode::OK, "an admin may: {}", r.json());
+        reg.stop().await;
+    }
 }
