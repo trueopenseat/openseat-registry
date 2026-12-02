@@ -8,6 +8,7 @@ pub mod proxy;
 pub mod settings;
 pub mod types;
 pub mod upstream;
+pub mod views;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
@@ -116,6 +117,8 @@ pub struct Repos<S> {
     signer: Option<Signer>,
     /// Wakes this process's job workers after an enqueue.
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
+    /// Virtual and dated documents rendered by this process.
+    view_renders: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
@@ -153,6 +156,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             refreshes: proxy::Refreshes::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
+            view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -622,7 +626,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
-    async fn member_views(&self, repo: &Repository, pkg: &str) -> Result<Vec<MemberFileView>> {
+    pub(crate) async fn member_views(
+        &self,
+        repo: &Repository,
+        pkg: &str,
+    ) -> Result<Vec<MemberFileView>> {
         Ok(self
             .store
             .open_member_files(repo.id, pkg)
@@ -644,7 +652,11 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// rejected or quarantined. An observed file not yet fetched is listed
     /// with the digest its upstream announced (size 0: unknown until
     /// fetched); one without an announced digest is left out until fetched.
-    async fn upstream_views(&self, repo: &Repository, pkg: &str) -> Result<Vec<MemberFileView>> {
+    pub(crate) async fn upstream_views(
+        &self,
+        repo: &Repository,
+        pkg: &str,
+    ) -> Result<Vec<MemberFileView>> {
         let mut out: BTreeMap<(String, String), MemberFileView> = self
             .member_views(repo, pkg)
             .await?

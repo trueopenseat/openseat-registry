@@ -200,6 +200,20 @@ impl RepoSettings {
                 (hold, f.serve_then_scan.unwrap_or(false))
             }
         };
+        if let Some(list) = &raw.allowlist
+            && list.iter().any(|p| p.is_empty())
+        {
+            return Err(invalid("config.allowlist", "non-empty package-name globs"));
+        }
+        if let Some(members) = &raw.members {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(dup) = members.iter().find(|m| !seen.insert(m.as_str())) {
+                return Err(invalid(
+                    "config.members",
+                    &format!("`{dup}` is listed twice"),
+                ));
+            }
+        }
         Ok(RepoSettings {
             upstream_url,
             hold,
@@ -209,6 +223,19 @@ impl RepoSettings {
             allowlist: raw.allowlist,
             members: raw.members,
         })
+    }
+
+    /// Whether the allowlist lets `package` (a normalised name) through:
+    /// any glob matches, or there is no allowlist (AD-45).
+    pub fn allows(&self, package: &str) -> bool {
+        self.allowlist
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|p| glob_match(p, package)))
+    }
+
+    /// The members a virtual lists, in order.
+    pub fn member_names(&self) -> &[String] {
+        self.members.as_deref().unwrap_or(&[])
     }
 
     /// The hold a first fetch gets: the repository's, else its type's.
@@ -239,13 +266,76 @@ impl RepoSettings {
         if self.allow_unscanned {
             v["allow_unscanned"] = json!(true);
         }
+        if kind == RepoKind::Virtual {
+            v["members"] = json!(self.member_names());
+        }
         v
     }
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any run of
+/// characters (none included) and `?` exactly one.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowlists_match_globs_on_names() {
+        for (p, n, ok) in [
+            ("*", "anything", true),
+            ("*", "", true),
+            ("pkg", "pkg", true),
+            ("pkg", "pkg2", false),
+            ("pkg*", "pkg", true),
+            ("pkg*", "pkg-extra", true),
+            ("*-internal", "acme-internal", true),
+            ("*-internal", "acme-internal-x", false),
+            ("p?g", "pkg", true),
+            ("p?g", "pg", false),
+            ("a*b*c", "axxbyyc", true),
+            ("a*b*c", "axxbyy", false),
+            ("**", "x", true),
+        ] {
+            assert_eq!(glob_match(p, n), ok, "{p} vs {n}");
+        }
+        let s =
+            RepoSettings::parse(RepoKind::Virtual, &json!({ "allowlist": ["a*", "b"] })).unwrap();
+        assert!(s.allows("abc") && s.allows("b") && !s.allows("blocked"));
+        assert!(RepoSettings::default().allows("blocked"), "absent = all");
+        assert!(
+            !RepoSettings::parse(RepoKind::Hosted, &json!({ "allowlist": [] }))
+                .unwrap()
+                .allows("x")
+        );
+        let e = RepoSettings::parse(RepoKind::Virtual, &json!({ "members": ["a", "b", "a"] }))
+            .unwrap_err();
+        assert_eq!(e.detail.unwrap()["field"], "config.members");
+        let e = RepoSettings::parse(RepoKind::Hosted, &json!({ "allowlist": [""] })).unwrap_err();
+        assert_eq!(e.detail.unwrap()["field"], "config.allowlist");
+    }
 
     fn field(kind: RepoKind, config: Value) -> (RegistryCode, String) {
         let e = RepoSettings::parse(kind, &config).unwrap_err();

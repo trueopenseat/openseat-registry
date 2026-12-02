@@ -271,8 +271,17 @@ pub async fn start(config: Config) -> Result<Running, Error> {
 /// Starts the registry with these repository types instead of the
 /// binary's own (tests prove per-type behaviour with test-fixture types).
 pub async fn start_with_types(config: Config, types: TypeRegistry) -> Result<Running, Error> {
+    start_with_clock(config, types, Arc::new(SystemClock)).await
+}
+
+/// As [`start_with_types`], with `clock` as the source of "now" (tests
+/// move time across midnight with it).
+pub async fn start_with_clock(
+    config: Config,
+    types: TypeRegistry,
+    clock: SharedClock,
+) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
-    let clock: SharedClock = Arc::new(SystemClock);
     let fresh = !config.data.dir.exists();
     std::fs::create_dir_all(&config.data.dir).map_err(|e| {
         Error::new(

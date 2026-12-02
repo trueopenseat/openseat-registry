@@ -696,10 +696,18 @@ async fn proxy_configuration_and_upstream_failures() {
                 json!({ "name": "virt", "kind": "virtual", "repo_type": "stub" }),
             )
             .await;
+        assert_eq!(r.status, StatusCode::CREATED, "virtuals since story 1.3");
+        let r = reg
+            .put(
+                "/default/virt/upload/x/1.0/x-1.0.tar.gz",
+                registry_testkit::stub_archive("x", "1.0", None, None),
+                &[],
+            )
+            .await;
         assert_eq!(
             r.json()["code"],
             "repo.kind_mismatch",
-            "virtuals: story 1.3"
+            "no uploads to a virtual"
         );
         reg.proxy("px", &up.url, json!({ "first_fetch": { "hold": "5s" } }))
             .await;

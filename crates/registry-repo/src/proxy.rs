@@ -277,7 +277,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// upstream or last asked more than `metadata_ttl` ago (found or not);
     /// `true` with them when they were refreshed. A failed refresh falls
     /// back to what is known.
-    async fn observed(
+    pub(crate) async fn observed(
         &self,
         repo: &Repository,
         package: &str,

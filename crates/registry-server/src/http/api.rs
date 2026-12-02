@@ -14,7 +14,7 @@ use registry_repo::proxy::{SeedPackage, SeedStatus};
 use registry_repo::settings::RepoSettings;
 use registry_store::{
     Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox,
-    Repository, RepositoryRepo, StoreError, StoreMeta, UpstreamRepo,
+    Repository, RepositoryRepo, SnapshotRepo, StoreError, StoreMeta, UpstreamRepo, VirtualRepo,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{DecisionId, JobId, OrgId, RepoId, RowId};
@@ -42,6 +42,7 @@ pub fn router() -> Router<State> {
         .route("/decisions/{id}", get(get_decision))
         .route("/decisions/{id}/transitions", post(transition))
         .route("/events", get(list_events))
+        .route("/snapshots", get(list_snapshots))
         .route("/orgs/{org}/repos/{repo}/seeds", post(seed))
         // The story 1.2 path of `seedRepo`, kept for clients of it.
         .route("/orgs/{org}/repos/{repo}/seed", post(seed))
@@ -451,7 +452,8 @@ fn check_repo_config(
         let covered = media_types
             .iter()
             .any(|m| !state.lifecycle().required_for(m).is_empty());
-        if !covered && !settings.allow_unscanned {
+        // A virtual holds nothing of its own to scan: its members do.
+        if kind != RepoKind::Virtual && !covered && !settings.allow_unscanned {
             return Err(Error::new(
                 RegistryCode::RepoNoRequiredScanner,
                 "no enabled required scanner covers this repository type; set allow_unscanned = true to publish unscanned (fail-open)",
@@ -460,6 +462,68 @@ fn check_repo_config(
         }
     }
     Ok(settings)
+}
+
+/// The members a virtual's settings list, as repository ids, checked at
+/// save (AD-12, AD-45): each exists in the organisation, is hosted or
+/// proxy, has the virtual's repository type, and is not private when the
+/// virtual is public. The first offending member is named.
+async fn virtual_members(
+    state: &State,
+    org: &Organisation,
+    repo_type: &str,
+    visibility: Visibility,
+    settings: &RepoSettings,
+) -> Result<Vec<RepoId>, Error> {
+    let mut ids = Vec::new();
+    for name in settings.member_names() {
+        let refuse = |code, message: &str| {
+            Error::new(code, message.to_owned()).with_detail(json!({ "member": name }))
+        };
+        let Some(m) = state.store.repository_by_name(org.id, name).await? else {
+            return Err(refuse(
+                RegistryCode::RepoMemberNotFound,
+                "a member does not exist in the organisation",
+            ));
+        };
+        if m.kind == RepoKind::Virtual {
+            return Err(refuse(
+                RegistryCode::RepoNestedVirtual,
+                "a member of a virtual repository cannot be virtual",
+            ));
+        }
+        if m.repo_type != repo_type {
+            return Err(refuse(
+                RegistryCode::RepoMemberTypeMismatch,
+                "a member has a different repository type",
+            ));
+        }
+        if visibility == Visibility::Public && m.visibility == Visibility::Private {
+            return Err(refuse(
+                RegistryCode::RepoPrivateMemberInPublicVirtual,
+                "a public virtual repository cannot list a private member",
+            ));
+        }
+        ids.push(m.id);
+    }
+    Ok(ids)
+}
+
+/// A repository turning private while a public virtual lists it is
+/// refused, as the virtual's own save would be (AD-12).
+async fn refuse_private_member(state: &State, r: &Repository) -> Result<(), Error> {
+    for v in state.store.virtuals_with_member(r.id).await? {
+        if let Some(v) = state.store.repository(v).await?
+            && v.visibility == Visibility::Public
+        {
+            return Err(Error::new(
+                RegistryCode::RepoPrivateMemberInPublicVirtual,
+                "a public virtual repository lists this repository",
+            )
+            .with_detail(json!({ "member": r.name, "virtual": v.name })));
+        }
+    }
+    Ok(())
 }
 
 async fn create_repo(
@@ -483,19 +547,15 @@ async fn create_repo(
         .with_detail(json!({ "repo_type": req.repo_type }))
         .into());
     }
-    if req.kind == RepoKind::Virtual {
-        // Virtual repositories arrive with story 1.3.
-        return Err(Error::new(
-            RegistryCode::RepoKindMismatch,
-            "this release creates hosted and proxy repositories only",
-        )
-        .with_detail(json!({ "kind": req.kind.as_str() }))
-        .into());
-    }
     let config = req.config.unwrap_or_else(|| json!({}));
     let settings = check_repo_config(&state, req.kind, &req.repo_type, &config)?;
-    let now = state.clock.now();
     let visibility = req.visibility.unwrap_or(Visibility::Public);
+    let members = if req.kind == RepoKind::Virtual {
+        Some(virtual_members(&state, &o, &req.repo_type, visibility, &settings).await?)
+    } else {
+        None
+    };
+    let now = state.clock.now();
     let r = Repository {
         id: RepoId::new(),
         created_at: now,
@@ -530,9 +590,17 @@ async fn create_repo(
         )
         .repo(o.id, r.id),
     );
-    // The root index answers from the start: rendered with no packages.
-    ob.job(registry_store::kinds::render_job(r.id, None));
-    match state.store.insert_repository(&r, ob, now).await {
+    let inserted = match &members {
+        // A virtual renders its documents on demand from its members.
+        Some(ids) => state.store.insert_virtual(&r, ids, ob, now).await,
+        None => {
+            // The root index answers from the start: rendered with no
+            // packages.
+            ob.job(registry_store::kinds::render_job(r.id, None));
+            state.store.insert_repository(&r, ob, now).await
+        }
+    };
+    match inserted {
         Ok(_) => {
             state.jobs.notify_enqueued();
             Ok(json_response(
@@ -590,6 +658,15 @@ async fn update_repo(
         check_repo_config(&state, r.kind, &r.repo_type, &c)?;
         next.config = c;
     }
+    let members = if r.kind == RepoKind::Virtual {
+        let settings = RepoSettings::parse(next.kind, &next.config)?;
+        Some(virtual_members(&state, &o, &r.repo_type, next.visibility, &settings).await?)
+    } else {
+        if next.visibility == Visibility::Private && r.visibility != Visibility::Private {
+            refuse_private_member(&state, &r).await?;
+        }
+        None
+    };
     let fail_open = RepoSettings::parse(next.kind, &next.config)
         .map(|s| s.fail_open())
         .unwrap_or(false);
@@ -609,14 +686,24 @@ async fn update_repo(
         )
         .repo(o.id, r.id),
     );
-    let stored = state
-        .store
-        .update_repository(&next, ob, state.clock.now())
-        .await
-        .map_err(|e| match e {
-            StoreError::Conflict => revision_conflict(r.revision),
-            e => e.into(),
-        })?;
+    let saved = match &members {
+        Some(ids) => {
+            state
+                .store
+                .update_virtual(&next, ids, ob, state.clock.now())
+                .await
+        }
+        None => {
+            state
+                .store
+                .update_repository(&next, ob, state.clock.now())
+                .await
+        }
+    };
+    let stored = saved.map_err(|e| match e {
+        StoreError::Conflict => revision_conflict(r.revision),
+        e => e.into(),
+    })?;
     let upstream = |x: &Repository| {
         RepoSettings::parse(x.kind, &x.config)
             .ok()
@@ -650,10 +737,18 @@ async fn list_packages(
     let (_, r) = find_repo(&state, &p, &org, &repo).await?;
     let lim = limit(&q, 100, 500)?;
     let after = decode_cursor(&q)?;
-    let mut rows = state
-        .store
-        .open_packages(r.id, after.as_deref(), lim + 1)
-        .await?;
+    let mut rows = if r.kind == RepoKind::Virtual {
+        // A virtual resolves its members (first member holding a name).
+        let mut all = state.repos.virtual_packages(&r).await?;
+        all.retain(|(n, _)| after.as_deref().is_none_or(|a| n.as_str() > a));
+        all.truncate(usize::try_from(lim + 1).unwrap_or(usize::MAX));
+        all
+    } else {
+        state
+            .store
+            .open_packages(r.id, after.as_deref(), lim + 1)
+            .await?
+    };
     let more = rows.len() > usize::try_from(lim).unwrap_or(0);
     rows.truncate(usize::try_from(lim).unwrap_or(0));
     let last = rows.last().map(|(n, _)| n.clone());
@@ -873,6 +968,30 @@ async fn list_jobs(
         })
         .collect();
     Ok(json_response(StatusCode::OK, page(items, more, last)))
+}
+
+/// Closed UTC days (api-v1 `listSnapshotDays`), oldest first.
+async fn list_snapshots(
+    St(state): St<State>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let date = |key: &str| -> Result<Option<&str>, Error> {
+        match q.get(key).map(String::as_str) {
+            None => Ok(None),
+            Some(d) if registry_types::time::parse_utc_date(d).is_some() => Ok(Some(d)),
+            Some(_) => Err(invalid(key, "a date YYYY-MM-DD")),
+        }
+    };
+    let (from, to) = (date("from")?, date("to")?);
+    let lim = limit(&q, 1000, 1000)?;
+    let items: Vec<Value> = state
+        .store
+        .list_snapshot_days(from, to, lim)
+        .await?
+        .into_iter()
+        .map(|d| json!({ "date": d.date, "last_seq": d.last_seq, "closed_at": rfc3339(d.closed_at) }))
+        .collect();
+    Ok(json_response(StatusCode::OK, json!({ "items": items })))
 }
 
 async fn meta(St(state): St<State>) -> ApiResult {

@@ -1,0 +1,580 @@
+//! Virtual and dated views (spine AD-12, AD-17; arch-epic AD-37, AD-39,
+//! AD-45): the documents a virtual repository or a closed day shows,
+//! rendered on demand through the repository type into `view_cache`, and
+//! downloads through them, which always end at a member's live gate.
+//!
+//! A member *holds* a package when its own allowlist lets the name through
+//! and it has an open membership of it (live) or one open at the day's
+//! `last_seq` (dated); a live proxy also holds what its upstream lists. The
+//! virtual's allowlist is applied first, so the effective allowlist is the
+//! virtual's intersected with the resolving member's. The first member
+//! holding a name wins it; nothing is merged across members.
+
+use crate::settings::{IndexMode, RepoSettings};
+use crate::types::{Matched, MemberFileView, RenderCtx, RepoType};
+use crate::{DEFAULT_VARIANT, IndexResponse, Repos, Served, etag, if_none_match_hits};
+use bytes::Bytes;
+use registry_blob::{ByteRange, ReadGrant};
+use registry_lifecycle::snapshot;
+use registry_store::{Blob, Repository, SnapshotDay, Store, StoreError, ViewDoc};
+use registry_types::id::RowId;
+use registry_types::{Error, RegistryCode, RepoKind, Result};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+/// Which state of a repository a request reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum View {
+    /// Now: `/{org}/{repo}/…`.
+    Live,
+    /// A closed day: `/{org}/{repo}@{date}/…` (read-only).
+    Dated(SnapshotDay),
+}
+
+fn no_doc() -> Error {
+    Error::new(RegistryCode::RequestNotFound, "no such index document")
+}
+
+fn no_file() -> Error {
+    Error::new(
+        RegistryCode::ArtifactNotFound,
+        "no such file in this repository",
+    )
+}
+
+/// A member of a virtual repository, with its settings.
+struct Member {
+    repo: Repository,
+    settings: RepoSettings,
+}
+
+/// What one document of a view is rendered from.
+enum Input {
+    Package(String, Vec<MemberFileView>),
+    Root(Vec<String>),
+}
+
+impl Input {
+    /// A stable text of everything the render reads, for live view keys.
+    fn fingerprint(&self, ctx: &RenderCtx) -> String {
+        let v = match self {
+            Input::Package(p, files) => json!({
+                "package": p,
+                "files": files.iter().map(|f| json!([f.version, f.filename, f.digest.to_string(), f.size, f.yanked, f.facts])).collect::<Vec<Value>>(),
+            }),
+            Input::Root(names) => json!({ "root": names }),
+        };
+        let text = json!([ctx.base_path, ctx.public_url, v]).to_string();
+        registry_blob::digest_of(text.as_bytes()).hex()
+    }
+}
+
+impl<S: Store + Send + Sync> Repos<S> {
+    /// The closed day a dated request for `repo` reads (AD-39 order:
+    /// invalid date, today or later, before observation, not closed). Never
+    /// contacts an upstream (OQ-5).
+    pub async fn dated_day(&self, repo: &Repository, date: &str) -> Result<SnapshotDay> {
+        snapshot::dated_day(&self.store, repo, date, self.clock.now()).await
+    }
+
+    /// How many virtual or dated documents this process has rendered (a
+    /// repeat request served from `view_cache` renders none).
+    pub fn view_renders(&self) -> u64 {
+        self.view_renders.load(Ordering::Relaxed)
+    }
+
+    /// Serves an index document of a view. Live hosted and proxy
+    /// repositories keep their pre-rendered documents ([`Self::serve_index`]).
+    pub async fn serve_view_index(
+        &self,
+        repo: &Repository,
+        view: &View,
+        m: &Matched,
+        if_none_match: Option<&str>,
+    ) -> Result<IndexResponse> {
+        if *view == View::Live && repo.kind != RepoKind::Virtual {
+            let key = self.index_doc_key(repo, m)?;
+            return self.serve_index(repo, &key, if_none_match).await;
+        }
+        let started = Instant::now();
+        let out = self.view_index(repo, view, m, if_none_match).await;
+        let status = match &out {
+            Ok(IndexResponse::NotModified { .. }) => 304,
+            Ok(IndexResponse::Body { .. }) => 200,
+            Err(e) => e.status(),
+        };
+        self.metrics
+            .index_served(started.elapsed(), &repo.repo_type, status);
+        out
+    }
+
+    async fn view_index(
+        &self,
+        repo: &Repository,
+        view: &View,
+        m: &Matched,
+        if_none_match: Option<&str>,
+    ) -> Result<IndexResponse> {
+        let t = self.repo_type(repo)?.clone();
+        let doc_key = self.index_doc_key(repo, m)?;
+        let package = match m.params.get("package") {
+            Some(raw) => Some(t.normalise_name(raw).map_err(|_| no_doc())?),
+            None => None,
+        };
+        let org = self
+            .store
+            .org(repo.org_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let ctx = RenderCtx {
+            base_path: match view {
+                View::Live => format!("/{}/{}", org.name, repo.name),
+                View::Dated(d) => format!("/{}/{}@{}", org.name, repo.name, d.date),
+            },
+            public_url: self.public_url.clone(),
+        };
+        // A dated view never changes once its day is closed (memberships
+        // only gain a close), so its key is known before any read; a
+        // virtual's also names its members' configuration.
+        let fixed_key = match (view, repo.kind) {
+            (View::Live, _) => None,
+            (View::Dated(d), RepoKind::Virtual) => Some(format!(
+                "d:{}:{}",
+                d.date,
+                self.members_fingerprint(repo).await?
+            )),
+            (View::Dated(d), _) => Some(format!("d:{}", d.date)),
+        };
+        if let Some(key) = &fixed_key
+            && let Some(hit) = self
+                .store
+                .view_doc(repo.id, key, &doc_key, DEFAULT_VARIANT)
+                .await?
+        {
+            return self.serve_view_doc(&hit, if_none_match).await;
+        }
+        let input = match (view, &package) {
+            (View::Live, Some(p)) => {
+                let (files, winner) = self.virtual_live_files(repo, p).await?;
+                if let Some(w) = winner.filter(|w| w.kind == RepoKind::Proxy) {
+                    // As on the proxy's own path: asking for a package's
+                    // index pre-scans its newest version (AD-38).
+                    let repos = self.clone();
+                    let p = p.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = repos.prescan(&w, &p).await {
+                            tracing::warn!(repo = %w.id, package = p, error = %e, "pre-scan failed");
+                        }
+                    });
+                }
+                Input::Package(p.clone(), files)
+            }
+            (View::Live, None) => Input::Root(self.virtual_live_names(repo).await?),
+            (View::Dated(d), Some(p)) => {
+                Input::Package(p.clone(), self.dated_files(repo, p, d.last_seq).await?)
+            }
+            (View::Dated(d), None) => Input::Root(self.dated_names(repo, d.last_seq).await?),
+        };
+        if let Input::Package(_, files) = &input
+            && files.is_empty()
+        {
+            return Err(no_doc());
+        }
+        let key = match fixed_key {
+            Some(k) => k,
+            None => {
+                let key = format!("v:{}", input.fingerprint(&ctx));
+                if let Some(hit) = self
+                    .store
+                    .view_doc(repo.id, &key, &doc_key, DEFAULT_VARIANT)
+                    .await?
+                {
+                    return self.serve_view_doc(&hit, if_none_match).await;
+                }
+                key
+            }
+        };
+        let doc = self
+            .render_view(repo, &t, &ctx, &key, &doc_key, input)
+            .await?;
+        self.serve_view_doc(&doc, if_none_match).await
+    }
+
+    /// Renders a view's documents through the type, stores them under
+    /// `key`, and returns the one asked for.
+    async fn render_view(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        ctx: &RenderCtx,
+        key: &str,
+        doc_key: &str,
+        input: Input,
+    ) -> Result<ViewDoc> {
+        let docs = match &input {
+            Input::Package(p, files) => t.render_package(ctx, p, files),
+            Input::Root(names) => t.render_root(ctx, names),
+        }
+        .map_err(crate::types::TypeError::into_error)?;
+        self.view_renders.fetch_add(1, Ordering::Relaxed);
+        let mut wanted = None;
+        for doc in docs {
+            let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
+            let now = self.clock.now();
+            let row = ViewDoc {
+                id: RowId::new(),
+                repo_id: repo.id,
+                view_key: key.to_owned(),
+                doc_key: doc.key,
+                variant: doc.variant,
+                digest: blob.digest(),
+                media_type: doc.media_type,
+                created_at: now,
+                last_used_at: now,
+            };
+            self.store
+                .put_view_doc(
+                    &row,
+                    &Blob {
+                        digest: blob.digest(),
+                        size: i64::try_from(blob.size()).unwrap_or(i64::MAX),
+                        created_at: now,
+                    },
+                )
+                .await?;
+            if row.doc_key == doc_key && row.variant == DEFAULT_VARIANT {
+                // What is stored wins over this render (a concurrent one
+                // may have stored the key first).
+                wanted = self
+                    .store
+                    .view_doc(repo.id, key, doc_key, DEFAULT_VARIANT)
+                    .await?;
+            }
+        }
+        wanted.ok_or_else(no_doc)
+    }
+
+    async fn serve_view_doc(
+        &self,
+        doc: &ViewDoc,
+        if_none_match: Option<&str>,
+    ) -> Result<IndexResponse> {
+        let tag = etag(&doc.digest);
+        if if_none_match.is_some_and(|h| if_none_match_hits(h, &tag)) {
+            return Ok(IndexResponse::NotModified { etag: tag });
+        }
+        let body = self
+            .blobs
+            .open(&ReadGrant::index_doc(doc.digest), None)
+            .await?;
+        Ok(IndexResponse::Body {
+            etag: tag,
+            media_type: doc.media_type.clone(),
+            body,
+        })
+    }
+
+    /// Downloads a file through a view: a dated path reads the membership
+    /// open at the day's `last_seq`, a virtual path resolves the member
+    /// first; both end at the member's live gate (AD-30).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_view(
+        &self,
+        repo: &Repository,
+        view: &View,
+        package: &str,
+        version: &str,
+        filename: &str,
+        range: Option<ByteRange>,
+        head: bool,
+    ) -> Result<Served> {
+        if *view == View::Live && repo.kind != RepoKind::Virtual {
+            return self
+                .download(repo, package, version, filename, range, head)
+                .await;
+        }
+        let t = self.repo_type(repo)?.clone();
+        let package = t.normalise_name(package).map_err(|_| no_file())?;
+        let file = (package.as_str(), version, filename);
+        match (view, repo.kind) {
+            (View::Dated(d), RepoKind::Virtual) => {
+                let v = RepoSettings::parse(repo.kind, &repo.config)?;
+                if v.allows(&package) {
+                    for m in self.members(repo).await? {
+                        if m.settings.allows(&package)
+                            && !self
+                                .store
+                                .member_files_at(m.repo.id, &package, d.last_seq)
+                                .await?
+                                .is_empty()
+                        {
+                            return self
+                                .lifecycle
+                                .resolve_download_at(&m.repo, file, d.last_seq, range)
+                                .await
+                                .map(|dl| Served::Blob(Box::new(dl)));
+                        }
+                    }
+                }
+                Err(no_file())
+            }
+            (View::Dated(d), _) => self
+                .lifecycle
+                .resolve_download_at(repo, file, d.last_seq, range)
+                .await
+                .map(|dl| Served::Blob(Box::new(dl))),
+            (View::Live, _) => {
+                let v = RepoSettings::parse(repo.kind, &repo.config)?;
+                if !v.allows(&package) {
+                    return Err(no_file());
+                }
+                let members = self.members(repo).await?;
+                let mut failed = None;
+                for m in &members {
+                    match self.live_holds(m, &package).await {
+                        Ok(true) => {
+                            return self
+                                .download(&m.repo, &package, version, filename, range, head)
+                                .await;
+                        }
+                        Ok(false) => {}
+                        Err(e) => failed = failed.or(Some(e)),
+                    }
+                }
+                // No member holds the name any more: a file quarantined
+                // since (its membership closed) is still refused by name
+                // (INV-5), not reported missing.
+                for m in members.iter().filter(|m| m.settings.allows(&package)) {
+                    if let Some(e) = self
+                        .lifecycle
+                        .quarantined_file(&m.repo, &package, version, filename)
+                        .await?
+                    {
+                        return Err(e);
+                    }
+                }
+                Err(failed.unwrap_or_else(no_file))
+            }
+        }
+    }
+
+    /// The packages a virtual lists now, with the file count of the
+    /// member each resolves to (api-v1 `listPackages`).
+    pub async fn virtual_packages(&self, repo: &Repository) -> Result<Vec<(String, i64)>> {
+        let v = RepoSettings::parse(repo.kind, &repo.config)?;
+        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        for m in self.members(repo).await? {
+            for (name, files) in self.member_live_names(&m).await? {
+                if v.allows(&name) {
+                    out.entry(name).or_insert(files);
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// The members of a virtual, in order. A member that no longer exists
+    /// or does not parse is skipped.
+    async fn members(&self, repo: &Repository) -> Result<Vec<Member>> {
+        let mut out = Vec::new();
+        for id in self.store.virtual_members(repo.id).await? {
+            let Some(r) = self.store.repository(id).await? else {
+                continue;
+            };
+            let Ok(settings) = RepoSettings::parse(r.kind, &r.config) else {
+                continue;
+            };
+            out.push(Member { repo: r, settings });
+        }
+        Ok(out)
+    }
+
+    /// What a virtual's dated documents depend on besides the day: its own
+    /// revision and its members' ids and revisions, hashed.
+    async fn members_fingerprint(&self, repo: &Repository) -> Result<String> {
+        let mut parts = vec![json!(repo.revision)];
+        for m in self.members(repo).await? {
+            parts.push(json!([m.repo.id.to_string(), m.repo.revision]));
+        }
+        let text = Value::Array(parts).to_string();
+        Ok(registry_blob::digest_of(text.as_bytes()).hex()[..16].to_owned())
+    }
+
+    /// Whether a member holds `package` now; a proxy reads its upstream
+    /// first when its observation of the package is stale (AD-38 TTL).
+    async fn live_holds(&self, m: &Member, package: &str) -> Result<bool> {
+        if !m.settings.allows(package) {
+            return Ok(false);
+        }
+        if !self
+            .store
+            .open_member_files(m.repo.id, package)
+            .await?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        if m.repo.kind == RepoKind::Proxy {
+            let (files, _) = self.observed(&m.repo, package).await?;
+            return Ok(!files.is_empty());
+        }
+        Ok(false)
+    }
+
+    /// A live virtual package: the winning member's files as its own
+    /// document would list them, and the winner.
+    async fn virtual_live_files(
+        &self,
+        repo: &Repository,
+        package: &str,
+    ) -> Result<(Vec<MemberFileView>, Option<Repository>)> {
+        let v = RepoSettings::parse(repo.kind, &repo.config)?;
+        if !v.allows(package) {
+            return Ok((Vec::new(), None));
+        }
+        let mut failed = None;
+        for m in self.members(repo).await? {
+            match self.live_holds(&m, package).await {
+                Ok(true) => {
+                    let files = if m.repo.kind == RepoKind::Proxy
+                        && m.settings.index_mode == IndexMode::Upstream
+                    {
+                        self.upstream_views(&m.repo, package).await?
+                    } else {
+                        self.member_views(&m.repo, package).await?
+                    };
+                    return Ok((files, Some(m.repo)));
+                }
+                Ok(false) => {}
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok((Vec::new(), None)),
+        }
+    }
+
+    /// A member's packages now, as its own root lists them, with open file
+    /// counts, filtered by its allowlist.
+    async fn member_live_names(&self, m: &Member) -> Result<Vec<(String, i64)>> {
+        let mut names: BTreeMap<String, i64> = BTreeMap::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .open_packages(m.repo.id, after.as_deref(), 1000)
+                .await?;
+            let Some(last) = page.last().map(|(n, _)| n.clone()) else {
+                break;
+            };
+            names.extend(page);
+            after = Some(last);
+        }
+        if m.repo.kind == RepoKind::Proxy && m.settings.index_mode == IndexMode::Upstream {
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .store
+                    .upstream_packages(m.repo.id, after.as_deref(), 1000)
+                    .await?;
+                let Some(last) = page.last().cloned() else {
+                    break;
+                };
+                for n in page {
+                    names.entry(n).or_insert(0);
+                }
+                after = Some(last);
+            }
+        }
+        names.retain(|n, _| m.settings.allows(n));
+        Ok(names.into_iter().collect())
+    }
+
+    async fn virtual_live_names(&self, repo: &Repository) -> Result<Vec<String>> {
+        Ok(self
+            .virtual_packages(repo)
+            .await?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect())
+    }
+
+    /// The files of a package at `seq`: a hosted or proxy repository's own
+    /// memberships, or for a virtual the first member holding it then.
+    async fn dated_files(
+        &self,
+        repo: &Repository,
+        package: &str,
+        seq: i64,
+    ) -> Result<Vec<MemberFileView>> {
+        let views = |files: Vec<registry_store::MemberFile>| -> Vec<MemberFileView> {
+            files
+                .into_iter()
+                .map(|f| MemberFileView {
+                    version: f.membership.version,
+                    filename: f.membership.filename,
+                    digest: f.digest,
+                    size: f.size,
+                    yanked: f.membership.yanked,
+                    facts: f.facts,
+                })
+                .collect()
+        };
+        if repo.kind != RepoKind::Virtual {
+            return Ok(views(
+                self.store.member_files_at(repo.id, package, seq).await?,
+            ));
+        }
+        let v = RepoSettings::parse(repo.kind, &repo.config)?;
+        if !v.allows(package) {
+            return Ok(Vec::new());
+        }
+        for m in self.members(repo).await? {
+            if !m.settings.allows(package) {
+                continue;
+            }
+            let files = self.store.member_files_at(m.repo.id, package, seq).await?;
+            if !files.is_empty() {
+                return Ok(views(files));
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// The packages of a view at `seq`.
+    async fn dated_names(&self, repo: &Repository, seq: i64) -> Result<Vec<String>> {
+        let names_of = |id| async move {
+            let mut out = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .store
+                    .packages_at(id, seq, after.as_deref(), 1000)
+                    .await?;
+                let Some(last) = page.last().map(|(n, _)| n.clone()) else {
+                    break;
+                };
+                out.extend(page.into_iter().map(|(n, _)| n));
+                after = Some(last);
+            }
+            Ok::<_, Error>(out)
+        };
+        if repo.kind != RepoKind::Virtual {
+            return names_of(repo.id).await;
+        }
+        let v = RepoSettings::parse(repo.kind, &repo.config)?;
+        let mut names = std::collections::BTreeSet::new();
+        for m in self.members(repo).await? {
+            for n in names_of(m.repo.id).await? {
+                if m.settings.allows(&n) && v.allows(&n) {
+                    names.insert(n);
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+}
