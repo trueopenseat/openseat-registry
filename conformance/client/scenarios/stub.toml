@@ -22,7 +22,11 @@
 # crosses midnight, `after` files are published and `quarantine` files are
 # quarantined through the lifecycle service, the scheduler closes the day,
 # and the client reads `/{org}/{repo}@{day}/...`. `view` is hosted, virtual
-# (over the hosted repository) or proxy. `expect` is one of:
+# (over the hosted repository) or proxy. The type-specific steps (fixture
+# files, index and file paths, what a document lists, what an upstream
+# serves, the error shape) come from the type's snapshot conformance
+# adapter in registry-testkit (`registry_testkit::snapshot_adapter`), which
+# each type supplies with itself. `expect` is one of:
 #   dated_index_is_history         - the dated index lists exactly the
 #                                    day's files; a repeat is the same
 #                                    cached doc (ETag, 304)

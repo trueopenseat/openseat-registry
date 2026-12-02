@@ -7,7 +7,9 @@
 //! is written to `<CARGO_TARGET_TMPDIR>/conformance/client-report.json`.
 //!
 //! The harness is data-driven: ecosystem epics add scenario files (and pin
-//! their clients there) without changing this file. E01's only driver is a
+//! their clients there) without changing this file. The dated-snapshot
+//! scenarios reach the type only through its snapshot conformance adapter
+//! (`registry_testkit::snapshot_adapter`, story 1.3 review F7). E01's only driver is a
 //! scripted HTTP client; a file naming a type or driver this binary lacks
 //! is reported as skipped.
 
@@ -16,10 +18,13 @@
 mod common;
 
 use common::upstream::StubUpstream;
+use registry_testkit::SnapshotAdapter;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -375,39 +380,133 @@ async fn scripted_get(
     }
 }
 
-fn listed(body: &[u8], key: &str, field: Option<&str>) -> Vec<String> {
-    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    v[key]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| match field {
-                    Some(f) => x[f].as_str().unwrap_or_default().to_owned(),
-                    None => x.as_str().unwrap_or_default().to_owned(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// A static upstream for a proxy of any type: serves what the type's
+/// adapter says an upstream holding the scenario's files serves, and
+/// counts document and file requests.
+struct StaticUpstream {
+    url: String,
+    docs: Arc<AtomicUsize>,
+    files: Arc<AtomicUsize>,
+    stop: Arc<tokio::sync::Notify>,
 }
 
-/// Runs one snapshot scenario with one client on a registry of its own,
-/// whose clock starts on the scenario day at 22:00 UTC and crosses
-/// midnight; returns its record and whether it met `expect`.
-async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> (Value, bool) {
+impl StaticUpstream {
+    async fn start(items: Vec<registry_testkit::UpstreamItem>) -> StaticUpstream {
+        use axum::extract::State;
+        use axum::http::Uri;
+        use axum::response::IntoResponse;
+        type Items = Arc<(
+            Vec<registry_testkit::UpstreamItem>,
+            Arc<AtomicUsize>,
+            Arc<AtomicUsize>,
+        )>;
+        async fn serve(State(s): State<Items>, uri: Uri) -> axum::response::Response {
+            let path = uri.path().trim_start_matches('/');
+            match s.0.iter().find(|i| i.path == path) {
+                Some(i) => {
+                    let hits = if i.is_doc { &s.1 } else { &s.2 };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, i.content_type.clone())],
+                        i.body.clone(),
+                    )
+                        .into_response()
+                }
+                None => (axum::http::StatusCode::NOT_FOUND, "not here").into_response(),
+            }
+        }
+        let (docs, files) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let state: Items = Arc::new((items, docs.clone(), files.clone()));
+        let app = axum::Router::new().fallback(serve).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let s = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { s.notified().await })
+                .await;
+        });
+        StaticUpstream {
+            url,
+            docs,
+            files,
+            stop,
+        }
+    }
+
+    fn hits(&self) -> (usize, usize) {
+        (
+            self.docs.load(Ordering::SeqCst),
+            self.files.load(Ordering::SeqCst),
+        )
+    }
+
+    fn stop(&self) {
+        self.stop.notify_waiters();
+    }
+}
+
+/// Creates org `default` (once) and repository `name` of the adapter's
+/// type.
+async fn create_repo(
+    reg: &common::Reg,
+    a: &dyn SnapshotAdapter,
+    name: &str,
+    kind: &str,
+    config: Value,
+) {
+    let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+    assert!(
+        r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT,
+        "{}",
+        r.json()
+    );
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": kind, "repo_type": a.repo_type(), "config": config }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+}
+
+/// Publishes the adapter's fixture of `name==version` to hosted `repo`
+/// and waits for it to be published.
+async fn publish(reg: &common::Reg, a: &dyn SnapshotAdapter, repo: &str, spec: &str) {
+    let (n, v) = name_version(spec);
+    let (path, bytes) = a.fixture(n, v);
+    let r = reg
+        .send(
+            reg.http
+                .put(format!("{}/default/{repo}/{path}", reg.base))
+                .bearer_auth(&reg.token)
+                .body(bytes),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{spec}: {}", r.json());
+    let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+    reg.wait_state(&id, "published").await;
+}
+
+/// Runs one snapshot scenario with one client on a registry of its own
+/// (with `types`), whose clock starts on the scenario day at 22:00 UTC and
+/// crosses midnight; returns its record and whether it met `expect`. Every
+/// type-specific step goes through the type's adapter `a`.
+async fn run_snapshot(
+    file: &ScenarioFile,
+    c: &Client,
+    s: &SnapshotScenario,
+    a: &dyn SnapshotAdapter,
+    types: registry_repo::TypeRegistry,
+) -> (Value, bool) {
     use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date, utc_date};
     let midnight = parse_utc_date(SNAPSHOT_DAY).unwrap();
     let clock = std::sync::Arc::new(OffsetClock::at(midnight + 22 * HOUR));
     let dir = tempfile::tempdir().unwrap();
     let text = common::config_text(common::Backend::Sqlite, dir.path()).await;
-    let reg = common::start_text_clocked(
-        common::Backend::Sqlite,
-        dir,
-        &text,
-        registry_server::app::type_registry(),
-        clock.clone(),
-    )
-    .await;
-    let up = StubUpstream::start().await;
+    let reg =
+        common::start_text_clocked(common::Backend::Sqlite, dir, &text, types, clock.clone()).await;
     let repo = match s.view.as_str() {
         "hosted" => "h",
         "virtual" => "v",
@@ -420,28 +519,42 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
          `after` and `quarantine` publish to the hosted repository",
         s.name
     );
-    if s.view == "proxy" {
-        for f in &s.before {
-            let (n, v) = name_version(f);
-            up.add_stub(n, v, None, 0);
-        }
-        reg.proxy("px", &up.url, json!({})).await;
-        // The first read on the day is the proxy's first observation.
-        reg.get(&format!("/default/px/simple/{}/", s.package)).await;
+    let held: Vec<(String, String)> = if s.view == "proxy" {
+        s.before
+            .iter()
+            .map(|f| {
+                let (n, v) = name_version(f);
+                (n.to_owned(), v.to_owned())
+            })
+            .collect()
     } else {
-        reg.repo("h").await;
+        Vec::new()
+    };
+    let up = StaticUpstream::start(a.upstream(&held)).await;
+    if s.view == "proxy" {
+        create_repo(
+            &reg,
+            a,
+            "px",
+            "proxy",
+            json!({ "upstream": { "url": up.url } }),
+        )
+        .await;
+        // The first read on the day is the proxy's first observation.
+        reg.get(&format!("/default/px/{}", a.package_index(&s.package)))
+            .await;
+    } else {
+        create_repo(&reg, a, "h", "hosted", json!({})).await;
         if s.view == "virtual" {
-            reg.create_virtual("v", &["h"], json!({})).await;
+            create_repo(&reg, a, "v", "virtual", json!({ "members": ["h"] })).await;
         }
         for f in &s.before {
-            let (n, v) = name_version(f);
-            reg.publish("h", n, v).await;
+            publish(&reg, a, "h", f).await;
         }
     }
     clock.set(midnight + DAY_MS + HOUR);
     for f in &s.after {
-        let (n, v) = name_version(f);
-        reg.publish("h", n, v).await;
+        publish(&reg, a, "h", f).await;
     }
     for f in &s.quarantine {
         let (n, v) = name_version(f);
@@ -466,7 +579,7 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
             .map(str::to_owned)
     };
     let dated = format!("/default/{repo}@{SNAPSHOT_DAY}");
-    let (upstream_docs, upstream_files) = (up.doc_hits(), up.file_hits());
+    let quiet_before = up.hits();
     let mut checks = Vec::new();
     match s.expect.as_str() {
         "dated_index_is_history" => {
@@ -479,9 +592,9 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
                 .map(|(_, v)| v.to_owned())
                 .collect();
             want.sort();
-            let path = format!("{dated}/simple/{}/", s.package);
+            let path = format!("{dated}/{}", a.package_index(&s.package));
             let (st, h, body) = get(path.clone()).await;
-            let mut got = listed(&body, "files", Some("version"));
+            let mut got = a.listed_versions(&body);
             got.sort();
             checks.push(check(
                 format!("GET {path} lists {want:?}"),
@@ -496,11 +609,12 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
                 .collect();
             names.sort();
             names.dedup();
-            let (st, h, root) = get(format!("{dated}/simple/")).await;
-            let mut got = listed(&root, "packages", None);
+            let root_path = format!("{dated}/{}", a.root_index());
+            let (st, h, root) = get(root_path.clone()).await;
+            let mut got = a.listed_packages(&root);
             got.sort();
             checks.push(check(
-                format!("GET {dated}/simple/ lists {names:?}"),
+                format!("GET {root_path} lists {names:?}"),
                 st,
                 code(&h).as_deref(),
                 st == 200 && got == names,
@@ -510,7 +624,7 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
-            let (st, h2, again) = get(format!("{dated}/simple/")).await;
+            let (st, h2, again) = get(root_path.clone()).await;
             let same =
                 again == root && h2.get("etag").and_then(|v| v.to_str().ok()) == Some(tag.as_str());
             checks.push(check(
@@ -519,13 +633,8 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
                 None,
                 same,
             ));
-            let (st, _, _) = scripted_get(
-                &http,
-                &reg.base,
-                &format!("{dated}/simple/"),
-                &[("if-none-match", &tag)],
-            )
-            .await;
+            let (st, _, _) =
+                scripted_get(&http, &reg.base, &root_path, &[("if-none-match", &tag)]).await;
             checks.push(check(
                 "If-None-Match answers 304".into(),
                 st,
@@ -536,30 +645,25 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
         "download_gate_is_live" => {
             for f in &s.quarantine {
                 let (n, v) = name_version(f);
-                let (st, h, body) = get(format!("{dated}/simple/{n}/")).await;
-                let got = listed(&body, "files", Some("version"));
+                let (st, h, body) = get(format!("{dated}/{}", a.package_index(n))).await;
+                let got = a.listed_versions(&body);
                 checks.push(check(
                     format!("{n} {v} listed at {SNAPSHOT_DAY}"),
                     st,
                     code(&h).as_deref(),
                     got.iter().any(|x| x == v),
                 ));
-                let mut paths = vec![
-                    format!("/default/{repo}/files/{n}/{v}/{n}-{v}.tar.gz"),
-                    format!("{dated}/files/{n}/{v}/{n}-{v}.tar.gz"),
-                ];
+                let file = a.file(n, v);
+                let mut paths = vec![format!("/default/{repo}/{file}"), format!("{dated}/{file}")];
                 if repo != "h" {
-                    paths.push(format!("/default/h/files/{n}/{v}/{n}-{v}.tar.gz"));
-                    paths.push(format!(
-                        "/default/h@{SNAPSHOT_DAY}/files/{n}/{v}/{n}-{v}.tar.gz"
-                    ));
+                    paths.push(format!("/default/h/{file}"));
+                    paths.push(format!("/default/h@{SNAPSHOT_DAY}/{file}"));
                 }
                 for p in paths {
                     let (st, h, body) = get(p.clone()).await;
-                    let shaped: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let ok = st == 403
                         && code(&h).as_deref() == Some("artifact.quarantined")
-                        && shaped["code"] == "artifact.quarantined";
+                        && a.error_code(&body).as_deref() == Some("artifact.quarantined");
                     checks.push(check(
                         format!("GET {p} refused"),
                         st,
@@ -572,14 +676,17 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
         "before_observation_is_an_error" => {
             let day_before = utc_date(midnight - DAY_MS);
             for p in [
-                format!("/default/{repo}@{day_before}/simple/{}/", s.package),
-                format!("/default/{repo}@{day_before}/simple/"),
+                format!(
+                    "/default/{repo}@{day_before}/{}",
+                    a.package_index(&s.package)
+                ),
+                format!("/default/{repo}@{day_before}/{}", a.root_index()),
             ] {
                 let (st, h, _) = get(p.clone()).await;
                 let ok = st == 404 && code(&h).as_deref() == Some("snapshot.before_observation");
                 checks.push(check(format!("GET {p}"), st, code(&h).as_deref(), ok));
             }
-            let quiet = (up.doc_hits(), up.file_hits()) == (upstream_docs, upstream_files);
+            let quiet = up.hits() == quiet_before;
             checks.push(check("no upstream contacted".into(), 0, None, quiet));
         }
         other => panic!(
@@ -630,6 +737,15 @@ async fn snapshot_conformance_harness() {
             skipped.push(json!({ "file": path.display().to_string(), "why": "repository type not in this binary" }));
             continue;
         }
+        if file.snapshot_scenarios.is_empty() {
+            continue;
+        }
+        // The type's own conformance adapter (review F7): this harness
+        // names no type.
+        let Some(adapter) = registry_testkit::snapshot_adapter(&file.repo_type) else {
+            failed.push(json!({ "file": path.display().to_string(), "why": "the type supplies no snapshot conformance adapter" }));
+            continue;
+        };
         for s in &file.snapshot_scenarios {
             for c in &file.clients {
                 if c.driver != "scripted-http" {
@@ -638,7 +754,14 @@ async fn snapshot_conformance_harness() {
                     );
                     continue;
                 }
-                let (rec, pass) = run_snapshot(&file, c, s).await;
+                let (rec, pass) = run_snapshot(
+                    &file,
+                    c,
+                    s,
+                    adapter.as_ref(),
+                    registry_server::app::type_registry(),
+                )
+                .await;
                 eprintln!("snapshot conformance: {rec}");
                 if pass {
                     expectations.insert(s.expect.clone());
@@ -664,5 +787,26 @@ async fn snapshot_conformance_harness() {
         "before_observation_is_an_error",
     ] {
         assert!(expectations.contains(e), "no passing `{e}` scenario");
+    }
+}
+
+/// Review F7 (resolved (a)): the snapshot harness is not tied to the stub
+/// type. The stub scenarios, as a scenario file of another repository type
+/// (the stub type registered as `altstub`, the only type of its registry),
+/// run unchanged through that type's adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_harness_drives_another_type_through_its_adapter() {
+    let text = std::fs::read_to_string(conformance_dir("client/scenarios/stub.toml")).unwrap();
+    let mut file: ScenarioFile = toml::from_str(&text).unwrap();
+    file.repo_type = "altstub".into();
+    let adapter = registry_testkit::StubSnapshotAdapter::named("altstub");
+    let c = file.clients[0].clone();
+    assert!(!file.snapshot_scenarios.is_empty());
+    for s in &file.snapshot_scenarios {
+        let mut types = registry_repo::TypeRegistry::new();
+        types.register(Arc::new(registry_testkit::StubType::named("altstub")));
+        let (rec, pass) = run_snapshot(&file, &c, s, &adapter, types).await;
+        assert!(pass, "{rec:#}");
+        assert_eq!(rec["repo_type"], "altstub");
     }
 }
