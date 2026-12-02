@@ -229,6 +229,49 @@ async fn crit6_leases_are_fenced_and_results_at_least_once() {
             )
             .await;
         assert_eq!(r.json()["code"], "jobs.result_invalid");
+        // Story 3.1 (AD-61): the envelope must be about this job's digest,
+        // by this job's adapter, for this job; each mismatch names its
+        // field and records nothing.
+        let id = j["id"].as_str().unwrap();
+        for (field, change) in [
+            (
+                "subject.digest",
+                json!({ "subject": { "digest": format!("sha256:{}", "0".repeat(64)) } }),
+            ),
+            (
+                "scanner.name",
+                json!({ "scanner": { "name": "other", "version": "1", "db_version": "0" } }),
+            ),
+            (
+                "job_id",
+                json!({ "job_id": "01890a5d-ac96-774b-bcce-b302099a8057" }),
+            ),
+            ("findings", json!({ "verdict": "malicious" })),
+        ] {
+            let mut env = envelope(&j, "completed", "clean");
+            for (k, v) in change.as_object().unwrap() {
+                env[k] = v.clone();
+            }
+            let r = reg
+                .post(
+                    &format!("/api/v1/jobs/{id}/result"),
+                    json!({ "fencing": j["fencing"], "idempotency_key": j["idempotency_key"],
+                            "outcome": "done", "result": env }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{field}");
+            assert_eq!(r.json()["code"], "jobs.result_invalid", "{field}");
+            assert_eq!(r.json()["detail"]["field"], field);
+        }
+        assert_eq!(
+            reg.events(0)
+                .await
+                .iter()
+                .filter(|e| e["type"] == "verdict.recorded")
+                .count(),
+            1,
+            "no verdict from a refused result"
+        );
         reg.stop().await;
     }
 }
