@@ -233,6 +233,28 @@ impl RepoSettings {
             .is_none_or(|l| l.iter().any(|p| glob_match(p, package)))
     }
 
+    /// Checks at save that every allowlist pattern is written in the
+    /// type's normal form (story 1.3 review F6): names are matched after
+    /// normalisation (AD-45), so a pattern whose literal parts the type
+    /// would normalise differently (`Acme-*` for the stub type) could never
+    /// match. Refused as `repo.allowlist_not_normalised`, naming the
+    /// pattern and its normal form when the type gives one. The pattern is
+    /// never rewritten.
+    pub fn check_allowlist(&self, t: &dyn RepoType) -> Result<(), Error> {
+        for pattern in self.allowlist.iter().flatten() {
+            if let Some(normalised) = pattern_normal_form(pattern, t)
+                && normalised.as_deref() != Some(pattern.as_str())
+            {
+                return Err(Error::new(
+                    RegistryCode::RepoAllowlistNotNormalised,
+                    "an allowlist pattern is not written in the repository type's normal form",
+                )
+                .with_detail(json!({ "pattern": pattern, "normalised": normalised })));
+            }
+        }
+        Ok(())
+    }
+
     /// The members a virtual lists, in order.
     pub fn member_names(&self) -> &[String] {
         self.members.as_deref().unwrap_or(&[])
@@ -270,6 +292,59 @@ impl RepoSettings {
             v["members"] = json!(self.member_names());
         }
         v
+    }
+}
+
+/// A pattern's normal form under `t`, its literal parts (between `*` and
+/// `?`) normalised one by one: `None` when every part is already normal;
+/// `Some(Some(form))` when a part normalises to something else;
+/// `Some(None)` when a part can be no part of a name at all. A part the
+/// type refuses alone (`-internal` is no name) is judged inside a probe
+/// name (`a-internala`), whose added ends are then cut off.
+fn pattern_normal_form(pattern: &str, t: &dyn RepoType) -> Option<Option<String>> {
+    const PROBE: &str = "a";
+    let normal = |part: &str| -> Option<String> {
+        if let Ok(n) = t.normalise_name(part) {
+            return Some(n);
+        }
+        let n = t.normalise_name(&format!("{PROBE}{part}{PROBE}")).ok()?;
+        n.strip_prefix(PROBE)?
+            .strip_suffix(PROBE)
+            .map(str::to_owned)
+    };
+    let (mut out, mut part) = (String::new(), String::new());
+    let (mut changed, mut invalid) = (false, false);
+    let mut flush = |part: &mut String, out: &mut String| {
+        if part.is_empty() {
+            return;
+        }
+        match normal(part) {
+            Some(n) => {
+                changed |= n != *part;
+                out.push_str(&n);
+            }
+            None => {
+                invalid = true;
+                out.push_str(part);
+            }
+        }
+        part.clear();
+    };
+    for c in pattern.chars() {
+        if c == '*' || c == '?' {
+            flush(&mut part, &mut out);
+            out.push(c);
+        } else {
+            part.push(c);
+        }
+    }
+    flush(&mut part, &mut out);
+    if invalid {
+        Some(None)
+    } else if changed {
+        Some(Some(out))
+    } else {
+        None
     }
 }
 

@@ -430,9 +430,10 @@ struct RepoCreate {
     config: Option<Value>,
 }
 
-/// config-schema.json `x-repository-config`, strict, plus the save-time
-/// rule of OQ-28: a repository whose type no enabled required scanner
-/// covers is refused unless it declares `allow_unscanned = true`.
+/// config-schema.json `x-repository-config`, strict, with allowlist
+/// patterns in the type's normal form, plus the save-time rule of OQ-28:
+/// a repository whose type no enabled required scanner covers is refused
+/// unless it declares `allow_unscanned = true`.
 fn check_repo_config(
     state: &State,
     kind: RepoKind,
@@ -441,6 +442,9 @@ fn check_repo_config(
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
     if let Some(t) = state.repos.types().get(repo_type) {
+        // Names are matched normalised (AD-45): a pattern the type would
+        // write otherwise could never match (review F6).
+        settings.check_allowlist(t.as_ref())?;
         if kind == RepoKind::Proxy && t.upstream().is_none() {
             return Err(Error::new(
                 RegistryCode::RepoKindMismatch,

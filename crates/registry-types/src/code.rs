@@ -24,6 +24,7 @@ openseat_error::codes! {
         RepoPrivateMemberInPublicVirtual => "repo.private_member_in_public_virtual", Some(400), Caller;
         RepoNoRequiredScanner => "repo.no_required_scanner", Some(400), Operator;
         RepoUpstreamInvalid => "repo.upstream_invalid", Some(400), Caller;
+        RepoAllowlistNotNormalised => "repo.allowlist_not_normalised", Some(400), Caller;
         ArtifactInvalid => "artifact.invalid", Some(400), Publisher;
         ArtifactVersionExists => "artifact.version_exists", Some(409), Publisher;
         ArtifactDigestMismatch => "artifact.digest_mismatch", Some(400), Publisher;
@@ -68,7 +69,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(54));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(55));
     }
 
     #[test]

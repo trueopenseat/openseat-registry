@@ -1234,3 +1234,55 @@ async fn unused_live_view_docs_are_evicted_and_hits_keep_them() {
         reg.stop().await;
     }
 }
+
+/// Review F6 (resolved (a)): an allowlist pattern whose literal parts the
+/// repository type would normalise differently is refused at save, on
+/// create and on update, naming the pattern and its normal form; normal
+/// patterns save as written.
+#[tokio::test(flavor = "multi_thread")]
+async fn allowlist_patterns_must_be_in_normal_form() {
+    for b in backends() {
+        let reg = common::start(b).await;
+        reg.repo("h").await;
+        for (pattern, normalised) in [
+            ("Acme-*", json!("acme-*")),
+            ("*-Internal", json!("*-internal")),
+            ("p?G*", json!("p?g*")),
+            ("foo bar", Value::Null),
+        ] {
+            let r = reg
+                .create_virtual("v", &["h"], json!({ "allowlist": ["pkg", pattern] }))
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{pattern}: {}", r.json());
+            assert_eq!(r.json()["code"], "repo.allowlist_not_normalised");
+            assert_eq!(
+                r.json()["detail"],
+                json!({ "pattern": pattern, "normalised": normalised })
+            );
+        }
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "h2", "kind": "hosted", "repo_type": "stub",
+                        "config": { "allowlist": ["Pkg"] } }),
+            )
+            .await;
+        assert_eq!(r.json()["code"], "repo.allowlist_not_normalised");
+        let normal = json!(["acme-*", "*-internal", "x?z", "*", "pkg"]);
+        let r = reg
+            .create_virtual("v", &["h"], json!({ "allowlist": normal }))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(r.json()["config"]["allowlist"], normal, "never rewritten");
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/v",
+                json!({ "revision": r.json()["revision"],
+                        "config": { "members": ["h"], "allowlist": ["ACME"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["detail"]["normalised"], "acme");
+        reg.stop().await;
+    }
+}
