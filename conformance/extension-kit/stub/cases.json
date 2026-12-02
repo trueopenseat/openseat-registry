@@ -345,5 +345,144 @@
       },
       "names": []
     }
+  },
+  {
+    "name": "validate-malicious",
+    "function": "validate",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "stub": {
+          "name": "demo",
+          "version": "1.0",
+          "verdict": "malicious"
+        }
+      }
+    }
+  },
+  {
+    "name": "facts-malicious",
+    "function": "facts",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "stub": {
+          "name": "demo",
+          "version": "1.0",
+          "verdict": "malicious"
+        }
+      }
+    }
+  },
+  {
+    "name": "validate-negative-scan-delay",
+    "function": "validate",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "entries": [
+          [
+            "STUB.toml",
+            "name = \"demo\"\nversion = \"1.0\"\nscan_delay_ms = -1\n"
+          ]
+        ]
+      }
+    }
+  },
+  {
+    "name": "validate-fractional-scan-delay",
+    "function": "validate",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "entries": [
+          [
+            "STUB.toml",
+            "name = \"demo\"\nversion = \"1.0\"\nscan_delay_ms = 1.5\n"
+          ]
+        ]
+      }
+    }
+  },
+  {
+    "name": "validate-manifest-is-a-directory",
+    "function": "validate",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "entries": [
+          [
+            "STUB.toml",
+            "",
+            "dir"
+          ]
+        ]
+      }
+    }
+  },
+  {
+    "name": "validate-manifest-not-utf8",
+    "function": "validate",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "entries": [
+          [
+            "STUB.toml",
+            "6e616d65203d2022ff220a",
+            "hex"
+          ]
+        ]
+      }
+    }
+  },
+  {
+    "name": "validate-too-many-entries",
+    "function": "validate",
+    "input": {
+      "upload": {
+        "package": "demo",
+        "version": "1.0",
+        "filename": "demo-1.0.tar.gz",
+        "size": 0
+      },
+      "archive": {
+        "stub": {
+          "name": "demo",
+          "version": "1.0",
+          "padding": 1000
+        }
+      }
+    }
   }
 ]

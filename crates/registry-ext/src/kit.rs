@@ -7,8 +7,10 @@
 //! Case file (`cases.json`): a list of
 //! `{name, function, input}` where `function` is `normalise_name`,
 //! `validate`, `facts`, `render_package` or `render_root`. An `archive`
-//! input is `{stub: {name, version, verdict?, scan_delay_ms?}}`,
-//! `{entries: [[path, text], …]}` or `{raw: text}`.
+//! input is `{stub: {name, version, verdict?, scan_delay_ms?, padding?}}`
+//! (`padding` empty members before `STUB.toml`),
+//! `{entries: [[path, text, kind?], …]}` (`kind` is `dir`, or `hex` for
+//! bytes written as hex in `text`) or `{raw: text}`.
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -31,40 +33,63 @@ pub fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
         .expect("in-memory gzip")
 }
 
+/// A `.tar.gz` of `(path, bytes, is_dir)` members.
+fn tar_gz_with_dirs(entries: &[(String, Vec<u8>, bool)]) -> Vec<u8> {
+    let mut b = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    for (path, data, dir) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(if *dir {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        });
+        h.set_size(data.len() as u64);
+        h.set_mode(if *dir { 0o755 } else { 0o644 });
+        h.set_mtime(0);
+        h.set_cksum();
+        b.append_data(&mut h, path, data.as_slice())
+            .expect("in-memory tar");
+    }
+    b.into_inner()
+        .and_then(|gz| gz.finish())
+        .expect("in-memory gzip")
+}
+
 /// The bytes of a case's `archive` input.
 pub fn archive(spec: &Value) -> Vec<u8> {
     if let Some(s) = spec.get("stub") {
-        let mut toml = format!(
-            "name = \"{}\"\nversion = \"{}\"\n",
-            s["name"].as_str().unwrap_or_default(),
-            s["version"].as_str().unwrap_or_default()
-        );
-        if let Some(v) = s.get("verdict").and_then(Value::as_str) {
-            toml.push_str(&format!("verdict = \"{v}\"\n"));
+        let mut t = toml::Table::new();
+        for key in ["name", "version", "verdict"] {
+            if let Some(v) = s.get(key).and_then(Value::as_str) {
+                t.insert(key.to_owned(), toml::Value::String(v.to_owned()));
+            }
         }
-        if let Some(d) = s.get("scan_delay_ms").and_then(Value::as_u64) {
-            toml.push_str(&format!("scan_delay_ms = {d}\n"));
+        if let Some(d) = s.get("scan_delay_ms").and_then(Value::as_i64) {
+            t.insert("scan_delay_ms".to_owned(), toml::Value::Integer(d));
         }
-        return tar_gz(&[
-            ("STUB.toml", toml.as_bytes()),
-            ("README", b"a stub package\n"),
-        ]);
+        let text = toml::to_string(&t).expect("a table of strings and integers");
+        let padding = s.get("padding").and_then(Value::as_u64).unwrap_or(0);
+        let mut members: Vec<(String, Vec<u8>, bool)> = (0..padding)
+            .map(|i| (format!("pad/{i}"), Vec::new(), false))
+            .collect();
+        members.push(("STUB.toml".to_owned(), text.into_bytes(), false));
+        members.push(("README".to_owned(), b"a stub package\n".to_vec(), false));
+        return tar_gz_with_dirs(&members);
     }
     if let Some(e) = spec.get("entries").and_then(Value::as_array) {
-        let owned: Vec<(String, String)> = e
+        let members: Vec<(String, Vec<u8>, bool)> = e
             .iter()
             .map(|p| {
-                (
-                    p[0].as_str().unwrap_or_default().to_owned(),
-                    p[1].as_str().unwrap_or_default().to_owned(),
-                )
+                let path = p[0].as_str().unwrap_or_default().to_owned();
+                let text = p[1].as_str().unwrap_or_default();
+                match p.get(2).and_then(Value::as_str) {
+                    Some("dir") => (path, Vec::new(), true),
+                    Some("hex") => (path, hex::decode(text).expect("hex bytes"), false),
+                    _ => (path, text.as_bytes().to_vec(), false),
+                }
             })
             .collect();
-        let refs: Vec<(&str, &[u8])> = owned
-            .iter()
-            .map(|(p, t)| (p.as_str(), t.as_bytes()))
-            .collect();
-        return tar_gz(&refs);
+        return tar_gz_with_dirs(&members);
     }
     spec.get("raw")
         .and_then(Value::as_str)
