@@ -53,6 +53,7 @@ getrandom = "0.3"
 futures-channel = "0.3"
 hex = "0.4"
 tempfile = "3"
+serde_path_to_error = "=0.1.20"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
