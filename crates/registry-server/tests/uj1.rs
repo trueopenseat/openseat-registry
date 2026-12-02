@@ -143,9 +143,7 @@ async fn journey(server: &Replica, token_file: &Path, upstream: &str) -> Transcr
     responses.push(("package index".to_owned(), index));
     let files = reg.files("stub-proxy", "ujpkg").await;
     responses.push(("files".to_owned(), json!(files)));
-    let decision = reg
-        .decision(files[0]["id"].as_str().unwrap())
-        .await;
+    let decision = reg.decision(files[0]["id"].as_str().unwrap()).await;
     assert_eq!(decision["state"], "published");
     responses.push(("decision".to_owned(), decision));
     // Wait for the root index too, so both runs end in the same state.
