@@ -388,6 +388,21 @@ pub async fn a_stale_scheduler_cannot_reap<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].state, JobState::Failed);
+    // The read-only check (story 1.4 review F5) agrees with the writes.
+    assert!(s.fence_holds(current, T0 + 70_000).await.unwrap());
+    assert!(!s.fence_holds(stale, T0 + 70_000).await.unwrap());
+    assert!(
+        !s.fence_holds(current, T0 + 89_000).await.unwrap(),
+        "b's renewed lease expired at T0+89s"
+    );
+    let other = Fence {
+        lease: "elsewhere",
+        fencing: new.fencing,
+    };
+    assert!(
+        !s.fence_holds(other, T0 + 70_000).await.unwrap(),
+        "no such lease"
+    );
 }
 
 /// Story 1.2 note: a digest whose scan died while a decision still waits

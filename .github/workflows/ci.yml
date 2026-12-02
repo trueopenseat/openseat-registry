@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs this whole workflow on the tagged commit and signs
+  # nothing unless every job of it passed (story 1.4 review F7).
+  workflow_call:
 
 permissions:
   contents: read

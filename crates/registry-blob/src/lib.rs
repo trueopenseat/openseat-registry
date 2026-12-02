@@ -480,6 +480,11 @@ impl BlobStore {
     /// write interrupted by a crash left behind (`blobs.staging_ttl`, run
     /// by the scheduler tick). A staging object being written now is
     /// younger than any sensible TTL. Returns how many were deleted.
+    ///
+    /// On S3 it sees completed staging objects only: an incomplete
+    /// multipart upload a crash left is not listed, and a bucket lifecycle
+    /// rule `AbortIncompleteMultipartUpload` removes it (packaging/README.md,
+    /// "S3 bucket"; story 1.4 review F4).
     pub async fn sweep_staging(&self, cutoff: std::time::SystemTime) -> Result<u64> {
         let prefix = ObjPath::from("staging");
         let mut listing = self.inner.list(Some(&prefix));

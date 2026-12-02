@@ -44,6 +44,46 @@ owned by root with mode 0600. Never put the keys in an `Environment=`
 line: any local user can read those with `systemctl show`. On AWS,
 `credentials = "instance"` needs no keys at all.
 
+### S3 bucket: abort incomplete multipart uploads
+
+Before the first replica starts, give the bucket a lifecycle rule that
+aborts incomplete multipart uploads. A replica stages every upload under
+`staging/` (below `blobs.s3.prefix`, if set) and writes large bodies as a
+multipart upload; a crash in the middle leaves an incomplete multipart
+upload, whose parts are stored and billed but appear in no listing. The
+registry's staging sweep (`blobs.staging_ttl`, run by the scheduler)
+removes completed staging objects only, so it never sees these: the
+lifecycle rule is what removes them. A rule like this one (here for
+`prefix = "prod"`; with no prefix use `"Prefix": "staging/"`, or an empty
+`Filter` for the whole bucket, which is also safe):
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-multipart-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "prod/staging/" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
+    }
+  ]
+}
+```
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket openseat-registry \
+  --lifecycle-configuration file://lifecycle.json
+```
+
+`put-bucket-lifecycle-configuration` replaces the bucket's whole lifecycle
+configuration: if the bucket already has rules, add this one to them. Keep
+`DaysAfterInitiation` at 1 or more, so an upload in progress is never
+aborted. S3-compatible services that support lifecycle rules (MinIO, Ceph
+RGW, SeaweedFS and others) take the same rule through their own tools; on
+one that does not, list and abort old multipart uploads under `staging/`
+from time to time (`aws s3api list-multipart-uploads`,
+`abort-multipart-upload`).
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,
@@ -53,10 +93,15 @@ line: any local user can read those with `systemctl show`. On AWS,
   docker, the static binary as the runner's user), checking each serves
   `/readyz` as a non-root user. It keeps the artefacts with the run and
   publishes nothing.
-- `release.yml` (tags `v*`): builds the artefacts, signs them only when the
-  release key secret exists (otherwise it says so in a notice and in
-  `NOT-SIGNED.txt`), verifies them, and keeps them with the run. It does
-  not publish a release; publishing is a person's step.
+- `release.yml` (tags `v*`): first runs the whole of `ci.yml` on the tagged
+  commit (`workflow_call`); the signing job `artefacts` needs it, so a
+  commit whose CI is red is never built for release or signed. The
+  `artefacts` job runs in the GitHub environment `release`, so it waits
+  for that environment's required reviewers and only it can read the key's
+  secrets. It builds the artefacts, signs them only when the release key
+  secret exists (otherwise it says so in a notice and in `NOT-SIGNED.txt`),
+  verifies them, and keeps them with the run. It does not publish a
+  release; publishing is a person's step.
 
 ## Release signing (the project owner's step)
 
@@ -74,12 +119,26 @@ To add it:
    gpg --armor --export-secret-keys <fingerprint> > release-key.secret.asc
    ```
 
-2. In GitHub, open the repository's **Settings → Secrets and variables →
-   Actions → New repository secret** (or, better, an environment such as
-   `release` with required reviewers, and add `environment: release` to
-   the `artefacts` job) and add:
-   - `RELEASE_GPG_PRIVATE_KEY`: the whole content of `release-key.secret.asc`;
-   - `RELEASE_GPG_PASSPHRASE`: its passphrase, if it has one.
+2. Create the `release` environment, which the signing job of
+   `release.yml` (`artefacts`, `environment: release`) runs in. Until it
+   exists GitHub creates it on the first tag run with no protection, so
+   create it before the first tag. In GitHub, open the repository's
+   **Settings → Environments → New environment**, name it `release`, and:
+   - tick **Required reviewers** and add the people who approve releases
+     (at least one besides whoever pushes tags, and tick **Prevent
+     self-review**), so every signing waits for a person's approval;
+   - under **Deployment branches and tags**, choose **Selected branches and
+     tags** and add the tag rule `v*`;
+   - under **Environment secrets**, add:
+     - `RELEASE_GPG_PRIVATE_KEY`: the whole content of
+       `release-key.secret.asc`;
+     - `RELEASE_GPG_PASSPHRASE`: its passphrase, if it has one.
+
+   If either secret was added earlier as a repository secret (**Settings →
+   Secrets and variables → Actions → Repository secrets**), delete it
+   there once the environment secrets exist: a repository secret is
+   readable by every workflow of the repository, an environment secret
+   only by a job that runs in `release` after its reviewers approve.
 
    Then delete `release-key.secret.asc` from that machine.
 
@@ -88,6 +147,8 @@ To add it:
    `scripts/verify-release.sh <dir> openseat-registry-release-key.asc` or
    `rpm --import` it.
 
-4. Push a `v<version>` tag. The `release` run then shows no "not signed"
-   notice, and its verify step checks every signature against the key's
-   public half.
+4. Push a `v<version>` tag. The `release` run first runs the CI suite on
+   the tagged commit; when it passes, the `artefacts` job waits for a
+   reviewer to approve it under **Actions → the run → Review
+   deployments**. It then shows no "not signed" notice, and its verify
+   step checks every signature against the key's public half.

@@ -686,6 +686,15 @@ pub trait LeaseRepo: Send + Sync {
         holder: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Whether `fence` holds now: its lease is held with its fencing
+    /// number and unexpired. A read that changes nothing; the scheduler
+    /// checks it once before its unfenced, idempotent housekeeping
+    /// (AD-40 amendment, story 1.4 review F5).
+    fn fence_holds(
+        &self,
+        fence: crate::model::Fence<'_>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// The bootstrap admin credential (AD-43).

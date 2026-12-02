@@ -3,7 +3,8 @@
 //! a crash between `job.dead` and its quarantine left waiting (1.2 note,
 //! INV-6); the staging sweep removes staging older than
 //! `blobs.staging_ttl` and keeps younger staging; a scheduler whose lease
-//! has passed to a newer holder reaps nothing and stands down (AD-40). On
+//! has passed to a newer holder reaps nothing and stands down (AD-40), and
+//! does no housekeeping (AD-40 as amended 2026-12-02, review F5). On
 //! SQLite and Postgres (`REGISTRY_TEST_POSTGRES_URL`).
 
 #![cfg(feature = "test-fixtures")]
@@ -227,6 +228,75 @@ tick = "200ms"
             .unwrap();
         assert_eq!(lease.fencing, newer.fencing, "the newer holder kept it");
         assert_ne!(holder, "newer");
+        reg.stop().await;
+    }
+}
+
+/// AD-40 as amended 2026-12-02 (story 1.4 review F5): housekeeping is
+/// unfenced but checks the scheduler fence once first. While the fence
+/// holds it sweeps old staging; once another process holds the scheduler
+/// lease it sweeps nothing and reports the scheduler fenced out. The tick
+/// is an hour, so only the direct calls here run housekeeping.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_scheduler_skips_housekeeping() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let timings = r#"
+[jobs]
+poll_interval = "50ms"
+[scheduler]
+lease_ttl = "2h"
+renew_every = "1h"
+tick = "1h"
+"#;
+        let text = config_text_timed(b, dir.path(), EXTERNAL_STUB_SCANNER, timings).await;
+        let t0 = now_ms();
+        let clock = Arc::new(OffsetClock::at(t0));
+        let reg: Reg = common::start_text_clocked(
+            b,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await;
+        let state = reg.state();
+        eventually(Duration::from_secs(5), "the scheduler active", async || {
+            state.scheduler_active.load(Ordering::SeqCst)
+        })
+        .await;
+        let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
+        let staging = reg.blob_dir().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let day_ago = SystemTime::now() - Duration::from_secs(25 * 3600);
+
+        // The fence holds: housekeeping sweeps old staging.
+        let swept = staging.join("01a00000-0000-7000-8000-0000000000f1");
+        std::fs::write(&swept, b"staged bytes").unwrap();
+        set_mtime(&swept, day_ago);
+        assert_eq!(
+            registry_server::scheduler::housekeeping(&state, true).await,
+            Ok(())
+        );
+        assert!(!swept.exists(), "the current scheduler swept old staging");
+
+        // Three hours on another process holds the scheduler lease.
+        let kept = staging.join("01a00000-0000-7000-8000-0000000000f2");
+        std::fs::write(&kept, b"staged bytes").unwrap();
+        set_mtime(&kept, day_ago);
+        clock.set(t0 + 3 * 3_600_000);
+        let newer = state
+            .store
+            .acquire_lease("scheduler", "newer", 7_200_000, clock.now())
+            .await
+            .unwrap()
+            .expect("the newer holder takes the expired lease");
+        assert_eq!(newer.fencing, fencing + 1);
+        assert_eq!(
+            registry_server::scheduler::housekeeping(&state, true).await,
+            Err(registry_server::scheduler::FencedOut)
+        );
+        assert!(kept.exists(), "the stale scheduler swept nothing");
         reg.stop().await;
     }
 }

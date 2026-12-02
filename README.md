@@ -64,6 +64,13 @@ endpoint = "https://s3.example.org"   # leave out for AWS
 credentials = "env"                   # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or "instance"
 ```
 
+The bucket needs a lifecycle rule that aborts incomplete multipart uploads
+(`AbortIncompleteMultipartUpload`, `DaysAfterInitiation` 1): a crash in the
+middle of an upload leaves one, and the registry's staging sweep
+(`blobs.staging_ttl`, minimum 1 h) removes completed staging objects only.
+`packaging/README.md`, "S3 bucket: abort incomplete multipart uploads", has
+an example rule.
+
 Migrations stay runnable by the previous build (`min_compatible`), so
 replicas upgrade one at a time; `scripts/rolling-upgrade-check.sh` proves it
 against the previous commit.

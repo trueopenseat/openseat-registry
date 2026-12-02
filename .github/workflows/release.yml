@@ -4,6 +4,13 @@ name: release
 # release artefacts when a version tag is pushed, and keeps them with the
 # run. It does not publish a release: that is a person's step
 # (packaging/README.md).
+#
+# Two gates stand between a tag and the release key (story 1.4 review
+# F7): the whole CI workflow runs again on the tagged commit and the
+# signing job needs every job of it, so a red commit is never signed; and
+# the signing job runs in the `release` environment, whose required
+# reviewers approve each run and which alone holds the key's secrets
+# (packaging/README.md, "Release signing").
 
 on:
   push:
@@ -13,8 +20,15 @@ permissions:
   contents: read
 
 jobs:
+  # ci.yml on the tagged commit: rules, the SQLite and Postgres suites, HA,
+  # the rolling upgrade and the packaging install tests.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   artefacts:
+    needs: [ci]
     runs-on: ubuntu-24.04
+    environment: release
     steps:
       - uses: actions/checkout@v4
       - name: The tag is the version of the workspace

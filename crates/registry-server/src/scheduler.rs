@@ -141,8 +141,10 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         .await;
 }
 
-/// A scheduler-only write found the lease held by a newer holder.
-struct FencedOut;
+/// A scheduler-only write, or the fence check before housekeeping, found
+/// the lease held by a newer holder (or expired).
+#[derive(Debug, PartialEq, Eq)]
+pub struct FencedOut;
 
 fn fenced(e: &registry_types::Error) -> bool {
     e.code == registry_types::RegistryCode::StoreFencedOut
@@ -169,8 +171,30 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
     if close_days(state).await {
         return Err(FencedOut);
     }
+    housekeeping(state, ticks % HOUSEKEEPING_EVERY == 1).await
+}
+
+/// The tick's housekeeping: view-cache eviction every tick and, when
+/// `sweeps`, the dead-scan and staging sweeps. Each is idempotent (a CAS
+/// on the decision revision, TTL and idle cutoffs), so its writes carry no
+/// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
+/// before any of it, and a scheduler that no longer holds it does none of
+/// it and stands down (story 1.4 review F5). Public for the tests.
+pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result<(), FencedOut> {
+    let fence = registry_store::Fence {
+        lease: LEASE,
+        fencing: state.scheduler_fencing.load(Ordering::SeqCst),
+    };
+    match state.store.fence_holds(fence, state.clock.now()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(FencedOut),
+        Err(e) => {
+            tracing::warn!(error = %e, "checking the scheduler fence failed; housekeeping skipped");
+            return Ok(());
+        }
+    }
     evict_view_cache(state, state.config.scheduler.view_cache_idle.0).await;
-    if ticks % HOUSEKEEPING_EVERY == 1 {
+    if sweeps {
         sweep_dead_scans(state).await;
         sweep_staging(state).await;
     }
@@ -200,7 +224,9 @@ async fn sweep_dead_scans(state: &AppState) {
 }
 
 /// Deletes staging objects older than `blobs.staging_ttl`: writes a crash
-/// interrupted (config-schema.json `blobs.staging_ttl`).
+/// interrupted (config-schema.json `blobs.staging_ttl`). On S3, completed
+/// staging objects only; incomplete multipart uploads are the bucket
+/// lifecycle rule's (packaging/README.md, "S3 bucket").
 async fn sweep_staging(state: &AppState) {
     let ttl = state.config.blobs.staging_ttl.0;
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(ttl) else {

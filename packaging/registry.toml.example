@@ -24,6 +24,8 @@ roles = ["serve", "scheduler"]
 #
 # [blobs]
 # backend = "s3"
+# # Staging older than this is swept (minimum 1h; default 24h).
+# # staging_ttl = "24h"
 # [blobs.s3]
 # bucket = "openseat-registry"
 # prefix = "prod"
@@ -32,3 +34,7 @@ roles = ["serve", "scheduler"]
 # # Credentials never live here: "env" reads AWS_ACCESS_KEY_ID and
 # # AWS_SECRET_ACCESS_KEY, "instance" the instance or task role.
 # credentials = "env"
+# # The bucket needs a lifecycle rule that aborts incomplete multipart
+# # uploads (AbortIncompleteMultipartUpload, DaysAfterInitiation = 1):
+# # the staging sweep removes completed staging objects only
+# # (packaging/README.md, "S3 bucket").
