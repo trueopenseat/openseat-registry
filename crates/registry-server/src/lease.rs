@@ -237,46 +237,87 @@ impl LeaseBackend {
     }
 }
 
+/// The pools a caller may lease from: `None` for every pool (embedded
+/// adapters, the bootstrap admin, `admin` on `*`), else these (a worker
+/// token's `jobs:lease` grants, AD-56).
+pub type Pools = Option<Vec<String>>;
+
+fn not_found() -> Error {
+    Error::new(RegistryCode::JobsNotFound, "no such job")
+}
+
+impl LeaseBackend {
+    /// The job, when the caller may see it: a job of a pool outside
+    /// `pools` answers `404 jobs.not_found`, as an unknown id does (no
+    /// oracle).
+    async fn visible_job(&self, id: JobId, pools: &Pools) -> Result<Job> {
+        let job = self.store.job(id).await?.ok_or_else(not_found)?;
+        match pools {
+            None => Ok(job),
+            Some(p) if job.pool.as_ref().is_some_and(|j| p.contains(j)) => Ok(job),
+            Some(_) => Err(not_found()),
+        }
+    }
+
+    /// Leases for a caller limited to `pools`.
+    pub async fn lease_in(&self, req: LeaseRequest, pools: Pools) -> Result<Vec<LeasedJob>> {
+        let wait = check_lease_request(&req)?;
+        let max = usize::try_from(req.max).unwrap_or(1);
+        let jobs = self
+            .jobs
+            .lease(
+                &req.kinds,
+                &req.capabilities,
+                max,
+                &req.worker,
+                wait,
+                pools.as_deref(),
+            )
+            .await?;
+        let ttl = i64::try_from(self.jobs.config().lease_ttl.as_millis()).unwrap_or(i64::MAX);
+        Ok(jobs
+            .into_iter()
+            .map(|j| LeasedJob {
+                id: j.id.to_string(),
+                payload: self.with_blob_url(&j),
+                kind: j.kind,
+                pool: j.pool.unwrap_or_default(),
+                fencing: j.fencing,
+                attempt: j.attempts,
+                lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
+                lease_ttl_ms: ttl,
+                timeout_ms: j.timeout_ms,
+                idempotency_key: j.idempotency_key,
+            })
+            .collect())
+    }
+
+    /// A heartbeat by a caller limited to `pools`.
+    pub async fn heartbeat_in(&self, job: &str, fencing: i64, pools: &Pools) -> Result<Heartbeat> {
+        let id = job_id(job)?;
+        self.visible_job(id, pools).await?;
+        let j = self.jobs.heartbeat(id, fencing).await?;
+        Ok(Heartbeat {
+            lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
+            cancel: self.cancelled(&j).await?,
+        })
+    }
+
+    /// A result posted by a caller limited to `pools`.
+    pub async fn result_in(&self, job: &str, r: JobResult, pools: &Pools) -> Result<ResultStatus> {
+        self.visible_job(job_id(job)?, pools).await?;
+        self.post_result(job, r).await
+    }
+}
+
 impl LeaseClient for LeaseBackend {
     fn lease(&self, req: LeaseRequest) -> BoxFuture<'_, Result<Vec<LeasedJob>>> {
-        Box::pin(async move {
-            let wait = check_lease_request(&req)?;
-            let max = usize::try_from(req.max).unwrap_or(1);
-            let jobs = self
-                .jobs
-                .lease(&req.kinds, &req.capabilities, max, &req.worker, wait)
-                .await?;
-            let ttl = i64::try_from(self.jobs.config().lease_ttl.as_millis()).unwrap_or(i64::MAX);
-            Ok(jobs
-                .into_iter()
-                .map(|j| LeasedJob {
-                    id: j.id.to_string(),
-                    payload: self.with_blob_url(&j),
-                    kind: j.kind,
-                    fencing: j.fencing,
-                    attempt: j.attempts,
-                    lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
-                    lease_ttl_ms: ttl,
-                    timeout_ms: j.timeout_ms,
-                    idempotency_key: j.idempotency_key,
-                })
-                .collect())
-        })
+        Box::pin(async move { self.lease_in(req, None).await })
     }
 
     fn heartbeat(&self, job: &str, fencing: i64) -> BoxFuture<'_, Result<Heartbeat>> {
         let job = job.to_owned();
-        Box::pin(async move {
-            let id = job_id(&job)?;
-            if self.store.job(id).await?.is_none() {
-                return Err(Error::new(RegistryCode::JobsNotFound, "no such job"));
-            }
-            let j = self.jobs.heartbeat(id, fencing).await?;
-            Ok(Heartbeat {
-                lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
-                cancel: self.cancelled(&j).await?,
-            })
-        })
+        Box::pin(async move { self.heartbeat_in(&job, fencing, &None).await })
     }
 
     fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>> {

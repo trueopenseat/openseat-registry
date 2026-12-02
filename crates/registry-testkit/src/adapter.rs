@@ -199,6 +199,7 @@ mod tests {
                 Ok(vec![LeasedJob {
                     id: "j1".into(),
                     kind: "scan".into(),
+                    pool: "scanners".into(),
                     fencing: 1,
                     attempt: 1,
                     lease_expires_at: String::new(),

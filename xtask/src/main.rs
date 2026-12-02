@@ -16,6 +16,8 @@ use std::process::{Command, ExitCode};
 const ALLOWED: &[(&str, &[&str])] = &[
     ("openseat-error", &[]),
     ("openseat-telemetry", &[]),
+    // E02 (arch-epic-e02 Crate boundaries; AD-24 in-workspace shared crate).
+    ("openseat-token", &["openseat-error"]),
     ("registry-types", &["openseat-error"]),
     (
         "registry-store",
@@ -55,6 +57,17 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "openseat-telemetry",
         ],
     ),
+    (
+        "registry-auth",
+        &[
+            "registry-store",
+            "registry-types",
+            "openseat-token",
+            "openseat-oidc",
+            "openseat-error",
+            "openseat-telemetry",
+        ],
+    ),
     ("registry-worker-kit", &["registry-types", "openseat-error"]),
     ("registry-cli", &["registry-types", "openseat-error"]),
     (
@@ -81,6 +94,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-cli",
             "registry-ext",
             "registry-testkit",
+            "registry-auth",
+            "openseat-token",
         ],
     ),
     ("openseat-starlark-host", &[]),
@@ -335,6 +350,17 @@ mod tests {
         let g = graph(&[
             ("openseat-error", &["serde"]),
             ("registry-types", &["openseat-error"]),
+            (
+                "registry-auth",
+                &[
+                    "registry-store",
+                    "registry-types",
+                    "openseat-token",
+                    "openseat-oidc",
+                    "openseat-error",
+                    "openseat-telemetry",
+                ],
+            ),
             ("registry-worker-kit", &["registry-types", "openseat-error"]),
         ]);
         assert!(violations(&g).is_empty());

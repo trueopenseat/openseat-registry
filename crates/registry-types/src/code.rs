@@ -1,5 +1,6 @@
 //! The registry's error codes: the table of `error-codes.md` (E01 owns
-//! every row below except `auth.*` and `ext.*`, which it uses).
+//! every row below except `auth.*` and `ext.*`, which it uses; E02
+//! owns the `auth.*` rows).
 
 openseat_error::codes! {
     /// A stable `<area>.<reason>` error code of the registry.
@@ -58,6 +59,8 @@ openseat_error::codes! {
         SnapshotInvalidDate => "snapshot.invalid_date", Some(400), Caller;
         AuthUnauthorized => "auth.unauthorized", Some(401), Caller;
         AuthForbidden => "auth.forbidden", Some(403), Caller;
+        AuthInvalidGrant => "auth.invalid_grant", Some(400), Caller;
+        AuthGrantExceedsRights => "auth.grant_exceeds_rights", Some(403), Caller;
         ExtLimitExceeded => "ext.limit_exceeded", None, Publisher;
     }
 }
@@ -69,7 +72,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(55));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(57));
     }
 
     #[test]

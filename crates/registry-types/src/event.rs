@@ -21,6 +21,16 @@ pub const JOB_DEAD: &str = "job.dead";
 pub const SNAPSHOT_CLOSED: &str = "snapshot.closed";
 /// An admin started a background seed of a proxy repository.
 pub const SEED_STARTED: &str = "seed.started";
+/// E02: a local user record was created (story 2.1) or signed in (2.2).
+pub const USER_CREATED: &str = "user.created";
+/// E02: a role was bound to a user on a resource.
+pub const ROLE_GRANTED: &str = "role.granted";
+/// E02: a role binding was removed.
+pub const ROLE_REVOKED: &str = "role.revoked";
+/// E02: an `osr_` token was issued (never its value: the hint only).
+pub const TOKEN_ISSUED: &str = "token.issued";
+/// E02: a token was revoked.
+pub const TOKEN_REVOKED: &str = "token.revoked";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
@@ -33,6 +43,9 @@ pub mod subject {
     pub const JOB: &str = "job";
     pub const SEED: &str = "seed";
     pub const SNAPSHOT_DAY: &str = "snapshot_day";
+    pub const USER: &str = "user";
+    pub const ROLE_BINDING: &str = "role_binding";
+    pub const TOKEN: &str = "token";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

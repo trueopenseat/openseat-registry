@@ -75,6 +75,14 @@ Migrations stay runnable by the previous build (`min_compatible`), so
 replicas upgrade one at a time; `scripts/rolling-upgrade-check.sh` proves it
 against the previous commit.
 
+On Postgres, migration 0006 (identity) builds five indexes on `events` with
+a plain `CREATE INDEX` inside its transaction: while it runs, writes to
+`events` wait, and with them every write that records an event (uploads,
+decisions, token and role changes); reads go on. The wait grows with the
+number of events, so plan the upgrade to schema 6 for a quiet window on a
+populated install. SQLite is not affected in the same way (one writer
+already serialises its writes).
+
 The client conformance harness (`conformance/client/scenarios/`: hold and
 retry scenarios, and dated-snapshot scenarios) and the load suite
 (`conformance/load/`) run with the tests and write their reports to

@@ -11,6 +11,7 @@
 //! its turn here, never `SQLITE_BUSY`), a read-only pool, WAL, and a lock
 //! file that keeps a second process off the database.
 
+mod identity;
 mod jobs;
 mod lifecycle;
 mod meta;
@@ -49,6 +50,7 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         5,
         include_str!("../../migrations/sqlite/0005_virtual_config_history.sql"),
     ),
+    (6, include_str!("../../migrations/sqlite/0006_identity.sql")),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -64,6 +66,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         5,
         include_str!("../../migrations/postgres/0005_virtual_config_history.sql"),
+    ),
+    (
+        6,
+        include_str!("../../migrations/postgres/0006_identity.sql"),
     ),
 ];
 
@@ -558,8 +564,8 @@ async fn insert_event(
 ) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO events (seq, id, type, at, principal_kind, principal_id, org_id, repo_id,
-            subject_kind, subject_id, digest, package, reason, payload)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            subject_kind, subject_id, digest, package, reason, payload, principal_token_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(seq)
     .bind(EventId::new().to_string())
@@ -575,6 +581,7 @@ async fn insert_event(
     .bind(e.package.clone())
     .bind(e.reason.clone())
     .bind(e.payload.to_string())
+    .bind(e.principal.token_id.clone())
     .execute(&mut **tx)
     .await
     .map_err(map_error)?;

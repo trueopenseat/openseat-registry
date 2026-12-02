@@ -96,7 +96,8 @@ impl<S: Store + Send + Sync> Jobs<S> {
     }
 
     /// Leases up to `max` jobs of `kinds`, waiting up to `wait` (clamped to
-    /// `long_poll_max`) for one to become leasable.
+    /// `long_poll_max`) for one to become leasable. `pools` limits the jobs
+    /// to those pools (a worker token, E02 AD-56); `None` leases any.
     pub async fn lease(
         &self,
         kinds: &[String],
@@ -104,6 +105,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
         max: usize,
         holder: &str,
         wait: Duration,
+        pools: Option<&[String]>,
     ) -> Result<Vec<Job>> {
         if let Some(unknown) = kinds.iter().find(|k| spec(k).is_none()) {
             return Err(
@@ -117,6 +119,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
             max: max.clamp(1, 32),
             holder: holder.to_owned(),
             ttl: ms(self.cfg.lease_ttl),
+            pools: pools.map(<[String]>::to_vec),
         };
         let deadline = tokio::time::Instant::now() + wait.min(self.cfg.long_poll_max);
         loop {
@@ -213,7 +216,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
         let kinds = vec![kind.to_owned()];
         while !*stop.borrow() {
             let leased = tokio::select! {
-                r = self.lease(&kinds, &[], 1, holder, self.cfg.poll_interval * 4) => r,
+                r = self.lease(&kinds, &[], 1, holder, self.cfg.poll_interval * 4, None) => r,
                 _ = stop.changed() => break,
             };
             let jobs = match leased {

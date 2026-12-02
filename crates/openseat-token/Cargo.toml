@@ -1,0 +1,18 @@
+[package]
+name = "openseat-token"
+description = "Opaque osr_ tokens: generation, format check, SHA-256 at rest and the display hint (spine AD-15, AD-24; shared with the Hub once openseat-common publishes)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

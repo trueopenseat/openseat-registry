@@ -93,6 +93,8 @@ pub struct AppState {
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
+    /// The credential resolver (E02 AD-46).
+    pub auth: registry_auth::Authn<SqlStore>,
 }
 
 impl AppState {
@@ -364,6 +366,7 @@ pub async fn start_with_clock(
         })
         .collect();
     let metrics = Metrics::global();
+    let auth = registry_auth::Authn::new(store.clone(), metrics.clone());
     let jobs = Jobs::new(
         store.clone(),
         JobConfig {
@@ -460,6 +463,7 @@ pub async fn start_with_clock(
         public_url,
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
+        auth,
         token_file: token_file.clone(),
         lease,
     });

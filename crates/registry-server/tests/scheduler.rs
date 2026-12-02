@@ -64,6 +64,7 @@ async fn the_dead_scan_sweep_quarantines_what_still_waits() {
             max: 1,
             holder: "crashing-worker".to_owned(),
             ttl: 60_000,
+            pools: None,
         };
         let mut died = false;
         for _ in 0..20 {
@@ -193,6 +194,7 @@ tick = "200ms"
             max: 1,
             holder: "worker".to_owned(),
             ttl: 3_600_000,
+            pools: None,
         };
         let job = store
             .lease_jobs(&q, clock.now())

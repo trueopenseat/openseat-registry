@@ -3,7 +3,7 @@
 //! schemas in (CI sets it; a missing variable skips only the Postgres run,
 //! and says so).
 
-use registry_store::{SqlStore, StoreError, StoreMeta, StoreTarget};
+use registry_store::{JobRepo, LeaseQuery, SqlStore, StoreError, StoreMeta, StoreTarget};
 use std::sync::Arc;
 
 const T0: i64 = 1_800_000_000_000;
@@ -61,7 +61,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(applied[0].applied_at, T0, "0001 is not applied again");
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 99],
+        [1, 2, 3, 4, 5, 6, 99],
         "an additive newer migration is compatible"
     );
     s.record_fake_migration(100, 100, T0).await.unwrap();
@@ -69,7 +69,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     drop(s);
     assert_eq!(
         SqlStore::open(&target, T0).await.err(),
-        Some(StoreError::SchemaTooNew { db: 100, binary: 5 })
+        Some(StoreError::SchemaTooNew { db: 100, binary: 6 })
     );
 }
 
@@ -90,8 +90,129 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
     s.record_fake_migration(100, 100, T0).await.unwrap();
     assert_eq!(
         SqlStore::open(&target, T0).await.err(),
-        Some(StoreError::SchemaTooNew { db: 100, binary: 5 })
+        Some(StoreError::SchemaTooNew { db: 100, binary: 6 })
     );
+}
+
+/// Migrations 1 to 5 of each backend, as a schema-5 binary applied them.
+const SQLITE_UP_TO_5: [&str; 5] = [
+    include_str!("../migrations/sqlite/0001_core.sql"),
+    include_str!("../migrations/sqlite/0002_proxy.sql"),
+    include_str!("../migrations/sqlite/0003_upstream_checks_and_seeds.sql"),
+    include_str!("../migrations/sqlite/0004_virtual_snapshots.sql"),
+    include_str!("../migrations/sqlite/0005_virtual_config_history.sql"),
+];
+const POSTGRES_UP_TO_5: [&str; 5] = [
+    include_str!("../migrations/postgres/0001_core.sql"),
+    include_str!("../migrations/postgres/0002_proxy.sql"),
+    include_str!("../migrations/postgres/0003_upstream_checks_and_seeds.sql"),
+    include_str!("../migrations/postgres/0004_virtual_snapshots.sql"),
+    include_str!("../migrations/postgres/0005_virtual_config_history.sql"),
+];
+
+/// A database at schema 5 holding a queued scan job and a queued render
+/// job, as an E01 binary left it.
+async fn schema_5_with_jobs(url: &str, migrations: &[&str], int: &str, strict: &str) {
+    use sqlx::Connection;
+    sqlx::any::install_default_drivers();
+    let mut conn = sqlx::AnyConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE schema_migrations (number {int} PRIMARY KEY NOT NULL, \
+         applied_at {int} NOT NULL, min_compatible {int} NOT NULL){strict}"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for (i, sql) in migrations.iter().enumerate() {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO schema_migrations (number, applied_at, min_compatible) VALUES ($1, $2, 1)",
+        )
+        .bind(i64::try_from(i).unwrap() + 1)
+        .bind(T0)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    for (id, kind, key) in [
+        ("0190f5d2-0000-7000-8000-000000000001", "scan", "scan:old"),
+        (
+            "0190f5d2-0000-7000-8000-000000000002",
+            "render",
+            "render:old",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key, \
+             priority, state, attempts, max_attempts, not_before, capabilities_required, payload, \
+             fencing, timeout_ms, rearm) \
+             VALUES ($1, $2, $2, 1, $3, $4, 0, 'queued', 0, 3, 0, '[]', '{}', 0, 60000, 0)",
+        )
+        .bind(id)
+        .bind(T0)
+        .bind(kind)
+        .bind(key)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+}
+
+/// Migration 0006 puts the scan jobs queued before the upgrade in pool
+/// `scanners` (AD-56), so a scanners worker token leases them; other
+/// kinds stay pool-less.
+async fn queued_scans_join_the_scanners_pool(s: &SqlStore) {
+    let scan = s.job_by_key("scan", "scan:old").await.unwrap().unwrap();
+    assert_eq!(scan.pool.as_deref(), Some("scanners"));
+    let render = s.job_by_key("render", "render:old").await.unwrap().unwrap();
+    assert_eq!(render.pool, None);
+    let q = LeaseQuery {
+        kinds: vec!["scan".to_owned(), "render".to_owned()],
+        capabilities: Vec::new(),
+        max: 5,
+        holder: "worker-1".to_owned(),
+        ttl: 60_000,
+        pools: Some(vec!["scanners".to_owned()]),
+    };
+    let got = s.lease_jobs(&q, T0 + 1).await.unwrap();
+    let keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
+    assert_eq!(keys, ["scan:old"]);
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0006_puts_queued_scans_in_the_scanners_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.db");
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    schema_5_with_jobs(&url, &SQLITE_UP_TO_5, "INTEGER", " STRICT").await;
+    let s = SqlStore::open(&StoreTarget::Sqlite { path, readers: 2 }, T0)
+        .await
+        .unwrap();
+    queued_scans_join_the_scanners_pool(&s).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0006_puts_queued_scans_in_the_scanners_pool() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _) = fresh_schema(&base).await;
+    schema_5_with_jobs(&url, &POSTGRES_UP_TO_5, "BIGINT", "").await;
+    let s = SqlStore::open(
+        &StoreTarget::Postgres {
+            url,
+            max_connections: 4,
+        },
+        T0,
+    )
+    .await
+    .unwrap();
+    queued_scans_join_the_scanners_pool(&s).await;
 }
 
 fn postgres_url() -> Option<String> {
