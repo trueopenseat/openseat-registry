@@ -475,6 +475,59 @@ async fn allow_unscanned_publishes_without_a_scan() {
     assert_eq!(d2.state, DecisionState::Quarantined);
 }
 
+/// OQ-28, G5: in a repository that declared `allow_unscanned = true`, a
+/// decision left scanning when its scanner went away is published, not
+/// quarantined, both when a late verdict arrives (`record_verdict`) and by
+/// the start-up sweep (`fail_closed_uncovered`).
+#[tokio::test]
+async fn allow_unscanned_publishes_what_a_removed_scanner_left_behind() {
+    let (_dir, lc, blobs, mut repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    repo.config = serde_json::json!({ "allow_unscanned": true });
+    repo = lc
+        .store()
+        .update_repository(&repo, Outbox::new(), 2)
+        .await
+        .unwrap();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"late-verdict").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let (d2, a2) = staged(&lc, &blobs, &repo, "2.0", b"swept").await;
+    lc.validated(&p, &repo, &d2, &a2, 10).await.unwrap();
+
+    // Restarted without the scanner.
+    let after = lifecycle_without_scanners(&lc, &blobs);
+    let out = after.record_verdict(None, clean(a.digest)).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].state, DecisionState::Published, "the verdict path");
+    assert_eq!(after.fail_closed_uncovered(&repo).await.unwrap(), 1);
+    let d2 = lc.store().decision(d2.id).await.unwrap().unwrap();
+    assert_eq!(d2.state, DecisionState::Published, "the start-up sweep");
+    assert_eq!(d2.reason, None);
+    let published = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.published"))
+        .await
+        .unwrap();
+    assert_eq!(published.len(), 2);
+    assert!(
+        published.iter().all(|e| e.payload["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("fail-open"))),
+        "both audited as fail-open"
+    );
+    for digest in [a.digest, a2.digest] {
+        assert!(
+            lc.store()
+                .open_member_files(repo.id, "pkg")
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.digest == digest),
+            "served"
+        );
+    }
+}
+
 /// R7: a dead required scan quarantines every decision waiting on that
 /// digest with `lifecycle.scanner_unavailable`; a published one is left.
 #[tokio::test]

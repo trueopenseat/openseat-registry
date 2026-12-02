@@ -2,9 +2,10 @@
 //! never-seen files through a proxy, concurrently, per run file in
 //! `conformance/load/`; reports first-fetch p95 per repository type and
 //! outcome to `<CARGO_TARGET_TMPDIR>/conformance/load-report.json`, from
-//! the client's clock and from the server's
-//! `registry.first_fetch.duration` histogram. Its own test binary: it
-//! installs the process-wide meter provider.
+//! the client's clock (`p95_ms`, nearest rank) and from the server's
+//! `registry.first_fetch.duration` histogram (`server_p95_ms`, the upper
+//! bound of the bucket holding the 95th percentile). Its own test binary:
+//! it installs the process-wide meter provider.
 
 #![cfg(feature = "test-fixtures")]
 
@@ -48,8 +49,38 @@ fn p95(mut ms: Vec<u64>) -> u64 {
     ms[rank - 1]
 }
 
-/// The server's first-fetch histogram: (repo_type, outcome) → count.
-fn server_counts(exporter: &InMemoryMetricExporter) -> BTreeMap<(String, String), u64> {
+/// One server histogram data point: its count and its bucket counts over
+/// the upper bounds (seconds; the last bucket has none).
+#[derive(Clone, Debug, Default)]
+struct ServerHist {
+    count: u64,
+    bounds: Vec<f64>,
+    buckets: Vec<u64>,
+}
+
+impl ServerHist {
+    /// The p95 the buckets allow (nearest rank), in ms: the upper bound of
+    /// the bucket holding the 95th-percentile sample, so never below the
+    /// true p95. `None` when that bucket has no upper bound.
+    fn p95_ms(&self) -> Option<u64> {
+        if self.count == 0 {
+            return None;
+        }
+        let rank = (self.count * 95).div_ceil(100).max(1);
+        let mut seen = 0;
+        for (i, n) in self.buckets.iter().enumerate() {
+            seen += n;
+            if seen >= rank {
+                return self.bounds.get(i).map(|b| (b * 1000.0).round() as u64);
+            }
+        }
+        None
+    }
+}
+
+/// The server's first-fetch histogram: (repo_type, outcome) → its latest
+/// data point.
+fn server_hists(exporter: &InMemoryMetricExporter) -> BTreeMap<(String, String), ServerHist> {
     let mut out = BTreeMap::new();
     for rm in exporter.get_finished_metrics().unwrap() {
         for sm in rm.scope_metrics() {
@@ -67,8 +98,15 @@ fn server_counts(exporter: &InMemoryMetricExporter) -> BTreeMap<(String, String)
                             a.get("repo_type").cloned().unwrap_or_default(),
                             a.get("outcome").cloned().unwrap_or_default(),
                         );
-                        // Cumulative temporality: keep the latest count.
-                        out.insert(key, p.count());
+                        // Cumulative temporality: keep the latest point.
+                        out.insert(
+                            key,
+                            ServerHist {
+                                count: p.count(),
+                                bounds: p.bounds().collect(),
+                                buckets: p.bucket_counts().collect(),
+                            },
+                        );
                     }
                 }
             }
@@ -172,7 +210,7 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         up.stop();
     }
     provider.force_flush().unwrap();
-    let server = server_counts(&exporter);
+    let server = server_hists(&exporter);
     let mut p95s = Vec::new();
     for ((t, outcome), ms) in &samples {
         let n = ms.len();
@@ -181,7 +219,8 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             "outcome": outcome,
             "samples": n,
             "p95_ms": p95(ms.clone()),
-            "server_samples": server.get(&(t.clone(), outcome.clone())).copied().unwrap_or(0),
+            "server_samples": server.get(&(t.clone(), outcome.clone())).map_or(0, |h| h.count),
+            "server_p95_ms": server.get(&(t.clone(), outcome.clone())).and_then(ServerHist::p95_ms),
         }));
     }
     let doc = json!({ "first_fetch_p95": p95s, "runs": runs });
@@ -208,8 +247,35 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
     let pending = row("pending_503");
     assert!(served["server_samples"].as_u64().unwrap() >= served["samples"].as_u64().unwrap());
     assert!(pending["server_samples"].as_u64().unwrap() >= pending["samples"].as_u64().unwrap());
-    // Within its hold, a served first fetch takes less than the hold.
+    // Within its hold, a served first fetch takes less than the hold, by
+    // either clock; the server's bucket bound is never below its samples.
     assert!(served["p95_ms"].as_u64().unwrap() < 30_000);
+    let server_p95 = served["server_p95_ms"].as_u64().expect("a bounded bucket");
+    assert!(server_p95 <= 30_000, "{served}");
+    assert!(pending["server_p95_ms"].as_u64().is_some(), "{pending}");
+}
+
+#[test]
+fn the_server_p95_is_the_bound_of_its_bucket() {
+    let h = ServerHist {
+        count: 20,
+        bounds: vec![0.1, 1.0, 5.0],
+        buckets: vec![10, 8, 2, 0],
+    };
+    assert_eq!(h.p95_ms(), Some(5000), "rank 19 lies in (1, 5]");
+    let h = ServerHist {
+        count: 100,
+        bounds: vec![0.1, 1.0],
+        buckets: vec![96, 4, 0],
+    };
+    assert_eq!(h.p95_ms(), Some(100));
+    let open = ServerHist {
+        count: 1,
+        bounds: vec![0.1],
+        buckets: vec![0, 1],
+    };
+    assert_eq!(open.p95_ms(), None);
+    assert_eq!(ServerHist::default().p95_ms(), None);
 }
 
 #[test]

@@ -282,6 +282,25 @@ async fn crit7_workers_read_through_signed_expiring_urls() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(r.bytes().await.unwrap().len(), 10);
+        // A range outside the blob is the caller's 416, not a store error;
+        // so is a trailing '&' no reason to refuse the URL.
+        for range in [format!("bytes={}-", bytes.len()), "bytes=9-2".to_owned()] {
+            let r = http
+                .get(format!("{url}&"))
+                .header("range", &range)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+            assert_eq!(
+                r.headers().get("content-range").unwrap().to_str().unwrap(),
+                format!("bytes */{}", bytes.len())
+            );
+            assert_eq!(
+                r.json::<Value>().await.unwrap()["code"],
+                "request.range_not_satisfiable"
+            );
+        }
 
         // The digest changed: invalid, whatever the rest says.
         let hex = digest.trim_start_matches("sha256:");
@@ -334,4 +353,127 @@ async fn the_generated_blob_url_key_is_private() {
     let text = std::fs::read_to_string(&key).unwrap();
     assert_eq!(text.trim().len(), 64, "32 bytes as hex");
     reg.stop().await;
+}
+
+/// Leases the next scan job, waiting for its backoff to pass.
+async fn next_scan(reg: &Reg) -> Value {
+    for _ in 0..100 {
+        if let Some(j) = lease(reg, "worker-f", "1s").await.into_iter().next() {
+            return j;
+        }
+    }
+    panic!("no scan job became leasable");
+}
+
+/// G2: a scan reported `failed` (or an error verdict) at every attempt goes
+/// dead after `max_attempts`, and its file is quarantined with
+/// `lifecycle.scanner_unavailable`, through the result route (not the
+/// reaper).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_failed_until_dead_quarantines_its_file() {
+    for b in backends() {
+        let reg = start_external(b, TIMINGS).await;
+        reg.repo("stubs").await;
+        let up = reg
+            .upload(
+                "stubs",
+                "broken",
+                "1.0",
+                registry_testkit::stub_archive("broken", "1.0", None, None),
+            )
+            .await;
+        let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+        for attempt in 1..=5 {
+            let job = next_scan(&reg).await;
+            assert_eq!(job["attempt"], attempt);
+            let body = if attempt % 2 == 1 {
+                json!({
+                    "fencing": job["fencing"],
+                    "idempotency_key": job["idempotency_key"],
+                    "outcome": "failed",
+                    "error": { "code": "stub.broke", "message": "no" },
+                })
+            } else {
+                // The verdict path: an error result is a failure too.
+                json!({
+                    "fencing": job["fencing"],
+                    "idempotency_key": job["idempotency_key"],
+                    "outcome": "done",
+                    "result": {
+                        "scanner": { "name": "stub", "version": "1", "db_version": "0" },
+                        "status": "failed",
+                        "verdict": "error",
+                    },
+                })
+            };
+            let r = reg
+                .post(
+                    &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                    body,
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            assert_eq!(r.json()["status"], "recorded");
+        }
+        let d = reg.wait_state(&decision, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable");
+        let scan = reg.jobs("scan").await.remove(0);
+        assert_eq!(scan["state"], "dead");
+        assert_eq!(scan["attempts"], 5);
+        let r = reg
+            .get("/default/stubs/files/broken/1.0/broken-1.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.json()["code"], "artifact.quarantined");
+        reg.stop().await;
+    }
+}
+
+/// G3: a heartbeat for a scan no decision waits on any more answers
+/// `cancel: true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_tells_a_scan_nobody_waits_for_to_cancel() {
+    use registry_store::{LifecycleRepo, MembershipOp, Outbox, TransitionWrite};
+    use registry_types::DecisionState;
+    for b in backends() {
+        let reg = start_external(b, TIMINGS).await;
+        reg.repo("stubs").await;
+        let up = reg
+            .upload(
+                "stubs",
+                "moved",
+                "1.0",
+                registry_testkit::stub_archive("moved", "1.0", None, None),
+            )
+            .await;
+        let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+        let job = next_scan(&reg).await;
+        let id = job["id"].as_str().unwrap().to_owned();
+        let hb_path = format!("/api/v1/jobs/{id}/heartbeat");
+        let hb_body = json!({ "fencing": job["fencing"] });
+        let r = reg.post(&hb_path, hb_body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["cancel"], false, "the decision still waits");
+        // The decision moves out of scanning (as a policy rejection would).
+        let store = reg.state().store.clone();
+        store
+            .transition(
+                &[TransitionWrite {
+                    decision_id: decision.parse().unwrap(),
+                    from: DecisionState::Scanning,
+                    to: DecisionState::Rejected,
+                    reason: None,
+                    expected_revision: None,
+                    membership: MembershipOp::None,
+                }],
+                Outbox::new(),
+                registry_types::time::now_ms(),
+            )
+            .await
+            .unwrap();
+        let r = reg.post(&hb_path, hb_body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["cancel"], true, "nobody waits for this scan");
+        reg.stop().await;
+    }
 }
