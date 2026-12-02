@@ -137,6 +137,7 @@ struct Run {
 /// The scripted HTTP client: GET with its timeout; on `503` honour
 /// `Retry-After` and try again, up to `max_retries` times.
 async fn scripted_http(url: &str, timeout: Duration, max_retries: u32) -> Run {
+    registry_blob::install_crypto_provider();
     let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
     let t0 = Instant::now();
     let mut first_status = 0;
@@ -594,6 +595,7 @@ async fn run_snapshot(
     reg.wait_closed(SNAPSHOT_DAY).await;
 
     let timeout = dur(&c.timeout);
+    registry_blob::install_crypto_provider();
     let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
     let get = |path: String| {
         let http = http.clone();

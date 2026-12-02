@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs this whole workflow on the tagged commit and signs
+  # nothing unless every job of it passed (story 1.4 review F7).
+  workflow_call:
 
 permissions:
   contents: read
@@ -73,14 +76,15 @@ jobs:
           if-no-files-found: warn
 
   # The suites that can run on Postgres (story 1.1 crit 9, story 1.2 crit
-  # 1-9, story 1.3 crit 1-7, story 2.1 crit 1-7; spine Stack range 16–18):
-  # the store conformance suite, the end-to-end suite, the proxy suite, the
-  # lease API suite, the virtual and snapshot suite, the auth suite (with
-  # its route sweep), the client harness's auth scenarios and the load
-  # suite's auth lookup run. They are the only ones that read
-  # REGISTRY_TEST_POSTGRES_URL (the lifecycle, binary, metrics, other
-  # harness and load tests run on SQLite only); without it their Postgres
-  # runs are skipped, so this job is what proves Postgres.
+  # 1-9, story 1.3 crit 1-7, story 1.4, story 2.1 crit 1-7; spine Stack
+  # range 16–18): the store conformance suite, the end-to-end suite, the
+  # proxy suite, the lease API suite, the virtual and snapshot suite, the
+  # scheduler suite, the auth suite (with its route sweep), the client
+  # harness's auth scenarios and the load suite's auth lookup run. They are
+  # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
+  # binary, metrics, other harness and load tests run on SQLite only);
+  # without it their Postgres runs are skipped, so this job is what proves
+  # Postgres.
   test-postgres:
     runs-on: ubuntu-24.04
     strategy:
@@ -116,6 +120,8 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test lease_api --locked
       - name: Virtual repositories and snapshots on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test virtual_snapshots --locked
+      - name: Scheduler housekeeping and fence on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test scheduler --locked
       - name: Tokens, grants and the uniform 401 on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test auth --locked
       # Story 2.1 crit 7: the harness's auth scenarios and the auth lookup
@@ -133,3 +139,213 @@ jobs:
             target/tmp/conformance/auth-report.json
             target/tmp/conformance/load-auth-report.json
           if-no-files-found: warn
+
+  # Story 1.4 (crit 1–4, 6, 7): the HA install of three `serve` processes
+  # over Postgres and an S3-compatible service, the scripted UJ-1 run on
+  # both backends, the load suite v2 and the blob criteria on S3. The S3
+  # service is SeaweedFS's S3 API in a container (a service container
+  # cannot take its command line); nothing here talks to a real cloud.
+  test-ha:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      REGISTRY_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+      REGISTRY_TEST_S3_BUCKET: registry-test
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      # A test that would skip for want of Postgres or S3 fails here.
+      REGISTRY_TEST_REQUIRE_HA: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: S3-compatible service (SeaweedFS)
+        run: |
+          docker run -d --name s3 -p 8333:8333 chrislusf/seaweedfs:3.97 \
+            server -s3 -dir=/data -master.volumeSizeLimitMB=64 -volume.max=16
+          for i in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:8333/ && break
+            sleep 1
+          done
+          curl -fsS -X PUT http://127.0.0.1:8333/registry-test
+      - name: Not root
+        run: test "$(id -u)" -ne 0
+      - name: Blob criteria on S3
+        run: cargo test -p registry-blob --test s3 --locked
+      - name: HA replicas (scheduler hand-over, cross-replica consistency)
+        run: cargo test -p registry-server --features test-fixtures --test ha --locked
+      - name: UJ-1 on SQLite + FS and Postgres + S3
+        run: cargo test -p registry-server --features test-fixtures --test uj1 --locked
+      - name: Load suite v2
+        run: cargo test -p registry-server --features test-fixtures --test load_ha --locked -- --nocapture
+      - name: Load suite v2 report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-ha-report
+          path: target/tmp/conformance/
+          if-no-files-found: warn
+
+  # AD-20, AD-27: a replica of the previous build (the pull request's base)
+  # keeps working while this build migrates the shared schema.
+  rolling-upgrade:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Previous build on the schema this build migrates
+        run: scripts/rolling-upgrade-check.sh --base "${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+
+  # Story 1.4 crit 5 (R11): every release artefact is built, signed with a
+  # throwaway key made here (the real key is the owner's; release.yml),
+  # verified, and installed and started as a non-root user. The artefacts
+  # are kept with the run; nothing is published.
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml) and the static target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+      - name: Packaging tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools rpm
+      - uses: docker/setup-buildx-action@v3
+      # RSA: rpm 4.14 (RHEL/Rocky 8) cannot import or check EdDSA keys.
+      - name: Throwaway signing key
+        run: |
+          gpg --batch --passphrase '' --quick-generate-key "CI throwaway <ci@invalid>" rsa3072 sign 1d
+          fpr="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ {print $10; exit}')"
+          echo "OPENSEAT_SIGNING_KEY=$fpr" >>"$GITHUB_ENV"
+          gpg --batch --armor --export "$fpr" >"$RUNNER_TEMP/throwaway.asc"
+      - name: Build and sign
+        run: scripts/build-release.sh --sign --out dist
+      - name: Verify sums and signatures
+        run: scripts/verify-release.sh dist "$RUNNER_TEMP/throwaway.asc"
+      # Each tampering must fail for its own reason: a changed file at its
+      # sum; a changed file whose sums were redone, at its signature; a
+      # signature by another key, at that signature.
+      - name: A tampered artefact fails verification
+        run: |
+          refused() { # refused <dir> <expected message>
+            if out="$(scripts/verify-release.sh "$1" "$RUNNER_TEMP/throwaway.asc" 2>&1)"; then
+              echo "$1 verified: $out" >&2; return 1
+            fi
+            grep -qF -- "$2" <<<"$out" || { echo "$1: unexpected failure: $out" >&2; return 1; }
+          }
+          deb="$(cd dist && ls ./*.deb)"; deb="${deb#./}"
+          cp -r dist "$RUNNER_TEMP/t-sum"
+          printf 'x' >>"$RUNNER_TEMP/t-sum/$deb"
+          refused "$RUNNER_TEMP/t-sum" "a SHA-256 sum does not match"
+          cp -r dist "$RUNNER_TEMP/t-sig"
+          printf 'x' >>"$RUNNER_TEMP/t-sig/$deb"
+          (cd "$RUNNER_TEMP/t-sig" && sha256sum "$deb" >"$deb.sha256" &&
+            listed="$(awk '{print $2}' SHA256SUMS)" &&
+            for f in $listed; do cat "$f.sha256"; done >SHA256SUMS)
+          refused "$RUNNER_TEMP/t-sig" "the signature of SHA256SUMS does not verify"
+          cp -r dist "$RUNNER_TEMP/t-key"
+          export GNUPGHOME="$RUNNER_TEMP/other-gnupg"
+          mkdir -m 0700 "$GNUPGHOME"
+          gpg --batch --passphrase '' --quick-generate-key "Not the release key <x@invalid>" rsa3072 sign 1d
+          gpg --batch --yes --armor --detach-sign --output "$RUNNER_TEMP/t-key/$deb.asc" "$RUNNER_TEMP/t-key/$deb"
+          refused "$RUNNER_TEMP/t-key" "the signature of $deb does not verify"
+      - name: Static binary as the runner's user
+        run: |
+          test "$(id -u)" -ne 0
+          tar -xzf dist/openseat-registry-*-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
+          bin="$(ls -d "$RUNNER_TEMP"/openseat-registry-*/)openseat-registry"
+          "$bin" serve --data "$RUNNER_TEMP/static-data" --listen 127.0.0.1:18470 &
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:18470/readyz && break; sleep 0.2; done
+          curl -fsS http://127.0.0.1:18470/readyz
+          kill %1
+      - name: .deb on Ubuntu 22.04 and 24.04 (non-root)
+        run: |
+          for v in 22.04 24.04; do
+            docker run --rm -v "$PWD/dist:/dist:ro" "ubuntu:$v" bash -euxc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl /dist/openseat-registry_*_amd64.deb
+              mkdir -p /tmp/d && chown nobody /tmp/d
+              setpriv --reuid=nobody --regid=nogroup --clear-groups openseat-registry serve --data /tmp/d &
+              for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8470/readyz && break; sleep 0.2; done
+              curl -fsS http://127.0.0.1:8470/readyz
+              test "$(stat -c %U /tmp/d/registry.db)" = nobody
+            '
+          done
+      - name: .deb under systemd (dynamic user)
+        run: |
+          sudo apt-get install -y ./dist/openseat-registry_*_amd64.deb
+          systemd-analyze verify /usr/lib/systemd/system/openseat-registry.service
+          systemctl is-active openseat-registry
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8470/readyz && break; sleep 0.2; done
+          curl -fsS http://127.0.0.1:8470/readyz
+          pid="$(systemctl show -p MainPID --value openseat-registry)"
+          uid="$(awk '/^Uid:/ {print $2}' /proc/$pid/status)"
+          echo "openseat-registry runs as uid $uid"
+          test "$uid" -ne 0
+          sudo test -s /var/lib/openseat-registry/bootstrap-admin.token
+          sudo apt-get remove -y openseat-registry
+      - name: .rpm on Rocky Linux 8 and 9 (non-root)
+        run: |
+          for v in 8 9; do
+            docker run --rm -v "$PWD/dist:/dist:ro" -v "$RUNNER_TEMP/throwaway.asc:/key.asc:ro" "rockylinux:$v" bash -euxc '
+              rpmkeys --import /key.asc
+              rpmkeys --checksig /dist/openseat-registry-*.x86_64.rpm | grep "signatures OK"
+              dnf install -y /dist/openseat-registry-*.x86_64.rpm
+              test -f /usr/lib/systemd/system/openseat-registry.service
+              mkdir -p /tmp/d && chown nobody /tmp/d
+              setpriv --reuid=nobody --regid=nobody --clear-groups openseat-registry serve --data /tmp/d &
+              for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8470/readyz && break; sleep 0.2; done
+              curl -fsS http://127.0.0.1:8470/readyz
+              test "$(stat -c %U /tmp/d/registry.db)" = nobody
+            '
+          done
+      - name: OCI image (user 65532)
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          # The release image is an OCI archive (build-release.sh, `type=oci`);
+          # `docker load` reads only Docker archives, so copy it with skopeo.
+          command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          skopeo copy "oci-archive:$(ls dist/openseat-registry-*-oci.tar)" "docker-daemon:openseat-registry:$version"
+          test "$(docker image inspect -f '{{.Config.User}}' "openseat-registry:$version")" = "65532:65532"
+          docker run -d --name reg -p 127.0.0.1:28470:8470 "openseat-registry:$version"
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:28470/readyz && break; sleep 0.2; done
+          curl -fsS http://127.0.0.1:28470/readyz
+          pid="$(docker inspect -f '{{.State.Pid}}' reg)"
+          test "$(awk '/^Uid:/ {print $2}' /proc/$pid/status)" = 65532
+          docker rm -f reg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artefacts-unpublished
+          path: dist/
+          if-no-files-found: error

@@ -1,8 +1,10 @@
 # Load suite v1 for the stub repository type (E01, R13): first fetches of
 # never-seen files through a proxy, measured per repository type and
 # outcome. The suite (crates/registry-server/tests/load.rs) reads every file
-# here; ecosystem epics add one per type. Story 1.4 adds cached-index p95
-# during rescans (load suite v2).
+# here; ecosystem epics add one per type. Load suite v2
+# (crates/registry-server/tests/load_ha.rs, story 1.4) runs the same files
+# on SQLite + local blobs and on a three-replica Postgres + S3 install, and
+# adds cached-index p95 during rescans and event-commit throughput.
 
 repo_type = "stub"
 

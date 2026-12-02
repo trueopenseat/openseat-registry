@@ -253,6 +253,37 @@ impl SqlStore {
         Ok(tx)
     }
 
+    /// The fence of a scheduler-only write (AD-40), checked inside its
+    /// transaction: the lease must be held with this fencing number and
+    /// unexpired, else [`StoreError::FencedOut`]. On Postgres the lease row
+    /// is share-locked, so a takeover (`acquire_lease` updates the row)
+    /// waits until this transaction ends and cannot slip in between the
+    /// check and the write; SQLite has one writer.
+    pub(crate) async fn check_fence(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        fence: crate::model::Fence<'_>,
+        now: Millis,
+    ) -> StoreResult<()> {
+        let lock = match self.backend {
+            Backend::Postgres => " FOR SHARE",
+            Backend::Sqlite => "",
+        };
+        let held = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT fencing FROM leases WHERE name = $1 AND fencing = $2 AND expires_at > $3{lock}"
+        )))
+        .bind(fence.lease.to_owned())
+        .bind(fence.fencing)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        if held.is_none() {
+            return Err(StoreError::FencedOut);
+        }
+        Ok(())
+    }
+
     /// `max(a, b)` of two integers in this dialect.
     pub(crate) fn greatest(&self) -> &'static str {
         match self.backend {
@@ -577,3 +608,32 @@ pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
 }
 
 pub(crate) use rows::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AD-20, AD-27 (story 1.4 rolling upgrades): a replica of the previous
+    /// build keeps running while the next one migrates, so every migration
+    /// after the first declares a `min_compatible` below its own number,
+    /// and both backends declare the same.
+    #[test]
+    fn every_migration_keeps_the_previous_build_running() {
+        for backend in [Backend::Sqlite, Backend::Postgres] {
+            let m = backend.migrations();
+            for (i, (n, sql)) in m.iter().enumerate() {
+                assert_eq!(*n, i64::try_from(i).unwrap() + 1, "numbered in order");
+                let mc = min_compatible(sql);
+                assert!(mc >= 1, "{backend:?} {n} declares min_compatible");
+                if *n > 1 {
+                    assert!(mc < *n, "{backend:?} migration {n} has min_compatible {mc}");
+                }
+            }
+        }
+        let pairs = SQLITE_MIGRATIONS.iter().zip(POSTGRES_MIGRATIONS);
+        assert_eq!(SQLITE_MIGRATIONS.len(), POSTGRES_MIGRATIONS.len());
+        for ((n, s), (m, p)) in pairs {
+            assert_eq!((n, min_compatible(s)), (m, min_compatible(p)));
+        }
+    }
+}

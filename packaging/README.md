@@ -1,0 +1,154 @@
+# Packaging and releases
+
+`scripts/build-release.sh` builds every release artefact from one static
+binary (`x86_64-unknown-linux-musl`, server and admin CLI in one):
+
+| Artefact | For | Runs as |
+|---|---|---|
+| `openseat-registry-<v>-x86_64-unknown-linux-musl.tar.gz` | any x86_64 Linux | whoever starts it (`openseat-registry serve --data <dir>`) |
+| `openseat-registry_<v>_amd64.deb` | Ubuntu 22.04, 24.04 | a systemd dynamic user (`DynamicUser=yes`), started on install |
+| `openseat-registry-<v>-1.x86_64.rpm` | RHEL / Rocky Linux 8, 9 | a systemd dynamic user; enable and start it yourself |
+| `openseat-registry-<v>-oci.tar` | any OCI runtime | uid 65532, data in the volume `/var/lib/openseat-registry` |
+
+Each artefact has a `.sha256` file, `SHA256SUMS` lists them all, and a
+signed release adds `<file>.asc` and `SHA256SUMS.asc` (detached GnuPG
+signatures) and an rpm signature inside the `.rpm`. The OCI image is
+covered by the signed digest list: its archive is in `SHA256SUMS`, and its
+manifest digest is in `openseat-registry-<v>-oci.digest`
+(arch-epic OQ-29 is open; cosign can be added later without changing the
+artefacts). `scripts/verify-release.sh <dir> <public key>` checks all of it.
+Release builds never enable the `test-fixtures` feature; the script
+refuses a binary that does.
+
+The systemd unit (`openseat-registry.service`) runs `openseat-registry
+serve` with no arguments: with no `/etc/openseat-registry/registry.toml`
+every default applies (one process, SQLite and blobs under
+`/var/lib/openseat-registry`, `127.0.0.1:8470`). For HA, see
+`registry.toml.example`; files the configuration names (database URL,
+admin token, blob URL keys) must be readable by the dynamic user, so hand
+them over as systemd credentials in a drop-in:
+
+```ini
+# /etc/systemd/system/openseat-registry.service.d/secrets.conf
+[Service]
+LoadCredential=db-url:/etc/openseat-registry/secrets/db-url
+LoadCredential=admin-token:/etc/openseat-registry/secrets/admin-token
+LoadCredential=blob-url-k1.key:/etc/openseat-registry/secrets/blob-url-k1.key
+EnvironmentFile=/etc/openseat-registry/secrets/s3.env
+```
+
+and name them `/run/credentials/openseat-registry.service/<name>` in the
+configuration. `s3.env` holds `AWS_ACCESS_KEY_ID=…` and
+`AWS_SECRET_ACCESS_KEY=…` (with `blobs.s3.credentials = "env"`); make it
+owned by root with mode 0600. Never put the keys in an `Environment=`
+line: any local user can read those with `systemctl show`. On AWS,
+`credentials = "instance"` needs no keys at all.
+
+### S3 bucket: abort incomplete multipart uploads
+
+Before the first replica starts, give the bucket a lifecycle rule that
+aborts incomplete multipart uploads. A replica stages every upload under
+`staging/` (below `blobs.s3.prefix`, if set) and writes large bodies as a
+multipart upload; a crash in the middle leaves an incomplete multipart
+upload, whose parts are stored and billed but appear in no listing. The
+registry's staging sweep (`blobs.staging_ttl`, run by the scheduler)
+removes completed staging objects only, so it never sees these: the
+lifecycle rule is what removes them. A rule like this one (here for
+`prefix = "prod"`; with no prefix use `"Prefix": "staging/"`, or an empty
+`Filter` for the whole bucket, which is also safe):
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-multipart-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "prod/staging/" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
+    }
+  ]
+}
+```
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket openseat-registry \
+  --lifecycle-configuration file://lifecycle.json
+```
+
+`put-bucket-lifecycle-configuration` replaces the bucket's whole lifecycle
+configuration: if the bucket already has rules, add this one to them. Keep
+`DaysAfterInitiation` at 1 or more, so an upload in progress is never
+aborted. S3-compatible services that support lifecycle rules (MinIO, Ceph
+RGW, SeaweedFS and others) take the same rule through their own tools; on
+one that does not, list and abort old multipart uploads under `staging/`
+from time to time (`aws s3api list-multipart-uploads`,
+`abort-multipart-upload`).
+
+## CI
+
+- `ci.yml`, job `packaging` (every pull request): builds every artefact,
+  signs them with a throwaway key generated in the job, verifies sums and
+  signatures, and install-tests each one (the `.deb` under systemd on the
+  runner, the `.rpm` in Rocky Linux 8 and 9 containers, the OCI image with
+  docker, the static binary as the runner's user), checking each serves
+  `/readyz` as a non-root user. It keeps the artefacts with the run and
+  publishes nothing.
+- `release.yml` (tags `v*`): first runs the whole of `ci.yml` on the tagged
+  commit (`workflow_call`); the signing job `artefacts` needs it, so a
+  commit whose CI is red is never built for release or signed. The
+  `artefacts` job runs in the GitHub environment `release`, so it waits
+  for that environment's required reviewers and only it can read the key's
+  secrets. It builds the artefacts, signs them only when the release key
+  secret exists (otherwise it says so in a notice and in `NOT-SIGNED.txt`),
+  verifies them, and keeps them with the run. It does not publish a
+  release; publishing is a person's step.
+
+## Release signing (the project owner's step)
+
+No release key exists in the repository or in CI until the owner adds one.
+To add it:
+
+1. Create the release key on a trusted machine, offline if you can, and
+   decide who holds it and where its backup lives (record that in the
+   project's decision log). Make it an RSA key: the rpm of RHEL and Rocky
+   Linux 8 (4.14) can neither import nor check EdDSA (ed25519) keys.
+
+   ```sh
+   gpg --quick-generate-key "OpenSeat Registry releases <releases@…>" rsa4096 sign 2y
+   gpg --armor --export <fingerprint> > openseat-registry-release-key.asc
+   gpg --armor --export-secret-keys <fingerprint> > release-key.secret.asc
+   ```
+
+2. Create the `release` environment, which the signing job of
+   `release.yml` (`artefacts`, `environment: release`) runs in. Until it
+   exists GitHub creates it on the first tag run with no protection, so
+   create it before the first tag. In GitHub, open the repository's
+   **Settings → Environments → New environment**, name it `release`, and:
+   - tick **Required reviewers** and add the people who approve releases
+     (at least one besides whoever pushes tags, and tick **Prevent
+     self-review**), so every signing waits for a person's approval;
+   - under **Deployment branches and tags**, choose **Selected branches and
+     tags** and add the tag rule `v*`;
+   - under **Environment secrets**, add:
+     - `RELEASE_GPG_PRIVATE_KEY`: the whole content of
+       `release-key.secret.asc`;
+     - `RELEASE_GPG_PASSPHRASE`: its passphrase, if it has one.
+
+   If either secret was added earlier as a repository secret (**Settings →
+   Secrets and variables → Actions → Repository secrets**), delete it
+   there once the environment secrets exist: a repository secret is
+   readable by every workflow of the repository, an environment secret
+   only by a job that runs in `release` after its reviewers approve.
+
+   Then delete `release-key.secret.asc` from that machine.
+
+3. Publish `openseat-registry-release-key.asc` and its fingerprint where
+   users fetch them (the website, the README), so they can run
+   `scripts/verify-release.sh <dir> openseat-registry-release-key.asc` or
+   `rpm --import` it.
+
+4. Push a `v<version>` tag. The `release` run first runs the CI suite on
+   the tagged commit; when it passes, the `artefacts` job waits for a
+   reviewer to approve it under **Actions → the run → Review
+   deployments**. It then shows no "not signed" notice, and its verify
+   step checks every signature against the key's public half.

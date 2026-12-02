@@ -222,6 +222,20 @@ impl LeaseRepo for SqlStore {
         .map_err(map_error)?;
         Ok(())
     }
+
+    async fn fence_holds(&self, fence: crate::model::Fence<'_>, now: Millis) -> StoreResult<bool> {
+        // On the writer pool, so a takeover just committed is seen.
+        let held = sqlx::query(
+            "SELECT fencing FROM leases WHERE name = $1 AND fencing = $2 AND expires_at > $3",
+        )
+        .bind(fence.lease.to_owned())
+        .bind(fence.fencing)
+        .bind(now)
+        .fetch_optional(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(held.is_some())
+    }
 }
 
 impl BootstrapRepo for SqlStore {

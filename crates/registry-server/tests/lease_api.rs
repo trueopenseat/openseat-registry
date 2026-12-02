@@ -86,6 +86,7 @@ async fn crit6_leases_are_fenced_and_results_at_least_once() {
             let (base, token) = (reg.base.clone(), reg.token.clone());
             tokio::spawn(async move {
                 let t0 = Instant::now();
+                registry_blob::install_crypto_provider();
                 let r = reqwest::Client::new()
                     .post(format!("{base}/api/v1/jobs/lease"))
                     .bearer_auth(token)
@@ -265,6 +266,7 @@ async fn crit7_workers_read_through_signed_expiring_urls() {
         let digest = payload["digest"].as_str().unwrap();
         assert_eq!(digest, format!("sha256:{}", sha256_hex(&bytes)));
 
+        registry_blob::install_crypto_provider();
         let http = reqwest::Client::new();
         let r = http.get(&url).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);

@@ -1,0 +1,62 @@
+# OpenSeat Registry: `openseat-registry serve` as a dynamic, unprivileged
+# user (story 1.4, spine Packaging: systemd units with DynamicUser where
+# available). With no /etc/openseat-registry/registry.toml every default
+# applies: one process, SQLite and blobs under /var/lib/openseat-registry,
+# listening on 127.0.0.1:8470, the scheduler role included.
+#
+# Secrets the config names (store.url_file, bootstrap.admin_token_file,
+# blob URL keys) must be readable by the dynamic user: hand them over with
+# systemd credentials (LoadCredential=) in a drop-in and name them by
+# their path under $CREDENTIALS_DIRECTORY; see packaging/README.md.
+
+[Unit]
+Description=OpenSeat Registry
+Documentation=https://github.com/trueopenseat/openseat-registry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=openseat-registry
+Group=openseat-registry
+# /var/lib/openseat-registry: the database, blobs and the bootstrap admin
+# token of a single-process install.
+StateDirectory=openseat-registry
+StateDirectoryMode=0700
+# /etc/openseat-registry, read only.
+ConfigurationDirectory=openseat-registry
+ExecStart=/usr/bin/openseat-registry serve
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=30s
+UMask=0077
+LimitNOFILE=65536
+
+# No privilege at all: the default port is unprivileged.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

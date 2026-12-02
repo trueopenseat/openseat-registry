@@ -1,0 +1,40 @@
+# /etc/openseat-registry/registry.toml — example (config-schema.json).
+# Without this file every default applies: one process on SQLite with
+# blobs under /var/lib/openseat-registry, listening on 127.0.0.1:8470.
+# Check a file with `openseat-registry check --config <file>`.
+
+[server]
+listen = "127.0.0.1:8470"
+# public_url = "https://registry.example.org"
+# Roles of this process: serve, scheduler. In HA every replica may hold
+# both; exactly one runs the scheduler at a time (a fenced database lease).
+roles = ["serve", "scheduler"]
+
+# --- HA: several replicas over Postgres and S3 ------------------------------
+# [store]
+# backend = "postgres"
+# url_file = "/run/credentials/openseat-registry.service/db-url"
+#
+# [bootstrap]
+# admin_token_file = "/run/credentials/openseat-registry.service/admin-token"
+#
+# [[blob_urls.keys]]
+# kid = "k1"
+# file = "/run/credentials/openseat-registry.service/blob-url-k1.key"
+#
+# [blobs]
+# backend = "s3"
+# # Staging older than this is swept (minimum 1h; default 24h).
+# # staging_ttl = "24h"
+# [blobs.s3]
+# bucket = "openseat-registry"
+# prefix = "prod"
+# # endpoint = "https://s3.example.org"   # S3-compatible stores
+# # path_style = true
+# # Credentials never live here: "env" reads AWS_ACCESS_KEY_ID and
+# # AWS_SECRET_ACCESS_KEY, "instance" the instance or task role.
+# credentials = "env"
+# # The bucket needs a lifecycle rule that aborts incomplete multipart
+# # uploads (AbortIncompleteMultipartUpload, DaysAfterInitiation = 1):
+# # the staging sweep removes completed staging objects only
+# # (packaging/README.md, "S3 bucket").

@@ -98,6 +98,9 @@ fn print(v: &serde_json::Value) {
 }
 
 fn main() -> ExitCode {
+    // One TLS provider (rustls with ring) for every HTTP client in the
+    // process: the S3 client and the OTLP exporter.
+    registry_blob::install_crypto_provider();
     let cli = Cli::parse();
     match cli.command {
         Command::Check { config, data } => {

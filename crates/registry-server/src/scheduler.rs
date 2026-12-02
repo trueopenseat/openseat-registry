@@ -5,7 +5,7 @@
 use crate::app::AppState;
 use registry_jobs::InternalHandler;
 use registry_repo::Repos;
-use registry_store::{Job, LeaseRepo, Outbox, SqlStore};
+use registry_store::{Job, JobRepo, LeaseRepo, Outbox, SqlStore};
 use registry_types::Result;
 use registry_types::event::kind;
 use std::future::Future;
@@ -68,12 +68,39 @@ fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// Housekeeping that need not run every tick (staging sweep, dead-scan
+/// sweep) runs every this many ticks: once a minute at the default tick.
+const HOUSEKEEPING_EVERY: u64 = 6;
+
+const SHUTTING_DOWN: &str = "shutting down";
+
+/// Stops the scheduler's work on this process (lease lost or fenced out).
+async fn stand_down(
+    state: &AppState,
+    workers: &mut Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)>,
+    why: &str,
+) {
+    if let Some((tx, handles)) = workers.take() {
+        if why == SHUTTING_DOWN {
+            tracing::info!(instance = %state.instance, why, "scheduler stopping its work");
+        } else {
+            tracing::warn!(instance = %state.instance, why, "scheduler stopping its work");
+        }
+        let _ = tx.send(true);
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+    state.scheduler_active.store(false, Ordering::SeqCst);
+}
+
 /// Runs the election and, while this process holds the lease, the
 /// scheduler's work. Returns when `stop` turns true.
 pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let cfg = state.config.scheduler.clone();
     let mut renew = tokio::time::interval(cfg.renew_every.0);
     let mut tick = tokio::time::interval(cfg.tick.0);
+    let mut ticks: u64 = 0;
     let mut workers: Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)> = None;
     loop {
         tokio::select! {
@@ -92,52 +119,130 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
                         }
                         state.scheduler_active.store(true, Ordering::SeqCst);
                     }
-                    Ok(None) | Err(_) => {
-                        if let Some((tx, handles)) = workers.take() {
-                            tracing::warn!(instance = %state.instance, "scheduler lease lost; stopping its work");
-                            let _ = tx.send(true);
-                            for h in handles {
-                                let _ = h.await;
-                            }
-                        }
-                        state.scheduler_active.store(false, Ordering::SeqCst);
-                    }
+                    Ok(None) | Err(_) => stand_down(&state, &mut workers, "scheduler lease lost").await,
                 }
             }
             _ = tick.tick() => {
                 if state.scheduler_active.load(Ordering::SeqCst) {
-                    match state.jobs.reap().await {
-                        Ok(reaped) => {
-                            for j in &reaped {
-                                crate::lease::after_dead(state.lifecycle(), j).await;
-                            }
-                        }
-                        Err(e) => tracing::warn!(error = %e, "reaping expired leases failed"),
+                    ticks += 1;
+                    if let Err(FencedOut) = scheduler_tick(&state, ticks).await {
+                        // AD-40: a newer holder exists; stop until this
+                        // process acquires the lease again.
+                        stand_down(&state, &mut workers, "fenced out by a newer scheduler").await;
                     }
-                    state.jobs.record_queue_depths().await;
-                    close_days(&state).await;
-                    evict_view_cache(&state, cfg.view_cache_idle.0).await;
                 }
             }
         }
     }
-    if let Some((tx, handles)) = workers.take() {
-        let _ = tx.send(true);
-        for h in handles {
-            let _ = h.await;
-        }
-    }
+    stand_down(&state, &mut workers, SHUTTING_DOWN).await;
     let _ = state
         .store
         .release_lease(LEASE, &state.instance, state.clock.now())
         .await;
-    state.scheduler_active.store(false, Ordering::SeqCst);
+}
+
+/// A scheduler-only write, or the fence check before housekeeping, found
+/// the lease held by a newer holder (or expired).
+#[derive(Debug, PartialEq, Eq)]
+pub struct FencedOut;
+
+fn fenced(e: &registry_types::Error) -> bool {
+    e.code == registry_types::RegistryCode::StoreFencedOut
+}
+
+/// One tick of the active scheduler. Its writes carry this process's
+/// fencing number (AD-40).
+async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(), FencedOut> {
+    let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
+    let fence = registry_store::Fence {
+        lease: LEASE,
+        fencing,
+    };
+    match state.jobs.reap_fenced(Some(fence)).await {
+        Ok(reaped) => {
+            for j in &reaped {
+                crate::lease::after_dead(state.lifecycle(), j).await;
+            }
+        }
+        Err(e) if fenced(&e) => return Err(FencedOut),
+        Err(e) => tracing::warn!(error = %e, "reaping expired leases failed"),
+    }
+    state.jobs.record_queue_depths().await;
+    if close_days(state).await {
+        return Err(FencedOut);
+    }
+    housekeeping(state, ticks % HOUSEKEEPING_EVERY == 1).await
+}
+
+/// The tick's housekeeping: view-cache eviction every tick and, when
+/// `sweeps`, the dead-scan and staging sweeps. Each is idempotent (a CAS
+/// on the decision revision, TTL and idle cutoffs), so its writes carry no
+/// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
+/// before any of it, and a scheduler that no longer holds it does none of
+/// it and stands down (story 1.4 review F5). Public for the tests.
+pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result<(), FencedOut> {
+    let fence = registry_store::Fence {
+        lease: LEASE,
+        fencing: state.scheduler_fencing.load(Ordering::SeqCst),
+    };
+    match state.store.fence_holds(fence, state.clock.now()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(FencedOut),
+        Err(e) => {
+            tracing::warn!(error = %e, "checking the scheduler fence failed; housekeeping skipped");
+            return Ok(());
+        }
+    }
+    evict_view_cache(state, state.config.scheduler.view_cache_idle.0).await;
+    if sweeps {
+        sweep_dead_scans(state).await;
+        sweep_staging(state).await;
+    }
+    Ok(())
+}
+
+/// Quarantines what still waits on a scan that went dead when the
+/// quarantine after `job.dead` did not happen (a crash in between; story
+/// 1.2 note, INV-6).
+async fn sweep_dead_scans(state: &AppState) {
+    match state.store.dead_scans_waiting(100).await {
+        Ok(digests) => {
+            for d in digests {
+                match state.lifecycle().scan_dead_digest(d).await {
+                    Ok(q) if !q.is_empty() => tracing::warn!(
+                        digest = %d,
+                        quarantined = q.len(),
+                        "a required scan had gone dead; quarantined what still waited on it"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(digest = %d, error = %e, "dead-scan sweep failed"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "listing dead scans failed"),
+    }
+}
+
+/// Deletes staging objects older than `blobs.staging_ttl`: writes a crash
+/// interrupted (config-schema.json `blobs.staging_ttl`). On S3, completed
+/// staging objects only; incomplete multipart uploads are the bucket
+/// lifecycle rule's (packaging/README.md, "S3 bucket").
+async fn sweep_staging(state: &AppState) {
+    let ttl = state.config.blobs.staging_ttl.0;
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(ttl) else {
+        return;
+    };
+    match state.blobs.sweep_staging(cutoff).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(removed = n, "abandoned staging objects removed"),
+        Err(e) => tracing::warn!(code = %e.code, error = %e.message, "sweeping staging failed"),
+    }
 }
 
 /// Closes the UTC days that ended since the last close (AD-17, AD-39):
 /// on the first tick after midnight, or after a stop across several, each
 /// day once, under this process's fencing number (AD-40).
-async fn close_days(state: &AppState) {
+async fn close_days(state: &AppState) -> bool {
     let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
     match registry_lifecycle::snapshot::close_due_days(
         &state.store,
@@ -151,9 +256,12 @@ async fn close_days(state: &AppState) {
             for d in days {
                 tracing::info!(date = %d.date, last_seq = d.last_seq, "snapshot day closed");
             }
+            false
         }
+        Err(e) if fenced(&e) => true,
         Err(e) => {
-            tracing::warn!(code = %e.code, error = %e.message, "closing snapshot days failed")
+            tracing::warn!(code = %e.code, error = %e.message, "closing snapshot days failed");
+            false
         }
     }
 }

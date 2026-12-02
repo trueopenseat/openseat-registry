@@ -133,6 +133,7 @@ async fn a_repository_without_a_required_scanner_is_refused() {
         .await
         .unwrap();
     let token = std::fs::read_to_string(&running.token_file).unwrap();
+    registry_blob::install_crypto_provider();
     let http = reqwest::Client::new();
     let base = format!("http://{}", running.addr);
     http.post(format!("{base}/api/v1/orgs"))

@@ -1,0 +1,15 @@
+Package: openseat-registry
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: trueseat <packages@trueopenseat.invalid>
+Homepage: https://github.com/trueopenseat/openseat-registry
+Depends: systemd (>= 249), ca-certificates
+Description: OpenSeat Registry: a gated package registry
+ Proxies, hosts and snapshots package repositories behind a scan gate:
+ every byte is scanned before it is visible. One static binary runs as
+ one unprivileged process (SQLite, local blobs) or as several replicas
+ over Postgres and S3.
+ .
+ Supported platforms: Ubuntu 22.04 and 24.04, x86_64.
