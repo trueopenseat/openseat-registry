@@ -284,6 +284,7 @@ pub async fn start_with_clock(
     clock: SharedClock,
 ) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
+    registry_blob::install_crypto_provider();
     let fresh = !config.data.dir.exists();
     std::fs::create_dir_all(&config.data.dir).map_err(|e| {
         Error::new(

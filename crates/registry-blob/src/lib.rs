@@ -120,6 +120,14 @@ impl std::fmt::Debug for BlobBody {
     }
 }
 
+/// Installs rustls with ring as the process's TLS provider, once. The S3
+/// client (reqwest without a built-in provider, so no aws-lc) and every
+/// other reqwest client in the process need it before they are built;
+/// installing again is a no-op.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// The sha256 of some bytes.
 pub fn digest_of(bytes: &[u8]) -> Digest {
     let out: [u8; 32] = Sha256::digest(bytes).into();
@@ -204,10 +212,7 @@ impl BlobStore {
         if o.bucket.is_empty() {
             return Err(unavailable("blobs.s3.bucket is empty"));
         }
-        // TLS for the S3 client: rustls with ring, as everywhere else in
-        // the binary. Installing fails only when a provider is already
-        // installed, which is as good.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
         let mut b = AmazonS3Builder::new()
             .with_bucket_name(&o.bucket)
             .with_region(&o.region)

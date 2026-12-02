@@ -1,0 +1,294 @@
+//! An HA install for tests (story 1.4): several `openseat-registry serve`
+//! processes of the test-fixtures binary over one fresh Postgres schema and
+//! one S3 prefix on the S3-compatible test service. Needs
+//! `REGISTRY_TEST_POSTGRES_URL` and `REGISTRY_TEST_S3_ENDPOINT` (with
+//! `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`), else [`HaCluster::new`]
+//! returns `None` and the caller skips. When the tests run as root the
+//! processes run as `nobody` (65534): the registry is always started as a
+//! non-root user.
+
+use super::{Backend, Reg, postgres_url};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_openseat-registry");
+pub const TOKEN: &str = "osr_hahahahahahahahahahahahahahahahahahahaha";
+/// The uid processes run as when the tests run as root.
+pub const NOBODY: u32 = 65534;
+
+/// Whether this test process runs as root (`/proc/self/status` Uid).
+pub fn running_as_root() -> bool {
+    uid_of("self") == Some(0)
+}
+
+/// The real uid of a process, from `/proc/<pid>/status`.
+pub fn uid_of(pid: &str) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|u| u.parse().ok())
+}
+
+/// The S3-compatible service of the tests, when configured.
+pub fn s3_endpoint() -> Option<String> {
+    std::env::var("REGISTRY_TEST_S3_ENDPOINT")
+        .ok()
+        .filter(|e| !e.is_empty())
+}
+
+pub fn s3_bucket() -> String {
+    std::env::var("REGISTRY_TEST_S3_BUCKET")
+        .ok()
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "registry-test".to_owned())
+}
+
+/// Gives `path` (recursively) to `nobody` when running as root.
+pub fn hand_to_nobody(path: &Path) {
+    if !running_as_root() {
+        return;
+    }
+    let ok = Command::new("chown")
+        .args(["-R", &format!("{NOBODY}:{NOBODY}")])
+        .arg(path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "chown {}", path.display());
+}
+
+/// The `[store]`, `[bootstrap]`, `[blob_urls]` and `[blobs]` tables of one
+/// HA install, shared by its replicas.
+pub struct HaCluster {
+    pub dir: tempfile::TempDir,
+    /// The Postgres URL with this install's schema.
+    pub db_url: String,
+    pub prefix: String,
+}
+
+impl HaCluster {
+    /// A fresh install (schema and S3 prefix), or `None` without Postgres
+    /// or S3 configured.
+    pub async fn new(label: &str) -> Option<HaCluster> {
+        let (Some(base), Some(_)) = (postgres_url(), s3_endpoint()) else {
+            eprintln!(
+                "REGISTRY_TEST_POSTGRES_URL or REGISTRY_TEST_S3_ENDPOINT is not set: HA run skipped"
+            );
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = super::fresh_schema(&base).await;
+        std::fs::write(dir.path().join("db-url"), &db_url).unwrap();
+        std::fs::write(dir.path().join("admin.token"), TOKEN).unwrap();
+        std::fs::write(dir.path().join("k1.key"), "cd".repeat(32)).unwrap();
+        let prefix = format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            registry_types::id::RowId::new()
+        );
+        Some(HaCluster {
+            dir,
+            db_url,
+            prefix,
+        })
+    }
+
+    /// The shared tables (no `[server]`, `[data]` or scanners).
+    pub fn shared_text(&self) -> String {
+        let d = self.dir.path();
+        format!(
+            r#"
+[store]
+backend = "postgres"
+url_file = "{db}"
+[bootstrap]
+admin_token_file = "{token}"
+[[blob_urls.keys]]
+kid = "k1"
+file = "{key}"
+[blobs]
+backend = "s3"
+[blobs.s3]
+bucket = "{bucket}"
+prefix = "{prefix}"
+endpoint = "{endpoint}"
+path_style = true
+[telemetry]
+log_format = "text"
+"#,
+            db = d.join("db-url").display(),
+            token = d.join("admin.token").display(),
+            key = d.join("k1.key").display(),
+            bucket = s3_bucket(),
+            prefix = self.prefix,
+            endpoint = s3_endpoint().unwrap(),
+        )
+    }
+
+    /// The whole config of replica `name` (`timings` holds `[jobs]` and
+    /// `[scheduler]`; `scanners` the scanner tables).
+    pub fn config_text(&self, name: &str, timings: &str, scanners: &str) -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ninstance_name = \"{name}\"\n[data]\ndir = \"{data}\"\n{timings}\n{scanners}\n{shared}",
+            data = self.dir.path().join(name).display(),
+            shared = self.shared_text()
+        )
+    }
+
+    /// Starts replica `name` with these roles as a separate process.
+    pub fn spawn(&self, name: &str, roles: &str, timings: &str, scanners: &str) -> Replica {
+        let config = self.dir.path().join(format!("{name}.toml"));
+        std::fs::write(&config, self.config_text(name, timings, scanners)).unwrap();
+        hand_to_nobody(self.dir.path());
+        Replica::spawn(
+            name,
+            &config,
+            roles,
+            &self.dir.path().join(format!("{name}.log")),
+        )
+    }
+
+    /// A store handle on this install's schema (for fencing checks).
+    pub async fn store(&self) -> registry_store::SqlStore {
+        registry_store::SqlStore::open(
+            &registry_store::StoreTarget::Postgres {
+                url: self.db_url.clone(),
+                max_connections: 2,
+            },
+            registry_types::time::now_ms(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The scheduler lease: (holder, fencing, expires_at).
+    pub async fn scheduler_lease(&self) -> Option<(String, i64, i64)> {
+        use sqlx::{Connection, Row};
+        let mut conn = sqlx::AnyConnection::connect(&self.db_url).await.unwrap();
+        let row =
+            sqlx::query("SELECT holder, fencing, expires_at FROM leases WHERE name = 'scheduler'")
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+        let _ = conn.close().await;
+        row.map(|r| (r.get(0), r.get(1), r.get(2)))
+    }
+
+    /// Waits for a valid scheduler lease held by a holder `ok` accepts.
+    pub async fn wait_holder(
+        &self,
+        within: Duration,
+        ok: impl Fn(&str) -> bool,
+    ) -> (String, i64, Duration) {
+        let started = Instant::now();
+        loop {
+            if let Some((holder, fencing, expires)) = self.scheduler_lease().await
+                && expires > registry_types::time::now_ms()
+                && ok(&holder)
+            {
+                return (holder, fencing, started.elapsed());
+            }
+            assert!(
+                started.elapsed() < within,
+                "no acceptable scheduler within {within:?}: {:?}",
+                self.scheduler_lease().await
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// A client of replica `r` as the bootstrap admin.
+    pub fn client(&self, r: &Replica) -> Reg {
+        Reg::remote(&r.base, TOKEN, Backend::Postgres)
+    }
+}
+
+/// One `openseat-registry serve` process.
+pub struct Replica {
+    pub name: String,
+    pub base: String,
+    pub child: Child,
+    pub log: PathBuf,
+}
+
+impl Replica {
+    /// Starts the binary with `config` and `roles` (e.g. `serve,scheduler`),
+    /// as `nobody` when running as root, and waits for its address.
+    pub fn spawn(name: &str, config: &Path, roles: &str, log: &Path) -> Replica {
+        use std::os::unix::process::CommandExt;
+        let err = std::fs::File::create(log).unwrap();
+        let mut cmd = Command::new(BIN);
+        cmd.args(["serve", "--config"])
+            .arg(config)
+            .args(["--role", roles])
+            .env("OPENSEAT_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(err);
+        if running_as_root() {
+            cmd.uid(NOBODY).gid(NOBODY);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines();
+        let first = match lines.next() {
+            Some(Ok(l)) => l,
+            _ => panic!(
+                "{name} did not start: {}",
+                std::fs::read_to_string(log).unwrap_or_default()
+            ),
+        };
+        let addr = first
+            .strip_prefix("openseat-registry listening on http://")
+            .unwrap_or_else(|| panic!("{name}: unexpected first line {first}"))
+            .to_owned();
+        // Keep reading so the child never blocks on a full pipe.
+        std::thread::spawn(move || for _ in lines {});
+        Replica {
+            name: name.to_owned(),
+            base: format!("http://{addr}"),
+            child,
+            log: log.to_path_buf(),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// SIGKILL: no shutdown, no lease release.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Sends a signal by name (`STOP`, `CONT`, `TERM`).
+    pub fn signal(&self, sig: &str) {
+        let ok = Command::new("kill")
+            .arg(format!("-{sig}"))
+            .arg(self.pid().to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "kill -{sig} {}", self.pid());
+    }
+
+    pub fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .arg("-CONT")
+            .arg(self.child.id().to_string())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

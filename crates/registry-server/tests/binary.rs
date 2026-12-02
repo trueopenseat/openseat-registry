@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_openseat-registry");
 
 fn get(url: &str) -> (u16, String) {
+    registry_blob::install_crypto_provider();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -283,6 +284,7 @@ fn put(url: &str, token: &str, body: Vec<u8>) -> (u16, serde_json::Value) {
         .build()
         .unwrap();
     rt.block_on(async {
+        registry_blob::install_crypto_provider();
         let r = reqwest::Client::new()
             .put(url)
             .bearer_auth(token)
@@ -300,6 +302,7 @@ fn get_bytes(url: &str) -> (u16, Vec<u8>) {
         .build()
         .unwrap();
     rt.block_on(async {
+        registry_blob::install_crypto_provider();
         let r = reqwest::get(url).await.unwrap();
         (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
     })
