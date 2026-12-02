@@ -1,0 +1,51 @@
+# Client conformance scenarios for the stub repository type (E01).
+#
+# The harness (crates/registry-server/tests/client_conformance.rs) runs
+# every scenario of every file in this directory against a proxy of
+# `repo_type` over a local stub upstream, with each listed client, and
+# records per client and scenario how the hold met the client's timeout and
+# whether a 503 was retried to success. Ecosystem epics (E05, E07-E10) add a
+# file per type and pin their real clients here; the harness reads data
+# only, so adding scenarios needs no harness change.
+#
+# Durations are `<int>(ms|s|m|h)`. `expect` is one of:
+#   served_within_hold   - the first request streams the file
+#   served_after_retry   - 503 + Retry-After first, then a retry streams it
+#   flagged_client_timeout - the client's timeout is below the hold and it
+#                          gave up while held; the harness must flag it
+#                          (ADR-001 follow-up)
+
+repo_type = "stub"
+
+[[clients]]
+# E01's scripted HTTP client; real ecosystem clients arrive with E05, E07-E10.
+name = "scripted-http"
+driver = "scripted-http"
+version = "1"
+timeout = "60s"
+max_retries = 10
+
+[[scenarios]]
+name = "fast-scan-is-held-and-served"
+hold = "30s"
+scan_delay = "1s"
+expect = "served_within_hold"
+
+[[scenarios]]
+name = "slow-scan-503-then-retry"
+hold = "2s"
+scan_delay = "5s"
+expect = "served_after_retry"
+
+[[scenarios]]
+name = "hold-zero-503-then-retry"
+hold = "0s"
+scan_delay = "500ms"
+expect = "served_after_retry"
+
+[[scenarios]]
+name = "client-timeout-below-hold"
+hold = "4s"
+scan_delay = "3s"
+client_timeout = "1s"
+expect = "flagged_client_timeout"
