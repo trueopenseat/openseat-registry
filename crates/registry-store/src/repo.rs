@@ -513,6 +513,15 @@ pub trait VirtualRepo: Send + Sync {
         &self,
         member: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<RepoId>>> + Send;
+    /// The configuration of a virtual in force at `seq`: the one recorded
+    /// last at or before it. Every virtual save, and every save of a
+    /// member, records one in its transaction, at the change's `seq`.
+    /// `None` when none was recorded by then.
+    fn virtual_config_at(
+        &self,
+        virtual_id: RepoId,
+        seq: i64,
+    ) -> impl Future<Output = StoreResult<Option<VirtualConfig>>> + Send;
 }
 
 /// Closed UTC days (AD-17, AD-39).

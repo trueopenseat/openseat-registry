@@ -45,6 +45,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         4,
         include_str!("../../migrations/sqlite/0004_virtual_snapshots.sql"),
     ),
+    (
+        5,
+        include_str!("../../migrations/sqlite/0005_virtual_config_history.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -56,6 +60,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         4,
         include_str!("../../migrations/postgres/0004_virtual_snapshots.sql"),
+    ),
+    (
+        5,
+        include_str!("../../migrations/postgres/0005_virtual_config_history.sql"),
     ),
 ];
 

@@ -499,6 +499,18 @@ pub struct ViewDoc {
     pub last_used_at: Millis,
 }
 
+/// A virtual repository's configuration as of an event `seq` (story 1.3
+/// review F4): what its dated views resolve through.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualConfig {
+    /// The `seq` from which it is in force (until the next one's).
+    pub seq: i64,
+    /// The virtual's own config (its allowlist, its member names).
+    pub config: serde_json::Value,
+    /// Its members by position, each with its config then.
+    pub members: Vec<(RepoId, serde_json::Value)>,
+}
+
 /// A closed UTC day (AD-17, AD-39): its dated views show the memberships
 /// open at `last_seq`.
 #[derive(Clone, Debug, PartialEq, Eq)]

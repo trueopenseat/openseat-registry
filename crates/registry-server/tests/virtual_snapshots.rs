@@ -729,7 +729,8 @@ async fn an_undecidable_member_does_not_yield_to_a_later_one() {
 /// Review (F8, F10): a dated virtual over two members, each with an
 /// allowlist in play, resolves every name to the first member holding it
 /// on the day, inside the virtual's allowlist and the member's; after the
-/// virtual's members change, its dated index and dated downloads agree.
+/// virtual's members and allowlists change, its dated index and dated
+/// downloads still show the day's configuration (F4) and agree.
 #[tokio::test(flavor = "multi_thread")]
 async fn dated_virtuals_resolve_members_in_order_inside_allowlists() {
     for b in backends() {
@@ -802,21 +803,48 @@ async fn dated_virtuals_resolve_members_in_order_inside_allowlists() {
             }
         }
 
-        // The members change: whatever the dated index lists, its files
-        // download, with the bytes it names.
+        // The configuration changes after the day (F4): members reordered,
+        // the virtual's allowlist and a member's narrowed. The live view
+        // follows; the day still resolves through the configuration in
+        // force at its last_seq, and its files download with the bytes it
+        // names.
         let r = reg
             .send_patch(
                 "/api/v1/orgs/default/repos/w",
-                json!({ "revision": rev, "config": { "members": ["second", "first"], "allowlist": ["pkg", "extra"] } }),
+                json!({ "revision": rev, "config": { "members": ["second", "first"], "allowlist": ["pkg"] } }),
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let first = reg.get("/api/v1/orgs/default/repos/first").await.json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/first",
+                json!({ "revision": first["revision"], "config": { "allowlist": ["blocked"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let live = reg.get("/default/w/simple/pkg/").await;
+        assert_eq!(versions(&live.json()), ["2.0"], "live: second first now");
+        let live = reg.get("/default/w/simple/").await;
+        assert_eq!(live.json()["packages"], json!(["pkg"]));
+
+        let root = reg.get(&format!("{dated}/simple/")).await;
+        assert_eq!(root.json()["packages"], json!(["extra", "pkg"]));
         let doc = reg.get(&format!("{dated}/simple/pkg/")).await.json();
+        assert_eq!(versions(&doc), ["1.0"], "the day's members and order");
+        let extra = reg.get(&format!("{dated}/simple/extra/")).await;
+        assert_eq!(versions(&extra.json()), ["2.0"], "the day's allowlists");
         for f in doc["files"].as_array().unwrap() {
             let r = reg.get(f["url"].as_str().unwrap()).await;
             assert_eq!(r.status, StatusCode::OK, "{f}");
             assert_eq!(common::sha256_hex(&r.body), f["sha256"].as_str().unwrap());
         }
+        refused(
+            &reg.get(&format!("{dated}/files/pkg/2.0/pkg-2.0.tar.gz"))
+                .await,
+            StatusCode::NOT_FOUND,
+            "artifact.not_found",
+        );
         reg.stop().await;
     }
 }

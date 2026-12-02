@@ -181,6 +181,7 @@ impl RepositoryRepo for SqlStore {
         update_repository_tx(&mut tx, repo, now).await?;
         super::views::refuse_private_member_tx(&mut tx, repo).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
+        super::views::record_listing_virtuals_tx(&mut tx, repo.id).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {REPO_COLS} FROM repositories WHERE id = $1"
         )))

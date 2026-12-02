@@ -15,6 +15,11 @@
 //! holding a name wins it; nothing is merged across members. A member that
 //! cannot tell whether it holds a name (an unreachable upstream) ends the
 //! search with its error, so a later member never wins in its place.
+//!
+//! A dated virtual view resolves through the virtual's configuration in
+//! force at the day's `last_seq` (its allowlist, members, their order and
+//! their allowlists), recorded by `seq` with every save (review F4), so
+//! editing a virtual never changes what its past days show.
 
 use crate::settings::{IndexMode, RepoSettings};
 use crate::types::{Matched, MemberFileView, RenderCtx, RepoType};
@@ -55,6 +60,13 @@ fn no_file() -> Error {
 struct Member {
     repo: Repository,
     settings: RepoSettings,
+}
+
+/// A virtual as its dated views resolve it (see [`Repos::virtual_at`]).
+struct VirtualAt {
+    settings: RepoSettings,
+    members: Vec<Member>,
+    tag: String,
 }
 
 /// What one document of a view is rendered from.
@@ -159,7 +171,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 "d:{}:{}:{}",
                 d.date,
                 ctx_tag(&ctx),
-                self.members_fingerprint(repo).await?
+                self.virtual_at(repo, d.last_seq).await?.tag
             )),
             (View::Dated(d), _) => Some(format!("d:{}:{}", d.date, ctx_tag(&ctx))),
         };
@@ -316,9 +328,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         let file = (package.as_str(), version, filename);
         match (view, repo.kind) {
             (View::Dated(d), RepoKind::Virtual) => {
-                let v = RepoSettings::parse(repo.kind, &repo.config)?;
-                if v.allows(&package) {
-                    for m in self.members(repo).await? {
+                let at = self.virtual_at(repo, d.last_seq).await?;
+                if at.settings.allows(&package) {
+                    for m in at.members {
                         if self.dated_holds(&m, &package, d.last_seq).await? {
                             return self
                                 .lifecycle
@@ -435,15 +447,48 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(out)
     }
 
-    /// What a virtual's dated documents depend on besides the day: its own
-    /// revision and its members' ids and revisions, hashed.
-    async fn members_fingerprint(&self, repo: &Repository) -> Result<String> {
-        let mut parts = vec![json!(repo.revision)];
-        for m in self.members(repo).await? {
-            parts.push(json!([m.repo.id.to_string(), m.repo.revision]));
+    /// A virtual as of `seq` (F4): its own settings and its members, in
+    /// order, with their settings then, read from the configuration
+    /// recorded last at or before `seq`; `tag` names that configuration
+    /// for dated view keys. A virtual with no configuration recorded by
+    /// then (saved before migration 0005 and not since) resolves through
+    /// its current one, tagged with its and its members' revisions.
+    async fn virtual_at(&self, repo: &Repository, seq: i64) -> Result<VirtualAt> {
+        let tag_of =
+            |v: &Value| registry_blob::digest_of(v.to_string().as_bytes()).hex()[..16].to_owned();
+        let Some(vc) = self.store.virtual_config_at(repo.id, seq).await? else {
+            let members = self.members(repo).await?;
+            let mut parts = vec![json!(repo.revision)];
+            for m in &members {
+                parts.push(json!([m.repo.id.to_string(), m.repo.revision]));
+            }
+            return Ok(VirtualAt {
+                settings: RepoSettings::parse(repo.kind, &repo.config)?,
+                members,
+                tag: tag_of(&Value::Array(parts)),
+            });
+        };
+        let mut members = Vec::new();
+        for (id, config) in &vc.members {
+            let Some(mut r) = self.store.repository(*id).await? else {
+                continue;
+            };
+            let Ok(settings) = RepoSettings::parse(r.kind, config) else {
+                continue;
+            };
+            r.config = config.clone();
+            members.push(Member { repo: r, settings });
         }
-        let text = Value::Array(parts).to_string();
-        Ok(registry_blob::digest_of(text.as_bytes()).hex()[..16].to_owned())
+        let members_json: Vec<Value> = vc
+            .members
+            .iter()
+            .map(|(id, c)| json!([id.to_string(), c]))
+            .collect();
+        Ok(VirtualAt {
+            settings: RepoSettings::parse(repo.kind, &vc.config)?,
+            members,
+            tag: tag_of(&json!(["c", vc.config, members_json])),
+        })
     }
 
     /// Whether a member holds `package` now; a proxy reads its upstream
@@ -571,11 +616,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                 self.store.member_files_at(repo.id, package, seq).await?,
             ));
         }
-        let v = RepoSettings::parse(repo.kind, &repo.config)?;
-        if !v.allows(package) {
+        let at = self.virtual_at(repo, seq).await?;
+        if !at.settings.allows(package) {
             return Ok(Vec::new());
         }
-        for m in self.members(repo).await? {
+        for m in at.members {
             if !m.settings.allows(package) {
                 continue;
             }
@@ -617,10 +662,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         if repo.kind != RepoKind::Virtual {
             return names_of(repo.id).await;
         }
-        let v = RepoSettings::parse(repo.kind, &repo.config)?;
+        let at = self.virtual_at(repo, seq).await?;
+        let v = at.settings;
         // `false`: held by a member that listed no file of it then (F2).
         let mut names: BTreeMap<String, bool> = BTreeMap::new();
-        for m in self.members(repo).await? {
+        for m in at.members {
             for n in names_of(m.repo.id).await? {
                 if m.settings.allows(&n) && v.allows(&n) {
                     names.entry(n).or_insert(true);

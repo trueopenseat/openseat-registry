@@ -393,3 +393,54 @@ pub async fn a_public_virtual_lists_no_private_member<S: Store>(s: &S) {
         Visibility::Public
     );
 }
+
+/// A virtual's configuration is recorded by `seq` with each save of it or
+/// of a member (review F4), and read back as of any `seq`.
+pub async fn virtual_config_history<S: Store>(s: &S) {
+    let (o, a) = org_and_repo(s, "ha").await;
+    let b = repo(&o, "hb");
+    s.insert_repository(&b, Outbox::new(), T0).await.unwrap();
+    let mut v = repo(&o, "hv");
+    v.kind = RepoKind::Virtual;
+    v.config = serde_json::json!({ "members": ["hb", "ha"], "allowlist": ["p*"] });
+    let mut ob = Outbox::new();
+    ob.event(event("repository.created", v.id));
+    let created = s.insert_virtual(&v, &[b.id, a.id], ob, T0).await.unwrap()[0];
+    assert_eq!(s.virtual_config_at(v.id, created - 1).await.unwrap(), None);
+    let at = |seq| s.virtual_config_at(v.id, seq);
+    let first = at(created).await.unwrap().unwrap();
+    assert_eq!(first.seq, created);
+    assert_eq!(first.config, v.config);
+    assert_eq!(
+        first.members,
+        vec![(b.id, serde_json::json!({})), (a.id, serde_json::json!({}))]
+    );
+
+    let mut next = s.repository(v.id).await.unwrap().unwrap();
+    next.config = serde_json::json!({ "members": ["ha"] });
+    let mut ob = Outbox::new();
+    ob.event(event("repository.updated", v.id));
+    s.update_virtual(&next, &[a.id], ob, T0 + 1).await.unwrap();
+    let edited = s.last_seq().await.unwrap();
+    let mut member = s.repository(a.id).await.unwrap().unwrap();
+    member.config = serde_json::json!({ "allowlist": ["q"] });
+    let mut ob = Outbox::new();
+    ob.event(event("repository.updated", a.id));
+    s.update_repository(&member, ob, T0 + 2).await.unwrap();
+    let narrowed = s.last_seq().await.unwrap();
+
+    assert_eq!(
+        at(edited - 1).await.unwrap().unwrap(),
+        first,
+        "still the first"
+    );
+    let second = at(edited).await.unwrap().unwrap();
+    assert_eq!(second.config, next.config);
+    assert_eq!(second.members, vec![(a.id, serde_json::json!({}))]);
+    let third = at(narrowed + 10).await.unwrap().unwrap();
+    assert_eq!(third.seq, narrowed);
+    assert_eq!(
+        third.members,
+        vec![(a.id, serde_json::json!({ "allowlist": ["q"] }))]
+    );
+}

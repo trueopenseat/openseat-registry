@@ -6,7 +6,9 @@ use super::{
     MEMBER_FILE_COLS, REPO_COLS, SqlStore, get, map_error, member_file_from, parsed, repo_from,
     write_outbox,
 };
-use crate::model::{Blob, MemberFile, NewEvent, Outbox, Repository, SnapshotDay, ViewDoc};
+use crate::model::{
+    Blob, MemberFile, NewEvent, Outbox, Repository, SnapshotDay, ViewDoc, VirtualConfig,
+};
 use crate::repo::{SnapshotRepo, StoreError, StoreResult, VirtualRepo};
 use registry_types::event::{SNAPSHOT_CLOSED, subject};
 use registry_types::id::{RepoId, RowId};
@@ -276,6 +278,80 @@ pub(crate) async fn refuse_private_member_tx(
     }
 }
 
+/// Records the virtual's configuration as it stands in `tx` (its config,
+/// its members in order with theirs), at the highest `seq` written so far:
+/// the seq of the change's own event when it wrote one (review F4).
+pub(crate) async fn record_virtual_config_tx(
+    tx: &mut Transaction<'static, Any>,
+    virtual_id: RepoId,
+) -> StoreResult<()> {
+    let seq: i64 = get(
+        &sqlx::query("SELECT value FROM event_seq WHERE id = 1")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_error)?,
+        "value",
+    )?;
+    let own: String = get(
+        &sqlx::query("SELECT config FROM repositories WHERE id = $1")
+            .bind(virtual_id.to_string())
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_error)?,
+        "config",
+    )?;
+    let rows = sqlx::query(
+        "SELECT r.id AS id, r.config AS config FROM virtual_members vm
+         JOIN repositories r ON r.id = vm.member_id
+         WHERE vm.virtual_id = $1 ORDER BY vm.position",
+    )
+    .bind(virtual_id.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let parse = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|e| StoreError::Unavailable(format!("a stored config does not parse: {e}")))
+    };
+    let mut members = Vec::new();
+    for r in &rows {
+        let id: String = get(r, "id")?;
+        let config: String = get(r, "config")?;
+        members.push(serde_json::json!({ "id": id, "config": parse(&config)? }));
+    }
+    let doc = serde_json::json!({ "config": parse(&own)?, "members": members });
+    sqlx::query(
+        "INSERT INTO virtual_config (id, virtual_id, seq, config) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (virtual_id, seq) DO UPDATE SET config = excluded.config",
+    )
+    .bind(RowId::new().to_string())
+    .bind(virtual_id.to_string())
+    .bind(seq)
+    .bind(doc.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+/// Records the configuration of every virtual listing `member` (its
+/// config is part of theirs).
+pub(crate) async fn record_listing_virtuals_tx(
+    tx: &mut Transaction<'static, Any>,
+    member: RepoId,
+) -> StoreResult<()> {
+    let rows = sqlx::query("SELECT virtual_id FROM virtual_members WHERE member_id = $1")
+        .bind(member.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    for r in &rows {
+        let v: RepoId = parsed(r, "virtual_id")?;
+        record_virtual_config_tx(tx, v).await?;
+    }
+    Ok(())
+}
+
 impl VirtualRepo for SqlStore {
     async fn insert_virtual(
         &self,
@@ -289,6 +365,7 @@ impl VirtualRepo for SqlStore {
         set_members(&mut tx, repo.id, members).await?;
         refuse_private_member_tx(&mut tx, repo).await?;
         let seqs = write_outbox(self, &mut tx, &outbox, now).await?;
+        record_virtual_config_tx(&mut tx, repo.id).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(seqs)
     }
@@ -305,6 +382,7 @@ impl VirtualRepo for SqlStore {
         set_members(&mut tx, repo.id, members).await?;
         refuse_private_member_tx(&mut tx, repo).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
+        record_virtual_config_tx(&mut tx, repo.id).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {REPO_COLS} FROM repositories WHERE id = $1"
         )))
@@ -326,6 +404,41 @@ impl VirtualRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(|r| parsed(r, "member_id")).collect()
+    }
+
+    async fn virtual_config_at(
+        &self,
+        virtual_id: RepoId,
+        seq: i64,
+    ) -> StoreResult<Option<VirtualConfig>> {
+        let row = sqlx::query(
+            "SELECT seq, config FROM virtual_config WHERE virtual_id = $1 AND seq <= $2
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(virtual_id.to_string())
+        .bind(seq)
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let text: String = get(&row, "config")?;
+        let bad = |why: String| StoreError::Unavailable(format!("a virtual_config row: {why}"));
+        let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        let mut members = Vec::new();
+        for m in doc["members"].as_array().cloned().unwrap_or_default() {
+            let id = m["id"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| bad("a member without an id".to_owned()))?;
+            members.push((id, m["config"].clone()));
+        }
+        Ok(Some(VirtualConfig {
+            seq: get(&row, "seq")?,
+            config: doc["config"].clone(),
+            members,
+        }))
     }
 
     async fn virtuals_with_member(&self, member: RepoId) -> StoreResult<Vec<RepoId>> {
