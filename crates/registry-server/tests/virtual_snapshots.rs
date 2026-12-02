@@ -113,6 +113,19 @@ async fn crit1_the_first_member_holding_a_name_wins() {
         let doc = reg.get("/default/all/simple/other/").await;
         assert_eq!(doc.status, StatusCode::OK, "{}", doc.json());
         assert_eq!(versions(&doc.json()), ["1.0"]);
+        // As on the proxy's own path, the index read through the virtual
+        // pre-scans the winner's newest version (AD-38), before any
+        // download asks for it.
+        let d = reg
+            .wait_file_state("upstream", "other", "1.0", "published")
+            .await;
+        let staged = reg
+            .events(0)
+            .await
+            .into_iter()
+            .find(|e| e["type"] == "artifact.staged" && e["payload"]["decision_id"] == d["id"])
+            .unwrap();
+        assert_eq!(staged["payload"]["source"], "prescan");
         let r = reg.get(&file("all", "other", "1.0")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.body, other);
@@ -438,6 +451,27 @@ async fn crit4_a_day_closes_once_after_a_stopped_scheduler() {
         assert_eq!(closes.len(), 1, "one snapshot.closed");
         assert_eq!(closes[0]["payload"]["date"], DAY);
         assert_eq!(closes[0]["payload"]["last_seq"], before);
+
+        // listSnapshotDays filters by `from` and `to` (strict dates).
+        let next = utc_date(midnight() + DAY_MS);
+        clock.set(midnight() + 2 * DAY_MS + HOUR / 2);
+        reg.wait_closed(&next).await;
+        let all = reg.get("/api/v1/snapshots").await.json();
+        assert_eq!(all["items"][0]["date"], DAY);
+        assert_eq!(all["items"][1]["date"], next);
+        let from = format!("/api/v1/snapshots?from={next}");
+        let r = reg.get(&from).await.json();
+        assert_eq!(r["items"].as_array().unwrap().len(), 1);
+        assert_eq!(r["items"][0]["date"], next);
+        let r = reg.get(&format!("/api/v1/snapshots?to={DAY}")).await.json();
+        assert_eq!(r["items"].as_array().unwrap().len(), 1);
+        assert_eq!(r["items"][0]["date"], DAY);
+        for (q, field) in [("from=2030-3-10", "from"), ("to=yesterday", "to")] {
+            let r = reg.get(&format!("/api/v1/snapshots?{q}")).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}");
+            assert_eq!(r.json()["code"], "request.invalid");
+            assert_eq!(r.json()["detail"]["field"], field);
+        }
         reg.stop().await;
     }
 }
@@ -537,6 +571,14 @@ async fn crit5_dated_views_show_history() {
         let r = reg.get(&format!("/default/h@{today}/simple/")).await;
         refused(&r, StatusCode::NOT_FOUND, "snapshot.not_closed");
         assert_eq!(r.json()["detail"]["last_closed"], DAY);
+        // Hosted and virtual repositories are observed from the day they
+        // were created (AD-39): the day before is before observation.
+        let before = utc_date(midnight() - DAY_MS);
+        for repo in ["h", "v"] {
+            let r = reg.get(&format!("/default/{repo}@{before}/simple/")).await;
+            refused(&r, StatusCode::NOT_FOUND, "snapshot.before_observation");
+            assert_eq!(r.json()["detail"]["observed_from"], DAY);
+        }
         reg.stop().await;
     }
 }
@@ -633,6 +675,13 @@ async fn crit7_before_observation_is_an_error() {
         let r = reg.get(&format!("/default/px@{DAY}/simple/")).await;
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(r.json()["packages"], json!(["pkg"]));
+        // Its package doc too, although the proxy's observation of pkg is
+        // past metadata_ttl now: a dated read never refreshes from the
+        // upstream nor pre-scans (OQ-5).
+        let r = reg.get(&format!("/default/px@{DAY}/simple/pkg/")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(versions(&r.json()), ["1.0"]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             (up.doc_hits(), up.file_hits()),
             (docs, files),
@@ -674,6 +723,286 @@ async fn an_undecidable_member_does_not_yield_to_a_later_one() {
         );
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// Review (F8, F10): a dated virtual over two members, each with an
+/// allowlist in play, resolves every name to the first member holding it
+/// on the day, inside the virtual's allowlist and the member's; after the
+/// virtual's members change, its dated index and dated downloads agree.
+#[tokio::test(flavor = "multi_thread")]
+async fn dated_virtuals_resolve_members_in_order_inside_allowlists() {
+    for b in backends() {
+        let (reg, clock) = at_day(b).await;
+        reg.repo("second").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "first", "kind": "hosted", "repo_type": "stub",
+                        "config": { "allowlist": ["pkg", "blocked"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        for (repo, name, version) in [
+            ("first", "pkg", "1.0"),
+            ("first", "blocked", "1.0"),
+            ("first", "extra", "1.0"),
+            ("second", "pkg", "2.0"),
+            ("second", "extra", "2.0"),
+            ("second", "blocked", "2.0"),
+        ] {
+            reg.publish(repo, name, version).await;
+        }
+        let r = reg
+            .create_virtual(
+                "w",
+                &["first", "second"],
+                json!({ "allowlist": ["pkg", "extra"] }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let rev = r.json()["revision"].clone();
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+
+        let dated = format!("/default/w@{DAY}");
+        let root = reg.get(&format!("{dated}/simple/")).await;
+        assert_eq!(root.json()["packages"], json!(["extra", "pkg"]));
+        let pkg = reg.get(&format!("{dated}/simple/pkg/")).await;
+        assert_eq!(versions(&pkg.json()), ["1.0"], "first holds pkg");
+        let extra = reg.get(&format!("{dated}/simple/extra/")).await;
+        assert_eq!(
+            versions(&extra.json()),
+            ["2.0"],
+            "first's allowlist leaves extra to second"
+        );
+        let blocked = reg.get(&format!("{dated}/simple/blocked/")).await;
+        assert_eq!(
+            blocked.status,
+            StatusCode::NOT_FOUND,
+            "the virtual's allowlist"
+        );
+        for (name, version, status) in [
+            ("pkg", "1.0", StatusCode::OK),
+            ("pkg", "2.0", StatusCode::NOT_FOUND),
+            ("extra", "2.0", StatusCode::OK),
+            ("extra", "1.0", StatusCode::NOT_FOUND),
+            ("blocked", "1.0", StatusCode::NOT_FOUND),
+            ("blocked", "2.0", StatusCode::NOT_FOUND),
+        ] {
+            let r = reg
+                .get(&format!(
+                    "{dated}/files/{name}/{version}/{name}-{version}.tar.gz"
+                ))
+                .await;
+            if status == StatusCode::OK {
+                assert_eq!(r.status, status, "{name} {version}");
+            } else {
+                refused(&r, status, "artifact.not_found");
+            }
+        }
+
+        // The members change: whatever the dated index lists, its files
+        // download, with the bytes it names.
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/w",
+                json!({ "revision": rev, "config": { "members": ["second", "first"], "allowlist": ["pkg", "extra"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let doc = reg.get(&format!("{dated}/simple/pkg/")).await.json();
+        for f in doc["files"].as_array().unwrap() {
+            let r = reg.get(f["url"].as_str().unwrap()).await;
+            assert_eq!(r.status, StatusCode::OK, "{f}");
+            assert_eq!(common::sha256_hex(&r.body), f["sha256"].as_str().unwrap());
+        }
+        reg.stop().await;
+    }
+}
+
+/// Review (F12): a yank and an unyank in a member show in a live virtual's
+/// document (the view key covers `yanked`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yank_shows_through_a_live_virtual() {
+    for b in backends() {
+        let reg = common::start(b).await;
+        reg.repo("h").await;
+        let (id, _) = reg.publish("h", "pkg", "1.0").await;
+        let r = reg.create_virtual("v", &["h"], json!({})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let doc = reg.get("/default/v/simple/pkg/").await.json();
+        assert_eq!(doc["files"][0]["yanked"], false);
+        for (t, yanked) in [("yank", true), ("unyank", false)] {
+            let r = reg.transition(&id, t).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            reg.wait_json("/default/v/simple/pkg/", |v| {
+                v["files"][0]["yanked"] == yanked
+            })
+            .await;
+        }
+        reg.stop().await;
+    }
+}
+
+/// Review (F13): a virtual's `listPackages` pages through every resolved
+/// name once, with the file count of the member each resolves to.
+#[tokio::test(flavor = "multi_thread")]
+async fn virtual_packages_page_with_the_resolving_members_counts() {
+    for b in backends() {
+        let reg = common::start(b).await;
+        reg.repo("a").await;
+        reg.repo("b").await;
+        reg.publish("a", "pkg", "1.0").await;
+        for (name, version) in [
+            ("pkg", "2.0"),
+            ("pkg", "2.1"),
+            ("alpha", "1.0"),
+            ("zed", "1.0"),
+        ] {
+            reg.publish("b", name, version).await;
+        }
+        let r = reg.create_virtual("v", &["a", "b"], json!({})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let mut seen = Vec::new();
+        let mut path = "/api/v1/orgs/default/repos/v/packages?limit=1".to_owned();
+        loop {
+            let page = reg.get(&path).await.json();
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{page}");
+            seen.push((
+                items[0]["name"].as_str().unwrap().to_owned(),
+                items[0]["files"].as_i64().unwrap(),
+            ));
+            match page["next_cursor"].as_str() {
+                Some(c) => {
+                    path = format!("/api/v1/orgs/default/repos/v/packages?limit=1&cursor={c}")
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                ("alpha".to_owned(), 1),
+                ("pkg".to_owned(), 1),
+                ("zed".to_owned(), 1)
+            ],
+            "pkg counts a's one file, not b's two"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Review (F16): the Description's virtual, hosted `internal` then proxy
+/// `upstream`: a dated read shows both members' history (the proxy's
+/// fetched-and-published files), contacting no upstream, and a file of the
+/// proxy member quarantined since is refused on the dated and live paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosted_and_proxy_virtual_serves_history_behind_the_live_gate() {
+    for b in backends() {
+        let up = StubUpstream::start().await;
+        let other = up.add_stub("other", "1.0", None, 0);
+        let (reg, clock) = at_day(b).await;
+        reg.repo("internal").await;
+        reg.proxy("upstream", &up.url, json!({})).await;
+        let r = reg
+            .create_virtual("mix", &["internal", "upstream"], json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.publish("internal", "pkg", "1.0").await;
+        // Read through the virtual on the day: the pre-scan publishes it.
+        let doc = reg.get("/default/mix/simple/other/").await;
+        assert_eq!(doc.status, StatusCode::OK, "{}", doc.json());
+        let d = reg
+            .wait_file_state("upstream", "other", "1.0", "published")
+            .await;
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+
+        let (docs, files) = (up.doc_hits(), up.file_hits());
+        let dated = format!("/default/mix@{DAY}");
+        let root = reg.get(&format!("{dated}/simple/")).await;
+        assert_eq!(root.json()["packages"], json!(["other", "pkg"]));
+        let doc = reg.get(&format!("{dated}/simple/other/")).await;
+        assert_eq!(versions(&doc.json()), ["1.0"]);
+        let r = reg
+            .get(&format!("{dated}/files/other/1.0/other-1.0.tar.gz"))
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, other);
+
+        let r = reg
+            .transition(d["id"].as_str().unwrap(), "quarantine")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let doc = reg.get(&format!("{dated}/simple/other/")).await;
+        assert_eq!(versions(&doc.json()), ["1.0"], "the index is history");
+        refused(
+            &reg.get(&format!("{dated}/files/other/1.0/other-1.0.tar.gz"))
+                .await,
+            StatusCode::FORBIDDEN,
+            "artifact.quarantined",
+        );
+        assert_eq!(
+            (up.doc_hits(), up.file_hits()),
+            (docs, files),
+            "dated reads contact no upstream"
+        );
+        refused(
+            &reg.get(&file("mix", "other", "1.0")).await,
+            StatusCode::FORBIDDEN,
+            "artifact.quarantined",
+        );
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review (F18): a private repository's dated paths and a private virtual
+/// answer an anonymous caller the uniform `401` before any date or
+/// resolution check (INV-7), as an unknown repository does; the admin
+/// reads them.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_dated_and_virtual_paths_answer_the_uniform_401() {
+    for b in backends() {
+        let (reg, clock) = at_day(b).await;
+        reg.repo("open").await;
+        for body in [
+            json!({ "name": "p", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+            json!({ "name": "pv", "kind": "virtual", "repo_type": "stub", "visibility": "private",
+                    "config": { "members": ["p"] } }),
+        ] {
+            let r = reg.post("/api/v1/orgs/default/repos", body).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        }
+        reg.publish("p", "pkg", "1.0").await;
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        let today = utc_date(midnight() + DAY_MS);
+        for path in [
+            format!("/default/p@{DAY}/simple/"),
+            format!("/default/p@{DAY}/files/pkg/1.0/pkg-1.0.tar.gz"),
+            "/default/p@2030-3-10/simple/".to_owned(),
+            format!("/default/p@{today}/simple/"),
+            "/default/pv/simple/pkg/".to_owned(),
+            format!("/default/pv@{DAY}/simple/pkg/"),
+            file("pv", "pkg", "1.0"),
+            format!("/default/ghost@{DAY}/simple/"),
+        ] {
+            let r = reg.get(&path).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(r.json()["code"], "auth.unauthorized", "{path}");
+        }
+        for path in [
+            format!("/default/p@{DAY}/simple/pkg/"),
+            format!("/default/pv@{DAY}/simple/pkg/"),
+        ] {
+            let r = reg.admin_get(&path).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+            assert_eq!(versions(&r.json()), ["1.0"]);
+        }
+        reg.stop().await;
     }
 }
 

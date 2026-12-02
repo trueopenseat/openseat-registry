@@ -667,6 +667,17 @@ async fn allow_unscanned_is_the_only_way_to_save_without_a_scanner() {
             )
             .await;
         assert_eq!(r.json()["code"], "repo.no_required_scanner");
+        // A virtual holds nothing of its own to scan: it saves over an
+        // unscanned member without declaring allow_unscanned itself.
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "v", "kind": "virtual", "repo_type": "stub",
+                        "config": { "members": ["open"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(r.json()["effective"]["fail_open"], false);
         reg.stop().await;
     }
 }
