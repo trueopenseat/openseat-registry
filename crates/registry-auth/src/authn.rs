@@ -192,10 +192,12 @@ impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
                     Principal::user(&user.id.to_string(), Some(&token_id)),
                     grants,
                     owner_rights(&bindings),
-                ))
+                )
+                .expiring(row.expires_at))
             }
             (kinds::WORKER, "installation") => {
-                Ok(Caller::worker(Principal::worker_token(&token_id), grants))
+                Ok(Caller::worker(Principal::worker_token(&token_id), grants)
+                    .expiring(row.expires_at))
             }
             // Kinds minted by /oauth/token arrive with stories 2.3 and E11.
             _ => Err(Ok(Refusal::Unknown)),

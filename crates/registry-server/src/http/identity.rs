@@ -722,6 +722,23 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
             .into());
         }
     };
+    // A token never outlives the token that issues it (code review
+    // 2026-12-02, F2): without `expires_in` it inherits the issuing
+    // token's expiry; an `expires_in` that ends later is refused.
+    let expires_at = match (c.expires_at(), expires_at) {
+        (None, e) => e,
+        (Some(parent), Some(e)) if e > parent => {
+            if ttl.is_some() {
+                return Err(invalid(
+                    "expires_in",
+                    "at most the remaining lifetime of the issuing token",
+                )
+                .into());
+            }
+            Some(parent)
+        }
+        (Some(parent), e) => Some(e.unwrap_or(parent)),
+    };
     let value = openseat_token::generate()
         .map_err(|e| Error::new(RegistryCode::StoreUnavailable, e.to_string()))?;
     let row = TokenRow {

@@ -8,6 +8,12 @@
 -- admin principals lease). Forward-only: never edit after a release
 -- contains it. The other backend's file of the same number holds the same
 -- logical schema (AD-27).
+-- Upgrade lock (Postgres): the five events_* indexes below are built with
+-- plain CREATE INDEX inside the migration transaction, so writes to
+-- `events` (and with them every lifecycle write, which appends an event)
+-- wait until the builds finish; reads continue. The wait grows with the
+-- size of `events`. Kept as is by code review 2026-12-02 (F7): the
+-- migration runner has no CONCURRENTLY (non-transactional) path yet.
 CREATE TABLE users (
     id TEXT PRIMARY KEY NOT NULL,
     created_at BIGINT NOT NULL,

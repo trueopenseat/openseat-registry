@@ -593,6 +593,88 @@ async fn the_installation_maximum_caps_personal_tokens() {
     reg.stop().await;
 }
 
+/// A token never outlives the personal token that issues it (code review
+/// 2026-12-02, F2): without `expires_in` the new token inherits the
+/// issuing token's `expires_at`; an `expires_in` that ends later is
+/// `400 request.invalid {field: expires_in}`; a shorter one is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_never_outlives_the_token_that_issues_it() {
+    for b in backends() {
+        let (reg, clock) = start_clocked(b).await;
+        let alice = user(&reg, "alice").await;
+        bind(&reg, &alice, "reader", "acme/internal").await;
+        let read = grants(&[("read", "acme/internal")]);
+        let parent = ok_json(
+            &reg,
+            Method::POST,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "short", "owner": alice, "grants": read, "expires_in": "1h" }),
+        )
+        .await;
+        let parent_expiry = parent["expires_at"].as_str().unwrap().to_owned();
+        let tok = parent["token"].as_str().unwrap().to_owned();
+        let issue = |expires: Option<&str>| {
+            let mut body = json!({ "kind": "personal", "name": "child", "grants": read });
+            if let Some(e) = expires {
+                body["expires_in"] = json!(e);
+            }
+            body
+        };
+        let seq = reg.last_seq().await;
+        // Longer than the parent: refused, nothing written.
+        for longer in ["2h", "1d"] {
+            let r = call(
+                &reg,
+                Method::POST,
+                "/api/v1/tokens",
+                Auth::Bearer(&tok),
+                Some(issue(Some(longer))),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{longer}: {}", r.json());
+            assert_eq!(r.json()["code"], "request.invalid");
+            assert_eq!(r.json()["detail"]["field"], "expires_in");
+        }
+        assert_eq!(reg.last_seq().await, seq, "nothing was written");
+        // No expires_in: the parent's expiry, to the millisecond.
+        let child = call(
+            &reg,
+            Method::POST,
+            "/api/v1/tokens",
+            Auth::Bearer(&tok),
+            Some(issue(None)),
+        )
+        .await;
+        assert_eq!(child.status, StatusCode::CREATED, "{}", child.json());
+        assert_eq!(
+            child.json()["expires_at"].as_str(),
+            Some(parent_expiry.as_str()),
+            "the child inherits the parent's expires_at"
+        );
+        // Shorter than the parent: kept as asked.
+        let short = call(
+            &reg,
+            Method::POST,
+            "/api/v1/tokens",
+            Auth::Bearer(&tok),
+            Some(issue(Some("30m"))),
+        )
+        .await;
+        assert_eq!(short.status, StatusCode::CREATED, "{}", short.json());
+        assert_eq!(lifetime_ms(&short.json()), Some(30 * 60_000));
+        // The inherited expiry is enforced: the child stops with the parent.
+        let child_tok = child.json()["token"].as_str().unwrap().to_owned();
+        let me = get(&reg, "/api/v1/users/me", Auth::Bearer(&child_tok)).await;
+        assert_eq!(me.status, StatusCode::OK);
+        clock.set(ms_of(&parent_expiry));
+        for t in [&tok, &child_tok] {
+            let me = get(&reg, "/api/v1/users/me", Auth::Bearer(t)).await;
+            assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+        }
+        reg.stop().await;
+    }
+}
+
 /// Crit 3: one token, Basic with any username and Bearer, across two
 /// organisations; the scheme name is matched without regard to case.
 #[tokio::test(flavor = "multi_thread")]

@@ -2,7 +2,7 @@
 
 use crate::grant::{Action, Grant, Resource, glob_match};
 use crate::unauthorized;
-use registry_types::{Error, Principal, RegistryCode};
+use registry_types::{Error, Millis, Principal, RegistryCode};
 use serde_json::json;
 
 /// What a request acts on. Package names are the type-normalised ones.
@@ -111,6 +111,8 @@ pub struct Caller {
     rights: Rights,
     /// The token's own grants (for listings and `/users/me`).
     grants: Vec<Grant>,
+    /// When the credential itself expires (`None`: never, or not a token).
+    expires_at: Option<Millis>,
 }
 
 impl Caller {
@@ -120,6 +122,7 @@ impl Caller {
             kind: CallerKind::Anonymous,
             rights: Rights::None,
             grants: Vec::new(),
+            expires_at: None,
         }
     }
 
@@ -129,6 +132,7 @@ impl Caller {
             kind: CallerKind::BootstrapAdmin,
             rights: Rights::All,
             grants: vec![Grant::new(Action::Admin, Resource::Installation)],
+            expires_at: None,
         }
     }
 
@@ -139,6 +143,7 @@ impl Caller {
             kind: CallerKind::User,
             rights: Rights::Sets(vec![grants.clone(), owner]),
             grants,
+            expires_at: None,
         }
     }
 
@@ -149,7 +154,20 @@ impl Caller {
             kind: CallerKind::Worker,
             rights: Rights::Sets(vec![grants.clone()]),
             grants,
+            expires_at: None,
         }
+    }
+
+    /// The same caller, whose credential expires at `at`.
+    #[must_use]
+    pub fn expiring(mut self, at: Option<Millis>) -> Self {
+        self.expires_at = at;
+        self
+    }
+
+    /// When the caller's credential expires (`None`: it does not).
+    pub fn expires_at(&self) -> Option<Millis> {
+        self.expires_at
     }
 
     pub fn is_anonymous(&self) -> bool {
