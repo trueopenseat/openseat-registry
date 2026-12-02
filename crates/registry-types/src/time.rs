@@ -52,6 +52,84 @@ pub fn utc_date(ms: Millis) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Milliseconds in a UTC day.
+pub const DAY_MS: Millis = 86_400_000;
+
+/// Midnight (UTC, in ms) of a strict `YYYY-MM-DD` date; `None` when the
+/// text is not exactly that form or names no calendar day.
+pub fn parse_utc_date(text: &str) -> Option<Millis> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = &text[r];
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    if !(1..=12).contains(&m) || d < 1 {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > days_in {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * DAY_MS)
+}
+
+/// Midnight (UTC) of the day holding `ms`.
+pub fn utc_midnight(ms: Millis) -> Millis {
+    ms.div_euclid(DAY_MS) * DAY_MS
+}
+
+/// Howard Hinnant's days-from-civil algorithm.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The system clock moved by a settable offset: tests put "now" on a
+/// chosen day and jump across midnight while time keeps running.
+#[derive(Debug, Default)]
+pub struct OffsetClock {
+    offset: std::sync::atomic::AtomicI64,
+}
+
+impl OffsetClock {
+    /// A clock whose "now" is `at`.
+    pub fn at(at: Millis) -> Self {
+        let c = Self::default();
+        c.set(at);
+        c
+    }
+
+    /// Moves "now" to `at`; time runs on from there.
+    pub fn set(&self, at: Millis) {
+        self.offset
+            .store(at - now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for OffsetClock {
+    fn now(&self) -> Millis {
+        now_ms() + self.offset.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Parses a duration written `<int>(ms|s|m|h)` (Hub `units::Duration`;
 /// config-schema.json `$defs.duration`).
 pub fn parse_duration(text: &str) -> Option<std::time::Duration> {
@@ -110,6 +188,33 @@ mod tests {
         assert_eq!(rfc3339(1_800_000_000_123), "2027-01-15T08:00:00.123Z");
         assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(utc_date(1_800_000_000_123), "2027-01-15");
+    }
+
+    #[test]
+    fn parses_strict_utc_dates() {
+        for ms in [0, 951_782_400_000, 1_800_000_000_123, 4_102_444_800_000] {
+            let day = utc_date(ms);
+            assert_eq!(parse_utc_date(&day), Some(utc_midnight(ms)), "{day}");
+        }
+        assert_eq!(parse_utc_date("2000-02-29"), Some(951_782_400_000));
+        for bad in [
+            "",
+            "2027-1-15",
+            "2027-01-15T",
+            "2027/01/15",
+            "2027-13-01",
+            "2027-00-10",
+            "2027-02-29",
+            "2027-04-31",
+            "2027-01-00",
+            "+027-01-15",
+            "2027-01-1x",
+            "２０２７-01-15",
+        ] {
+            assert_eq!(parse_utc_date(bad), None, "{bad}");
+        }
+        let c = OffsetClock::at(1_800_000_000_000);
+        assert!((c.now() - 1_800_000_000_000).abs() < 1000);
     }
 
     #[test]

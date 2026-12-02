@@ -482,3 +482,32 @@ pub struct SeedProgress {
     /// Labels of packages whose job went dead, in seed order.
     pub failed: Vec<String>,
 }
+
+/// A rendered virtual or dated index document (AD-37 `view_cache`):
+/// `(repo, view_key, doc_key, variant)` names it, its digest is its blob.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewDoc {
+    pub id: RowId,
+    pub repo_id: RepoId,
+    /// `d:<date>[:…]` for a dated view, `v:<…>` for a live virtual one.
+    pub view_key: String,
+    pub doc_key: String,
+    pub variant: String,
+    pub digest: Digest,
+    pub media_type: String,
+    pub created_at: Millis,
+    pub last_used_at: Millis,
+}
+
+/// A closed UTC day (AD-17, AD-39): its dated views show the memberships
+/// open at `last_seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDay {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// The highest `seq` whose event time is before the next midnight.
+    pub last_seq: i64,
+    pub closed_at: Millis,
+    /// The scheduler lease's fencing number when it was closed.
+    pub fencing: i64,
+}

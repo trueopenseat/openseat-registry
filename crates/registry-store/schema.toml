@@ -202,3 +202,26 @@ enqueued = "int"
 already_known = "int"
 unknown = "int"
 updated_at = "int"
+
+[tables.virtual_members]
+id = "text"
+virtual_id = "text"
+position = "int"
+member_id = "text"
+
+[tables.view_cache]
+id = "text"
+repo_id = "text"
+view_key = "text"
+doc_key = "text"
+variant = "text"
+digest = "text"
+media_type = "text"
+created_at = "int"
+last_used_at = "int"
+
+[tables.snapshot_day]
+date = "text"
+last_seq = "int"
+closed_at = "int"
+fencing = "int"

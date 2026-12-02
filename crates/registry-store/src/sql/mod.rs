@@ -18,6 +18,7 @@ mod orgs;
 mod rows;
 mod seeds;
 mod upstream;
+mod views;
 
 use crate::model::{AppliedMigration, NewEvent, Outbox};
 use crate::repo::{StoreError, StoreResult};
@@ -40,6 +41,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         3,
         include_str!("../../migrations/sqlite/0003_upstream_checks_and_seeds.sql"),
     ),
+    (
+        4,
+        include_str!("../../migrations/sqlite/0004_virtual_snapshots.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -47,6 +52,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         3,
         include_str!("../../migrations/postgres/0003_upstream_checks_and_seeds.sql"),
+    ),
+    (
+        4,
+        include_str!("../../migrations/postgres/0004_virtual_snapshots.sql"),
     ),
 ];
 

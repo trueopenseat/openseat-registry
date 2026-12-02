@@ -32,6 +32,7 @@ pub mod subject {
     pub const VERDICT: &str = "verdict";
     pub const JOB: &str = "job";
     pub const SEED: &str = "seed";
+    pub const SNAPSHOT_DAY: &str = "snapshot_day";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

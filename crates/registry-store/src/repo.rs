@@ -258,6 +258,33 @@ pub trait LifecycleRepo: Send + Sync {
         &self,
         decision: DecisionId,
     ) -> impl Future<Output = StoreResult<Vec<Membership>>> + Send;
+    /// The membership of a file open at `seq` (added at or before it, not
+    /// removed by it), with its artifact facts.
+    fn member_file_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+        seq: i64,
+    ) -> impl Future<Output = StoreResult<Option<MemberFile>>> + Send;
+    /// Memberships of one package open at `seq`, ordered by version then
+    /// filename.
+    fn member_files_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+        seq: i64,
+    ) -> impl Future<Output = StoreResult<Vec<MemberFile>>> + Send;
+    /// Packages with at least one membership open at `seq` and their file
+    /// counts, ordered by name, names after `after`.
+    fn packages_at(
+        &self,
+        repo: RepoId,
+        seq: i64,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
     /// The current decision of a file: the one holding its claim, or else
     /// the most recently changed `rejected` one; `None` when the
     /// repository never staged the file.
@@ -393,6 +420,87 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// Records a virtual or dated doc and its blob. A doc already stored
+    /// under the same `(repo, view_key, doc_key, variant)` is kept: a view
+    /// key names fixed content.
+    fn put_view_doc(
+        &self,
+        doc: &ViewDoc,
+        blob: &Blob,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn view_doc(
+        &self,
+        repo: RepoId,
+        view_key: &str,
+        doc_key: &str,
+        variant: &str,
+    ) -> impl Future<Output = StoreResult<Option<ViewDoc>>> + Send;
+}
+
+/// The ordered members of virtual repositories (AD-45).
+pub trait VirtualRepo: Send + Sync {
+    /// Inserts a virtual repository and its members, in order, with the
+    /// outbox, in one transaction.
+    fn insert_virtual(
+        &self,
+        repo: &Repository,
+        members: &[RepoId],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<i64>>> + Send;
+    /// As [`RepositoryRepo::update_repository`], replacing the members with
+    /// `members`, in order, in the same transaction.
+    fn update_virtual(
+        &self,
+        repo: &Repository,
+        members: &[RepoId],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Repository>> + Send;
+    /// The members of a virtual repository, by position.
+    fn virtual_members(
+        &self,
+        virtual_id: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<RepoId>>> + Send;
+    /// The virtual repositories listing `member`, by id.
+    fn virtuals_with_member(
+        &self,
+        member: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<RepoId>>> + Send;
+}
+
+/// Closed UTC days (AD-17, AD-39).
+pub trait SnapshotRepo: Send + Sync {
+    fn snapshot_day(
+        &self,
+        date: &str,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotDay>>> + Send;
+    /// The latest closed day.
+    fn last_snapshot_day(&self) -> impl Future<Output = StoreResult<Option<SnapshotDay>>> + Send;
+    /// Closed days from `from` to `to` (inclusive, either open), by date,
+    /// at most `limit`.
+    fn list_snapshot_days(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<SnapshotDay>>> + Send;
+    /// The time of the first event; `None` when there is none.
+    fn first_event_at(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// Closes `date` with `last_seq` = the highest `seq` whose event time
+    /// is before `before` (its next midnight), and appends `snapshot.closed`,
+    /// in one transaction that holds the event counter, so no event before
+    /// `before` can commit after it. Only while the lease `lease` is held
+    /// with `fencing` and unexpired, else [`StoreError::FencedOut`] (AD-40).
+    /// `None`, writing nothing, when the day is closed already.
+    fn close_snapshot_day(
+        &self,
+        date: &str,
+        before: Millis,
+        lease: &str,
+        fencing: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotDay>>> + Send;
 }
 
 /// The event log, read by `seq` cursor (AD-4).
@@ -528,6 +636,8 @@ pub trait Store:
     + RepositoryRepo
     + LifecycleRepo
     + IndexDocRepo
+    + VirtualRepo
+    + SnapshotRepo
     + UpstreamRepo
     + SeedRepo
     + EventRepo
@@ -545,6 +655,8 @@ impl<T> Store for T where
         + RepositoryRepo
         + LifecycleRepo
         + IndexDocRepo
+        + VirtualRepo
+        + SnapshotRepo
         + UpstreamRepo
         + SeedRepo
         + EventRepo

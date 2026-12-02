@@ -9,6 +9,7 @@ pub mod concurrency;
 pub mod crud;
 pub mod jobs;
 pub mod upstream;
+pub mod views;
 
 use crate::model::*;
 use crate::repo::Store;
@@ -46,6 +47,10 @@ where
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;
     upstream::seeds(&open().await).await;
+    views::virtual_members(&open().await).await;
+    views::memberships_at_a_seq(&open().await).await;
+    views::view_cache(&open().await).await;
+    views::days_close_once_and_exactly(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

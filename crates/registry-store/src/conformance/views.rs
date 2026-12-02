@@ -1,0 +1,271 @@
+//! Virtual members, memberships at a past `seq`, the view cache and the
+//! close of UTC days (story 1.3; AD-17, AD-37, AD-39, AD-40, AD-45).
+
+use super::*;
+use crate::repo::StoreError;
+use registry_types::id::{MembershipId, RowId};
+use registry_types::time::{DAY_MS, utc_date, utc_midnight};
+
+/// A virtual's members keep their order, are replaced with its row in one
+/// transaction, a stale revision changes neither, and members know which
+/// virtuals list them.
+pub async fn virtual_members<S: Store>(s: &S) {
+    let (o, a) = org_and_repo(s, "a").await;
+    let b = repo(&o, "b");
+    s.insert_repository(&b, Outbox::new(), T0).await.unwrap();
+    let mut v = repo(&o, "v");
+    v.kind = RepoKind::Virtual;
+    let mut ob = Outbox::new();
+    ob.event(event("repository.created", v.id));
+    s.insert_virtual(&v, &[b.id, a.id], ob, T0).await.unwrap();
+    assert_eq!(s.virtual_members(v.id).await.unwrap(), vec![b.id, a.id]);
+    assert_eq!(s.virtuals_with_member(a.id).await.unwrap(), vec![v.id]);
+    assert_eq!(s.virtuals_with_member(v.id).await.unwrap(), vec![]);
+    assert_eq!(s.last_seq().await.unwrap(), 1, "outbox committed with it");
+
+    let mut next = s.repository(v.id).await.unwrap().unwrap();
+    next.config = serde_json::json!({ "members": ["a"] });
+    let stored = s
+        .update_virtual(&next, &[a.id], Outbox::new(), T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(stored.revision, 2);
+    assert_eq!(s.virtual_members(v.id).await.unwrap(), vec![a.id]);
+    assert_eq!(s.virtuals_with_member(b.id).await.unwrap(), vec![]);
+
+    // A stale revision, or the same member twice, changes nothing.
+    assert_eq!(
+        s.update_virtual(&next, &[b.id], Outbox::new(), T0 + 2)
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    let mut cur = s.repository(v.id).await.unwrap().unwrap();
+    cur.config = serde_json::json!({ "members": ["a", "a"] });
+    assert!(
+        s.update_virtual(&cur, &[a.id, a.id], Outbox::new(), T0 + 2)
+            .await
+            .is_err()
+    );
+    assert_eq!(s.virtual_members(v.id).await.unwrap(), vec![a.id]);
+    assert_eq!(s.repository(v.id).await.unwrap().unwrap().revision, 2);
+}
+
+/// A dated view sees exactly the memberships open at its `seq`: later
+/// additions are absent, a later close (quarantine) still shows, and a yank
+/// shows from its own seq on (AD-17, AD-29).
+pub async fn memberships_at_a_seq<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "hist").await;
+    let one = publish(s, &r, "pkg", "1.0", digest(1)).await;
+    let s1 = s.last_seq().await.unwrap();
+    let two = publish(s, &r, "pkg", "2.0", digest(2)).await;
+    publish(s, &r, "other", "1.0", digest(3)).await;
+    let s2 = s.last_seq().await.unwrap();
+
+    // Yank 1.0 (close + reopen) and quarantine 2.0 (close).
+    let mut ob = Outbox::new();
+    ob.event(event("decision.yanked", one.id));
+    let close = ob.event(event("membership.removed", one.id));
+    let open = ob.event(event("membership.added", one.id));
+    ob.event(event("decision.quarantined", two.id));
+    let gone = ob.event(event("membership.removed", two.id));
+    s.transition(
+        &[
+            TransitionWrite {
+                decision_id: one.id,
+                from: DecisionState::Published,
+                to: DecisionState::Yanked,
+                reason: None,
+                expected_revision: None,
+                membership: MembershipOp::Reopen {
+                    close_event: close,
+                    id: MembershipId::new(),
+                    open_event: open,
+                    yanked: true,
+                },
+            },
+            step(
+                &two,
+                DecisionState::Published,
+                DecisionState::Quarantined,
+                MembershipOp::Close { event: gone },
+            ),
+        ],
+        ob,
+        T0 + 1,
+    )
+    .await
+    .unwrap();
+    let s3 = s.last_seq().await.unwrap();
+
+    let names = |v: Vec<MemberFile>| -> Vec<(String, bool)> {
+        v.into_iter()
+            .map(|f| (f.membership.version, f.membership.yanked))
+            .collect()
+    };
+    assert_eq!(s.member_files_at(r.id, "pkg", 0).await.unwrap(), vec![]);
+    assert_eq!(
+        names(s.member_files_at(r.id, "pkg", s1).await.unwrap()),
+        vec![("1.0".to_owned(), false)]
+    );
+    assert_eq!(
+        names(s.member_files_at(r.id, "pkg", s2).await.unwrap()),
+        vec![("1.0".to_owned(), false), ("2.0".to_owned(), false)]
+    );
+    assert_eq!(
+        names(s.member_files_at(r.id, "pkg", s3).await.unwrap()),
+        vec![("1.0".to_owned(), true)]
+    );
+    assert_eq!(
+        s.packages_at(r.id, s1, None, 10).await.unwrap(),
+        vec![("pkg".to_owned(), 1)]
+    );
+    assert_eq!(
+        s.packages_at(r.id, s2, None, 10).await.unwrap(),
+        vec![("other".to_owned(), 1), ("pkg".to_owned(), 2)]
+    );
+    assert_eq!(
+        s.packages_at(r.id, s2, Some("other"), 10).await.unwrap(),
+        vec![("pkg".to_owned(), 2)]
+    );
+    let at = |seq| s.member_file_at(r.id, "pkg", "2.0", "pkg-2.0.tar.gz", seq);
+    assert!(at(s1).await.unwrap().is_none());
+    let f = at(s2).await.unwrap().unwrap();
+    assert_eq!((f.digest, f.membership.decision_id), (digest(2), two.id));
+    assert!(at(s3).await.unwrap().is_none(), "closed by the quarantine");
+    let y = s
+        .member_file_at(r.id, "pkg", "1.0", "pkg-1.0.tar.gz", s3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(y.membership.yanked);
+}
+
+/// A view doc is stored once per key: a key names fixed content.
+pub async fn view_cache<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "views").await;
+    let doc = |d: Digest| ViewDoc {
+        id: RowId::new(),
+        repo_id: r.id,
+        view_key: "d:2027-01-15".to_owned(),
+        doc_key: "simple/".to_owned(),
+        variant: "default".to_owned(),
+        digest: d,
+        media_type: "application/json".to_owned(),
+        created_at: T0,
+        last_used_at: T0,
+    };
+    let blob = |d: Digest| Blob {
+        digest: d,
+        size: 2,
+        created_at: T0,
+    };
+    assert_eq!(
+        s.view_doc(r.id, "d:2027-01-15", "simple/", "default")
+            .await
+            .unwrap(),
+        None
+    );
+    s.put_view_doc(&doc(digest(5)), &blob(digest(5)))
+        .await
+        .unwrap();
+    s.put_view_doc(&doc(digest(6)), &blob(digest(6)))
+        .await
+        .unwrap();
+    let got = s
+        .view_doc(r.id, "d:2027-01-15", "simple/", "default")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.digest, digest(5), "the first stays");
+    assert!(s.blob(digest(5)).await.unwrap().is_some());
+    assert_eq!(
+        s.view_doc(r.id, "d:2027-01-16", "simple/", "default")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// A day closes once, with `last_seq` the highest event before its next
+/// midnight, appending `snapshot.closed`; again it changes nothing; a stale
+/// fencing number writes nothing (AD-39, AD-40).
+pub async fn days_close_once_and_exactly<S: Store>(s: &S) {
+    let day = utc_date(T0);
+    let midnight = utc_midnight(T0) + DAY_MS;
+    assert_eq!(s.first_event_at().await.unwrap(), None);
+    for at in [T0, midnight - 1] {
+        s.write_outbox(outbox(vec![event("repository.created", "x")]), at)
+            .await
+            .unwrap();
+    }
+    let before = s.last_seq().await.unwrap();
+    s.write_outbox(outbox(vec![event("repository.created", "y")]), midnight)
+        .await
+        .unwrap();
+    assert_eq!(s.first_event_at().await.unwrap(), Some(T0));
+    let now = midnight + 3_600_000;
+    let lease = s
+        .acquire_lease("scheduler", "h1", 60_000, now)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        s.close_snapshot_day(&day, midnight, "scheduler", lease.fencing + 1, now)
+            .await
+            .unwrap_err(),
+        StoreError::FencedOut
+    );
+    assert_eq!(s.snapshot_day(&day).await.unwrap(), None);
+
+    let closed = s
+        .close_snapshot_day(&day, midnight, "scheduler", lease.fencing, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.last_seq, before);
+    assert_eq!((closed.closed_at, closed.fencing), (now, lease.fencing));
+    let ev = s.events_after(0, 100, None, None).await.unwrap();
+    let last = ev.last().unwrap();
+    assert_eq!(last.event_type, "snapshot.closed");
+    assert_eq!(last.payload["last_seq"], before);
+    assert_eq!(last.payload["date"], day.as_str());
+    assert!(last.at >= midnight);
+    let seq = s.last_seq().await.unwrap();
+
+    assert_eq!(
+        s.close_snapshot_day(&day, midnight, "scheduler", lease.fencing, now + 1)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(s.last_seq().await.unwrap(), seq, "no second event");
+    assert_eq!(s.snapshot_day(&day).await.unwrap(), Some(closed.clone()));
+    assert_eq!(s.last_snapshot_day().await.unwrap(), Some(closed.clone()));
+    assert_eq!(
+        s.list_snapshot_days(Some(&day), Some(&day), 10)
+            .await
+            .unwrap(),
+        vec![closed.clone()]
+    );
+    assert_eq!(
+        s.list_snapshot_days(None, Some("2000-01-01"), 10)
+            .await
+            .unwrap(),
+        vec![]
+    );
+    // An expired lease is fenced out too.
+    assert_eq!(
+        s.close_snapshot_day(
+            "2027-01-16",
+            midnight + DAY_MS,
+            "scheduler",
+            lease.fencing,
+            now + 120_000
+        )
+        .await
+        .unwrap_err(),
+        StoreError::FencedOut
+    );
+}

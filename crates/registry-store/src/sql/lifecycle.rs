@@ -509,6 +509,37 @@ impl LifecycleRepo for SqlStore {
         rows.iter().map(member_file_from).collect()
     }
 
+    async fn member_file_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+        seq: i64,
+    ) -> StoreResult<Option<MemberFile>> {
+        self.member_file_at_impl(repo, package, version, filename, seq)
+            .await
+    }
+
+    async fn member_files_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+        seq: i64,
+    ) -> StoreResult<Vec<MemberFile>> {
+        self.member_files_at_impl(repo, package, seq).await
+    }
+
+    async fn packages_at(
+        &self,
+        repo: RepoId,
+        seq: i64,
+        after: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<(String, i64)>> {
+        self.packages_at_impl(repo, seq, after, limit).await
+    }
+
     async fn open_packages(
         &self,
         repo: RepoId,
