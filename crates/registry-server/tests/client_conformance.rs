@@ -355,10 +355,24 @@ async fn scripted_get(
     for (k, v) in headers {
         rb = rb.header(*k, *v);
     }
-    let r = rb.send().await.unwrap();
+    // A client error (timeout, refused connection) is a failed check
+    // with status 0, not a harness panic.
+    let r = match rb.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                0,
+                reqwest::header::HeaderMap::new(),
+                e.to_string().into_bytes(),
+            );
+        }
+    };
     let status = r.status().as_u16();
     let h = r.headers().clone();
-    (status, h, r.bytes().await.unwrap().to_vec())
+    match r.bytes().await {
+        Ok(b) => (status, h, b.to_vec()),
+        Err(e) => (0, h, e.to_string().into_bytes()),
+    }
 }
 
 fn listed(body: &[u8], key: &str, field: Option<&str>) -> Vec<String> {
@@ -400,6 +414,12 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
         "proxy" => "px",
         other => panic!("unknown view `{other}` in scenario {}", s.name),
     };
+    assert!(
+        s.view != "proxy" || (s.after.is_empty() && s.quarantine.is_empty()),
+        "snapshot scenario {}: a proxy view takes only `before` (held upstream); \
+         `after` and `quarantine` publish to the hosted repository",
+        s.name
+    );
     if s.view == "proxy" {
         for f in &s.before {
             let (n, v) = name_version(f);
@@ -450,16 +470,19 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
     let mut checks = Vec::new();
     match s.expect.as_str() {
         "dated_index_is_history" => {
-            let want: Vec<String> = s
+            // Compared as sets: the scenario lists versions in any order.
+            let mut want: Vec<String> = s
                 .before
                 .iter()
                 .map(|f| name_version(f))
                 .filter(|(n, _)| *n == s.package)
                 .map(|(_, v)| v.to_owned())
                 .collect();
+            want.sort();
             let path = format!("{dated}/simple/{}/", s.package);
             let (st, h, body) = get(path.clone()).await;
-            let got = listed(&body, "files", Some("version"));
+            let mut got = listed(&body, "files", Some("version"));
+            got.sort();
             checks.push(check(
                 format!("GET {path} lists {want:?}"),
                 st,
@@ -474,7 +497,8 @@ async fn run_snapshot(file: &ScenarioFile, c: &Client, s: &SnapshotScenario) -> 
             names.sort();
             names.dedup();
             let (st, h, root) = get(format!("{dated}/simple/")).await;
-            let got = listed(&root, "packages", None);
+            let mut got = listed(&root, "packages", None);
+            got.sort();
             checks.push(check(
                 format!("GET {dated}/simple/ lists {names:?}"),
                 st,
