@@ -8,8 +8,10 @@ use registry_types::{Error, RegistryCode, Result};
 use std::io::Read;
 use std::time::Duration;
 
-/// How long an upstream may take to answer, and to send each chunk.
+/// How long an upstream may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a whole body may take (a large file on a slow link).
+const BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CHUNK: usize = 64 << 10;
 
 /// An HTTP client for upstreams.
@@ -77,7 +79,7 @@ impl Upstream {
             .max_redirects(5)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(TIMEOUT))
-            .timeout_recv_body(Some(TIMEOUT))
+            .timeout_recv_body(Some(BODY_TIMEOUT))
             .user_agent("openseat-registry")
             .build()
             .into();

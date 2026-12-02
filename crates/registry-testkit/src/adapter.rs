@@ -13,6 +13,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// How waiting out a scan ended.
+enum Waited {
+    Done,
+    Cancelled,
+    Stopped,
+}
+
 pub struct StubAdapter {
     client: Arc<dyn LeaseClient>,
     name: String,
@@ -31,14 +38,15 @@ impl StubAdapter {
     }
 
     /// Waits out a scan of `delay`, heartbeating at a third of the lease
-    /// so a long scan keeps its job. False when `stop` turned true or the
-    /// lease was lost (the job is then someone else's).
+    /// so a long scan keeps its job. `Done` when it ran out; `Cancelled`
+    /// when the registry no longer needs it; `Stopped` when `stop` turned
+    /// true or the lease was lost (the job is then someone else's).
     async fn scan_for(
         &self,
         job: &LeasedJob,
         delay: Duration,
         stop: &mut watch::Receiver<bool>,
-    ) -> bool {
+    ) -> Waited {
         let ttl = u64::try_from(job.lease_ttl_ms).unwrap_or(60_000).max(3);
         let every = Duration::from_millis(ttl / 3);
         let done = tokio::time::sleep(delay);
@@ -46,13 +54,13 @@ impl StubAdapter {
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         loop {
             tokio::select! {
-                _ = &mut done => return true,
-                _ = stop.changed() => return false,
+                _ = &mut done => return Waited::Done,
+                _ = stop.changed() => return Waited::Stopped,
                 _ = beat.tick() => {
                     match self.client.heartbeat(&job.id, job.fencing).await {
-                        Ok(h) if h.cancel => return false,
+                        Ok(h) if h.cancel => return Waited::Cancelled,
                         Ok(_) => {}
-                        Err(e) if e.code == registry_types::RegistryCode::JobsLeaseLost => return false,
+                        Err(e) if e.code == registry_types::RegistryCode::JobsLeaseLost => return Waited::Stopped,
                         Err(e) => tracing::warn!(job = %job.id, error = %e, "stub adapter heartbeat failed"),
                     }
                 }
@@ -117,13 +125,27 @@ impl StubAdapter {
                 let extra = &job.payload["facts"]["extra"];
                 let verdict = extra["verdict"].as_str().unwrap_or("clean").to_owned();
                 let delay = extra["scan_delay_ms"].as_u64().unwrap_or(0);
-                if delay > 0
-                    && !self
+                if delay > 0 {
+                    match self
                         .scan_for(&job, Duration::from_millis(delay), &mut stop)
                         .await
-                {
-                    // Stopping, or the lease is gone: post nothing.
-                    continue;
+                    {
+                        Waited::Done => {}
+                        // Stopping, or the lease is gone: post nothing.
+                        Waited::Stopped => continue,
+                        // Nothing waits on the digest any more.
+                        Waited::Cancelled => {
+                            let cancelled = JobResult {
+                                fencing: job.fencing,
+                                idempotency_key: job.idempotency_key.clone(),
+                                outcome: JobOutcome::Cancelled,
+                                result: None,
+                                error: None,
+                            };
+                            let _ = self.client.result(&job.id, cancelled).await;
+                            continue;
+                        }
+                    }
                 }
                 let result = JobResult {
                     fencing: job.fencing,

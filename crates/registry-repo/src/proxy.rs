@@ -58,6 +58,10 @@ impl Default for ProxyConfig {
     }
 }
 
+/// The shortest gap between two upstream reads of one package caused by
+/// requests for files it does not list.
+const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
+
 /// `registry.first_fetch.duration` outcomes.
 pub mod outcome {
     /// Published within the hold; bytes streamed.
@@ -468,6 +472,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         filename: &str,
         range: Option<ByteRange>,
     ) -> Result<Served> {
+        // The hold runs from the request's arrival, upstream metadata
+        // reads included, so a client never waits longer than the hold.
+        let arrived = tokio::time::Instant::now();
         match self
             .lifecycle
             .resolve_download(repo, package, version, filename, range)
@@ -488,8 +495,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             Some(f) => Some(f),
             None => {
                 // Not seen (yet): read the package's upstream document
-                // now, whatever its age, since a new version may be there.
-                self.refresh_package(repo, package).await?;
+                // now, since a new version may be there, unless it was read
+                // moments ago (requests for absent files do not each reach
+                // the upstream).
+                let last = self
+                    .store
+                    .upstream_files(repo.id, package)
+                    .await?
+                    .iter()
+                    .map(|f| f.refreshed_at)
+                    .max();
+                let gap = i64::try_from(MIN_REFRESH_GAP.as_millis()).unwrap_or(i64::MAX);
+                if last.is_none_or(|at| self.clock.now().saturating_sub(at) >= gap) {
+                    self.refresh_package(repo, package).await?;
+                }
                 self.store
                     .upstream_file(repo.id, package, version, filename)
                     .await?
@@ -499,7 +518,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Err(not_found());
         };
         let started = Instant::now();
-        let out = self.first_fetch(repo, t, &file, range).await;
+        let out = self.first_fetch(repo, t, &file, range, arrived).await;
         let label = match &out {
             Ok(Served::Blob(_)) => outcome::SERVED,
             Ok(Served::Upstream { .. }) => outcome::SERVED_FAIL_OPEN,
@@ -552,6 +571,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         t: &Arc<dyn RepoType>,
         file: &UpstreamFile,
         range: Option<ByteRange>,
+        arrived: tokio::time::Instant,
     ) -> Result<Served> {
         let s = self.settings(repo)?;
         let job = fetch_job(
@@ -581,7 +601,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Ok(_permit) = self.held.clone().try_acquire_owned() else {
             return Err(pending(false, None));
         };
-        let deadline = tokio::time::Instant::now() + hold;
+        let deadline = arrived + hold;
         loop {
             let woken = self.wake.notified();
             tokio::pin!(woken);
