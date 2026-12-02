@@ -1,0 +1,337 @@
+//! Story 1.2 criteria 6 and 7: the job lease API (`/api/v1/jobs/*`) is
+//! fenced and at-least-once, and workers read through signed, expiring,
+//! digest-bound URLs; on SQLite and Postgres (`REGISTRY_TEST_POSTGRES_URL`).
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use common::{Reg, backends, sha256_hex, start_external};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const TIMINGS: &str = r#"
+[jobs]
+poll_interval = "50ms"
+lease_ttl = "600ms"
+backoff_base = "50ms"
+backoff_max = "100ms"
+[scheduler]
+renew_every = "100ms"
+lease_ttl = "2s"
+tick = "200ms"
+"#;
+
+fn lease_body(worker: &str, wait: &str) -> Value {
+    json!({ "kinds": ["scan"], "capabilities": ["adapter:stub"], "max": 1, "wait": wait, "worker": worker })
+}
+
+async fn lease(reg: &Reg, worker: &str, wait: &str) -> Vec<Value> {
+    let r = reg
+        .post("/api/v1/jobs/lease", lease_body(worker, wait))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    r.json()["jobs"].as_array().cloned().unwrap()
+}
+
+fn clean_result(job: &Value, fencing: &Value) -> Value {
+    json!({
+        "fencing": fencing,
+        "idempotency_key": job["idempotency_key"],
+        "outcome": "done",
+        "result": {
+            "scanner": { "name": "stub", "version": "1", "db_version": "0" },
+            "status": "completed",
+            "verdict": "clean",
+        },
+    })
+}
+
+/// Crit 6: long-poll, expiry and re-lease with a new fencing number, the
+/// stale result refused, a duplicate result accepted once, heartbeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit6_leases_are_fenced_and_results_at_least_once() {
+    for b in backends() {
+        let reg = start_external(b, TIMINGS).await;
+        reg.repo("stubs").await;
+
+        // Only the bootstrap credential leases in E01.
+        let r = reg
+            .post_anonymous("/api/v1/jobs/lease", lease_body("w", "1s"))
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        // Internal or unknown kinds are not leasable over HTTP.
+        for k in ["index.render", "proxy.fetch", "build"] {
+            let r = reg
+                .post("/api/v1/jobs/lease", json!({ "kinds": [k], "worker": "w" }))
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{k}");
+            assert_eq!(r.json()["code"], "jobs.unknown_kind", "{k}");
+        }
+        for bad in [
+            json!({ "kinds": ["scan"], "worker": "w", "max": 0 }),
+            json!({ "kinds": ["scan"], "worker": "w", "max": 33 }),
+            json!({ "kinds": ["scan"], "worker": "w", "wait": "soon" }),
+            json!({ "kinds": ["scan"], "worker": "w", "surprise": 1 }),
+            json!({ "kinds": [], "worker": "w" }),
+        ] {
+            let r = reg.post("/api/v1/jobs/lease", bad.clone()).await;
+            assert_eq!(r.json()["code"], "request.invalid", "{bad}");
+        }
+
+        // A long-poll waiting before any work exists returns when the
+        // upload enqueues its scan.
+        let poll = {
+            let (base, token) = (reg.base.clone(), reg.token.clone());
+            tokio::spawn(async move {
+                let t0 = Instant::now();
+                let r = reqwest::Client::new()
+                    .post(format!("{base}/api/v1/jobs/lease"))
+                    .bearer_auth(token)
+                    .json(&lease_body("worker-a", "10s"))
+                    .send()
+                    .await
+                    .unwrap();
+                (t0.elapsed(), r.json::<Value>().await.unwrap())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let up = reg
+            .upload(
+                "stubs",
+                "demo",
+                "1.0",
+                registry_testkit::stub_archive("demo", "1.0", None, None),
+            )
+            .await;
+        let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+        let (waited, got) = poll.await.unwrap();
+        let a = got["jobs"][0].clone();
+        assert_eq!(a["kind"], "scan");
+        assert_eq!(a["attempt"], 1);
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(5),
+            "{waited:?}"
+        );
+        let f1 = a["fencing"].clone();
+        let id = a["id"].as_str().unwrap().to_owned();
+
+        // A heartbeat extends the lease; a stale fencing number is refused.
+        let hb = reg
+            .post(
+                &format!("/api/v1/jobs/{id}/heartbeat"),
+                json!({ "fencing": f1 }),
+            )
+            .await;
+        assert_eq!(hb.status, StatusCode::OK, "{}", hb.json());
+        assert!(
+            hb.json()["lease_expires_at"].as_str().unwrap()
+                > a["lease_expires_at"].as_str().unwrap(),
+            "extended"
+        );
+        assert_eq!(hb.json()["cancel"], false);
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{id}/heartbeat"),
+                json!({ "fencing": 999 }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.json()["code"], "jobs.lease_lost");
+        let r = reg
+            .post(
+                &format!(
+                    "/api/v1/jobs/{}/heartbeat",
+                    "0190a0b0-0000-7000-8000-000000000001"
+                ),
+                json!({ "fencing": 1 }),
+            )
+            .await;
+        assert_eq!(r.json()["code"], "jobs.not_found");
+
+        // Worker A lets its lease expire; worker B leases the job again.
+        let b_job = loop {
+            let got = lease(&reg, "worker-b", "1s").await;
+            if let Some(j) = got.into_iter().next() {
+                break j;
+            }
+        };
+        assert_eq!(b_job["id"], a["id"]);
+        let f2 = b_job["fencing"].clone();
+        assert!(
+            f2.as_i64() > f1.as_i64(),
+            "a new grant, a new fencing number"
+        );
+        assert_eq!(b_job["attempt"], 2);
+
+        // A's late result carries the old fencing number: refused.
+        let r = reg
+            .post(&format!("/api/v1/jobs/{id}/result"), clean_result(&a, &f1))
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.json()["code"], "jobs.lease_lost");
+        assert_eq!(r.json()["detail"]["current_fencing"], f2);
+        assert_eq!(reg.decision(&decision).await["state"], "scanning");
+
+        // B's result is recorded once; the same result again is accepted
+        // without effect.
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{id}/result"),
+                clean_result(&b_job, &f2),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["status"], "recorded");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{id}/result"),
+                clean_result(&b_job, &f2),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.json()["status"], "already_done");
+        reg.wait_state(&decision, "published").await;
+        let verdicts = reg
+            .events(0)
+            .await
+            .iter()
+            .filter(|e| e["type"] == "verdict.recorded")
+            .count();
+        assert_eq!(verdicts, 1, "one verdict for two results");
+        // A result that does not fit the envelope.
+        let up2 = reg
+            .upload(
+                "stubs",
+                "demo",
+                "2.0",
+                registry_testkit::stub_archive("demo", "2.0", None, None),
+            )
+            .await;
+        assert_eq!(up2.status, StatusCode::CREATED);
+        let j = lease(&reg, "worker-c", "2s").await.remove(0);
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", j["id"].as_str().unwrap()),
+                json!({ "fencing": j["fencing"], "idempotency_key": j["idempotency_key"],
+                        "outcome": "done", "result": { "status": "completed" } }),
+            )
+            .await;
+        assert_eq!(r.json()["code"], "jobs.result_invalid");
+        reg.stop().await;
+    }
+}
+
+/// Crit 7: the URL in a leased scan job reads the exact bytes; after its
+/// TTL, or with the digest changed, it is refused; the payload carries no
+/// bytes; without its query the path is like any unknown path.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit7_workers_read_through_signed_expiring_urls() {
+    for b in backends() {
+        let extra = format!(
+            "{TIMINGS}\n[blob_urls]\nmargin = \"0s\"\n[scanners.stub]\nrequired = true\nmedia_types = [\"application/vnd.openseat.stub.archive\"]\negress = \"none\"\ntimeout = \"1500ms\"\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_timed(b, dir.path(), "", &extra).await;
+        let reg = common::start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let bytes = registry_testkit::stub_archive("demo", "1.0", None, None);
+        reg.upload("stubs", "demo", "1.0", bytes.clone()).await;
+        let job = lease(&reg, "reader", "5s").await.remove(0);
+        let payload = job["payload"].as_object().unwrap();
+        let keys: Vec<&str> = payload.keys().map(String::as_str).collect();
+        for k in &keys {
+            assert!(
+                [
+                    "digest",
+                    "media_type",
+                    "size",
+                    "purl",
+                    "facts",
+                    "adapter",
+                    "blob_url"
+                ]
+                .contains(k),
+                "unexpected payload field {k}"
+            );
+        }
+        assert_eq!(job["timeout_ms"], 1500);
+        let url = payload["blob_url"].as_str().unwrap().to_owned();
+        assert!(
+            url.starts_with(&format!("{}/-/blobs/sha256/", reg.base)),
+            "{url}"
+        );
+        let digest = payload["digest"].as_str().unwrap();
+        assert_eq!(digest, format!("sha256:{}", sha256_hex(&bytes)));
+
+        let http = reqwest::Client::new();
+        let r = http.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(r.bytes().await.unwrap().to_vec(), bytes, "the exact bytes");
+        // A range read works too.
+        let r = http
+            .get(&url)
+            .header("range", "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.bytes().await.unwrap().len(), 10);
+
+        // The digest changed: invalid, whatever the rest says.
+        let hex = digest.trim_start_matches("sha256:");
+        let flipped = format!(
+            "{}{}",
+            if hex.starts_with('0') { "1" } else { "0" },
+            &hex[1..]
+        );
+        let altered = url.replacen(hex, &flipped, 1);
+        let r = http.get(&altered).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "blob.url_invalid");
+        let job_changed = url.replacen("job=", "job=x", 1);
+        let r = http.get(&job_changed).send().await.unwrap();
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "blob.url_invalid");
+
+        // No query: exactly an unknown path.
+        let bare = url.split('?').next().unwrap();
+        let r = http.get(bare).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let unknown = http
+            .get(format!("{}/-/nothing/here", reg.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            r.json::<Value>().await.unwrap(),
+            unknown.json::<Value>().await.unwrap()
+        );
+
+        // After the TTL (timeout 1.5 s + margin 0): expired.
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        let r = http.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "blob.url_expired");
+        reg.stop().await;
+    }
+}
+
+/// The generated signing key is private to its owner (0600).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_generated_blob_url_key_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let reg = common::start(common::Backend::Sqlite).await;
+    let key = reg.dir.path().join("data/keys/blob-url-k1.key");
+    let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let text = std::fs::read_to_string(&key).unwrap();
+    assert_eq!(text.trim().len(), 64, "32 bytes as hex");
+    reg.stop().await;
+}
