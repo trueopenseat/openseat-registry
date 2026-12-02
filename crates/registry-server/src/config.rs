@@ -1,0 +1,610 @@
+//! `registry.toml` (config-schema.json; arch-epic E01 AD-42).
+//!
+//! Strict: every table refuses unknown keys (`config.unknown_key` names
+//! the key with its table). With no file, every default applies: SQLite and
+//! a blob directory under `--data`, listening on `127.0.0.1:8470`, both
+//! roles. Secrets never live in the file: the Postgres URL comes from a
+//! file or an environment variable.
+
+use registry_types::{Error, RegistryCode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A duration written `<int>(ms|s|m|h)` (Hub `units::Duration`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dur(pub Duration);
+
+impl Dur {
+    pub fn parse(text: &str) -> Option<Self> {
+        let split = text.find(|c: char| !c.is_ascii_digit())?;
+        let (n, unit) = text.split_at(split);
+        let n: u64 = n.parse().ok()?;
+        let d = match unit {
+            "ms" => Duration::from_millis(n),
+            "s" => Duration::from_secs(n),
+            "m" => Duration::from_secs(n.checked_mul(60)?),
+            "h" => Duration::from_secs(n.checked_mul(3600)?),
+            _ => return None,
+        };
+        Some(Dur(d))
+    }
+
+    fn secs(n: u64) -> Self {
+        Dur(Duration::from_secs(n))
+    }
+}
+
+impl Serialize for Dur {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let ms = self.0.as_millis();
+        let text = if ms % 1000 != 0 {
+            format!("{ms}ms")
+        } else if ms % 3_600_000 == 0 && ms > 0 {
+            format!("{}h", ms / 3_600_000)
+        } else if ms % 60_000 == 0 && ms > 0 {
+            format!("{}m", ms / 60_000)
+        } else {
+            format!("{}s", ms / 1000)
+        };
+        s.serialize_str(&text)
+    }
+}
+
+impl<'de> Deserialize<'de> for Dur {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Dur::parse(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!("`{text}` is not a duration like 250ms, 30s, 5m or 24h"))
+        })
+    }
+}
+
+/// A size written `<int>(B|KiB|MiB|GiB)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size(pub u64);
+
+impl Size {
+    pub fn parse(text: &str) -> Option<Self> {
+        let split = text.find(|c: char| !c.is_ascii_digit())?;
+        let (n, unit) = text.split_at(split);
+        let n: u64 = n.parse().ok()?;
+        let m: u64 = match unit {
+            "B" => 1,
+            "KiB" => 1 << 10,
+            "MiB" => 1 << 20,
+            "GiB" => 1 << 30,
+            _ => return None,
+        };
+        n.checked_mul(m).map(Size)
+    }
+}
+
+impl Serialize for Size {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let b = self.0;
+        let text = if b > 0 && b % (1 << 30) == 0 {
+            format!("{}GiB", b >> 30)
+        } else if b > 0 && b % (1 << 20) == 0 {
+            format!("{}MiB", b >> 20)
+        } else if b > 0 && b % (1 << 10) == 0 {
+            format!("{}KiB", b >> 10)
+        } else {
+            format!("{b}B")
+        };
+        s.serialize_str(&text)
+    }
+}
+
+impl<'de> Deserialize<'de> for Size {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Size::parse(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!("`{text}` is not a size like 512MiB or 1GiB"))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Serve,
+    Scheduler,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerCfg {
+    pub listen: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    pub roles: Vec<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_name: Option<String>,
+}
+
+impl Default for ServerCfg {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8470".to_owned(),
+            public_url: None,
+            roles: vec![Role::Serve, Role::Scheduler],
+            instance_name: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DataCfg {
+    pub dir: PathBuf,
+}
+
+impl Default for DataCfg {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from("/var/lib/openseat-registry"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreBackend {
+    #[default]
+    Sqlite,
+    Postgres,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StoreCfg {
+    pub backend: StoreBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_env: Option<String>,
+    pub max_connections: u32,
+    pub sqlite_readers: u32,
+}
+
+impl Default for StoreCfg {
+    fn default() -> Self {
+        Self {
+            backend: StoreBackend::Sqlite,
+            url_file: None,
+            url_env: None,
+            max_connections: 16,
+            sqlite_readers: 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobBackend {
+    #[default]
+    Fs,
+    S3,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Cfg {
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default = "us_east_1")]
+    pub region: String,
+    #[serde(default)]
+    pub path_style: bool,
+    #[serde(default = "env_creds")]
+    pub credentials: String,
+}
+
+fn us_east_1() -> String {
+    "us-east-1".to_owned()
+}
+
+fn env_creds() -> String {
+    "env".to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BlobsCfg {
+    pub backend: BlobBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3: Option<S3Cfg>,
+    pub staging_ttl: Dur,
+}
+
+impl Default for BlobsCfg {
+    fn default() -> Self {
+        Self {
+            backend: BlobBackend::Fs,
+            path: None,
+            s3: None,
+            staging_ttl: Dur::secs(24 * 3600),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyCfg {
+    pub kid: String,
+    pub file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BlobUrlsCfg {
+    pub margin: Dur,
+    pub keys: Vec<KeyCfg>,
+}
+
+impl Default for BlobUrlsCfg {
+    fn default() -> Self {
+        Self {
+            margin: Dur::secs(60),
+            keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BootstrapCfg {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_token_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct JobsCfg {
+    pub lease_ttl: Dur,
+    pub long_poll_max: Dur,
+    pub max_attempts: u32,
+    pub backoff_base: Dur,
+    pub backoff_max: Dur,
+    pub poll_interval: Dur,
+}
+
+impl Default for JobsCfg {
+    fn default() -> Self {
+        Self {
+            lease_ttl: Dur::secs(60),
+            long_poll_max: Dur::secs(30),
+            max_attempts: 5,
+            backoff_base: Dur::secs(5),
+            backoff_max: Dur::secs(300),
+            poll_interval: Dur(Duration::from_millis(250)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SchedulerCfg {
+    pub lease_ttl: Dur,
+    pub renew_every: Dur,
+    pub tick: Dur,
+    pub workers: u32,
+}
+
+impl Default for SchedulerCfg {
+    fn default() -> Self {
+        Self {
+            lease_ttl: Dur::secs(15),
+            renew_every: Dur::secs(5),
+            tick: Dur::secs(10),
+            workers: 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EventsCfg {
+    pub follow_interval: Dur,
+}
+
+impl Default for EventsCfg {
+    fn default() -> Self {
+        Self {
+            follow_interval: Dur(Duration::from_millis(250)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FirstFetchCfg {
+    pub max_held: u32,
+    pub retry_after: Dur,
+    pub prescan_versions: u32,
+}
+
+impl Default for FirstFetchCfg {
+    fn default() -> Self {
+        Self {
+            max_held: 256,
+            retry_after: Dur::secs(5),
+            prescan_versions: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsCfg {
+    pub max_upload: Size,
+}
+
+impl Default for LimitsCfg {
+    fn default() -> Self {
+        Self {
+            max_upload: Size(1 << 30),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Json,
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TelemetryCfg {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<String>,
+    pub service_name: String,
+    pub log_format: LogFormat,
+}
+
+impl Default for TelemetryCfg {
+    fn default() -> Self {
+        Self {
+            otlp_endpoint: None,
+            service_name: "openseat-registry".to_owned(),
+            log_format: LogFormat::Json,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Egress {
+    None,
+    #[default]
+    Metadata,
+    Content,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScannerCfg {
+    pub required: bool,
+    pub media_types: Vec<String>,
+    #[serde(default = "sixty_seconds")]
+    pub timeout: Dur,
+    #[serde(default)]
+    pub embedded: bool,
+    #[serde(default)]
+    pub egress: Egress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+fn sixty_seconds() -> Dur {
+    Dur::secs(60)
+}
+
+/// The whole file.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub server: ServerCfg,
+    pub data: DataCfg,
+    pub store: StoreCfg,
+    pub blobs: BlobsCfg,
+    pub blob_urls: BlobUrlsCfg,
+    pub bootstrap: BootstrapCfg,
+    pub jobs: JobsCfg,
+    pub scheduler: SchedulerCfg,
+    pub events: EventsCfg,
+    pub first_fetch: FirstFetchCfg,
+    pub limits: LimitsCfg,
+    pub telemetry: TelemetryCfg,
+    pub scanners: BTreeMap<String, ScannerCfg>,
+    /// Reserved for later epics (E02, E03, E04, E06).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rescan: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_log: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<toml::Table>,
+}
+
+fn invalid(key: &str, problem: impl Into<String>) -> Error {
+    let problem = problem.into();
+    Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {problem}"))
+        .with_detail(serde_json::json!({ "key": key, "problem": problem }))
+}
+
+/// Parses config text (strict).
+pub fn parse(text: &str) -> Result<Config, Error> {
+    let de = toml::Deserializer::parse(text)
+        .map_err(|e| invalid("", e.message().to_owned()))?;
+    serde_path_to_error::deserialize::<_, Config>(de).map_err(|e| {
+        let path = e.path().to_string();
+        let message = e.inner().message().to_owned();
+        if let Some(rest) = message.strip_prefix("unknown field `") {
+            let field = rest.split('`').next().unwrap_or_default();
+            let key = if path == "." || path.is_empty() || path.ends_with(field) {
+                if path == "." || path.is_empty() {
+                    field.to_owned()
+                } else {
+                    path
+                }
+            } else {
+                format!("{path}.{field}")
+            };
+            return Error::new(
+                RegistryCode::ConfigUnknownKey,
+                format!("`{key}` is not a configuration key"),
+            )
+            .with_detail(serde_json::json!({ "key": key }));
+        }
+        invalid(if path == "." { "" } else { &path }, message)
+    })
+}
+
+/// Reads and checks a config file.
+pub fn load(path: &Path) -> Result<Config, Error> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| invalid("", format!("cannot read {}: {e}", path.display())))?;
+    parse(&text)
+}
+
+impl Config {
+    /// The blob directory.
+    pub fn blob_dir(&self) -> PathBuf {
+        self.blobs
+            .path
+            .clone()
+            .unwrap_or_else(|| self.data.dir.join("blobs"))
+    }
+
+    /// Cross-key rules (AD-42). `embeddable` names the adapters this binary
+    /// can run in process.
+    pub fn check(&self, embeddable: &[&str]) -> Result<(), Error> {
+        self.server
+            .listen
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| invalid("server.listen", "not an address like 127.0.0.1:8470"))?;
+        if self.server.roles.is_empty() {
+            return Err(invalid("server.roles", "at least one role"));
+        }
+        if self.jobs.long_poll_max.0 > Duration::from_secs(30) {
+            return Err(invalid("jobs.long_poll_max", "at most 30s"));
+        }
+        if self.store.backend == StoreBackend::Postgres {
+            match (&self.store.url_file, &self.store.url_env) {
+                (Some(_), None) | (None, Some(_)) => {}
+                _ => {
+                    return Err(invalid(
+                        "store.url_file",
+                        "exactly one of store.url_file and store.url_env with backend = \"postgres\"",
+                    ));
+                }
+            }
+            if self.bootstrap.admin_token_file.is_none() {
+                return Err(invalid(
+                    "bootstrap.admin_token_file",
+                    "required with backend = \"postgres\"",
+                ));
+            }
+            if self.blob_urls.keys.is_empty() {
+                return Err(invalid("blob_urls.keys", "required with backend = \"postgres\""));
+            }
+        }
+        if self.blobs.backend == BlobBackend::S3 {
+            return Err(invalid("blobs.backend", "s3 arrives with a later release (story 1.4)"));
+        }
+        for k in &self.blob_urls.keys {
+            let ok = k.kid.len() > 1
+                && k.kid.starts_with('k')
+                && k.kid[1..].bytes().all(|b| b.is_ascii_digit());
+            if !ok {
+                return Err(invalid("blob_urls.keys.kid", "must match ^k[0-9]+$"));
+            }
+        }
+        for (name, s) in &self.scanners {
+            let key = format!("scanners.{name}");
+            if s.media_types.is_empty() {
+                return Err(invalid(&format!("{key}.media_types"), "at least one media type"));
+            }
+            if s.embedded {
+                if s.egress == Egress::Content {
+                    return Err(invalid(
+                        &format!("{key}.embedded"),
+                        "only egress none or metadata adapters may run embedded",
+                    ));
+                }
+                if !embeddable.contains(&name.as_str()) {
+                    return Err(invalid(
+                        &format!("{key}.embedded"),
+                        "this binary has no embedded adapter of that name",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The effective config as TOML, for `check`. The file holds no
+    /// secrets (AD-42), so nothing needs redacting beyond what it names.
+    pub fn effective_toml(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_file_is_every_default() {
+        let c = parse("").unwrap();
+        assert_eq!(c, Config::default());
+        assert_eq!(c.server.listen, "127.0.0.1:8470");
+        assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
+        assert_eq!(c.limits.max_upload, Size(1 << 30));
+        assert!(c.check(&[]).is_ok());
+        assert_eq!(parse(&c.effective_toml()).unwrap(), c, "check prints a file that reads back");
+    }
+
+    #[test]
+    fn unknown_keys_are_named() {
+        let e = parse("[server]\ncolour = \"blue\"\n").unwrap_err();
+        assert_eq!(e.code, RegistryCode::ConfigUnknownKey);
+        assert_eq!(e.detail.unwrap()["key"], "server.colour");
+        let e = parse("colour = 1\n").unwrap_err();
+        assert_eq!(e.detail.unwrap()["key"], "colour");
+        let e = parse("[scanners.stub]\nrequired = true\nmedia_types = [\"x\"]\nsurprise = 1\n").unwrap_err();
+        assert_eq!(e.code, RegistryCode::ConfigUnknownKey);
+        assert_eq!(e.detail.unwrap()["key"], "scanners.stub.surprise");
+    }
+
+    #[test]
+    fn values_are_checked() {
+        let e = parse("[jobs]\nlease_ttl = \"forever\"\n").unwrap_err();
+        assert_eq!(e.code, RegistryCode::ConfigInvalid);
+        assert_eq!(e.detail.unwrap()["key"], "jobs.lease_ttl");
+        let c = parse("[jobs]\nlease_ttl = \"90s\"\npoll_interval = \"100ms\"\n[limits]\nmax_upload = \"5MiB\"\n").unwrap();
+        assert_eq!(c.jobs.lease_ttl, Dur(Duration::from_secs(90)));
+        assert_eq!(c.limits.max_upload, Size(5 << 20));
+        let pg = parse("[store]\nbackend = \"postgres\"\nurl_env = \"DB\"\n").unwrap();
+        assert_eq!(pg.check(&[]).unwrap_err().detail.unwrap()["key"], "bootstrap.admin_token_file");
+        let emb = parse("[scanners.stub]\nrequired = true\nmedia_types = [\"x\"]\nembedded = true\negress = \"none\"\n").unwrap();
+        assert!(emb.check(&["stub"]).is_ok());
+        assert_eq!(emb.check(&[]).unwrap_err().code, RegistryCode::ConfigInvalid);
+    }
+}

@@ -1,0 +1,813 @@
+//! The management API `/api/v1` (api-v1.openapi.yaml), the subset story
+//! 1.1 needs: organisations, repositories, packages, files, decisions and
+//! their admin transitions, events, jobs and meta.
+
+use super::{ApiError, State, admin, not_found, principal};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State as St};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use base64::Engine;
+use registry_store::{
+    Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, Organisation, OrgRepo, Outbox,
+    Repository, RepositoryRepo, StoreError, StoreMeta,
+};
+use registry_types::event::{self as ev, subject};
+use registry_types::id::{DecisionId, JobId, OrgId, RepoId};
+use registry_types::name::{self, NameKind};
+use registry_types::time::{rfc3339, utc_date};
+use registry_types::{
+    DecisionState, Error, JobState, OrgState, Principal, RegistryCode, RepoKind, RepoState,
+    Transition, Visibility,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+type ApiResult = Result<Response, ApiError>;
+
+pub fn router() -> Router<State> {
+    Router::new()
+        .route("/orgs", get(list_orgs).post(create_org))
+        .route("/orgs/{org}", get(get_org).patch(update_org))
+        .route("/orgs/{org}/repos", get(list_repos).post(create_repo))
+        .route("/orgs/{org}/repos/{repo}", get(get_repo).patch(update_repo))
+        .route("/orgs/{org}/repos/{repo}/packages", get(list_packages))
+        .route("/orgs/{org}/repos/{repo}/files", get(list_files))
+        .route("/decisions/{id}", get(get_decision))
+        .route("/decisions/{id}/transitions", post(transition))
+        .route("/events", get(list_events))
+        .route("/jobs", get(list_jobs))
+        .route("/meta", get(meta))
+        .fallback(no_route)
+        .method_not_allowed_fallback(no_method)
+}
+
+async fn no_route() -> ApiError {
+    ApiError(not_found("route"))
+}
+
+async fn no_method() -> ApiError {
+    ApiError(Error::new(
+        RegistryCode::RequestMethodNotAllowed,
+        "the route does not take this method",
+    ))
+}
+
+fn json_response(status: StatusCode, v: Value) -> Response {
+    (status, axum::Json(v)).into_response()
+}
+
+/// Parses a JSON body strictly: an unknown or mistyped field is
+/// `request.invalid` naming it.
+fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Error> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    serde_path_to_error::deserialize(&mut de).map_err(|e| {
+        let field = e.path().to_string();
+        Error::new(RegistryCode::RequestInvalid, "the request body is not valid")
+            .with_detail(json!({ "field": field, "problem": e.inner().to_string() }))
+    })
+}
+
+fn invalid(field: &str, problem: &str) -> Error {
+    Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+        .with_detail(json!({ "field": field, "problem": problem }))
+}
+
+/// Opaque cursors: base64url of the last key of the page before.
+fn encode_cursor(key: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+}
+
+fn decode_cursor(q: &HashMap<String, String>) -> Result<Option<String>, Error> {
+    match q.get("cursor").filter(|c| !c.is_empty()) {
+        None => Ok(None),
+        Some(c) => base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(c)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(Some)
+            .ok_or_else(|| invalid("cursor", "not a cursor this API gave")),
+    }
+}
+
+fn limit(q: &HashMap<String, String>, default: i64, max: i64) -> Result<i64, Error> {
+    match q.get("limit") {
+        None => Ok(default),
+        Some(l) => l
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| invalid("limit", &format!("an integer from 1 to {max}"))),
+    }
+}
+
+fn page(items: Vec<Value>, more: bool, last_key: Option<String>) -> Value {
+    json!({
+        "items": items,
+        "next_cursor": if more { last_key.map(|k| encode_cursor(&k)) } else { None },
+    })
+}
+
+fn org_json(o: &Organisation) -> Value {
+    json!({
+        "id": o.id.to_string(),
+        "name": o.name,
+        "display_name": o.display_name,
+        "state": o.state.as_str(),
+        "revision": o.revision,
+        "created_at": rfc3339(o.created_at),
+        "updated_at": rfc3339(o.updated_at),
+    })
+}
+
+fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
+    json!({
+        "id": r.id.to_string(),
+        "org": org.name,
+        "name": r.name,
+        "kind": r.kind.as_str(),
+        "repo_type": r.repo_type,
+        "visibility": r.visibility.as_str(),
+        "state": r.state.as_str(),
+        "revision": r.revision,
+        "config": r.config,
+        "effective": {
+            "fail_open": false,
+            "allowlist": r.config.get("allowlist").cloned().unwrap_or(Value::Null),
+            "observed_from": r.observed_from,
+            "base_url": format!("{}/{}/{}", state.public_url.trim_end_matches('/'), org.name, r.name),
+        },
+        "created_at": rfc3339(r.created_at),
+        "updated_at": rfc3339(r.updated_at),
+    })
+}
+
+async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Result<Value, Error> {
+    let a = state
+        .store
+        .artifact(d.artifact_id)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    let mut v = json!({
+        "id": d.id.to_string(),
+        "repo": d.repo_id.to_string(),
+        "state": d.state.as_str(),
+        "reason": d.reason,
+        "flagged": d.flagged,
+        "policy_revision": d.policy_revision,
+        "revision": d.revision,
+        "artifact": {
+            "id": a.id.to_string(),
+            "digest": a.digest.to_string(),
+            "package": a.package,
+            "version": a.version,
+            "filename": a.filename,
+            "size": a.size,
+            "purl": a.purl,
+        },
+        "created_at": rfc3339(d.created_at),
+        "updated_at": rfc3339(d.updated_at),
+    });
+    if with_verdicts {
+        let verdicts: Vec<Value> = state
+            .store
+            .verdicts_for_digest(a.digest)
+            .await?
+            .into_iter()
+            .map(|x| json!({ "adapter": x.adapter, "verdict": x.verdict, "at": rfc3339(x.created_at) }))
+            .collect();
+        v["verdicts"] = json!(verdicts);
+    }
+    Ok(v)
+}
+
+async fn find_org(state: &State, name: &str) -> Result<Organisation, Error> {
+    state
+        .store
+        .org_by_name(name)
+        .await?
+        .ok_or_else(|| not_found("organisation"))
+}
+
+/// The repository, readable by `p`: a private one needs the admin (the
+/// same `401` whether it exists or not, INV-7).
+async fn find_repo(
+    state: &State,
+    p: &Principal,
+    org: &str,
+    repo: &str,
+) -> Result<(Organisation, Repository), Error> {
+    let o = state.store.org_by_name(org).await?;
+    let r = match &o {
+        Some(o) => state.store.repository_by_name(o.id, repo).await?,
+        None => None,
+    };
+    match (o, r) {
+        (Some(o), Some(r)) if r.visibility == Visibility::Public || p.is_admin() => Ok((o, r)),
+        _ if !p.is_admin() => Err(super::unauthorized()),
+        _ => Err(not_found("repository")),
+    }
+}
+
+async fn list_orgs(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    principal(&state, &headers).await?;
+    let lim = limit(&q, 100, 500)?;
+    let after = decode_cursor(&q)?;
+    let mut orgs = state.store.list_orgs(after.as_deref(), lim + 1).await?;
+    let more = orgs.len() > usize::try_from(lim).unwrap_or(0);
+    orgs.truncate(usize::try_from(lim).unwrap_or(0));
+    let last = orgs.last().map(|o| o.name.clone());
+    let items = orgs.iter().map(org_json).collect();
+    Ok(json_response(StatusCode::OK, page(items, more, last)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgCreate {
+    name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+async fn create_org(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let req: OrgCreate = body(&raw)?;
+    name::validate(NameKind::Org, &req.name)?;
+    if req.display_name.as_ref().is_some_and(|d| d.chars().count() > 200) {
+        return Err(invalid("display_name", "at most 200 characters").into());
+    }
+    let now = state.clock.now();
+    let org = Organisation {
+        id: OrgId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: req.name.clone(),
+        display_name: req.display_name,
+        state: OrgState::Active,
+    };
+    let mut ob = Outbox::new();
+    ob.event(
+        NewEvent::new(
+            ev::ORGANISATION_CREATED,
+            &p,
+            subject::ORGANISATION,
+            org.id,
+            json!({ "name": org.name, "state": org.state.as_str() }),
+        )
+        .org(org.id),
+    );
+    match state.store.insert_org(&org, ob, now).await {
+        Ok(_) => Ok(json_response(StatusCode::CREATED, org_json(&org))),
+        Err(StoreError::NameTaken) => Err(name_taken(&req.name).into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn name_taken(name: &str) -> Error {
+    Error::new(RegistryCode::ConflictNameTaken, "the name is already taken")
+        .with_detail(json!({ "name": name }))
+}
+
+async fn get_org(St(state): St<State>, headers: HeaderMap, Path(org): Path<String>) -> ApiResult {
+    principal(&state, &headers).await?;
+    let o = find_org(&state, &org).await?;
+    Ok(json_response(StatusCode::OK, org_json(&o)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgPatch {
+    revision: i64,
+    #[serde(default)]
+    state: Option<OrgState>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+fn revision_conflict(current: i64) -> Error {
+    Error::new(RegistryCode::ConflictRevision, "the object changed since it was read")
+        .with_detail(json!({ "current_revision": current }))
+}
+
+async fn update_org(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let req: OrgPatch = body(&raw)?;
+    let o = find_org(&state, &org).await?;
+    if o.revision != req.revision {
+        return Err(revision_conflict(o.revision).into());
+    }
+    let mut changed = Vec::new();
+    let mut next = o.clone();
+    if let Some(s) = req.state.filter(|s| *s != o.state) {
+        next.state = s;
+        changed.push("state");
+    }
+    if let Some(d) = req.display_name {
+        next.display_name = Some(d);
+        changed.push("display_name");
+    }
+    let mut ob = Outbox::new();
+    ob.event(
+        NewEvent::new(
+            ev::ORGANISATION_UPDATED,
+            &p,
+            subject::ORGANISATION,
+            o.id,
+            json!({ "revision": o.revision + 1, "changed": changed }),
+        )
+        .org(o.id),
+    );
+    let stored = state
+        .store
+        .update_org(&next, ob, state.clock.now())
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict => revision_conflict(o.revision),
+            e => e.into(),
+        })?;
+    Ok(json_response(StatusCode::OK, org_json(&stored)))
+}
+
+async fn list_repos(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let p = principal(&state, &headers).await?;
+    let o = find_org(&state, &org).await?;
+    let lim = limit(&q, 100, 500)?;
+    let mut after = decode_cursor(&q)?;
+    let want = usize::try_from(lim).unwrap_or(0);
+    let mut out = Vec::new();
+    let mut more = false;
+    // Private repositories are left out for anonymous callers; keep paging
+    // until the page is full.
+    loop {
+        let batch = state
+            .store
+            .list_repositories(o.id, after.as_deref(), lim + 1)
+            .await?;
+        let exhausted = batch.len() <= want;
+        for r in batch {
+            after = Some(r.name.clone());
+            if r.visibility == Visibility::Private && !p.is_admin() {
+                continue;
+            }
+            if out.len() == want {
+                more = true;
+                break;
+            }
+            out.push(r);
+        }
+        if more || exhausted {
+            break;
+        }
+    }
+    let last = out.last().map(|r| r.name.clone());
+    let items = out.iter().map(|r| repo_json(&state, &o, r)).collect();
+    Ok(json_response(StatusCode::OK, page(items, more, last)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoCreate {
+    name: String,
+    kind: RepoKind,
+    repo_type: String,
+    #[serde(default)]
+    visibility: Option<Visibility>,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+/// config-schema.json `x-repository-config`, strict.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RepoConfig {
+    #[serde(default)]
+    upstream: Option<Value>,
+    #[serde(default)]
+    first_fetch: Option<Value>,
+    #[serde(default)]
+    allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    members: Option<Vec<String>>,
+}
+
+fn check_repo_config(kind: RepoKind, config: &Value) -> Result<(), Error> {
+    if !config.is_object() {
+        return Err(invalid("config", "an object"));
+    }
+    let bytes = Bytes::from(config.to_string());
+    let c: RepoConfig = body(&bytes).map_err(|mut e| {
+        if let Some(d) = e.detail.as_mut() {
+            d["field"] = json!(format!("config.{}", d["field"].as_str().unwrap_or("")));
+        }
+        e
+    })?;
+    if kind == RepoKind::Hosted {
+        for (f, set) in [
+            ("upstream", c.upstream.is_some()),
+            ("first_fetch", c.first_fetch.is_some()),
+            ("members", c.members.is_some()),
+        ] {
+            if set {
+                return Err(invalid(&format!("config.{f}"), "not for a hosted repository"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn create_repo(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let req: RepoCreate = body(&raw)?;
+    name::validate(NameKind::Repo, &req.name)?;
+    let o = find_org(&state, &org).await?;
+    if o.state == OrgState::Disabled {
+        return Err(Error::new(RegistryCode::OrgDisabled, "the organisation is disabled").into());
+    }
+    let Some(t) = state.repos.types().get(&req.repo_type) else {
+        return Err(Error::new(
+            RegistryCode::RepoTypeUnknown,
+            "the repository type is not registered in this binary",
+        )
+        .with_detail(json!({ "repo_type": req.repo_type }))
+        .into());
+    };
+    if req.kind != RepoKind::Hosted {
+        // Proxy repositories arrive with story 1.2, virtual ones with 1.3.
+        return Err(Error::new(
+            RegistryCode::RepoKindMismatch,
+            "this release creates hosted repositories only",
+        )
+        .with_detail(json!({ "kind": req.kind.as_str() }))
+        .into());
+    }
+    let config = req.config.unwrap_or_else(|| json!({}));
+    check_repo_config(req.kind, &config)?;
+    let media_types = t.manifest().media_types.clone();
+    if media_types
+        .iter()
+        .all(|m| state.lifecycle().required_for(m).is_empty())
+    {
+        // OQ-28: a type no required scanner covers would publish nothing,
+        // or publish unscanned.
+        return Err(Error::new(
+            RegistryCode::RepoNoRequiredScanner,
+            "no enabled required scanner covers this repository type",
+        )
+        .with_detail(json!({ "media_types": media_types }))
+        .into());
+    }
+    let now = state.clock.now();
+    let visibility = req.visibility.unwrap_or(Visibility::Public);
+    let r = Repository {
+        id: RepoId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        org_id: o.id,
+        name: req.name.clone(),
+        kind: req.kind,
+        repo_type: req.repo_type.clone(),
+        visibility,
+        state: RepoState::Active,
+        config: config.clone(),
+        head_seq: 0,
+        observed_from: Some(utc_date(now)),
+    };
+    let mut ob = Outbox::new();
+    ob.event(
+        NewEvent::new(
+            ev::REPOSITORY_CREATED,
+            &p,
+            subject::REPOSITORY,
+            r.id,
+            json!({
+                "name": r.name,
+                "kind": r.kind.as_str(),
+                "repo_type": r.repo_type,
+                "visibility": visibility.as_str(),
+                "config": config,
+            }),
+        )
+        .repo(o.id, r.id),
+    );
+    // The root index answers from the start: rendered with no packages.
+    ob.job(registry_store::kinds::render_job(r.id, None));
+    match state.store.insert_repository(&r, ob, now).await {
+        Ok(_) => {
+            state.jobs.notify_enqueued();
+            Ok(json_response(StatusCode::CREATED, repo_json(&state, &o, &r)))
+        }
+        Err(StoreError::NameTaken) => Err(name_taken(&req.name).into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn get_repo(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+) -> ApiResult {
+    let p = principal(&state, &headers).await?;
+    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    Ok(json_response(StatusCode::OK, repo_json(&state, &o, &r)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoPatch {
+    revision: i64,
+    #[serde(default)]
+    visibility: Option<Visibility>,
+    #[serde(default)]
+    state: Option<RepoState>,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+async fn update_repo(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let req: RepoPatch = body(&raw)?;
+    let (o, r) = find_repo(&state, &p, &org, &repo).await?;
+    if r.revision != req.revision {
+        return Err(revision_conflict(r.revision).into());
+    }
+    let mut next = r.clone();
+    if let Some(v) = req.visibility {
+        next.visibility = v;
+    }
+    if let Some(s) = req.state {
+        next.state = s;
+    }
+    if let Some(c) = req.config {
+        check_repo_config(r.kind, &c)?;
+        next.config = c;
+    }
+    let view = |x: &Repository| {
+        json!({ "visibility": x.visibility.as_str(), "state": x.state.as_str(), "config": x.config })
+    };
+    let mut ob = Outbox::new();
+    ob.event(
+        NewEvent::new(
+            ev::REPOSITORY_UPDATED,
+            &p,
+            subject::REPOSITORY,
+            r.id,
+            json!({ "revision": r.revision + 1, "before": view(&r), "after": view(&next), "fail_open": false }),
+        )
+        .repo(o.id, r.id),
+    );
+    let stored = state
+        .store
+        .update_repository(&next, ob, state.clock.now())
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict => revision_conflict(r.revision),
+            e => e.into(),
+        })?;
+    Ok(json_response(StatusCode::OK, repo_json(&state, &o, &stored)))
+}
+
+async fn list_packages(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let p = principal(&state, &headers).await?;
+    let (_, r) = find_repo(&state, &p, &org, &repo).await?;
+    let lim = limit(&q, 100, 500)?;
+    let after = decode_cursor(&q)?;
+    let mut rows = state
+        .store
+        .open_packages(r.id, after.as_deref(), lim + 1)
+        .await?;
+    let more = rows.len() > usize::try_from(lim).unwrap_or(0);
+    rows.truncate(usize::try_from(lim).unwrap_or(0));
+    let last = rows.last().map(|(n, _)| n.clone());
+    let items = rows
+        .into_iter()
+        .map(|(name, files)| json!({ "name": name, "files": files }))
+        .collect();
+    Ok(json_response(StatusCode::OK, page(items, more, last)))
+}
+
+async fn list_files(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let (_, r) = find_repo(&state, &p, &org, &repo).await?;
+    let lim = limit(&q, 100, 500)?;
+    let after = decode_cursor(&q)?
+        .map(|c| c.parse::<DecisionId>().map_err(|_| invalid("cursor", "not a cursor this API gave")))
+        .transpose()?;
+    let st = q
+        .get("state")
+        .map(|s| DecisionState::parse(s).ok_or_else(|| invalid("state", "not a decision state")))
+        .transpose()?;
+    let mut rows = state
+        .store
+        .list_decisions(r.id, q.get("package").map(String::as_str), st, after, lim + 1)
+        .await?;
+    let more = rows.len() > usize::try_from(lim).unwrap_or(0);
+    rows.truncate(usize::try_from(lim).unwrap_or(0));
+    let last = rows.last().map(|d| d.id.to_string());
+    let mut items = Vec::with_capacity(rows.len());
+    for d in &rows {
+        items.push(decision_json(&state, d, false).await?);
+    }
+    Ok(json_response(StatusCode::OK, page(items, more, last)))
+}
+
+fn decision_id(text: &str) -> Result<DecisionId, Error> {
+    text.parse().map_err(|_| not_found("decision"))
+}
+
+async fn get_decision(St(state): St<State>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    admin(&state, &headers).await?;
+    let d = state
+        .store
+        .decision(decision_id(&id)?)
+        .await?
+        .ok_or_else(|| not_found("decision"))?;
+    Ok(json_response(StatusCode::OK, decision_json(&state, &d, true).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransitionReq {
+    transition: Transition,
+    revision: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    note: Option<String>,
+}
+
+async fn transition(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = admin(&state, &headers).await?;
+    let req: TransitionReq = body(&raw)?;
+    let d = state
+        .lifecycle()
+        .transition(&p, decision_id(&id)?, req.transition, req.revision)
+        .await?;
+    Ok(json_response(StatusCode::OK, decision_json(&state, &d, true).await?))
+}
+
+async fn list_events(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    admin(&state, &headers).await?;
+    let after = match q.get("after") {
+        None => 0,
+        Some(a) => a
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| invalid("after", "a seq"))?,
+    };
+    let lim = limit(&q, 200, 1000)?;
+    let repo = q
+        .get("repo_id")
+        .map(|r| r.parse::<RepoId>().map_err(|_| invalid("repo_id", "an id")))
+        .transpose()?;
+    let events = state
+        .store
+        .events_after(after, lim, repo, q.get("type").map(String::as_str))
+        .await?;
+    let last_seq = events.last().map_or(after, |e| e.seq);
+    let items: Vec<Value> = events
+        .into_iter()
+        .map(|e| {
+            json!({
+                "seq": e.seq,
+                "id": e.id.to_string(),
+                "type": e.event_type,
+                "at": rfc3339(e.at),
+                "principal": { "kind": e.principal.kind.as_str(), "id": e.principal.id },
+                "org_id": e.org_id.map(|i| i.to_string()),
+                "repo_id": e.repo_id.map(|i| i.to_string()),
+                "subject": { "kind": e.subject_kind, "id": e.subject_id },
+                "digest": e.digest.map(|d| d.to_string()),
+                "package": e.package,
+                "reason": e.reason,
+                "payload": e.payload,
+            })
+        })
+        .collect();
+    Ok(json_response(StatusCode::OK, json!({ "items": items, "last_seq": last_seq })))
+}
+
+async fn list_jobs(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    admin(&state, &headers).await?;
+    let lim = limit(&q, 100, 500)?;
+    let st = q
+        .get("state")
+        .map(|s| JobState::parse(s).ok_or_else(|| invalid("state", "not a job state")))
+        .transpose()?;
+    let after = decode_cursor(&q)?
+        .map(|c| c.parse::<JobId>().map_err(|_| invalid("cursor", "not a cursor this API gave")))
+        .transpose()?;
+    let mut jobs = state
+        .store
+        .list_jobs(st, q.get("kind").map(String::as_str), after, lim + 1)
+        .await?;
+    let more = jobs.len() > usize::try_from(lim).unwrap_or(0);
+    jobs.truncate(usize::try_from(lim).unwrap_or(0));
+    let last = jobs.last().map(|j| j.id.to_string());
+    let items = jobs
+        .into_iter()
+        .map(|j| {
+            json!({
+                "id": j.id.to_string(),
+                "kind": j.kind,
+                "state": j.state.as_str(),
+                "priority": j.priority,
+                "attempts": j.attempts,
+                "max_attempts": j.max_attempts,
+                "not_before": rfc3339(j.not_before),
+                "lease_holder": j.lease_holder,
+                "lease_expires_at": j.lease_expires_at.map(rfc3339),
+                "last_error": j.last_error,
+                "created_at": rfc3339(j.created_at),
+            })
+        })
+        .collect();
+    Ok(json_response(StatusCode::OK, page(items, more, last)))
+}
+
+async fn meta(St(state): St<State>) -> ApiResult {
+    let types: Vec<Value> = state
+        .repos
+        .types()
+        .all()
+        .map(|t| {
+            let m = t.manifest();
+            json!({ "name": m.name, "default_hold": format!("{}s", m.default_hold.as_secs()) })
+        })
+        .collect();
+    let roles: Vec<&str> = state
+        .config
+        .server
+        .roles
+        .iter()
+        .map(|r| match r {
+            crate::config::Role::Serve => "serve",
+            crate::config::Role::Scheduler => "scheduler",
+        })
+        .collect();
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "schema": state.store.schema_version(),
+            "store": state.store.backend_name(),
+            "blobs": "fs",
+            "roles": roles,
+            "scheduler_active": state.scheduler_active.load(std::sync::atomic::Ordering::SeqCst),
+            "repo_types": types,
+        }),
+    ))
+}

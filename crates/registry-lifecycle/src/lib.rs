@@ -764,6 +764,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             }
             _ => return Err(not_found()),
         }
+        // An unsatisfiable range is ignored: the whole file is served.
+        let range = range.filter(|r| {
+            i64::try_from(r.start).is_ok_and(|s| s < file.size)
+                && r.end.is_none_or(|e| e >= r.start)
+        });
         let grant = ReadGrant::membership(file.digest);
         let body = self.blobs.open(&grant, range).await?;
         Ok(Download { file, body })

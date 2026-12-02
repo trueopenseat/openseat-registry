@@ -159,7 +159,9 @@ pub fn init(config: &TelemetryConfig) -> Result<Telemetry, SetupError> {
     let _ = if config.json_logs {
         builder.json().try_init()
     } else {
-        builder.try_init()
+        builder
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .try_init()
     };
     let provider = match &config.otlp_endpoint {
         None => None,
