@@ -64,7 +64,7 @@ impl Source {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Staged {
     /// A new decision in `staged`, for this artifact.
-    New(Decision, Artifact),
+    New(Decision, Box<Artifact>),
     /// The repository already holds this exact file (same digest).
     Existing(Decision),
 }
@@ -238,7 +238,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 decision,
             };
             match self.store.stage(&write, ob, now).await {
-                Ok(StageOutcome::Created(d)) => return Ok(Staged::New(d, artifact)),
+                Ok(StageOutcome::Created(d)) => return Ok(Staged::New(d, Box::new(artifact))),
                 Ok(StageOutcome::Existing(d)) => return Ok(Staged::Existing(d)),
                 Ok(StageOutcome::Claimed { digest, .. }) => {
                     return Err(Error::new(

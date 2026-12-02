@@ -49,7 +49,9 @@ tracing.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
+registry-testkit.workspace = true
 
 [lints]
 workspace = true

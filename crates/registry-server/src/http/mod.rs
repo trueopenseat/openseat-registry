@@ -57,8 +57,10 @@ impl IntoResponse for ApiError {
         }
         let mut resp = (status, axum::Json(&self.0)).into_response();
         if self.0.code == RegistryCode::AuthUnauthorized {
-            resp.headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(CHALLENGE));
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(CHALLENGE),
+            );
         }
         resp
     }

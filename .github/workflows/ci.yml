@@ -1,0 +1,93 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Workspace rules (story 1.1 crit 10): formatting, lints as errors, the
+  # crate graph, licences, advisories and sources. `unsafe_code = "forbid"`
+  # is a workspace lint, so the clippy step enforces it on every crate.
+  rules:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lint (test fixtures)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Dependency rule
+        run: cargo xtask check-deps
+      # Licences, advisories, bans and sources by deny.toml. The binary is
+      # pinned by version and checksum (Hub ci.yml).
+      - name: Licences and advisories
+        env:
+          DENY_VERSION: "0.22.2"
+          DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+        run: |
+          name="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -LsSf -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/$name.tar.gz"
+          echo "${DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-deny" check
+
+  # Every test on SQLite (WAL), as the runner's ordinary user: the binary
+  # tests start `openseat-registry serve --data <dir>` without privileges.
+  test-sqlite:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Not root
+        run: test "$(id -u)" -ne 0
+      - name: Test
+        run: cargo test --workspace --all-features --locked
+
+  # The same suites with the store on Postgres (story 1.1 crit 9; spine
+  # Stack range 16–18). Without REGISTRY_TEST_POSTGRES_URL these runs are
+  # skipped, so this job is what proves Postgres.
+  test-postgres:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Store conformance on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-store --test conformance --locked -- --nocapture
+      - name: End-to-end on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test e2e --locked

@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use registry_store::{
-    Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, Organisation, OrgRepo, Outbox,
+    Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox,
     Repository, RepositoryRepo, StoreError, StoreMeta,
 };
 use registry_types::event::{self as ev, subject};
@@ -67,8 +67,11 @@ fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Error> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     serde_path_to_error::deserialize(&mut de).map_err(|e| {
         let field = e.path().to_string();
-        Error::new(RegistryCode::RequestInvalid, "the request body is not valid")
-            .with_detail(json!({ "field": field, "problem": e.inner().to_string() }))
+        Error::new(
+            RegistryCode::RequestInvalid,
+            "the request body is not valid",
+        )
+        .with_detail(json!({ "field": field, "problem": e.inner().to_string() }))
     })
 }
 
@@ -241,7 +244,11 @@ async fn create_org(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> Api
     let p = admin(&state, &headers).await?;
     let req: OrgCreate = body(&raw)?;
     name::validate(NameKind::Org, &req.name)?;
-    if req.display_name.as_ref().is_some_and(|d| d.chars().count() > 200) {
+    if req
+        .display_name
+        .as_ref()
+        .is_some_and(|d| d.chars().count() > 200)
+    {
         return Err(invalid("display_name", "at most 200 characters").into());
     }
     let now = state.clock.now();
@@ -294,8 +301,11 @@ struct OrgPatch {
 }
 
 fn revision_conflict(current: i64) -> Error {
-    Error::new(RegistryCode::ConflictRevision, "the object changed since it was read")
-        .with_detail(json!({ "current_revision": current }))
+    Error::new(
+        RegistryCode::ConflictRevision,
+        "the object changed since it was read",
+    )
+    .with_detail(json!({ "current_revision": current }))
 }
 
 async fn update_org(
@@ -428,7 +438,10 @@ fn check_repo_config(kind: RepoKind, config: &Value) -> Result<(), Error> {
             ("members", c.members.is_some()),
         ] {
             if set {
-                return Err(invalid(&format!("config.{f}"), "not for a hosted repository"));
+                return Err(invalid(
+                    &format!("config.{f}"),
+                    "not for a hosted repository",
+                ));
             }
         }
     }
@@ -520,7 +533,10 @@ async fn create_repo(
     match state.store.insert_repository(&r, ob, now).await {
         Ok(_) => {
             state.jobs.notify_enqueued();
-            Ok(json_response(StatusCode::CREATED, repo_json(&state, &o, &r)))
+            Ok(json_response(
+                StatusCode::CREATED,
+                repo_json(&state, &o, &r),
+            ))
         }
         Err(StoreError::NameTaken) => Err(name_taken(&req.name).into()),
         Err(e) => Err(e.into()),
@@ -572,9 +588,7 @@ async fn update_repo(
         check_repo_config(r.kind, &c)?;
         next.config = c;
     }
-    let view = |x: &Repository| {
-        json!({ "visibility": x.visibility.as_str(), "state": x.state.as_str(), "config": x.config })
-    };
+    let view = |x: &Repository| json!({ "visibility": x.visibility.as_str(), "state": x.state.as_str(), "config": x.config });
     let mut ob = Outbox::new();
     ob.event(
         NewEvent::new(
@@ -594,7 +608,10 @@ async fn update_repo(
             StoreError::Conflict => revision_conflict(r.revision),
             e => e.into(),
         })?;
-    Ok(json_response(StatusCode::OK, repo_json(&state, &o, &stored)))
+    Ok(json_response(
+        StatusCode::OK,
+        repo_json(&state, &o, &stored),
+    ))
 }
 
 async fn list_packages(
@@ -631,7 +648,10 @@ async fn list_files(
     let (_, r) = find_repo(&state, &p, &org, &repo).await?;
     let lim = limit(&q, 100, 500)?;
     let after = decode_cursor(&q)?
-        .map(|c| c.parse::<DecisionId>().map_err(|_| invalid("cursor", "not a cursor this API gave")))
+        .map(|c| {
+            c.parse::<DecisionId>()
+                .map_err(|_| invalid("cursor", "not a cursor this API gave"))
+        })
         .transpose()?;
     let st = q
         .get("state")
@@ -639,7 +659,13 @@ async fn list_files(
         .transpose()?;
     let mut rows = state
         .store
-        .list_decisions(r.id, q.get("package").map(String::as_str), st, after, lim + 1)
+        .list_decisions(
+            r.id,
+            q.get("package").map(String::as_str),
+            st,
+            after,
+            lim + 1,
+        )
         .await?;
     let more = rows.len() > usize::try_from(lim).unwrap_or(0);
     rows.truncate(usize::try_from(lim).unwrap_or(0));
@@ -655,20 +681,48 @@ fn decision_id(text: &str) -> Result<DecisionId, Error> {
     text.parse().map_err(|_| not_found("decision"))
 }
 
-async fn get_decision(St(state): St<State>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn get_decision(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     admin(&state, &headers).await?;
     let d = state
         .store
         .decision(decision_id(&id)?)
         .await?
         .ok_or_else(|| not_found("decision"))?;
-    Ok(json_response(StatusCode::OK, decision_json(&state, &d, true).await?))
+    Ok(json_response(
+        StatusCode::OK,
+        decision_json(&state, &d, true).await?,
+    ))
+}
+
+/// The edges an admin may request in E01 (api-v1 `transitionDecision`).
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AdminTransition {
+    Quarantine,
+    Clear,
+    Yank,
+    Unyank,
+}
+
+impl From<AdminTransition> for Transition {
+    fn from(t: AdminTransition) -> Self {
+        match t {
+            AdminTransition::Quarantine => Transition::Quarantine,
+            AdminTransition::Clear => Transition::Clear,
+            AdminTransition::Yank => Transition::Yank,
+            AdminTransition::Unyank => Transition::Unyank,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TransitionReq {
-    transition: Transition,
+    transition: AdminTransition,
     revision: i64,
     #[serde(default)]
     #[allow(dead_code)]
@@ -685,9 +739,12 @@ async fn transition(
     let req: TransitionReq = body(&raw)?;
     let d = state
         .lifecycle()
-        .transition(&p, decision_id(&id)?, req.transition, req.revision)
+        .transition(&p, decision_id(&id)?, req.transition.into(), req.revision)
         .await?;
-    Ok(json_response(StatusCode::OK, decision_json(&state, &d, true).await?))
+    Ok(json_response(
+        StatusCode::OK,
+        decision_json(&state, &d, true).await?,
+    ))
 }
 
 async fn list_events(
@@ -733,7 +790,10 @@ async fn list_events(
             })
         })
         .collect();
-    Ok(json_response(StatusCode::OK, json!({ "items": items, "last_seq": last_seq })))
+    Ok(json_response(
+        StatusCode::OK,
+        json!({ "items": items, "last_seq": last_seq }),
+    ))
 }
 
 async fn list_jobs(
@@ -748,7 +808,10 @@ async fn list_jobs(
         .map(|s| JobState::parse(s).ok_or_else(|| invalid("state", "not a job state")))
         .transpose()?;
     let after = decode_cursor(&q)?
-        .map(|c| c.parse::<JobId>().map_err(|_| invalid("cursor", "not a cursor this API gave")))
+        .map(|c| {
+            c.parse::<JobId>()
+                .map_err(|_| invalid("cursor", "not a cursor this API gave"))
+        })
         .transpose()?;
     let mut jobs = state
         .store

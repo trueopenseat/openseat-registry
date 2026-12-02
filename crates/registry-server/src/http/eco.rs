@@ -17,7 +17,6 @@ use registry_store::{OrgRepo, Repository, RepositoryRepo};
 use registry_types::name::RESERVED;
 use registry_types::{Digest, Error, Principal, RegistryCode, Visibility};
 
-
 /// The header carrying the error code on ecosystem routes.
 pub const ERROR_HEADER: &str = "x-openseat-error";
 
@@ -32,8 +31,10 @@ fn decorate(resp: &mut Response, e: &Error) {
         resp.headers_mut().insert(ERROR_HEADER, v);
     }
     if e.code == RegistryCode::AuthUnauthorized {
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(CHALLENGE));
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(CHALLENGE),
+        );
     }
 }
 
@@ -79,14 +80,20 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         HttpMethod::PUT => Method::Put,
         HttpMethod::POST => Method::Post,
         _ => {
-            let e = Error::new(RegistryCode::RequestMethodNotAllowed, "the route does not take this method");
+            let e = Error::new(
+                RegistryCode::RequestMethodNotAllowed,
+                "the route does not take this method",
+            );
             return shaped(t.as_ref(), &e);
         }
     };
     let matched = match match_route(t.routes(), method, &rest) {
         Ok(m) => m,
         Err(true) => {
-            let e = Error::new(RegistryCode::RequestMethodNotAllowed, "the route does not take this method");
+            let e = Error::new(
+                RegistryCode::RequestMethodNotAllowed,
+                "the route does not take this method",
+            );
             return shaped(t.as_ref(), &e);
         }
         Err(false) => return shaped(t.as_ref(), &no_route()),
@@ -164,7 +171,11 @@ fn range(headers: &HeaderMap) -> Option<ByteRange> {
     }
     let (a, b) = spec.split_once('-')?;
     let start = a.parse().ok()?;
-    let end = if b.is_empty() { None } else { Some(b.parse().ok()?) };
+    let end = if b.is_empty() {
+        None
+    } else {
+        Some(b.parse().ok()?)
+    };
     Some(ByteRange { start, end })
 }
 
@@ -188,7 +199,11 @@ async fn download(
     let b = &dl.body;
     let partial = b.range.start > 0 || b.range.end < b.total;
     let mut builder = Response::builder()
-        .status(if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
+        .status(if partial {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
         .header(header::ETAG, etag(&dl.file.digest))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -196,7 +211,12 @@ async fn download(
     if partial {
         builder = builder.header(
             header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", b.range.start, b.range.end.saturating_sub(1), b.total),
+            format!(
+                "bytes {}-{}/{}",
+                b.range.start,
+                b.range.end.saturating_sub(1),
+                b.total
+            ),
         );
     }
     let body = if head {
@@ -214,8 +234,13 @@ fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
     let text = v.to_str().unwrap_or("").trim().to_ascii_lowercase();
     let hex = text.strip_prefix("sha256:").unwrap_or(&text);
     Digest::from_hex(hex).map(Some).ok_or_else(|| {
-        Error::new(RegistryCode::RequestInvalid, "X-Content-SHA256 is not a sha256")
-            .with_detail(serde_json::json!({ "field": "X-Content-SHA256", "problem": "64 hex characters" }))
+        Error::new(
+            RegistryCode::RequestInvalid,
+            "X-Content-SHA256 is not a sha256",
+        )
+        .with_detail(
+            serde_json::json!({ "field": "X-Content-SHA256", "problem": "64 hex characters" }),
+        )
     })
 }
 
@@ -255,7 +280,10 @@ async fn upload(
         "filename": d.filename,
         "digest": up.digest.to_string(),
     });
-    let status = if up.created { StatusCode::CREATED } else { StatusCode::OK };
+    let status = if up.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
     Ok((status, axum::Json(body)).into_response())
 }
-

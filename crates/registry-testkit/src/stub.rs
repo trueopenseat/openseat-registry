@@ -111,7 +111,10 @@ fn read_manifest(bytes: &[u8]) -> Result<String, TypeError> {
         .map_err(|e| TypeError::new("stub.not_an_archive", e.to_string()))?;
     for (i, entry) in entries.enumerate() {
         if i >= MAX_ENTRIES {
-            return Err(TypeError::new("stub.too_many_entries", "the archive has too many entries"));
+            return Err(TypeError::new(
+                "stub.too_many_entries",
+                "the archive has too many entries",
+            ));
         }
         let entry = entry.map_err(|e| TypeError::new("stub.not_an_archive", e.to_string()))?;
         let path = entry
@@ -123,7 +126,10 @@ fn read_manifest(bytes: &[u8]) -> Result<String, TypeError> {
             continue;
         }
         if !entry.header().entry_type().is_file() {
-            return Err(TypeError::new("stub.bad_manifest", "STUB.toml is not a regular file"));
+            return Err(TypeError::new(
+                "stub.bad_manifest",
+                "STUB.toml is not a regular file",
+            ));
         }
         let mut text = String::new();
         entry
@@ -132,7 +138,10 @@ fn read_manifest(bytes: &[u8]) -> Result<String, TypeError> {
             .map_err(|e| TypeError::new("stub.bad_manifest", e.to_string()))?;
         return Ok(text);
     }
-    Err(TypeError::new("stub.missing_manifest", "the archive has no STUB.toml"))
+    Err(TypeError::new(
+        "stub.missing_manifest",
+        "the archive has no STUB.toml",
+    ))
 }
 
 impl RepoType for StubType {
@@ -149,7 +158,10 @@ impl RepoType for StubType {
         if is_name(&n) {
             Ok(n)
         } else {
-            Err(TypeError::new("stub.invalid_name", format!("`{raw}` is not a package name")))
+            Err(TypeError::new(
+                "stub.invalid_name",
+                format!("`{raw}` is not a package name"),
+            ))
         }
     }
 
@@ -159,7 +171,10 @@ impl RepoType for StubType {
         archive: &dyn ArchiveReader,
     ) -> Result<ValidatedArtifact, TypeError> {
         if !is_version(&up.version) {
-            return Err(TypeError::new("stub.invalid_version", "the version is not valid"));
+            return Err(TypeError::new(
+                "stub.invalid_version",
+                "the version is not valid",
+            ));
         }
         let expected = format!("{}-{}.tar.gz", up.package, up.version);
         if up.filename != expected {
@@ -179,7 +194,10 @@ impl RepoType for StubType {
         }
         let verdict = m.verdict.unwrap_or_else(|| "clean".to_owned());
         if !["clean", "findings", "malicious"].contains(&verdict.as_str()) {
-            return Err(TypeError::new("stub.bad_manifest", "verdict must be clean, findings or malicious"));
+            return Err(TypeError::new(
+                "stub.bad_manifest",
+                "verdict must be clean, findings or malicious",
+            ));
         }
         let purl = format!("pkg:generic/{}@{}", up.package, up.version);
         Ok(ValidatedArtifact {
@@ -267,7 +285,12 @@ pub fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// A valid stub archive.
-pub fn stub_archive(name: &str, version: &str, verdict: Option<&str>, delay_ms: Option<u64>) -> Vec<u8> {
+pub fn stub_archive(
+    name: &str,
+    version: &str,
+    verdict: Option<&str>,
+    delay_ms: Option<u64>,
+) -> Vec<u8> {
     let mut toml = format!("name = \"{name}\"\nversion = \"{version}\"\n");
     if let Some(v) = verdict {
         toml.push_str(&format!("verdict = \"{v}\"\n"));
@@ -275,7 +298,10 @@ pub fn stub_archive(name: &str, version: &str, verdict: Option<&str>, delay_ms: 
     if let Some(d) = delay_ms {
         toml.push_str(&format!("scan_delay_ms = {d}\n"));
     }
-    tar_gz(&[("STUB.toml", toml.as_bytes()), ("README", b"a stub package\n")])
+    tar_gz(&[
+        ("STUB.toml", toml.as_bytes()),
+        ("README", b"a stub package\n"),
+    ])
 }
 
 #[cfg(test)]
@@ -295,7 +321,9 @@ mod tests {
     fn validates_a_stub_archive_by_parsing_only() {
         let t = StubType::new();
         let bytes = stub_archive("demo", "1.0", Some("findings"), Some(5));
-        let v = t.validate(&up("demo", "1.0"), &BytesArchive(&bytes)).unwrap();
+        let v = t
+            .validate(&up("demo", "1.0"), &BytesArchive(&bytes))
+            .unwrap();
         assert_eq!(v.purl, "pkg:generic/demo@1.0");
         assert_eq!(v.facts["extra"]["verdict"], "findings");
         assert_eq!(v.facts["extra"]["scan_delay_ms"], 5);
@@ -304,20 +332,33 @@ mod tests {
     #[test]
     fn refuses_bad_archives() {
         let t = StubType::new();
-        let code = |bytes: &[u8], u: UploadInput| t.validate(&u, &BytesArchive(bytes)).unwrap_err().code;
+        let code =
+            |bytes: &[u8], u: UploadInput| t.validate(&u, &BytesArchive(bytes)).unwrap_err().code;
         assert_eq!(code(b"not gzip", up("demo", "1.0")), "stub.not_an_archive");
-        assert_eq!(code(&tar_gz(&[("README", b"x")]), up("demo", "1.0")), "stub.missing_manifest");
+        assert_eq!(
+            code(&tar_gz(&[("README", b"x")]), up("demo", "1.0")),
+            "stub.missing_manifest"
+        );
         assert_eq!(
             code(&stub_archive("other", "1.0", None, None), up("demo", "1.0")),
             "stub.manifest_mismatch"
         );
         assert_eq!(
-            code(&tar_gz(&[("STUB.toml", b"name = \"demo\"\nversion = \"1.0\"\nrun = \"rm -rf /\"\n")]), up("demo", "1.0")),
+            code(
+                &tar_gz(&[(
+                    "STUB.toml",
+                    b"name = \"demo\"\nversion = \"1.0\"\nrun = \"rm -rf /\"\n"
+                )]),
+                up("demo", "1.0")
+            ),
             "stub.bad_manifest"
         );
         let mut u = up("demo", "1.0");
         u.filename = "../x".into();
-        assert_eq!(code(&stub_archive("demo", "1.0", None, None), u), "stub.invalid_filename");
+        assert_eq!(
+            code(&stub_archive("demo", "1.0", None, None), u),
+            "stub.invalid_filename"
+        );
     }
 
     #[test]
@@ -335,11 +376,16 @@ mod tests {
             yanked: false,
             facts: json!({}),
         };
-        let a = t.render_package(&ctx, "demo", std::slice::from_ref(&f)).unwrap();
+        let a = t
+            .render_package(&ctx, "demo", std::slice::from_ref(&f))
+            .unwrap();
         let b = t.render_package(&ctx, "demo", &[f]).unwrap();
         assert_eq!(a, b);
         let v: serde_json::Value = serde_json::from_slice(&a[0].bytes).unwrap();
-        assert_eq!(v["files"][0]["url"], "/default/stubs/files/demo/1.0/demo-1.0.tar.gz");
+        assert_eq!(
+            v["files"][0]["url"],
+            "/default/stubs/files/demo/1.0/demo-1.0.tar.gz"
+        );
         assert_eq!(a[0].key, "simple/demo/");
     }
 }

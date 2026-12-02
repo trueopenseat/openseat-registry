@@ -113,7 +113,7 @@ async fn staged(
         .await
         .unwrap()
     {
-        Staged::New(d, a) => (d, a),
+        Staged::New(d, a) => (d, *a),
         Staged::Existing(_) => panic!("new"),
     }
 }

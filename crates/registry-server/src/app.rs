@@ -101,8 +101,8 @@ impl Running {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .ok();
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             tokio::select! {
                 _ = ctrl_c => {}
                 _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
@@ -139,13 +139,22 @@ fn store_target(config: &Config) -> Result<StoreTarget, Error> {
                 (Some(f), _) => std::fs::read_to_string(f)
                     .map(|u| u.trim().to_owned())
                     .map_err(|e| {
-                        Error::new(RegistryCode::ConfigInvalid, format!("cannot read store.url_file: {e}"))
+                        Error::new(
+                            RegistryCode::ConfigInvalid,
+                            format!("cannot read store.url_file: {e}"),
+                        )
                     })?,
                 (None, Some(v)) => std::env::var(v).map_err(|_| {
-                    Error::new(RegistryCode::ConfigInvalid, format!("the environment variable {v} is not set"))
+                    Error::new(
+                        RegistryCode::ConfigInvalid,
+                        format!("the environment variable {v} is not set"),
+                    )
                 })?,
                 (None, None) => {
-                    return Err(Error::new(RegistryCode::ConfigInvalid, "no Postgres URL configured"));
+                    return Err(Error::new(
+                        RegistryCode::ConfigInvalid,
+                        "no Postgres URL configured",
+                    ));
                 }
             };
             StoreTarget::Postgres {
@@ -163,7 +172,10 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     std::fs::create_dir_all(&config.data.dir).map_err(|e| {
         Error::new(
             RegistryCode::ConfigInvalid,
-            format!("cannot create the data directory {}: {e}", config.data.dir.display()),
+            format!(
+                "cannot create the data directory {}: {e}",
+                config.data.dir.display()
+            ),
         )
     })?;
     #[cfg(unix)]
@@ -226,7 +238,10 @@ pub async fn start(config: Config) -> Result<Running, Error> {
             .with_detail(serde_json::json!({ "key": "server.listen", "problem": e.to_string() }))
         })?;
     let addr = listener.local_addr().map_err(|e| {
-        Error::new(RegistryCode::ConfigInvalid, format!("no local address: {e}"))
+        Error::new(
+            RegistryCode::ConfigInvalid,
+            format!("no local address: {e}"),
+        )
     })?;
     let public_url = config
         .server

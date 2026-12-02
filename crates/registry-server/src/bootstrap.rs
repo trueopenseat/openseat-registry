@@ -86,9 +86,8 @@ pub async fn ensure<S: BootstrapRepo>(
         return Ok(path);
     } else {
         let token = new_token()?;
-        write_private(&path, &token).map_err(|e| {
-            config_error(format!("cannot write {}: {e}", path.display()))
-        })?;
+        write_private(&path, &token)
+            .map_err(|e| config_error(format!("cannot write {}: {e}", path.display())))?;
         tracing::info!(
             path = %path.display(),
             token = %redact_token(&token),

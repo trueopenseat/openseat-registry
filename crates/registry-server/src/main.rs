@@ -10,7 +10,11 @@ use std::process::ExitCode;
 const DEFAULT_CONFIG: &str = "/etc/openseat-registry/registry.toml";
 
 #[derive(Parser)]
-#[command(name = "openseat-registry", version, about = "OpenSeat Registry: a gated package registry")]
+#[command(
+    name = "openseat-registry",
+    version,
+    about = "OpenSeat Registry: a gated package registry"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -63,7 +67,8 @@ fn fail(e: &Error) -> ExitCode {
     }
     let config_error = matches!(
         e.code,
-        registry_types::RegistryCode::ConfigInvalid | registry_types::RegistryCode::ConfigUnknownKey
+        registry_types::RegistryCode::ConfigInvalid
+            | registry_types::RegistryCode::ConfigUnknownKey
     );
     ExitCode::from(if config_error { 2 } else { 1 })
 }
@@ -163,7 +168,10 @@ fn serve(c: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: cannot start the runtime: {e}");

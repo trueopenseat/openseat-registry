@@ -397,7 +397,10 @@ pub async fn verdicts<S: Store>(s: &S) {
         .await
         .unwrap();
     assert_eq!(out[0].state, DecisionState::Published);
-    assert_eq!(s.verdicts_for_digest(digest(7)).await.unwrap(), [v.clone()]);
+    assert_eq!(
+        s.verdicts_for_digest(digest(7)).await.unwrap(),
+        std::slice::from_ref(&v)
+    );
     assert_eq!(s.verdict(v.id).await.unwrap(), Some(v.clone()));
     assert!(s.scanning_for_digest(digest(7)).await.unwrap().is_empty());
     let mut dup = v.clone();

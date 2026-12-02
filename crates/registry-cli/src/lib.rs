@@ -12,13 +12,18 @@ use std::time::Duration;
 #[derive(Args, Clone, Debug)]
 pub struct Connection {
     /// Base URL of the registry.
-    #[arg(long, env = "OPENSEAT_REGISTRY_URL", default_value = "http://127.0.0.1:8470")]
+    #[arg(
+        long,
+        global = true,
+        env = "OPENSEAT_REGISTRY_URL",
+        default_value = "http://127.0.0.1:8470"
+    )]
     pub url: String,
     /// File holding the admin token (default: <data>/bootstrap-admin.token).
-    #[arg(long, env = "OPENSEAT_REGISTRY_TOKEN_FILE")]
+    #[arg(long, global = true, env = "OPENSEAT_REGISTRY_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
     /// Data directory whose bootstrap token to use when no token file is named.
-    #[arg(long, default_value = "/var/lib/openseat-registry")]
+    #[arg(long, global = true, default_value = "/var/lib/openseat-registry")]
     pub data: PathBuf,
 }
 
@@ -106,18 +111,29 @@ impl Client {
         format!("{}/api/v1{path}", self.base)
     }
 
-    fn finish(&self, resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value> {
+    fn finish(
+        &self,
+        resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Value> {
         let mut resp = resp.map_err(|e| {
-            Error::new(RegistryCode::StoreUnavailable, format!("cannot reach the registry: {e}"))
+            Error::new(
+                RegistryCode::StoreUnavailable,
+                format!("cannot reach the registry: {e}"),
+            )
         })?;
         let status = resp.status().as_u16();
         let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
         if status < 400 {
             return Ok(body);
         }
-        Err(serde_json::from_value::<Error>(body.clone()).unwrap_or_else(|_| {
-            Error::new(RegistryCode::StoreUnavailable, format!("the registry answered {status}"))
-        }))
+        Err(
+            serde_json::from_value::<Error>(body.clone()).unwrap_or_else(|_| {
+                Error::new(
+                    RegistryCode::StoreUnavailable,
+                    format!("the registry answered {status}"),
+                )
+            }),
+        )
     }
 
     pub fn get(&self, path: &str) -> Result<Value> {

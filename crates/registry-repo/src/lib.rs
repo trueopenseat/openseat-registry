@@ -57,7 +57,9 @@ pub struct Uploaded {
 
 /// A served index document.
 pub enum IndexResponse {
-    NotModified { etag: String },
+    NotModified {
+        etag: String,
+    },
     Body {
         etag: String,
         media_type: String,
@@ -73,9 +75,10 @@ pub fn etag(d: &Digest) -> String {
 /// Whether an `If-None-Match` value matches `etag` (`*` or any listed tag;
 /// a weak `W/` prefix compares by tag).
 pub fn if_none_match_hits(header: &str, etag: &str) -> bool {
-    header.split(',').map(str::trim).any(|t| {
-        t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag
-    })
+    header
+        .split(',')
+        .map(str::trim)
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag)
 }
 
 /// Repository services.
@@ -125,8 +128,11 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     pub fn repo_type(&self, repo: &Repository) -> Result<&Arc<dyn RepoType>> {
         self.types.get(&repo.repo_type).ok_or_else(|| {
-            Error::new(RegistryCode::RepoTypeUnknown, "the repository type is not in this binary")
-                .with_detail(serde_json::json!({ "repo_type": repo.repo_type }))
+            Error::new(
+                RegistryCode::RepoTypeUnknown,
+                "the repository type is not in this binary",
+            )
+            .with_detail(serde_json::json!({ "repo_type": repo.repo_type }))
         })
     }
 
@@ -150,11 +156,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             .with_detail(serde_json::json!({ "kind": repo.kind.as_str() })));
         }
         if repo.state != RepoState::Active {
-            return Err(Error::new(RegistryCode::RepoReadOnly, "the repository takes no writes")
-                .with_detail(serde_json::json!({ "state": repo.state.as_str() })));
+            return Err(
+                Error::new(RegistryCode::RepoReadOnly, "the repository takes no writes")
+                    .with_detail(serde_json::json!({ "state": repo.state.as_str() })),
+            );
         }
         let t = self.repo_type(repo)?.clone();
-        let package = t.normalise_name(up.0).map_err(types::TypeError::into_error)?;
+        let package = t
+            .normalise_name(up.0)
+            .map_err(types::TypeError::into_error)?;
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let blob = self.blobs.promote(staged, declared).await?;
         let input = UploadInput {
@@ -252,9 +262,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .store
             .index_doc(repo.id, doc_key, DEFAULT_VARIANT)
             .await?
-            .ok_or_else(|| {
-                Error::new(RegistryCode::RequestNotFound, "no such index document")
-            })?;
+            .ok_or_else(|| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
         let tag = etag(&doc.digest);
         if if_none_match.is_some_and(|h| if_none_match_hits(h, &tag)) {
             return Ok(IndexResponse::NotModified { etag: tag });
@@ -280,9 +288,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         range: Option<ByteRange>,
     ) -> Result<Download> {
         let t = self.repo_type(repo)?;
-        let package = t
-            .normalise_name(package)
-            .map_err(|_| Error::new(RegistryCode::ArtifactNotFound, "no such file in this repository"))?;
+        let package = t.normalise_name(package).map_err(|_| {
+            Error::new(
+                RegistryCode::ArtifactNotFound,
+                "no such file in this repository",
+            )
+        })?;
         self.lifecycle
             .resolve_download(repo, &package, version, filename, range)
             .await
@@ -296,7 +307,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             .get("repo_id")
             .and_then(|v| v.as_str())
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::new(RegistryCode::RequestInvalid, "render job without repo_id"))?;
+            .ok_or_else(|| {
+                Error::new(RegistryCode::RequestInvalid, "render job without repo_id")
+            })?;
         let package = job.payload.get("package").and_then(|v| v.as_str());
         let repo = self
             .store

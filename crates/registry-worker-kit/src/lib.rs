@@ -151,8 +151,14 @@ mod tests {
         let r: LeaseRequest =
             serde_json::from_value(serde_json::json!({"kinds": ["scan"], "worker": "w"})).unwrap();
         assert_eq!(r.max, 1);
-        assert_eq!(parse_wait(&r.wait), Some(std::time::Duration::from_secs(30)));
-        assert_eq!(parse_wait("250ms"), Some(std::time::Duration::from_millis(250)));
+        assert_eq!(
+            parse_wait(&r.wait),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_wait("250ms"),
+            Some(std::time::Duration::from_millis(250))
+        );
         assert!(
             serde_json::from_value::<LeaseRequest>(
                 serde_json::json!({"kinds": [], "worker": "w", "x": 1})

@@ -39,11 +39,11 @@ impl Dur {
 impl Serialize for Dur {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let ms = self.0.as_millis();
-        let text = if ms % 1000 != 0 {
+        let text = if !ms.is_multiple_of(1000) {
             format!("{ms}ms")
-        } else if ms % 3_600_000 == 0 && ms > 0 {
+        } else if ms.is_multiple_of(3_600_000) && ms > 0 {
             format!("{}h", ms / 3_600_000)
-        } else if ms % 60_000 == 0 && ms > 0 {
+        } else if ms.is_multiple_of(60_000) && ms > 0 {
             format!("{}m", ms / 60_000)
         } else {
             format!("{}s", ms / 1000)
@@ -56,7 +56,9 @@ impl<'de> Deserialize<'de> for Dur {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
         Dur::parse(&text).ok_or_else(|| {
-            serde::de::Error::custom(format!("`{text}` is not a duration like 250ms, 30s, 5m or 24h"))
+            serde::de::Error::custom(format!(
+                "`{text}` is not a duration like 250ms, 30s, 5m or 24h"
+            ))
         })
     }
 }
@@ -84,11 +86,11 @@ impl Size {
 impl Serialize for Size {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let b = self.0;
-        let text = if b > 0 && b % (1 << 30) == 0 {
+        let text = if b > 0 && b.is_multiple_of(1 << 30) {
             format!("{}GiB", b >> 30)
-        } else if b > 0 && b % (1 << 20) == 0 {
+        } else if b > 0 && b.is_multiple_of(1 << 20) {
             format!("{}MiB", b >> 20)
-        } else if b > 0 && b % (1 << 10) == 0 {
+        } else if b > 0 && b.is_multiple_of(1 << 10) {
             format!("{}KiB", b >> 10)
         } else {
             format!("{b}B")
@@ -450,8 +452,7 @@ fn invalid(key: &str, problem: impl Into<String>) -> Error {
 
 /// Parses config text (strict).
 pub fn parse(text: &str) -> Result<Config, Error> {
-    let de = toml::Deserializer::parse(text)
-        .map_err(|e| invalid("", e.message().to_owned()))?;
+    let de = toml::Deserializer::parse(text).map_err(|e| invalid("", e.message().to_owned()))?;
     serde_path_to_error::deserialize::<_, Config>(de).map_err(|e| {
         let path = e.path().to_string();
         let message = e.inner().message().to_owned();
@@ -522,11 +523,17 @@ impl Config {
                 ));
             }
             if self.blob_urls.keys.is_empty() {
-                return Err(invalid("blob_urls.keys", "required with backend = \"postgres\""));
+                return Err(invalid(
+                    "blob_urls.keys",
+                    "required with backend = \"postgres\"",
+                ));
             }
         }
         if self.blobs.backend == BlobBackend::S3 {
-            return Err(invalid("blobs.backend", "s3 arrives with a later release (story 1.4)"));
+            return Err(invalid(
+                "blobs.backend",
+                "s3 arrives with a later release (story 1.4)",
+            ));
         }
         for k in &self.blob_urls.keys {
             let ok = k.kid.len() > 1
@@ -539,7 +546,10 @@ impl Config {
         for (name, s) in &self.scanners {
             let key = format!("scanners.{name}");
             if s.media_types.is_empty() {
-                return Err(invalid(&format!("{key}.media_types"), "at least one media type"));
+                return Err(invalid(
+                    &format!("{key}.media_types"),
+                    "at least one media type",
+                ));
             }
             if s.embedded {
                 if s.egress == Egress::Content {
@@ -578,7 +588,11 @@ mod tests {
         assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
         assert_eq!(c.limits.max_upload, Size(1 << 30));
         assert!(c.check(&[]).is_ok());
-        assert_eq!(parse(&c.effective_toml()).unwrap(), c, "check prints a file that reads back");
+        assert_eq!(
+            parse(&c.effective_toml()).unwrap(),
+            c,
+            "check prints a file that reads back"
+        );
     }
 
     #[test]
@@ -588,7 +602,8 @@ mod tests {
         assert_eq!(e.detail.unwrap()["key"], "server.colour");
         let e = parse("colour = 1\n").unwrap_err();
         assert_eq!(e.detail.unwrap()["key"], "colour");
-        let e = parse("[scanners.stub]\nrequired = true\nmedia_types = [\"x\"]\nsurprise = 1\n").unwrap_err();
+        let e = parse("[scanners.stub]\nrequired = true\nmedia_types = [\"x\"]\nsurprise = 1\n")
+            .unwrap_err();
         assert_eq!(e.code, RegistryCode::ConfigUnknownKey);
         assert_eq!(e.detail.unwrap()["key"], "scanners.stub.surprise");
     }
@@ -602,9 +617,15 @@ mod tests {
         assert_eq!(c.jobs.lease_ttl, Dur(Duration::from_secs(90)));
         assert_eq!(c.limits.max_upload, Size(5 << 20));
         let pg = parse("[store]\nbackend = \"postgres\"\nurl_env = \"DB\"\n").unwrap();
-        assert_eq!(pg.check(&[]).unwrap_err().detail.unwrap()["key"], "bootstrap.admin_token_file");
+        assert_eq!(
+            pg.check(&[]).unwrap_err().detail.unwrap()["key"],
+            "bootstrap.admin_token_file"
+        );
         let emb = parse("[scanners.stub]\nrequired = true\nmedia_types = [\"x\"]\nembedded = true\negress = \"none\"\n").unwrap();
         assert!(emb.check(&["stub"]).is_ok());
-        assert_eq!(emb.check(&[]).unwrap_err().code, RegistryCode::ConfigInvalid);
+        assert_eq!(
+            emb.check(&[]).unwrap_err().code,
+            RegistryCode::ConfigInvalid
+        );
     }
 }

@@ -20,7 +20,10 @@ pub const LEASE: &str = "scheduler";
 struct RenderHandler(Repos<SqlStore>);
 
 impl InternalHandler for RenderHandler {
-    fn handle<'a>(&'a self, job: &'a Job) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
         Box::pin(self.0.render(job))
     }
 }
@@ -101,7 +104,8 @@ fn start_workers(
             let rx = rx.clone();
             let holder = format!("{}/render-{i}", state.instance);
             tokio::spawn(async move {
-                jobs.run_internal(kind::INDEX_RENDER, &holder, handler, rx).await;
+                jobs.run_internal(kind::INDEX_RENDER, &holder, handler, rx)
+                    .await;
             })
         })
         .collect();

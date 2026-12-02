@@ -254,12 +254,16 @@ mod tests {
             Route {
                 method: Method::Get,
                 pattern: "simple/".into(),
-                kind: RouteKind::IndexDoc { key: "simple/".into() },
+                kind: RouteKind::IndexDoc {
+                    key: "simple/".into(),
+                },
             },
             Route {
                 method: Method::Get,
                 pattern: "simple/{package}/".into(),
-                kind: RouteKind::IndexDoc { key: "simple/{package}/".into() },
+                kind: RouteKind::IndexDoc {
+                    key: "simple/{package}/".into(),
+                },
             },
             Route {
                 method: Method::Get,
@@ -275,9 +279,18 @@ mod tests {
         assert_eq!(m.doc_key().as_deref(), Some("simple/pkg/"));
         let m = match_route(&routes(), Method::Get, "files/p/1.0/p-1.0.tar.gz").unwrap();
         assert_eq!(m.param("filename"), "p-1.0.tar.gz");
-        assert_eq!(match_route(&routes(), Method::Get, "simple/pkg"), Err(false));
-        assert_eq!(match_route(&routes(), Method::Get, "files/p/../x"), Err(false));
+        assert_eq!(
+            match_route(&routes(), Method::Get, "simple/pkg"),
+            Err(false)
+        );
+        assert_eq!(
+            match_route(&routes(), Method::Get, "files/p/../x"),
+            Err(false)
+        );
         assert_eq!(match_route(&routes(), Method::Put, "simple/"), Err(true));
-        assert_eq!(match_route(&routes(), Method::Get, "sha256/abc"), Err(false));
+        assert_eq!(
+            match_route(&routes(), Method::Get, "sha256/abc"),
+            Err(false)
+        );
     }
 }

@@ -43,7 +43,7 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-reqwest = { version = "=0.13.5", default-features = false, features = ["stream"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["stream", "json"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"

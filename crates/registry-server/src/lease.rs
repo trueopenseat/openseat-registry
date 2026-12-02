@@ -30,8 +30,11 @@ fn job_id(text: &str) -> Result<JobId> {
 }
 
 fn result_invalid(field: &str) -> Error {
-    Error::new(RegistryCode::JobsResultInvalid, "the result does not fit the scan result envelope")
-        .with_detail(serde_json::json!({ "field": field }))
+    Error::new(
+        RegistryCode::JobsResultInvalid,
+        "the result does not fit the scan result envelope",
+    )
+    .with_detail(serde_json::json!({ "field": field }))
 }
 
 impl LeaseBackend {
@@ -69,9 +72,16 @@ impl LeaseBackend {
             }
             JobOutcome::Done if job.kind == registry_types::event::kind::SCAN => {
                 let result = r.result.clone().ok_or_else(|| result_invalid("result"))?;
-                let text = |v: &Value, f: &str| v.as_str().map(str::to_owned).ok_or_else(|| result_invalid(f));
+                let text = |v: &Value, f: &str| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| result_invalid(f))
+                };
                 let version = text(&result["scanner"]["version"], "scanner.version")?;
-                let db = result["scanner"]["db_version"].as_str().unwrap_or("0").to_owned();
+                let db = result["scanner"]["db_version"]
+                    .as_str()
+                    .unwrap_or("0")
+                    .to_owned();
                 let status = text(&result["status"], "status")?;
                 let verdict = text(&result["verdict"], "verdict")?;
                 if !["completed", "failed", "unsupported"].contains(&status.as_str()) {
@@ -85,7 +95,10 @@ impl LeaseBackend {
                     self.jobs.fail(&job, r.fencing, "scan.error").await?;
                     return Ok(ResultStatus::Recorded);
                 }
-                let adapter = job.payload["adapter"].as_str().unwrap_or_default().to_owned();
+                let adapter = job.payload["adapter"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 let digest = job.subject_digest.ok_or_else(|| result_invalid("digest"))?;
                 // The verdict first: a crash before the completion leaves a
                 // job that is retried and finds the verdict stored.
@@ -105,7 +118,13 @@ impl LeaseBackend {
                     .await?;
                 let done = self
                     .jobs
-                    .complete(&job, r.fencing, &r.idempotency_key, Some(result), Outbox::new())
+                    .complete(
+                        &job,
+                        r.fencing,
+                        &r.idempotency_key,
+                        Some(result),
+                        Outbox::new(),
+                    )
                     .await?;
                 Ok(match done {
                     Completion::Recorded => ResultStatus::Recorded,
