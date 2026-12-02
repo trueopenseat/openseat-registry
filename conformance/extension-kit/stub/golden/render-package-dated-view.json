@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"files\":[{\"filename\":\"demo-1.0.tar.gz\",\"sha256\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"url\":\"/default/stubs@2026-12-01/files/demo/1.0/demo-1.0.tar.gz\",\"version\":\"1.0\",\"yanked\":false}],\"name\":\"demo\"}",
+      "key": "simple/demo/",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

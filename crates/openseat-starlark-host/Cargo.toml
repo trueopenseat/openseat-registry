@@ -1,0 +1,18 @@
+[package]
+name = "openseat-starlark-host"
+description = "The one facade over the pinned `starlark` crate (spine AD-11, AD-24; spike 4.1): load a script, call its functions with JSON in and JSON out, under tick, heap and wall-clock limits, with host functions the embedder supplies. No Starlark value crosses this crate's API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+starlark.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

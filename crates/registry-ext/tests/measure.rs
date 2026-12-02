@@ -1,0 +1,213 @@
+//! Spike 4.1 timing run (ticket Approach 5; epic R8): each function of the
+//! Starlark stub against the native stub through the `RepoType` trait,
+//! p50 and p99 per scale, with the Starlark ticks and peak heap that size
+//! the proposed limits. Ignored by default (it is a measurement, not a
+//! check); run it in release:
+//!
+//! `cargo test -p registry-ext --release --test measure -- --ignored --nocapture`
+//!
+//! It writes `target/tmp/conformance/ext-measure.json`.
+
+use registry_ext::{ExtLimits, StarlarkType, kit};
+use registry_repo::types::*;
+use registry_testkit::StubType;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn kit_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conformance/extension-kit/stub")
+}
+
+fn pct(sorted: &[Duration], p: f64) -> f64 {
+    let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[i].as_secs_f64() * 1e3
+}
+
+fn time(runs: usize, mut f: impl FnMut()) -> (f64, f64) {
+    f(); // warm
+    let mut d: Vec<Duration> = (0..runs)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed()
+        })
+        .collect();
+    d.sort();
+    (pct(&d, 0.5), pct(&d, 0.99))
+}
+
+fn files(n: usize) -> Vec<MemberFileView> {
+    (0..n)
+        .map(|i| MemberFileView {
+            version: format!("1.{i}"),
+            filename: format!("demo-1.{i}.tar.gz"),
+            digest: registry_types::Digest::from_bytes([(i % 251) as u8; 32]),
+            size: 1000,
+            yanked: i % 7 == 0,
+            facts: json!({ "extra": { "verdict": "clean" } }),
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "measurement; run in release with --ignored"]
+fn starlark_against_native() {
+    let text = std::fs::read_to_string(kit_dir().join("stub.star")).unwrap();
+    // Wide limits: this run measures, it does not enforce.
+    let wide = {
+        let mut l = ExtLimits::default();
+        for f in [
+            &mut l.validate,
+            &mut l.facts,
+            &mut l.render_package,
+            &mut l.render_root,
+        ] {
+            f.ticks = u64::MAX / 2;
+            f.heap = u64::MAX / 2;
+            f.wall = Duration::from_secs(60);
+            f.result_nodes = usize::MAX / 2;
+            f.result_text = usize::MAX / 2;
+        }
+        l
+    };
+    let star = StarlarkType::load("stub.star", &text, wide).unwrap();
+    let native = StubType::new();
+    let ctx = RenderCtx {
+        base_path: "/default/stubs".into(),
+        public_url: "http://registry.test".into(),
+    };
+    let mut rows = Vec::new();
+    let mut row =
+        |what: &str, scale: usize, runs: usize, n: (f64, f64), s: (f64, f64), usage: Value| {
+            let r = json!({
+                "function": what, "scale": scale, "runs": runs,
+                "native_ms": { "p50": n.0, "p99": n.1 },
+                "starlark_ms": { "p50": s.0, "p99": s.1 },
+                "p99_ratio": s.1 / n.1.max(1e-6),
+                "starlark_usage": usage,
+            });
+            println!("{r}");
+            rows.push(r);
+        };
+
+    // validate (+ facts, which the Starlark type runs inside validate).
+    let up = UploadInput {
+        package: "demo".into(),
+        version: "1.0".into(),
+        filename: "demo-1.0.tar.gz".into(),
+        size: 0,
+    };
+    for members in [2usize, 500] {
+        let mut entries: Vec<(String, Vec<u8>)> = vec![(
+            "STUB.toml".into(),
+            b"name = \"demo\"\nversion = \"1.0\"\nverdict = \"findings\"\n".to_vec(),
+        )];
+        for i in 1..members {
+            entries.push((format!("src/file{i}.R"), vec![b'x'; 2048]));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let bytes = kit::tar_gz(&refs);
+        let runs = 300;
+        let n = time(runs, || {
+            let a = native.validate(&up, &BytesArchive(&bytes)).unwrap();
+            native.facts(&a, &BytesArchive(&bytes));
+        });
+        let s = time(runs, || {
+            let a = star.validate(&up, &BytesArchive(&bytes)).unwrap();
+            star.facts(&a, &BytesArchive(&bytes));
+        });
+        let uv = star.call("validate", vec![json!({"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0})], Some(&bytes)).usage;
+        let a = json!({"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "media_type": "application/vnd.openseat.stub.archive", "purl": "pkg:generic/demo@1.0"});
+        let uf = star.call("facts", vec![a], Some(&bytes)).usage;
+        row(
+            "validate+facts",
+            members,
+            runs,
+            n,
+            s,
+            json!({
+                "validate": {"ticks": uv.ticks, "peak_heap": uv.peak_heap, "charged": uv.charged},
+                "facts": {"ticks": uf.ticks, "peak_heap": uf.peak_heap, "charged": uf.charged},
+            }),
+        );
+    }
+
+    for count in [10usize, 1000, 10_000] {
+        let fs = files(count);
+        let runs = if count >= 10_000 { 30 } else { 200 };
+        let a = native.render_package(&ctx, "demo", &fs).unwrap();
+        let b = star.render_package(&ctx, "demo", &fs).unwrap();
+        assert_eq!(a, b, "render_package({count}) differs");
+        let n = time(runs, || {
+            native.render_package(&ctx, "demo", &fs).unwrap();
+        });
+        let s = time(runs, || {
+            star.render_package(&ctx, "demo", &fs).unwrap();
+        });
+        let fj: Vec<Value> = fs.iter().map(|f| json!({"version": f.version, "filename": f.filename, "sha256": f.digest.hex(), "size": f.size, "yanked": f.yanked, "facts": f.facts})).collect();
+        let u = star
+            .call(
+                "render_package",
+                vec![json!(ctx_json(&ctx)), json!("demo"), Value::Array(fj)],
+                None,
+            )
+            .usage;
+        row(
+            "render_package",
+            count,
+            runs,
+            n,
+            s,
+            json!({"ticks": u.ticks, "peak_heap": u.peak_heap, "bytes": a[0].bytes.len()}),
+        );
+    }
+
+    for count in [1000usize, 22_000, 100_000] {
+        let names: Vec<String> = (0..count).map(|i| format!("package-{i:06}")).collect();
+        let runs = if count >= 100_000 { 20 } else { 50 };
+        let a = native.render_root(&ctx, &names).unwrap();
+        assert_eq!(a, star.render_root(&ctx, &names).unwrap());
+        let n = time(runs, || {
+            native.render_root(&ctx, &names).unwrap();
+        });
+        let s = time(runs, || {
+            star.render_root(&ctx, &names).unwrap();
+        });
+        let u = star
+            .call("render_root", vec![ctx_json(&ctx), json!(names)], None)
+            .usage;
+        row(
+            "render_root",
+            count,
+            runs,
+            n,
+            s,
+            json!({"ticks": u.ticks, "peak_heap": u.peak_heap, "bytes": a[0].bytes.len()}),
+        );
+    }
+
+    // Load.
+    let t = Instant::now();
+    let runs = 50;
+    for _ in 0..runs {
+        StarlarkType::load("stub.star", &text, ExtLimits::default()).unwrap();
+    }
+    let load_ms = t.elapsed().as_secs_f64() * 1e3 / runs as f64;
+    println!("{}", json!({"function": "load", "mean_ms": load_ms}));
+
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/conformance");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("ext-measure.json"),
+        serde_json::to_string_pretty(&json!({ "rows": rows, "load_mean_ms": load_ms })).unwrap(),
+    )
+    .unwrap();
+}
+
+fn ctx_json(ctx: &RenderCtx) -> Value {
+    json!({ "base_path": ctx.base_path, "public_url": ctx.public_url })
+}

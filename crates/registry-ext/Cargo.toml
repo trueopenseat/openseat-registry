@@ -1,0 +1,26 @@
+[package]
+name = "registry-ext"
+description = "Host API v1 (ADR-003; spine AD-11): Starlark repository types behind the RepoType trait, over the openseat-starlark-host facade. It never imports `starlark` itself."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+openseat-starlark-host.workspace = true
+registry-repo.workspace = true
+registry-types.workspace = true
+flate2.workspace = true
+tar.workspace = true
+toml.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+registry-testkit.workspace = true
+
+[lints]
+workspace = true

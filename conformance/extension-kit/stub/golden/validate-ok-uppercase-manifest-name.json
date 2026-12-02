@@ -1,0 +1,9 @@
+{
+  "ok": {
+    "filename": "demo-2.0+local.tar.gz",
+    "media_type": "application/vnd.openseat.stub.archive",
+    "package": "demo",
+    "purl": "pkg:generic/demo@2.0+local",
+    "version": "2.0+local"
+  }
+}
