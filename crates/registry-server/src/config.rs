@@ -437,9 +437,9 @@ pub struct Config {
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
-    /// Reserved for later epics (E02, E03, E04, E06).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth: Option<toml::Table>,
+    /// `[auth]` (E02; config-schema.json E02 `auth`).
+    pub auth: AuthCfg,
+    /// Reserved for later epics (E03, E04, E06).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -450,6 +450,31 @@ pub struct Config {
     pub download_log: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<toml::Table>,
+}
+
+/// `[auth]`: tokens in story 2.1; `oidc`, `federation` and `metrics` are
+/// read by later stories and only reserved here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthCfg {
+    pub tokens: TokensCfg,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub federation: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<toml::Table>,
+}
+
+/// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry
+/// unless one is asked for; an installation maximum applies when set).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TokensCfg {
+    /// The longest a personal token may live; absent = no maximum. When
+    /// set, a personal token issued without `expires_in` gets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_max_ttl: Option<Dur>,
 }
 
 fn invalid(key: &str, problem: impl Into<String>) -> Error {
@@ -611,6 +636,19 @@ impl Config {
             {
                 return Err(invalid("blobs.s3.endpoint", "an http:// or https:// URL"));
             }
+        }
+        if self
+            .auth
+            .tokens
+            .personal_max_ttl
+            .is_some_and(|d| d.0 < Duration::from_secs(60))
+        {
+            // expires_in counts in minutes at least; a shorter maximum
+            // would issue every default personal token already expired.
+            return Err(invalid(
+                "auth.tokens.personal_max_ttl",
+                "at least 1m (or absent for no maximum)",
+            ));
         }
         if self.blobs.staging_ttl.0 < Duration::from_secs(3600) {
             return Err(invalid(
@@ -790,6 +828,21 @@ mod tests {
         let ok = parse("[scheduler]\nrenew_every = \"14s\"\nlease_ttl = \"15s\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
     }
+    /// Story 2.1: a personal token maximum shorter than a minute is
+    /// refused (every default token would be born expired).
+    #[test]
+    fn the_personal_token_maximum_is_at_least_a_minute() {
+        for short in ["0s", "59s", "500ms"] {
+            assert_eq!(
+                refused_key(&format!("[auth.tokens]\npersonal_max_ttl = \"{short}\"\n")),
+                "auth.tokens.personal_max_ttl",
+                "{short}"
+            );
+        }
+        let ok = parse("[auth.tokens]\npersonal_max_ttl = \"1m\"\n").unwrap();
+        assert!(ok.check(&[]).is_ok());
+    }
+
     /// Story 1.4: S3 blobs are configured by `[blobs.s3]`; the bucket is
     /// required and credentials are never inline.
     #[test]

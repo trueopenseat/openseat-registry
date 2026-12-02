@@ -38,6 +38,32 @@ struct ScenarioFile {
     /// [`snapshot_conformance_harness`].
     #[serde(default)]
     snapshot_scenarios: Vec<SnapshotScenario>,
+    /// Auth scenarios (story 2.1 crit 7, E02 R9), run by
+    /// [`auth_conformance_harness`] on SQLite and Postgres.
+    #[serde(default)]
+    auth_scenarios: Vec<AuthScenario>,
+}
+
+/// An auth scenario: a private repository holding one file, a public one
+/// holding one file, and a client presenting a credential.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct AuthScenario {
+    name: String,
+    /// `served_with_credential`, `identical_401` or
+    /// `expired_is_not_anonymous`.
+    expect: String,
+    /// `served_with_credential`: the scheme as the client writes it
+    /// (`Basic`, `bearer`, …).
+    #[serde(default)]
+    scheme: Option<String>,
+    /// `served_with_credential` with Basic: the username sent.
+    #[serde(default)]
+    username: Option<String>,
+    /// `identical_401`: the failing credentials (`anonymous`, `malformed`,
+    /// `unknown`, `expired`, `revoked`, `no_grant`).
+    #[serde(default)]
+    cases: Vec<String>,
 }
 
 /// A dated-snapshot scenario: files published on the scenario's day
@@ -302,6 +328,7 @@ fn the_harness_flags_a_timeout_below_the_hold_by_itself() {
         clients: vec![],
         scenarios: vec![],
         snapshot_scenarios: vec![],
+        auth_scenarios: vec![],
     };
     let c = Client {
         name: "c".into(),
@@ -810,5 +837,313 @@ async fn the_snapshot_harness_drives_another_type_through_its_adapter() {
         let (rec, pass) = run_snapshot(&file, &c, s, &adapter, types).await;
         assert!(pass, "{rec:#}");
         assert_eq!(rec["repo_type"], "altstub");
+    }
+}
+
+/// What must not vary between two 401s: status, headers but `Date`, body.
+type Fingerprint = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// The tokens an auth scenario uses.
+struct AuthTokens {
+    reader: String,
+    no_grant: String,
+    expired: String,
+    revoked: String,
+}
+
+async fn issue(reg: &common::Reg, body: Value) -> (String, String) {
+    let r = reg.post("/api/v1/tokens", body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    (
+        r.json()["token"].as_str().unwrap().to_owned(),
+        r.json()["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn make_user(reg: &common::Reg, login: &str, role: &str, resource: &str) -> String {
+    let r = reg.post("/api/v1/users", json!({ "login": login })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let id = r.json()["id"].as_str().unwrap().to_owned();
+    let r = reg
+        .post(
+            &format!("/api/v1/users/{id}/roles"),
+            json!({ "role": role, "resource": resource }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    id
+}
+
+/// A registry with `default/private` (private) and `default/public`,
+/// each holding the adapter's fixture `pkg==1.0`, and the scenario's
+/// tokens; its clock then moves past the short token's expiry.
+async fn auth_registry(b: common::Backend, a: &dyn SnapshotAdapter) -> (common::Reg, AuthTokens) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = common::config_text(b, dir.path()).await;
+    let clock = Arc::new(registry_types::time::OffsetClock::at(
+        registry_types::time::now_ms(),
+    ));
+    let reg = common::start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    create_repo(&reg, a, "public", "hosted", json!({})).await;
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": "private", "kind": "hosted", "repo_type": a.repo_type(), "visibility": "private" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    publish(&reg, a, "public", "pkg==1.0").await;
+    publish(&reg, a, "private", "pkg==1.0").await;
+    let user = make_user(&reg, "client", "reader", "default/private").await;
+    let other = make_user(&reg, "other", "reader", "elsewhere/*").await;
+    let read = json!([{ "action": "read", "resource": "default/private" }]);
+    let (reader, _) = issue(
+        &reg,
+        json!({ "kind": "personal", "name": "r", "owner": user, "grants": read }),
+    )
+    .await;
+    let (expired, _) = issue(
+        &reg,
+        json!({ "kind": "personal", "name": "e", "owner": user, "grants": read, "expires_in": "1m" }),
+    )
+    .await;
+    let (revoked, revoked_id) = issue(
+        &reg,
+        json!({ "kind": "personal", "name": "v", "owner": user, "grants": read }),
+    )
+    .await;
+    let (no_grant, _) = issue(
+        &reg,
+        json!({ "kind": "personal", "name": "n", "owner": other, "grants": [{ "action": "read", "resource": "elsewhere/*" }] }),
+    )
+    .await;
+    let r = reg
+        .send(
+            reg.http
+                .delete(format!("{}/api/v1/tokens/{revoked_id}", reg.base))
+                .bearer_auth(&reg.token),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    clock.set(registry_types::time::now_ms() + 2 * 60_000);
+    // Both documents answer before the client runs.
+    for _ in 0..400 {
+        let ok = scripted_get(
+            &reg.http,
+            &reg.base,
+            &format!("/default/private/{}", a.package_index("pkg")),
+            &[("authorization", &format!("Bearer {reader}"))],
+        )
+        .await
+        .0 == 200
+            && scripted_get(
+                &reg.http,
+                &reg.base,
+                &format!("/default/public/{}", a.package_index("pkg")),
+                &[],
+            )
+            .await
+            .0 == 200;
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    (
+        reg,
+        AuthTokens {
+            reader,
+            no_grant,
+            expired,
+            revoked,
+        },
+    )
+}
+
+fn basic(user: &str, token: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
+}
+
+/// Runs one auth scenario with one client on `b`.
+async fn run_auth(
+    b: common::Backend,
+    file: &ScenarioFile,
+    c: &Client,
+    s: &AuthScenario,
+    a: &dyn SnapshotAdapter,
+) -> (Value, bool) {
+    let (reg, t) = auth_registry(b, a).await;
+    let http = reqwest::Client::builder()
+        .timeout(dur(&c.timeout))
+        .build()
+        .unwrap();
+    let private = [
+        format!("/default/private/{}", a.root_index()),
+        format!("/default/private/{}", a.package_index("pkg")),
+        format!("/default/private/{}", a.file("pkg", "1.0")),
+    ];
+    let mut checks = Vec::new();
+    match s.expect.as_str() {
+        "served_with_credential" => {
+            let scheme = s.scheme.as_deref().unwrap_or("Bearer");
+            let value = if scheme.eq_ignore_ascii_case("basic") {
+                format!(
+                    "{scheme} {}",
+                    basic(s.username.as_deref().unwrap_or(""), &t.reader)
+                )
+            } else {
+                format!("{scheme} {}", t.reader)
+            };
+            for path in &private {
+                let (status, _, _) =
+                    scripted_get(&http, &reg.base, path, &[("authorization", &value)]).await;
+                checks.push(check(format!("GET {path}"), status, None, status == 200));
+            }
+        }
+        "identical_401" => {
+            let missing = format!("/default/nothing/{}", a.package_index("pkg"));
+            let mut reference: Option<Fingerprint> = None;
+            for case in &s.cases {
+                let value = match case.as_str() {
+                    "anonymous" => None,
+                    "malformed" => Some("Bearer not-a-token".to_owned()),
+                    "unknown" => Some(format!("Bearer osr_{}", "A".repeat(43))),
+                    "expired" => Some(format!("Bearer {}", t.expired)),
+                    "revoked" => Some(format!("Basic {}", basic("ci", &t.revoked))),
+                    "no_grant" => Some(format!("Bearer {}", t.no_grant)),
+                    other => panic!("unknown auth case `{other}` in {}", s.name),
+                };
+                for path in private.iter().chain(std::iter::once(&missing)) {
+                    let headers: Vec<(&str, &str)> = value
+                        .as_deref()
+                        .map(|v| vec![("authorization", v)])
+                        .unwrap_or_default();
+                    let (status, h, body) = scripted_get(&http, &reg.base, path, &headers).await;
+                    let mut kept: Vec<(String, String)> = h
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != "date")
+                        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
+                        .collect();
+                    kept.sort();
+                    let challenge = h.get("www-authenticate").and_then(|v| v.to_str().ok())
+                        == Some("Basic realm=\"openseat-registry\", Bearer");
+                    let fp = (status, kept, body);
+                    let same = reference.get_or_insert_with(|| fp.clone()) == &fp;
+                    checks.push(check(
+                        format!("{case} GET {path}"),
+                        status,
+                        h.get("x-openseat-error").and_then(|v| v.to_str().ok()),
+                        status == 401 && challenge && same,
+                    ));
+                }
+            }
+        }
+        "expired_is_not_anonymous" => {
+            let public = format!("/default/public/{}", a.package_index("pkg"));
+            let (anon, _, _) = scripted_get(&http, &reg.base, &public, &[]).await;
+            checks.push(check(
+                format!("anonymous GET {public}"),
+                anon,
+                None,
+                anon == 200,
+            ));
+            let v = format!("Bearer {}", t.expired);
+            for path in std::iter::once(&public).chain(private.iter()) {
+                let (status, _, _) =
+                    scripted_get(&http, &reg.base, path, &[("authorization", &v)]).await;
+                checks.push(check(
+                    format!("expired GET {path}"),
+                    status,
+                    None,
+                    status == 401,
+                ));
+            }
+        }
+        other => panic!("unknown expectation `{other}` in auth scenario {}", s.name),
+    }
+    reg.stop().await;
+    let pass = !checks.is_empty() && checks.iter().all(|c| c["ok"] == true);
+    (
+        json!({
+            "repo_type": file.repo_type,
+            "backend": format!("{b:?}").to_lowercase(),
+            "client": c.name,
+            "client_version": c.version,
+            "scenario": s.name,
+            "expect": s.expect,
+            "checks": checks,
+            "pass": pass,
+        }),
+        pass,
+    )
+}
+
+/// Story 2.1 crit 7 (E02 R9, OKR-1): the auth scenarios of every scenario
+/// file, per client, on SQLite and on Postgres; the report is
+/// `<CARGO_TARGET_TMPDIR>/conformance/auth-report.json`.
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_conformance_harness() {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(conformance_dir("client/scenarios"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    files.sort();
+    let types = registry_server::app::type_registry();
+    let (mut report, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut expectations = std::collections::BTreeSet::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: ScenarioFile =
+            toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if types.get(&file.repo_type).is_none() || file.auth_scenarios.is_empty() {
+            continue;
+        }
+        let Some(adapter) = registry_testkit::snapshot_adapter(&file.repo_type) else {
+            failed.push(json!({ "file": path.display().to_string(), "why": "the type supplies no conformance adapter" }));
+            continue;
+        };
+        for b in common::backends() {
+            for s in &file.auth_scenarios {
+                for c in &file.clients {
+                    if c.driver != "scripted-http" {
+                        skipped.push(json!({ "client": c.name, "scenario": s.name, "why": "driver not in this build" }));
+                        continue;
+                    }
+                    let (rec, pass) = run_auth(b, &file, c, s, adapter.as_ref()).await;
+                    eprintln!("auth conformance: {rec}");
+                    if pass {
+                        expectations.insert(s.expect.clone());
+                    } else {
+                        failed.push(rec.clone());
+                    }
+                    report.push(rec);
+                }
+            }
+        }
+    }
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("auth-report.json"),
+        serde_json::to_vec_pretty(&json!({ "results": report, "skipped": skipped })).unwrap(),
+    )
+    .unwrap();
+    assert!(failed.is_empty(), "auth scenarios not met: {failed:#?}");
+    for e in [
+        "served_with_credential",
+        "identical_401",
+        "expired_is_not_anonymous",
+    ] {
+        assert!(expectations.contains(e), "no passing `{e}` scenario");
     }
 }

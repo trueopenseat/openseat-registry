@@ -1,15 +1,19 @@
 //! `/api/v1/jobs/*` (job-lease.yaml): long-poll lease, heartbeat, result,
-//! for external workers (E03 adapters, E06 runners). In E01 the caller
-//! authenticates with the bootstrap admin token (AD-43); E02 adds worker
-//! tokens and `(jobs:lease, pool/<name>)` grants.
+//! for external workers (E03 adapters, E06 runners). A worker token
+//! granted `(jobs:lease, pool/<name>)` sees only its pools' jobs; the
+//! bootstrap admin and `admin` on `*` see every job (E02 AD-56). Any other
+//! caller is refused: `401` without a valid credential, else `403`.
 
-use super::{ApiError, State, admin};
+use super::{ApiError, State, caller};
+use crate::lease::Pools;
 use axum::body::Bytes;
 use axum::extract::{Path, State as St};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use registry_auth::caller::forbidden;
+use registry_auth::{Action, Target};
 use registry_types::{Error, RegistryCode};
-use registry_worker_kit::{JobResult, LeaseClient, LeaseRequest};
+use registry_worker_kit::{JobResult, LeaseRequest};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -26,10 +30,22 @@ fn body<T: serde::de::DeserializeOwned>(raw: &Bytes) -> Result<T, Error> {
     })
 }
 
+/// The pools the caller may lease from, or why it may not lease.
+async fn pools(state: &State, headers: &HeaderMap) -> Result<Pools, Error> {
+    let c = caller(state, headers).await?;
+    if c.is_anonymous() {
+        return Err(super::unauthorized());
+    }
+    match c.lease_pools() {
+        Some(p) if p.is_empty() => Err(forbidden(Action::JobsLease, &Target::Pool("*"))),
+        p => Ok(p),
+    }
+}
+
 pub(super) async fn lease(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
-    admin(&state, &headers).await?;
+    let pools = pools(&state, &headers).await?;
     let req: LeaseRequest = body(&raw)?;
-    let jobs = state.lease.lease(req).await?;
+    let jobs = state.lease.lease_in(req, pools).await?;
     Ok((StatusCode::OK, axum::Json(json!({ "jobs": jobs }))).into_response())
 }
 
@@ -45,9 +61,9 @@ pub(super) async fn heartbeat(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    admin(&state, &headers).await?;
+    let pools = pools(&state, &headers).await?;
     let b: Beat = body(&raw)?;
-    let h = state.lease.heartbeat(&id, b.fencing).await?;
+    let h = state.lease.heartbeat_in(&id, b.fencing, &pools).await?;
     Ok((StatusCode::OK, axum::Json(h)).into_response())
 }
 
@@ -57,8 +73,8 @@ pub(super) async fn result(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    admin(&state, &headers).await?;
+    let pools = pools(&state, &headers).await?;
     let r: JobResult = body(&raw)?;
-    let status = state.lease.result(&id, r).await?;
+    let status = state.lease.result_in(&id, r, &pools).await?;
     Ok((StatusCode::OK, axum::Json(json!({ "status": status }))).into_response())
 }

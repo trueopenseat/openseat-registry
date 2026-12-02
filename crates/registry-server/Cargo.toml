@@ -20,6 +20,8 @@ test-fixtures = ["dep:registry-testkit"]
 [dependencies]
 openseat-error.workspace = true
 openseat-telemetry.workspace = true
+openseat-token.workspace = true
+registry-auth.workspace = true
 registry-types.workspace = true
 registry-store.workspace = true
 registry-blob.workspace = true

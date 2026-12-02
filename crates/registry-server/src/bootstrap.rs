@@ -1,4 +1,6 @@
-//! The bootstrap admin credential until E02 (arch-epic E01 AD-43).
+//! The bootstrap admin credential (arch-epic E01 AD-43). From E02 it
+//! stays valid beside the `tokens` table as the `admin` on `*` principal
+//! (arch-epic-e02 AD-47), so an upgraded install keeps its access.
 //!
 //! First start on SQLite: one `osr_` token (256 random bits, base64url) is
 //! generated, written to `{data}/bootstrap-admin.token` (0600), and only its
@@ -9,20 +11,18 @@
 //! stored credential, so replacing the file and restarting revokes the old
 //! token.
 
-use base64::Engine;
 use openseat_telemetry::redact_token;
 use registry_store::{BootstrapAdmin, BootstrapRepo};
 use registry_types::id::RowId;
 use registry_types::{Error, Millis, RegistryCode};
-use sha2::{Digest as _, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const TOKEN_PREFIX: &str = "osr_";
+pub const TOKEN_PREFIX: &str = openseat_token::PREFIX;
 
 /// Lowercase hex SHA-256 of a token.
 pub fn token_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    openseat_token::hash(token)
 }
 
 fn config_error(message: String) -> Error {
@@ -31,22 +31,18 @@ fn config_error(message: String) -> Error {
 }
 
 fn new_token() -> Result<String, Error> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| config_error(format!("no randomness for the admin token: {e}")))?;
-    Ok(format!(
-        "{TOKEN_PREFIX}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-    ))
+    openseat_token::generate().map_err(|e| config_error(format!("the admin token: {e}")))
 }
 
 fn read_token(path: &Path) -> Result<String, Error> {
     let t = std::fs::read_to_string(path)
         .map_err(|e| config_error(format!("cannot read {}: {e}", path.display())))?;
     let t = t.trim().to_owned();
-    if !t.starts_with(TOKEN_PREFIX) || t.len() < TOKEN_PREFIX.len() + 32 {
+    // The resolver refuses anything `plausible` refuses without a lookup:
+    // a file it could never match is a start-up error, not a lockout.
+    if !openseat_token::plausible(&t) {
         return Err(config_error(format!(
-            "{} does not hold an osr_ token of at least 32 characters",
+            "{} does not hold an osr_ token of 32 to 512 visible ASCII characters (no spaces)",
             path.display()
         )));
     }
@@ -156,5 +152,29 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(loose_mode(&f), loose.then_some(mode), "{mode:o}");
         }
+    }
+
+    /// A token file the credential resolver could never match is refused
+    /// at start (a space, non-ASCII, or over 512 characters), while the
+    /// E01 rule (osr_ and 32 visible characters) still holds.
+    #[test]
+    fn a_token_file_the_resolver_cannot_match_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("t");
+        let long = format!("osr_{}", "a".repeat(513));
+        for bad in [
+            "osr_short",
+            "osr_has a space in it 1234567890abcdef",
+            "osr_nön-ascii-1234567890abcdefghijklmnop",
+            long.as_str(),
+        ] {
+            std::fs::write(&f, bad).unwrap();
+            assert!(read_token(&f).is_err(), "{bad}");
+        }
+        std::fs::write(&f, "osr_operator.chosen+token:1234567890abcdef\n").unwrap();
+        assert_eq!(
+            read_token(&f).unwrap(),
+            "osr_operator.chosen+token:1234567890abcdef"
+        );
     }
 }

@@ -713,6 +713,81 @@ pub trait BootstrapRepo: Send + Sync {
     fn bootstrap_admin_count(&self) -> impl Future<Output = StoreResult<i64>> + Send;
 }
 
+/// Users, role bindings and tokens (E02 AD-47..AD-50). Rights are read
+/// from here on every request: nothing is cached.
+pub trait IdentityRepo: Send + Sync {
+    /// [`StoreError::NameTaken`] when the login is taken.
+    fn insert_user(
+        &self,
+        user: &User,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn user(&self, id: RowId) -> impl Future<Output = StoreResult<Option<User>>> + Send;
+    /// Ordered by login, logins after `after` that start with `prefix`.
+    fn list_users(
+        &self,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
+    /// [`StoreError::NameTaken`] when the same (user, role, resource,
+    /// source) is bound already; [`StoreError::InUse`] when the user does
+    /// not exist.
+    fn insert_role_binding(
+        &self,
+        binding: &RoleBinding,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// [`StoreError::NotFound`] when the binding is gone; nothing (events
+    /// included) is written then.
+    fn delete_role_binding(
+        &self,
+        id: RowId,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn role_binding(
+        &self,
+        id: RowId,
+    ) -> impl Future<Output = StoreResult<Option<RoleBinding>>> + Send;
+    /// A user's bindings, oldest first.
+    fn role_bindings(
+        &self,
+        user: RowId,
+    ) -> impl Future<Output = StoreResult<Vec<RoleBinding>>> + Send;
+    fn insert_token(
+        &self,
+        token: &TokenRow,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn token(&self, id: RowId) -> impl Future<Output = StoreResult<Option<TokenRow>>> + Send;
+    /// The token whose hash is `hash` (unique index), revoked or not.
+    fn token_by_hash(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<TokenRow>>> + Send;
+    /// Ordered by id, ids after `after`.
+    fn list_tokens(
+        &self,
+        filter: &TokenFilter,
+        after: Option<RowId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<TokenRow>>> + Send;
+    /// Marks the token revoked at `now` by `by`, writing `outbox` with it.
+    /// `false` (and nothing written) when it was revoked already;
+    /// [`StoreError::NotFound`] when there is no such token.
+    fn revoke_token(
+        &self,
+        id: RowId,
+        by: &registry_types::Principal,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
 /// Facts about the store itself.
 pub trait StoreMeta: Send + Sync {
     /// Whether the database answers now.
@@ -741,6 +816,7 @@ pub trait Store:
     + JobRepo
     + LeaseRepo
     + BootstrapRepo
+    + IdentityRepo
     + StoreMeta
     + Clone
     + 'static
@@ -760,6 +836,7 @@ impl<T> Store for T where
         + JobRepo
         + LeaseRepo
         + BootstrapRepo
+        + IdentityRepo
         + StoreMeta
         + Clone
         + 'static

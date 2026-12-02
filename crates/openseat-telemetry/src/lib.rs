@@ -6,24 +6,31 @@
 //! Tokens never reach a log: callers log [`redact_token`] only.
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Gauge, Histogram, Meter, MeterProvider as _};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, MeterProvider as _};
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use std::fmt;
 use std::time::Duration;
 
-/// Metric names (spine AD-21; E01 owns these four).
+/// Metric names (spine AD-21; E01 owns the first four, E02 the auth
+/// instruments of arch-epic-e02 AD-58).
 pub mod names {
     pub const FIRST_FETCH_DURATION: &str = "registry.first_fetch.duration";
     pub const INDEX_SERVE_DURATION: &str = "registry.index.serve.duration";
     pub const JOBS_QUEUE_DEPTH: &str = "registry.jobs.queue_depth";
     pub const JOBS_LEASE_AGE: &str = "registry.jobs.lease_age";
+    /// Credential resolution, end to end (token row and owner rights).
+    pub const AUTH_LOOKUP_DURATION: &str = "registry.auth.lookup.duration";
+    /// Refused credentials, by reason.
+    pub const AUTH_FAILURES: &str = "registry.auth.failures";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
         INDEX_SERVE_DURATION,
         JOBS_QUEUE_DEPTH,
         JOBS_LEASE_AGE,
+        AUTH_LOOKUP_DURATION,
+        AUTH_FAILURES,
     ];
 }
 
@@ -33,10 +40,18 @@ pub mod attr {
     pub const OUTCOME: &str = "outcome";
     pub const KIND: &str = "kind";
     pub const STATUS: &str = "status";
+    pub const RESULT: &str = "result";
+    pub const REASON: &str = "reason";
 }
 
 const SECONDS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+/// Finer buckets for the auth lookup: the spine's token-cache trigger is a
+/// p95 above 5 ms.
+const AUTH_SECONDS: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0,
 ];
 
 /// The instruments, created once on a meter.
@@ -46,6 +61,8 @@ pub struct Metrics {
     pub index_serve_duration: Histogram<f64>,
     pub jobs_queue_depth: Gauge<i64>,
     pub jobs_lease_age: Histogram<f64>,
+    pub auth_lookup_duration: Histogram<f64>,
+    pub auth_failures: Counter<u64>,
 }
 
 impl Metrics {
@@ -75,6 +92,18 @@ impl Metrics {
                 names::JOBS_LEASE_AGE,
                 "Age of a lease when its job finished.",
             ),
+            auth_lookup_duration: meter
+                .f64_histogram(names::AUTH_LOOKUP_DURATION)
+                .with_unit("s")
+                .with_description(
+                    "Time to resolve a credential: token row and owner rights (AD-58).",
+                )
+                .with_boundaries(AUTH_SECONDS.to_vec())
+                .build(),
+            auth_failures: meter
+                .u64_counter(names::AUTH_FAILURES)
+                .with_description("Refused credentials, by reason.")
+                .build(),
         }
     }
 
@@ -112,6 +141,21 @@ impl Metrics {
             age.as_secs_f64(),
             &[KeyValue::new(attr::KIND, kind.to_owned())],
         );
+    }
+
+    /// One credential resolved (`result`: `ok`, or the failure reason).
+    pub fn auth_lookup(&self, duration: Duration, result: &str) {
+        self.auth_lookup_duration.record(
+            duration.as_secs_f64(),
+            &[KeyValue::new(attr::RESULT, result.to_owned())],
+        );
+    }
+
+    /// One refused credential: `malformed`, `unknown`, `expired`,
+    /// `revoked` or `disabled`.
+    pub fn auth_failed(&self, reason: &str) {
+        self.auth_failures
+            .add(1, &[KeyValue::new(attr::REASON, reason.to_owned())]);
     }
 
     pub fn queue_depth(&self, kind: &str, depth: i64) {

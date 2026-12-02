@@ -8,6 +8,10 @@ use registry_types::event::{kind, priority};
 use registry_types::id::{RepoId, RowId};
 use serde_json::Value;
 
+/// The pool scan jobs are leased from until E03's adapter registration
+/// names one (job-lease.yaml E02 `x-kind-registry`; AD-56).
+pub const SCAN_POOL: &str = "scanners";
+
 /// Who runs a kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Executor {
@@ -86,6 +90,7 @@ pub fn scan_job(
         repo_id: None,
         subject_digest: Some(digest),
         timeout_ms,
+        pool: Some(SCAN_POOL.to_owned()),
     }
 }
 
@@ -103,6 +108,7 @@ pub fn render_job(repo: RepoId, package: Option<&str>) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 60_000,
+        pool: None,
     }
 }
 
@@ -154,6 +160,7 @@ pub fn fetch_job(
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 300_000,
+        pool: None,
     }
 }
 
@@ -172,6 +179,7 @@ pub fn seed_job(repo: RepoId, seed: RowId) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 300_000,
+        pool: None,
     }
 }
 
@@ -192,6 +200,7 @@ pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 300_000,
+        pool: None,
     }
 }
 

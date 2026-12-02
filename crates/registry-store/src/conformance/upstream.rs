@@ -245,6 +245,7 @@ pub async fn seeds<S: Store>(s: &S) {
         max: 32,
         holder: "w".into(),
         ttl: 60_000,
+        pools: None,
     };
     let leased = s.lease_jobs(&query, T0 + 6).await.unwrap();
     let c = leased
