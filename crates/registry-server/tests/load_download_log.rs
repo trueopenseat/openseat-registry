@@ -1,0 +1,212 @@
+//! The load suite's download-log run (story 2.2 crit 7; E02 R9, AD-53,
+//! AD-58): private downloads at the auth run's standard rate (400
+//! requests, 8 at a time) on SQLite and on Postgres
+//! (`REGISTRY_TEST_POSTGRES_URL`). Reports, per backend, the p95 of
+//! `registry.download_log.commit.duration` against AD-19's 50 ms budget,
+//! and the cached-index p95 alone and while the downloads run (the index
+//! path never waits on the log), to
+//! `<CARGO_TARGET_TMPDIR>/conformance/load-download-log-report.json`.
+//! Its own test binary: it installs the process-wide meter provider.
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+use reqwest::StatusCode;
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+const DOWNLOADS: usize = 400;
+const CONCURRENCY: usize = 8;
+const INDEX_REQUESTS: usize = 200;
+const INDEX_CONCURRENCY: usize = 2;
+/// AD-19: at most 50 ms added to a private download, at p95.
+const BUDGET_MS: f64 = 50.0;
+
+/// A histogram's `result = ok` point (count, bounds in s, bucket counts),
+/// cumulative: the latest point wins.
+fn hist(exporter: &InMemoryMetricExporter, name: &str) -> (u64, Vec<f64>, Vec<u64>) {
+    let mut out = (0, Vec::new(), Vec::new());
+    for rm in exporter.get_finished_metrics().unwrap() {
+        for sm in rm.scope_metrics() {
+            for m in sm.metrics() {
+                if m.name() != name {
+                    continue;
+                }
+                if let AggregatedMetrics::F64(MetricData::Histogram(h)) = m.data() {
+                    for p in h.data_points() {
+                        let ok = p
+                            .attributes()
+                            .all(|kv| kv.key.as_str() != "result" || kv.value.as_str() == "ok");
+                        if ok {
+                            out = (p.count(), p.bounds().collect(), p.bucket_counts().collect());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bucket_p95_ms(count: u64, bounds: &[f64], buckets: &[u64]) -> Option<f64> {
+    if count == 0 {
+        return None;
+    }
+    let rank = (count * 95).div_ceil(100).max(1);
+    let mut seen = 0;
+    for (i, n) in buckets.iter().enumerate() {
+        seen += n;
+        if seen >= rank {
+            return bounds.get(i).map(|b| b * 1000.0);
+        }
+    }
+    None
+}
+
+fn p95_ms(mut ms: Vec<f64>) -> f64 {
+    ms.sort_by(f64::total_cmp);
+    let rank = (ms.len() * 95).div_ceil(100).max(1);
+    ms[rank - 1]
+}
+
+/// `n` GETs of `url`, `conc` at a time; each request's time in ms.
+async fn run(http: &reqwest::Client, url: &str, token: &str, n: usize, conc: usize) -> Vec<f64> {
+    let token = Arc::new(token.to_owned());
+    let mut tasks = Vec::new();
+    for w in 0..conc {
+        let (http, url, token) = (http.clone(), url.to_owned(), token.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut ms = Vec::new();
+            for _ in (w..n).step_by(conc) {
+                let t = Instant::now();
+                let r = http
+                    .get(&url)
+                    .bearer_auth(token.as_str())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                r.bytes().await.unwrap();
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            ms
+        }));
+    }
+    let mut all = Vec::new();
+    for t in tasks {
+        all.extend(t.await.unwrap());
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn load_suite_reports_download_log_commit_p95_per_backend() {
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(PeriodicReader::builder(exporter.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(provider.clone());
+    let commit = openseat_telemetry::names::DOWNLOAD_LOG_COMMIT_DURATION;
+
+    let mut runs = Vec::new();
+    for b in common::backends() {
+        let reg = common::start(b).await;
+        let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "internal", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        reg.publish("internal", "pkg", "1.0").await;
+        let user = reg
+            .post("/api/v1/users", json!({ "login": "load" }))
+            .await
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        reg.post(
+            &format!("/api/v1/users/{user}/roles"),
+            json!({ "role": "reader", "resource": "default/internal" }),
+        )
+        .await;
+        let token = reg
+            .post(
+                "/api/v1/tokens",
+                json!({ "kind": "personal", "name": "load", "owner": user,
+                        "grants": [{ "action": "read", "resource": "default/internal" }] }),
+            )
+            .await
+            .json()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let file = format!("{}/default/internal/files/pkg/1.0/pkg-1.0.tar.gz", reg.base);
+        let index = format!("{}/default/internal/simple/pkg/", reg.base);
+        // Warm-up, then the cached-index baseline with no downloads.
+        run(&reg.http, &file, &token, 4, 1).await;
+        run(&reg.http, &index, &token, 20, 1).await;
+        let alone = p95_ms(run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY).await);
+
+        provider.force_flush().unwrap();
+        let (c0, _, before) = hist(&exporter, commit);
+        let t0 = Instant::now();
+        let (downloads, during) = tokio::join!(
+            run(&reg.http, &file, &token, DOWNLOADS, CONCURRENCY),
+            run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY),
+        );
+        let wall = t0.elapsed();
+        provider.force_flush().unwrap();
+        let (c1, bounds, after) = hist(&exporter, commit);
+        let count = c1 - c0;
+        assert_eq!(
+            count,
+            u64::try_from(DOWNLOADS).unwrap(),
+            "{b:?}: one commit per download, none for the index"
+        );
+        let delta: Vec<u64> = after
+            .iter()
+            .enumerate()
+            .map(|(i, n)| n - before.get(i).copied().unwrap_or(0))
+            .collect();
+        let commit_p95 = bucket_p95_ms(count, &bounds, &delta);
+        let during_p95 = p95_ms(during);
+        let run = json!({
+            "backend": format!("{b:?}").to_lowercase(),
+            "downloads": DOWNLOADS,
+            "concurrency": CONCURRENCY,
+            "commit_p95_ms": commit_p95,
+            "commit_budget_p95_ms": BUDGET_MS,
+            "download_client_p95_ms": p95_ms(downloads),
+            "index_p95_ms_alone": alone,
+            "index_p95_ms_during_downloads": during_p95,
+            "wall_ms": u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+        });
+        eprintln!("download log: {run}");
+        let p95 = commit_p95.unwrap_or(f64::INFINITY);
+        assert!(p95 <= BUDGET_MS, "{b:?}: commit p95 over budget: {run}");
+        // Index serving does not wait for the log: its p95 stays near its
+        // baseline (lenient bound for shared CI machines).
+        assert!(
+            during_p95 <= alone * 3.0 + 10.0,
+            "{b:?}: cached index slowed by download logging: {run}"
+        );
+        runs.push(run);
+        reg.stop().await;
+    }
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("load-download-log-report.json"),
+        serde_json::to_vec_pretty(&json!({ "download_log_commit_p95": runs })).unwrap(),
+    )
+    .unwrap();
+}

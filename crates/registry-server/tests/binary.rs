@@ -473,3 +473,142 @@ async fn seed_runs_through_the_binary() {
     reg.stop().await;
     up.stop();
 }
+
+/// Story 2.2 high-risk check (AD-53): the process is killed between a
+/// download's log commit and its first body byte. The row is in the
+/// database and the client received nothing, not even a status line.
+#[test]
+fn a_crash_after_the_log_commit_leaves_the_row_and_sends_no_byte() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let cfg = dir.path().join("registry.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\n[data]\ndir = \"{}\"\n[jobs]\npoll_interval = \"50ms\"\n[scheduler]\nrenew_every = \"200ms\"\ntick = \"500ms\"\n{}",
+            data.display(),
+            common::STUB_SCANNER
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("OPENSEAT_LOG", "warn")
+        .env("OPENSEAT_TEST_ABORT_AFTER_DOWNLOAD_LOG", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let base = first
+        .strip_prefix("openseat-registry listening on ")
+        .unwrap_or_else(|| panic!("unexpected first line: {first}"))
+        .to_owned();
+    let token_file = data.join("bootstrap-admin.token");
+    let tf = token_file.to_str().unwrap();
+    let conn = ["--url", base.as_str(), "--token-file", tf];
+    let cli = |args: &[&str]| {
+        let all: Vec<&str> = args.iter().chain(conn.iter()).copied().collect();
+        run(&all, dir.path())
+    };
+    let (code, _, err) = cli(&["org", "create", "default"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = cli(&[
+        "repo",
+        "create",
+        "default",
+        "private",
+        "--type",
+        "stub",
+        "--visibility",
+        "private",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let archive = registry_testkit::stub_archive("demo", "1.0", None, None);
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let token = token.trim();
+    let (status, up) = put(
+        &format!("{base}/default/private/upload/demo/1.0/demo-1.0.tar.gz"),
+        token,
+        archive,
+    );
+    assert_eq!(status, 201, "{up}");
+    // Published: its index lists it (index routes never log).
+    let started = Instant::now();
+    let auth_get = |url: &str| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            registry_blob::install_crypto_provider();
+            let r = reqwest::Client::new()
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap_or_default())
+        })
+    };
+    loop {
+        let (status, body) = auth_get(&format!("{base}/default/private/simple/demo/"));
+        if status == 200 && body.contains("demo-1.0.tar.gz") {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never published: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The download: the process aborts right after the row commits.
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(
+        s,
+        "GET /default/private/files/demo/1.0/demo-1.0.tar.gz HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nUser-Agent: crash-test\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let _ = s.read_to_end(&mut got);
+    assert!(
+        got.is_empty(),
+        "nothing may be sent: {}",
+        String::from_utf8_lossy(&got)
+    );
+    let exit = child.wait().unwrap();
+    assert!(!exit.success(), "the process was aborted: {exit:?}");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rows: Vec<(String, String, String)> = rt.block_on(async {
+        use sqlx::Connection;
+        sqlx::any::install_default_drivers();
+        let mut conn = sqlx::AnyConnection::connect(&format!(
+            "sqlite://{}",
+            data.join("registry.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query_as("SELECT principal_kind, path, client FROM download_log")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        rows,
+        [(
+            "bootstrap_admin".to_owned(),
+            "files/demo/1.0/demo-1.0.tar.gz".to_owned(),
+            "crash-test".to_owned()
+        )]
+    );
+}
