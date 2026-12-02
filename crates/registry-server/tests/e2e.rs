@@ -633,3 +633,571 @@ async fn a_disabled_organisation_takes_no_uploads() {
     assert_eq!(stale.json()["code"], "conflict.revision");
     reg.stop().await;
 }
+
+/// Review F3: an upload left `staged` (a crash after staging) moves on
+/// when the same bytes come again; a refused archive sent again is refused
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one() {
+    use registry_store::{
+        Artifact, Blob, Decision, Outbox, RepositoryRepo, StageOutcome, StageWrite,
+    };
+    use registry_types::DecisionState;
+    use registry_types::id::{ArtifactId, DecisionId};
+    for b in backends() {
+        let reg = start(b).await;
+        reg.repo("stubs").await;
+        let state = reg.state();
+        let org = {
+            use registry_store::OrgRepo;
+            state.store.org_by_name("default").await.unwrap().unwrap()
+        };
+        let repo = state
+            .store
+            .repository_by_name(org.id, "stubs")
+            .await
+            .unwrap()
+            .unwrap();
+        // The crash: the decision is staged, and nothing more happened.
+        let archive = stub_archive("demo", "1.0", None, None);
+        let digest: registry_types::Digest =
+            format!("sha256:{}", sha256_hex(&archive)).parse().unwrap();
+        let now = state.clock.now();
+        let artifact = Artifact {
+            id: ArtifactId::new(),
+            created_at: now,
+            digest,
+            repo_type: "stub".into(),
+            package: "demo".into(),
+            version: "1.0".into(),
+            filename: "demo-1.0.tar.gz".into(),
+            media_type: registry_testkit::STUB_MEDIA_TYPE.into(),
+            size: i64::try_from(archive.len()).unwrap(),
+            purl: "pkg:generic/demo@1.0".into(),
+            facts: json!({}),
+            script_digest: None,
+        };
+        let staged = Decision {
+            id: DecisionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: artifact.id,
+            policy_revision: "builtin:required-clean@1".into(),
+            current: true,
+            state: DecisionState::Staged,
+            reason: None,
+            flagged: false,
+            package: "demo".into(),
+            version: "1.0".into(),
+            filename: "demo-1.0.tar.gz".into(),
+        };
+        let out = state
+            .store
+            .stage(
+                &StageWrite {
+                    blob: Blob {
+                        digest,
+                        size: artifact.size,
+                        created_at: now,
+                    },
+                    artifact,
+                    decision: staged.clone(),
+                },
+                Outbox::new(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out, StageOutcome::Created(_)));
+        let r = reg.upload("stubs", "demo", "1.0", archive).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["decision_id"], staged.id.to_string());
+        assert_eq!(r.json()["state"], "scanning");
+        reg.wait_state(&staged.id.to_string(), "published").await;
+        let got = reg
+            .get("/default/stubs/files/demo/1.0/demo-1.0.tar.gz")
+            .await;
+        assert_eq!(got.status, StatusCode::OK);
+
+        // A refused archive, sent again, is refused again with no event.
+        let bad = tar_gz(&[("README", b"no manifest here")]);
+        let r = reg.upload("stubs", "bad", "1.0", bad.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        let before = reg.last_seq().await;
+        let r = reg.upload("stubs", "bad", "1.0", bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "artifact.invalid");
+        assert_eq!(r.json()["detail"]["type_code"], "stub.missing_manifest");
+        assert_eq!(reg.last_seq().await, before, "no new event");
+        reg.stop().await;
+    }
+}
+
+/// Review F8: over `limits.max_concurrent_uploads` an upload is refused
+/// with 503 `request.busy` and `Retry-After`; once one ends, uploads go
+/// through again.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_over_the_concurrency_limit_are_told_to_retry() {
+    let reg = common::start_with(Backend::Sqlite, "[limits]\nmax_concurrent_uploads = 1\n").await;
+    reg.repo("stubs").await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let archive = stub_archive("slow", "1.0", None, None);
+    tx.send(Ok(archive[..10].to_vec())).await.unwrap();
+    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|c| (c, rx))
+    }));
+    let slow = {
+        let req = reg
+            .http
+            .put(format!(
+                "{}/default/stubs/upload/slow/1.0/slow-1.0.tar.gz",
+                reg.base
+            ))
+            .bearer_auth(&reg.token)
+            .body(body);
+        tokio::spawn(async move { req.send().await.unwrap().status() })
+    };
+    // Wait until the slow upload holds the only permit.
+    let state = reg.state();
+    for _ in 0..200 {
+        if state.repos.uploads_in_progress() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.repos.uploads_in_progress(), 1);
+    let r = reg
+        .upload(
+            "stubs",
+            "demo",
+            "1.0",
+            stub_archive("demo", "1.0", None, None),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.json());
+    assert_eq!(r.header("x-openseat-error"), Some("request.busy"));
+    assert_eq!(r.header("retry-after"), Some("1"));
+    assert_eq!(r.json()["code"], "request.busy");
+    assert_eq!(r.json()["detail"]["limit"], 1);
+    // The slow one finishes; the next upload is taken.
+    tx.send(Ok(archive[10..].to_vec())).await.unwrap();
+    drop(tx);
+    assert_eq!(slow.await.unwrap(), StatusCode::CREATED);
+    let r = reg
+        .upload(
+            "stubs",
+            "next",
+            "1.0",
+            stub_archive("next", "1.0", None, None),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    reg.stop().await;
+}
+
+/// Review F9, F10, F19: a disabled organisation takes no new repository;
+/// a read-only or archived repository takes no upload; PATCHes are
+/// checked like creations and a PATCH that changes nothing writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn org_and_repository_states_refuse_writes_and_patches_are_checked() {
+    let reg: Reg = start(Backend::Sqlite).await;
+    reg.repo("stubs").await;
+    let archive = || stub_archive("demo", "1.0", None, None);
+
+    // No-op PATCHes: no event, no new revision.
+    let org = reg.get("/api/v1/orgs/default").await.json();
+    let before = reg.last_seq().await;
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default",
+            json!({ "revision": org["revision"], "state": "active" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["revision"], org["revision"]);
+    let repo = reg.get("/api/v1/orgs/default/repos/stubs").await.json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/stubs",
+            json!({ "revision": repo["revision"], "visibility": "public" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["revision"], repo["revision"]);
+    assert_eq!(
+        reg.last_seq().await,
+        before,
+        "a no-op PATCH writes no event"
+    );
+
+    // display_name has the create-time limit on PATCH too.
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default",
+            json!({ "revision": org["revision"], "display_name": "x".repeat(201) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["code"], "request.invalid");
+    assert_eq!(r.json()["detail"]["field"], "display_name");
+
+    // A read-only, then archived, repository refuses uploads.
+    let mut rev = repo["revision"].clone();
+    for st in ["read_only", "archived"] {
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/stubs",
+                json!({ "revision": rev, "state": st }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], st);
+        rev = r.json()["revision"].clone();
+        let up = reg.upload("stubs", "demo", "1.0", archive()).await;
+        assert_eq!(up.status, StatusCode::CONFLICT, "{st}");
+        assert_eq!(up.header("x-openseat-error"), Some("repo.read_only"));
+        assert_eq!(up.json()["detail"]["state"], st);
+    }
+    let updated: Vec<Value> = reg
+        .events(before)
+        .await
+        .into_iter()
+        .filter(|e| e["type"] == "repository.updated")
+        .collect();
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[1]["payload"]["after"]["state"], "archived");
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/stubs",
+            json!({ "revision": rev, "state": "active" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let up = reg.upload("stubs", "demo", "1.0", archive()).await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.json());
+
+    // A disabled organisation takes no new repository.
+    let org = reg.get("/api/v1/orgs/default").await.json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default",
+            json!({ "revision": org["revision"], "state": "disabled" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": "more", "kind": "hosted", "repo_type": "stub" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["code"], "org.disabled");
+    reg.stop().await;
+}
+
+/// Review F13, F15: the declared digest is checked; an upload over
+/// `limits.max_upload` is 413.
+#[tokio::test(flavor = "multi_thread")]
+async fn declared_digests_and_the_upload_limit_are_enforced() {
+    for b in backends() {
+        let reg = common::start_with(b, "[limits]\nmax_upload = \"64KiB\"\n").await;
+        reg.repo("stubs").await;
+        let archive = stub_archive("demo", "1.0", None, None);
+        let hex = sha256_hex(&archive);
+        let path = "/default/stubs/upload/demo/1.0/demo-1.0.tar.gz";
+
+        let wrong = sha256_hex(b"other bytes");
+        let r = reg
+            .put(path, archive.clone(), &[("x-content-sha256", &wrong)])
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["code"], "artifact.digest_mismatch");
+        assert_eq!(r.json()["detail"]["declared"], format!("sha256:{wrong}"));
+        assert_eq!(r.json()["detail"]["actual"], format!("sha256:{hex}"));
+
+        let r = reg
+            .put(
+                path,
+                archive.clone(),
+                &[("x-content-sha256", "not-a-digest")],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["code"], "request.invalid");
+        assert_eq!(r.json()["detail"]["field"], "X-Content-SHA256");
+        let files = reg
+            .admin_get("/api/v1/orgs/default/repos/stubs/files?package=demo")
+            .await
+            .json();
+        assert_eq!(files["items"], json!([]), "refused uploads stage nothing");
+
+        let declared = format!("sha256:{}", hex.to_ascii_uppercase());
+        let r = reg
+            .put(path, archive.clone(), &[("x-content-sha256", &declared)])
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+
+        let r = reg
+            .put(
+                "/default/stubs/upload/big/1.0/big-1.0.tar.gz",
+                vec![0u8; 65 * 1024],
+                &[],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(r.json()["code"], "request.too_large");
+        assert_eq!(r.json()["detail"]["limit_bytes"], 64 * 1024);
+        reg.stop().await;
+    }
+}
+
+/// Review F14: a `findings` or `malicious` verdict rejects the upload with
+/// `lifecycle.policy_denied`; it is never listed or served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_verdict_rejects_the_upload() {
+    let reg: Reg = start(Backend::Sqlite).await;
+    reg.repo("stubs").await;
+    for (name, verdict) in [("found", "findings"), ("evil", "malicious")] {
+        let r = reg
+            .upload(
+                "stubs",
+                name,
+                "1.0",
+                stub_archive(name, "1.0", Some(verdict), None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        let d = reg.wait_state(&id, "rejected").await;
+        assert_eq!(d["reason"], "lifecycle.policy_denied");
+        let r = reg
+            .get(&format!(
+                "/default/stubs/files/{name}/1.0/{name}-1.0.tar.gz"
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        reg.get("/default/stubs/simple/").await.json()["packages"],
+        json!([])
+    );
+    reg.stop().await;
+}
+
+/// Review F16 (criterion 1): /readyz follows the store too.
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_reports_an_unreachable_store() {
+    for b in backends() {
+        let reg = start(b).await;
+        let r = reg.get("/readyz").await;
+        assert_eq!(r.status, StatusCode::OK);
+        reg.state().store.close().await;
+        let r = reg.get("/readyz").await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.json(), json!({ "store": "error", "blobs": "ok" }));
+        assert_eq!(reg.get("/healthz").await.status, StatusCode::OK);
+        reg.stop().await;
+    }
+}
+
+/// Review F12: a data directory the registry creates is private (0700);
+/// one that exists keeps its mode.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_data_directory_is_private_only_when_the_registry_made_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let reg = start(Backend::Sqlite).await;
+    assert_eq!(mode(&reg.dir.path().join("data")), 0o700);
+    reg.stop().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let text = common::config_text(Backend::Sqlite, dir.path()).await;
+    let reg = common::start_text(Backend::Sqlite, dir, &text).await;
+    assert_eq!(mode(&reg.dir.path().join("data")), 0o750);
+    reg.stop().await;
+}
+
+/// Review F1: the token in the token file is the only admin credential;
+/// replacing the file and restarting revokes the old token.
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_the_admin_token_file_revokes_the_old_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("admin.token");
+    let old = "osr_oldoldoldoldoldoldoldoldoldoldoldold";
+    let new = "osr_newnewnewnewnewnewnewnewnewnewnewnew";
+    std::fs::write(&file, old).unwrap();
+    let text = format!(
+        "{}\n[bootstrap]\nadmin_token_file = \"{}\"\n",
+        common::config_text(Backend::Sqlite, dir.path()).await,
+        file.display()
+    );
+    let reg = common::start_text(Backend::Sqlite, dir, &text).await;
+    let with = |reg: &Reg, t: &str| {
+        let url = format!("{}/api/v1/events", reg.base);
+        let http = reg.http.clone();
+        let t = t.to_owned();
+        async move { http.get(url).bearer_auth(t).send().await.unwrap().status() }
+    };
+    assert_eq!(with(&reg, old).await, StatusCode::OK);
+    std::fs::write(&file, new).unwrap();
+    let reg = reg.restart(&text).await;
+    assert_eq!(with(&reg, new).await, StatusCode::OK);
+    assert_eq!(
+        with(&reg, old).await,
+        StatusCode::UNAUTHORIZED,
+        "old token revoked"
+    );
+    reg.stop().await;
+}
+
+/// Review F4: a file waiting for a scanner that a restart removed from the
+/// required set is quarantined at start (fail closed), not left waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_without_the_required_scanner_quarantines_waiting_files() {
+    let reg = start(Backend::Sqlite).await;
+    reg.repo("stubs").await;
+    let r = reg
+        .upload(
+            "stubs",
+            "demo",
+            "1.0",
+            stub_archive("demo", "1.0", None, Some(600_000)),
+        )
+        .await;
+    assert_eq!(r.json()["state"], "scanning");
+    let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+    let text = common::config_text(Backend::Sqlite, reg.dir.path())
+        .await
+        .replace("required = true", "required = false");
+    let reg = reg.restart(&text).await;
+    let d = reg.decision(&id).await;
+    assert_eq!(d["state"], "quarantined");
+    assert_eq!(d["reason"], "lifecycle.scanner_unavailable");
+    reg.stop().await;
+}
+
+/// Review F20, F24: the Bearer scheme is matched without regard to case;
+/// index routes normalise the package name as downloads do.
+#[tokio::test(flavor = "multi_thread")]
+async fn bearer_case_and_package_name_normalisation() {
+    let reg: Reg = start(Backend::Sqlite).await;
+    reg.repo("stubs").await;
+    let r = reg
+        .get_with(
+            "/api/v1/events",
+            &[("authorization", &format!("bearer {}", reg.token))],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    reg.publish("stubs", "demo", "1.0").await;
+    let lower = reg
+        .wait_json("/default/stubs/simple/demo/", |v| v["files"].is_array())
+        .await;
+    let upper = reg.get("/default/stubs/simple/DEMO/").await;
+    assert_eq!(upper.status, StatusCode::OK);
+    assert_eq!(upper.json(), lower);
+    let file = reg
+        .get("/default/stubs/files/DEMO/1.0/demo-1.0.tar.gz")
+        .await;
+    assert_eq!(file.status, StatusCode::OK);
+    reg.stop().await;
+}
+
+/// Review F27: a process with only the scheduler role answers the health
+/// probes and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduler_only_process_serves_no_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = common::config_text(Backend::Sqlite, dir.path())
+        .await
+        .replace(
+            "listen = \"127.0.0.1:0\"",
+            "listen = \"127.0.0.1:0\"\nroles = [\"scheduler\"]",
+        );
+    let reg = common::start_text(Backend::Sqlite, dir, &text).await;
+    assert_eq!(reg.get("/healthz").await.status, StatusCode::OK);
+    assert_eq!(reg.get("/readyz").await.status, StatusCode::OK);
+    for path in ["/api/v1/meta", "/api/v1/orgs", "/default/stubs/simple/"] {
+        let r = reg.admin_get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(r.json()["code"], "request.not_found");
+    }
+    reg.stop().await;
+}
+
+/// Review F31, F18: a quarantined file answers 403 `artifact.quarantined`
+/// (INV-5) with the reason; the operator's note is audited; a private
+/// repository still answers anonymous callers the uniform 401 (INV-7).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantined_file_is_refused_as_quarantined() {
+    for b in backends() {
+        let reg = start(b).await;
+        reg.repo("stubs").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "secret", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let mut quarantined = Vec::new();
+        for repo in ["stubs", "secret"] {
+            let (id, digest) = reg.publish(repo, "demo", "1.0").await;
+            let rev = reg.decision(&id).await["revision"].clone();
+            let r = reg
+                .post(
+                    &format!("/api/v1/decisions/{id}/transitions"),
+                    json!({ "transition": "quarantine", "revision": rev, "note": "x".repeat(1001) }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST);
+            assert_eq!(r.json()["detail"]["field"], "note");
+            let r = reg
+                .post(
+                    &format!("/api/v1/decisions/{id}/transitions"),
+                    json!({ "transition": "quarantine", "revision": rev, "note": "reported" }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            assert_eq!(r.json()["reason"], "lifecycle.admin_quarantine");
+            quarantined.push(digest);
+        }
+        let path = "/default/stubs/files/demo/1.0/demo-1.0.tar.gz";
+        let r = reg.get(path).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.header("x-openseat-error"), Some("artifact.quarantined"));
+        assert_eq!(r.json()["detail"]["digest"], quarantined[0]);
+        assert_eq!(r.json()["detail"]["reason"], "lifecycle.admin_quarantine");
+        assert!(r.body.len() < 1000, "no bytes served");
+        // INV-7: nothing about a private repository before auth.
+        let secret = "/default/secret/files/demo/1.0/demo-1.0.tar.gz";
+        let anon = reg.get(secret).await;
+        let missing = reg
+            .get("/default/nothing/files/demo/1.0/demo-1.0.tar.gz")
+            .await;
+        assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(anon.body, missing.body);
+        let admin = reg.admin_get(secret).await;
+        assert_eq!(admin.status, StatusCode::FORBIDDEN);
+        assert_eq!(admin.json()["code"], "artifact.quarantined");
+        let notes: Vec<Value> = reg
+            .events(0)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "decision.quarantined")
+            .collect();
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes.iter().all(|e| e["payload"]["note"] == "reported"
+                && e["reason"] == "lifecycle.admin_quarantine")
+        );
+        reg.stop().await;
+    }
+}

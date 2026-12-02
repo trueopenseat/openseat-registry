@@ -165,6 +165,47 @@ fn store_target(config: &Config) -> Result<StoreTarget, Error> {
     })
 }
 
+/// Quarantines, at start, every decision still waiting for a scan that no
+/// required adapter in this config covers: with the scanner gone it would
+/// otherwise wait forever (fail closed, OQ-28, INV-6).
+async fn fail_closed_uncovered(
+    store: &SqlStore,
+    lifecycle: &Lifecycle<SqlStore>,
+) -> Result<(), Error> {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    let mut org_after: Option<String> = None;
+    loop {
+        let orgs = store.list_orgs(org_after.as_deref(), 200).await?;
+        let Some(last) = orgs.last() else {
+            return Ok(());
+        };
+        org_after = Some(last.name.clone());
+        for o in &orgs {
+            let mut repo_after: Option<String> = None;
+            loop {
+                let repos = store
+                    .list_repositories(o.id, repo_after.as_deref(), 200)
+                    .await?;
+                let Some(last) = repos.last() else {
+                    break;
+                };
+                repo_after = Some(last.name.clone());
+                for r in &repos {
+                    let n = lifecycle.fail_closed_uncovered(r).await?;
+                    if n > 0 {
+                        tracing::warn!(
+                            org = %o.name,
+                            repo = %r.name,
+                            quarantined = n,
+                            "no required scanner covers these waiting files any more; quarantined them"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Starts the registry with `config` (already checked).
 pub async fn start(config: Config) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
@@ -231,6 +272,8 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     )
     .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()));
 
+    fail_closed_uncovered(&store, &lifecycle).await?;
+
     let listener = tokio::net::TcpListener::bind(&config.server.listen)
         .await
         .map_err(|e| {
@@ -259,6 +302,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         clock.clone(),
         metrics,
         config.limits.max_upload.0,
+        usize::try_from(config.limits.max_concurrent_uploads).unwrap_or(usize::MAX),
         public_url.clone(),
     );
     let instance = instance_name(&config);
@@ -279,7 +323,12 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
 
-    let router = http::router(state.clone());
+    // Without the serve role the listener answers the health probes only.
+    let router = if state.has_role(Role::Serve) {
+        http::router(state.clone())
+    } else {
+        http::probes_router(state.clone())
+    };
     let mut http_stop = stop_rx.clone();
     tasks.push(tokio::spawn(async move {
         let served = axum::serve(listener, router)

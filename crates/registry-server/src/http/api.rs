@@ -327,8 +327,17 @@ async fn update_org(
         changed.push("state");
     }
     if let Some(d) = req.display_name {
-        next.display_name = Some(d);
-        changed.push("display_name");
+        if d.chars().count() > 200 {
+            return Err(invalid("display_name", "at most 200 characters").into());
+        }
+        if o.display_name.as_deref() != Some(d.as_str()) {
+            next.display_name = Some(d);
+            changed.push("display_name");
+        }
+    }
+    if changed.is_empty() {
+        // Nothing to change: no event, no new revision.
+        return Ok(json_response(StatusCode::OK, org_json(&o)));
     }
     let mut ob = Outbox::new();
     ob.event(
@@ -588,6 +597,10 @@ async fn update_repo(
         check_repo_config(r.kind, &c)?;
         next.config = c;
     }
+    if next.visibility == r.visibility && next.state == r.state && next.config == r.config {
+        // Nothing to change: no event, no new revision.
+        return Ok(json_response(StatusCode::OK, repo_json(&state, &o, &r)));
+    }
     let view = |x: &Repository| json!({ "visibility": x.visibility.as_str(), "state": x.state.as_str(), "config": x.config });
     let mut ob = Outbox::new();
     ob.event(
@@ -725,7 +738,6 @@ struct TransitionReq {
     transition: AdminTransition,
     revision: i64,
     #[serde(default)]
-    #[allow(dead_code)]
     note: Option<String>,
 }
 
@@ -737,9 +749,18 @@ async fn transition(
 ) -> ApiResult {
     let p = admin(&state, &headers).await?;
     let req: TransitionReq = body(&raw)?;
+    if req.note.as_ref().is_some_and(|n| n.chars().count() > 1000) {
+        return Err(invalid("note", "at most 1000 characters").into());
+    }
     let d = state
         .lifecycle()
-        .transition(&p, decision_id(&id)?, req.transition.into(), req.revision)
+        .transition(
+            &p,
+            decision_id(&id)?,
+            req.transition.into(),
+            req.revision,
+            req.note.as_deref(),
+        )
         .await?;
     Ok(json_response(
         StatusCode::OK,

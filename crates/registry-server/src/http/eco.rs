@@ -30,6 +30,7 @@ fn decorate(resp: &mut Response, e: &Error) {
     if let Ok(v) = HeaderValue::from_str(e.code.as_str()) {
         resp.headers_mut().insert(ERROR_HEADER, v);
     }
+    super::retry_after(resp, e);
     if e.code == RegistryCode::AuthUnauthorized {
         resp.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -139,7 +140,7 @@ async fn index(
     headers: &HeaderMap,
     head: bool,
 ) -> Result<Response, Error> {
-    let key = m.doc_key().unwrap_or_default();
+    let key = state.repos.index_doc_key(r, m)?;
     let inm = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());

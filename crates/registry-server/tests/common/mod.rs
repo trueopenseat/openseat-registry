@@ -126,7 +126,12 @@ pub async fn start(backend: Backend) -> Reg {
 pub async fn start_with(backend: Backend, extra: &str) -> Reg {
     let dir = tempfile::tempdir().unwrap();
     let text = format!("{}\n{extra}", config_text(backend, dir.path()).await);
-    let c: Config = config::parse(&text).unwrap();
+    start_text(backend, dir, &text).await
+}
+
+/// Starts a registry in `dir` with exactly this config text.
+pub async fn start_text(backend: Backend, dir: tempfile::TempDir, text: &str) -> Reg {
+    let c: Config = config::parse(text).unwrap();
     let running = registry_server::start(c)
         .await
         .expect("the registry starts");
@@ -324,6 +329,34 @@ impl Reg {
         if let Some(r) = self.running.take() {
             r.shutdown().await;
         }
+    }
+
+    /// Stops the registry and starts it again on the same data with
+    /// `text` as its config (SQLite: `config_text` is the same each time).
+    pub async fn restart(mut self, text: &str) -> Reg {
+        if let Some(r) = self.running.take() {
+            r.shutdown().await;
+        }
+        let backend = self.backend;
+        let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
+        start_text(backend, dir, text).await
+    }
+
+    pub async fn put(&self, path: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> Resp {
+        let mut rb = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .body(body);
+        for (k, v) in headers {
+            rb = rb.header(*k, *v);
+        }
+        self.send(rb).await
+    }
+
+    /// The running registry's state.
+    pub fn state(&self) -> std::sync::Arc<registry_server::app::AppState> {
+        self.running.as_ref().unwrap().state.clone()
     }
 }
 

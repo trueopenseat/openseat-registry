@@ -98,6 +98,10 @@ pub struct Lifecycle<S> {
     on_enqueue: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// The note on a decision quarantined because no required adapter covers
+/// its media type.
+const NO_ADAPTER: &str = "no required adapter covers the media type";
+
 /// How often a lost compare-and-set is retried before giving up.
 const RETRIES: usize = 5;
 
@@ -328,9 +332,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         if names.is_empty() {
             // No required adapter covers the type any more (OQ-28): fail
             // closed.
-            return self
-                .scan_unavailable(&scanning, "no required adapter covers the media type")
-                .await;
+            return self.scan_unavailable(&scanning, NO_ADAPTER).await;
         }
         self.evaluate_digest(artifact.digest, None).await?;
         Ok(self.store.decision(scanning.id).await?.unwrap_or(scanning))
@@ -439,6 +441,20 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     .map(|s| s.name.clone())
                     .collect();
                 if required.is_empty() {
+                    // No required adapter covers the type any more (a
+                    // scanner was removed or made optional): fail closed,
+                    // as validated() does (OQ-28, INV-6).
+                    writes.push(self.plan(
+                        &Principal::system(),
+                        &repo,
+                        &d,
+                        Transition::ScannerFailed,
+                        None,
+                        Some(RegistryCode::LifecycleScannerUnavailable.as_str()),
+                        Some(NO_ADAPTER),
+                        None,
+                        &mut ob,
+                    )?);
                     continue;
                 }
                 let outcome = self.policy.decide(&PolicyInput {
@@ -456,7 +472,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     Outcome::Deny { .. } => Some(RegistryCode::LifecyclePolicyDenied.as_str()),
                     _ => None,
                 };
-                writes.push(self.plan(&p, &repo, &d, t, None, reason, None, &mut ob)?);
+                writes.push(self.plan(&p, &repo, &d, t, None, reason, None, None, &mut ob)?);
             }
             if new.is_none() && writes.is_empty() {
                 return Ok(Vec::new());
@@ -488,7 +504,38 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         self.scan_unavailable(&d, "a required scan failed").await
     }
 
-    async fn scan_unavailable(&self, d: &Decision, _why: &str) -> Result<Decision> {
+    /// Fails closed every `scanning` decision of `repo` that no required
+    /// adapter covers any more (the scanner config changed while it was
+    /// waiting; OQ-28, INV-6). Returns how many were quarantined.
+    pub async fn fail_closed_uncovered(&self, repo: &Repository) -> Result<usize> {
+        let mut after = None;
+        let mut moved = 0;
+        loop {
+            let page = self
+                .store
+                .list_decisions(repo.id, None, Some(DecisionState::Scanning), after, 200)
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(moved);
+            };
+            after = Some(last.id);
+            for d in &page {
+                let Some(a) = self.store.artifact(d.artifact_id).await? else {
+                    continue;
+                };
+                if self.required_for(&a.media_type).is_empty() {
+                    match self.scan_unavailable(d, NO_ADAPTER).await {
+                        Ok(_) => moved += 1,
+                        // Moved on meanwhile (a verdict arrived): leave it.
+                        Err(e) if e.code == RegistryCode::ConflictRevision => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn scan_unavailable(&self, d: &Decision, why: &str) -> Result<Decision> {
         let repo = self
             .store
             .repository(d.repo_id)
@@ -502,6 +549,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             Transition::ScannerFailed,
             None,
             Some(RegistryCode::LifecycleScannerUnavailable.as_str()),
+            Some(why),
             None,
             &mut ob,
         )?;
@@ -520,6 +568,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         id: DecisionId,
         t: Transition,
         revision: i64,
+        note: Option<&str>,
     ) -> Result<Decision> {
         let d = self.store.decision(id).await?.ok_or_else(|| {
             Error::new(RegistryCode::RequestNotFound, "no such decision")
@@ -552,7 +601,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .await?
             .ok_or(StoreError::NotFound)?;
         let mut ob = Outbox::new();
-        let reason = (t == Transition::Quarantine).then_some("admin");
+        let reason = (t == Transition::Quarantine)
+            .then_some(RegistryCode::LifecycleAdminQuarantine.as_str());
         let open = self
             .store
             .memberships_of_decision(d.id)
@@ -560,7 +610,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .into_iter()
             .find(|m| m.removed_seq.is_none())
             .map(|m| m.id);
-        let w = self.plan(p, &repo, &d, t, Some(revision), reason, open, &mut ob)?;
+        let w = self.plan(p, &repo, &d, t, Some(revision), reason, note, open, &mut ob)?;
         let enqueued = !ob.jobs.is_empty();
         let out = self
             .store
@@ -592,6 +642,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         t: Transition,
         expected_revision: Option<i64>,
         reason: Option<&str>,
+        note: Option<&str>,
         open_membership: Option<MembershipId>,
         ob: &mut Outbox,
     ) -> Result<TransitionWrite> {
@@ -601,7 +652,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         let id = d.id.to_string();
         let from = d.state.as_str();
         let pol = d.policy_revision.clone();
-        let decision_event = |ty: &str, payload: Value| {
+        let decision_event = |ty: &str, mut payload: Value| {
+            // The operator's or the gate's own words, for the audit trail.
+            if let (Some(n), Some(obj)) = (note, payload.as_object_mut()) {
+                obj.insert("note".to_owned(), Value::from(n));
+            }
             let mut e = ev_for(ty, p, repo, d, payload);
             if let Some(r) = reason {
                 e = e.reason(r);
@@ -724,6 +779,45 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         })
     }
 
+    /// The `artifact.quarantined` refusal for a path whose current decision
+    /// is quarantined, if it is.
+    async fn quarantined_file(
+        &self,
+        repo: &Repository,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> Result<Option<Error>> {
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .list_decisions(
+                    repo.id,
+                    Some(package),
+                    Some(DecisionState::Quarantined),
+                    after,
+                    200,
+                )
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(None);
+            };
+            after = Some(last.id);
+            if let Some(d) = page
+                .iter()
+                .find(|d| d.version == version && d.filename == filename)
+            {
+                let a = self
+                    .store
+                    .artifact(d.artifact_id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                return Ok(Some(quarantined(a.digest, d)));
+            }
+        }
+    }
+
     /// Resolves a download through membership and the live gate (AD-30):
     /// only a `published` or `yanked` decision serves bytes.
     pub async fn resolve_download(
@@ -740,11 +834,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 "no such file in this repository",
             )
         };
-        let file = self
+        let Some(file) = self
             .store
             .open_member_file(repo.id, package, version, filename)
             .await?
-            .ok_or_else(not_found)?;
+        else {
+            // Quarantine closes membership, yet the live gate still names
+            // the reason (INV-5): a path whose current decision is
+            // quarantined answers artifact.quarantined, not not_found.
+            return Err(self
+                .quarantined_file(repo, package, version, filename)
+                .await?
+                .unwrap_or_else(not_found));
+        };
         let d = self
             .store
             .decision(file.membership.decision_id)
@@ -752,16 +854,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or_else(not_found)?;
         match d.state {
             DecisionState::Published | DecisionState::Yanked => {}
-            DecisionState::Quarantined => {
-                return Err(Error::new(
-                    RegistryCode::ArtifactQuarantined,
-                    "this file is quarantined",
-                )
-                .with_detail(json!({
-                    "digest": file.digest.to_string(),
-                    "reason": d.reason.unwrap_or_default(),
-                })));
-            }
+            DecisionState::Quarantined => return Err(quarantined(file.digest, &d)),
             _ => return Err(not_found()),
         }
         // An unsatisfiable range is ignored: the whole file is served.
@@ -773,6 +866,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         let body = self.blobs.open(&grant, range).await?;
         Ok(Download { file, body })
     }
+}
+
+fn quarantined(digest: Digest, d: &Decision) -> Error {
+    Error::new(
+        RegistryCode::ArtifactQuarantined,
+        "this file is quarantined",
+    )
+    .with_detail(json!({
+        "digest": digest.to_string(),
+        "reason": d.reason.clone().unwrap_or_default(),
+    }))
 }
 
 fn invalid_transition(from: DecisionState, t: Transition, message: &str) -> Error {

@@ -347,12 +347,16 @@ impl Default for FirstFetchCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsCfg {
     pub max_upload: Size,
+    /// Uploads validated at once; more get `503 request.busy` with
+    /// `Retry-After`. Each may hold its whole archive in memory.
+    pub max_concurrent_uploads: u32,
 }
 
 impl Default for LimitsCfg {
     fn default() -> Self {
         Self {
             max_upload: Size(1 << 30),
+            max_concurrent_uploads: 4,
         }
     }
 }
@@ -507,6 +511,7 @@ impl Config {
             ("jobs.lease_ttl", self.jobs.lease_ttl),
             ("jobs.poll_interval", self.jobs.poll_interval),
             ("jobs.backoff_base", self.jobs.backoff_base),
+            ("jobs.backoff_max", self.jobs.backoff_max),
             ("scheduler.lease_ttl", self.scheduler.lease_ttl),
             ("scheduler.renew_every", self.scheduler.renew_every),
             ("scheduler.tick", self.scheduler.tick),
@@ -515,6 +520,12 @@ impl Config {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));
             }
+        }
+        if self.limits.max_upload.0 == 0 {
+            return Err(invalid("limits.max_upload", "must be larger than 0B"));
+        }
+        if self.limits.max_concurrent_uploads == 0 {
+            return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
         }
         if self.scheduler.renew_every.0 >= self.scheduler.lease_ttl.0 {
             return Err(invalid(
@@ -570,6 +581,9 @@ impl Config {
                     "at least one media type",
                 ));
             }
+            if s.timeout.0.is_zero() {
+                return Err(invalid(&format!("{key}.timeout"), "must be longer than 0"));
+            }
             if s.embedded {
                 if s.egress == Egress::Content {
                     return Err(invalid(
@@ -606,6 +620,7 @@ mod tests {
         assert_eq!(c.server.listen, "127.0.0.1:8470");
         assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
         assert_eq!(c.limits.max_upload, Size(1 << 30));
+        assert_eq!(c.limits.max_concurrent_uploads, 4);
         assert!(c.check(&[]).is_ok());
         assert_eq!(
             parse(&c.effective_toml()).unwrap(),
@@ -646,5 +661,63 @@ mod tests {
             emb.check(&[]).unwrap_err().code,
             RegistryCode::ConfigInvalid
         );
+    }
+
+    fn refused_key(text: &str) -> String {
+        let c = parse(text).unwrap();
+        let e = c.check(&["stub"]).unwrap_err();
+        assert_eq!(e.code, RegistryCode::ConfigInvalid, "{text}");
+        e.detail.unwrap()["key"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn zero_timers_and_limits_are_refused() {
+        for key in [
+            "jobs.lease_ttl",
+            "jobs.poll_interval",
+            "jobs.backoff_base",
+            "jobs.backoff_max",
+            "scheduler.lease_ttl",
+            "scheduler.tick",
+            "events.follow_interval",
+        ] {
+            let (table, field) = key.split_once('.').unwrap();
+            let mut text = format!("[{table}]\n{field} = \"0s\"\n");
+            if key == "scheduler.lease_ttl" {
+                // renew_every must stay shorter; make it fail on zero first.
+                text = "[scheduler]\nlease_ttl = \"0s\"\nrenew_every = \"1s\"\n".to_owned();
+            }
+            assert_eq!(refused_key(&text), key);
+        }
+        assert_eq!(
+            refused_key("[scheduler]\nrenew_every = \"0ms\"\n"),
+            "scheduler.renew_every"
+        );
+        assert_eq!(
+            refused_key("[limits]\nmax_upload = \"0B\"\n"),
+            "limits.max_upload"
+        );
+        assert_eq!(
+            refused_key("[limits]\nmax_concurrent_uploads = 0\n"),
+            "limits.max_concurrent_uploads"
+        );
+        assert_eq!(
+            refused_key(
+                "[scanners.stub]\nrequired = true\nmedia_types = [\"x\"]\ntimeout = \"0s\"\n"
+            ),
+            "scanners.stub.timeout"
+        );
+        let ok = parse("[limits]\nmax_concurrent_uploads = 1\n").unwrap();
+        assert!(ok.check(&[]).is_ok());
+    }
+
+    #[test]
+    fn the_scheduler_renews_before_its_lease_runs_out() {
+        for (renew, ttl) in [("15s", "15s"), ("20s", "15s")] {
+            let text = format!("[scheduler]\nrenew_every = \"{renew}\"\nlease_ttl = \"{ttl}\"\n");
+            assert_eq!(refused_key(&text), "scheduler.renew_every", "{text}");
+        }
+        let ok = parse("[scheduler]\nrenew_every = \"14s\"\nlease_ttl = \"15s\"\n").unwrap();
+        assert!(ok.check(&[]).is_ok());
     }
 }

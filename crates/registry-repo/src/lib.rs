@@ -13,10 +13,13 @@ use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
 use registry_store::{Blob, Decision, IndexDoc, Job, Outbox, Repository, Store, StoreError};
 use registry_types::id::{RepoId, RowId};
 use registry_types::time::SharedClock;
-use registry_types::{Digest, Error, Principal, RegistryCode, RepoKind, RepoState, Result};
+use registry_types::{
+    DecisionState, Digest, Error, Principal, RegistryCode, RepoKind, RepoState, Result,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Semaphore;
 use types::{BytesArchive, MemberFileView, RenderCtx, RepoType, UploadInput};
 
 /// The repository types compiled into this binary.
@@ -91,8 +94,15 @@ pub struct Repos<S> {
     clock: SharedClock,
     metrics: Metrics,
     max_upload: u64,
+    /// One permit per upload in progress (`limits.max_concurrent_uploads`):
+    /// validation holds a whole archive in memory, so this bounds memory.
+    uploads: Arc<Semaphore>,
+    max_concurrent_uploads: usize,
     public_url: String,
 }
+
+/// Seconds a refused upload is told to wait (`Retry-After`).
+pub const UPLOAD_RETRY_AFTER_SECS: u64 = 1;
 
 impl<S: Store + Send + Sync> Repos<S> {
     #[allow(clippy::too_many_arguments)]
@@ -104,8 +114,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         clock: SharedClock,
         metrics: Metrics,
         max_upload: u64,
+        max_concurrent_uploads: usize,
         public_url: String,
     ) -> Self {
+        let max_concurrent_uploads = max_concurrent_uploads.max(1);
         Self {
             store,
             blobs,
@@ -114,8 +126,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             clock,
             metrics,
             max_upload,
+            uploads: Arc::new(Semaphore::new(max_concurrent_uploads)),
+            max_concurrent_uploads,
             public_url,
         }
+    }
+
+    /// Uploads holding a permit now (at most `limits.max_concurrent_uploads`).
+    pub fn uploads_in_progress(&self) -> usize {
+        self.max_concurrent_uploads
+            .saturating_sub(self.uploads.available_permits())
     }
 
     pub fn types(&self) -> &TypeRegistry {
@@ -165,6 +185,18 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t
             .normalise_name(up.0)
             .map_err(types::TypeError::into_error)?;
+        // Held until the upload is decided; over the limit the caller is
+        // told to come back (503 + Retry-After).
+        let _permit = self.uploads.clone().try_acquire_owned().map_err(|_| {
+            Error::new(
+                RegistryCode::RequestBusy,
+                "too many uploads are in progress; retry shortly",
+            )
+            .with_detail(serde_json::json!({
+                "limit": self.max_concurrent_uploads,
+                "retry_after": UPLOAD_RETRY_AFTER_SECS,
+            }))
+        })?;
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let blob = self.blobs.promote(staged, declared).await?;
         let input = UploadInput {
@@ -201,11 +233,29 @@ impl<S: Store + Send + Sync> Repos<S> {
             ),
         };
         let digest = blob.digest();
-        let (decision, art) = match self
+        let (decision, art, created) = match self
             .lifecycle
             .stage(p, repo, artifact, &blob, facts, Source::Upload)
             .await?
         {
+            Staged::New(d, a) => (d, *a, true),
+            // An earlier upload of these bytes stopped after staging (a
+            // crash, or a failed write): carry on from where it stopped.
+            Staged::Existing(d) if d.state == DecisionState::Staged => {
+                let art = self
+                    .store
+                    .artifact(d.artifact_id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                (d, art, false)
+            }
+            // The same archive was refused before: refuse it the same way.
+            Staged::Existing(d) if d.state == DecisionState::Rejected && checked.is_err() => {
+                return Err(checked
+                    .err()
+                    .map(types::TypeError::into_error)
+                    .unwrap_or_else(|| StoreError::Conflict.into()));
+            }
             Staged::Existing(d) => {
                 return Ok(Uploaded {
                     decision: d,
@@ -213,23 +263,55 @@ impl<S: Store + Send + Sync> Repos<S> {
                     created: false,
                 });
             }
-            Staged::New(d, a) => (d, a),
         };
-        match checked {
-            Ok(_) => {
-                let d = self.lifecycle.validated(p, repo, &decision, &art).await?;
+        let moved = match checked {
+            Ok(_) => self.lifecycle.validated(p, repo, &decision, &art).await,
+            Err(te) => {
+                let e = te.into_error();
+                return match self.lifecycle.invalid(p, repo, &decision, &e).await {
+                    Ok(_) => Err(e),
+                    // Another upload of the same bytes rejected it first.
+                    Err(m) if !created && m.code == RegistryCode::ConflictRevision => Err(e),
+                    Err(m) => Err(m),
+                };
+            }
+        };
+        match moved {
+            Ok(d) => Ok(Uploaded {
+                decision: d,
+                digest,
+                created,
+            }),
+            // Another upload of the same bytes moved the decision on first.
+            Err(e) if !created && e.code == RegistryCode::ConflictRevision => {
+                let d = self
+                    .store
+                    .decision(decision.id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
                 Ok(Uploaded {
                     decision: d,
                     digest,
-                    created: true,
+                    created,
                 })
             }
-            Err(te) => {
-                let e = te.into_error();
-                self.lifecycle.invalid(p, repo, &decision, &e).await?;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
+    }
+
+    /// The doc key of a matched index route, its `{package}` normalised
+    /// as downloads normalise it, so `simple/Foo/` and `simple/foo/` are
+    /// the same document. A name the type refuses has no document.
+    pub fn index_doc_key(&self, repo: &Repository, m: &types::Matched) -> Result<String> {
+        let mut m = m.clone();
+        if let Some(raw) = m.params.get("package").cloned() {
+            let t = self.repo_type(repo)?;
+            let package = t
+                .normalise_name(&raw)
+                .map_err(|_| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
+            m.params.insert("package".to_owned(), package);
+        }
+        Ok(m.doc_key().unwrap_or_default())
     }
 
     /// Serves a live index document by key: one indexed lookup, then the

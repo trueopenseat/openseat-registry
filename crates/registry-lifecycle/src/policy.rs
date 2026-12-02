@@ -59,3 +59,98 @@ impl Policy for RequiredClean {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_types::Digest;
+    use registry_types::id::VerdictId;
+
+    fn v(adapter: &str, verdict: &str, status: &str, at: i64) -> Verdict {
+        Verdict {
+            id: VerdictId::new(),
+            created_at: at,
+            digest: Digest::from_bytes([1; 32]),
+            adapter: adapter.into(),
+            adapter_version: "1".into(),
+            db_epoch: at.to_string(),
+            status: status.into(),
+            verdict: verdict.into(),
+            job_id: None,
+            envelope: serde_json::json!({}),
+        }
+    }
+
+    fn decide(required: &[&str], verdicts: &[Verdict]) -> Outcome {
+        let required: Vec<String> = required.iter().map(|s| (*s).to_owned()).collect();
+        RequiredClean.decide(&PolicyInput {
+            required: &required,
+            verdicts,
+        })
+    }
+
+    #[test]
+    fn every_required_adapter_must_be_clean() {
+        assert_eq!(decide(&["a"], &[]), Outcome::Pending);
+        assert_eq!(
+            decide(&["a"], &[v("a", "clean", "completed", 1)]),
+            Outcome::Allow
+        );
+        assert_eq!(
+            decide(&["a", "b"], &[v("a", "clean", "completed", 1)]),
+            Outcome::Pending
+        );
+        assert_eq!(
+            decide(
+                &["a", "b"],
+                &[
+                    v("a", "malicious", "completed", 1),
+                    v("b", "findings", "completed", 1)
+                ]
+            ),
+            Outcome::Deny {
+                adapters: vec!["a".into(), "b".into()]
+            }
+        );
+        // An adapter nobody requires does not count either way.
+        assert_eq!(
+            decide(
+                &["a"],
+                &[
+                    v("a", "clean", "completed", 1),
+                    v("x", "malicious", "completed", 2)
+                ]
+            ),
+            Outcome::Allow
+        );
+        // A failed or unsupported scan is no verdict.
+        assert_eq!(
+            decide(&["a"], &[v("a", "error", "failed", 1)]),
+            Outcome::Pending
+        );
+    }
+
+    #[test]
+    fn the_latest_completed_verdict_wins() {
+        let older_clean = v("a", "clean", "completed", 1);
+        let newer_bad = v("a", "findings", "completed", 2);
+        assert_eq!(
+            decide(&["a"], &[newer_bad.clone(), older_clean.clone()]),
+            Outcome::Deny {
+                adapters: vec!["a".into()]
+            }
+        );
+        let newest_clean = v("a", "clean", "completed", 3);
+        assert_eq!(
+            decide(&["a"], &[older_clean, newest_clean, newer_bad.clone()]),
+            Outcome::Allow
+        );
+        // A later failed run does not undo a completed verdict.
+        assert_eq!(
+            decide(&["a"], &[newer_bad, v("a", "error", "failed", 9)]),
+            Outcome::Deny {
+                adapters: vec!["a".into()]
+            }
+        );
+    }
+}

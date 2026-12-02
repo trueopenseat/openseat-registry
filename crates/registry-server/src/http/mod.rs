@@ -27,6 +27,22 @@ pub fn router(state: State) -> Router {
         .with_state(state)
 }
 
+/// The router of a process without the `serve` role: the health probes,
+/// and `404 request.not_found` for everything else (no API, no ecosystem
+/// routes).
+pub fn probes_router(state: State) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .fallback(|| async {
+            ApiError(Error::new(
+                RegistryCode::RequestNotFound,
+                "this process does not serve the registry (no serve role)",
+            ))
+        })
+        .with_state(state)
+}
+
 /// An error as the management API answers it.
 pub struct ApiError(pub Error);
 
@@ -56,6 +72,7 @@ impl IntoResponse for ApiError {
             tracing::warn!(code = %self.0.code, message = %self.0.message, "request failed");
         }
         let mut resp = (status, axum::Json(&self.0)).into_response();
+        retry_after(&mut resp, &self.0);
         if self.0.code == RegistryCode::AuthUnauthorized {
             resp.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -63,6 +80,17 @@ impl IntoResponse for ApiError {
             );
         }
         resp
+    }
+}
+
+/// Adds `Retry-After` (seconds) to a response whose error asks the caller
+/// to come back (error-codes.md: every `503` that can clear by itself).
+pub fn retry_after(resp: &mut Response, e: &Error) {
+    if e.code == RegistryCode::RequestBusy {
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from(registry_repo::UPLOAD_RETRY_AFTER_SECS),
+        );
     }
 }
 
@@ -87,8 +115,7 @@ pub async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principa
     let token = value
         .to_str()
         .ok()
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
+        .and_then(bearer_token)
         .ok_or_else(unauthorized)?;
     match state
         .store
@@ -98,6 +125,14 @@ pub async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principa
         Some(_) => Ok(Principal::bootstrap_admin()),
         None => Err(unauthorized()),
     }
+}
+
+/// The token of a `Bearer` credential; the scheme name is matched without
+/// regard to case (RFC 9110 §11.1).
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.trim_start().split_once(' ')?;
+    let token = rest.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// The caller, who must be the admin.
@@ -127,4 +162,30 @@ async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Res
         axum::Json(serde_json::json!({ "store": word(store), "blobs": word(blobs) })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bearer_token;
+
+    #[test]
+    fn the_bearer_scheme_is_matched_without_regard_to_case() {
+        for v in [
+            "Bearer osr_x",
+            "bearer osr_x",
+            "BEARER  osr_x ",
+            "beArEr osr_x",
+        ] {
+            assert_eq!(bearer_token(v), Some("osr_x"), "{v}");
+        }
+        for v in [
+            "Basic osr_x",
+            "Bearer",
+            "Bearer ",
+            "Bearerosr_x",
+            "Token osr_x",
+        ] {
+            assert_eq!(bearer_token(v), None, "{v}");
+        }
+    }
 }

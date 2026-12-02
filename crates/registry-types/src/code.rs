@@ -8,6 +8,7 @@ openseat_error::codes! {
         RequestNotFound => "request.not_found", Some(404), Caller;
         RequestTooLarge => "request.too_large", Some(413), Caller;
         RequestMethodNotAllowed => "request.method_not_allowed", Some(405), Caller;
+        RequestBusy => "request.busy", Some(503), Registry;
         ConflictRevision => "conflict.revision", Some(409), Caller;
         ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
         OrgInvalidName => "org.invalid_name", Some(400), Caller;
@@ -32,6 +33,7 @@ openseat_error::codes! {
         LifecycleInvalidTransition => "lifecycle.invalid_transition", Some(409), Caller;
         LifecycleScannerUnavailable => "lifecycle.scanner_unavailable", None, Registry;
         LifecyclePolicyDenied => "lifecycle.policy_denied", None, Publisher;
+        LifecycleAdminQuarantine => "lifecycle.admin_quarantine", None, Operator;
         ProxyFirstFetchPending => "proxy.first_fetch_pending", Some(503), Registry;
         ProxyUpstreamUnreachable => "proxy.upstream_unreachable", Some(502), Upstream;
         ProxyUpstreamDigestMismatch => "proxy.upstream_digest_mismatch", Some(502), Upstream;
@@ -65,7 +67,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(51));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(53));
     }
 
     #[test]
@@ -79,5 +81,8 @@ mod tests {
         assert_eq!(ConfigUnknownKey.fault(), Fault::Operator);
         assert_eq!(ProxyUpstreamUnreachable.fault(), Fault::Upstream);
         assert_eq!(AuthUnauthorized.http_status(), Some(401));
+        assert_eq!(RequestBusy.http_status(), Some(503));
+        assert_eq!(RequestBusy.fault(), Fault::Registry);
+        assert_eq!(LifecycleAdminQuarantine.http_status(), None);
     }
 }

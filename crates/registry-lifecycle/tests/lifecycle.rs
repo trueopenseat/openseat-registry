@@ -203,7 +203,7 @@ async fn off_diagram_transitions_are_refused_with_no_event() {
     let before = lc.store().last_seq().await.unwrap();
     // staged -> published
     let e = lc
-        .transition(&p, d.id, Transition::Allow, d.revision)
+        .transition(&p, d.id, Transition::Allow, d.revision, None)
         .await
         .unwrap_err();
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
@@ -216,13 +216,13 @@ async fn off_diagram_transitions_are_refused_with_no_event() {
     let before = lc.store().last_seq().await.unwrap();
     // published -> rejected
     let e = lc
-        .transition(&p, d.id, Transition::Deny, d.revision)
+        .transition(&p, d.id, Transition::Deny, d.revision, None)
         .await
         .unwrap_err();
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
     // An on-diagram edge that only the gate may take is refused too.
     let e = lc
-        .transition(&p, d.id, Transition::Validate, d.revision)
+        .transition(&p, d.id, Transition::Validate, d.revision, None)
         .await
         .unwrap_err();
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
@@ -247,12 +247,12 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
             .is_ok()
     );
     let e = lc
-        .transition(&p, d.id, Transition::Yank, d.revision - 1)
+        .transition(&p, d.id, Transition::Yank, d.revision - 1, None)
         .await
         .unwrap_err();
     assert_eq!(e.code, RegistryCode::ConflictRevision);
     let y = lc
-        .transition(&p, d.id, Transition::Yank, d.revision)
+        .transition(&p, d.id, Transition::Yank, d.revision, None)
         .await
         .unwrap();
     assert_eq!(y.state, DecisionState::Yanked);
@@ -265,24 +265,48 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
         "a yanked file still downloads, flagged"
     );
     let u = lc
-        .transition(&p, d.id, Transition::Unyank, y.revision)
+        .transition(&p, d.id, Transition::Unyank, y.revision, None)
         .await
         .unwrap();
     let q = lc
-        .transition(&p, d.id, Transition::Quarantine, u.revision)
+        .transition(
+            &p,
+            d.id,
+            Transition::Quarantine,
+            u.revision,
+            Some("reported by a user"),
+        )
         .await
         .unwrap();
     assert_eq!(q.state, DecisionState::Quarantined);
+    assert_eq!(q.reason.as_deref(), Some("lifecycle.admin_quarantine"));
+    // Membership is closed, yet the live gate names the quarantine (INV-5).
     let e = lc
         .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
         .await
         .err()
         .unwrap();
-    assert_eq!(
-        e.code,
-        RegistryCode::ArtifactNotFound,
-        "no open membership after quarantine"
-    );
+    assert_eq!(e.code, RegistryCode::ArtifactQuarantined);
+    assert_eq!(e.status(), 403);
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["digest"], a.digest.to_string());
+    assert_eq!(detail["reason"], "lifecycle.admin_quarantine");
+    // Another path of the package is still simply not found.
+    let e = lc
+        .resolve_download(&repo, "pkg", "9.9", "pkg-9.9.tar.gz", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, RegistryCode::ArtifactNotFound);
+    // The operator's note and the reason code are in the audit trail.
+    let quarantined = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.quarantined"))
+        .await
+        .unwrap();
+    let last = quarantined.last().unwrap();
+    assert_eq!(last.reason.as_deref(), Some("lifecycle.admin_quarantine"));
+    assert_eq!(last.payload["note"], "reported by a user");
     let rows = lc.store().memberships_of_decision(d.id).await.unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|m| m.removed_seq.is_some()));
@@ -319,4 +343,93 @@ async fn a_second_repository_reuses_the_verdict() {
         DecisionState::Published,
         "evaluated at once from the stored verdict"
     );
+}
+
+fn verdict(digest: registry_types::Digest, word: &str) -> NewVerdict {
+    NewVerdict {
+        verdict: word.into(),
+        ..clean(digest)
+    }
+}
+
+#[tokio::test]
+async fn a_findings_or_malicious_verdict_rejects_with_policy_denied() {
+    for (word, body) in [("findings", &b"bad-1"[..]), ("malicious", &b"bad-2"[..])] {
+        let (_dir, lc, blobs, repo) = setup().await;
+        let p = Principal::bootstrap_admin();
+        let (d, a) = staged(&lc, &blobs, &repo, "1.0", body).await;
+        lc.validated(&p, &repo, &d, &a).await.unwrap();
+        let out = lc
+            .record_verdict(None, verdict(a.digest, word))
+            .await
+            .unwrap();
+        assert_eq!(out[0].state, DecisionState::Rejected, "{word}");
+        assert_eq!(out[0].reason.as_deref(), Some("lifecycle.policy_denied"));
+        let e = lc
+            .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, RegistryCode::ArtifactNotFound, "never served");
+        let rejected = lc
+            .store()
+            .events_after(0, 100, None, Some("decision.rejected"))
+            .await
+            .unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(
+            rejected[0].reason.as_deref(),
+            Some("lifecycle.policy_denied")
+        );
+    }
+}
+
+fn lifecycle_without_scanners(lc: &Lifecycle<SqlStore>, blobs: &BlobStore) -> Lifecycle<SqlStore> {
+    Lifecycle::new(
+        lc.store().clone(),
+        blobs.clone(),
+        Arc::new(RequiredClean),
+        vec![],
+        Arc::new(SystemClock),
+    )
+}
+
+/// OQ-28 after a config change: a decision waiting for a scanner that is
+/// no longer required fails closed instead of waiting forever.
+#[tokio::test]
+async fn a_scan_no_required_adapter_covers_any_more_fails_closed() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"orphan-1").await;
+    lc.validated(&p, &repo, &d, &a).await.unwrap();
+    let (d2, a2) = staged(&lc, &blobs, &repo, "2.0", b"orphan-2").await;
+    lc.validated(&p, &repo, &d2, &a2).await.unwrap();
+
+    // Restarted without the scanner: a verdict that still arrives for the
+    // first digest quarantines it rather than skipping it.
+    let after = lifecycle_without_scanners(&lc, &blobs);
+    let out = after.record_verdict(None, clean(a.digest)).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].state, DecisionState::Quarantined);
+    assert_eq!(
+        out[0].reason.as_deref(),
+        Some("lifecycle.scanner_unavailable")
+    );
+    // The start-up sweep moves the one no verdict will ever reach.
+    assert_eq!(after.fail_closed_uncovered(&repo).await.unwrap(), 1);
+    let d2 = lc.store().decision(d2.id).await.unwrap().unwrap();
+    assert_eq!(d2.state, DecisionState::Quarantined);
+    assert_eq!(d2.reason.as_deref(), Some("lifecycle.scanner_unavailable"));
+    assert_eq!(after.fail_closed_uncovered(&repo).await.unwrap(), 0);
+    let events = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.quarantined"))
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.payload["note"].is_string()));
+    // A covered scanning decision is left alone by the sweep.
+    let (d3, a3) = staged(&lc, &blobs, &repo, "3.0", b"covered").await;
+    lc.validated(&p, &repo, &d3, &a3).await.unwrap();
+    assert_eq!(lc.fail_closed_uncovered(&repo).await.unwrap(), 0);
 }
