@@ -487,8 +487,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         {
             Some(f) => Some(f),
             None => {
-                // Never seen: read the package's upstream document once.
-                self.observed(repo, package).await?;
+                // Not seen (yet): read the package's upstream document
+                // now, whatever its age, since a new version may be there.
+                self.refresh_package(repo, package).await?;
                 self.store
                     .upstream_file(repo.id, package, version, filename)
                     .await?
