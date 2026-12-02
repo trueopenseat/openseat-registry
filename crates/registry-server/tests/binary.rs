@@ -473,3 +473,48 @@ async fn seed_runs_through_the_binary() {
     reg.stop().await;
     up.stop();
 }
+
+/// Spike 4.1 review: `check` loads `[extensions.repo_types]` as `serve`
+/// does, refuses what `serve` would refuse and lists the loaded types.
+#[test]
+fn check_loads_extension_types_like_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let data = data.to_str().unwrap();
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(
+        &bad,
+        "[server]\nlisten = \"127.0.0.1:0\"\n[extensions.repo_types.stubstar]\nscript = \"/nonexistent.star\"\n",
+    )
+    .unwrap();
+    let bad = bad.to_str().unwrap();
+    for cmd in ["check", "serve"] {
+        let (code, out, err) = run(&[cmd, "--config", bad, "--data", data], dir.path());
+        assert_eq!(code, 2, "{cmd}: {err}");
+        assert!(
+            err.contains("config.invalid") && err.contains("extensions.repo_types.stubstar.script"),
+            "{cmd}: {err}"
+        );
+        assert!(!out.contains("listening"), "{cmd}");
+    }
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/extension-kit/stub/stub.star")
+        .canonicalize()
+        .unwrap();
+    let good = dir.path().join("good.toml");
+    std::fs::write(
+        &good,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\n[extensions.repo_types.stubstar]\nscript = {:?}\n",
+            script.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = run(
+        &["check", "--config", good.to_str().unwrap(), "--data", data],
+        dir.path(),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("#   stubstar 30s"), "{out}");
+}
