@@ -39,7 +39,15 @@ async fn the_osv_adapter_passes_the_kit_as_a_process() {
     let s = subject("osv-binary", "osv", "metadata", false);
     let r = run(&mut h, &s, &root.path().join("kit"), &out_dir()).await;
     assert!(r.passed(), "{}", show(&r));
-    for name in ["envelope", "fencing", "idempotency", "timeout", "unsupported", "outage", "egress"] {
+    for name in [
+        "envelope",
+        "fencing",
+        "idempotency",
+        "timeout",
+        "unsupported",
+        "outage",
+        "egress",
+    ] {
         assert_eq!(r.scenarios[name].result, "pass", "{name}: {}", show(&r));
     }
     assert_eq!(r.version, registry_adapter_osv::VERSION);
@@ -55,7 +63,15 @@ async fn the_osv_adapter_passes_the_kit_embedded() {
     s.embedded_tables = osv_settings("osv", &db);
     let r = run(&mut h, &s, &root.path().join("kit"), &out_dir()).await;
     assert!(r.passed(), "{}", show(&r));
-    for name in ["envelope", "fencing", "idempotency", "timeout", "unsupported", "outage", "egress"] {
+    for name in [
+        "envelope",
+        "fencing",
+        "idempotency",
+        "timeout",
+        "unsupported",
+        "outage",
+        "egress",
+    ] {
         assert_eq!(r.scenarios[name].result, "pass", "{name}: {}", show(&r));
     }
 }

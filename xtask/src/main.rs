@@ -138,6 +138,8 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[(
         "registry-server",
         "registry-testkit",
         "registry-adapter-kit",
+        "registry-store",
+        "registry-blob",
     ],
 )];
 

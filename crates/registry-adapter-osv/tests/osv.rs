@@ -52,7 +52,12 @@ fn normalised(env: &Value) -> Value {
 async fn two_uploads(c: &Client, data: &Path, store: &registry_store::SqlStore) -> (Value, Value) {
     c.hosted("hosted", "stub", false).await;
     let (good, _) = c
-        .upload("hosted", "kit-clean", "1.0", fixtures::stub_archive("kit-clean", "1.0", "clean"))
+        .upload(
+            "hosted",
+            "kit-clean",
+            "1.0",
+            fixtures::stub_archive("kit-clean", "1.0", "clean"),
+        )
         .await;
     let (bad, bad_digest) = c
         .upload(
@@ -71,7 +76,10 @@ async fn two_uploads(c: &Client, data: &Path, store: &registry_store::SqlStore) 
         .into_iter()
         .filter(|e| e["payload"]["decision_id"] == bad["id"])
         .collect();
-    assert!(published.is_empty(), "the malicious file was never published");
+    assert!(
+        published.is_empty(),
+        "the malicious file was never published"
+    );
     let r = c
         .get_anonymous(&format!(
             "/kit/hosted/files/{0}/1.0/{0}-1.0.tar.gz",
@@ -82,7 +90,10 @@ async fn two_uploads(c: &Client, data: &Path, store: &registry_store::SqlStore) 
     assert_eq!(r.body["code"], "artifact.quarantined");
     // The quarantine names the malware finding (events.yaml E03).
     let q = c.events("decision.quarantined").await;
-    let q = q.iter().find(|e| e["payload"]["decision_id"] == bad["id"]).unwrap();
+    let q = q
+        .iter()
+        .find(|e| e["payload"]["decision_id"] == bad["id"])
+        .unwrap();
     assert_eq!(q["payload"]["detail"]["findings"][0]["id"], "MAL-2026-0001");
     assert_eq!(bad["artifact"]["digest"], bad_digest.as_str());
 
@@ -114,7 +125,12 @@ async fn two_uploads(c: &Client, data: &Path, store: &registry_store::SqlStore) 
         .await
         .unwrap()
         .iter()
-        .map(|v| format!("{}|{}|{}|{}", v.digest, v.adapter, v.adapter_version, v.db_epoch))
+        .map(|v| {
+            format!(
+                "{}|{}|{}|{}",
+                v.digest, v.adapter, v.adapter_version, v.db_epoch
+            )
+        })
         .collect();
     assert_eq!(unique.len(), 1, "one verdict row per key");
     (out.remove(0), out.remove(0))
@@ -191,12 +207,18 @@ async fn feeds_refresh_from_configured_urls() {
         .unwrap()
     };
     let tgz = fixtures::tar_gz(&[
-        ("malicious-packages-main/osv/malicious/x/MAL-2026-0100.json", &entry("MAL-2026-0100", "feed-evil")),
+        (
+            "malicious-packages-main/osv/malicious/x/MAL-2026-0100.json",
+            &entry("MAL-2026-0100", "feed-evil"),
+        ),
         ("malicious-packages-main/README.md", b"x"),
     ]);
     let base = serve(vec![
         ("/main.tar.gz", tgz),
-        ("/GHSA-feed.json", entry("GHSA-feed-0001", "feed-vulnerable")),
+        (
+            "/GHSA-feed.json",
+            entry("GHSA-feed-0001", "feed-vulnerable"),
+        ),
     ])
     .await;
     let root = tempfile::tempdir().unwrap();
@@ -222,16 +244,29 @@ async fn feeds_refresh_from_configured_urls() {
     assert!(fetched, "the feeds were fetched");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (evil, _) = c
-        .upload("hosted", "feed-evil", "1.0", fixtures::stub_archive("feed-evil", "1.0", "clean"))
+        .upload(
+            "hosted",
+            "feed-evil",
+            "1.0",
+            fixtures::stub_archive("feed-evil", "1.0", "clean"),
+        )
         .await;
     let (vuln, _) = c
-        .upload("hosted", "feed-vulnerable", "2.0", fixtures::stub_archive("feed-vulnerable", "2.0", "clean"))
+        .upload(
+            "hosted",
+            "feed-vulnerable",
+            "2.0",
+            fixtures::stub_archive("feed-vulnerable", "2.0", "clean"),
+        )
         .await;
     let evil = c.wait_state(&evil, "quarantined", WAIT).await.unwrap();
     assert_eq!(evil["reason"], "policy.malicious");
     // A plain vulnerability is a finding: the built-in policy rejects it
     // (declarative policies and `flagged` are story 3.2).
     let vuln = c.wait_state(&vuln, "rejected", WAIT).await.unwrap();
-    assert_eq!(envelope(&vuln, "osv")["envelope"]["findings"][0]["id"], "GHSA-feed-0001");
+    assert_eq!(
+        envelope(&vuln, "osv")["envelope"]["findings"][0]["id"],
+        "GHSA-feed-0001"
+    );
     running.shutdown().await;
 }

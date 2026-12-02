@@ -141,7 +141,13 @@ impl Client {
     }
 
     /// Uploads a stub-route archive; returns `(decision id, digest)`.
-    pub async fn upload(&self, repo: &str, name: &str, version: &str, bytes: Vec<u8>) -> (String, String) {
+    pub async fn upload(
+        &self,
+        repo: &str,
+        name: &str,
+        version: &str,
+        bytes: Vec<u8>,
+    ) -> (String, String) {
         let r = self
             .send(
                 self.http
@@ -153,9 +159,17 @@ impl Client {
                     .body(bytes),
             )
             .await;
-        assert_eq!(r.status, StatusCode::CREATED, "uploading {name}: {}", r.body);
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "uploading {name}: {}",
+            r.body
+        );
         (
-            r.body["decision_id"].as_str().unwrap_or_default().to_owned(),
+            r.body["decision_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             r.body["digest"].as_str().unwrap_or_default().to_owned(),
         )
     }
@@ -250,7 +264,9 @@ impl Client {
     /// Events of `event_type` after `after`.
     pub async fn events(&self, event_type: &str) -> Vec<Value> {
         let r = self
-            .get(&format!("/api/v1/events?after=0&limit=1000&type={event_type}"))
+            .get(&format!(
+                "/api/v1/events?after=0&limit=1000&type={event_type}"
+            ))
             .await;
         r.body["items"].as_array().cloned().unwrap_or_default()
     }

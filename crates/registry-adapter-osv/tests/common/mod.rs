@@ -127,11 +127,9 @@ impl Harness for InProcess {
                     &ep.base, &token, db_dir, &self.work,
                 ))),
                 Mode::StubExternal { name } => {
-                    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
-                        &ep.base, &token,
-                    ));
-                    let adapter =
-                        registry_testkit::StubAdapter::new(client, name, "1", "kit-stub");
+                    let client =
+                        Arc::new(registry_worker_kit::HttpLeaseClient::new(&ep.base, &token));
+                    let adapter = registry_testkit::StubAdapter::new(client, name, "1", "kit-stub");
                     let (tx, rx) = watch::channel(false);
                     Some(Running_::Task(tx, tokio::spawn(adapter.run(rx))))
                 }

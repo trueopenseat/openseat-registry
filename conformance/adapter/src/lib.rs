@@ -215,7 +215,12 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
 
     // envelope
     let (clean_id, clean_digest) = c
-        .upload("kit-pub", "kit-clean", "1.0", fixtures::stub_archive("kit-clean", "1.0", "clean"))
+        .upload(
+            "kit-pub",
+            "kit-clean",
+            "1.0",
+            fixtures::stub_archive("kit-clean", "1.0", "clean"),
+        )
         .await;
     let (evil_id, _) = c
         .upload(
@@ -254,9 +259,15 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
                     problems.push(format!("{what}: scanner.name is not {}", subject.name));
                 }
                 if v["verdict"] != want {
-                    problems.push(format!("{what}: verdict {} (expected {want})", v["verdict"]));
+                    problems.push(format!(
+                        "{what}: verdict {} (expected {want})",
+                        v["verdict"]
+                    ));
                 }
-                version = env["scanner"]["version"].as_str().unwrap_or_default().to_owned();
+                version = env["scanner"]["version"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
             }
             if ed["state"] == "published" {
                 problems.push("the malicious fixture was published".to_owned());
@@ -295,7 +306,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             if r.status.is_success() && r.body["status"] == "already_done" && n == 1 {
                 pass("the repeated result answered already_done; one verdict row")
             } else {
-                fail(format!("repeat answered {} {}; {n} verdict rows", r.status, r.body))
+                fail(format!(
+                    "repeat answered {} {}; {n} verdict rows",
+                    r.status, r.body
+                ))
             }
         }
     };
@@ -310,7 +324,12 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     };
     let c = Client::new(&ep.base, &ep.admin_token);
     let (late_id, late_digest) = c
-        .upload("kit-pub", "kit-late", "1.0", fixtures::stub_archive("kit-late", "1.0", "clean"))
+        .upload(
+            "kit-pub",
+            "kit-late",
+            "1.0",
+            fixtures::stub_archive("kit-late", "1.0", "clean"),
+        )
         .await;
     let first = c.lease(&subject.name, "5s").await;
     tokio::time::sleep(Duration::from_millis(1600)).await;
@@ -324,20 +343,21 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
                             "outcome": "failed", "error": { "code": "kit.stale", "message": "stale" } }),
                 )
                 .await;
-            let fencing = if stale.status.as_u16() == 409 && stale.body["code"] == "jobs.lease_lost" {
+            let fencing = if stale.status.as_u16() == 409 && stale.body["code"] == "jobs.lease_lost"
+            {
                 pass(format!(
                     "fencing {} refused after the job was leased again with {}",
                     a["fencing"], b["fencing"]
                 ))
             } else {
-                fail(format!("a stale result answered {} {}", stale.status, stale.body))
+                fail(format!(
+                    "a stale result answered {} {}",
+                    stale.status, stale.body
+                ))
             };
             (fencing, Some(b.clone()))
         }
-        _ => (
-            fail("the kit could not lease the job twice"),
-            None,
-        ),
+        _ => (fail("the kit could not lease the job twice"), None),
     };
     scenarios.insert("fencing", fencing);
     // The second lease also runs out unanswered; the restarted adapter
@@ -350,7 +370,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     };
     let c = Client::new(&ep.base, &ep.admin_token);
     h.start_adapter(ep.clone(), token.clone()).await;
-    let timeout = match (timeout_held, c.wait_state(&late_id, "published", WAIT).await) {
+    let timeout = match (
+        timeout_held,
+        c.wait_state(&late_id, "published", WAIT).await,
+    ) {
         (Some(held), Ok(d)) => {
             let late = c
                 .post_result(
@@ -360,7 +383,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
                 )
                 .await;
             let jobs = c.scans_of(&late_digest, &subject.name).await;
-            let attempts = jobs.first().map(|j| j["attempts"].clone()).unwrap_or_default();
+            let attempts = jobs
+                .first()
+                .map(|j| j["attempts"].clone())
+                .unwrap_or_default();
             let n = verdicts_by(&d, &subject.name).len();
             let late_refused = late.status.as_u16() == 409 || late.body["status"] == "already_done";
             if late_refused && n == 1 && attempts.as_i64().is_some_and(|a| a >= 3) {
@@ -382,7 +408,12 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
 
     // unsupported
     let (x_id, x_digest) = c
-        .upload("kit-x", "kit-x", "1.0", fixtures::stub_archive("kit-x", "1.0", "clean"))
+        .upload(
+            "kit-x",
+            "kit-x",
+            "1.0",
+            fixtures::stub_archive("kit-x", "1.0", "clean"),
+        )
         .await;
     let unsupported = match c.wait_state(&x_id, "quarantined", WAIT).await {
         Ok(d) => {
@@ -404,22 +435,38 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
                 ))
             }
         }
-        Err(d) => fail(format!("the uncovered file ended {} ({})", d["state"], d["reason"])),
+        Err(d) => fail(format!(
+            "the uncovered file ended {} ({})",
+            d["state"], d["reason"]
+        )),
     };
     scenarios.insert("unsupported", unsupported);
 
     // egress
     let (p_id, p_digest) = c
-        .upload("kit-priv", "kit-private", "1.0", fixtures::stub_archive("kit-private", "1.0", "clean"))
+        .upload(
+            "kit-priv",
+            "kit-private",
+            "1.0",
+            fixtures::stub_archive("kit-private", "1.0", "clean"),
+        )
         .await;
     let egress = if subject.egress == "content" {
         let held = c.wait_state(&p_id, "quarantined", WAIT).await;
         let leased = c.scans_of(&p_digest, &subject.name).await;
         let opt = c
-            .set_config("kit-priv", json!({ "scanning": { "content_opt_in": [subject.name] } }))
+            .set_config(
+                "kit-priv",
+                json!({ "scanning": { "content_opt_in": [subject.name] } }),
+            )
             .await;
         let (after_id, _) = c
-            .upload("kit-priv", "kit-private", "2.0", fixtures::stub_archive("kit-private", "2.0", "clean"))
+            .upload(
+                "kit-priv",
+                "kit-private",
+                "2.0",
+                fixtures::stub_archive("kit-private", "2.0", "clean"),
+            )
             .await;
         let after = c.wait_state(&after_id, "published", WAIT).await;
         match (held, after) {
@@ -458,7 +505,12 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     };
     let c = Client::new(&ep.base, &ep.admin_token);
     let (down_id, _) = c
-        .upload("kit-pub", "kit-down", "1.0", fixtures::stub_archive("kit-down", "1.0", "clean"))
+        .upload(
+            "kit-pub",
+            "kit-down",
+            "1.0",
+            fixtures::stub_archive("kit-down", "1.0", "clean"),
+        )
         .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let while_down = c.decision(&down_id).await["state"].clone();
@@ -484,22 +536,31 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let after_restart = c.decision(&down_id).await;
     let outage = match dead {
-        Ok(d) if while_down == "scanning"
-            && d["reason"] == "lifecycle.scanner_unavailable"
-            && after_restart["state"] == "quarantined" =>
+        Ok(d)
+            if while_down == "scanning"
+                && d["reason"] == "lifecycle.scanner_unavailable"
+                && after_restart["state"] == "quarantined" =>
         {
-            pass("not published while down; quarantined scanner_unavailable once its scan died; nothing published after the restart")
+            pass(
+                "not published while down; quarantined scanner_unavailable once its scan died; nothing published after the restart",
+            )
         }
         Ok(d) => fail(format!(
             "while down {while_down}; then {} ({}); after restart {}",
             d["state"], d["reason"], after_restart["state"]
         )),
-        Err(d) => fail(format!("while down {while_down}; the dead scan left {}", d["state"])),
+        Err(d) => fail(format!(
+            "while down {while_down}; the dead scan left {}",
+            d["state"]
+        )),
     };
     scenarios.insert("outage", outage);
 
     for (name, why) in [
-        ("heartbeat", "lease renewal is exercised by the outage and timeout scenarios only; a long-scan fixture comes with story 3.3"),
+        (
+            "heartbeat",
+            "lease renewal is exercised by the outage and timeout scenarios only; a long-scan fixture comes with story 3.3",
+        ),
         ("epoch", "epoch announcements and rescans are story 3.3"),
         ("blob_url", "expired-URL handling is story 3.3"),
     ] {
@@ -541,7 +602,10 @@ mod tests {
         assert_eq!(validate_envelope(&good), Ok(()));
         let mut bad = good.clone();
         bad["verdict"] = json!("malicious");
-        assert!(validate_envelope(&bad).is_err(), "malicious needs a malware finding");
+        assert!(
+            validate_envelope(&bad).is_err(),
+            "malicious needs a malware finding"
+        );
         let mut bad = good;
         bad.as_object_mut().unwrap().remove("scanner");
         assert!(validate_envelope(&bad).is_err());

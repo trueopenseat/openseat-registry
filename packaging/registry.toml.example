@@ -38,3 +38,30 @@ roles = ["serve", "scheduler"]
 # # uploads (AbortIncompleteMultipartUpload, DaysAfterInitiation = 1):
 # # the staging sweep removes completed staging objects only
 # # (packaging/README.md, "S3 bucket").
+
+# --- Scanner adapters (E03; scanner-adapter.yaml) ---------------------------
+# A required adapter gates every file of the media types it covers; an
+# advisory one is recorded and never gates. egress declares what an
+# adapter may send off-host: none, metadata (package identity only) or
+# content (bytes, to egress_hosts; private repositories only with
+# scanning.content_opt_in). Changes are audited (scanner.* events) at
+# the start that sees them.
+#
+# The OSV and malicious-packages adapter, embedded (one process, AD-23).
+# It reads a local copy of the data and refreshes it from the feed URLs
+# you list; with no feeds nothing is fetched. Run it as its own process
+# instead with `openseat-registry-adapter-osv --registry <url>
+# --token-file <worker token> --db-dir <dir> --feed <url> ...` and
+# `embedded = false` here.
+# [scanners.osv]
+# required = true
+# media_types = ["application/vnd.openseat.pypi.wheel"]
+# egress = "metadata"
+# embedded = true
+# [scanners.osv.settings]
+# db_dir = "/var/lib/openseat-registry/scanners/osv"
+# feeds = [
+#   "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip",
+#   "https://github.com/ossf/malicious-packages/archive/refs/heads/main.tar.gz",
+# ]
+# refresh = "6h"
