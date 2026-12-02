@@ -52,7 +52,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo xtask check-deps
 cargo test --workspace --all-features
-# Postgres too: a database the tests may create schemas in
+# Postgres too: a database the tests may create schemas in. Only the store
+# conformance suite and the end-to-end suite run on Postgres; the other
+# suites run on SQLite only.
 REGISTRY_TEST_POSTGRES_URL=postgres://user:pass@localhost/registry_test \
   cargo test --workspace --all-features
 ```

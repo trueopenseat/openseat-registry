@@ -2,7 +2,7 @@
 //! has no egress: its verdict comes from the artifact's facts
 //! (`STUB.toml` `verdict`, `scan_delay_ms`), so tests steer it.
 
-use registry_worker_kit::{JobOutcome, JobResult, LeaseClient, LeaseRequest};
+use registry_worker_kit::{JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +22,36 @@ impl StubAdapter {
             name: name.to_owned(),
             version: version.to_owned(),
             worker: worker.to_owned(),
+        }
+    }
+
+    /// Waits out a scan of `delay`, heartbeating at a third of the lease
+    /// so a long scan keeps its job. False when `stop` turned true or the
+    /// lease was lost (the job is then someone else's).
+    async fn scan_for(
+        &self,
+        job: &LeasedJob,
+        delay: Duration,
+        stop: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let ttl = u64::try_from(job.lease_ttl_ms).unwrap_or(60_000).max(3);
+        let every = Duration::from_millis(ttl / 3);
+        let done = tokio::time::sleep(delay);
+        tokio::pin!(done);
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            tokio::select! {
+                _ = &mut done => return true,
+                _ = stop.changed() => return false,
+                _ = beat.tick() => {
+                    match self.client.heartbeat(&job.id, job.fencing).await {
+                        Ok(h) if h.cancel => return false,
+                        Ok(_) => {}
+                        Err(e) if e.code == registry_types::RegistryCode::JobsLeaseLost => return false,
+                        Err(e) => tracing::warn!(job = %job.id, error = %e, "stub adapter heartbeat failed"),
+                    }
+                }
+            }
         }
     }
 
@@ -51,8 +81,13 @@ impl StubAdapter {
                 let extra = &job.payload["facts"]["extra"];
                 let verdict = extra["verdict"].as_str().unwrap_or("clean").to_owned();
                 let delay = extra["scan_delay_ms"].as_u64().unwrap_or(0);
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                if delay > 0
+                    && !self
+                        .scan_for(&job, Duration::from_millis(delay), &mut stop)
+                        .await
+                {
+                    // Stopping, or the lease is gone: post nothing.
+                    continue;
                 }
                 let result = JobResult {
                     fencing: job.fencing,
@@ -70,5 +105,79 @@ impl StubAdapter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_types::Result;
+    use registry_worker_kit::{BoxFuture, Heartbeat, ResultStatus};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Hands out one slow job once; counts heartbeats and results.
+    #[derive(Default)]
+    struct OneSlowJob {
+        given: Mutex<bool>,
+        beats: AtomicUsize,
+        results: AtomicUsize,
+    }
+
+    impl LeaseClient for OneSlowJob {
+        fn lease(&self, _req: LeaseRequest) -> BoxFuture<'_, Result<Vec<LeasedJob>>> {
+            Box::pin(async move {
+                let first = !std::mem::replace(&mut *self.given.lock().unwrap(), true);
+                if !first {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return Ok(vec![]);
+                }
+                Ok(vec![LeasedJob {
+                    id: "j1".into(),
+                    kind: "scan".into(),
+                    fencing: 1,
+                    attempt: 1,
+                    lease_expires_at: String::new(),
+                    lease_ttl_ms: 150,
+                    timeout_ms: 60_000,
+                    idempotency_key: "scan:x".into(),
+                    payload: json!({ "facts": { "extra": { "scan_delay_ms": 60_000 } } }),
+                }])
+            })
+        }
+
+        fn heartbeat(&self, _job: &str, _fencing: i64) -> BoxFuture<'_, Result<Heartbeat>> {
+            self.beats.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(Heartbeat {
+                    lease_expires_at: String::new(),
+                    cancel: false,
+                })
+            })
+        }
+
+        fn result(&self, _job: &str, _r: JobResult) -> BoxFuture<'_, Result<ResultStatus>> {
+            self.results.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(ResultStatus::Recorded) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_scan_heartbeats_and_stops_when_told() {
+        let client = Arc::new(OneSlowJob::default());
+        let adapter = StubAdapter::new(client.clone(), "stub", "1", "w");
+        let (stop, rx) = watch::channel(false);
+        let run = tokio::spawn(adapter.run(rx));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = stop.send(true);
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("the adapter stops during a scan")
+            .unwrap();
+        assert!(
+            client.beats.load(Ordering::SeqCst) >= 2,
+            "the lease was renewed while scanning"
+        );
+        assert_eq!(client.results.load(Ordering::SeqCst), 0, "no result posted");
     }
 }

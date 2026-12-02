@@ -231,15 +231,24 @@ fn source_violations(rel: &str, text: &str) -> Vec<String> {
             "{rel} names `BlobStore`; HTTP handlers read bytes only through the lifecycle or the index service"
         ));
     }
-    let makes_grant = ["ReadGrant::membership(", "ReadGrant::index_doc("]
-        .iter()
-        .any(|c| text.contains(c));
-    if makes_grant && !GRANT_MAKERS.iter().any(|p| rel.starts_with(p)) {
+    // Any mention of the type outside the crates that may make grants is
+    // refused, so an import alias (`ReadGrant as G`) cannot hide one.
+    if names_ident(text, "ReadGrant") && !GRANT_MAKERS.iter().any(|p| rel.starts_with(p)) {
         problems.push(format!(
-            "{rel} constructs a `ReadGrant`; only registry-blob, registry-lifecycle and registry-repo may"
+            "{rel} names `ReadGrant`; only registry-blob, registry-lifecycle and registry-repo may make or hold grants"
         ));
     }
     problems
+}
+
+/// Whether `text` holds `ident` as a whole identifier.
+fn names_ident(text: &str, ident: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(ident).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + ident.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -339,11 +348,30 @@ mod tests {
 
     #[test]
     fn grants_are_made_only_where_membership_is_resolved() {
-        let text = "let g = ReadGrant::membership(d, s);";
+        let text = "let g = ReadGrant::membership(d);";
         assert!(source_violations("crates/registry-lifecycle/src/lib.rs", text).is_empty());
         assert_eq!(
             source_violations("crates/registry-server/src/x.rs", text).len(),
             1
+        );
+    }
+
+    #[test]
+    fn an_import_alias_does_not_hide_a_grant() {
+        for text in [
+            "use registry_blob::ReadGrant as G;\nlet g = G::membership(d);",
+            "use registry_blob::{BlobBody, ReadGrant};",
+            "fn f(g: &registry_blob::ReadGrant) {}",
+        ] {
+            assert_eq!(
+                source_violations("crates/registry-server/src/x.rs", text).len(),
+                1,
+                "{text}"
+            );
+        }
+        assert!(
+            source_violations("crates/registry-server/src/x.rs", "struct MyReadGrants;").is_empty(),
+            "only the identifier itself counts"
         );
     }
 }

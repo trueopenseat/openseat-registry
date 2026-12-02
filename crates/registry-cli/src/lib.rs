@@ -153,6 +153,28 @@ impl Client {
     }
 }
 
+/// Follows `next_cursor` until the last page; returns every item as one
+/// page (`{"items": [...], "next_cursor": null}`).
+pub fn list_all(client: &Client, path: &str) -> Result<Value> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let url = match &cursor {
+            Some(c) => format!("{path}?limit=100&cursor={c}"),
+            None => format!("{path}?limit=100"),
+        };
+        let page = client.get(&url)?;
+        if let Some(a) = page["items"].as_array() {
+            items.extend(a.iter().cloned());
+        }
+        match page["next_cursor"].as_str() {
+            Some(c) if !c.is_empty() && cursor.as_deref() != Some(c) => cursor = Some(c.to_owned()),
+            _ => break,
+        }
+    }
+    Ok(json!({ "items": items, "next_cursor": null }))
+}
+
 /// Runs an `org` subcommand; returns what to print.
 pub fn run_org(client: &Client, cmd: &OrgCommand) -> Result<Value> {
     match cmd {
@@ -163,7 +185,7 @@ pub fn run_org(client: &Client, cmd: &OrgCommand) -> Result<Value> {
             }
             client.post("/orgs", &body)
         }
-        OrgCommand::List => client.get("/orgs"),
+        OrgCommand::List => list_all(client, "/orgs"),
     }
 }
 
@@ -180,6 +202,6 @@ pub fn run_repo(client: &Client, cmd: &RepoCommand) -> Result<Value> {
             &format!("/orgs/{org}/repos"),
             &json!({ "name": name, "kind": kind, "repo_type": repo_type, "visibility": visibility }),
         ),
-        RepoCommand::List { org } => client.get(&format!("/orgs/{org}/repos")),
+        RepoCommand::List { org } => list_all(client, &format!("/orgs/{org}/repos")),
     }
 }

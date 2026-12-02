@@ -59,9 +59,11 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features --locked
 
-  # The same suites with the store on Postgres (story 1.1 crit 9; spine
-  # Stack range 16–18). Without REGISTRY_TEST_POSTGRES_URL these runs are
-  # skipped, so this job is what proves Postgres.
+  # The suites that can run on Postgres (story 1.1 crit 9; spine Stack
+  # range 16–18): the store conformance suite and the end-to-end suite.
+  # They are the only ones that read REGISTRY_TEST_POSTGRES_URL (the
+  # lifecycle, binary and metrics tests run on SQLite only); without it
+  # their Postgres runs are skipped, so this job is what proves Postgres.
   test-postgres:
     runs-on: ubuntu-24.04
     strategy:

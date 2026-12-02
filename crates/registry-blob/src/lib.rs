@@ -202,11 +202,18 @@ impl BlobStore {
             }
             hasher.update(&chunk);
             if let Err(e) = writer.wait_for_capacity(4).await {
+                let _ = writer.abort().await;
+                self.remove_staging(&key).await;
                 return Err(store_error(e));
             }
             writer.put(chunk);
         }
-        writer.finish().await.map_err(store_error)?;
+        if let Err(e) = writer.finish().await {
+            // The store may have finished the object, or left a partial
+            // one behind, before it failed: remove whatever is there.
+            self.remove_staging(&key).await;
+            return Err(store_error(e));
+        }
         let out: [u8; 32] = hasher.finalize().into();
         Ok(Staged {
             key,
@@ -239,11 +246,9 @@ impl BlobStore {
             Err(object_store::Error::NotFound { .. }) => false,
             Err(e) => return Err(store_error(e)),
         };
-        if !exists {
-            self.inner
-                .copy(&staged.key, &target)
-                .await
-                .map_err(store_error)?;
+        if !exists && let Err(e) = self.inner.copy(&staged.key, &target).await {
+            self.discard(staged).await;
+            return Err(store_error(e));
         }
         let promoted = PromotedBlob {
             digest: staged.digest,
@@ -255,7 +260,25 @@ impl BlobStore {
 
     /// Removes a staged blob.
     pub async fn discard(&self, staged: Staged) {
-        let _ = self.inner.delete(&staged.key).await;
+        self.remove_staging(&staged.key).await;
+    }
+
+    /// Removes a staging object and, in a local store, the part files an
+    /// unfinished multipart upload of it left (`<key>#<n>`).
+    async fn remove_staging(&self, key: &ObjPath) {
+        let _ = self.inner.delete(key).await;
+        let (Some(root), Some(name)) = (&self.root, key.filename()) else {
+            return;
+        };
+        let dir = root.join("staging");
+        let prefix = format!("{name}#");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
 
     /// Stores an index document (same layout as any blob).
@@ -485,5 +508,173 @@ mod tests {
         let gone = BlobStore::local(&dir.path().join("x")).unwrap();
         std::fs::remove_dir_all(dir.path()).unwrap();
         assert!(gone.probe().await.is_err());
+    }
+
+    /// An object store that fails where told to, over memory.
+    #[derive(Debug)]
+    struct Failing {
+        inner: object_store::memory::InMemory,
+        fail_copy: bool,
+        fail_complete: bool,
+    }
+
+    impl std::fmt::Display for Failing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Failing")
+        }
+    }
+
+    fn boom() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "Failing",
+            source: "injected failure".into(),
+        }
+    }
+
+    /// Completes the upload, then reports a failure (a lost response).
+    #[derive(Debug)]
+    struct LostCompletion(Box<dyn object_store::MultipartUpload>);
+
+    #[async_trait::async_trait]
+    impl object_store::MultipartUpload for LostCompletion {
+        fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
+            self.0.put_part(data)
+        }
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.0.complete().await?;
+            Err(boom())
+        }
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.0.abort().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Failing {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            let up = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(if self.fail_complete {
+                Box::new(LostCompletion(up))
+            } else {
+                up
+            })
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjPath,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            if self.fail_copy {
+                return Err(boom());
+            }
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    async fn every_key(s: &Arc<Failing>) -> Vec<String> {
+        let mut keys: Vec<String> = s
+            .list(None)
+            .map(|m| m.unwrap().location.to_string())
+            .collect()
+            .await;
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn a_failed_promotion_leaves_no_staging_object() {
+        let inner = Arc::new(Failing {
+            inner: object_store::memory::InMemory::new(),
+            fail_copy: true,
+            fail_complete: false,
+        });
+        let s = BlobStore::with_store(inner.clone());
+        let st = s
+            .stage(bytes_stream(Bytes::from_static(b"abc")), 10)
+            .await
+            .unwrap();
+        assert_eq!(every_key(&inner).await.len(), 1, "staged");
+        let e = s.promote(st, None).await.unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable);
+        assert_eq!(every_key(&inner).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_failed_completion_leaves_no_staging_object() {
+        let inner = Arc::new(Failing {
+            inner: object_store::memory::InMemory::new(),
+            fail_copy: false,
+            fail_complete: true,
+        });
+        let s = BlobStore::with_store(inner.clone());
+        let e = s
+            .stage(bytes_stream(Bytes::from_static(b"abc")), 10)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable);
+        assert_eq!(every_key(&inner).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn discard_removes_left_over_parts_in_a_local_store() {
+        let (dir, s) = store();
+        let st = s
+            .stage(bytes_stream(Bytes::from_static(b"abc")), 10)
+            .await
+            .unwrap();
+        let name = st.key.filename().unwrap().to_owned();
+        std::fs::write(dir.path().join("staging").join(format!("{name}#3")), b"ab").unwrap();
+        s.discard(st).await;
+        assert!(
+            files_under(dir.path()).is_empty(),
+            "{:?}",
+            files_under(dir.path())
+        );
     }
 }
