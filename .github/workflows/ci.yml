@@ -311,8 +311,11 @@ jobs:
           done
       - name: OCI image (user 65532)
         run: |
-          docker load -i dist/openseat-registry-*-oci.tar
           version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          # The release image is an OCI archive (build-release.sh, `type=oci`);
+          # `docker load` reads only Docker archives, so copy it with skopeo.
+          command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          skopeo copy "oci-archive:$(ls dist/openseat-registry-*-oci.tar)" "docker-daemon:openseat-registry:$version"
           test "$(docker image inspect -f '{{.Config.User}}' "openseat-registry:$version")" = "65532:65532"
           docker run -d --name reg -p 127.0.0.1:28470:8470 "openseat-registry:$version"
           for i in $(seq 1 50); do curl -fsS http://127.0.0.1:28470/readyz && break; sleep 0.2; done
