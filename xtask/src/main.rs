@@ -97,7 +97,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
 ];
 
 /// External crates only the listed workspace crates may depend on: the
-/// pinned `starlark` sits behind one facade (AD-11, AD-24; spike 4.1).
+/// pinned `starlark` sits behind one facade (AD-11, AD-24; spike 4.1). An
+/// entry also covers its family, `<name>_*` (`starlark_syntax`,
+/// `starlark_map`, …).
 const EXTERNAL_ONLY: &[(&str, &[&str])] = &[("starlark", &["openseat-starlark-host"])];
 
 /// Crates that may depend on a workspace crate only optionally (behind a
@@ -204,7 +206,14 @@ fn violations(deps: &BTreeMap<String, BTreeSet<Dep>>) -> Vec<String> {
         };
         for dep in on {
             if !deps.contains_key(&dep.name) {
-                if let Some((_, only)) = EXTERNAL_ONLY.iter().find(|(e, _)| *e == dep.name)
+                let fenced = |e: &str| {
+                    dep.name == e
+                        || dep
+                            .name
+                            .strip_prefix(e)
+                            .is_some_and(|rest| rest.starts_with('_'))
+                };
+                if let Some((_, only)) = EXTERNAL_ONLY.iter().find(|(e, _)| fenced(e))
                     && !only.contains(&name.as_str())
                 {
                     problems.push(format!(
@@ -372,6 +381,19 @@ mod tests {
         assert_eq!(
             violations(&g),
             ["crate `registry-ext` may not depend on `starlark`; only openseat-starlark-host may"]
+        );
+        let g = graph(&[
+            ("openseat-starlark-host", &["starlark", "starlark_map"]),
+            (
+                "registry-ext",
+                &["openseat-starlark-host", "starlark_syntax", "starlarkish"],
+            ),
+        ]);
+        assert_eq!(
+            violations(&g),
+            [
+                "crate `registry-ext` may not depend on `starlark_syntax`; only openseat-starlark-host may"
+            ]
         );
     }
 
