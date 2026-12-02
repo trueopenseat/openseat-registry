@@ -24,14 +24,40 @@ fn get(url: &str) -> (u16, String) {
     })
 }
 
+/// Whether the default port can be bound now, waiting up to 5 s for
+/// another run to let go of it.
+fn default_port_free() -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if std::net::TcpListener::bind("127.0.0.1:8470").is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 /// Crit 1: zero-config single process as an ordinary user.
 #[test]
 fn crit1_serve_with_no_config_runs_everything_in_one_process() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let mut child = Command::new(BIN)
-        .args(["serve", "--data"])
-        .arg(&data)
+    // The default listen address is checked from `check` with no config;
+    // `serve` uses it too unless something else holds the port, in which
+    // case it takes a free one so the rest of the criterion still runs.
+    let (code, out, err) = run(&["check", "--data", data.to_str().unwrap()], dir.path());
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("listen = \"127.0.0.1:8470\""), "{out}");
+    let on_default = default_port_free();
+    if !on_default {
+        eprintln!("127.0.0.1:8470 is busy: serving on a free port instead");
+    }
+    let mut cmd = Command::new(BIN);
+    cmd.args(["serve", "--data"]).arg(&data);
+    if !on_default {
+        cmd.args(["--listen", "127.0.0.1:0"]);
+    }
+    let mut child = cmd
         .env("OPENSEAT_LOG", "warn")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -44,7 +70,9 @@ fn crit1_serve_with_no_config_runs_everything_in_one_process() {
         .strip_prefix("openseat-registry listening on http://")
         .unwrap_or_else(|| panic!("unexpected first line: {first}"))
         .to_owned();
-    assert_eq!(addr, "127.0.0.1:8470", "the default unprivileged port");
+    if on_default {
+        assert_eq!(addr, "127.0.0.1:8470", "the default unprivileged port");
+    }
     let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
     assert!(port >= 1024);
     let base = format!("http://{addr}");
@@ -205,5 +233,172 @@ async fn crit3_admin_subcommands_create_and_list_through_the_api() {
     // The API sees what the CLI made.
     let api = reg.get("/api/v1/orgs/default/repos").await.json();
     assert_eq!(api["items"][0]["repo_type"], "stub");
+
+    // `list` follows the cursor past the API's first page (100).
+    for i in 0..120 {
+        let r = reg
+            .post(
+                "/api/v1/orgs",
+                serde_json::json!({ "name": format!("org{i:03}") }),
+            )
+            .await;
+        assert_eq!(r.status, reqwest::StatusCode::CREATED);
+    }
+    let base = reg.base.clone();
+    let token = reg.running.as_ref().unwrap().token_file.clone();
+    let cwd = reg.dir.path().to_path_buf();
+    let listed = tokio::task::spawn_blocking(move || {
+        run_owned(
+            &[
+                "org".to_owned(),
+                "list".to_owned(),
+                "--url".to_owned(),
+                base,
+                "--token-file".to_owned(),
+                token.to_str().unwrap().to_owned(),
+            ],
+            &cwd,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(listed.0, 0, "{}", listed.2);
+    let v: serde_json::Value = serde_json::from_str(&listed.1).unwrap();
+    let names: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 121, "every organisation, over two pages");
+    assert_eq!(names[0], "default");
+    assert_eq!(names[120], "org119");
+    assert_eq!(v["next_cursor"], serde_json::Value::Null);
     reg.stop().await;
+}
+
+fn put(url: &str, token: &str, body: Vec<u8>) -> (u16, serde_json::Value) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let r = reqwest::Client::new()
+            .put(url)
+            .bearer_auth(token)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or_default())
+    })
+}
+
+fn get_bytes(url: &str) -> (u16, Vec<u8>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let r = reqwest::get(url).await.unwrap();
+        (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+    })
+}
+
+/// The whole single-process journey through the binary: `serve` with the
+/// stub scanner, the admin CLI, an upload, the gate, the index and the
+/// download (story 1.1 crit 1, 3, 4, 6, 7 end to end).
+#[test]
+fn the_stub_journey_runs_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let cfg = dir.path().join("registry.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\n[data]\ndir = \"{}\"\n[jobs]\npoll_interval = \"50ms\"\n[scheduler]\nrenew_every = \"200ms\"\ntick = \"500ms\"\n{}",
+            data.display(),
+            common::STUB_SCANNER
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("OPENSEAT_LOG", "warn")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let base = first
+        .strip_prefix("openseat-registry listening on ")
+        .unwrap_or_else(|| panic!("unexpected first line: {first}"))
+        .to_owned();
+    let token_file = data.join("bootstrap-admin.token");
+    let tf = token_file.to_str().unwrap();
+    let conn = ["--url", base.as_str(), "--token-file", tf];
+    let cli = |args: &[&str]| {
+        let all: Vec<&str> = args.iter().chain(conn.iter()).copied().collect();
+        run(&all, dir.path())
+    };
+    let (code, _, err) = cli(&["org", "create", "default"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = cli(&["repo", "create", "default", "stubs", "--type", "stub"]);
+    assert_eq!(code, 0, "{err}");
+
+    let archive = registry_testkit::stub_archive("demo", "1.0", None, None);
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let (status, up) = put(
+        &format!("{base}/default/stubs/upload/demo/1.0/demo-1.0.tar.gz"),
+        token.trim(),
+        archive.clone(),
+    );
+    assert_eq!(status, 201, "{up}");
+    assert_eq!(
+        up["digest"],
+        format!("sha256:{}", common::sha256_hex(&archive))
+    );
+
+    // Published by the embedded stub scanner, then listed and served.
+    let started = Instant::now();
+    loop {
+        let (status, body) = get(&format!("{base}/default/stubs/simple/demo/"));
+        if status == 200 {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if v["files"].as_array().is_some_and(|f| f.len() == 1) {
+                assert_eq!(v["files"][0]["sha256"], common::sha256_hex(&archive));
+                break;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never published: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    loop {
+        let (_, root) = get(&format!("{base}/default/stubs/simple/"));
+        if root == r#"{"packages":["demo"]}"# {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "root never listed demo: {root}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (status, bytes) = get_bytes(&format!(
+        "{base}/default/stubs/files/demo/1.0/demo-1.0.tar.gz"
+    ));
+    assert_eq!(status, 200);
+    assert_eq!(bytes, archive);
+
+    let term = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    assert!(child.wait().unwrap().success());
 }
