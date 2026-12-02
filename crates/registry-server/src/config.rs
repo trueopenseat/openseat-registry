@@ -574,6 +574,14 @@ impl Config {
                 return Err(invalid("blob_urls.keys.kid", "must match ^k[0-9]+$"));
             }
         }
+        for (i, k) in self.blob_urls.keys.iter().enumerate() {
+            if self.blob_urls.keys[..i].iter().any(|o| o.kid == k.kid) {
+                return Err(invalid(
+                    "blob_urls.keys.kid",
+                    format!("{} is listed twice; each key needs a kid of its own", k.kid),
+                ));
+            }
+        }
         for (name, s) in &self.scanners {
             let key = format!("scanners.{name}");
             if s.media_types.is_empty() {
@@ -661,6 +669,15 @@ mod tests {
         assert_eq!(
             emb.check(&[]).unwrap_err().code,
             RegistryCode::ConfigInvalid
+        );
+        let twice = parse(
+            "[[blob_urls.keys]]\nkid = \"k1\"\nfile = \"/a\"\n[[blob_urls.keys]]\nkid = \"k1\"\nfile = \"/b\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            twice.check(&[]).unwrap_err().detail.unwrap()["key"],
+            "blob_urls.keys.kid",
+            "a kid listed twice"
         );
     }
 

@@ -31,6 +31,12 @@ fn decorate(resp: &mut Response, e: &Error, pending: Option<u64>) {
         resp.headers_mut().insert(ERROR_HEADER, v);
     }
     super::retry_after(resp, e, pending);
+    if e.code == RegistryCode::RequestRangeNotSatisfiable
+        && let Some(size) = e.detail.as_ref().and_then(|d| d["size"].as_u64())
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}"))
+    {
+        resp.headers_mut().insert(header::CONTENT_RANGE, v);
+    }
     if e.code == RegistryCode::AuthUnauthorized {
         resp.headers_mut().insert(
             header::WWW_AUTHENTICATE,

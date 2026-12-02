@@ -103,7 +103,11 @@ impl SignedQuery {
     pub fn parse(query: Option<&str>) -> Option<Self> {
         let (mut job, mut exp, mut kid, mut sig) = (None, None, None, None);
         for pair in query?.split('&') {
-            let (k, v) = pair.split_once('=')?;
+            // An empty pair (`a=1&&b=2`, a trailing `&`) or a parameter
+            // with no value is not one of ours.
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
             let slot = match k {
                 "job" => &mut job,
                 "exp" => &mut exp,
@@ -137,6 +141,17 @@ impl Signer {
                 RegistryCode::ConfigInvalid,
                 "at least one blob URL key is needed",
             ));
+        }
+        for (i, k) in keys.iter().enumerate() {
+            if keys[..i].iter().any(|other| other.kid == k.kid) {
+                // `verify` picks a key by kid: a second one would never be
+                // tried, and its URLs would always fail.
+                return Err(Error::new(
+                    RegistryCode::ConfigInvalid,
+                    "each blob URL key needs a kid of its own",
+                )
+                .with_detail(serde_json::json!({ "key": "blob_urls.keys.kid", "problem": format!("{} is listed twice", k.kid) })));
+            }
         }
         Ok(Self { keys })
     }
@@ -299,6 +314,21 @@ mod tests {
         assert_eq!(SignedQuery::parse(None), None);
         assert_eq!(SignedQuery::parse(Some("job=a&exp=1&kid=k1")), None);
         assert!(SignedQuery::parse(Some("job=a&exp=1&kid=k1&sig=x&other=y")).is_some());
+        let q = SignedQuery::parse(Some("job=a&&exp=1&kid=k1&flag&sig=x&")).unwrap();
+        assert_eq!(
+            (q.job.as_str(), q.sig.as_str()),
+            ("a", "x"),
+            "empty pairs and bare names are skipped"
+        );
+        let twice = Signer::new(vec![
+            SigningKey::new("k1", vec![1; 32]).unwrap(),
+            SigningKey::new("k1", vec![2; 32]).unwrap(),
+        ]);
+        assert_eq!(
+            twice.err().unwrap().code,
+            RegistryCode::ConfigInvalid,
+            "duplicate kid"
+        );
         assert!(SigningKey::new("k1", vec![0; 31]).is_err());
         assert!(SigningKey::new("key1", vec![0; 32]).is_err());
         assert!(SigningKey::from_file_text("k1", &format!("{}\n", "ab".repeat(32))).is_ok());
