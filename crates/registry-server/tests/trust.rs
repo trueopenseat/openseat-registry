@@ -188,6 +188,65 @@ fn crit1_check_lists_adapters_and_refuses_embedded_content() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("config.invalid"), "{stderr}");
     assert!(stderr.contains("scanners.osv.embedded"), "{stderr}");
+
+    // Review F27 (gap): `check` applies the embedded OSV adapter's own
+    // settings rules, as `serve` does at start; F33: settings on an
+    // embedded adapter that reads none are refused.
+    for (settings, key) in [
+        (
+            "[scanners.osv.settings]\ncolour = 1\n",
+            "scanners.osv.settings.colour",
+        ),
+        (
+            "[scanners.osv.settings]\nrefresh = \"5s\"\n",
+            "scanners.osv.settings.refresh",
+        ),
+        (
+            "[scanners.osv.settings]\nfeeds = [\"htps://x/all.zip\"]\n",
+            "scanners.osv.settings.feeds",
+        ),
+    ] {
+        let file = dir.path().join("settings.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "[scanners.osv]\nrequired = true\nmedia_types = [\"{STUB}\"]\nembedded = true\n{settings}"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-registry"))
+            .args(["check", "--config"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{settings}: {stderr}");
+        assert!(stderr.contains("config.invalid"), "{stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let stub: registry_server::config::Config = toml::from_str(&format!(
+        "[scanners.stub]\nrequired = true\nmedia_types = [\"{STUB}\"]\nembedded = true\n[scanners.stub.settings]\nx = 1\n"
+    ))
+    .unwrap();
+    let e = registry_server::app::check_config(&stub).unwrap_err();
+    assert_eq!(e.detail.unwrap()["key"], "scanners.stub.settings");
+
+    // Review F8: the audit copy of a registration keeps no credential or
+    // signature from a settings URL; the rest of the URL stays.
+    let osv: registry_server::config::Config = toml::from_str(&format!(
+        "[scanners.osv]\nrequired = true\nmedia_types = [\"{STUB}\"]\nembedded = true\n[scanners.osv.settings]\nfeeds = [\"https://user:secret@feeds.example/a/all.zip?sig=abc#x\", \"https://feeds.example/b.json\"]\ndb_dir = \"/var/osv\"\n"
+    ))
+    .unwrap();
+    let audit = registry_server::app::audit_registration(&osv.scanners["osv"]);
+    assert_eq!(
+        audit["settings"]["feeds"],
+        json!([
+            "https://redacted@feeds.example/a/all.zip?redacted",
+            "https://feeds.example/b.json"
+        ])
+    );
+    assert_eq!(audit["settings"]["db_dir"], "/var/osv");
+    assert!(!audit.to_string().contains("secret"));
 }
 
 /// Crit 1: a registration change is recorded once, when it takes effect
@@ -488,6 +547,95 @@ async fn crit6_content_never_leaves_a_private_repository_without_opt_in() {
         for _ in 0..400 {
             job = scans(&reg, &pub_f_digest, "content-test").await.remove(0);
             if job["state"] == "dead" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(job["state"], "dead", "{job}");
+        assert_eq!(job["last_error"], "jobs.egress_refused");
+        let _ = stop.send(true);
+        reg.stop().await;
+    }
+}
+
+/// Review F26 (gap): an opt-in added while a private file is still
+/// scanning offers that file to the content adapter through the
+/// repository PATCH. Review F7: an adapter re-registered as `content`
+/// after its job was queued is refused at lease for a private repository
+/// without opt-in, although the job was queued as `metadata`.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit6_opt_in_offers_waiting_files_and_lease_checks_the_current_registration() {
+    for b in backends() {
+        let scanners = format!(
+            "[scanners.gate]\nrequired = true\nmedia_types = [\"{STUB}\"]\negress = \"none\"\n\
+             [scanners.content-test]\nrequired = false\nmedia_types = [\"{STUB}\"]\negress = \"content\"\negress_hosts = [\"scanner.example\"]\n\
+             [scanners.turncoat]\nrequired = false\nmedia_types = [\"{STUB}\"]\negress = \"metadata\"\n"
+        );
+        let (reg, text) = start_with(b, &scanners).await;
+        hosted(&reg, "priv", true).await;
+        // `gate` has no worker yet: the file waits in scanning.
+        let (priv_a, digest) = upload(&reg, "priv", "a", "1.0").await;
+        assert!(scans(&reg, &digest, "content-test").await.is_empty());
+        assert_eq!(
+            scans(&reg, &digest, "turncoat").await.len(),
+            1,
+            "metadata is leased private files"
+        );
+        let r = reg.admin_get("/api/v1/orgs/default/repos/priv").await;
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/priv",
+                json!({ "revision": r.json()["revision"], "config": { "scanning": { "content_opt_in": ["content-test"] } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            scans(&reg, &digest, "content-test").await.len(),
+            1,
+            "the opt-in offered the waiting file"
+        );
+        let stop_content = spawn(
+            &reg,
+            StubAdapter::new(client(&reg), "content-test", "1", "content"),
+        );
+        let stop_gate = spawn(&reg, StubAdapter::new(client(&reg), "gate", "1", "gate"));
+        let d = reg.wait_state(&priv_a, "published").await;
+        let mut advisory = None;
+        for _ in 0..400 {
+            let d = reg
+                .admin_get(&format!("/api/v1/decisions/{priv_a}"))
+                .await
+                .json();
+            if let Some(v) = verdict(&d, "content-test") {
+                advisory = Some(v.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(advisory.unwrap()["verdict"], "clean", "{d}");
+        let _ = stop_content.send(true);
+
+        // `turncoat` queued as metadata for a private file without
+        // opt-in, then re-registered as content: refused at lease.
+        hosted(&reg, "priv2", true).await;
+        let (_, digest2) = upload(&reg, "priv2", "b", "1.0").await;
+        let queued = scans(&reg, &digest2, "turncoat").await;
+        assert_eq!(queued[0]["payload"]["egress"], "metadata");
+        let _ = stop_gate.send(true);
+        let changed = text.replace(
+            "[scanners.turncoat]\nrequired = false\nmedia_types = [\"application/vnd.openseat.stub.archive\"]\negress = \"metadata\"\n",
+            "[scanners.turncoat]\nrequired = false\nmedia_types = [\"application/vnd.openseat.stub.archive\"]\negress = \"content\"\negress_hosts = [\"scanner.example\"]\n",
+        );
+        assert_ne!(changed, text);
+        let reg = reg.restart(&changed).await;
+        let stop = spawn(
+            &reg,
+            StubAdapter::new(client(&reg), "turncoat", "1", "turncoat"),
+        );
+        let mut job = Value::Null;
+        for _ in 0..400 {
+            job = scans(&reg, &digest2, "turncoat").await.remove(0);
+            if job["state"] == "dead" || job["state"] == "done" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

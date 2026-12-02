@@ -630,4 +630,35 @@ mod tests {
         bad.as_object_mut().unwrap().remove("scanner");
         assert!(validate_envelope(&bad).is_err());
     }
+
+    /// Review F15: the published schema and the registry's own check
+    /// agree on the status/verdict matrix, so an adapter that validates
+    /// against the schema posts what the registry takes.
+    #[test]
+    fn the_schema_and_the_registry_agree() {
+        let base = json!({
+            "schema": "openseat.scan-result/v1",
+            "job_id": "01890a5d-ac96-774b-bcce-b302099a8057",
+            "subject": { "digest": format!("sha256:{}", "ab".repeat(32)) },
+            "scanner": { "name": "osv", "version": "1", "db_version": "0" },
+            "status": "completed", "verdict": "clean", "findings": []
+        });
+        let vuln = json!([{ "id": "CVE-1", "kind": "vuln", "severity": "high", "message": "m" }]);
+        let mal =
+            json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical", "message": "m" }]);
+        let none = json!([]);
+        for status in ["completed", "failed", "unsupported"] {
+            for verdict in ["clean", "findings", "malicious", "error"] {
+                for findings in [&none, &vuln, &mal] {
+                    let mut v = base.clone();
+                    v["status"] = json!(status);
+                    v["verdict"] = json!(verdict);
+                    v["findings"] = findings.clone();
+                    let schema = validate_envelope(&v).is_ok();
+                    let registry = registry_worker_kit::envelope::Envelope::parse(&v).is_ok();
+                    assert_eq!(schema, registry, "{status}/{verdict}/{findings}");
+                }
+            }
+        }
+    }
 }

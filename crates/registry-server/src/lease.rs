@@ -9,7 +9,7 @@
 use openseat_telemetry::Metrics;
 use registry_blob::BlobStore;
 use registry_jobs::{Executor, Jobs, spec};
-use registry_lifecycle::{Lifecycle, NewVerdict};
+use registry_lifecycle::{Egress, Lifecycle, NewVerdict, priority_band};
 use registry_repo::Repos;
 use registry_store::{Blob, Completion, Job, JobRepo, LifecycleRepo, Outbox, SqlStore};
 use registry_types::event::kind;
@@ -171,9 +171,11 @@ impl LeaseBackend {
             }
             ScanStatus::Unsupported => {
                 // Not retried: the same file stays unsupported. Fail closed
-                // first; a crash before the completion repeats it.
+                // first; a crash before the completion repeats it. Its
+                // reports are blobs too, never inline in the job row.
+                let stored = self.store_reports(&env, &result).await?;
                 self.lifecycle.scan_unsupported(digest, &adapter).await?;
-                complete(result).await
+                complete(stored).await
             }
             ScanStatus::Completed => {
                 let stored = self.store_reports(&env, &result).await?;
@@ -194,17 +196,22 @@ impl LeaseBackend {
                     )
                     .await?;
                 let waited = self.clock.now().saturating_sub(job.created_at);
-                let egress = self
-                    .lifecycle
-                    .scanner(&adapter)
-                    .map_or("unknown", |s| s.egress.as_str());
-                self.metrics.scan_finished(
-                    Duration::from_millis(u64::try_from(waited).unwrap_or(0)),
-                    &adapter,
-                    egress,
-                    band(job.priority),
-                );
-                complete(stored).await
+                let status = complete(stored).await?;
+                // One sample per scan: a duplicate post of the same result
+                // answers already_done and records none (review F35).
+                if status == ResultStatus::Recorded {
+                    let egress = self
+                        .lifecycle
+                        .scanner(&adapter)
+                        .map_or("unknown", |s| s.egress.as_str());
+                    self.metrics.scan_finished(
+                        Duration::from_millis(u64::try_from(waited).unwrap_or(0)),
+                        &adapter,
+                        egress,
+                        priority_band(job.priority),
+                    );
+                }
+                Ok(status)
             }
         }
     }
@@ -243,17 +250,6 @@ impl LeaseBackend {
             obj.insert("report_blobs".to_owned(), Value::from(refs));
         }
         Ok(stored)
-    }
-}
-
-/// The priority band of a scan job, as the metric labels it.
-fn band(priority: i64) -> &'static str {
-    use registry_types::event::priority as p;
-    match priority {
-        x if x <= p::FIRST_FETCH => "first_fetch",
-        x if x <= p::HOSTED_UPLOAD => "upload",
-        x if x <= p::PRESCAN => "prescan",
-        _ => "rescan",
     }
 }
 
@@ -316,14 +312,26 @@ impl LeaseBackend {
     /// (made private, opt-in removed) is moved to `dead` with
     /// `jobs.egress_refused` instead of being handed out; the dead-scan
     /// path then fails closed what waits on it.
+    ///
+    /// The class is the registration's as it is now (a registration
+    /// changed to `content` after the job was queued is checked); an
+    /// adapter no longer registered is judged by the class its job was
+    /// queued with, and is never eligible (review F7).
     async fn egress_refused(&self, j: &Job) -> Result<bool> {
-        if j.kind != kind::SCAN || j.payload["egress"].as_str() != Some("content") {
+        if j.kind != kind::SCAN {
             return Ok(false);
         }
         let (Some(digest), Some(adapter)) = (j.subject_digest, j.payload["adapter"].as_str())
         else {
             return Ok(false);
         };
+        let content = self.lifecycle.scanner(adapter).map_or_else(
+            || j.payload["egress"].as_str() == Some("content"),
+            |s| s.egress == Egress::Content,
+        );
+        if !content {
+            return Ok(false);
+        }
         if self.lifecycle.content_eligible(digest, adapter).await? {
             return Ok(false);
         }
@@ -403,10 +411,16 @@ impl LeaseBackend {
         let ttl = i64::try_from(self.jobs.config().lease_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut granted = Vec::with_capacity(jobs.len());
         for j in jobs {
-            if self.egress_refused(&j).await? {
-                continue;
+            match self.egress_refused(&j).await {
+                Ok(true) => {}
+                Ok(false) => granted.push(j),
+                // Not handed out (egress fails closed), and not the whole
+                // batch's error: the others are leased already. This one's
+                // lease runs out and it is checked again (review F17).
+                Err(e) => {
+                    tracing::warn!(job = %j.id, code = %e.code, error = %e.message, "the egress check failed; the job is held back");
+                }
             }
-            granted.push(j);
         }
         Ok(granted
             .into_iter()

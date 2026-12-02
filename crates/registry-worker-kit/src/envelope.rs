@@ -468,6 +468,31 @@ mod tests {
             }),
             "findings"
         );
+        // Review F29: at most 8 reports, at most MAX_REPORT_BYTES decoded.
+        let one = json!({ "media_type": "x", "content": "eA==" });
+        assert_eq!(
+            field(&|v| v["reports"] = json!(vec![one.clone(); 9])),
+            "reports"
+        );
+        assert!(
+            Envelope::parse(&{
+                let mut v = good.clone();
+                v["reports"] = json!(vec![one.clone(); 8]);
+                v
+            })
+            .is_ok()
+        );
+        let big = Report::of("x", &vec![0u8; MAX_REPORT_BYTES + 1]);
+        assert_eq!(field(&|v| v["reports"] = json!([big])), "reports");
+        let fits = Report::of("x", &vec![0u8; MAX_REPORT_BYTES]);
+        assert!(
+            Envelope::parse(&{
+                let mut v = good.clone();
+                v["reports"] = json!([fits]);
+                v
+            })
+            .is_ok()
+        );
         // Unknown fields are kept and ignored.
         let mut extra = good.clone();
         extra["x-vendor"] = json!({ "a": 1 });

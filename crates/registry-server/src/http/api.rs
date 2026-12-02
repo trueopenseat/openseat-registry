@@ -863,8 +863,13 @@ async fn update_repo(
     {
         // A content adapter may now receive files it could not before
         // (opt-in added, made public): offer the scans the waiting files
-        // may now have (AD-60). Removals are enforced at lease time.
-        state.lifecycle().enqueue_eligible(&stored).await?;
+        // may now have (AD-60). Removals are enforced at lease time. The
+        // update is committed: a failure here is logged, never answered
+        // as the update's (review F19); the next upload or opt-in change
+        // offers them again.
+        if let Err(e) = state.lifecycle().enqueue_eligible(&stored).await {
+            tracing::warn!(repo = %stored.id, code = %e.code, error = %e.message, "offering scans after a repository change failed");
+        }
     }
     if r.kind == RepoKind::Proxy && upstream(&r) != upstream(&stored) {
         // A new upstream: what the old one listed (and where its files

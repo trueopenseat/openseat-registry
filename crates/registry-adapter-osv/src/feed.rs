@@ -7,8 +7,9 @@
 //! fetched unless a URL is configured; tests serve fixture feeds from
 //! 127.0.0.1 and never reach the internet.
 //!
-//! Archives are read with bounds: entries above 16 MiB, and archives above
-//! 2 GiB, are refused; only `*.json` entries are kept, flattened into one
+//! Archives are read with bounds: entries above 16 MiB, archives above
+//! 2 GiB, and a refresh unpacking more than 8 GiB or 4 million entries in
+//! all are refused; only `*.json` entries are kept, flattened into one
 //! directory per feed.
 
 use std::io::{Read, Seek, SeekFrom};
@@ -18,6 +19,65 @@ use std::time::Duration;
 
 const MAX_ENTRY: u64 = 16 << 20;
 const MAX_ARCHIVE: u64 = 2 << 30;
+
+/// What one refresh may still write: unpacked bytes and entries across
+/// every feed (review F12: an archive of many small entries is bounded
+/// too, not only each entry).
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: 8 << 30,
+            entries: 4_000_000,
+        }
+    }
+}
+
+impl Budget {
+    /// Takes one entry of `len` bytes, or refuses the refresh.
+    fn take(&mut self, len: usize) -> Result<(), String> {
+        let len = len as u64;
+        if self.entries == 0 || len > self.bytes {
+            return Err(
+                "the feeds unpack to more than a refresh allows (8 GiB, 4 million entries)"
+                    .to_owned(),
+            );
+        }
+        self.entries -= 1;
+        self.bytes -= len;
+        Ok(())
+    }
+}
+
+/// Checks a feed source as `fetch` will read it: an `http(s)://` or
+/// `file://` URL or an absolute path, naming a `.zip`, `.tar.gz`, `.tgz`
+/// or `.json` file.
+pub fn check_source(source: &str) -> Result<(), String> {
+    let path = source.split(['?', '#']).next().unwrap_or(source);
+    let scheme_ok = ["http://", "https://", "file://"]
+        .iter()
+        .any(|p| source.starts_with(p))
+        || source.starts_with('/');
+    if !scheme_ok {
+        return Err(format!(
+            "`{source}`: a feed is an http(s):// or file:// URL, or an absolute path"
+        ));
+    }
+    if ![".zip", ".tar.gz", ".tgz", ".json"]
+        .iter()
+        .any(|x| path.ends_with(x))
+    {
+        return Err(format!(
+            "`{source}`: a feed is a .zip, .tar.gz, .tgz or .json file"
+        ));
+    }
+    Ok(())
+}
 
 /// The directory under the database directory that refreshes own.
 pub const FEEDS_DIR: &str = "feeds";
@@ -64,7 +124,7 @@ fn bounded(mut r: impl Read, max: u64) -> Result<Vec<u8>, String> {
 }
 
 /// The JSON entries of a `.tar.gz` archive.
-fn untar(file: std::fs::File, dest: &Path) -> Result<usize, String> {
+fn untar(file: std::fs::File, dest: &Path, budget: &mut Budget) -> Result<usize, String> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut n = 0;
     for entry in archive.entries().map_err(|e| format!("tar: {e}"))? {
@@ -81,6 +141,7 @@ fn untar(file: std::fs::File, dest: &Path) -> Result<usize, String> {
             continue;
         }
         let bytes = bounded(&mut entry, MAX_ENTRY)?;
+        budget.take(bytes.len())?;
         std::fs::write(dest.join(entry_name(n, &path)), bytes)
             .map_err(|e| format!("writing: {e}"))?;
         n += 1;
@@ -102,7 +163,7 @@ fn u32_at(b: &[u8], at: usize) -> Result<u64, String> {
 
 /// The JSON entries of a `.zip` archive (stored or deflated; no zip64),
 /// read from its central directory.
-fn unzip(mut file: std::fs::File, dest: &Path) -> Result<usize, String> {
+fn unzip(mut file: std::fs::File, dest: &Path, budget: &mut Budget) -> Result<usize, String> {
     let io = |e: std::io::Error| format!("zip: {e}");
     let len = file.seek(SeekFrom::End(0)).map_err(io)?;
     let tail_len = len.min(65_536 + 22);
@@ -167,6 +228,7 @@ fn unzip(mut file: std::fs::File, dest: &Path) -> Result<usize, String> {
             8 => bounded(flate2::read::DeflateDecoder::new(raw), MAX_ENTRY)?,
             m => return Err(format!("zip: {name} uses compression method {m}")),
         };
+        budget.take(bytes.len())?;
         std::fs::write(dest.join(entry_name(n, &name)), bytes)
             .map_err(|e| format!("writing: {e}"))?;
         n += 1;
@@ -175,14 +237,20 @@ fn unzip(mut file: std::fs::File, dest: &Path) -> Result<usize, String> {
 }
 
 /// Unpacks `file` (named like `source`) into `dest` by its kind.
-fn unpack(source: &str, file: std::fs::File, dest: &Path) -> Result<usize, String> {
+fn unpack(
+    source: &str,
+    file: std::fs::File,
+    dest: &Path,
+    budget: &mut Budget,
+) -> Result<usize, String> {
     let path = source.split(['?', '#']).next().unwrap_or(source);
     if path.ends_with(".zip") {
-        unzip(file, dest)
+        unzip(file, dest, budget)
     } else if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
-        untar(file, dest)
+        untar(file, dest, budget)
     } else if path.ends_with(".json") {
         let bytes = bounded(file, MAX_ENTRY)?;
+        budget.take(bytes.len())?;
         std::fs::write(dest.join(entry_name(0, path)), bytes)
             .map_err(|e| format!("writing: {e}"))?;
         Ok(1)
@@ -196,6 +264,11 @@ fn unpack(source: &str, file: std::fs::File, dest: &Path) -> Result<usize, Strin
 /// Fetches one feed (`http(s)://…`, `file://…` or a local path) into
 /// `dest`; returns how many entries it holds.
 pub fn fetch(source: &str, dest: &Path) -> Result<usize, String> {
+    fetch_within(source, dest, &mut Budget::default())
+}
+
+/// [`fetch`], drawing on `budget`.
+pub fn fetch_within(source: &str, dest: &Path, budget: &mut Budget) -> Result<usize, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("creating {}: {e}", dest.display()))?;
     if source.starts_with("http://") || source.starts_with("https://") {
         let mut resp = agent()
@@ -212,31 +285,70 @@ pub fn fetch(source: &str, dest: &Path) -> Result<usize, String> {
         spool
             .seek(SeekFrom::Start(0))
             .map_err(|e| format!("spooling: {e}"))?;
-        return unpack(source, spool, dest);
+        return unpack(source, spool, dest, budget);
     }
     let path = PathBuf::from(source.strip_prefix("file://").unwrap_or(source));
     let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    unpack(&path.to_string_lossy(), file, dest)
+    unpack(&path.to_string_lossy(), file, dest, budget)
+}
+
+/// Puts the previous data back when a refresh stopped between its two
+/// renames (`feeds/` gone, `.feeds-old` still there): otherwise the next
+/// load would skip the hidden directory and read no feed data.
+pub fn recover(db_dir: &Path) -> Result<(), String> {
+    let current = db_dir.join(FEEDS_DIR);
+    let old = db_dir.join(".feeds-old");
+    if !current.exists() && old.exists() {
+        std::fs::rename(&old, &current).map_err(|e| format!("restoring feeds: {e}"))?;
+        tracing::warn!(dir = %db_dir.display(), "restored the feed data an interrupted refresh left aside");
+    }
+    Ok(())
 }
 
 /// Fetches every feed into a fresh directory and swaps it in as
 /// `<db_dir>/feeds` (a reader never sees half a refresh: the database is
 /// read after the swap). All feeds or none: a failing feed keeps the
-/// previous data.
+/// previous data. Refreshes of one `db_dir` (replicas or processes
+/// sharing it) take turns under `<db_dir>/.refresh.lock`.
 pub fn refresh(db_dir: &Path, feeds: &[String]) -> Result<usize, String> {
+    refresh_within(db_dir, feeds, Budget::default())
+}
+
+/// [`refresh`] within `budget`.
+pub fn refresh_within(
+    db_dir: &Path,
+    feeds: &[String],
+    mut budget: Budget,
+) -> Result<usize, String> {
+    std::fs::create_dir_all(db_dir).map_err(|e| format!("creating {}: {e}", db_dir.display()))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(db_dir.join(".refresh.lock"))
+        .map_err(|e| format!("locking {}: {e}", db_dir.display()))?;
+    lock.lock()
+        .map_err(|e| format!("locking {}: {e}", db_dir.display()))?;
+    recover(db_dir)?;
     let next = db_dir.join(".feeds-next");
     let old = db_dir.join(".feeds-old");
     let _ = std::fs::remove_dir_all(&next);
     let _ = std::fs::remove_dir_all(&old);
     let mut total = 0;
     for (i, url) in feeds.iter().enumerate() {
-        total += fetch(url, &next.join(format!("feed-{i}")))?;
+        total += fetch_within(url, &next.join(format!("feed-{i}")), &mut budget)?;
     }
     let current = db_dir.join(FEEDS_DIR);
     if current.exists() {
         std::fs::rename(&current, &old).map_err(|e| format!("swapping feeds: {e}"))?;
     }
-    std::fs::rename(&next, &current).map_err(|e| format!("swapping feeds: {e}"))?;
+    if let Err(e) = std::fs::rename(&next, &current) {
+        // Put the previous data back rather than leave none.
+        if old.exists() {
+            let _ = std::fs::rename(&old, &current);
+        }
+        return Err(format!("swapping feeds: {e}"));
+    }
     let _ = std::fs::remove_dir_all(&old);
     Ok(total)
 }
@@ -344,5 +456,71 @@ mod tests {
             .collect();
         assert_eq!(names, ["000000-MAL-1.json"]);
         assert!(fetch("ftp://x/y.bin", &out).is_err());
+    }
+
+    /// Review F12: a refresh's entries and bytes are bounded across every
+    /// archive, not only per entry.
+    #[test]
+    fn unpacking_is_bounded_in_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("many.tar.gz");
+        let entries: Vec<(String, Vec<u8>)> = (0..5)
+            .map(|i| (format!("x/MAL-{i}.json"), vec![b' '; 100]))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        std::fs::write(&t, tar_gz(&refs)).unwrap();
+        let src = t.to_str().unwrap();
+        let few = Budget {
+            bytes: u64::MAX,
+            entries: 4,
+        };
+        assert!(fetch_within(src, &dir.path().join("a"), &mut { few }).is_err());
+        let small = Budget {
+            bytes: 450,
+            entries: 100,
+        };
+        assert!(fetch_within(src, &dir.path().join("b"), &mut { small }).is_err());
+        let enough = Budget {
+            bytes: 500,
+            entries: 5,
+        };
+        assert_eq!(
+            fetch_within(src, &dir.path().join("c"), &mut { enough }).unwrap(),
+            5
+        );
+    }
+
+    /// Review F23: a refresh with one failing feed keeps the previous
+    /// data; a refresh cut between its renames is recovered (F2); `check`
+    /// refuses sources `fetch` cannot read (F32).
+    #[test]
+    fn a_failed_refresh_keeps_the_previous_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let good = dir.path().join("good.json");
+        std::fs::write(&good, br#"{"id":"MAL-1"}"#).unwrap();
+        let good = good.to_str().unwrap().to_owned();
+        assert_eq!(refresh(&db, std::slice::from_ref(&good)).unwrap(), 1);
+        let first = db.join(FEEDS_DIR).join("feed-0").join("000000-good.json");
+        assert!(first.exists());
+        let missing = dir.path().join("missing.json").to_str().unwrap().to_owned();
+        assert!(refresh(&db, &[good.clone(), missing]).is_err());
+        assert!(first.exists(), "the previous data stays");
+        assert!(
+            !db.join(FEEDS_DIR).join("feed-1").exists(),
+            "nothing half-swapped"
+        );
+        // Cut between the renames: feeds/ moved aside, nothing in place.
+        std::fs::rename(db.join(FEEDS_DIR), db.join(".feeds-old")).unwrap();
+        recover(&db).unwrap();
+        assert!(first.exists(), "restored");
+        assert!(check_source(&good).is_ok());
+        assert!(check_source("https://x/all.zip?sig=1").is_ok());
+        assert!(check_source("htps://x/all.zip").is_err());
+        assert!(check_source("https://x/all.rar").is_err());
+        assert!(check_source("relative/all.zip").is_err());
     }
 }

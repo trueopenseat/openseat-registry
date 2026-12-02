@@ -144,12 +144,50 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[(
 )];
 
 /// Crates that may depend on a workspace crate only optionally (behind a
-/// feature), never in a default build.
+/// feature). Whether that feature may be a default one is
+/// [`NEVER_DEFAULT`]'s rule: `embedded-osv` is on by default (AD-23),
+/// `test-fixtures` never is.
 const OPTIONAL_ONLY: &[(&str, &str)] = &[
     ("registry-server", "registry-testkit"),
     ("registry-server", "registry-adapter-osv"),
     ("registry-ext", "registry-testkit"),
 ];
+
+/// Optional dependencies a crate's `default` features may never turn on
+/// (test fixtures stay out of every default and release build, AD-23,
+/// AD-36).
+const NEVER_DEFAULT: &[(&str, &str)] = &[
+    ("registry-server", "registry-testkit"),
+    ("registry-ext", "registry-testkit"),
+];
+
+/// The optional dependencies `package`'s `default` features turn on,
+/// following features that enable other features.
+fn default_deps(package: &serde_json::Value) -> BTreeSet<String> {
+    let features = &package["features"];
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let mut todo = vec!["default".to_owned()];
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        for item in features[f.as_str()].as_array().into_iter().flatten() {
+            let Some(item) = item.as_str() else { continue };
+            if let Some(dep) = item.strip_prefix("dep:") {
+                out.insert(dep.to_owned());
+            } else if let Some((dep, _)) = item.split_once('/') {
+                out.insert(dep.trim_end_matches('?').to_owned());
+            } else if features.get(item).is_some() {
+                todo.push(item.to_owned());
+            } else {
+                // An implicit feature named after an optional dependency.
+                out.insert(item.to_owned());
+            }
+        }
+    }
+    out
+}
 
 /// Where `ReadGrant` may be constructed (AD-35).
 const GRANT_MAKERS: &[&str] = &[
@@ -210,8 +248,16 @@ fn check_deps() -> Result<(), Vec<String>> {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| vec![format!("cannot read cargo metadata: {e}")])?;
     let mut deps = BTreeMap::new();
+    let mut problems = Vec::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         let name = package["name"].as_str().unwrap_or_default().to_owned();
+        for dep in default_deps(package) {
+            if NEVER_DEFAULT.iter().any(|(n, d)| *n == name && *d == dep) {
+                problems.push(format!(
+                    "crate `{name}` may not turn on `{dep}` in its default features"
+                ));
+            }
+        }
         let on: BTreeSet<Dep> = package["dependencies"]
             .as_array()
             .into_iter()
@@ -226,7 +272,7 @@ fn check_deps() -> Result<(), Vec<String>> {
             .collect();
         deps.insert(name, on);
     }
-    let problems = violations(&deps);
+    problems.extend(violations(&deps));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -359,6 +405,23 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review F36: a default feature that turns on an optional dependency,
+    /// directly or through another feature, is found.
+    #[test]
+    fn default_features_are_followed() {
+        let p = serde_json::json!({ "features": {
+            "default": ["embedded-osv", "extra"],
+            "embedded-osv": ["dep:registry-adapter-osv"],
+            "extra": ["fixtures"],
+            "fixtures": ["registry-testkit/x"],
+            "test-fixtures": ["dep:other"]
+        }});
+        let on = default_deps(&p);
+        assert!(on.contains("registry-adapter-osv"));
+        assert!(on.contains("registry-testkit"));
+        assert!(!on.contains("other"));
+    }
 
     fn graph(edges: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<Dep>> {
         edges

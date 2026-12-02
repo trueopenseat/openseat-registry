@@ -69,18 +69,24 @@ fn main() -> ExitCode {
         Err(e) => return fail(format!("{}: {e}", cli.token_file.display())),
     };
     let mut settings = Settings::new(cli.db_dir.clone());
+    for f in &cli.feeds {
+        if let Err(p) = registry_adapter_osv::feed::check_source(f) {
+            return fail(format!("--feed {p}"));
+        }
+    }
     settings.feeds = cli.feeds.clone();
     settings.refresh = match parse_duration(&cli.refresh) {
         Some(d) if d.as_secs() >= 60 => d,
         _ => return fail("--refresh: a duration of at least 1m, like 30m or 6h".to_owned()),
     };
     for pair in &cli.ecosystems {
-        let Some((ty, eco)) = pair.split_once('=') else {
-            return fail(format!("--ecosystem {pair}: write purl-type=Ecosystem"));
-        };
-        settings
-            .ecosystems
-            .insert(ty.trim().to_owned(), eco.trim().to_owned());
+        let set = pair
+            .split_once('=')
+            .ok_or_else(|| "write purl-type=Ecosystem".to_owned())
+            .and_then(|(ty, eco)| settings.set_ecosystem(ty, eco));
+        if let Err(p) = set {
+            return fail(format!("--ecosystem {pair}: {p}"));
+        }
     }
     let worker = cli.worker.clone().unwrap_or_else(|| {
         let host = std::fs::read_to_string("/etc/hostname")

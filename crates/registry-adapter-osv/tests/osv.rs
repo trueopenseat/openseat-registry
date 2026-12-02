@@ -242,7 +242,32 @@ async fn feeds_refresh_from_configured_urls() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(fetched, "the feeds were fetched");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The adapter reloads its data after the swap: wait until a scan
+    // reports the fetched data's epoch, not the empty one (review F31).
+    let mut loaded = false;
+    for i in 0..100 {
+        let (probe, _) = c
+            .upload(
+                "hosted",
+                &format!("probe-{i}"),
+                "1.0",
+                fixtures::stub_archive(&format!("probe-{i}"), "1.0", "clean"),
+            )
+            .await;
+        let d = c
+            .wait_state(&probe, "published", Duration::from_secs(20))
+            .await
+            .expect("a clean probe publishes");
+        if d["verdicts"][0]["db_epoch"]
+            .as_str()
+            .is_some_and(|e| e != "osv:empty")
+        {
+            loaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(loaded, "the adapter reloaded the fetched data");
     let (evil, _) = c
         .upload(
             "hosted",

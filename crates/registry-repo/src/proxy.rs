@@ -1053,7 +1053,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             .artifact(d.artifact_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        self.lifecycle.lift_scans(&a, priority::FIRST_FETCH).await?;
+        self.lifecycle
+            .lift_scans(repo, &a, priority::FIRST_FETCH)
+            .await?;
         Ok(true)
     }
 }

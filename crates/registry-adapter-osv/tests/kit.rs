@@ -10,8 +10,15 @@ use common::{InProcess, Mode, osv_settings};
 use registry_adapter_kit::{Report, Subject, fixtures, run};
 use std::path::PathBuf;
 
+/// `<target>/conformance/adapter`, where CI uploads the reports from:
+/// `CARGO_TARGET_DIR` when set (relative to the workspace root, as cargo
+/// reads it there), else the workspace's `target/` (review F37).
 fn out_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/conformance/adapter")
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map_or_else(|| root.join("target"), |t| root.join(t));
+    target.join("conformance/adapter")
 }
 
 fn subject(label: &str, name: &str, egress: &str, embedded: bool) -> Subject {
@@ -76,8 +83,9 @@ async fn the_osv_adapter_passes_the_kit_embedded() {
     }
 }
 
-/// The E01 stub adapter, embedded: it runs through the same kit (the
-/// report says how it fares; it is a test fixture, not a release gate).
+/// The E01 stub adapter, embedded: it runs through the same kit and, as
+/// the fixture every lifecycle test leans on, must pass it too (it is
+/// not shipped, so its report is no release evidence).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_stub_adapter_runs_through_the_kit() {
     let root = tempfile::tempdir().unwrap();

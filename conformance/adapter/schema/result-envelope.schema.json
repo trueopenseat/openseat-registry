@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://openseat.dev/schemas/registry/scan-result/v1.json",
   "title": "Scan result envelope v1",
-  "description": "Status: proposed (E03). Owner: E03. Spine AD-9; arch-epic-e03-trust-pipeline AD-61. The `result` of a `scan` job (job-lease.yaml JobResult, outcome=done). E01 reads scanner.name/version/db_version, status and verdict (ratified from registry-server lease.rs); E03 validates the whole envelope and stores it on the verdict row (verdicts.envelope) with `reports[].content` moved to blobs. Additive within v1: new optional fields only; unknown fields are kept but ignored. Status/verdict matrix: completed → clean|findings|malicious; failed → error (job retried as failure, no verdict row); unsupported → error (no verdict row; the job completes; a required adapter that answers unsupported for a covered media type fails the decision closed as scanner_unavailable).",
+  "description": "Status: proposed (E03). Owner: E03. Spine AD-9; arch-epic-e03-trust-pipeline AD-61. The `result` of a `scan` job (job-lease.yaml JobResult, outcome=done). E01 reads scanner.name/version/db_version, status and verdict (ratified from registry-server lease.rs); E03 validates the whole envelope and stores it on the verdict row (verdicts.envelope) with `reports` moved to blobs: the stored envelope carries `report_blobs: [{media_type, digest, size}]` in place of `reports` (story 3.1), and an `unsupported` job's stored result does the same. Additive within v1: new optional fields only; unknown fields are kept but ignored. Status/verdict matrix: completed → clean|findings|malicious; failed → error (job retried as failure, no verdict row); unsupported → error (no verdict row; the job completes; a required adapter that answers unsupported for a covered media type fails the decision closed as scanner_unavailable).",
   "type": "object",
   "additionalProperties": true,
   "required": ["schema", "job_id", "subject", "scanner", "status", "verdict", "findings"],
@@ -57,7 +57,8 @@
     { "if": { "properties": { "verdict": { "enum": ["findings", "malicious"] } } }, "then": { "properties": { "findings": { "minItems": 1 }, "status": { "const": "completed" } } } },
     { "if": { "properties": { "verdict": { "const": "clean" } } }, "then": { "properties": { "findings": { "maxItems": 0 }, "status": { "const": "completed" } } } },
     { "if": { "properties": { "status": { "enum": ["failed", "unsupported"] } } }, "then": { "properties": { "verdict": { "const": "error" } } } },
-    { "if": { "properties": { "verdict": { "const": "malicious" } } }, "then": { "properties": { "findings": { "contains": { "properties": { "kind": { "const": "malware" } } } } } } }
+    { "if": { "properties": { "verdict": { "const": "malicious" } } }, "then": { "properties": { "findings": { "contains": { "properties": { "kind": { "const": "malware" } } } } } } },
+    { "if": { "properties": { "verdict": { "const": "error" } } }, "then": { "properties": { "findings": { "maxItems": 0 }, "status": { "enum": ["failed", "unsupported"] } } } }
   ],
   "$defs": {
     "finding": {

@@ -238,6 +238,16 @@ async fn scan_latency_stays_within_its_budget_per_hold() {
     let samples: u64 = osv.iter().map(|s| s["samples"].as_u64().unwrap()).sum();
     let files: usize = file.runs.iter().map(|r| r.files).sum();
     assert!(samples >= files as u64, "{samples} scans for {files} files");
+    // Review F28: at first-fetch priority, as the metric labels it.
+    let first_fetch: u64 = osv
+        .iter()
+        .filter(|s| s["priority_band"] == "first_fetch")
+        .map(|s| s["samples"].as_u64().unwrap())
+        .sum();
+    assert!(
+        first_fetch >= files as u64,
+        "{first_fetch} first-fetch scans for {files} files: {osv:?}"
+    );
     for s in &osv {
         let p95 = s["p95_ms"].as_u64().expect("a bounded bucket");
         let p99 = s["p99_ms"].as_u64().expect("a bounded bucket");

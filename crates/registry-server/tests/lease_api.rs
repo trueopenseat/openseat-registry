@@ -482,6 +482,53 @@ async fn a_scan_failed_until_dead_quarantines_its_file() {
     }
 }
 
+/// Review F22: an `unsupported` result completes its job without a retry,
+/// fails the waiting decision closed (cause `unsupported`), and its raw
+/// report is stored as a blob, never inline in the job row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsupported_result_stores_its_report_as_a_blob() {
+    use base64::Engine as _;
+    for b in backends() {
+        let reg = start_external(b, TIMINGS).await;
+        reg.repo("stubs").await;
+        let up = reg
+            .upload(
+                "stubs",
+                "odd",
+                "1.0",
+                registry_testkit::stub_archive("odd", "1.0", None, None),
+            )
+            .await;
+        let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+        let job = next_scan(&reg).await;
+        let mut env = envelope(&job, "unsupported", "error");
+        env["reports"] = json!([{
+            "media_type": "text/plain",
+            "content": base64::engine::general_purpose::STANDARD.encode(b"cannot read this"),
+        }]);
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                json!({ "fencing": job["fencing"], "idempotency_key": job["idempotency_key"],
+                        "outcome": "done", "result": env }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let d = reg.wait_state(&decision, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable");
+        let scan = reg.jobs("scan").await.remove(0);
+        assert_eq!(scan["state"], "done");
+        assert_eq!(scan["attempts"], 1);
+        assert!(scan["result"].get("reports").is_none(), "{scan}");
+        let blobs = scan["result"]["report_blobs"].as_array().unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0]["media_type"], "text/plain");
+        assert_eq!(blobs[0]["size"], 16);
+        assert!(blobs[0]["digest"].as_str().unwrap().starts_with("sha256:"));
+        reg.stop().await;
+    }
+}
+
 /// G3: a heartbeat for a scan no decision waits on any more answers
 /// `cancel: true`.
 #[tokio::test(flavor = "multi_thread")]

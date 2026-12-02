@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use sha2::Digest as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Files larger than this are not read (a feed is many small entries).
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
@@ -32,10 +33,43 @@ pub struct Advisory {
     pub malicious: bool,
     pub severity: Severity,
     versions: Vec<String>,
+    /// Each range's events in version order (OSV evaluates them sorted).
     ranges: Vec<Vec<Event>>,
     pub fixed: Vec<String>,
-    /// The entry as read, for the raw report.
-    pub raw: Value,
+    /// The entry as read, for the raw report (one copy shared by every
+    /// package the entry affects).
+    pub raw: Arc<Value>,
+}
+
+impl Event {
+    fn version(&self) -> &str {
+        match self {
+            Event::Introduced(v) | Event::Fixed(v) | Event::LastAffected(v) => v,
+        }
+    }
+}
+
+/// Sorts a range's events by version, as the OSV schema evaluates them
+/// (`introduced: "0"` is the lowest version; at equal versions an
+/// `introduced` comes first).
+fn sorted(mut events: Vec<Event>) -> Vec<Event> {
+    events.sort_by(|a, b| {
+        let zero = |e: &Event| matches!(e, Event::Introduced(v) if v == "0");
+        match (zero(a), zero(b)) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => compare(a.version(), b.version()).then_with(|| {
+                let rank = |e: &Event| match e {
+                    Event::Introduced(_) => 0,
+                    Event::LastAffected(_) => 1,
+                    Event::Fixed(_) => 2,
+                };
+                rank(a).cmp(&rank(b))
+            }),
+        }
+    });
+    events
 }
 
 impl Advisory {
@@ -101,12 +135,17 @@ impl Advisory {
 }
 
 /// Compares two versions token by token: digit runs numerically, other
-/// runs as text; a missing token sorts first (`1.0 < 1.0.1`). A generic
-/// order, right for the dotted versions of the fixture ecosystems and the
-/// common cases of real ones; explicit `versions` lists are matched
+/// runs as text (case-insensitive); build metadata after `+` is ignored.
+/// Where one version ends, missing numbers count as zero (`1.0 = 1.0.0`,
+/// `1.0 < 1.0.1`), a pre-release word sorts before the release
+/// (`1.0.0-rc1 < 1.0.0`, `1.0rc1 < 1.0`) and a post-release word after it
+/// (`1.0.post1 > 1.0`). A generic order, right for SemVer, PEP 440's
+/// common forms and dotted versions; explicit `versions` lists are matched
 /// exactly.
 pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
     fn tokens(s: &str) -> Vec<(bool, String)> {
+        let s = s.split('+').next().unwrap_or(s);
         let mut out: Vec<(bool, String)> = Vec::new();
         for c in s.chars() {
             if !c.is_ascii_alphanumeric() {
@@ -114,6 +153,7 @@ pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
                 continue;
             }
             let digit = c.is_ascii_digit();
+            let c = c.to_ascii_lowercase();
             match out.last_mut() {
                 Some((d, t)) if !t.is_empty() && *d == digit => t.push(c),
                 Some((d, t)) if t.is_empty() => {
@@ -126,30 +166,52 @@ pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
         out.retain(|(_, t)| !t.is_empty());
         out
     }
+    /// How a version that ended compares with the rest of the other one.
+    fn ended(rest: &[(bool, String)]) -> Ordering {
+        for (digit, t) in rest {
+            if *digit {
+                if t.trim_start_matches('0').is_empty() {
+                    continue;
+                }
+                return Ordering::Less;
+            }
+            return if matches!(
+                t.as_str(),
+                "post" | "p" | "pl" | "patch" | "r" | "rev" | "sp"
+            ) {
+                Ordering::Less
+            } else {
+                // A pre-release (alpha, beta, rc, dev, …) of the release
+                // that ended here.
+                Ordering::Greater
+            };
+        }
+        Ordering::Equal
+    }
     let (ta, tb) = (tokens(a), tokens(b));
     for i in 0..ta.len().max(tb.len()) {
         let ord = match (ta.get(i), tb.get(i)) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => return ended(&tb[i..]),
+            (Some(_), None) => return ended(&ta[i..]).reverse(),
             (Some((true, x)), Some((true, y))) => {
                 let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
                 x.len().cmp(&y.len()).then_with(|| x.cmp(y))
             }
             // A number sorts after text (1.0rc1 < 1.0.1).
-            (Some((true, _)), Some((false, _))) => std::cmp::Ordering::Greater,
-            (Some((false, _)), Some((true, _))) => std::cmp::Ordering::Less,
+            (Some((true, _)), Some((false, _))) => Ordering::Greater,
+            (Some((false, _)), Some((true, _))) => Ordering::Less,
             (Some((false, x)), Some((false, y))) => x.cmp(y),
         };
         if ord.is_ne() {
             return ord;
         }
     }
-    std::cmp::Ordering::Equal
+    Ordering::Equal
 }
 
 /// A package name as its ecosystem compares names: PyPI's normal form
-/// (PEP 503), others as written.
+/// (PEP 503), NuGet and Packagist case-insensitively, others as written.
 pub fn normalise(ecosystem: &str, name: &str) -> String {
     if ecosystem == "PyPI" {
         let mut out = String::new();
@@ -166,6 +228,8 @@ pub fn normalise(ecosystem: &str, name: &str) -> String {
             out.extend(c.to_lowercase());
         }
         out
+    } else if matches!(ecosystem, "NuGet" | "Packagist") {
+        name.to_lowercase()
     } else {
         name.to_owned()
     }
@@ -299,6 +363,7 @@ impl OsvDb {
             .next()
             .unwrap_or("")
             .to_owned();
+        let raw = Arc::new(entry.clone());
         let mut any = false;
         for a in &affected {
             let (Some(eco), Some(name)) = (
@@ -327,7 +392,7 @@ impl OsvDb {
                         events.push(Event::LastAffected(v.to_owned()));
                     }
                 }
-                ranges.push(events);
+                ranges.push(sorted(events));
             }
             let adv = Advisory {
                 id: id.clone(),
@@ -338,7 +403,7 @@ impl OsvDb {
                 versions: texts(&a["versions"]),
                 ranges,
                 fixed,
-                raw: entry.clone(),
+                raw: raw.clone(),
             };
             let key = (eco.clone(), normalise(&eco, name));
             self.by_package.entry(key).or_default().push(adv);
@@ -399,10 +464,63 @@ mod tests {
     fn versions_compare_token_by_token() {
         use std::cmp::Ordering::*;
         assert_eq!(compare("1.10", "1.9"), Greater);
-        assert_eq!(compare("1.0", "1.0.0"), Less);
+        assert_eq!(compare("1.0", "1.0.1"), Less);
         assert_eq!(compare("2.0", "2.0"), Equal);
         assert_eq!(compare("1.0rc1", "1.0.1"), Less);
         assert_eq!(compare("01.2", "1.2"), Equal);
+        // Review F3: missing numbers are zeros; pre-releases come before
+        // their release, post-releases after; build metadata is ignored.
+        assert_eq!(compare("1.0", "1.0.0"), Equal);
+        assert_eq!(compare("1.0.0", "1.0"), Equal);
+        assert_eq!(compare("1.0.0-rc1", "1.0.0"), Less);
+        assert_eq!(compare("1.0.0", "1.0.0-beta.1"), Greater);
+        assert_eq!(compare("1.0rc1", "1.0"), Less);
+        assert_eq!(compare("1.0.0-alpha", "1.0.0-beta"), Less);
+        assert_eq!(compare("1.0.post1", "1.0"), Greater);
+        assert_eq!(compare("1.0.0+build.5", "1.0.0"), Equal);
+        assert_eq!(compare("1.0.0-RC1", "1.0.0-rc1"), Equal);
+    }
+
+    /// Review F3, F4, F24: `last_affected`, several introduced/fixed pairs,
+    /// events listed out of order, pre-releases and equal versions written
+    /// differently all decide as the OSV schema evaluates them.
+    #[test]
+    fn ranges_evaluate_in_version_order() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "LA.json",
+            &json!({ "id": "GHSA-la", "affected": [{ "package": { "ecosystem": "npm", "name": "la" },
+                "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "1.0" }, { "last_affected": "1.4" }] }] }] }),
+        );
+        write(
+            dir.path(),
+            "PAIRS.json",
+            &json!({ "id": "GHSA-pairs", "affected": [{ "package": { "ecosystem": "npm", "name": "pairs" },
+                "ranges": [{ "type": "ECOSYSTEM", "events": [
+                    // Out of order on purpose: OSV sorts before evaluating.
+                    { "fixed": "2.5" }, { "introduced": "2.0" }, { "fixed": "1.0" }, { "introduced": "0" }
+                ] }] }] }),
+        );
+        write(
+            dir.path(),
+            "PRE.json",
+            &json!({ "id": "GHSA-pre", "affected": [{ "package": { "ecosystem": "npm", "name": "pre" },
+                "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "0.9.0" }, { "fixed": "1.0.0" }] }] }] }),
+        );
+        let db = OsvDb::load(dir.path()).unwrap();
+        let hit = |p: &str, v: &str| !db.matches("npm", p, v).is_empty();
+        assert!(hit("la", "1.4"), "last_affected is affected");
+        assert!(hit("la", "1.4.0"), "equal versions written differently");
+        assert!(!hit("la", "1.4.1"));
+        assert!(!hit("la", "0.9"));
+        assert!(hit("pairs", "0.5"));
+        assert!(!hit("pairs", "1.5"), "between the pairs");
+        assert!(hit("pairs", "2.1"), "re-introduced");
+        assert!(!hit("pairs", "2.5"));
+        assert!(hit("pre", "1.0.0-rc1"), "a pre-release precedes the fix");
+        assert!(!hit("pre", "1.0.0"));
+        assert!(!hit("pre", "1.0"), "1.0 is 1.0.0, the fixed version");
     }
 
     #[test]
@@ -446,6 +564,15 @@ mod tests {
         assert!(db.matches("npm", "lib", "1.2.0").is_empty(), "fixed");
         assert_eq!(db.matches("npm", "lib", "0.9.0").len(), 1, "listed");
         assert!(db.matches("npm", "lib", "5.0.0").is_empty(), "withdrawn");
+        // Review F9: NuGet and Packagist names match case-insensitively.
+        write(
+            dir.path(),
+            "NUGET.json",
+            &json!({ "id": "GHSA-nu", "affected": [{ "package": { "ecosystem": "NuGet", "name": "Evil.Package" }, "versions": ["1.0.0"] }] }),
+        );
+        let nu = OsvDb::load(dir.path()).unwrap();
+        assert_eq!(nu.matches("NuGet", "evil.package", "1.0.0").len(), 1);
+        std::fs::remove_file(dir.path().join("NUGET.json")).unwrap();
         let f = db.matches("npm", "lib", "1.0.0")[0].finding("lib", "1.0.0");
         assert_eq!((f.kind, f.severity), (FindingKind::Vuln, Severity::Medium));
         assert_eq!(f.fixed_in, ["1.2.0"]);

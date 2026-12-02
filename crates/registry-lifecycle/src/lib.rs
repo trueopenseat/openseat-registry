@@ -267,13 +267,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 
     /// Raises the scan jobs of `artifact` to `prio` (a first request for a
     /// file pre-scanned at a lower priority; AD-32: priority only rises).
-    pub async fn lift_scans(&self, artifact: &Artifact, prio: i64) -> Result<()> {
+    pub async fn lift_scans(
+        &self,
+        repo: &Repository,
+        artifact: &Artifact,
+        prio: i64,
+    ) -> Result<()> {
         let mut ob = Outbox::new();
         // Raising a job's priority enqueues it if it is missing, so a
-        // content adapter's scan, which only an eligible repository may
-        // create (AD-60), is left as it is.
+        // content adapter's scan is lifted only for a repository that may
+        // send it the file (AD-60).
         for s in self.covering(&artifact.media_type) {
-            if s.egress != Egress::Content {
+            if eligible(s, repo) {
                 ob.job(self.scan_for(artifact, s, prio));
             }
         }
@@ -304,7 +309,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 "adapter": s.name,
                 "egress": s.egress.as_str(),
                 "db_epoch": "0",
-                "cause": cause_of(prio),
+                "cause": priority_band(prio),
                 // The signed URL is issued at lease time (its expiry runs
                 // from the grant), so the stored payload holds none.
                 "blob_url": Value::Null,
@@ -359,9 +364,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// Whether some current decision of `digest` sits in a repository
     /// that may send it to `adapter` (AD-60: checked again when a job is
     /// leased; a non-`content` adapter is always eligible).
+    /// An adapter no longer registered is not eligible: nothing says
+    /// where it would send the file (review F7).
     pub async fn content_eligible(&self, digest: Digest, adapter: &str) -> Result<bool> {
         let Some(s) = self.scanner(adapter) else {
-            return Ok(true);
+            return Ok(false);
         };
         if s.egress != Egress::Content {
             return Ok(true);
@@ -813,8 +820,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         // racing writers commits last sees both (story
                         // 3.1: two required adapters; one file uploaded to
                         // two repositories at once).
+                        // The verdict is committed: a failure here is
+                        // logged, not the result's (review F18); the
+                        // scheduler's sweeps and the next verdict
+                        // evaluate again.
                         let mut out = out;
-                        out.extend(Box::pin(self.evaluate_digest(digest, None)).await?);
+                        match Box::pin(self.evaluate_digest(digest, None)).await {
+                            Ok(more) => out.extend(more),
+                            Err(e) => {
+                                tracing::warn!(%digest, error = %e, "re-evaluating after a recorded verdict failed");
+                            }
+                        }
                         return Ok(out);
                     }
                     return Ok(out);
@@ -1384,8 +1400,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 }
 
 /// The scan cause a priority band stands for (job-lease.yaml E03
-/// `ScanPayload.cause`).
-fn cause_of(prio: i64) -> &'static str {
+/// `ScanPayload.cause`; the `priority_band` label of
+/// `registry.scan.duration`).
+pub fn priority_band(prio: i64) -> &'static str {
     use registry_types::event::priority;
     match prio {
         p if p <= priority::FIRST_FETCH => "first_fetch",

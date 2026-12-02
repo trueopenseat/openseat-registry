@@ -965,10 +965,12 @@ async fn declared_digests_and_the_upload_limit_are_enforced() {
     }
 }
 
-/// Review F14: a `findings` or `malicious` verdict rejects the upload with
-/// `lifecycle.policy_denied`; it is never listed or served.
+/// Review F14 (story 1.x), updated by OQ-31 (story 3.1): a `findings`
+/// verdict rejects the upload with `lifecycle.policy_denied`; a
+/// `malicious` one quarantines it with `policy.malicious`. Neither is ever
+/// listed or served.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bad_verdict_rejects_the_upload() {
+async fn a_bad_verdict_is_never_served() {
     let reg: Reg = start(Backend::Sqlite).await;
     reg.repo("stubs").await;
     // A finding rejects; a malicious verdict quarantines (owner ruling

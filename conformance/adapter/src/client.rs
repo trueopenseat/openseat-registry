@@ -261,13 +261,24 @@ impl Client {
         r.body["token"].as_str().unwrap_or_default().to_owned()
     }
 
-    /// Events of `event_type` after `after`.
+    /// Every event of `event_type`, oldest first, page by page.
     pub async fn events(&self, event_type: &str) -> Vec<Value> {
-        let r = self
-            .get(&format!(
-                "/api/v1/events?after=0&limit=1000&type={event_type}"
-            ))
-            .await;
-        r.body["items"].as_array().cloned().unwrap_or_default()
+        let mut out = Vec::new();
+        let mut after = 0;
+        loop {
+            let r = self
+                .get(&format!(
+                    "/api/v1/events?after={after}&limit=1000&type={event_type}"
+                ))
+                .await;
+            let items = r.body["items"].as_array().cloned().unwrap_or_default();
+            let last = r.body["last_seq"].as_i64().unwrap_or(after);
+            let full = items.len() == 1000;
+            out.extend(items);
+            if !full || last <= after {
+                return out;
+            }
+            after = last;
+        }
     }
 }

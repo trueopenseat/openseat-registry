@@ -95,7 +95,12 @@ impl Settings {
                     s.feeds.clear();
                     for f in list {
                         match f.as_str() {
-                            Some(u) if !u.is_empty() => s.feeds.push(u.to_owned()),
+                            Some(u) if !u.is_empty() => {
+                                if let Err(p) = feed::check_source(u) {
+                                    return bad("feeds", &p);
+                                }
+                                s.feeds.push(u.to_owned());
+                            }
                             _ => return bad("feeds", "a list of feed URLs"),
                         }
                     }
@@ -106,11 +111,12 @@ impl Settings {
                 },
                 ("ecosystems", toml::Value::Table(map)) => {
                     for (purl_type, eco) in map {
-                        match eco.as_str() {
-                            Some(e) if !e.is_empty() => {
-                                s.ecosystems.insert(purl_type.clone(), e.to_owned());
-                            }
-                            _ => return bad("ecosystems", "purl type = \"OSV ecosystem\""),
+                        let set = eco
+                            .as_str()
+                            .ok_or_else(|| "purl type = \"OSV ecosystem\"".to_owned())
+                            .and_then(|e| s.set_ecosystem(purl_type, e));
+                        if let Err(p) = set {
+                            return bad("ecosystems", &p);
                         }
                     }
                 }
@@ -121,6 +127,36 @@ impl Settings {
             }
         }
         Ok(s)
+    }
+}
+
+impl Settings {
+    /// Maps purl type `purl_type` to OSV ecosystem `ecosystem` (both
+    /// non-empty; the type is matched lowercase, as purls write it).
+    pub fn set_ecosystem(&mut self, purl_type: &str, ecosystem: &str) -> Result<(), String> {
+        let (ty, eco) = (purl_type.trim(), ecosystem.trim());
+        if ty.is_empty() || eco.is_empty() {
+            return Err("purl type = \"OSV ecosystem\", neither empty".to_owned());
+        }
+        self.ecosystems
+            .insert(ty.to_ascii_lowercase(), eco.to_owned());
+        Ok(())
+    }
+}
+
+/// The name and version OSV files `name@version` under in `ecosystem`:
+/// Maven names are `group:artifact`; Go versions have no leading `v`.
+pub fn osv_coordinates(ecosystem: &str, name: &str, version: &str) -> (String, String) {
+    match ecosystem {
+        "Maven" => match name.rsplit_once('/') {
+            Some((group, artifact)) => (format!("{group}:{artifact}"), version.to_owned()),
+            None => (name.to_owned(), version.to_owned()),
+        },
+        "Go" => (
+            name.to_owned(),
+            version.strip_prefix('v').unwrap_or(version).to_owned(),
+        ),
+        _ => (name.to_owned(), version.to_owned()),
     }
 }
 
@@ -187,6 +223,9 @@ impl OsvAdapter {
         worker: &str,
         settings: Settings,
     ) -> Result<Self, String> {
+        // A refresh cut short between its two renames left the previous
+        // data aside: put it back before reading (review F2).
+        feed::recover(&settings.db_dir)?;
         let db = OsvDb::load(&settings.db_dir)?;
         tracing::info!(adapter = %name, entries = db.entries(), epoch = %db.epoch(), "OSV data loaded");
         Ok(Self {
@@ -236,6 +275,7 @@ impl OsvAdapter {
         let Some(ecosystem) = self.settings.ecosystems.get(&ty) else {
             return base.unsupported(&format!("no OSV ecosystem for purl type `{ty}`"));
         };
+        let (name, version) = osv_coordinates(ecosystem, &name, &version);
         let matched = db.matches(ecosystem, &name, &version);
         let findings = matched.iter().map(|a| a.finding(&name, &version)).collect();
         let report = serde_json::json!({
@@ -244,7 +284,7 @@ impl OsvAdapter {
             "name": name,
             "version": version,
             "db_epoch": db.epoch(),
-            "matches": matched.iter().map(|a| a.raw.clone()).collect::<Vec<_>>(),
+            "matches": matched.iter().map(|a| a.raw.as_ref().clone()).collect::<Vec<_>>(),
         });
         base.completed(findings).with_report(Report::of(
             REPORT_MEDIA_TYPE,
@@ -266,17 +306,20 @@ impl OsvAdapter {
     }
 
     /// Reads the job's bytes by its signed URL and checks they are its
-    /// digest (a wrong or expired URL is a failed attempt).
-    async fn check_bytes(&self, job: &LeasedJob) -> Result<(), String> {
+    /// digest (a wrong or expired URL is a failed attempt). `Err` is
+    /// `(code, message)`: `osv.blob_unreadable`, or `osv.digest_mismatch`
+    /// when the bytes are not the job's digest.
+    async fn check_bytes(&self, job: &LeasedJob) -> Result<(), (&'static str, String)> {
+        const UNREADABLE: &str = "osv.blob_unreadable";
         let Some(url) = job.payload["blob_url"].as_str() else {
-            return Err("the job carries no blob URL".to_owned());
+            return Err((UNREADABLE, "the job carries no blob URL".to_owned()));
         };
         let want = job.payload["digest"].as_str().unwrap_or_default();
         let file = self
             .client
             .read_blob(url, BlobLimits::for_job(job))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (UNREADABLE, e.to_string()))?;
         let got = tokio::task::spawn_blocking(move || {
             use std::io::Read;
             let mut h = sha2::Sha256::new();
@@ -292,10 +335,13 @@ impl OsvAdapter {
             Ok::<_, std::io::Error>(format!("sha256:{}", hex::encode(h.finalize())))
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (UNREADABLE, e.to_string()))?
+        .map_err(|e| (UNREADABLE, e.to_string()))?;
         if got != want {
-            return Err(format!("the blob URL gave {got}, not {want}"));
+            return Err((
+                "osv.digest_mismatch",
+                format!("the blob URL gave {got}, not {want}"),
+            ));
         }
         Ok(())
     }
@@ -305,11 +351,11 @@ impl OsvAdapter {
         let timeout = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(0).max(1));
         let work = async {
             self.check_bytes(job).await?;
-            Ok::<_, String>(self.scan(job))
+            Ok::<_, (&str, String)>(self.scan(job))
         };
         match tokio::time::timeout(timeout, work).await {
             Ok(Ok(env)) => env.into_result(job),
-            Ok(Err(e)) => Self::failed(job, "osv.blob_unreadable", e),
+            Ok(Err((code, e))) => Self::failed(job, code, e),
             Err(_) => Self::failed(
                 job,
                 "osv.timeout",
@@ -318,8 +364,42 @@ impl OsvAdapter {
         }
     }
 
+    /// Answers one leased job while keeping its lease: a heartbeat every
+    /// third of the lease TTL (job-lease.yaml), so a slow read or a
+    /// queue of jobs never outlives the lease. A heartbeat answering
+    /// `cancel` ends the work with outcome `cancelled`.
+    pub async fn work(&self, job: &LeasedJob) -> JobResult {
+        let ttl = u64::try_from(job.lease_ttl_ms).unwrap_or(0);
+        let every = Duration::from_millis((ttl / 3).max(50));
+        let answer = self.answer(job);
+        tokio::pin!(answer);
+        loop {
+            tokio::select! {
+                r = &mut answer => return r,
+                () = tokio::time::sleep(every) => {
+                    match self.client.heartbeat(&job.id, job.fencing).await {
+                        Ok(h) if h.cancel => {
+                            return JobResult {
+                                fencing: job.fencing,
+                                idempotency_key: job.idempotency_key.clone(),
+                                outcome: JobOutcome::Cancelled,
+                                result: None,
+                                error: None,
+                            };
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(adapter = %self.name, job = %job.id, error = %e, "heartbeat failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Leases and answers scan jobs until `stop` turns true, refreshing
-    /// the feeds every `refresh` when there are any.
+    /// the feeds every `refresh` when there are any. The jobs of one lease
+    /// are answered together, each under its own heartbeat.
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
         if !self.settings.feeds.is_empty() {
             let me = self.clone();
@@ -361,14 +441,20 @@ impl OsvAdapter {
                     continue;
                 }
             };
+            let mut batch = tokio::task::JoinSet::new();
             for job in jobs {
-                let result = self.answer(&job).await;
-                if let Err(e) = self.client.result(&job.id, result).await {
-                    // A lost lease or a refused result: the job is someone
-                    // else's now (or retried); never re-posted as new work.
-                    tracing::warn!(adapter = %self.name, job = %job.id, error = %e, "the result was not taken");
-                }
+                let me = self.clone();
+                batch.spawn(async move {
+                    let result = me.work(&job).await;
+                    if let Err(e) = me.client.result(&job.id, result).await {
+                        // A lost lease or a refused result: the job is
+                        // someone else's now (or retried); never re-posted
+                        // as new work.
+                        tracing::warn!(adapter = %me.name, job = %job.id, error = %e, "the result was not taken");
+                    }
+                });
             }
+            while batch.join_next().await.is_some() {}
         }
     }
 }
@@ -418,5 +504,134 @@ mod tests {
         );
         let d = Settings::from_toml(None, PathBuf::from("/x")).unwrap();
         assert!(d.feeds.is_empty(), "no feed unless an operator sets one");
+        // Review F10, F32: purl types are matched lowercase; empty sides
+        // and unreadable feed sources are refused.
+        let upper: toml::Table =
+            toml::from_str("[ecosystems]\nGeneric = \"OpenSeat-Stub\"\n").unwrap();
+        let s = Settings::from_toml(Some(&upper), PathBuf::new()).unwrap();
+        assert_eq!(s.ecosystems["generic"], "OpenSeat-Stub");
+        let mut s = Settings::new(PathBuf::new());
+        assert!(s.set_ecosystem("generic", " ").is_err());
+        assert!(s.set_ecosystem("", "PyPI").is_err());
+        for bad in [
+            "feeds = [\"htps://x/all.zip\"]\n",
+            "feeds = [\"https://x/all.rar\"]\n",
+        ] {
+            let t: toml::Table = toml::from_str(bad).unwrap();
+            assert_eq!(
+                Settings::from_toml(Some(&t), PathBuf::new()).unwrap_err().0,
+                "feeds"
+            );
+        }
+    }
+
+    /// Review F5, F6: Maven names are `group:artifact` and Go versions
+    /// lose their `v`, as OSV files them.
+    #[test]
+    fn purls_map_to_osv_coordinates() {
+        let (ty, name, version) = parse_purl("pkg:maven/org.example/evil@1.0").unwrap();
+        assert_eq!(ty, "maven");
+        assert_eq!(
+            osv_coordinates("Maven", &name, &version),
+            ("org.example:evil".to_owned(), "1.0".to_owned())
+        );
+        let (_, name, version) = parse_purl("pkg:golang/github.com/x/y@v1.2.3").unwrap();
+        assert_eq!(
+            osv_coordinates("Go", &name, &version),
+            ("github.com/x/y".to_owned(), "1.2.3".to_owned())
+        );
+        assert_eq!(
+            osv_coordinates("npm", "@s/n", "v1"),
+            ("@s/n".to_owned(), "v1".to_owned())
+        );
+    }
+
+    /// A lease client whose blob reads take `delay`, counting heartbeats.
+    struct Slow {
+        delay: Duration,
+        beats: std::sync::atomic::AtomicUsize,
+        cancel: bool,
+    }
+
+    impl LeaseClient for Slow {
+        fn lease(
+            &self,
+            _: LeaseRequest,
+        ) -> registry_worker_kit::BoxFuture<'_, registry_types::Result<Vec<LeasedJob>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn heartbeat(
+            &self,
+            _: &str,
+            _: i64,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::Heartbeat>,
+        > {
+            self.beats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let cancel = self.cancel;
+            Box::pin(async move {
+                Ok(registry_worker_kit::Heartbeat {
+                    lease_expires_at: String::new(),
+                    cancel,
+                })
+            })
+        }
+        fn result(
+            &self,
+            _: &str,
+            _: JobResult,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::ResultStatus>,
+        > {
+            Box::pin(async { Ok(registry_worker_kit::ResultStatus::Recorded) })
+        }
+        fn read_blob(
+            &self,
+            _: &str,
+            _: BlobLimits,
+        ) -> registry_worker_kit::BoxFuture<'_, registry_types::Result<std::fs::File>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(tempfile::tempfile().unwrap())
+            })
+        }
+    }
+
+    fn slow_job() -> LeasedJob {
+        serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-4000-8000-000000000001", "kind": "scan", "pool": "scanners",
+            "payload": { "blob_url": "x", "purl": "pkg:npm/a@1",
+                         "digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+            "fencing": 1, "attempt": 1, "lease_expires_at": "", "lease_ttl_ms": 150,
+            "timeout_ms": 5000, "idempotency_key": "k"
+        }))
+        .unwrap()
+    }
+
+    /// Review F11: a scan longer than its lease heartbeats meanwhile, and a
+    /// heartbeat answering `cancel` ends it as `cancelled`.
+    #[tokio::test]
+    async fn long_scans_heartbeat_and_stop_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Arc::new(Slow {
+            delay: Duration::from_millis(400),
+            beats: Default::default(),
+            cancel: false,
+        });
+        let a =
+            OsvAdapter::new(slow.clone(), "osv", "w", Settings::new(dir.path().into())).unwrap();
+        let r = a.work(&slow_job()).await;
+        assert_eq!(r.outcome, JobOutcome::Done, "{:?}", r.error);
+        assert!(slow.beats.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        let cancelling = Arc::new(Slow {
+            delay: Duration::from_millis(400),
+            beats: Default::default(),
+            cancel: true,
+        });
+        let a = OsvAdapter::new(cancelling, "osv", "w", Settings::new(dir.path().into())).unwrap();
+        assert_eq!(a.work(&slow_job()).await.outcome, JobOutcome::Cancelled);
     }
 }

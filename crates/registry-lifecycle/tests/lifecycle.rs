@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use registry_blob::{BlobStore, bytes_stream};
 use registry_lifecycle::policy::RequiredClean;
-use registry_lifecycle::{Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source, Staged};
+use registry_lifecycle::{Egress, Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source, Staged};
 use registry_store::kinds::render_job;
 use registry_store::{
     EventRepo, JobRepo, LifecycleRepo, OrgRepo, Organisation, Outbox, Repository, RepositoryRepo,
@@ -619,10 +619,139 @@ async fn lift_scans_only_raises_priority() {
             .priority
     };
     assert_eq!(prio().await, 50);
-    lc.lift_scans(&a, 80).await.unwrap();
+    lc.lift_scans(&repo, &a, 80).await.unwrap();
     assert_eq!(prio().await, 50);
-    lc.lift_scans(&a, 0).await.unwrap();
+    lc.lift_scans(&repo, &a, 0).await.unwrap();
     assert_eq!(prio().await, 0);
+}
+
+fn lifecycle_with(
+    lc: &Lifecycle<SqlStore>,
+    blobs: &BlobStore,
+    scanners: Vec<ScannerReg>,
+) -> Lifecycle<SqlStore> {
+    Lifecycle::new(
+        lc.store().clone(),
+        blobs.clone(),
+        Arc::new(RequiredClean),
+        scanners,
+        Arc::new(SystemClock),
+    )
+}
+
+fn reg(name: &str, egress: Egress) -> ScannerReg {
+    ScannerReg {
+        name: name.into(),
+        required: true,
+        media_types: vec![MEDIA.into()],
+        egress,
+        egress_hosts: if egress == Egress::Content {
+            vec!["scanner.example".into()]
+        } else {
+            Vec::new()
+        },
+        ..ScannerReg::default()
+    }
+}
+
+/// Review F25 (gap): a private repository that withdrew its opt-in while
+/// a file waits on a required `content` adapter that has not answered
+/// fails closed when the other required verdict arrives, naming the
+/// adapter and `egress_not_permitted`; it is never published. An adapter
+/// no longer registered is never content-eligible (F7).
+#[tokio::test]
+async fn an_opt_in_withdrawn_while_scanning_fails_closed() {
+    let (_dir, base, blobs, repo) = setup().await;
+    let lc = lifecycle_with(
+        &base,
+        &blobs,
+        vec![reg("meta", Egress::Metadata), reg("ct", Egress::Content)],
+    );
+    let mut private = repo.clone();
+    private.visibility = Visibility::Private;
+    private.config = serde_json::json!({ "scanning": { "content_opt_in": ["ct"] } });
+    let private = lc
+        .store()
+        .update_repository(&private, Outbox::new(), 2)
+        .await
+        .unwrap();
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &private, "1.0", b"withdrawn").await;
+    let d = lc.validated(&p, &private, &d, &a, 10).await.unwrap();
+    assert_eq!(d.state, DecisionState::Scanning);
+    assert!(lc.content_eligible(a.digest, "ct").await.unwrap());
+    let mut withdrawn = private.clone();
+    withdrawn.config = serde_json::json!({});
+    lc.store()
+        .update_repository(&withdrawn, Outbox::new(), 3)
+        .await
+        .unwrap();
+    assert!(!lc.content_eligible(a.digest, "ct").await.unwrap());
+    assert!(!lc.content_eligible(a.digest, "gone").await.unwrap());
+    let out = lc
+        .record_verdict(
+            None,
+            NewVerdict {
+                adapter: "meta".into(),
+                ..clean(a.digest)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].state, DecisionState::Quarantined);
+    assert_eq!(
+        out[0].reason.as_deref(),
+        Some("lifecycle.scanner_unavailable")
+    );
+    let q = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.quarantined"))
+        .await
+        .unwrap();
+    assert_eq!(
+        q[0].payload["detail"],
+        serde_json::json!({ "adapter": "ct", "cause": "egress_not_permitted" })
+    );
+}
+
+/// Review F16: a first request lifts a content adapter's scan for a
+/// repository that may send it the file, and never creates one for a
+/// private repository without opt-in.
+#[tokio::test]
+async fn lift_scans_follows_content_eligibility() {
+    let (_dir, base, blobs, repo) = setup().await;
+    let mut advisory = reg("ct", Egress::Content);
+    advisory.required = false;
+    let lc = lifecycle_with(&base, &blobs, vec![reg("meta", Egress::Metadata), advisory]);
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"lifted").await;
+    lc.validated(&p, &repo, &d, &a, 50).await.unwrap();
+    let key = format!("scan:{}:ct:1:0", a.digest);
+    let job = || async { lc.store().job_by_key("scan", &key).await.unwrap() };
+    assert_eq!(job().await.unwrap().priority, 50);
+    lc.lift_scans(&repo, &a, 0).await.unwrap();
+    assert_eq!(job().await.unwrap().priority, 0, "public: lifted");
+
+    let mut private = repo.clone();
+    private.visibility = Visibility::Private;
+    let private = lc
+        .store()
+        .update_repository(&private, Outbox::new(), 2)
+        .await
+        .unwrap();
+    let (d2, a2) = staged(&lc, &blobs, &private, "2.0", b"not lifted").await;
+    lc.validated(&p, &private, &d2, &a2, 50).await.unwrap();
+    lc.lift_scans(&private, &a2, 0).await.unwrap();
+    let key2 = format!("scan:{}:ct:1:0", a2.digest);
+    assert!(
+        lc.store()
+            .job_by_key("scan", &key2)
+            .await
+            .unwrap()
+            .is_none(),
+        "no content job for a private repository without opt-in"
+    );
 }
 
 /// The index is history, the download gate is live (AD-17, AD-30): a file

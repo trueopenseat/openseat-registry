@@ -58,6 +58,18 @@ fn osv_settings(config: &Config, name: &str) -> Result<registry_adapter_osv::Set
 /// (AD-42), then the settings of the embedded adapters it names.
 pub fn check_config(config: &Config) -> Result<(), Error> {
     config.check(embeddable_adapters())?;
+    // Only the embedded OSV adapter reads settings; on any other they
+    // would be ignored silently (review F33).
+    for (name, s) in &config.scanners {
+        if s.embedded && s.settings.is_some() && name != "osv" {
+            let key = format!("scanners.{name}.settings");
+            return Err(Error::new(
+                RegistryCode::ConfigInvalid,
+                format!("`{key}`: this embedded adapter reads no settings"),
+            )
+            .with_detail(serde_json::json!({ "key": key, "problem": "this embedded adapter reads no settings" })));
+        }
+    }
     #[cfg(feature = "embedded-osv")]
     for (name, s) in &config.scanners {
         if s.embedded && name == "osv" {
@@ -265,6 +277,51 @@ pub fn scanner_regs(config: &Config) -> Vec<ScannerReg> {
         .collect()
 }
 
+/// A registration as the audit keeps it (`scanner_registrations` and the
+/// `scanner.*` events): the effective table, with every URL in its
+/// adapter `settings` stripped of user info, query and fragment, which
+/// may hold credentials or signatures (review F8). A change of the rest
+/// of a URL is still recorded.
+pub fn audit_registration(s: &crate::config::ScannerCfg) -> serde_json::Value {
+    fn redact_url(text: &str) -> Option<String> {
+        let (scheme, rest) = text.split_once("://")?;
+        let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+        let (main, tail) = rest.split_at(cut);
+        let (authority, path) = match main.find('/') {
+            Some(i) => main.split_at(i),
+            None => (main, ""),
+        };
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.len() == authority.len() && tail.is_empty() {
+            return None;
+        }
+        let user = if host.len() == authority.len() {
+            ""
+        } else {
+            "redacted@"
+        };
+        let tail = if tail.is_empty() { "" } else { "?redacted" };
+        Some(format!("{scheme}://{user}{host}{path}{tail}"))
+    }
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(t) => {
+                if let Some(r) = redact_url(t) {
+                    *t = r;
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
+            serde_json::Value::Object(o) => o.values_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    if let Some(settings) = v.get_mut("settings") {
+        walk(settings);
+    }
+    v
+}
+
 /// Records, once, a change of the adapter registrations since the last
 /// start (story 3.1 crit 1; AD-59): `scanner.registered`, `.updated` and
 /// `.removed` with principal system, in the transaction that saves them.
@@ -278,7 +335,7 @@ async fn record_scanner_registrations(
     use registry_types::Principal;
     use registry_types::event::{self as ev, subject};
     use std::collections::BTreeMap;
-    let as_json = |s: &crate::config::ScannerCfg| serde_json::to_value(s).unwrap_or_default();
+    let as_json = |s: &crate::config::ScannerCfg| audit_registration(s);
     let next: BTreeMap<String, String> = config
         .scanners
         .iter()
