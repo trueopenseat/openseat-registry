@@ -35,6 +35,8 @@ tempfile.workspace = true
 registry-server = { workspace = true, features = ["test-fixtures"] }
 registry-testkit.workspace = true
 registry-adapter-kit.workspace = true
+registry-store.workspace = true
+registry-blob.workspace = true
 reqwest.workspace = true
 axum.workspace = true
 

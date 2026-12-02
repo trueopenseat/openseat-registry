@@ -1137,6 +1137,13 @@ async fn list_jobs(
                 "lease_expires_at": j.lease_expires_at.map(rfc3339),
                 "last_error": j.last_error,
                 "created_at": rfc3339(j.created_at),
+                // E03: what an operator (and the adapter kit) needs to
+                // see a scan's subject, adapter and outcome.
+                "idempotency_key": j.idempotency_key,
+                "fencing": j.fencing,
+                "subject_digest": j.subject_digest.map(|d| d.to_string()),
+                "payload": j.payload,
+                "result": j.result,
             })
         })
         .collect();

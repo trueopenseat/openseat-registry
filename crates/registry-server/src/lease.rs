@@ -128,7 +128,7 @@ impl LeaseBackend {
     /// failure (retried, then dead); `unsupported` completes the job with
     /// no verdict and fails closed what waits on a required adapter;
     /// `completed` stores its reports as blobs, then the verdict (with the
-    /// reports replaced by `{media_type, digest, size}`), then completes.
+    /// reports replaced by `report_blobs`), then completes.
     async fn scan_result(&self, job: &Job, r: &JobResult) -> Result<ResultStatus> {
         let result = r.result.clone().ok_or_else(|| result_invalid("result"))?;
         let env = Envelope::parse(&result).map_err(|f| result_invalid(&f))?;
@@ -210,7 +210,8 @@ impl LeaseBackend {
     }
 
     /// Writes each report as a blob and returns the envelope to store,
-    /// its reports replaced by `{media_type, digest, size}`.
+    /// its `reports` replaced by `report_blobs: [{media_type, digest,
+    /// size}]`.
     async fn store_reports(&self, env: &Envelope, result: &Value) -> Result<Value> {
         let mut stored = result.clone();
         if env.reports.is_empty() {
@@ -235,7 +236,12 @@ impl LeaseBackend {
             }));
         }
         self.store.put_blobs(&rows).await?;
-        stored["reports"] = Value::from(refs);
+        // The bytes are blobs now; the verdict keeps where they are, under
+        // a key of its own, so the stored envelope still reads as v1.
+        if let Some(obj) = stored.as_object_mut() {
+            obj.remove("reports");
+            obj.insert("report_blobs".to_owned(), Value::from(refs));
+        }
         Ok(stored)
     }
 }
