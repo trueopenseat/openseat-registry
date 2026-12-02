@@ -341,6 +341,18 @@ pub async fn days_close_once_and_exactly<S: Store>(s: &S) {
             .unwrap(),
         vec![]
     );
+    // Open bounds list the day under any database collation.
+    for (from, to) in [
+        (None, None),
+        (Some(day.as_str()), None),
+        (None, Some(day.as_str())),
+    ] {
+        assert_eq!(
+            s.list_snapshot_days(from, to, 10).await.unwrap(),
+            vec![closed.clone()],
+            "from {from:?} to {to:?}"
+        );
+    }
     // An expired lease is fenced out too.
     assert_eq!(
         s.close_snapshot_day(
