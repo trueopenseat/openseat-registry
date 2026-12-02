@@ -35,6 +35,48 @@ impl UpstreamRepo for SqlStore {
         now: Millis,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        // Files the upstream no longer lists are gone (yanked, deleted).
+        let known = sqlx::query(
+            "SELECT version, filename FROM upstream_files WHERE repo_id = $1 AND package = $2",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        for row in &known {
+            let (version, filename): (String, String) =
+                (get(row, "version")?, get(row, "filename")?);
+            if files
+                .iter()
+                .any(|f| f.version == version && f.filename == filename)
+            {
+                continue;
+            }
+            sqlx::query(
+                "DELETE FROM upstream_files
+                 WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4",
+            )
+            .bind(repo.to_string())
+            .bind(package.to_owned())
+            .bind(version)
+            .bind(filename)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        sqlx::query(
+            "INSERT INTO upstream_checks (repo_id, package, checked_at, found) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (repo_id, package) DO UPDATE
+                SET checked_at = excluded.checked_at, found = excluded.found",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .bind(now)
+        .bind(i64::from(!files.is_empty()))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
         for f in files {
             sqlx::query(
                 "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
@@ -103,6 +145,38 @@ impl UpstreamRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(upstream_from).collect()
+    }
+
+    async fn upstream_checked_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> StoreResult<Option<Millis>> {
+        let row = sqlx::query(
+            "SELECT checked_at FROM upstream_checks WHERE repo_id = $1 AND package = $2",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(|r| get(r, "checked_at")).transpose()
+    }
+
+    async fn forget_upstream(&self, repo: RepoId, outbox: Outbox, now: Millis) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        for table in ["upstream_files", "upstream_checks"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE repo_id = $1"
+            )))
+            .bind(repo.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
     }
 
     async fn upstream_packages(

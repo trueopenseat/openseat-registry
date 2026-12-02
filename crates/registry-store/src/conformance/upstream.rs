@@ -15,8 +15,8 @@ fn seen(version: &str, filename: &str, sha: Option<&str>) -> ObservedFile {
 }
 
 /// A proxy repository has no `observed_from` until its first observation;
-/// observations upsert by file, keep files no longer listed, and commit
-/// their outbox with them.
+/// observations upsert by file, drop files no longer listed, record the
+/// package's check time found or not, and commit their outbox with them.
 pub async fn upstream_observations<S: Store>(s: &S) {
     let o = org("acme");
     s.insert_org(&o, Outbox::new(), T0).await.unwrap();
@@ -25,6 +25,7 @@ pub async fn upstream_observations<S: Store>(s: &S) {
     r.observed_from = None;
     s.insert_repository(&r, Outbox::new(), T0).await.unwrap();
     assert_eq!(s.upstream_files(r.id, "pkg").await.unwrap(), vec![]);
+    assert_eq!(s.upstream_checked_at(r.id, "pkg").await.unwrap(), None);
 
     let mut ob = Outbox::new();
     ob.job(render_job(r.id, Some("pkg")));
@@ -52,8 +53,9 @@ pub async fn upstream_observations<S: Store>(s: &S) {
     assert_eq!(files[0].upstream_sha256.as_deref(), Some("aa"));
     assert_eq!((files[0].observed_at, files[0].refreshed_at), (T0, T0));
     assert_eq!(files[1].upstream_sha256, None);
+    assert_eq!(s.upstream_checked_at(r.id, "pkg").await.unwrap(), Some(T0));
 
-    // A later observation refreshes what is listed and keeps the rest.
+    // A later observation refreshes what is listed and drops the rest.
     s.observe_upstream(
         r.id,
         "pkg",
@@ -70,7 +72,18 @@ pub async fn upstream_observations<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(f2.upstream_sha256.as_deref(), Some("bb"));
     assert_eq!((f2.observed_at, f2.refreshed_at), (T0, T0 + 86_400_000));
-    assert_eq!(s.upstream_files(r.id, "pkg").await.unwrap().len(), 2);
+    assert_eq!(s.upstream_files(r.id, "pkg").await.unwrap().len(), 1);
+    assert_eq!(
+        s.upstream_file(r.id, "pkg", "1.0", "pkg-1.0.tar.gz")
+            .await
+            .unwrap(),
+        None,
+        "no longer listed upstream"
+    );
+    assert_eq!(
+        s.upstream_checked_at(r.id, "pkg").await.unwrap(),
+        Some(T0 + 86_400_000)
+    );
     assert_eq!(
         s.repository(r.id).await.unwrap().unwrap().observed_from,
         Some(registry_types::time::utc_date(T0)),
@@ -102,6 +115,172 @@ pub async fn upstream_observations<S: Store>(s: &S) {
         s.upstream_packages(r.id, Some("alpha"), 1).await.unwrap(),
         ["pkg"]
     );
+
+    // A package the upstream does not have is checked all the same.
+    s.observe_upstream(r.id, "ghost", &[], Outbox::new(), T0 + 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.upstream_checked_at(r.id, "ghost").await.unwrap(),
+        Some(T0 + 5)
+    );
+    assert_eq!(s.upstream_files(r.id, "ghost").await.unwrap(), vec![]);
+    // And one it stopped having loses its files.
+    s.observe_upstream(r.id, "zeta", &[], Outbox::new(), T0 + 6)
+        .await
+        .unwrap();
+    assert_eq!(s.upstream_files(r.id, "zeta").await.unwrap(), vec![]);
+    assert_eq!(
+        s.upstream_packages(r.id, None, 10).await.unwrap(),
+        ["alpha", "pkg"]
+    );
+
+    // A new upstream: everything observed is forgotten, with the outbox.
+    let mut ob = Outbox::new();
+    ob.job(render_job(r.id, None));
+    s.forget_upstream(r.id, ob, T0 + 7).await.unwrap();
+    assert_eq!(
+        s.upstream_packages(r.id, None, 10).await.unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(s.upstream_checked_at(r.id, "pkg").await.unwrap(), None);
+    assert_eq!(s.upstream_checked_at(r.id, "ghost").await.unwrap(), None);
+    assert_eq!(s.queue_depth("index.render").await.unwrap(), 2, "outbox");
+}
+
+/// A background seed: inserted unplanned with its planning job, planned
+/// once with one job per package, and summed as its packages finish; a
+/// package whose job is dead counts as failed.
+pub async fn seeds<S: Store>(s: &S) {
+    use crate::kinds::{seed_job, seed_package_job};
+    use registry_types::id::RowId;
+    let o = org("acme");
+    s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+    let mut r = repo(&o, "proxy");
+    r.kind = RepoKind::Proxy;
+    s.insert_repository(&r, Outbox::new(), T0).await.unwrap();
+    let id = RowId::new();
+    let seed = Seed {
+        id,
+        created_at: T0,
+        updated_at: T0,
+        repo_id: r.id,
+        request: serde_json::json!({ "top": 3 }),
+        planned: false,
+        total: 0,
+    };
+    let mut ob = Outbox::new();
+    ob.job(seed_job(r.id, id));
+    s.insert_seed(&seed, ob, T0).await.unwrap();
+    assert_eq!(s.seed(id).await.unwrap(), Some(seed.clone()));
+    assert_eq!(s.seed(RowId::new()).await.unwrap(), None);
+    assert_eq!(s.queue_depth("proxy.seed").await.unwrap(), 1);
+    assert_eq!(s.seed_progress(id).await.unwrap(), SeedProgress::default());
+
+    let items: Vec<SeedItem> = ["a", "b==2", "c"]
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let idx = i64::try_from(i).unwrap();
+            let (package, version) = match label.split_once("==") {
+                Some((p, v)) => (p.to_owned(), Some(v.to_owned())),
+                None => ((*label).to_owned(), None),
+            };
+            SeedItem {
+                idx,
+                label: (*label).to_owned(),
+                package,
+                version,
+                job_key: seed_package_job(r.id, id, idx).idempotency_key,
+            }
+        })
+        .collect();
+    let mut ob = Outbox::new();
+    for i in &items {
+        ob.job(seed_package_job(r.id, id, i.idx));
+    }
+    assert!(s.plan_seed(id, &items, ob.clone(), T0 + 1).await.unwrap());
+    assert!(
+        !s.plan_seed(id, &items, ob, T0 + 2).await.unwrap(),
+        "planned once"
+    );
+    let planned = s.seed(id).await.unwrap().unwrap();
+    assert!(planned.planned);
+    assert_eq!(planned.total, 3);
+    assert_eq!(s.queue_depth("proxy.seed_package").await.unwrap(), 3);
+    assert_eq!(s.seed_item(id, 1).await.unwrap(), Some(items[1].clone()));
+    assert_eq!(s.seed_item(id, 3).await.unwrap(), None);
+
+    let mut ob = Outbox::new();
+    ob.job(crate::kinds::fetch_job(
+        r.id,
+        "a",
+        "1",
+        "a-1.tar.gz",
+        50,
+        "seed",
+    ));
+    let a = SeedOutcome {
+        enqueued: 1,
+        already_known: 2,
+        unknown: false,
+    };
+    s.finish_seed_item(id, 0, a, ob, T0 + 3).await.unwrap();
+    assert_eq!(s.queue_depth("proxy.fetch").await.unwrap(), 1, "outbox");
+    // Idempotent: a retried package overwrites its outcome.
+    s.finish_seed_item(id, 0, a, Outbox::new(), T0 + 4)
+        .await
+        .unwrap();
+    let unknown = SeedOutcome {
+        unknown: true,
+        ..SeedOutcome::default()
+    };
+    s.finish_seed_item(id, 1, unknown, Outbox::new(), T0 + 5)
+        .await
+        .unwrap();
+    // Package c's job goes dead.
+    let query = LeaseQuery {
+        kinds: vec!["proxy.seed_package".into()],
+        capabilities: vec![],
+        max: 32,
+        holder: "w".into(),
+        ttl: 60_000,
+    };
+    let leased = s.lease_jobs(&query, T0 + 6).await.unwrap();
+    let c = leased
+        .iter()
+        .find(|j| j.idempotency_key == items[2].job_key)
+        .unwrap();
+    let mut c = c.clone();
+    for n in 0..3 {
+        s.fail_job(c.id, c.fencing, "boom", 0, T0 + 7 + n)
+            .await
+            .unwrap();
+        if let Some(again) = s
+            .lease_jobs(&query, T0 + 8 + n)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == c.id)
+        {
+            c = again;
+        }
+    }
+    assert_eq!(
+        s.job(c.id).await.unwrap().unwrap().state,
+        registry_types::JobState::Dead
+    );
+    assert_eq!(
+        s.seed_progress(id).await.unwrap(),
+        SeedProgress {
+            processed: 3,
+            enqueued: 1,
+            already_known: 2,
+            unknown: vec!["b==2".into()],
+            failed: vec!["c".into()],
+        }
+    );
+    assert_eq!(s.seed(id).await.unwrap().unwrap().updated_at, T0 + 5);
 }
 
 /// The current decision of a file is its claim holder, else its latest

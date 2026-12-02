@@ -16,6 +16,7 @@ mod lifecycle;
 mod meta;
 mod orgs;
 mod rows;
+mod seeds;
 mod upstream;
 
 use crate::model::{AppliedMigration, NewEvent, Outbox};
@@ -35,10 +36,18 @@ use std::time::Duration;
 const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/sqlite/0001_core.sql")),
     (2, include_str!("../../migrations/sqlite/0002_proxy.sql")),
+    (
+        3,
+        include_str!("../../migrations/sqlite/0003_upstream_checks_and_seeds.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
     (2, include_str!("../../migrations/postgres/0002_proxy.sql")),
+    (
+        3,
+        include_str!("../../migrations/postgres/0003_upstream_checks_and_seeds.sql"),
+    ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).

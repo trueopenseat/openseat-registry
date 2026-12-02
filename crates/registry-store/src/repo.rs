@@ -13,7 +13,7 @@
 //! * A method that changes several rows changes all of them or none.
 
 use crate::model::*;
-use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, VerdictId};
+use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, RowId, VerdictId};
 use registry_types::{DecisionState, Digest, Error, JobState, Millis, RegistryCode};
 use serde_json::Value;
 use std::fmt;
@@ -272,10 +272,12 @@ pub trait LifecycleRepo: Send + Sync {
 
 /// What proxy repositories observed upstream (AD-38).
 pub trait UpstreamRepo: Send + Sync {
-    /// Records the files of one package as seen upstream now: new files
-    /// are inserted, known ones get the announced url and digest and
-    /// `refreshed_at = now`; files no longer listed stay. The repository's
-    /// `observed_from` is set to today's UTC date if it has none. The
+    /// Records the files of one package as the upstream lists them now
+    /// (empty when it has no such package): new files are inserted, known
+    /// ones get the announced url and digest and `refreshed_at = now`, and
+    /// files no longer listed are removed. The package's last check
+    /// becomes `now`, found or not. The repository's `observed_from` is set
+    /// to today's UTC date if it has none and files were listed. The
     /// outbox commits with it.
     fn observe_upstream(
         &self,
@@ -298,6 +300,21 @@ pub trait UpstreamRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// When the upstream was last asked for the package, whether it had
+    /// it or not; `None` if never.
+    fn upstream_checked_at(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// Forgets everything observed upstream for the repository (its
+    /// upstream changed), with the outbox in the same commit.
+    fn forget_upstream(
+        &self,
+        repo: RepoId,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Packages with at least one observed file, by name, names after
     /// `after`.
     fn upstream_packages(
@@ -306,6 +323,46 @@ pub trait UpstreamRepo: Send + Sync {
         after: Option<&str>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+}
+
+/// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
+pub trait SeedRepo: Send + Sync {
+    /// Records a new, unplanned seed with its outbox (its planning job).
+    fn insert_seed(
+        &self,
+        seed: &Seed,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn seed(&self, id: RowId) -> impl Future<Output = StoreResult<Option<Seed>>> + Send;
+    /// Lists the seed's packages and marks it planned, with the outbox
+    /// (one job per package) in the same commit. `false`, changing
+    /// nothing, when it was planned already.
+    fn plan_seed(
+        &self,
+        id: RowId,
+        items: &[SeedItem],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Records what handling one package did, with the outbox (its
+    /// fetches) in the same commit. Idempotent: a second call overwrites.
+    fn finish_seed_item(
+        &self,
+        id: RowId,
+        idx: i64,
+        outcome: SeedOutcome,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn seed_item(
+        &self,
+        id: RowId,
+        idx: i64,
+    ) -> impl Future<Output = StoreResult<Option<SeedItem>>> + Send;
+    /// The seed's progress; a package whose job is dead counts as
+    /// processed and failed.
+    fn seed_progress(&self, id: RowId) -> impl Future<Output = StoreResult<SeedProgress>> + Send;
 }
 
 /// Pre-rendered index documents (AD-13, AD-37).
@@ -472,6 +529,7 @@ pub trait Store:
     + LifecycleRepo
     + IndexDocRepo
     + UpstreamRepo
+    + SeedRepo
     + EventRepo
     + JobRepo
     + LeaseRepo
@@ -488,6 +546,7 @@ impl<T> Store for T where
         + LifecycleRepo
         + IndexDocRepo
         + UpstreamRepo
+        + SeedRepo
         + EventRepo
         + JobRepo
         + LeaseRepo

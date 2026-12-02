@@ -18,6 +18,6 @@ pub mod sql;
 pub use model::*;
 pub use repo::{
     BootstrapRepo, EventRepo, IndexDocRepo, JobRepo, LeaseRepo, LifecycleRepo, OrgRepo,
-    RepositoryRepo, Store, StoreError, StoreMeta, StoreResult, UpstreamRepo,
+    RepositoryRepo, SeedRepo, Store, StoreError, StoreMeta, StoreResult, UpstreamRepo,
 };
 pub use sql::{Backend, SqlStore, StoreTarget};
