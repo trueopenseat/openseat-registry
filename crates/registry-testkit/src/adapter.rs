@@ -98,10 +98,16 @@ impl StubAdapter {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    let read = self.client.read_blob(url).await;
-                    let ok = match &read {
-                        Ok(bytes) => format!("sha256:{}", sha256_hex(bytes)) == want,
-                        Err(_) => false,
+                    let read = self
+                        .client
+                        .read_blob(url, registry_worker_kit::BlobLimits::for_job(&job))
+                        .await;
+                    let ok = match read.as_ref().map(|f| {
+                        let mut bytes = Vec::new();
+                        std::io::Read::read_to_end(&mut &*f, &mut bytes).map(|_| bytes)
+                    }) {
+                        Ok(Ok(bytes)) => format!("sha256:{}", sha256_hex(&bytes)) == want,
+                        _ => false,
                     };
                     if !ok {
                         tracing::warn!(job = %job.id, "the signed blob URL did not give the job's bytes");
@@ -219,8 +225,12 @@ mod tests {
             Box::pin(async { Ok(ResultStatus::Recorded) })
         }
 
-        fn read_blob(&self, _url: &str) -> BoxFuture<'_, Result<Vec<u8>>> {
-            Box::pin(async { Ok(Vec::new()) })
+        fn read_blob(
+            &self,
+            _url: &str,
+            _limits: registry_worker_kit::BlobLimits,
+        ) -> BoxFuture<'_, Result<std::fs::File>> {
+            Box::pin(async { Ok(tempfile::tempfile().unwrap()) })
         }
     }
 

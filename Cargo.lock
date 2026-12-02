@@ -1765,6 +1765,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
@@ -1791,6 +1792,8 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "ureq",
 ]
 

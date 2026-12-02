@@ -11,8 +11,10 @@ use registry_types::{Error, RegistryCode, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
+use std::io::{Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -98,13 +100,60 @@ pub struct Heartbeat {
     pub cancel: bool,
 }
 
+/// The bounds of one blob read: at most `max_bytes`, done within
+/// `timeout` (taken from the job, so a large file on a slow link gets the
+/// time its job has).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobLimits {
+    pub max_bytes: u64,
+    pub timeout: Duration,
+}
+
+impl BlobLimits {
+    /// A scan job's limits: its payload's `size`, and its `timeout_ms`.
+    pub fn for_job(job: &LeasedJob) -> Self {
+        Self {
+            max_bytes: job.payload["size"].as_u64().unwrap_or(u64::MAX),
+            timeout: Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(0).max(1)),
+        }
+    }
+}
+
+fn too_large(max: u64) -> Error {
+    Error::new(
+        RegistryCode::RequestTooLarge,
+        "the blob is larger than its job says",
+    )
+    .with_detail(serde_json::json!({ "limit_bytes": max }))
+}
+
+/// Copies `from` into a new anonymous temporary file, refusing more than
+/// `max` bytes; returns the file rewound to its start.
+pub fn spool(mut from: impl Read, max: u64) -> Result<std::fs::File> {
+    let io = |e: std::io::Error| {
+        Error::new(
+            RegistryCode::BlobUnavailable,
+            format!("reading the blob: {e}"),
+        )
+    };
+    let mut file = tempfile::tempfile().map_err(io)?;
+    let n = std::io::copy(&mut (&mut from).take(max.saturating_add(1)), &mut file).map_err(io)?;
+    if n > max {
+        return Err(too_large(max));
+    }
+    file.seek(SeekFrom::Start(0)).map_err(io)?;
+    Ok(file)
+}
+
 /// What every lease client does.
 pub trait LeaseClient: Send + Sync {
     fn lease(&self, req: LeaseRequest) -> BoxFuture<'_, Result<Vec<LeasedJob>>>;
     fn heartbeat(&self, job_id: &str, fencing: i64) -> BoxFuture<'_, Result<Heartbeat>>;
     fn result(&self, job_id: &str, result: JobResult) -> BoxFuture<'_, Result<ResultStatus>>;
-    /// Reads the bytes behind a job's signed blob URL (signed-blob-url.md).
-    fn read_blob(&self, url: &str) -> BoxFuture<'_, Result<Vec<u8>>>;
+    /// Reads the bytes behind a job's signed blob URL (signed-blob-url.md)
+    /// into a temporary file, never into memory whole, within `limits`.
+    /// The file is rewound and goes away when dropped.
+    fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>>;
 }
 
 /// A lease client for an adapter embedded in the server: calls go to the
@@ -134,8 +183,8 @@ impl LeaseClient for InProcessLeaseClient {
         self.backend.result(job_id, result)
     }
 
-    fn read_blob(&self, url: &str) -> BoxFuture<'_, Result<Vec<u8>>> {
-        self.backend.read_blob(url)
+    fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>> {
+        self.backend.read_blob(url, limits)
     }
 }
 
@@ -257,11 +306,19 @@ impl LeaseClient for HttpLeaseClient {
         })
     }
 
-    fn read_blob(&self, url: &str) -> BoxFuture<'_, Result<Vec<u8>>> {
+    fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>> {
         let url = url.to_owned();
-        // The signed URL is the credential; no token is sent with it.
+        // The signed URL is the credential; no token is sent with it. The
+        // body streams to a file, bounded by the job's size and timeout
+        // instead of the agent's 90 s for API calls.
         self.off_thread(move |agent, _, _| {
-            let mut resp = agent.get(&url).call().map_err(unreachable)?;
+            let mut resp = agent
+                .get(&url)
+                .config()
+                .timeout_global(Some(limits.timeout))
+                .build()
+                .call()
+                .map_err(unreachable)?;
             let status = resp.status().as_u16();
             if status >= 300 {
                 let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
@@ -272,11 +329,8 @@ impl LeaseClient for HttpLeaseClient {
                     )
                 }));
             }
-            resp.body_mut()
-                .with_config()
-                .limit(u64::MAX)
-                .read_to_vec()
-                .map_err(unreachable)
+            let reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
+            spool(reader, limits.max_bytes)
         })
     }
 }
@@ -324,6 +378,96 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&res).unwrap(),
             serde_json::json!({"fencing": 2, "idempotency_key": "k", "outcome": "done"})
+        );
+    }
+
+    /// Serves one HTTP answer of `len` bytes on a local port, in `chunks`
+    /// pieces with `gap` between them; returns its URL.
+    fn serve_once(len: usize, chunks: usize, gap: Duration) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/-/blobs/sha256/x", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\ncontent-type: application/octet-stream\r\nconnection: close\r\n\r\n"
+            );
+            if conn.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let body = vec![7u8; len];
+            for piece in body.chunks(len.div_ceil(chunks.max(1)).max(1)) {
+                std::thread::sleep(gap);
+                if conn.write_all(piece).is_err() {
+                    return;
+                }
+                let _ = conn.flush();
+            }
+        });
+        url
+    }
+
+    /// A blob read streams to a file, bounded by the job's size and timed
+    /// by the job's timeout, not by the client's 90 s for API calls.
+    #[tokio::test]
+    async fn read_blob_spools_within_the_jobs_limits() {
+        let client = HttpLeaseClient::new("http://127.0.0.1:1", "osr_x");
+        let limits = |max_bytes, ms| BlobLimits {
+            max_bytes,
+            timeout: Duration::from_millis(ms),
+        };
+        let url = serve_once(300_000, 3, Duration::from_millis(10));
+        let mut f = client
+            .read_blob(&url, limits(300_000, 10_000))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        f.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), 300_000);
+        assert!(got.iter().all(|b| *b == 7));
+
+        let url = serve_once(1000, 1, Duration::ZERO);
+        let e = client
+            .read_blob(&url, limits(999, 10_000))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::RequestTooLarge);
+
+        let url = serve_once(1000, 4, Duration::from_millis(300));
+        assert!(
+            client.read_blob(&url, limits(1000, 400)).await.is_err(),
+            "a body slower than the job's timeout fails"
+        );
+        let url = serve_once(1000, 4, Duration::from_millis(300));
+        assert!(
+            client.read_blob(&url, limits(1000, 10_000)).await.is_ok(),
+            "and one within it passes"
+        );
+    }
+
+    #[test]
+    fn limits_come_from_the_job() {
+        let job = LeasedJob {
+            id: "j".into(),
+            kind: "scan".into(),
+            fencing: 1,
+            attempt: 1,
+            lease_expires_at: String::new(),
+            lease_ttl_ms: 60_000,
+            timeout_ms: 120_000,
+            idempotency_key: "k".into(),
+            payload: serde_json::json!({ "size": 1234 }),
+        };
+        assert_eq!(
+            BlobLimits::for_job(&job),
+            BlobLimits {
+                max_bytes: 1234,
+                timeout: Duration::from_secs(120)
+            }
         );
     }
 }

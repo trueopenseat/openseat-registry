@@ -15,7 +15,7 @@ use registry_types::id::JobId;
 use registry_types::time::{SharedClock, rfc3339};
 use registry_types::{Error, JobState, RegistryCode, Result};
 use registry_worker_kit::{
-    BoxFuture, Heartbeat, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
+    BlobLimits, BoxFuture, Heartbeat, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
     ResultStatus, parse_wait,
 };
 use serde_json::Value;
@@ -279,10 +279,11 @@ impl LeaseClient for LeaseBackend {
         })
     }
 
-    fn read_blob(&self, url: &str) -> BoxFuture<'_, Result<Vec<u8>>> {
+    fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>> {
         let url = url.to_owned();
         Box::pin(async move {
             use futures_util::StreamExt;
+            use tokio::io::{AsyncSeekExt, AsyncWriteExt};
             let after = url
                 .split_once(registry_blob::signed::PATH_PREFIX)
                 .map(|(_, rest)| rest)
@@ -292,16 +293,33 @@ impl LeaseClient for LeaseBackend {
                 None => (after, None),
             };
             let mut body = self.repos.open_signed(hex, query, None).await?;
-            let mut out = Vec::new();
-            while let Some(chunk) = body.stream.next().await {
-                out.extend_from_slice(&chunk.map_err(|e| {
-                    Error::new(
-                        RegistryCode::BlobUnavailable,
-                        format!("reading the blob: {e}"),
-                    )
-                })?);
+            if body.total > limits.max_bytes {
+                return Err(Error::new(
+                    RegistryCode::RequestTooLarge,
+                    "the blob is larger than its job says",
+                )
+                .with_detail(serde_json::json!({ "limit_bytes": limits.max_bytes })));
             }
-            Ok(out)
+            let io = |e: std::io::Error| {
+                Error::new(
+                    RegistryCode::BlobUnavailable,
+                    format!("reading the blob: {e}"),
+                )
+            };
+            // To a file, as the HTTP client does: never the whole blob in
+            // memory.
+            let spool = async {
+                let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(io)?);
+                while let Some(chunk) = body.stream.next().await {
+                    file.write_all(&chunk.map_err(io)?).await.map_err(io)?;
+                }
+                file.flush().await.map_err(io)?;
+                file.rewind().await.map_err(io)?;
+                Ok::<_, Error>(file.into_std().await)
+            };
+            tokio::time::timeout(limits.timeout, spool)
+                .await
+                .map_err(|_| io(std::io::Error::other("the job's timeout passed")))?
         })
     }
 
