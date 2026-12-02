@@ -49,6 +49,8 @@ CREATE INDEX download_log_digest ON download_log (digest, at);
 CREATE INDEX download_log_principal ON download_log (principal_id, at);
 CREATE INDEX download_log_repo_at ON download_log (repo_id, at);
 CREATE INDEX download_log_at ON download_log (at, id);
+CREATE INDEX download_log_token ON download_log (token_id, at);
+CREATE INDEX download_log_org ON download_log (org_id, at);
 
 -- decision_id is '' when the bytes had no decision (serve_then_scan).
 CREATE TABLE download_agg (

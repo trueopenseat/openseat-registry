@@ -103,7 +103,13 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let mut ticks: u64 = 0;
     let mut workers: Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)> = None;
     loop {
+        // Biased: the stop first, then the election, then the tick. Both
+        // intervals' first ticks are ready at once; the election must come
+        // first so that a starting scheduler ticks (reap, housekeeping)
+        // right after it wins, instead of at random half the time and a
+        // whole tick later the other half.
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
             _ = renew.tick() => {
                 let held = state
@@ -130,6 +136,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
                         // process acquires the lease again.
                         stand_down(&state, &mut workers, "fenced out by a newer scheduler").await;
                     }
+                    state.scheduler_ticks.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }

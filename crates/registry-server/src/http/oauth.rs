@@ -2,7 +2,7 @@
 //! oauth-token-exchange.yaml `/login`, `/callback`, `/logout`; AD-51).
 //! `/oauth/token` and `/oauth/revoke` arrive with story 2.3.
 
-use super::{ApiError, SESSION_COOKIE, State, caller, not_found};
+use super::{ApiError, SESSION_COOKIE, SIGNIN_COOKIE, State, caller, cookie, not_found};
 use axum::Router;
 use axum::extract::{Query, State as St};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -27,7 +27,11 @@ fn redirect(to: &str) -> Response {
     resp
 }
 
-/// `GET /oauth/login?return_to=…`: to the IdP (code + PKCE S256).
+/// `GET /oauth/login?return_to=…`: to the IdP (code + PKCE S256). The
+/// browser keeps the sign-in's `state` in the sign-in cookie, which the
+/// callback must present (login CSRF, AD-51). `SameSite=Lax`: the IdP's
+/// redirect back is a cross-site top-level navigation. A sign-in started
+/// later in the same browser replaces it.
 async fn login(
     St(state): St<State>,
     Query(q): Query<HashMap<String, String>>,
@@ -35,10 +39,19 @@ async fn login(
     let Some(signin) = &state.signin else {
         return Err(ApiError(not_found("route")));
     };
-    let to = signin
+    let started = signin
         .start(q.get("return_to").map(String::as_str), state.clock.now())
         .await?;
-    Ok(redirect(&to))
+    let mut resp = redirect(&started.url);
+    let max_age = (signin.settings().login_ttl / 1000).max(1);
+    let bind = format!(
+        "{SIGNIN_COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+        started.state
+    );
+    if let Ok(v) = HeaderValue::from_str(&bind) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    Ok(resp)
 }
 
 /// `GET /oauth/callback?state=…&code=…`: finishes the sign-in, sets the
@@ -46,6 +59,7 @@ async fn login(
 /// is the identical `401` and no session.
 async fn callback(
     St(state): St<State>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let Some(signin) = &state.signin else {
@@ -55,6 +69,7 @@ async fn callback(
     let done = signin
         .complete(
             q.get("state").map(String::as_str).unwrap_or(""),
+            cookie(&headers, SIGNIN_COOKIE),
             q.get("code").map(String::as_str),
             q.get("error").map(String::as_str),
             now,
@@ -69,6 +84,12 @@ async fn callback(
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-osr_signin=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+        ),
+    );
     Ok(resp)
 }
 

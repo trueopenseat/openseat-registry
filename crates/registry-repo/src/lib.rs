@@ -709,6 +709,11 @@ pub enum Served {
     Upstream {
         body: ByteStream,
         length: Option<u64>,
+        /// The repository that fetched them (the proxy, a virtual's
+        /// member when addressed through one).
+        repo_id: RepoId,
+        /// The digest the upstream announced for the file, if any.
+        digest: Option<Digest>,
     },
 }
 

@@ -262,8 +262,11 @@ struct Downloader<'a> {
     source_ip: String,
 }
 
-/// The TCP peer, or the first `X-Forwarded-For` hop when the peer is a
-/// trusted proxy (`download_log.trust_forwarded`).
+/// The TCP peer or, while that is a trusted proxy
+/// (`download_log.trust_forwarded`), the hop it forwarded for: the
+/// `X-Forwarded-For` list is walked from its right end, since proxies
+/// append and only the left part is the client's to write. An unreadable
+/// hop stops the walk at the last trusted address.
 fn source_ip(state: &State, req: &Request) -> String {
     let peer = req
         .extensions()
@@ -272,17 +275,50 @@ fn source_ip(state: &State, req: &Request) -> String {
     let Some(peer) = peer else {
         return "unknown".to_owned();
     };
-    if state.trusted_proxies.iter().any(|c| c.contains(peer))
-        && let Some(first) = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
-    {
-        return first.to_string();
+    let hops: Vec<&str> = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect();
+    forwarded_source(peer, &hops, &state.trusted_proxies).to_string()
+}
+
+/// [`source_ip`]'s walk: `hops` in header order (left = client side).
+fn forwarded_source(
+    peer: std::net::IpAddr,
+    hops: &[&str],
+    trusted: &[crate::config::Cidr],
+) -> std::net::IpAddr {
+    let mut addr = peer.to_canonical();
+    for hop in hops.iter().rev() {
+        if !trusted.iter().any(|c| c.contains(addr)) {
+            break;
+        }
+        match parse_hop(hop) {
+            Some(ip) => addr = ip,
+            None => break,
+        }
     }
-    peer.to_canonical().to_string()
+    addr
+}
+
+/// One `X-Forwarded-For` entry: an address, possibly with a port
+/// (`203.0.113.9:5678`, `[2001:db8::1]:443`), in canonical form.
+fn parse_hop(hop: &str) -> Option<std::net::IpAddr> {
+    let hop = hop.trim();
+    let ip = if let Some(rest) = hop.strip_prefix('[') {
+        rest.split(']').next()?.parse().ok()?
+    } else if let Ok(ip) = hop.parse::<std::net::IpAddr>() {
+        ip
+    } else {
+        let (host, port) = hop.rsplit_once(':')?;
+        port.parse::<u16>().ok()?;
+        std::net::IpAddr::V4(host.parse().ok()?)
+    };
+    Some(std::net::IpAddr::to_canonical(&ip))
 }
 
 /// `User-Agent`, cut to `download_log.client_max` bytes on a character
@@ -320,12 +356,16 @@ async fn log_download(
 ) -> Result<(), Error> {
     let now = state.clock.now();
     let full = state.config.download_log.anonymous == crate::config::AnonymousLog::Full;
-    if who.caller.is_anonymous() && r.visibility == Visibility::Public && !full {
-        if let Some(d) = digest {
-            state
-                .downloads
-                .count(registry_types::time::utc_date(now), r.id, d, decision);
-        }
+    // An anonymous public download is counted; without a digest (an
+    // upstream that announced none) it cannot be, so it takes the row.
+    if who.caller.is_anonymous()
+        && r.visibility == Visibility::Public
+        && !full
+        && let Some(d) = digest
+    {
+        state
+            .downloads
+            .count(registry_types::time::utc_date(now), r.id, d, decision);
         return Ok(());
     }
     state
@@ -384,14 +424,17 @@ async fn download(
                 Some(dl.file.digest),
                 Some(dl.file.membership.decision_id),
             ),
-            // serve_then_scan bytes: no decision yet, and no digest known.
-            Served::Upstream { .. } => (r.id, None, None),
+            // serve_then_scan bytes: no decision yet; the digest the
+            // upstream announced, and the member that served them (AD-53).
+            Served::Upstream {
+                repo_id, digest, ..
+            } => (*repo_id, *digest, None),
         };
         log_download(state, r, who, headers, key).await?;
     }
     let dl = match served {
         Served::Blob(dl) => *dl,
-        Served::Upstream { body, length } => {
+        Served::Upstream { body, length, .. } => {
             // serve_then_scan (declared fail-open): straight from upstream.
             let mut b = Response::builder()
                 .status(StatusCode::OK)
@@ -523,4 +566,72 @@ async fn upload(
         StatusCode::OK
     };
     Ok((status, axum::Json(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{forwarded_source, parse_hop};
+    use crate::config::Cidr;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_source_is_the_first_untrusted_hop_from_the_right() {
+        let trusted = [Cidr::parse("10.0.0.0/8").unwrap()];
+        let proxy = ip("10.0.0.5");
+        // No trusted proxy: the peer, whatever the header says.
+        assert_eq!(
+            forwarded_source(ip("198.51.100.7"), &["203.0.113.9"], &trusted),
+            ip("198.51.100.7")
+        );
+        assert_eq!(
+            forwarded_source(proxy, &["203.0.113.9"], &[]),
+            proxy,
+            "no trusted proxy configured"
+        );
+        // A trusted proxy appended the client's address.
+        assert_eq!(
+            forwarded_source(proxy, &["203.0.113.9"], &trusted),
+            ip("203.0.113.9")
+        );
+        // A client-written left part is never believed.
+        assert_eq!(
+            forwarded_source(proxy, &["1.2.3.4", "203.0.113.9"], &trusted),
+            ip("203.0.113.9")
+        );
+        // Two trusted proxies in a row.
+        assert_eq!(
+            forwarded_source(proxy, &["1.2.3.4", "203.0.113.9", "10.1.1.1"], &trusted),
+            ip("203.0.113.9")
+        );
+        // An unreadable hop stops at the last trusted address.
+        assert_eq!(
+            forwarded_source(proxy, &["203.0.113.9", "garbage"], &trusted),
+            proxy
+        );
+        // A mapped peer is matched and reported in canonical form.
+        assert_eq!(
+            forwarded_source(ip("::ffff:10.0.0.5"), &["203.0.113.9:5678"], &trusted),
+            ip("203.0.113.9")
+        );
+        assert_eq!(
+            forwarded_source(ip("::ffff:198.51.100.7"), &[], &trusted).to_string(),
+            "198.51.100.7"
+        );
+    }
+
+    #[test]
+    fn hops_may_carry_ports_and_mapped_forms() {
+        assert_eq!(parse_hop("203.0.113.9"), Some(ip("203.0.113.9")));
+        assert_eq!(parse_hop(" 203.0.113.9:5678 "), Some(ip("203.0.113.9")));
+        assert_eq!(parse_hop("[2001:db8::1]:443"), Some(ip("2001:db8::1")));
+        assert_eq!(parse_hop("2001:db8::1"), Some(ip("2001:db8::1")));
+        assert_eq!(parse_hop("::ffff:203.0.113.9"), Some(ip("203.0.113.9")));
+        for bad in ["", "unknown", "_hidden", "1.2.3.4:x", "host:80"] {
+            assert_eq!(parse_hop(bad), None, "{bad}");
+        }
+    }
 }

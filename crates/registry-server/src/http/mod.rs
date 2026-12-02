@@ -41,16 +41,25 @@ pub fn router(state: State) -> Router {
 /// The console session cookie (AD-51; tokens-federation.yaml `x-session`).
 pub const SESSION_COOKIE: &str = "__Host-osr_session";
 
-/// The session cookie's value, if the request carries one.
-pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+/// The cookie binding a sign-in in progress to the browser that started
+/// it: its value is the sign-in's `state` (AD-51, login CSRF).
+pub const SIGNIN_COOKIE: &str = "__Host-osr_signin";
+
+/// The value of the cookie `name`, if the request carries it.
+pub fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(n, _)| *n == name)
         .map(|(_, value)| value.trim())
+}
+
+/// The session cookie's value, if the request carries one.
+pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie(headers, SESSION_COOKIE)
 }
 
 /// The origin of a URL as a browser serialises it in `Origin`
@@ -63,6 +72,8 @@ pub fn origin_of(url: &str) -> String {
     let scheme = url[..i].to_ascii_lowercase();
     let rest = &url[i + 3..];
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // A browser's Origin never holds userinfo.
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let mut host = authority.to_ascii_lowercase();
     for (s, port) in [("http", ":80"), ("https", ":443")] {
         if scheme == s && host.ends_with(port) && !host.ends_with(']') {
@@ -260,5 +271,9 @@ mod tests {
             "https://r.example:8443"
         );
         assert_eq!(origin_of("http://[::1]:80/"), "http://[::1]");
+        assert_eq!(
+            origin_of("https://ops:pw@R.example:443/"),
+            "https://r.example"
+        );
     }
 }

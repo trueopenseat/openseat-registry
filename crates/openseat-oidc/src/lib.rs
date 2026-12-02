@@ -207,8 +207,9 @@ pub struct Provider {
 pub struct Expect<'a> {
     pub issuer: &'a str,
     pub client_id: &'a str,
-    /// The nonce sent with the authorization request.
-    pub nonce: &'a str,
+    /// The nonce sent with the authorization request; `None` when the
+    /// caller compares it itself (for example against a stored hash).
+    pub nonce: Option<&'a str>,
     /// Now, in seconds since the epoch.
     pub now: i64,
     /// Clock leeway in seconds.
@@ -282,14 +283,18 @@ impl Provider {
         };
         match first {
             Err(jws::VerifyError::UnknownKey) => {
-                let stale = self
-                    .keys
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .1
-                    .elapsed()
-                    >= min_refresh;
-                if !stale {
+                // One refetch per interval: the attempt is claimed under the
+                // lock that checks staleness, before fetching, so concurrent
+                // tokens and a failing fetch do not refetch again.
+                let claimed = {
+                    let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+                    let stale = keys.1.elapsed() >= min_refresh;
+                    if stale {
+                        keys.1 = Instant::now();
+                    }
+                    stale
+                };
+                if !claimed {
                     return Err(OidcError::Invalid("no key for the token's kid".into()));
                 }
                 self.refresh(fetch)?;
@@ -397,7 +402,9 @@ pub fn check_id_claims(claims: &Value, e: &Expect<'_>) -> Result<()> {
     if claims["sub"].as_str().is_none_or(str::is_empty) {
         return bad("no sub");
     }
-    if claims["nonce"].as_str() != Some(e.nonce) {
+    if let Some(nonce) = e.nonce
+        && claims["nonce"].as_str() != Some(nonce)
+    {
         return bad("nonce does not match");
     }
     Ok(())
@@ -412,7 +419,7 @@ mod tests {
         Expect {
             issuer: "https://idp.example",
             client_id: "registry",
-            nonce: "n-1",
+            nonce: Some("n-1"),
             now: 1_000,
             leeway: 30,
         }
@@ -448,6 +455,181 @@ mod tests {
             c[k] = v.clone();
             assert!(check_id_claims(&c, &expect()).is_err(), "{k} = {v}");
         }
+        // A caller that checks the nonce itself.
+        let mut other = good();
+        other["nonce"] = json!("n-2");
+        let no_nonce = Expect {
+            nonce: None,
+            ..expect()
+        };
+        assert_eq!(check_id_claims(&other, &no_nonce), Ok(()));
+    }
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ISSUER: &str = "https://idp.example";
+
+    /// An in-memory issuer: a discovery document and a JWKS that a test
+    /// can replace, counting JWKS fetches.
+    struct FakeIdp {
+        discovery: Mutex<Value>,
+        jwks: Mutex<Option<Value>>,
+        jwks_fetches: AtomicUsize,
+    }
+
+    impl FakeIdp {
+        fn new(jwks: Value) -> Self {
+            Self {
+                discovery: Mutex::new(json!({
+                    "issuer": ISSUER,
+                    "authorization_endpoint": format!("{ISSUER}/authorize"),
+                    "token_endpoint": format!("{ISSUER}/token"),
+                    "jwks_uri": format!("{ISSUER}/jwks"),
+                })),
+                jwks: Mutex::new(Some(jwks)),
+                jwks_fetches: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Fetch for FakeIdp {
+        fn get_json(&self, url: &str) -> Result<Value> {
+            if url == format!("{ISSUER}/.well-known/openid-configuration") {
+                return Ok(self.discovery.lock().unwrap().clone());
+            }
+            if url == format!("{ISSUER}/jwks") {
+                self.jwks_fetches.fetch_add(1, Ordering::SeqCst);
+                return self
+                    .jwks
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| OidcError::Unreachable("jwks down".into()));
+            }
+            Err(OidcError::Unreachable(format!("{url}: not served")))
+        }
+
+        fn post_form(
+            &self,
+            url: &str,
+            _: &[(&str, &str)],
+            _: Option<(&str, &str)>,
+        ) -> Result<(u16, Value)> {
+            Err(OidcError::Unreachable(format!("{url}: not served")))
+        }
+    }
+
+    fn key(kid: &str) -> (EcdsaKeyPair, Value) {
+        let rng = SystemRandom::new();
+        let pk8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pk8.as_ref(), &rng).unwrap();
+        let p = kp.public_key().as_ref();
+        let b = |x: &[u8]| URL_SAFE_NO_PAD.encode(x);
+        let jwk = json!({ "kty": "EC", "crv": "P-256", "kid": kid, "use": "sig",
+                          "x": b(&p[1..33]), "y": b(&p[33..65]) });
+        (kp, jwk)
+    }
+
+    fn token(kp: &EcdsaKeyPair, kid: &str) -> String {
+        let b = |x: &[u8]| URL_SAFE_NO_PAD.encode(x);
+        let input = format!(
+            "{}.{}",
+            b(json!({ "alg": "ES256", "kid": kid }).to_string().as_bytes()),
+            b(json!({ "sub": "u1" }).to_string().as_bytes())
+        );
+        let sig = kp.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
+        format!("{input}.{}", b(sig.as_ref()))
+    }
+
+    #[test]
+    fn a_rotated_key_is_fetched_once_per_interval() {
+        let (old, old_jwk) = key("k1");
+        let idp = FakeIdp::new(json!({ "keys": [old_jwk.clone()] }));
+        let p = Provider::discover(&idp, ISSUER).unwrap();
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 1);
+        let algs = ["ES256"];
+        assert!(
+            p.verify(&idp, &token(&old, "k1"), &algs, Duration::ZERO)
+                .is_ok()
+        );
+
+        // The IdP rotates to k2.
+        let (new, new_jwk) = key("k2");
+        *idp.jwks.lock().unwrap() = Some(json!({ "keys": [old_jwk, new_jwk] }));
+        let rotated = token(&new, "k2");
+        // Inside the interval: refused, nothing fetched.
+        let r = p.verify(&idp, &rotated, &algs, Duration::from_secs(3600));
+        assert!(matches!(r, Err(OidcError::Invalid(_))), "{r:?}");
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 1);
+        // Past it: one refetch, and the new key verifies.
+        assert!(p.verify(&idp, &rotated, &algs, Duration::ZERO).is_ok());
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2);
+        // A known kid never refetches.
+        assert!(p.verify(&idp, &rotated, &algs, Duration::ZERO).is_ok());
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failing_refetch_still_counts_against_the_interval() {
+        let (_, jwk) = key("k1");
+        let idp = FakeIdp::new(json!({ "keys": [jwk] }));
+        let p = Provider::discover(&idp, ISSUER).unwrap();
+        *idp.jwks.lock().unwrap() = None;
+        let (other, _) = key("k9");
+        let t = token(&other, "k9");
+        // Wait out a short interval, then a failing refetch.
+        let every = Duration::from_millis(30);
+        std::thread::sleep(every);
+        assert!(matches!(
+            p.verify(&idp, &t, &["ES256"], every),
+            Err(OidcError::Unreachable(_))
+        ));
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2);
+        // The failed attempt holds the interval: no fetch per token.
+        for _ in 0..5 {
+            assert!(matches!(
+                p.verify(&idp, &t, &["ES256"], Duration::from_secs(3600)),
+                Err(OidcError::Invalid(_))
+            ));
+        }
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn discovery_needs_the_same_issuer_and_https_endpoints() {
+        let (_, jwk) = key("k1");
+        let idp = FakeIdp::new(json!({ "keys": [jwk] }));
+        assert!(Provider::discover(&idp, ISSUER).is_ok());
+        // Another issuer named in the document (IdP mix-up).
+        idp.discovery.lock().unwrap()["issuer"] = json!("https://evil.example");
+        let e = Provider::discover(&idp, ISSUER).err().unwrap();
+        assert!(
+            matches!(e, OidcError::Unreachable(ref m) if m.contains("names issuer")),
+            "{e}"
+        );
+        idp.discovery.lock().unwrap()["issuer"] = json!(ISSUER);
+        // A plain-http endpoint on a public host.
+        idp.discovery.lock().unwrap()["token_endpoint"] = json!("http://idp.example/token");
+        let e = Provider::discover(&idp, ISSUER).err().unwrap();
+        assert!(
+            matches!(e, OidcError::Unreachable(ref m) if m.contains("not https")),
+            "{e}"
+        );
+        idp.discovery.lock().unwrap()["token_endpoint"] = json!(format!("{ISSUER}/token"));
+        // A document without a JWKS URL; a JWKS that cannot be read.
+        let saved = idp.discovery.lock().unwrap().clone();
+        idp.discovery.lock().unwrap()["jwks_uri"] = Value::Null;
+        assert!(Provider::discover(&idp, ISSUER).is_err());
+        *idp.discovery.lock().unwrap() = saved;
+        *idp.jwks.lock().unwrap() = None;
+        assert!(Provider::discover(&idp, ISSUER).is_err());
+        // An issuer that is not https.
+        assert!(Provider::discover(&idp, "http://idp.example").is_err());
     }
 
     #[test]

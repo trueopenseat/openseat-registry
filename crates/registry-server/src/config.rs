@@ -594,7 +594,21 @@ impl Cidr {
         };
         let max = if ip.is_ipv4() { 32 } else { 128 };
         let bits = bits.unwrap_or(max);
-        (bits <= max).then_some(Self { net: ip, bits })
+        if bits > max {
+            return None;
+        }
+        // An IPv4-mapped network (`::ffff:10.0.0.0/104`) is the IPv4 one:
+        // peers are compared in canonical form.
+        if let std::net::IpAddr::V6(v6) = ip
+            && let Some(v4) = v6.to_ipv4_mapped()
+            && bits >= 96
+        {
+            return Some(Self {
+                net: std::net::IpAddr::V4(v4),
+                bits: bits - 96,
+            });
+        }
+        Some(Self { net: ip, bits })
     }
 
     pub fn contains(&self, ip: std::net::IpAddr) -> bool {
@@ -804,11 +818,11 @@ impl Config {
             if o.client_id.trim().is_empty() {
                 return Err(invalid("auth.oidc.client_id", "must not be empty"));
             }
-            if o.login_claim.is_empty() || o.group_claim.is_empty() {
-                return Err(invalid(
-                    "auth.oidc.login_claim",
-                    "claim names must not be empty",
-                ));
+            if o.login_claim.is_empty() {
+                return Err(invalid("auth.oidc.login_claim", "must not be empty"));
+            }
+            if o.group_claim.is_empty() {
+                return Err(invalid("auth.oidc.group_claim", "must not be empty"));
             }
             if o.session_ttl.0 < Duration::from_secs(60) {
                 return Err(invalid("auth.oidc.session_ttl", "at least 1m"));
@@ -967,6 +981,14 @@ mod tests {
                 "download_log.trust_forwarded",
             ),
             ("[download_log]\nmax_batch = 0\n", "download_log.max_batch"),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\nlogin_claim = \"\"\n",
+                "auth.oidc.login_claim",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\ngroup_claim = \"\"\n",
+                "auth.oidc.group_claim",
+            ),
         ] {
             let e = parse(text).unwrap().check(&[]).unwrap_err();
             assert_eq!(e.detail.unwrap()["key"], key, "{text}");
@@ -996,6 +1018,29 @@ mod tests {
         );
         assert!(Cidr::parse("10.0.0.0/33").is_none());
         assert!(Cidr::parse("nope").is_none());
+        // Prefixes that end inside an octet.
+        let twelve = Cidr::parse("10.16.0.0/12").unwrap();
+        assert!(twelve.contains("10.16.0.0".parse().unwrap()));
+        assert!(twelve.contains("10.31.255.255".parse().unwrap()));
+        assert!(!twelve.contains("10.32.0.0".parse().unwrap()));
+        assert!(!twelve.contains("10.15.255.255".parse().unwrap()));
+        let twenty = Cidr::parse("192.168.16.0/20").unwrap();
+        assert!(twenty.contains("192.168.31.1".parse().unwrap()));
+        assert!(!twenty.contains("192.168.32.1".parse().unwrap()));
+        let seven = Cidr::parse("fc00::/7").unwrap();
+        assert!(seven.contains("fc00::1".parse().unwrap()));
+        assert!(seven.contains("fdff::1".parse().unwrap()));
+        assert!(!seven.contains("fe00::1".parse().unwrap()));
+        assert!(
+            Cidr::parse("10.0.0.0/0")
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+        // An IPv4-mapped network is the IPv4 one.
+        let mapped = Cidr::parse("::ffff:10.0.0.0/104").unwrap();
+        assert_eq!(mapped, Cidr::parse("10.0.0.0/8").unwrap());
+        assert!(mapped.contains("10.2.3.4".parse().unwrap()));
+        assert!(mapped.contains("::ffff:10.2.3.4".parse().unwrap()));
     }
 
     #[test]

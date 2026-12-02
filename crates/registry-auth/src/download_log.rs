@@ -73,7 +73,8 @@ impl DownloadLog {
     where
         S: DownloadRepo + Clone + Send + Sync + 'static,
     {
-        let (tx, rx) = mpsc::channel(cfg.max_batch.max(1) * 4);
+        // Room for a few batches; bounded whatever `max_batch` says.
+        let (tx, rx) = mpsc::channel(cfg.max_batch.clamp(1, 1 << 16).saturating_mul(4));
         let counts: Arc<Mutex<HashMap<AggKey, i64>>> = Arc::default();
         let writer = tokio::spawn(write_loop(store.clone(), rx, cfg, metrics, stop.clone()));
         let flusher = tokio::spawn(flush_loop(store, counts.clone(), cfg.flush_every, stop));
@@ -214,6 +215,123 @@ pub async fn flush<S: DownloadRepo>(store: &S, counts: &Mutex<HashMap<AggKey, i6
         let mut map = counts.lock().unwrap_or_else(PoisonError::into_inner);
         for (k, n) in taken {
             *map.entry(k).or_insert(0) += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_store::{DownloadFilter, StoreError, StoreResult};
+    use registry_types::Millis;
+    use registry_types::id::RowId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A store whose aggregate writes fail while `down` is set.
+    #[derive(Clone, Default)]
+    struct Fake {
+        down: Arc<AtomicBool>,
+        counts: Arc<Mutex<HashMap<AggKey, i64>>>,
+    }
+
+    impl DownloadRepo for Fake {
+        async fn insert_downloads(&self, _: &[DownloadRow]) -> StoreResult<()> {
+            Ok(())
+        }
+
+        async fn add_download_counts(&self, rows: &[DownloadAgg]) -> StoreResult<()> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("down".into()));
+            }
+            let mut m = self.counts.lock().unwrap();
+            for a in rows {
+                *m.entry((a.day.clone(), a.repo_id, a.digest, a.decision_id))
+                    .or_insert(0) += a.count;
+            }
+            Ok(())
+        }
+
+        async fn search_downloads(
+            &self,
+            _: &DownloadFilter,
+            _: Option<(Millis, RowId)>,
+            _: i64,
+        ) -> StoreResult<Vec<DownloadRow>> {
+            Ok(Vec::new())
+        }
+
+        async fn search_download_counts(
+            &self,
+            _: &DownloadFilter,
+        ) -> StoreResult<Vec<DownloadAgg>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn digest() -> Digest {
+        format!("sha256:{}", "ab".repeat(32)).parse().unwrap()
+    }
+
+    /// OQ-37: counts made while the aggregate table cannot be written are
+    /// kept and added once it can, none lost and none twice.
+    #[tokio::test]
+    async fn counts_survive_a_failed_flush() {
+        let store = Fake::default();
+        let counts: Mutex<HashMap<AggKey, i64>> = Mutex::default();
+        let repo = RepoId::new();
+        let key = ("2027-01-15".to_owned(), repo, digest(), None);
+        let bump = |n: i64| {
+            *counts.lock().unwrap().entry(key.clone()).or_insert(0) += n;
+        };
+        bump(2);
+        store.down.store(true, Ordering::SeqCst);
+        flush(&store, &counts).await;
+        assert!(store.counts.lock().unwrap().is_empty());
+        bump(3);
+        flush(&store, &counts).await;
+        assert_eq!(counts.lock().unwrap()[&key], 5, "kept for the next flush");
+        store.down.store(false, Ordering::SeqCst);
+        flush(&store, &counts).await;
+        assert_eq!(store.counts.lock().unwrap()[&key], 5);
+        assert!(counts.lock().unwrap().is_empty());
+        flush(&store, &counts).await;
+        assert_eq!(store.counts.lock().unwrap()[&key], 5, "added once");
+    }
+
+    /// A `max_batch` far beyond any real batch starts the writer (the
+    /// queue is bounded) and still commits.
+    #[tokio::test]
+    async fn a_huge_max_batch_does_not_panic() {
+        let (stop, rx) = watch::channel(false);
+        let (log, tasks) = DownloadLog::start(
+            Fake::default(),
+            WriterConfig {
+                window: Duration::from_millis(1),
+                max_batch: usize::MAX,
+                flush_every: Duration::from_secs(1),
+            },
+            Metrics::global(),
+            rx,
+        );
+        let row = DownloadRow {
+            id: RowId::new(),
+            at: 0,
+            principal: registry_types::Principal::user("u", None),
+            org_id: registry_types::id::OrgId::new(),
+            repo_id: RepoId::new(),
+            served_repo_id: RepoId::new(),
+            view: None,
+            digest: Some(digest()),
+            path: "p".into(),
+            decision_id: None,
+            client: String::new(),
+            source_ip: "127.0.0.1".into(),
+            ranged: false,
+        };
+        assert_eq!(log.commit(row).await, Ok(()));
+        stop.send(true).unwrap();
+        for t in tasks {
+            t.await.unwrap();
         }
     }
 }

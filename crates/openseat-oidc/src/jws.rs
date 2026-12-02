@@ -28,7 +28,9 @@ pub enum Key {
     },
 }
 
-/// A key set; keys of other types or uses are skipped.
+/// A key set; keys of other types or uses, and keys whose material is
+/// missing or not base64url, are skipped (one bad published key must not
+/// refuse every token).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Jwks {
     pub keys: Vec<Jwk>,
@@ -55,13 +57,17 @@ impl Jwks {
                 continue;
             }
             let key = match k["kty"].as_str() {
-                Some("RSA") => Key::Rsa {
-                    n: b64(k, "n")?,
-                    e: b64(k, "e")?,
-                },
+                Some("RSA") => {
+                    let (Ok(n), Ok(e)) = (b64(k, "n"), b64(k, "e")) else {
+                        continue;
+                    };
+                    Key::Rsa { n, e }
+                }
                 Some("EC") => {
                     let crv = k["crv"].as_str().unwrap_or("").to_owned();
-                    let (x, y) = (b64(k, "x")?, b64(k, "y")?);
+                    let (Ok(x), Ok(y)) = (b64(k, "x"), b64(k, "y")) else {
+                        continue;
+                    };
                     let mut point = vec![4u8];
                     point.extend(x);
                     point.extend(y);
@@ -139,6 +145,11 @@ pub fn verify(token: &str, keys: &Jwks, algorithms: &[&str]) -> Result<Value, Ve
     };
     let header: Value =
         serde_json::from_slice(&decode(h)?).map_err(|_| VerifyError::Malformed("header"))?;
+    // RFC 7515 §4.1.11: no extension is understood here, so any `crit`
+    // refuses the token.
+    if header.get("crit").is_some() {
+        return Err(VerifyError::Malformed("crit header"));
+    }
     let alg = header["alg"].as_str().unwrap_or("").to_owned();
     if !algorithms.contains(&alg.as_str()) || alg == "none" || alg.starts_with("HS") {
         return Err(VerifyError::Algorithm(alg));
@@ -274,6 +285,35 @@ mod tests {
             other_key.sign(&rng, m).unwrap().as_ref().to_vec()
         });
         assert_eq!(verify(&forged, &keys, ALGS), Err(VerifyError::BadSignature));
+        // A critical extension is never understood.
+        let crit = compact(
+            &json!({ "alg": "ES256", "kid": "ec1", "crit": ["exp"], "exp": 1 }),
+            &claims,
+            |m| ek.sign(&rng, m).unwrap().as_ref().to_vec(),
+        );
+        assert_eq!(
+            verify(&crit, &keys, ALGS),
+            Err(VerifyError::Malformed("crit header"))
+        );
+    }
+
+    #[test]
+    fn a_malformed_key_is_skipped_not_fatal() {
+        let (ek, ejwk) = ec();
+        let keys = Jwks::parse(&json!({ "keys": [
+            { "kty": "RSA", "kid": "x5c-only", "x5c": ["MIIB"] },
+            { "kty": "EC", "crv": "P-256", "kid": "bad", "x": "!!", "y": "AA" },
+            ejwk,
+        ] }))
+        .unwrap();
+        assert_eq!(keys.keys.len(), 1);
+        let rng = SystemRandom::new();
+        let claims = json!({ "sub": "u1" });
+        let es = compact(&json!({ "alg": "ES256", "kid": "ec1" }), &claims, |m| {
+            ek.sign(&rng, m).unwrap().as_ref().to_vec()
+        });
+        assert_eq!(verify(&es, &keys, ALGS), Ok(claims));
+        assert!(Jwks::parse(&json!({ "nokeys": [] })).is_err());
     }
 
     #[test]

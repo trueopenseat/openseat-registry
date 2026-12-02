@@ -18,7 +18,7 @@ use registry_types::{Error, RegistryCode};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -55,6 +55,8 @@ pub struct AppState {
     pub public_url: String,
     pub scheduler_active: AtomicBool,
     pub scheduler_fencing: AtomicI64,
+    /// Scheduler ticks this process has finished while active.
+    pub scheduler_ticks: AtomicU64,
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
@@ -292,6 +294,16 @@ fn oidc_signin(
             )
             .with_detail(serde_json::json!({ "key": "auth.oidc.client_secret_file", "problem": e.to_string() }))
         })?;
+    if secret.is_empty() {
+        return Err(Error::new(
+            RegistryCode::ConfigInvalid,
+            format!(
+                "auth.oidc.client_secret_file {} is empty",
+                o.client_secret_file.display()
+            ),
+        )
+        .with_detail(serde_json::json!({ "key": "auth.oidc.client_secret_file", "problem": "the file is empty" })));
+    }
     let ms = |d: crate::config::Dur| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX);
     let roles = o
         .roles
@@ -475,6 +487,9 @@ pub async fn start_with_clock(
     });
     let instance = instance_name(&config);
     let (stop, stop_rx) = watch::channel(false);
+    // The download-log writer stops after the HTTP server has drained:
+    // requests still served during a graceful shutdown get their rows.
+    let (log_stop, log_stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
     let signin = match &config.auth.oidc {
         None => None,
@@ -488,9 +503,8 @@ pub async fn start_with_clock(
             flush_every: Duration::from_secs(1),
         },
         Metrics::global(),
-        stop_rx.clone(),
+        log_stop_rx,
     );
-    tasks.extend(writers);
     let trusted_proxies = config
         .download_log
         .trust_forwarded
@@ -508,6 +522,7 @@ pub async fn start_with_clock(
         public_url,
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
+        scheduler_ticks: AtomicU64::new(0),
         auth,
         signin,
         downloads,
@@ -534,6 +549,10 @@ pub async fn start_with_clock(
         .await;
         if let Err(e) = served {
             tracing::error!(error = %e, "the HTTP server stopped");
+        }
+        let _ = log_stop.send(true);
+        for w in writers {
+            let _ = w.await;
         }
     }));
 

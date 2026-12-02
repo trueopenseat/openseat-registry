@@ -64,6 +64,14 @@ pub struct SignedIn {
     pub user_id: RowId,
 }
 
+/// A started sign-in: the IdP URL to redirect to, and the `state` the
+/// browser must bring back to the callback (it holds it in a cookie).
+#[derive(Clone, Debug)]
+pub struct Started {
+    pub url: String,
+    pub state: String,
+}
+
 /// Where a browser lands after signing in, without a `return_to`.
 pub const DEFAULT_RETURN: &str = "/ui/";
 
@@ -160,8 +168,9 @@ impl<S: Store> SignIn<S> {
         Ok(p)
     }
 
-    /// Starts a sign-in: the IdP authorization URL to redirect to.
-    pub async fn start(&self, return_to: Option<&str>, now: Millis) -> Result<String, Error> {
+    /// Starts a sign-in: the IdP authorization URL to redirect to, and the
+    /// state that binds the sign-in to the browser.
+    pub async fn start(&self, return_to: Option<&str>, now: Millis) -> Result<Started, Error> {
         let p = self.provider().await?;
         if let Err(e) = self
             .store
@@ -182,26 +191,32 @@ impl<S: Store> SignIn<S> {
             })
             .await?;
         let s = &self.settings;
-        Ok(p.authorize_url(
+        let url = p.authorize_url(
             &s.client_id,
             &s.redirect_uri,
             &s.scopes,
             &state,
             &nonce,
             &openseat_oidc::pkce::challenge(&verifier),
-        ))
+        );
+        Ok(Started { url, state })
     }
 
-    /// Finishes a sign-in from the IdP's redirect. Any failure is the
-    /// identical `401` (logged with its reason), and no session exists.
+    /// Finishes a sign-in from the IdP's redirect. `bound` is the state
+    /// the browser holds from its own `/oauth/login` (the sign-in cookie):
+    /// a callback whose `state` is not the browser's is refused before the
+    /// sign-in is taken (login CSRF, AD-51). Any failure is the identical
+    /// `401` (logged with its reason), and no session exists; only a store
+    /// outage answers otherwise (`store.unavailable`).
     pub async fn complete(
         &self,
         state: &str,
+        bound: Option<&str>,
         code: Option<&str>,
         idp_error: Option<&str>,
         now: Millis,
     ) -> Result<SignedIn, Error> {
-        match self.try_complete(state, code, idp_error, now).await {
+        match self.try_complete(state, bound, code, idp_error, now).await {
             Ok(done) => Ok(done),
             Err(Ok(why)) => {
                 tracing::info!(reason = why, "a sign-in was refused");
@@ -215,6 +230,7 @@ impl<S: Store> SignIn<S> {
     async fn try_complete(
         &self,
         state: &str,
+        bound: Option<&str>,
         code: Option<&str>,
         idp_error: Option<&str>,
         now: Millis,
@@ -222,6 +238,11 @@ impl<S: Store> SignIn<S> {
         let refuse = |m: &str| Err(Ok(m.to_owned()));
         if state.is_empty() || state.len() > 512 {
             return refuse("no state");
+        }
+        // Compared as hashes: equal-length values, no early exit on the
+        // secret's bytes.
+        if bound.map(openseat_token::hash) != Some(openseat_token::hash(state)) {
+            return refuse("the state is not the one this browser started");
         }
         let Some(login) = self
             .store
@@ -237,7 +258,10 @@ impl<S: Store> SignIn<S> {
         let Some(code) = code.filter(|c| !c.is_empty()) else {
             return refuse("no code");
         };
-        let p = self.provider().await.map_err(Err)?;
+        let p = self
+            .provider()
+            .await
+            .map_err(|e| Ok(format!("discovery: {}", e.message)))?;
         let s = self.settings.clone();
         let fetch = self.fetch.clone();
         let (code, verifier) = (code.to_owned(), login.code_verifier.clone());
@@ -259,12 +283,13 @@ impl<S: Store> SignIn<S> {
         if openseat_token::hash(nonce) != login.nonce_hash {
             return refuse("nonce does not match");
         }
+        // The nonce was compared above (only its hash is stored).
         openseat_oidc::check_id_claims(
             &claims,
             &Expect {
                 issuer: &self.settings.issuer,
                 client_id: &self.settings.client_id,
-                nonce,
+                nonce: None,
                 now: now / 1000,
                 leeway: LEEWAY_S,
             },
@@ -273,10 +298,14 @@ impl<S: Store> SignIn<S> {
         let mut tries = 0;
         loop {
             match self.write_sign_in(&claims, &login, now).await {
-                Err(Err(Error { code, .. }))
-                    if code == RegistryCode::ConflictRevision && tries < 3 =>
-                {
+                Err(Err(Error {
+                    code: RegistryCode::ConflictRevision,
+                    ..
+                })) => {
                     tries += 1;
+                    if tries > 3 {
+                        return refuse("the sign-in lost its race three more times");
+                    }
                 }
                 other => return other,
             }
@@ -332,14 +361,24 @@ impl<S: Store> SignIn<S> {
                         ));
                     }
                     None => match &verified_email {
-                        Some(e) => self
-                            .store
-                            .users_by_email(e)
-                            .await
-                            .map_err(store_err)?
-                            .into_iter()
-                            .find(|u| u.idp_issuer.is_none() && u.state == "active")
-                            .map(|u| (u, "email")),
+                        Some(e) => {
+                            let mut found: Vec<User> = self
+                                .store
+                                .users_by_email(e)
+                                .await
+                                .map_err(store_err)?
+                                .into_iter()
+                                .filter(|u| u.idp_issuer.is_none() && u.state == "active")
+                                .collect();
+                            if found.len() > 1 {
+                                // Whom the person is cannot be told: an
+                                // admin links them (never the oldest).
+                                return Err(Ok(
+                                    "the verified email matches several local users".into()
+                                ));
+                            }
+                            found.pop().map(|u| (u, "email"))
+                        }
                         None => None,
                     },
                 };
@@ -362,12 +401,25 @@ impl<S: Store> SignIn<S> {
                         )
                     }
                     None if s.create_users => {
+                        let new_login = login_value.clone().unwrap_or_else(|| sub.clone());
+                        // With a login claim its owner was looked up above;
+                        // the fallback (`sub`) may be another user's login.
+                        if login_value.is_none()
+                            && self
+                                .store
+                                .user_by_login(&new_login)
+                                .await
+                                .map_err(store_err)?
+                                .is_some()
+                        {
+                            return Err(Ok("the subject is another user's login".into()));
+                        }
                         let u = User {
                             id: RowId::new(),
                             created_at: now,
                             updated_at: now,
                             revision: 1,
-                            login: login_value.clone().unwrap_or_else(|| sub.clone()),
+                            login: new_login,
                             display_name: claims["name"].as_str().map(str::to_owned),
                             email: verified_email.clone(),
                             state: "active".to_owned(),

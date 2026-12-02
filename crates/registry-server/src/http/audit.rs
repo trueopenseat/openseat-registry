@@ -354,6 +354,12 @@ fn decode_cursor(text: &str) -> Option<(Millis, RowId)> {
     Some((at.parse().ok()?, id.parse().ok()?))
 }
 
+/// Rows read from the store per query of a `/downloads` page.
+const PAGE: usize = 501;
+
+/// The most rows one `/downloads` page reads, visible or not.
+pub(crate) const MAX_EXAMINED: usize = 5000;
+
 /// `GET /downloads`: download-log rows (and anonymous aggregates) of the
 /// repositories the caller administers, or all for `admin` on `*`.
 async fn search_downloads(
@@ -432,18 +438,23 @@ async fn search_downloads(
     let mut items = Vec::new();
     let mut next = None;
     if !none {
+        // Rows the caller cannot see are skipped, so a page reads on until
+        // `limit` visible rows, the end, or `MAX_EXAMINED` rows read: then
+        // the cursor stops at the last row read (the page may be short).
         let mut cursor = after;
+        let mut examined = 0;
         'pages: loop {
             let batch = state
                 .store
-                .search_downloads(&f, cursor, i64::try_from(limit + 1).unwrap_or(i64::MAX))
+                .search_downloads(&f, cursor, i64::try_from(PAGE).unwrap_or(i64::MAX))
                 .await?;
-            let exhausted = batch.len() <= limit;
+            let exhausted = batch.len() < PAGE;
             for d in &batch {
-                if items.len() == limit {
+                if items.len() == limit || examined == MAX_EXAMINED {
                     next = cursor.map(encode_cursor);
                     break 'pages;
                 }
+                examined += 1;
                 cursor = Some((d.at, d.id));
                 if let Some(v) = names.row_json(&state, &c, d).await? {
                     items.push(v);
