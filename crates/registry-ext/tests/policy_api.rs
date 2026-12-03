@@ -194,12 +194,49 @@ fn a_full_pool_is_the_machines_fault() {
         let slow = std::sync::Arc::clone(&slow);
         std::thread::spawn(move || slow.decide(ctx()))
     };
-    // Wait for the slow call to hold the one place, then try another.
+    // Wait for the slow call to hold the one place, then try another; a
+    // slow call that never took it fails the test rather than spinning.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while pool.live() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline && !busy.is_finished(),
+            "the slow call never held the pool's place"
+        );
         std::thread::yield_now();
     }
     let f = quick.decide(ctx()).unwrap_err();
     assert_eq!(f.code, RegistryCode::RequestBusy);
     assert!(f.transient);
     let _ = busy.join();
+}
+
+/// Review G9: at load, a ticks or heap breach is the script's (`policy.invalid`
+/// at save, naming `ext.limit_exceeded`), a wall clock the machine's (a
+/// fault, transient: the save answers 503 and may be retried).
+#[test]
+fn load_limits_are_named_and_only_the_wall_clock_is_transient() {
+    let heavy =
+        "policy(api = 1)\nX = [i for i in range(100000000)]\ndef decide(ctx):\n    return allow\n";
+    let mut limits = PolicyLimits::default();
+    limits.load.wall = Duration::from_secs(60);
+    match PolicyScript::load_in(&Pool::new(1), heavy, limits) {
+        Err(PolicyLoadError::Invalid(m)) => {
+            assert!(m.contains("ext.limit_exceeded"), "{m}");
+            assert!(m.contains("load"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut limits = PolicyLimits::default();
+    limits.load.ticks = u64::MAX;
+    limits.load.heap = u64::MAX;
+    limits.load.wall = Duration::from_millis(1);
+    let slow = "policy(api = 1)\ndef spin():\n    for i in range(1000000000):\n        pass\nspin()\ndef decide(ctx):\n    return allow\n";
+    match PolicyScript::load_in(&Pool::new(1), slow, limits) {
+        Err(PolicyLoadError::Fault(f)) => {
+            assert_eq!(f.code, RegistryCode::ExtLimitExceeded);
+            assert!(f.transient);
+            assert!(f.message.contains("wall_clock"), "{}", f.message);
+        }
+        other => panic!("{other:?}"),
+    }
 }

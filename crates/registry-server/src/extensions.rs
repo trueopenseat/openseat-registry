@@ -545,10 +545,13 @@ fn script_fault(f: PolicyFault) -> ScriptFault {
     }
 }
 
-/// A pool refusal (busy, stopped) as a machine fault.
+/// A failure of the extension pool itself (busy, stopped, a call that
+/// ended without a result because its thread panicked or dropped it) as a
+/// machine fault: not the script's, so never `fail_mode`'s to reject
+/// (ADR-003 ruling 9). The script's own faults come back as its result.
 fn pool_fault(e: registry_repo::types::TypeError) -> ScriptFault {
     ScriptFault {
-        transient: e.fault == Some(RegistryCode::RequestBusy),
+        transient: true,
         code: e.code,
         message: e.message,
     }
@@ -571,15 +574,10 @@ impl PolicyRunner {
             })
             .await
             .unwrap_or_else(|e| {
-                let f = pool_fault(e);
                 Err(PolicyLoadError::Fault(PolicyFault {
-                    code: if f.transient {
-                        RegistryCode::RequestBusy
-                    } else {
-                        RegistryCode::ExtScriptError
-                    },
-                    message: f.message,
-                    transient: f.transient,
+                    code: e.fault.unwrap_or(RegistryCode::RequestBusy),
+                    message: e.message,
+                    transient: true,
                 }))
             })
     }
@@ -649,5 +647,67 @@ impl DecideRunner for PolicyRunner {
                 Answer::NeedsReview => ScriptAnswer::NeedsReview,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_repo::ext_pool::ExtPool;
+    use registry_repo::types::TypeError;
+
+    fn script(text: &str) -> DecideScript {
+        DecideScript {
+            digest: registry_lifecycle::policy::script_digest(text),
+            script: text.into(),
+            api: None,
+        }
+    }
+
+    /// Review G7, B3: every failure of the pool itself is the machine's
+    /// fault, a call that ended without a result (a panic) included; the
+    /// script's own faults come back as its result.
+    #[test]
+    fn a_pool_failure_is_the_machines_fault() {
+        for e in [
+            TypeError::fault(RegistryCode::RequestBusy, "busy"),
+            TypeError::fault(RegistryCode::RequestBusy, "the extension pool is stopped"),
+            TypeError::fault(
+                RegistryCode::ExtScriptError,
+                "the extension call ended without a result",
+            ),
+        ] {
+            let f = pool_fault(e.clone());
+            assert!(f.transient, "{e:?}");
+            assert_eq!(f.code, e.code);
+        }
+    }
+
+    /// Review G8: a stored script that no longer loads is the script's
+    /// (the operator's) fault, named `ext.script_error` with a `load:`
+    /// problem; the lifecycle holds it for review, never rejects
+    /// (`policy::fault_rejects`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_script_that_no_longer_loads_is_the_operators_fault() {
+        let runner = PolicyRunner::new(Pool::new(1), ExtPool::new(1));
+        for text in [
+            "policy(api = 1)\n",
+            "policy(api = 2)\ndef decide(ctx):\n    return allow\n",
+        ] {
+            let f = runner.decide(&script(text), json!({})).await.unwrap_err();
+            assert_eq!(f.code, "ext.script_error", "{f:?}");
+            assert!(!f.transient, "{f:?}");
+            assert!(f.message.starts_with("load: "), "{f:?}");
+            assert!(!registry_lifecycle::policy::fault_rejects(
+                &f.code,
+                f.transient
+            ));
+        }
+        // A good script answers through the same runner.
+        let ok = "policy(api = 1)\ndef decide(ctx):\n    return needs_review\n";
+        assert_eq!(
+            runner.decide(&script(ok), json!({})).await.unwrap(),
+            ScriptAnswer::NeedsReview
+        );
     }
 }

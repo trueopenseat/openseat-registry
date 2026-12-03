@@ -115,6 +115,17 @@ async fn check_decide(
     }
 }
 
+/// The revision a save commits against: the caller's `If-Match`, else
+/// the revision this request read (`Some(0)`: there was none). The checks
+/// of the save (who may change `[decide]`, narrowing) were made against
+/// the set as read, so a set changed meanwhile must refuse the write
+/// (`conflict.revision`), never overwrite it: otherwise a save that read
+/// no script could drop one attached meanwhile, without the installation
+/// admin's right (story 4.4 review B7).
+fn commit_against(expected: Option<i64>, read: Option<&PolicySetRow>) -> Option<i64> {
+    expected.or(Some(read.map_or(0, |r| r.revision)))
+}
+
 /// `If-Match`: the set revision read last (compare-and-set).
 fn if_match(headers: &HeaderMap) -> Result<Option<i64>, Error> {
     match headers.get("if-match") {
@@ -252,6 +263,7 @@ async fn put_org_policy(
         source: text,
         normalised: org_set.canonical(),
     };
+    let expected = commit_against(expected, existing.as_ref());
     let stored = state
         .store
         .put_policy_set(&row, expected, &revisions, ob, now)
@@ -365,6 +377,7 @@ async fn save_repo_policy(
         )
         .repo(o.id, r.id),
     );
+    let expected = commit_against(expected, existing.as_ref());
     match parsed {
         Some((text, _)) => {
             let row = PolicySetRow {
@@ -539,4 +552,36 @@ async fn review_queue(
         StatusCode::OK,
         json!({ "items": items, "next_cursor": next }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(revision: i64) -> PolicySetRow {
+        PolicySetRow {
+            id: RowId::new(),
+            created_at: 0,
+            updated_at: 0,
+            revision,
+            org_id: registry_types::id::OrgId::new(),
+            repo_id: None,
+            source: String::new(),
+            normalised: String::new(),
+        }
+    }
+
+    /// Review B7: a save without `If-Match` commits against the revision
+    /// it read, so a set changed between the read (and the `[decide]`
+    /// check made on it) and the write is refused, not overwritten.
+    #[test]
+    fn a_save_commits_against_what_it_read() {
+        assert_eq!(commit_against(None, None), Some(0), "none was read");
+        assert_eq!(commit_against(None, Some(&row(4))), Some(4));
+        assert_eq!(
+            commit_against(Some(2), Some(&row(4))),
+            Some(2),
+            "If-Match wins"
+        );
+    }
 }

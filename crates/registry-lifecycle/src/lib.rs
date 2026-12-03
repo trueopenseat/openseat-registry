@@ -300,7 +300,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             return out;
         }
         // Exemptions arrive with story 3.3; until then none applies.
-        let ctx = policy::decide_ctx(input.verdicts, &artifact.facts, &[]);
+        let ctx = policy::decide_ctx(input.required, input.verdicts, &artifact.facts, &[]);
         let answer = self.scripts.decide(&script, ctx).await;
         if let Err(f) = &answer {
             tracing::warn!(
@@ -1197,14 +1197,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     }
                     // The decide() script failed (E04 story 4.4): never
                     // published. `fail_mode` decides between review and
-                    // rejection; a machine fault (wall clock, full pool)
-                    // holds for review whatever it says (ADR-003 ruling 9).
+                    // rejection only for a deterministic limit breach
+                    // (ticks, heap, result); the operator's fault (a
+                    // script error, a bad result, a script that no longer
+                    // loads) and the machine's (wall clock, full pool)
+                    // hold for review whatever it says: neither leaves a
+                    // `rejected` decision (ADR-003 ruling 9).
                     Outcome::Failed {
                         code,
                         problem,
                         transient,
                     } => {
-                        let reject = !transient && set.fail_mode() == "reject";
+                        let reject =
+                            policy::fault_rejects(&code, transient) && set.fail_mode() == "reject";
                         let w = self.plan(
                             &p,
                             repo,
@@ -1221,7 +1226,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                                 "rule": policy::DECIDE_RULE,
                                 "code": code,
                                 "problem": problem,
-                                "fail_mode": if transient { "review" } else { set.fail_mode() },
+                                "fail_mode": if reject { "reject" } else { "review" },
                             })),
                             None,
                             ob,
@@ -2855,10 +2860,23 @@ pub fn priority_band(prio: i64) -> &'static str {
 /// a person never stands in for a script that cannot answer (E04 story
 /// 4.4); fixing the script is the way out.
 fn script_blocks(o: &Outcome, verb: &str) -> Error {
-    let (code, problem) = match o {
-        Outcome::Failed { code, problem, .. } => (code.as_str(), problem.as_str()),
-        _ => ("", ""),
+    let (code, problem, transient) = match o {
+        Outcome::Failed {
+            code,
+            problem,
+            transient,
+        } => (code.as_str(), problem.as_str(), *transient),
+        _ => ("", "", false),
     };
+    // The machine's fault (a full pool, a wall clock) clears by itself:
+    // `request.busy` (503, Retry-After), not a refusal (ADR-003 ruling 9).
+    if transient {
+        return Error::new(
+            RegistryCode::RequestBusy,
+            format!("the policy's decide() script could not run now: the file cannot be {verb} yet; retry shortly"),
+        )
+        .with_detail(json!({ "outcome": o.name(), "code": code, "problem": problem }));
+    }
     Error::new(
         RegistryCode::PolicyApprovalBlocked,
         format!("the policy's decide() script fails: the file cannot be {verb}"),

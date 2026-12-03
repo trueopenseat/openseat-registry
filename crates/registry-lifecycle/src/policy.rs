@@ -578,7 +578,9 @@ impl PolicySet {
         let r = repo.0.get("decide")?;
         let o = self.values.get("decide")?;
         let digest = |v: &Value| v["digest"].clone();
-        (o != r).then(|| Widening {
+        // The script is the same or not by its digest: a table that states
+        // `api` and one that leaves it out still name one script.
+        (digest(o) != digest(r)).then(|| Widening {
             field: "decide".to_owned(),
             org_value: digest(o),
             repo_value: digest(r),
@@ -1020,6 +1022,16 @@ impl DecideRunner for NoScripts {
 /// The rule name a script's refinement records.
 pub const DECIDE_RULE: &str = "decide";
 
+/// Whether a script fault may reject a new decision under
+/// `fail_mode = "reject"`: only a deterministic limit breach (ticks, heap,
+/// result) of the script on this input. A script error, a bad result or a
+/// script that no longer loads is the operator's fault, and a wall clock
+/// or a full pool the machine's: neither leaves a `rejected` decision
+/// (ADR-003 ruling 9).
+pub fn fault_rejects(code: &str, transient: bool) -> bool {
+    !transient && code == RegistryCode::ExtLimitExceeded.as_str()
+}
+
 /// Applies a script's answer to the declarative outcome: only `Allow` is
 /// refined, and only to itself, `NeedsReview` or `Deny`; a fault is
 /// `Failed`. Every other outcome stands as it is (AD-10; arch-epic E03:
@@ -1049,12 +1061,23 @@ pub fn refine(declarative: Outcome, answer: Result<ScriptAnswer, ScriptFault>) -
 }
 
 /// The `ctx` of `decide(ctx)` (policy API v1): the artifact's verdicts
-/// (each adapter's latest completed one, by adapter), its facts and the
-/// exemptions that apply to it, and nothing else: no principal, package
-/// list, time or storage.
-pub fn decide_ctx(verdicts: &[Verdict], facts: &Value, exemptions: &[Value]) -> Value {
+/// (each required adapter's latest completed one, by adapter: the ones
+/// this repository's policy counts, AD-64), its facts and the exemptions
+/// that apply to it, and nothing else: no principal, package list, time
+/// or storage. A verdict of an adapter this repository does not require
+/// (advisory, or required by another repository's policy) is left out:
+/// whether it exists depends on other repositories' configuration.
+pub fn decide_ctx(
+    required: &[String],
+    verdicts: &[Verdict],
+    facts: &Value,
+    exemptions: &[Value],
+) -> Value {
     let mut latest: BTreeMap<&str, &Verdict> = BTreeMap::new();
-    for v in verdicts.iter().filter(|v| v.status == "completed") {
+    for v in verdicts
+        .iter()
+        .filter(|v| v.status == "completed" && required.contains(&v.adapter))
+    {
         match latest.get(v.adapter.as_str()) {
             Some(o) if (o.created_at, o.id) >= (v.created_at, v.id) => {}
             _ => {
@@ -1628,6 +1651,30 @@ mod tests {
         // A repository set without a script inherits the organisation's.
         let (eff, _) = org.overlay(Some(&Stated::parse("api = 1").unwrap()));
         assert_eq!(eff.decide_script().unwrap().digest, script_digest(ALLOW));
+        // The same script, its table stating `api` or not, is the same
+        // script: no widening, not overridden (review B21).
+        let with_api = Stated::parse(&format!(
+            "api = 1\n[decide]\napi = 1\nscript = '''{ALLOW}'''\n"
+        ))
+        .unwrap();
+        assert!(org.widenings(&with_api).is_empty());
+        let (_, over) = org.overlay(Some(&with_api));
+        assert!(over.is_empty(), "{over:?}");
+        let org_api = PolicySet::org(Some(&with_api));
+        assert!(org_api.widenings(&with_script("", ALLOW)).is_empty());
+    }
+
+    #[test]
+    fn only_a_deterministic_limit_breach_may_reject() {
+        // ADR-003 ruling 9: the operator's fault (a script error, a bad
+        // result, a script that no longer loads) and the machine's never
+        // leave a `rejected` decision; a ticks, heap or result breach may.
+        assert!(fault_rejects("ext.limit_exceeded", false));
+        assert!(!fault_rejects("ext.limit_exceeded", true));
+        for code in ["ext.script_error", "ext.bad_result", "request.busy"] {
+            assert!(!fault_rejects(code, false), "{code}");
+            assert!(!fault_rejects(code, true), "{code}");
+        }
     }
 
     fn outcomes() -> Vec<Outcome> {
@@ -1727,8 +1774,12 @@ mod tests {
         let mut failed = verdict("stub", "clean", json!([]), 3);
         failed.status = "failed".into();
         let stub = verdict("stub", "findings", json!([vuln("2", "LOW")]), 1);
+        // `other` is not required here (advisory, or another
+        // repository's): its verdict is not this policy's to see.
+        let other = verdict("other", "findings", json!([vuln("3", "high")]), 4);
         let ctx = decide_ctx(
-            &[old, stub, newer, failed],
+            &["osv".to_owned(), "stub".to_owned()],
+            &[old, stub, newer, failed, other],
             &json!({ "purl": "pkg:generic/a@1", "licence": "MIT" }),
             &[],
         );
@@ -1745,6 +1796,6 @@ mod tests {
         );
         assert_eq!(ctx["facts"]["licence"], "MIT");
         assert_eq!(ctx["exemptions"], json!([]));
-        assert_eq!(decide_ctx(&[], &Value::Null, &[])["facts"], json!({}));
+        assert_eq!(decide_ctx(&[], &[], &Value::Null, &[])["facts"], json!({}));
     }
 }

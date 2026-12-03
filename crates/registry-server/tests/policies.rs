@@ -260,17 +260,27 @@ async fn crit1_crit2_policies_narrow_and_every_decision_records_why() {
             .await;
         assert_eq!(now.json()["effective_revision"], revision.as_str());
         // Other refusals of a save.
-        for (toml, code) in [
+        // A `[decide]` table is accepted since E04 story 4.4; a script
+        // that does not load is refused as such (story 4.4 review G11).
+        for (toml, code, field) in [
             (
                 "api = 1\nrequired_adapters = [\"nope\"]",
                 "policy.unknown_adapter",
+                None,
             ),
-            ("api = 1\n[decide]\nscript = \"x\"", "policy.invalid"),
-            ("api = 1\nbogus = 1", "policy.invalid"),
+            (
+                "api = 1\n[decide]\nscript = \"x\"",
+                "policy.invalid",
+                Some("decide.script"),
+            ),
+            ("api = 1\nbogus = 1", "policy.invalid", Some("bogus")),
         ] {
             let r = put_policy(&reg, "/api/v1/orgs/default/repos/apps/policy", toml).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "{toml}");
             assert_eq!(r.json()["code"], code, "{toml}");
+            if let Some(field) = field {
+                assert_eq!(r.json()["detail"]["field"], field, "{toml}: {}", r.json());
+            }
         }
         // Each save is an audited event.
         let saves = events_of(&reg, seq, "policy.updated").await;

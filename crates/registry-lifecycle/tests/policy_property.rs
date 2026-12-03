@@ -1108,16 +1108,42 @@ impl registry_lifecycle::policy::DecideRunner for Faulty {
     }
 }
 
-/// Story 4.4 crit 3: a script's own fault goes by `fail_mode` (here
-/// `reject`); a machine fault (wall clock, a full pool) holds for review
-/// whatever `fail_mode` says, never `rejected` (ADR-003 ruling 9). Either
-/// way the verdict is recorded and nothing is published.
+/// Story 4.4 crit 3: a deterministic limit breach of the script (ticks,
+/// heap, result) goes by `fail_mode` (here `reject`); the operator's fault
+/// (a script error, a bad result, a script that no longer loads) and the
+/// machine's (wall clock, a full pool) hold for review whatever
+/// `fail_mode` says, never `rejected` (ADR-003 ruling 9; review B2, I3).
+/// Either way the verdict is recorded, nothing is published, and the
+/// detail names the fault and the mode that applied (review G12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_decide_script_follows_fail_mode_unless_the_machine_failed() {
     let w = world().await;
-    for (name, transient, state) in [
-        ("script", false, DecisionState::Rejected),
-        ("machine", true, DecisionState::AwaitingReview),
+    for (name, code, transient, state) in [
+        (
+            "limit",
+            "ext.limit_exceeded",
+            false,
+            DecisionState::Rejected,
+        ),
+        (
+            "error",
+            "ext.script_error",
+            false,
+            DecisionState::AwaitingReview,
+        ),
+        (
+            "result",
+            "ext.bad_result",
+            false,
+            DecisionState::AwaitingReview,
+        ),
+        (
+            "clock",
+            "ext.limit_exceeded",
+            true,
+            DecisionState::AwaitingReview,
+        ),
+        ("busy", "request.busy", true, DecisionState::AwaitingReview),
     ] {
         let repo = second_repo(&w, name).await;
         put_set(
@@ -1129,8 +1155,8 @@ async fn a_failing_decide_script_follows_fail_mode_unless_the_machine_failed() {
         let lc =
             w.lc.clone()
                 .decide_runner(Arc::new(Faulty(registry_lifecycle::policy::ScriptFault {
-                    code: "ext.limit_exceeded".into(),
-                    message: "decide: limit".into(),
+                    code: code.into(),
+                    message: "decide: it failed".into(),
                     transient,
                 })));
         let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), name).await;
@@ -1147,6 +1173,80 @@ async fn a_failing_decide_script_follows_fail_mode_unless_the_machine_failed() {
                 .unwrap()
                 .len(),
             1
+        );
+        let ty = if state == DecisionState::Rejected {
+            "decision.rejected"
+        } else {
+            "decision.review_requested"
+        };
+        let events = lc
+            .store()
+            .events_after(0, 1000, Some(repo.id), Some(ty))
+            .await
+            .unwrap();
+        let e = events
+            .iter()
+            .rfind(|e| e.subject_id == d.id.to_string())
+            .unwrap_or_else(|| panic!("{name}: no {ty}"));
+        let detail = &e.payload["detail"];
+        assert_eq!(detail["rule"], "decide", "{name}: {detail}");
+        assert_eq!(detail["code"], code, "{name}: {detail}");
+        assert_eq!(detail["problem"], "decide: it failed", "{name}: {detail}");
+        let mode = if state == DecisionState::Rejected {
+            "reject"
+        } else {
+            "review"
+        };
+        assert_eq!(detail["fail_mode"], mode, "{name}: {detail}");
+    }
+}
+
+/// Review B6, I5: while the script cannot run for the machine's reason
+/// (a full pool, a wall clock), an approval is answered `request.busy`
+/// (503, retry), not the 409 a failing script gets; neither publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_during_a_machine_fault_is_busy_not_blocked() {
+    let w = world().await;
+    let repo = second_repo(&w, "busy").await;
+    put_set(
+        &w,
+        &repo,
+        "api = 1\n[decide]\nscript = \"policy(api = 1)\"\n",
+    )
+    .await;
+    let fault = |code: &str, transient| {
+        w.lc.clone()
+            .decide_runner(Arc::new(Faulty(registry_lifecycle::policy::ScriptFault {
+                code: code.into(),
+                message: "decide: it failed".into(),
+                transient,
+            })))
+    };
+    let lc = fault("request.busy", true);
+    let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "busypkg").await;
+    lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let held = state_of(&w, d.id).await;
+    assert_eq!(held.state, DecisionState::AwaitingReview);
+    let u1 = Principal::user("u1", None);
+    for (lc, want) in [
+        (fault("request.busy", true), RegistryCode::RequestBusy),
+        (fault("ext.limit_exceeded", true), RegistryCode::RequestBusy),
+        (
+            fault("ext.script_error", false),
+            RegistryCode::PolicyApprovalBlocked,
+        ),
+    ] {
+        let e = lc
+            .review(&u1, d.id, true, held.revision, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, want, "{e:?}");
+        assert_eq!(e.detail.as_ref().unwrap()["outcome"], "failed");
+        assert_eq!(
+            state_of(&w, d.id).await.state,
+            DecisionState::AwaitingReview
         );
     }
 }
