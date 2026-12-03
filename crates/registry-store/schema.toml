@@ -98,6 +98,7 @@ flagged = "int"
 package = "text"
 version = "text"
 filename = "text"
+not_before = "int?"
 
 [tables.verdicts]
 id = "text"
@@ -325,3 +326,39 @@ count = "int"
 name = "text"
 registration = "text"
 updated_at = "int"
+
+[tables.policy_sets]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+org_id = "text"
+repo_id = "text?"
+source = "text"
+normalised = "text"
+
+[tables.policy_revisions]
+hash = "text"
+created_at = "int"
+normalised = "text"
+
+[tables.approvals]
+id = "text"
+created_at = "int"
+repo_id = "text"
+artifact_id = "text"
+decision_id = "text"
+action = "text"
+principal_kind = "text"
+principal_id = "text"
+person_key = "text"
+note = "text?"
+
+[tables.decision_flags]
+repo_id = "text"
+artifact_id = "text"
+adapter = "text"
+finding_id = "text"
+kind = "text"
+severity = "text"
+created_at = "int"

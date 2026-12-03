@@ -271,13 +271,15 @@ async fn feeds_refresh_from_configured_urls() {
         .await;
     let evil = c.wait_state(&evil, "quarantined", WAIT).await.unwrap();
     assert_eq!(evil["reason"], "policy.malicious");
-    // A plain vulnerability is a finding: the built-in policy rejects it
-    // (declarative policies and `flagged` are story 3.2).
-    let vuln = c.wait_state(&vuln, "rejected", WAIT).await.unwrap();
+    // A plain vulnerability is a finding the default policy flags, never
+    // rejects or quarantines (story 3.2, R5: CVE → flagged).
+    let vuln = c.wait_state(&vuln, "published", WAIT).await.unwrap();
     assert_eq!(
         envelope(&vuln, "osv")["envelope"]["findings"][0]["id"],
         "GHSA-feed-0001"
     );
+    assert_eq!(vuln["flagged"], true, "{vuln}");
+    assert_eq!(vuln["flags"][0]["id"], "GHSA-feed-0001");
     running.shutdown().await;
 }
 

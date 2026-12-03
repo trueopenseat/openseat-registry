@@ -8,7 +8,6 @@ use openseat_telemetry::Metrics;
 use registry_blob::BlobStore;
 use registry_blob::signed::{Signer, SigningKey};
 use registry_jobs::{JobConfig, Jobs};
-use registry_lifecycle::policy::RequiredClean;
 use registry_lifecycle::{Egress, Lifecycle, ScannerReg};
 use registry_repo::proxy::ProxyConfig;
 use registry_repo::types::RepoType;
@@ -435,6 +434,28 @@ async fn fail_closed_uncovered(
     }
 }
 
+/// The first start of a story 3.2 binary moves decisions made under a
+/// built-in revision to their repository's effective policy (AD-65
+/// rollout): one `policy.reevaluate` job per such repository, run by the
+/// scheduler. Idempotent: later starts find none.
+async fn reevaluate_builtin(store: &SqlStore, now: i64) -> Result<(), Error> {
+    use registry_store::{LifecycleRepo, PolicyRepo};
+    let repos = store.repos_with_builtin_decisions().await?;
+    if repos.is_empty() {
+        return Ok(());
+    }
+    let mut ob = registry_store::Outbox::new();
+    for r in &repos {
+        ob.job(registry_store::kinds::reevaluate_repo_job(*r));
+    }
+    store.write_outbox(ob, now).await?;
+    tracing::info!(
+        repositories = repos.len(),
+        "decisions under a built-in policy revision are re-evaluated under the declarative policies"
+    );
+    Ok(())
+}
+
 fn key_error(path: &std::path::Path, e: impl std::fmt::Display) -> Error {
     Error::new(
         RegistryCode::ConfigInvalid,
@@ -625,17 +646,12 @@ pub async fn start_with_clock(
     // other replicas' moves reach them by polling (AD-38).
     let wake = Arc::new(Notify::new());
     let woken = wake.clone();
-    let lifecycle = Lifecycle::new(
-        store.clone(),
-        blobs.clone(),
-        Arc::new(RequiredClean),
-        scanners,
-        clock.clone(),
-    )
-    .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()))
-    .on_change(Arc::new(move || woken.notify_waiters()));
+    let lifecycle = Lifecycle::new(store.clone(), blobs.clone(), scanners, clock.clone())
+        .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()))
+        .on_change(Arc::new(move || woken.notify_waiters()));
 
     fail_closed_uncovered(&store, &lifecycle).await?;
+    reevaluate_builtin(&store, clock.now()).await?;
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen)
         .await

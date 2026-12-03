@@ -250,7 +250,11 @@ async fn crit4_upload_moves_through_the_gate_and_appears_only_when_published() {
         let d = reg.decision(&id).await;
         assert_eq!(d["verdicts"][0]["adapter"], "stub");
         assert_eq!(d["verdicts"][0]["verdict"], "clean");
-        assert_eq!(d["policy_revision"], "builtin:required-clean@2");
+        // Story 3.2: the built-in declarative default's revision (AD-63).
+        assert_eq!(
+            d["policy_revision"],
+            registry_lifecycle::policy::PolicySet::builtin().revision()
+        );
         reg.stop().await;
     }
 }
@@ -703,6 +707,7 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
             package: "demo".into(),
             version: "1.0".into(),
             filename: "demo-1.0.tar.gz".into(),
+            not_before: None,
         };
         let out = state
             .store

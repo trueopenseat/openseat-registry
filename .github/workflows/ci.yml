@@ -94,7 +94,8 @@ jobs:
   # virtual and snapshot suite, the scheduler suite, the auth suite (with
   # its route sweep), the trust suite, the client harness's auth
   # scenarios, the load suite's auth lookup run, the sign-in suite, the
-  # audit and download-log suite and the download-log load run. They are
+  # audit and download-log suite, the download-log load run and the
+  # policies suite (story 3.2). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -143,6 +144,11 @@ jobs:
       # outage scenario on two serving replicas.
       - name: Trust pipeline (story 3.1) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test trust --locked
+      # Story 3.2 crit 1-8 (E03 R4-R6): policy sets that only narrow,
+      # revisions on decisions, CVE -> flagged, the review queue and the
+      # two-person rule, re-evaluation without rescans.
+      - name: Declarative policies and review (story 3.2) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test policies --locked
       # Story 2.1 crit 7: the harness's auth scenarios and the auth lookup
       # p95, on Postgres (the SQLite runs are in test-sqlite).
       - name: Client conformance auth scenarios on Postgres ${{ matrix.postgres }}

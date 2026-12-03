@@ -17,6 +17,7 @@ mod jobs;
 mod lifecycle;
 mod meta;
 mod orgs;
+mod policies;
 mod rows;
 mod scanners;
 mod seeds;
@@ -58,6 +59,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0007_sessions_and_logs.sql"),
     ),
     (8, include_str!("../../migrations/sqlite/0008_trust.sql")),
+    // 0009 is story 2.3's (in flight): renumber at merge if needed.
+    (
+        10,
+        include_str!("../../migrations/sqlite/0010_policies.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -83,6 +89,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/postgres/0007_sessions_and_logs.sql"),
     ),
     (8, include_str!("../../migrations/postgres/0008_trust.sql")),
+    (
+        10,
+        include_str!("../../migrations/postgres/0010_policies.sql"),
+    ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
@@ -633,8 +643,13 @@ mod tests {
     fn every_migration_keeps_the_previous_build_running() {
         for backend in [Backend::Sqlite, Backend::Postgres] {
             let m = backend.migrations();
-            for (i, (n, sql)) in m.iter().enumerate() {
-                assert_eq!(*n, i64::try_from(i).unwrap() + 1, "numbered in order");
+            let mut prev = 0;
+            for (n, sql) in m {
+                // In order; a number may be skipped while the story that
+                // owns it is on another branch (0009, story 2.3), never
+                // reused.
+                assert!(*n > prev, "{backend:?} {n} numbered in order");
+                prev = *n;
                 let mc = min_compatible(sql);
                 assert!(mc >= 1, "{backend:?} {n} declares min_compatible");
                 if *n > 1 {

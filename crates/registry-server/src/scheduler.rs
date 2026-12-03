@@ -64,6 +64,34 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
+/// `policy.reevaluate` (AD-65): a repository after a policy change, or
+/// one file at its min_age timer. No scans.
+struct ReevaluateHandler(Arc<AppState>);
+
+impl InternalHandler for ReevaluateHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(async move {
+            let lc = self.0.lifecycle();
+            let text = |k: &str| job.payload[k].as_str().unwrap_or_default().to_owned();
+            let artifact: Option<registry_types::id::ArtifactId> = text("artifact_id").parse().ok();
+            let repo: Option<registry_types::id::RepoId> = text("repo_id").parse().ok();
+            match (artifact, repo) {
+                (Some(a), _) => {
+                    lc.reevaluate_artifact(a).await?;
+                }
+                (None, Some(r)) => {
+                    lc.reevaluate_repo(r).await?;
+                }
+                _ => tracing::warn!(job = %job.id, "policy.reevaluate without a repository"),
+            }
+            Ok(Outbox::new())
+        })
+    }
+}
+
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -304,12 +332,14 @@ fn start_workers(
     let fetch: Arc<dyn InternalHandler> = Arc::new(FetchHandler(state.repos.clone()));
     let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
     let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
+    let reevaluate: Arc<dyn InternalHandler> = Arc::new(ReevaluateHandler(state.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
         (kind::PROXY_FETCH, "fetch", fetch),
         (kind::PROXY_SEED, "seed", seed),
         (kind::PROXY_SEED_PACKAGE, "seed-package", seed_package),
+        (kind::POLICY_REEVALUATE, "reevaluate", reevaluate),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

@@ -64,6 +64,11 @@ openseat_error::codes! {
         AuthIssuerUnreachable => "auth.issuer_unreachable", Some(400), Upstream;
         ExtLimitExceeded => "ext.limit_exceeded", None, Publisher;
         PolicyMalicious => "policy.malicious", None, Publisher;
+        PolicyInvalid => "policy.invalid", Some(400), Caller;
+        PolicyWidensDefault => "policy.widens_default", Some(400), Caller;
+        PolicyUnknownAdapter => "policy.unknown_adapter", Some(400), Caller;
+        PolicyApprovalBlocked => "policy.approval_blocked", Some(409), Caller;
+        PolicyDeniedFinding => "policy.denied_finding", None, Publisher;
         JobsEgressRefused => "jobs.egress_refused", None, Registry;
     }
 }
@@ -75,7 +80,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(60));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(65));
     }
 
     #[test]

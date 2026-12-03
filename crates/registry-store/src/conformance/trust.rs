@@ -117,3 +117,178 @@ pub async fn a_leased_job_can_be_killed<S: Store>(s: &S) {
             .is_empty()
     );
 }
+
+/// E03 story 3.2 (AD-63, AD-66, AD-68): policy sets saved by
+/// compare-and-set per scope with their revisions and events; a
+/// state-keeping write moving the policy revision, flags, `not_before`
+/// and an approval, idempotent per person.
+pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
+    use crate::model::{Approval, DecisionExtra, Flag, PolicyRevisionRow, PolicySetRow};
+    use registry_types::id::RowId;
+    let (o, r) = org_and_repo(s, "pol").await;
+    let set = |repo: Option<RepoId>, source: &str| PolicySetRow {
+        id: RowId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 0,
+        org_id: o.id,
+        repo_id: repo,
+        source: source.to_owned(),
+        normalised: "{}".to_owned(),
+    };
+    let rev = PolicyRevisionRow {
+        hash: "sha256:aa".to_owned(),
+        created_at: T0,
+        normalised: "{\"api\":1}".to_owned(),
+    };
+    let before = s.last_seq().await.unwrap();
+    let org_set = s
+        .put_policy_set(
+            &set(None, "api = 1"),
+            Some(0),
+            &[rev.clone(), rev.clone()],
+            outbox(vec![event("policy.updated", "org")]),
+            T0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(org_set.revision, 1);
+    assert_eq!(s.last_seq().await.unwrap(), before + 1, "with its event");
+    assert_eq!(
+        s.policy_revision("sha256:aa").await.unwrap(),
+        Some(rev.clone())
+    );
+    assert_eq!(s.policy_revision("sha256:bb").await.unwrap(), None);
+    // A stale compare-and-set loses and writes nothing.
+    assert_eq!(
+        s.put_policy_set(
+            &set(None, "api = 1\n"),
+            Some(0),
+            &[],
+            outbox(vec![event("policy.updated", "x")]),
+            T0
+        )
+        .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(s.last_seq().await.unwrap(), before + 1);
+    let org_set = s
+        .put_policy_set(
+            &set(None, "api = 1\n# two"),
+            Some(1),
+            &[],
+            Outbox::new(),
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (org_set.revision, org_set.source.as_str()),
+        (2, "api = 1\n# two")
+    );
+    assert_eq!(org_set.repo_id, None);
+    // The repository's own set is a separate scope.
+    assert_eq!(s.policy_set(o.id, Some(r.id)).await.unwrap(), None);
+    let repo_set = s
+        .put_policy_set(
+            &set(Some(r.id), "api = 1\nmin_age = \"1d\""),
+            None,
+            &[],
+            Outbox::new(),
+            T0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repo_set.repo_id, Some(r.id));
+    assert_eq!(s.policy_sets_of_org(o.id).await.unwrap().len(), 2);
+    assert_eq!(
+        s.policy_set(o.id, None).await.unwrap().unwrap().source,
+        "api = 1\n# two"
+    );
+    s.delete_policy_set(o.id, r.id, &[], Outbox::new(), T0)
+        .await
+        .unwrap();
+    assert_eq!(s.policy_set(o.id, Some(r.id)).await.unwrap(), None);
+    assert_eq!(
+        s.delete_policy_set(o.id, r.id, &[], Outbox::new(), T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
+
+    // A state-keeping write on a published decision.
+    let d = publish(s, &r, "pkg", "1.0", digest(95)).await;
+    let flag = |id: &str| Flag {
+        adapter: "osv".to_owned(),
+        finding_id: id.to_owned(),
+        kind: "vuln".to_owned(),
+        severity: "high".to_owned(),
+    };
+    let mut w = step(
+        &d,
+        DecisionState::Published,
+        DecisionState::Published,
+        MembershipOp::None,
+    );
+    w.extra = DecisionExtra {
+        policy_revision: Some("sha256:aa".to_owned()),
+        flags: Some(vec![flag("B"), flag("A")]),
+        not_before: Some(Some(T0 + 5)),
+        approval: None,
+    };
+    let out = s.transition(&[w], Outbox::new(), T0 + 2).await.unwrap();
+    assert_eq!(out[0].state, DecisionState::Published);
+    assert_eq!(out[0].policy_revision, "sha256:aa");
+    assert!(out[0].flagged);
+    assert_eq!(out[0].not_before, Some(T0 + 5));
+    assert_eq!(out[0].reason, d.reason, "the reason is kept");
+    assert_eq!(out[0].revision, d.revision + 1);
+    assert_eq!(
+        s.decision_flags(r.id, d.artifact_id).await.unwrap(),
+        vec![flag("A"), flag("B")]
+    );
+    // Flags replace; an empty set clears the annotation.
+    let mut w = step(
+        &out[0],
+        DecisionState::Published,
+        DecisionState::Published,
+        MembershipOp::None,
+    );
+    w.extra.flags = Some(Vec::new());
+    w.extra.not_before = Some(None);
+    let out = s.transition(&[w], Outbox::new(), T0 + 3).await.unwrap();
+    assert!(!out[0].flagged);
+    assert_eq!(out[0].not_before, None);
+    assert_eq!(out[0].policy_revision, "sha256:aa", "kept when not given");
+    assert!(
+        s.decision_flags(r.id, d.artifact_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Approvals: one row per person and action.
+    for i in 0..2 {
+        let mut w = step(
+            &out[0],
+            DecisionState::Published,
+            DecisionState::Published,
+            MembershipOp::None,
+        );
+        w.extra.approval = Some(Approval {
+            id: RowId::new(),
+            created_at: T0 + i,
+            repo_id: r.id,
+            artifact_id: d.artifact_id,
+            decision_id: d.id,
+            action: "approve".to_owned(),
+            principal_kind: "user".to_owned(),
+            principal_id: "u1".to_owned(),
+            person_key: "user:u1".to_owned(),
+            note: None,
+        });
+        // The compare-and-set on the state alone.
+        s.transition(&[w], Outbox::new(), T0 + 4).await.unwrap();
+    }
+    let a = s.approvals(d.id).await.unwrap();
+    assert_eq!(a.len(), 1, "the same person approves once");
+    assert_eq!(a[0].person_key, "user:u1");
+}

@@ -2814,14 +2814,17 @@ name = "registry-lifecycle"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hex",
  "openseat-error",
  "openseat-telemetry",
  "registry-blob",
  "registry-store",
  "registry-types",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
 ]
 

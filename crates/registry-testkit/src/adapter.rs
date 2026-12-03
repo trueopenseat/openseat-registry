@@ -31,18 +31,24 @@ pub struct Script {
     pub fail: bool,
 }
 
-/// The findings a stub verdict stands for.
-fn findings_for(verdict: &str) -> Vec<Finding> {
+/// The findings a stub verdict stands for. A `findings` verdict is one
+/// finding: by default of kind `policy` (which the default policy denies,
+/// so "findings → rejected" holds as in E01), or as the archive's facts
+/// say (`finding_kind`, `severity`, `finding_id`; story 3.2).
+fn findings_for(verdict: &str, extra: &serde_json::Value) -> Vec<Finding> {
+    let text = |k: &str, d: &str| extra[k].as_str().unwrap_or(d).to_owned();
     match verdict {
         "malicious" => vec![malware(
             "STUB-MAL-1",
             "the stub archive declares itself malicious",
         )],
         "findings" => vec![Finding {
-            id: "STUB-VULN-1".to_owned(),
+            id: text("finding_id", "STUB-VULN-1"),
             aliases: Vec::new(),
-            kind: FindingKind::Vuln,
-            severity: Severity::High,
+            kind: serde_json::from_value(serde_json::json!(text("finding_kind", "policy")))
+                .unwrap_or(FindingKind::Policy),
+            severity: serde_json::from_value(serde_json::json!(text("severity", "high")))
+                .unwrap_or(Severity::High),
             cvss: None,
             location: None,
             message: "the stub archive declares a finding".to_owned(),
@@ -227,7 +233,7 @@ impl StubAdapter {
                 {
                     envelope.unsupported("the stub adapter scans stub archives only")
                 } else {
-                    envelope.completed(findings_for(&verdict))
+                    envelope.completed(findings_for(&verdict, extra))
                 };
                 let result = envelope.into_result(&job);
                 if let Err(e) = self.client.result(&job.id, result).await {
