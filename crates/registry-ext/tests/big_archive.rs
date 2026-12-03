@@ -3,6 +3,7 @@
 //! raises the process's peak resident memory by less than 64 MiB. Its own
 //! test binary, so no other test's allocations count.
 
+use openseat_starlark_host::{Failure, LimitKind};
 use registry_ext::{ExtLimits, StarlarkType};
 use registry_repo::types::*;
 use std::io::Write;
@@ -122,40 +123,83 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
         "validating a {size}-byte archive raised peak memory by {grew} bytes"
     );
 
-    // A script that walks into the 1 GiB member, as far as one walk may
-    // unpack (`MAX_UNPACKED`): listing past it and hashing it stream
-    // through it, never holding it. The read limit and wall clock are
-    // raised to their caps so both walks run to their bound.
-    let walker = SCRIPT
-        .replace(
-            "def validate(u):\n    m = _manifest()",
-            "def validate(u):\n    r = archive.entries()\n    if r[\"end\"] != \"error\" or len(r[\"entries\"]) != 2:\n        fail(\"big.walk\", r[\"end\"])\n    if archive.sha256(\"data.bin\") != None:\n        fail(\"big.hash\", \"past the bound\")\n    m = _manifest()",
-        );
-    assert_ne!(walker, SCRIPT);
+    // Scripts that walk into the 1 GiB member and stream through it,
+    // never holding it: a listing that walks `n` bytes, then a second walk
+    // over the same bytes (charged once). At the bound (`MAX_UNPACKED`)
+    // the second walk is `archive.sha256`, cut by the bound. The read
+    // limit and wall clock are raised to their caps.
     let mut limits = ExtLimits::default();
     limits.validate.read = ExtLimits::caps().validate.read;
     limits.validate.wall = ExtLimits::caps().validate.wall;
-    let t = StarlarkType::load("walk.star", &walker, limits).unwrap();
-    let before = peak_rss();
-    let out = t.call(
-        "validate",
-        vec![serde_json::json!({
-            "package": "big", "version": "1.0", "filename": "big-1.0.tar.gz", "size": size,
-        })],
-        Some(&archive),
-    );
-    let grew = peak_rss().saturating_sub(before);
-    assert!(out.result.is_ok(), "{:?}", out.result);
-    // Both walks went through the large member to the bound; the second
-    // went over bytes the first had inflated, so they are charged once.
-    assert_eq!(
-        out.usage.read,
-        registry_ext::MAX_UNPACKED,
-        "charged once per byte: {:?}",
-        out.usage
-    );
-    assert!(
-        grew < BOUND,
-        "walking the 1 GiB member raised peak memory by {grew} bytes"
-    );
+    let cap = limits.validate.wall;
+    let walk = |n: u64| {
+        let second = if n == registry_ext::MAX_UNPACKED {
+            "    if archive.sha256(\"data.bin\") != None:\n        fail(\"big.hash\", \"past the bound\")\n".to_owned()
+        } else {
+            format!(
+                "    if archive.entries(inflate = {n}) != r:\n        fail(\"big.rewalk\", \"differs\")\n"
+            )
+        };
+        let walker = SCRIPT.replace(
+            "def validate(u):\n    m = _manifest()",
+            &format!(
+                "def validate(u):\n    r = archive.entries(inflate = {n})\n    if r[\"end\"] != \"error\" or len(r[\"entries\"]) != 2:\n        fail(\"big.walk\", r[\"end\"])\n{second}    m = _manifest()"
+            ),
+        );
+        assert_ne!(walker, SCRIPT);
+        let t = StarlarkType::load("walk.star", &walker, limits.clone()).unwrap();
+        let before = peak_rss();
+        let started = std::time::Instant::now();
+        let out = t.call(
+            "validate",
+            vec![serde_json::json!({
+                "package": "big", "version": "1.0", "filename": "big-1.0.tar.gz", "size": size,
+            })],
+            Some(&archive),
+        );
+        let took = started.elapsed();
+        // Whatever the outcome, streaming held no member.
+        let grew = peak_rss().saturating_sub(before);
+        assert!(
+            grew < BOUND,
+            "walking {n} bytes of the 1 GiB member raised peak memory by {grew} bytes ({:?})",
+            out.result
+        );
+        (out, took)
+    };
+
+    // How fast this machine inflates, from one walk of `PROBE` bytes; the
+    // walk is then sized to need about a quarter of the cap (two walks of
+    // `n`, or a listing and a hash at the bound), so a slow or busy runner
+    // walks less but still well past the memory bound.
+    const PROBE: u64 = 32 << 20;
+    let (_, probe) = walk(PROBE);
+    let rate = PROBE as f64 / probe.as_secs_f64().max(1e-3);
+    let mut n =
+        ((rate * cap.as_secs_f64() / 8.0) as u64 >> 20 << 20).min(registry_ext::MAX_UNPACKED);
+    eprintln!("inflating {rate:.0} bytes/s: walking {n} bytes");
+    // A spike of load after the probe: walk half as far and try again.
+    let mut tries = 0;
+    let out = loop {
+        assert!(
+            n > BOUND,
+            "this machine inflates {rate:.0} bytes/s: too slow to walk past the memory bound within {cap:?}"
+        );
+        let (out, took) = walk(n);
+        match &out.result {
+            Err(Failure::Limit {
+                kind: LimitKind::WallClock,
+                ..
+            }) if tries < 2 => {
+                eprintln!("walking {n} bytes ran out of time ({took:?}); walking half as far");
+                tries += 1;
+                n /= 2;
+            }
+            _ => break out,
+        }
+    };
+    assert!(out.result.is_ok(), "walking {n} bytes: {:?}", out.result);
+    // Both walks went through the large member to `n`; the second went
+    // over bytes the first had inflated, so they are charged once.
+    assert_eq!(out.usage.read, n, "charged once per byte: {:?}", out.usage);
 }

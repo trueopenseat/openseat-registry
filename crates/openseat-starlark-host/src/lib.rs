@@ -212,11 +212,13 @@ pub struct Meter<'a>(&'a State);
 
 impl Meter<'_> {
     /// Past the wall clock, or abandoned by its caller: a host function
-    /// doing long work (reading an archive by ranges) stops at its next
-    /// charge instead of running on, holding the pool's place.
-    fn in_time(&self) -> Result<(), HostFault> {
+    /// doing long work (reading an archive by ranges) calls this as it goes
+    /// (every charge does), and stops instead of running on past the limit,
+    /// holding the pool's place. An error ends the evaluation with
+    /// [`LimitKind::WallClock`].
+    pub fn in_time(&self) -> Result<(), HostFault> {
         let s = self.0;
-        if s.abandoned.load(Ordering::Relaxed) || Instant::now() >= s.deadline {
+        if self.clock().expired() {
             let message = format!(
                 "the evaluation ran longer than {} ms",
                 s.limits.wall.as_millis()
@@ -266,6 +268,39 @@ impl Meter<'_> {
     /// Bytes read so far ([`Meter::charge_read`]).
     pub fn read(&self) -> u64 {
         self.0.read.get()
+    }
+
+    /// The evaluation's deadline, for a reader deep in a host function
+    /// that cannot reach the meter (the raw input under a decoder).
+    pub fn clock(&self) -> Clock {
+        Clock {
+            deadline: self.0.deadline,
+            abandoned: Arc::clone(&self.0.abandoned),
+        }
+    }
+}
+
+/// An evaluation's deadline ([`Meter::clock`]): says when the evaluation
+/// is out of time or abandoned by its caller. It records nothing; the host
+/// function then calls [`Meter::in_time`] for the limit's error.
+#[derive(Clone, Debug)]
+pub struct Clock {
+    deadline: Instant,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl Clock {
+    /// A clock that expires at `deadline` (tests of host functions).
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            abandoned: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Past the deadline, or abandoned.
+    pub fn expired(&self) -> bool {
+        self.abandoned.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 }
 

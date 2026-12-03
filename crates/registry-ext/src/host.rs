@@ -93,6 +93,14 @@ impl Charge for ReadMeter<'_, '_> {
     fn read(&mut self, bytes: u64) -> Result<(), HostFault> {
         self.0.charge_read(bytes)
     }
+
+    fn in_time(&mut self) -> Result<(), HostFault> {
+        self.0.in_time()
+    }
+
+    fn clock(&self) -> Option<openseat_starlark_host::Clock> {
+        Some(self.0.clock())
+    }
 }
 
 /// A parser's or helper's answer, charged to the heap as text.

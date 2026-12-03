@@ -746,3 +746,85 @@ fn a_host_function_stops_at_the_wall_clock_and_gives_its_place_back() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// An archive whose ranged reads are slow once it has been read to its
+/// end: a second walk of one call goes over bytes the first charged, so
+/// only the wall clock can stop it.
+struct SlowSecondTime {
+    bytes: Vec<u8>,
+    high: std::sync::atomic::AtomicU64,
+}
+
+impl RangeSource for SlowSecondTime {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self.high.load(Ordering::SeqCst) >= self.size() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let n = self.bytes.read_at(offset, buf)?;
+        self.high.fetch_max(offset + n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_re_walk_that_charges_nothing_stops_at_the_wall_clock() {
+    // Incompressible bytes: each 256 KiB ranged read is a fresh chunk.
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let noise: Vec<u8> = (0..(32 << 20))
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let bytes = kit::tar_gz(&[("noise", &noise)]);
+    let a = ArchiveReader::new(std::sync::Arc::new(SlowSecondTime {
+        bytes,
+        high: 0.into(),
+    }));
+    let wall = Duration::from_millis(500);
+    let mut limits = ExtLimits::default();
+    limits.validate.wall = wall;
+    let pool = registry_ext::Pool::new(1);
+    // The listing reads the archive once, quickly; the hash goes over the
+    // same bytes again, uncharged, at 20 ms a 256 KiB read (each well
+    // within the caller's grace): over two and a half seconds.
+    let text = format!(
+        "API = 1\n{HEAD}\n{}",
+        script(
+            "[archive.entries(), archive.sha256(\"noise\")]",
+            "pass",
+            "pass",
+            "pass"
+        )
+    );
+    let t = StarlarkType::load_in(&pool, "probe.star", &text, limits).unwrap();
+    let started = std::time::Instant::now();
+    let e = t.validate(&upload(), &a).unwrap_err();
+    let took = started.elapsed();
+    // Stopped by the walk itself, within a read of the limit: not
+    // abandoned by the caller after the grace period.
+    assert!(
+        e.message.starts_with("validate: wall_clock limit") && !e.message.contains("did not stop"),
+        "{}",
+        e.message
+    );
+    assert!(
+        took < wall * 3,
+        "the walk ran {took:?} past a {wall:?} limit"
+    );
+    let returned = std::time::Instant::now();
+    while pool.live() > 0 {
+        assert!(
+            returned.elapsed() < Duration::from_secs(1),
+            "the evaluation kept reading the archive"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

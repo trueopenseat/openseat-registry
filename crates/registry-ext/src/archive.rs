@@ -12,7 +12,11 @@
 //! the front; zip is read through its central directory, member by member.
 //! Every byte the host inflates or copies for the script is charged to the
 //! call's `read` limit, once per call: a second walk over bytes an earlier
-//! walk of the same call inflated is not charged again.
+//! walk of the same call inflated is not charged again. Every walk checks
+//! the call's wall clock as it goes, a chunk at a time, on both sides of
+//! the decoder (bytes read and bytes inflated), charged or not: a walk
+//! past the deadline stops with the wall-clock limit's error instead of
+//! running on to its end.
 //!
 //! A path that repeats in an archive, compared after normalisation (`./`,
 //! empty segments and a trailing `/` dropped), fails closed: extractors
@@ -20,7 +24,7 @@
 //! error, and a zip whose central directory repeats a path is unreadable.
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
-use openseat_starlark_host::HostFault;
+use openseat_starlark_host::{Clock, HostFault};
 use registry_repo::types::ArchiveReader;
 use serde_json::{Value, json};
 use sha2::Digest as _;
@@ -41,6 +45,18 @@ const MAX_CENTRAL_DIRECTORY: u64 = 16 << 20;
 /// Counts bytes read for the script; an error ends the call.
 pub trait Charge {
     fn read(&mut self, bytes: u64) -> Result<(), HostFault>;
+
+    /// Called for every chunk a walk inflates, charged or not (a re-walk
+    /// is not charged): an error (the wall clock) stops the walk.
+    fn in_time(&mut self) -> Result<(), HostFault> {
+        Ok(())
+    }
+
+    /// The call's deadline, checked by the raw input under a decoder,
+    /// which can consume input without inflating anything.
+    fn clock(&self) -> Option<Clock> {
+        None
+    }
 }
 
 /// No charging (tests).
@@ -141,7 +157,8 @@ fn normalised(path: &str) -> String {
 }
 
 /// Charges only the bytes past `charged`, the high-water mark of the
-/// stream it counts, so a re-walk of one call is not charged again.
+/// stream it counts, so a re-walk of one call is not charged again; the
+/// wall clock is checked either way.
 fn charge_past(
     charge: &mut dyn Charge,
     charged: &mut u64,
@@ -152,8 +169,28 @@ fn charge_past(
     if end > *charged {
         charge.read(end - *charged)?;
         *charged = end;
+    } else {
+        charge.in_time()?;
     }
     Ok(())
+}
+
+/// Raw archive bytes that stop once the call is out of time: a decoder
+/// may consume much input for no output (empty deflate blocks, empty
+/// gzip members), where no charge would see it. The walk then reports
+/// the wall clock ([`Archive::walk`]).
+struct Timed<R> {
+    inner: R,
+    clock: Option<Clock>,
+}
+
+impl<R: Read> Read for Timed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.clock.as_ref().is_some_and(Clock::expired) {
+            return Err(std::io::Error::other("out of time"));
+        }
+        self.inner.read(buf)
+    }
 }
 
 /// Bytes counted as they are inflated; a refused charge stops the reader.
@@ -288,11 +325,15 @@ impl Archive {
         if self.repeated {
             return Ok(End::Error);
         }
-        match self.format() {
-            None => Ok(End::Error),
-            Some(Format::TarGz) => self.walk_tar(inflate, charge, visit),
-            Some(Format::Zip) => self.walk_zip(inflate, charge, visit),
-        }
+        let end = match self.format() {
+            None => End::Error,
+            Some(Format::TarGz) => self.walk_tar(inflate, charge, visit)?,
+            Some(Format::Zip) => self.walk_zip(inflate, charge, visit)?,
+        };
+        // A walk its raw input stopped ([`Timed`]) is out of time, not an
+        // unreadable archive.
+        charge.in_time()?;
+        Ok(end)
     }
 
     fn walk_tar(
@@ -306,7 +347,10 @@ impl Archive {
         let gz = Capped {
             // Every gzip member, as `tar` and `gunzip` read them: a
             // second member must not hide entries from the type.
-            inner: MultiGzDecoder::new(self.reader.stream()),
+            inner: MultiGzDecoder::new(Timed {
+                inner: self.reader.stream(),
+                clock: charge.clock(),
+            }),
             left: inflate.min(MAX_UNPACKED),
             over: Rc::clone(&over),
         };
@@ -525,7 +569,11 @@ impl Archive {
     /// that does not repeat the central directory's name and method, or
     /// data past the archive's end). The CRC and size are checked as the
     /// bytes go by ([`LazyZip`]).
-    fn open_member(reader: &ArchiveReader, m: &ZipMember) -> Option<Box<dyn Read>> {
+    fn open_member(
+        reader: &ArchiveReader,
+        m: &ZipMember,
+        clock: Option<Clock>,
+    ) -> Option<Box<dyn Read>> {
         if m.encrypted || !(m.method == 0 || m.method == 8) {
             return None;
         }
@@ -545,7 +593,10 @@ impl Archive {
         if data_at.saturating_add(m.compressed) > reader.size() {
             return None;
         }
-        let raw = reader.stream_from(data_at).take(m.compressed);
+        let raw = Timed {
+            inner: reader.stream_from(data_at).take(m.compressed),
+            clock,
+        };
         Some(if m.method == 8 {
             Box::new(DeflateDecoder::new(raw))
         } else {
@@ -887,10 +938,12 @@ impl Read for LazyZip<'_> {
             self.open = Some(if *self.unpacked > self.budget {
                 None
             } else {
-                Archive::open_member(self.reader, self.member).map(|inner| ZipStream {
-                    inner,
-                    crc: flate2::Crc::new(),
-                    total: 0,
+                Archive::open_member(self.reader, self.member, self.charge.clock()).map(|inner| {
+                    ZipStream {
+                        inner,
+                        crc: flate2::Crc::new(),
+                        total: 0,
+                    }
                 })
             });
         }
@@ -1428,6 +1481,93 @@ mod tests {
             let mut b = Archive::new(a.reader.clone());
             assert!(b.sha256("pkg/big", &mut fresh).unwrap().is_some());
             assert!(fresh.0 >= 1 << 20, "{format}");
+        }
+    }
+
+    /// Charges counted; out of time once `late` is set, or past `clock`;
+    /// `checks` counts the clock checks.
+    #[derive(Default)]
+    struct Late {
+        count: Count,
+        late: bool,
+        clock: Option<Clock>,
+        checks: u64,
+    }
+
+    impl Charge for Late {
+        fn read(&mut self, bytes: u64) -> Result<(), HostFault> {
+            self.in_time()?;
+            self.count.read(bytes)
+        }
+
+        fn in_time(&mut self) -> Result<(), HostFault> {
+            self.checks += 1;
+            if self.late || self.clock.as_ref().is_some_and(Clock::expired) {
+                return Err(HostFault::Limit("late".into()));
+            }
+            Ok(())
+        }
+
+        fn clock(&self) -> Option<Clock> {
+            self.clock.clone()
+        }
+    }
+
+    #[test]
+    fn a_re_walk_that_charges_nothing_still_checks_the_clock() {
+        let big = vec![b'x'; 1 << 20];
+        let files: &[(&str, &[u8])] = &[("pkg/a", b"small"), ("pkg/big", &big)];
+        for (format, bytes) in [
+            ("tar.gz", crate::kit::tar_gz(files)),
+            ("zip", crate::kit::zip(files)),
+        ] {
+            let mut a = open(bytes);
+            let mut c = Late::default();
+            assert!(a.sha256("pkg/big", &mut c).unwrap().is_some(), "{format}");
+            let once = c.count.0;
+            // A re-walk charges nothing, but checks the clock as it goes,
+            // chunk by chunk, not only at its end.
+            c.checks = 0;
+            assert!(a.sha256("pkg/big", &mut c).unwrap().is_some(), "{format}");
+            assert_eq!(c.count.0, once, "{format}");
+            assert!(c.checks >= 16, "{format}: {} checks for 1 MiB", c.checks);
+            // Every byte of these walks was charged above: only the clock
+            // can stop them.
+            c.late = true;
+            assert_eq!(
+                a.sha256("pkg/big", &mut c),
+                Err(HostFault::Limit("late".into())),
+                "{format}"
+            );
+            assert_eq!(
+                a.read_text("pkg/big", None, MAX_UNPACKED, &mut c),
+                Err(HostFault::Limit("late".into())),
+                "{format}"
+            );
+            assert_eq!(c.count.0, once, "{format}");
+        }
+    }
+
+    #[test]
+    fn a_walk_out_of_time_stops_at_its_raw_input() {
+        let big = vec![b'x'; 1 << 20];
+        let files: &[(&str, &[u8])] = &[("pkg/big", &big)];
+        for (format, bytes) in [
+            ("tar.gz", crate::kit::tar_gz(files)),
+            ("zip", crate::kit::zip(files)),
+        ] {
+            let mut a = open(bytes);
+            // `late` is not set: only the raw input's clock sees the time.
+            let mut c = Late {
+                clock: Some(Clock::until(std::time::Instant::now())),
+                ..Late::default()
+            };
+            assert_eq!(
+                a.entries(None, None, MAX_UNPACKED, &mut c),
+                Err(HostFault::Limit("late".into())),
+                "{format}"
+            );
+            assert_eq!(c.count.0, 0, "{format}: nothing was inflated");
         }
     }
 
