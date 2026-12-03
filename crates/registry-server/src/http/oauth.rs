@@ -47,7 +47,12 @@ fn form_decode(text: &[u8]) -> Option<String> {
         match text[i] {
             b'+' => out.push(b' '),
             b'%' => {
+                // Two hex digits exactly: `from_str_radix` alone also takes
+                // a sign (`%+1`; review F12).
                 let hex = text.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
                 let h = std::str::from_utf8(hex).ok()?;
                 out.push(u8::from_str_radix(h, 16).ok()?);
                 i += 2;
@@ -171,37 +176,55 @@ async fn revoke(St(state): St<State>, req: Request) -> Response {
     };
     let now = state.clock.now();
     let bearer = format!("Bearer {value}");
-    // Only a live token resolves; anything else is a silent 200.
-    let Ok(c) = state.auth.resolve(Some(bearer.as_bytes()), now).await else {
-        return StatusCode::OK.into_response();
-    };
-    let Some(row) = (match state
+    let resolved = state.auth.resolve(Some(bearer.as_bytes()), now).await;
+    let row = match state
         .store
         .token_by_hash(&openseat_token::hash(value))
         .await
     {
         Ok(r) => r,
         Err(e) => return ApiError(e.into()).into_response(),
-    }) else {
-        // The bootstrap admin token: revoked by replacing its file.
-        return StatusCode::OK.into_response();
+    };
+    let (principal, row) = match (resolved, row) {
+        (Ok(c), Some(row)) => (c.principal, row),
+        // A federated token whose rule is disabled does not resolve, yet
+        // re-enabling the rule would revive it: it is revoked too, as its
+        // own principal (review F1).
+        (Err(_), Some(row)) if suspended_federated(&row, now) => {
+            let rule = row.owner_id.clone().unwrap_or_default();
+            let token = row.id.to_string();
+            let p = if row.kind == registry_auth::authn::kinds::HUB_JOB {
+                registry_types::Principal::hub_workload(&rule, &token)
+            } else {
+                registry_types::Principal::federated(&rule, &token)
+            };
+            (p, row)
+        }
+        // Garbage, expired, revoked, or the bootstrap admin token (revoked
+        // by replacing its file): a silent 200.
+        _ => return StatusCode::OK.into_response(),
     };
     let mut ob = Outbox::new();
     ob.event(NewEvent::new(
         ev::TOKEN_REVOKED,
-        &c.principal,
+        &principal,
         subject::TOKEN,
         row.id,
         serde_json::json!({ "kind": row.kind, "hint": row.hint, "via": "oauth_revoke" }),
     ));
-    match state
-        .store
-        .revoke_token(row.id, &c.principal, ob, now)
-        .await
-    {
+    match state.store.revoke_token(row.id, &principal, ob, now).await {
         Ok(_) | Err(StoreError::NotFound) => StatusCode::OK.into_response(),
         Err(e) => ApiError(e.into()).into_response(),
     }
+}
+
+/// A live (unrevoked, unexpired) token minted from a federation rule.
+fn suspended_federated(row: &registry_store::TokenRow, now: registry_types::Millis) -> bool {
+    use registry_auth::authn::kinds;
+    row.revoked_at.is_none()
+        && row.expires_at.is_none_or(|e| e > now)
+        && row.owner_kind == "federation_rule"
+        && (row.kind == kinds::TRUSTED_PUBLISHING || row.kind == kinds::HUB_JOB)
 }
 
 fn redirect(to: &str) -> Response {
@@ -399,5 +422,16 @@ mod tests {
             );
             assert!(body.contains(&format!("href=\"{want}\"")), "{to}: {body}");
         }
+    }
+
+    /// Review F12: a `%` escape is two hex digits, never a signed number.
+    #[test]
+    fn form_escapes_are_two_hex_digits() {
+        assert_eq!(form_decode(b"a%2Fb+c").as_deref(), Some("a/b c"));
+        assert_eq!(form_decode(b"%41%7a").as_deref(), Some("Az"));
+        for bad in [&b"%+1"[..], b"%-0", b"%4", b"%zz", b"% 1", b"%"] {
+            assert_eq!(form_decode(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(parse_form(b"token=%+1"), None);
     }
 }

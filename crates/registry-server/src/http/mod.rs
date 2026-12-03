@@ -41,13 +41,19 @@ pub fn router(state: State) -> Router {
 
 /// `/oauth/token` requests per source IP and minute
 /// (`auth.federation.exchange_rate`; oauth-token-exchange.yaml): a fixed
-/// one-minute window per address, per process.
+/// one-minute window per address, per process. An IPv6 address counts as
+/// its /64 (one host holds a whole /64), and at most
+/// [`ExchangeLimit::MAX_SOURCES`] sources are tracked: past that, a new
+/// source waits for the next minute (review F6).
 pub struct ExchangeLimit {
     per_minute: u32,
     windows: std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
 }
 
 impl ExchangeLimit {
+    /// The most sources tracked in one minute.
+    pub const MAX_SOURCES: usize = 10_000;
+
     pub fn new(per_minute: u32) -> Self {
         Self {
             per_minute,
@@ -55,24 +61,41 @@ impl ExchangeLimit {
         }
     }
 
+    /// The window key of a source: the address, or an IPv6 address's /64.
+    fn key(ip: &str) -> String {
+        match ip.parse::<std::net::IpAddr>().map(|a| a.to_canonical()) {
+            Ok(std::net::IpAddr::V6(v6)) => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+            Ok(v4) => v4.to_string(),
+            Err(_) => ip.to_owned(),
+        }
+    }
+
     /// Counts a request from `ip` at `now` (ms); `Some(seconds)` to wait
     /// when it is over the limit.
     pub fn check(&self, ip: &str, now: registry_types::Millis) -> Option<u64> {
         let minute = now.div_euclid(60_000);
+        let left = 60_000 - now.rem_euclid(60_000);
+        let wait = u64::try_from((left + 999) / 1000).unwrap_or(60).max(1);
+        let key = Self::key(ip);
         let mut w = self
             .windows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if w.len() > 10_000 {
+        if w.len() >= Self::MAX_SOURCES && !w.contains_key(&key) {
             w.retain(|_, (m, _)| *m == minute);
+            if w.len() >= Self::MAX_SOURCES {
+                return Some(wait);
+            }
         }
-        let slot = w.entry(ip.to_owned()).or_insert((minute, 0));
+        let slot = w.entry(key).or_insert((minute, 0));
         if slot.0 != minute {
             *slot = (minute, 0);
         }
         if slot.1 >= self.per_minute {
-            let left = 60_000 - now.rem_euclid(60_000);
-            return Some(u64::try_from((left + 999) / 1000).unwrap_or(60).max(1));
+            return Some(wait);
         }
         slot.1 += 1;
         None
@@ -316,5 +339,54 @@ mod tests {
             origin_of("https://ops:pw@R.example:443/"),
             "https://r.example"
         );
+    }
+
+    /// Gap G2: the window counts per source and resets each minute.
+    #[test]
+    fn the_exchange_limit_counts_per_source_and_minute() {
+        let l = super::ExchangeLimit::new(2);
+        let t = 120_000 + 15_000;
+        assert_eq!(l.check("192.0.2.1", t), None);
+        assert_eq!(l.check("192.0.2.1", t + 1), None);
+        assert_eq!(
+            l.check("192.0.2.1", t + 2),
+            Some(45),
+            "seconds to the next minute"
+        );
+        assert_eq!(l.check("192.0.2.2", t + 3), None, "another address");
+        assert_eq!(l.check("192.0.2.1", 180_000), None, "a new minute");
+        assert_eq!(l.check("192.0.2.1", 239_999), None);
+        assert_eq!(l.check("192.0.2.1", 239_999), Some(1), "at least 1 s");
+    }
+
+    /// Review F6: an IPv6 /64 is one source, and the tracked sources are
+    /// bounded: a new one past the bound waits for the next minute.
+    #[test]
+    fn the_exchange_limit_is_bounded() {
+        let l = super::ExchangeLimit::new(1);
+        assert_eq!(l.check("2001:db8:1:2::1", 0), None);
+        assert!(l.check("2001:db8:1:2:ffff::9", 1).is_some(), "same /64");
+        assert_eq!(l.check("2001:db8:1:3::1", 2), None, "another /64");
+        assert_eq!(l.check("::ffff:192.0.2.9", 3), None);
+        assert!(l.check("192.0.2.9", 4).is_some(), "a mapped IPv4 address");
+        let l = super::ExchangeLimit::new(5);
+        for i in 0..super::ExchangeLimit::MAX_SOURCES {
+            assert_eq!(
+                l.check(&format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255), 0),
+                None
+            );
+        }
+        assert!(l.check("192.0.2.1", 1).is_some(), "full this minute");
+        assert_eq!(
+            l.check("10.0.0.0", 2),
+            None,
+            "a tracked source still counts"
+        );
+        assert_eq!(
+            l.windows.lock().unwrap().len(),
+            super::ExchangeLimit::MAX_SOURCES
+        );
+        assert_eq!(l.check("192.0.2.1", 60_000), None, "the next minute");
+        assert_eq!(l.windows.lock().unwrap().len(), 1);
     }
 }

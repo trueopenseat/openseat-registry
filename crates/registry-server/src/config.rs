@@ -1373,6 +1373,62 @@ mod tests {
         assert!(ok.check(&[]).is_ok());
     }
 
+    /// Gap G3 (story 2.3): `[auth.federation]` keeps CI tokens within 15
+    /// minutes and subject tokens off `none` and HMAC algorithms.
+    #[test]
+    fn federation_settings_are_bounded() {
+        let d = parse("").unwrap().auth.federation;
+        assert_eq!(d, FederationCfg::default());
+        assert_eq!(
+            (
+                d.ci_max_ttl.0,
+                d.hub_max_ttl.0,
+                d.fetch_timeout.0,
+                d.jwks_min_refresh.0
+            ),
+            (
+                Duration::from_secs(900),
+                Duration::from_secs(3600),
+                Duration::from_secs(5),
+                Duration::from_secs(60)
+            )
+        );
+        assert_eq!(
+            (d.algorithms.as_slice(), d.exchange_rate),
+            (&["RS256".to_owned(), "ES256".to_owned()][..], 60)
+        );
+        assert!(
+            parse("[auth.federation]\n")
+                .unwrap()
+                .check(&["stub"])
+                .is_ok()
+        );
+        for (line, key) in [
+            ("ci_max_ttl = \"16m\"", "auth.federation.ci_max_ttl"),
+            ("ci_max_ttl = \"59s\"", "auth.federation.ci_max_ttl"),
+            ("hub_max_ttl = \"30s\"", "auth.federation.hub_max_ttl"),
+            ("fetch_timeout = \"0s\"", "auth.federation.fetch_timeout"),
+            ("fetch_timeout = \"61s\"", "auth.federation.fetch_timeout"),
+            ("algorithms = []", "auth.federation.algorithms"),
+            ("algorithms = [\"HS256\"]", "auth.federation.algorithms"),
+            ("algorithms = [\"none\"]", "auth.federation.algorithms"),
+            (
+                "algorithms = [\"ES256\", \"HS512\"]",
+                "auth.federation.algorithms",
+            ),
+            ("exchange_rate = 0", "auth.federation.exchange_rate"),
+        ] {
+            assert_eq!(
+                refused_key(&format!("[auth.federation]\n{line}\n")),
+                key,
+                "{line}"
+            );
+        }
+        let ok =
+            parse("[auth.federation]\nci_max_ttl = \"15m\"\nalgorithms = [\"PS256\"]\n").unwrap();
+        assert!(ok.check(&["stub"]).is_ok());
+    }
+
     /// Story 1.4: S3 blobs are configured by `[blobs.s3]`; the bucket is
     /// required and credentials are never inline.
     #[test]

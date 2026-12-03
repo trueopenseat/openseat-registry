@@ -525,6 +525,14 @@ impl IssuerKeys {
                     .map_err(|e| KeysVerifyError::Unreachable(keys_error("jwks", e.to_string())))?;
                 let parsed = jws::Jwks::parse(&doc)
                     .map_err(|e| KeysVerifyError::Unreachable(keys_error("jwks", e)))?;
+                // A refreshed set with no usable key (an issuer's blip) is
+                // not taken: the keys held stay (review F7).
+                if !parsed.has_key_for(algorithms) {
+                    return Err(KeysVerifyError::Unreachable(keys_error(
+                        "jwks",
+                        "the refreshed JWKS has no key for an allowed algorithm",
+                    )));
+                }
                 let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
                 keys.0 = parsed;
                 jws::verify(token, &keys.0, algorithms)
@@ -871,6 +879,29 @@ mod tests {
             keys.verify(&idp, &token(&old, "k1"), &algs, Duration::ZERO)
                 .is_err()
         );
+    }
+
+    /// Review F7: a refetch answered with no usable key (an issuer's
+    /// blip, or a forced refetch at the wrong moment) keeps the keys held.
+    #[test]
+    fn an_empty_refreshed_jwks_keeps_the_keys_held() {
+        let (old, old_jwk) = key("k1");
+        let (junk, _) = key("junk");
+        let idp = FakeIdp::new(json!({ "keys": [old_jwk] }));
+        *idp.discovery.lock().unwrap() =
+            json!({ "issuer": ISSUER, "jwks_uri": format!("{ISSUER}/jwks") });
+        let algs = ["ES256"];
+        let keys = IssuerKeys::discover(&idp, ISSUER, &algs).unwrap().keys;
+        *idp.jwks.lock().unwrap() = Some(json!({ "keys": [] }));
+        let e = keys
+            .verify(&idp, &token(&junk, "junk"), &algs, Duration::ZERO)
+            .unwrap_err();
+        assert!(matches!(e, KeysVerifyError::Unreachable(_)), "{e:?}");
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2, "it refetched");
+        let (claims, _) = keys
+            .verify(&idp, &token(&old, "k1"), &algs, Duration::ZERO)
+            .unwrap();
+        assert_eq!(claims["sub"], "u1", "k1 is still held");
     }
 
     #[test]

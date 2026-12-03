@@ -15,7 +15,7 @@ use crate::authn::kinds;
 use crate::caller::{Caller, CallerKind, Target, exceeds};
 use crate::grant::{Action, Grant, Resource, to_json};
 use crate::unauthorized;
-use openseat_oidc::{Fetch, IssuerKeys, KeysVerifyError};
+use openseat_oidc::{Fetch, IssuerKeys, KeysVerifyError, jws};
 use openseat_telemetry::Metrics;
 use registry_store::{
     FederationJti, FederationRule, IssuerJwks, NewEvent, Outbox, Store, StoreError, TokenFilter,
@@ -191,31 +191,59 @@ fn valid_claim(claim: &str) -> bool {
 }
 
 /// A claim matcher's glob: `*` any run without `/`, `**` any run, `?` one
-/// character.
+/// character. Linear in `glob × value` (a set of reachable glob positions
+/// per character, no backtracking), so a rule with many wildcards cannot
+/// stall an exchange on a long claim (review F3).
 pub fn claim_glob(glob: &str, value: &str) -> bool {
-    fn go(g: &[char], v: &[char]) -> bool {
-        match g.first() {
-            None => v.is_empty(),
-            Some('*') if g.get(1) == Some(&'*') => (0..=v.len()).any(|i| go(&g[2..], &v[i..])),
-            Some('*') => {
-                let mut i = 0;
-                loop {
-                    if go(&g[1..], &v[i..]) {
-                        return true;
-                    }
-                    if i == v.len() || v[i] == '/' {
-                        return false;
-                    }
-                    i += 1;
-                }
-            }
-            Some('?') => !v.is_empty() && go(&g[1..], &v[1..]),
-            Some(c) => v.first() == Some(c) && go(&g[1..], &v[1..]),
-        }
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Lit(char),
+        One,
+        Star,
+        Any,
     }
-    let g: Vec<char> = glob.chars().collect();
-    let v: Vec<char> = value.chars().collect();
-    go(&g, &v)
+    let mut toks = Vec::new();
+    let mut it = glob.chars().peekable();
+    while let Some(c) = it.next() {
+        toks.push(match c {
+            '*' if it.peek() == Some(&'*') => {
+                it.next();
+                Tok::Any
+            }
+            '*' => Tok::Star,
+            '?' => Tok::One,
+            c => Tok::Lit(c),
+        });
+    }
+    // `at[j]`: the first `j` tokens match what was read so far. A star
+    // also matches nothing, so it passes its predecessor on.
+    let close = |at: &mut Vec<bool>| {
+        for (j, t) in toks.iter().enumerate() {
+            if at[j] && matches!(t, Tok::Star | Tok::Any) {
+                at[j + 1] = true;
+            }
+        }
+    };
+    let mut at = vec![false; toks.len() + 1];
+    at[0] = true;
+    close(&mut at);
+    for ch in value.chars() {
+        let mut next = vec![false; toks.len() + 1];
+        for (j, t) in toks.iter().enumerate() {
+            next[j + 1] |= match t {
+                Tok::Lit(c) => at[j] && *c == ch,
+                Tok::One => at[j],
+                Tok::Star => at[j + 1] && ch != '/',
+                Tok::Any => at[j + 1],
+            };
+        }
+        close(&mut next);
+        if !next.contains(&true) {
+            return false;
+        }
+        at = next;
+    }
+    at[toks.len()]
 }
 
 /// Checks a matcher list (shape step): 1–16 objects `{claim, equals}` or
@@ -339,6 +367,15 @@ impl<S: Store> Federation<S> {
 
     fn algorithms(&self) -> Vec<String> {
         self.settings.algorithms.clone()
+    }
+
+    /// The token lifetime cap of a rule kind, as configured now.
+    fn cap(&self, kind: &str) -> Millis {
+        if kind == HUB {
+            self.settings.hub_max_ttl
+        } else {
+            self.settings.ci_max_ttl
+        }
     }
 
     // ---- rules ----
@@ -717,14 +754,26 @@ impl<S: Store> Federation<S> {
         merged.insert("audience".into(), json!(old.audience));
         merged.insert("matchers".into(), old.matchers.clone());
         merged.insert("grants".into(), old.grants.clone());
-        merged.insert("max_ttl".into(), json!(format_ttl(old.max_ttl_ms)));
+        // A stored TTL above a since-lowered cap is read as the cap, so an
+        // update that leaves `max_ttl` out still saves (review F5).
+        merged.insert(
+            "max_ttl".into(),
+            json!(format_ttl(old.max_ttl_ms.min(self.cap(&old.kind)))),
+        );
         merged.insert("org".into(), json!(org_name));
         merged.insert("priority".into(), json!(old.priority));
         merged.insert("enabled".into(), json!(old.enabled));
         for (k, v) in patch {
-            if k != "revision" {
-                merged.insert(k.clone(), v.clone());
+            if k == "revision" {
+                continue;
             }
+            // `null` is not a value of any patchable field: it would read
+            // as "the default" (an `enabled: null` would re-enable the
+            // rule), so it is refused (review F9).
+            if v.is_null() {
+                return Err(invalid_rule(k, "not null: leave the field out to keep it"));
+            }
+            merged.insert(k.clone(), v.clone());
         }
         let k = self.check(c, &merged).await?;
         let keys = self.fetch_keys(&k.issuer, now).await?;
@@ -773,18 +822,21 @@ impl<S: Store> Federation<S> {
     /// `via: rule_deleted`, then `federation_rule.deleted`).
     pub async fn delete(&self, c: &Caller, id: &str, now: Millis) -> Result<(), Error> {
         let rule = self.get(c, id).await?;
-        let minted = self
-            .store
-            .list_tokens(
-                &TokenFilter {
-                    owner_kind: Some("federation_rule".to_owned()),
-                    owner_id: Some(rule.id.to_string()),
-                    kind: None,
-                },
-                None,
-                10_000,
-            )
-            .await?;
+        // Every token the rule minted, page by page: the delete revokes
+        // them all, so each gets its event (review F8).
+        let filter = TokenFilter {
+            owner_kind: Some("federation_rule".to_owned()),
+            owner_id: Some(rule.id.to_string()),
+            kind: None,
+        };
+        let mut minted = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.store.list_tokens(&filter, after, 1_000).await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.id);
+            minted.extend(page);
+        }
         let mut ob = Outbox::new();
         for t in minted.iter().filter(|t| t.revoked_at.is_none()) {
             ob.event(NewEvent::new(
@@ -814,13 +866,20 @@ impl<S: Store> Federation<S> {
 
     // ---- the exchange ----
 
-    /// The keys of `issuer`: in memory, else the cached documents, else
-    /// fetched now.
+    /// The keys of `issuer`: in memory while the stored discovery
+    /// document still names their `jwks_uri` (another process may have
+    /// rediscovered the issuer: review F11), else the cached documents,
+    /// else fetched now.
     async fn keys_for(&self, issuer: &str, now: Millis) -> Result<Arc<IssuerKeys>, OAuthError> {
-        if let Some(k) = self.keys.lock().await.get(issuer) {
+        let stored = self.store.issuer_jwks(issuer).await?;
+        if let Some(k) = self.keys.lock().await.get(issuer)
+            && stored
+                .as_ref()
+                .is_none_or(|s| s.discovery["jwks_uri"].as_str() == Some(k.jwks_uri.as_str()))
+        {
             return Ok(k.clone());
         }
-        if let Some(cached) = self.store.issuer_jwks(issuer).await?
+        if let Some(cached) = stored
             && let Some(k) = IssuerKeys::from_cached(issuer, &cached.discovery, &cached.jwks)
         {
             let k = Arc::new(k);
@@ -828,9 +887,10 @@ impl<S: Store> Federation<S> {
             return Ok(k);
         }
         let row = self.fetch_keys(issuer, now).await.map_err(|e| {
+            tracing::warn!(issuer = ?issuer, error = ?e.detail, "fetching an issuer's keys failed");
             OAuthError::grant(
                 RegistryCode::AuthIssuerUnreachable,
-                format!("the issuer's keys cannot be read: {}", e.message),
+                "the issuer's keys cannot be read now",
             )
         })?;
         self.store.put_issuer_jwks(&row).await?;
@@ -854,7 +914,8 @@ impl<S: Store> Federation<S> {
         if let Err(e) = &out
             && e.unavailable.is_none()
         {
-            tracing::info!(code = %e.code, reason = %e.description, "a token exchange was refused");
+            // Debug-escaped: a description may quote a form field.
+            tracing::info!(code = %e.code, reason = ?e.description, "a token exchange was refused");
             self.metrics.auth_failed(e.reason());
         }
         out
@@ -961,15 +1022,29 @@ impl<S: Store> Federation<S> {
                 claims
             }
             Err(KeysVerifyError::Unreachable(e)) => {
+                // The fetch error names hosts and addresses: logged, never
+                // answered (review F4).
+                tracing::warn!(issuer = ?iss, error = ?e.to_string(), "refetching an issuer's JWKS failed");
                 return Err(OAuthError::grant(
                     RegistryCode::AuthIssuerUnreachable,
-                    format!("the issuer's keys cannot be read: {e}"),
+                    "the issuer's keys cannot be read now",
                 ));
             }
             Err(KeysVerifyError::Token(e)) => {
+                // Fixed sentences: the header's own `alg` is never echoed.
+                let why = match e {
+                    jws::VerifyError::Malformed(_) => "the subject token is malformed",
+                    jws::VerifyError::Algorithm(_) => {
+                        "the subject token's algorithm is not allowed"
+                    }
+                    jws::VerifyError::UnknownKey => "no key of the issuer signed the subject token",
+                    jws::VerifyError::BadSignature => {
+                        "the subject token's signature does not verify"
+                    }
+                };
                 return Err(OAuthError::grant(
                     RegistryCode::AuthFederationBadSignature,
-                    format!("the subject token does not verify: {e}"),
+                    why,
                 ));
             }
         };
@@ -981,8 +1056,7 @@ impl<S: Store> Federation<S> {
         }
         // Times, with leeway.
         let now_s = now / 1000;
-        let exp = claims["exp"]
-            .as_i64()
+        let exp = numeric_date(&claims["exp"])
             .ok_or_else(|| OAuthError::grant(RegistryCode::AuthFederationExpired, "no exp"))?;
         if now_s > exp.saturating_add(LEEWAY_S) {
             return Err(OAuthError::grant(
@@ -991,11 +1065,16 @@ impl<S: Store> Federation<S> {
             ));
         }
         for c in ["nbf", "iat"] {
-            if claims
-                .get(c)
-                .and_then(Value::as_i64)
-                .is_some_and(|t| t > now_s.saturating_add(LEEWAY_S))
-            {
+            // RFC 7519 NumericDate may have a fraction; a value that is no
+            // number is refused, never skipped (review F2).
+            let Some(v) = claims.get(c) else { continue };
+            let t = numeric_date(v).ok_or_else(|| {
+                OAuthError::grant(
+                    RegistryCode::AuthFederationExpired,
+                    format!("{c} is not a NumericDate"),
+                )
+            })?;
+            if t > now_s.saturating_add(LEEWAY_S) {
                 return Err(OAuthError::grant(
                     RegistryCode::AuthFederationExpired,
                     "the subject token is not valid yet",
@@ -1015,9 +1094,13 @@ impl<S: Store> Federation<S> {
             ));
         }
         let found = for_aud.iter().find_map(|r| {
+            // A rule with a grant over the repository, or inside it (a
+            // package grant, as CI rules usually have; gap G6).
             let covers_resource = resource.as_ref().is_none_or(|want| {
-                Grant::parse_list(&r.grants, "grants")
-                    .is_ok_and(|gs| gs.iter().any(|g| g.resource.includes(want)))
+                Grant::parse_list(&r.grants, "grants").is_ok_and(|gs| {
+                    gs.iter()
+                        .any(|g| g.resource.includes(want) || want.includes(&g.resource))
+                })
             });
             if !covers_resource {
                 return None;
@@ -1041,7 +1124,12 @@ impl<S: Store> Federation<S> {
             .as_str()
             .filter(|j| !j.is_empty() && j.len() <= 256)
             .ok_or_else(|| OAuthError::request("the subject token has no jti"))?;
-        let sub = claims["sub"].as_str().unwrap_or("").to_owned();
+        // The token row and `token.issued` name the subject (review F10).
+        let sub = claims["sub"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 1024)
+            .ok_or_else(|| OAuthError::request("the subject token has no sub"))?
+            .to_owned();
         let rule_grants = Grant::parse_list(&rule.grants, "grants")
             .map_err(|_| OAuthError::grant(RegistryCode::AuthFederationNoRule, "a broken rule"))?;
         let grants = match wanted {
@@ -1073,7 +1161,10 @@ impl<S: Store> Federation<S> {
         };
         let id = RowId::new();
         let principal = principal_of(&rule.id.to_string(), &id.to_string());
-        let expires_at = now.saturating_add(rule.max_ttl_ms);
+        // The rule's TTL, never longer than the kind's current cap, which
+        // an operator may have lowered since the rule was saved (review F5).
+        let ttl = rule.max_ttl_ms.min(self.cap(&rule.kind));
+        let expires_at = now.saturating_add(ttl);
         let mut name: String = format!("{} {}", rule.name, sub);
         name.truncate(name.char_indices().nth(200).map_or(name.len(), |(i, _)| i));
         let row = TokenRow {
@@ -1143,7 +1234,7 @@ impl<S: Store> Federation<S> {
         }
         Ok(Minted {
             access_token: value,
-            expires_in: rule.max_ttl_ms / 1000,
+            expires_in: ttl / 1000,
             scope: grants
                 .iter()
                 .map(|g| format!("{}:{}", g.action, g.resource))
@@ -1158,6 +1249,17 @@ impl<S: Store> Federation<S> {
             .sweep_federation_jti(now.saturating_sub(3_600_000))
             .await
     }
+}
+
+/// An RFC 7519 NumericDate in whole seconds: an integer, or a finite
+/// number with a fraction (rounded down).
+fn numeric_date(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    let f = v.as_f64().filter(|f| f.is_finite())?.floor();
+    // Within ±2^53 the conversion is exact; beyond, no date is meant.
+    (f.abs() <= 9_007_199_254_740_992.0).then_some(f as i64)
 }
 
 /// `scope`: space-separated `<action>:<resource>` items.
@@ -1203,6 +1305,60 @@ mod tests {
             ("main", "mainx", false),
         ] {
             assert_eq!(claim_glob(g, v), ok, "{g} vs {v}");
+        }
+    }
+
+    /// Review F3: many wildcards against a long claim finish at once (the
+    /// backtracking matcher took exponential time here).
+    #[test]
+    fn a_glob_with_many_wildcards_is_linear() {
+        let glob = "**a".repeat(12) + "b";
+        let value = "a".repeat(4_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(claim_glob(&glob, &value));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(got, Ok(false), "matched within 5 s");
+        let star = "*a".repeat(12) + "b";
+        assert!(!claim_glob(&star, &"a".repeat(4_000)));
+        assert!(claim_glob(&star, &("a".repeat(4_000) + "b")));
+        // `***` is `**` then `*`; `?` takes a `/`.
+        for (g, v, ok) in [
+            ("a***", "a/b/c", true),
+            ("a?b", "a/b", true),
+            ("**", "", true),
+            ("a*", "a/", false),
+            ("*/**", "x/y/z", true),
+        ] {
+            assert_eq!(claim_glob(g, v), ok, "{g} vs {v}");
+        }
+    }
+
+    /// Review F2: NumericDate claims with a fraction are read, not skipped.
+    #[test]
+    fn numeric_dates_take_fractions() {
+        assert_eq!(numeric_date(&json!(1_700_000_000)), Some(1_700_000_000));
+        assert_eq!(numeric_date(&json!(1_700_000_000.9)), Some(1_700_000_000));
+        assert_eq!(numeric_date(&json!(-1.5)), Some(-2));
+        for bad in [json!("1700000000"), json!(null), json!(1e300), json!([1])] {
+            assert_eq!(numeric_date(&bad), None, "{bad}");
+        }
+    }
+
+    /// Gap G12: `aud` may be a string or a list holding the audience.
+    #[test]
+    fn an_audience_list_holds_the_rule_audience() {
+        assert!(audience_holds(
+            &json!("openseat-registry"),
+            "openseat-registry"
+        ));
+        assert!(audience_holds(
+            &json!(["x", "openseat-registry"]),
+            "openseat-registry"
+        ));
+        for bad in [json!(["x"]), json!(5), json!(null), json!("x"), json!([5])] {
+            assert!(!audience_holds(&bad, "openseat-registry"), "{bad}");
         }
     }
 
