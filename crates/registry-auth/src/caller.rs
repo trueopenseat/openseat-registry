@@ -101,6 +101,11 @@ pub enum CallerKind {
     User,
     /// A worker token: leases jobs, never reads repositories.
     Worker,
+    /// A trusted-publishing token minted by `/oauth/token` from a `ci`
+    /// federation rule (AD-54).
+    Federated,
+    /// A `hub_job` token minted from a `hub` rule (read only in E02).
+    HubJob,
 }
 
 /// The caller of one request.
@@ -162,6 +167,25 @@ impl Caller {
             grants: owner,
             expires_at: None,
             session_id: Some(session_id),
+        }
+    }
+
+    /// A token minted from a federation rule: `grants` ∩ the rule's
+    /// current grants (AD-50). `kind` is [`CallerKind::Federated`] or
+    /// [`CallerKind::HubJob`].
+    pub fn federated(
+        kind: CallerKind,
+        principal: Principal,
+        grants: Vec<Grant>,
+        rule: Vec<Grant>,
+    ) -> Self {
+        Self {
+            principal,
+            kind,
+            rights: Rights::Sets(vec![grants.clone(), rule]),
+            grants,
+            expires_at: None,
+            session_id: None,
         }
     }
 
@@ -276,14 +300,58 @@ impl Caller {
         }
     }
 
-    /// The read gate, then `a` on `t`: an anonymous caller gets `401`
+    /// Whether the caller's credential names `stage` or `publish` on the
+    /// repository of `t` or on a package in it, and its rights cover that
+    /// grant: it was given the repository's name, so a refused upload or
+    /// `publish` is a `403`, not the `401` of a stranger (story 2.3; a
+    /// stage-only CI token asking to publish). Grants on `*` or `<org>/*`
+    /// never count (they would tell existing private repositories from
+    /// missing ones; review F1, AD-46).
+    pub fn writes_in(&self, t: &Target) -> bool {
+        let Some((org, repo, _)) = t.repository() else {
+            return false;
+        };
+        if self.kind == CallerKind::Worker {
+            return false;
+        }
+        self.grants.iter().any(|g| {
+            matches!(g.action, Action::Stage | Action::Publish)
+                && match &g.resource {
+                    Resource::Repo(o, r) | Resource::Package(o, r, _) => o == org && r == repo,
+                    _ => false,
+                }
+                && self.covers(std::slice::from_ref(g)).is_ok()
+        })
+    }
+
+    /// The gate of a write to `t`: the read gate, or a caller that
+    /// [`Caller::writes_in`] the repository. Index and download routes
+    /// keep the plain read gate.
+    pub fn write_gate(&self, t: &Target) -> Result<(), Error> {
+        match self.read_gate(t) {
+            Ok(()) => Ok(()),
+            Err(_) if self.writes_in(t) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The read gate (the write gate for `stage`, `publish` and
+    /// `dist_tag`), then `a`
+    /// on `t`: an anonymous caller gets `401`
     /// (so clients send their credential), anyone else lacking `a` gets
     /// `403 auth.forbidden {action, resource}`.
     pub fn require(&self, a: Action, t: &Target) -> Result<(), Error> {
         if self.is_anonymous() {
             return Err(unauthorized());
         }
-        self.read_gate(t)?;
+        // Only an upload (`stage`), a release (`publish`) and `dist_tag`
+        // (story crit 4; E08's route) take the write gate; every other
+        // action needs `read` first (review F1).
+        if matches!(a, Action::Stage | Action::Publish | Action::DistTag) {
+            self.write_gate(t)?;
+        } else {
+            self.read_gate(t)?;
+        }
         if self.can(a, t) {
             Ok(())
         } else {
@@ -556,5 +624,111 @@ mod tests {
                 .is_ok()
         );
         assert!(Caller::anonymous().covers(&[g("read", "acme/x")]).is_err());
+    }
+
+    #[test]
+    fn a_stage_only_federated_token_stages_and_is_refused_the_rest() {
+        let rule = vec![g("stage", "acme/internal/acmeutils")];
+        let c = Caller::federated(
+            CallerKind::Federated,
+            Principal::federated("r1", "t1"),
+            rule.clone(),
+            rule,
+        );
+        assert!(c.require(Action::Stage, &pkg("acmeutils")).is_ok());
+        for a in [Action::Publish, Action::DistTag] {
+            let e = c.require(a, &pkg("acmeutils")).unwrap_err();
+            assert_eq!(e.code, RegistryCode::AuthForbidden, "{a}");
+            assert_eq!(e.detail.unwrap()["action"], a.as_str());
+        }
+        // It may not read the private repository: downloads and index
+        // routes keep the read gate.
+        assert_eq!(
+            c.read_gate(&PRIVATE).unwrap_err().code,
+            RegistryCode::AuthUnauthorized
+        );
+        assert_eq!(
+            c.require(Action::Read, &PRIVATE).unwrap_err().code,
+            RegistryCode::AuthUnauthorized
+        );
+        // Another repository is a stranger's 401.
+        let other = Target::Package {
+            org: "acme",
+            repo: "other",
+            public: false,
+            package: "acmeutils",
+        };
+        assert_eq!(
+            c.require(Action::Publish, &other).unwrap_err().code,
+            RegistryCode::AuthUnauthorized
+        );
+        // The rule's current grants bound it: a rule narrowed to nothing
+        // here leaves nothing.
+        let narrowed = Caller::federated(
+            CallerKind::Federated,
+            Principal::federated("r1", "t1"),
+            vec![g("stage", "acme/internal/acmeutils")],
+            vec![g("stage", "acme/elsewhere/other")],
+        );
+        assert_eq!(
+            narrowed
+                .require(Action::Stage, &pkg("acmeutils"))
+                .unwrap_err()
+                .code,
+            RegistryCode::AuthUnauthorized
+        );
+        // A worker token never passes the write gate.
+        let w = Caller::worker(
+            Principal::worker_token("w1"),
+            vec![g("jobs:lease", "pool/scanners")],
+        );
+        assert!(!w.writes_in(&pkg("acmeutils")));
+    }
+
+    /// Review F1 (AD-46): only `stage`/`publish` named on the repository or
+    /// a package in it pass the existence gate, and only for `stage` and
+    /// `publish`; wider or other write grants keep the identical 401.
+    #[test]
+    fn only_repository_stage_and_publish_grants_pass_the_write_gate() {
+        let fed = |gs: Vec<Grant>| {
+            Caller::federated(
+                CallerKind::Federated,
+                Principal::federated("r1", "t1"),
+                gs.clone(),
+                gs,
+            )
+        };
+        let unauthorised = |c: &Caller, a: Action| {
+            c.require(a, &pkg("acmeutils")).unwrap_err().code == RegistryCode::AuthUnauthorized
+        };
+        // Org-wide or installation-wide write grants: a stranger's 401.
+        for (a, r) in [
+            ("stage", "acme/*"),
+            ("publish", "*"),
+            ("dist_tag", "acme/*"),
+        ] {
+            let c = fed(vec![g(a, r)]);
+            assert!(!c.writes_in(&pkg("acmeutils")), "{a} {r}");
+            assert!(unauthorised(&c, Action::Publish), "{a} {r}");
+        }
+        // Other actions named on the repository do not pass either.
+        let c = fed(vec![g("dist_tag", "acme/internal")]);
+        assert!(!c.writes_in(&pkg("acmeutils")));
+        assert!(unauthorised(&c, Action::DistTag));
+        let c = fed(vec![g("yank", "acme/internal")]);
+        assert!(unauthorised(&c, Action::Yank));
+        // `stage` on the repository passes for publish (and crit 4's
+        // dist_tag), never for management actions.
+        let c = fed(vec![g("stage", "acme/internal")]);
+        for a in [Action::Publish, Action::DistTag] {
+            assert_eq!(
+                c.require(a, &pkg("acmeutils")).unwrap_err().code,
+                RegistryCode::AuthForbidden,
+                "{a}"
+            );
+        }
+        for a in [Action::Yank, Action::Admin] {
+            assert!(unauthorised(&c, a), "{a}");
+        }
     }
 }

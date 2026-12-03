@@ -41,6 +41,10 @@ fn token(owner: &User, hash: &str) -> TokenRow {
         revoked_by_id: None,
         created_by_kind: "bootstrap_admin".to_owned(),
         created_by_id: Some("bootstrap".to_owned()),
+        fed_issuer: None,
+        fed_subject: None,
+        fed_jti: None,
+        fed_claims: None,
     }
 }
 

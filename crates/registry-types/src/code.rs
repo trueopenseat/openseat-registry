@@ -10,6 +10,7 @@ openseat_error::codes! {
         RequestTooLarge => "request.too_large", Some(413), Caller;
         RequestMethodNotAllowed => "request.method_not_allowed", Some(405), Caller;
         RequestBusy => "request.busy", Some(503), Registry;
+        RequestRateLimited => "request.rate_limited", Some(429), Caller;
         RequestRangeNotSatisfiable => "request.range_not_satisfiable", Some(416), Caller;
         ConflictRevision => "conflict.revision", Some(409), Caller;
         ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
@@ -62,6 +63,17 @@ openseat_error::codes! {
         AuthInvalidGrant => "auth.invalid_grant", Some(400), Caller;
         AuthGrantExceedsRights => "auth.grant_exceeds_rights", Some(403), Caller;
         AuthIssuerUnreachable => "auth.issuer_unreachable", Some(400), Upstream;
+        AuthTrustedPublishingRequired => "auth.trusted_publishing_required", Some(403), Caller;
+        AuthPublishRequired => "auth.publish_required", None, Publisher;
+        AuthInvalidRule => "auth.invalid_rule", Some(400), Caller;
+        AuthInvalidRequest => "auth.invalid_request", Some(400), Caller;
+        AuthFederationExpired => "auth.federation_expired", Some(400), Caller;
+        AuthFederationReplay => "auth.federation_replay", Some(400), Caller;
+        AuthFederationBadSignature => "auth.federation_bad_signature", Some(400), Caller;
+        AuthFederationWrongAudience => "auth.federation_wrong_audience", Some(400), Caller;
+        AuthFederationNoRule => "auth.federation_no_rule", Some(400), Caller;
+        AuthFederationUntrustedIssuer => "auth.federation_untrusted_issuer", Some(400), Caller;
+        AuthFederationActorUnsupported => "auth.federation_actor_unsupported", Some(400), Caller;
         // E04 story 4.2 (host-api-v1 Error codes, ADR-003 ruling 9): as a
         // top-level code, a wall-clock breach (machine-dependent); a tick,
         // heap, result or read breach is a refusal carried in
@@ -88,7 +100,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(69));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(81));
     }
 
     #[test]

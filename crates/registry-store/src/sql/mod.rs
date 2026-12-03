@@ -12,6 +12,7 @@
 //! file that keeps a second process off the database.
 
 mod downloads;
+mod federation;
 mod identity;
 mod jobs;
 mod lifecycle;
@@ -59,10 +60,16 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0007_sessions_and_logs.sql"),
     ),
     (8, include_str!("../../migrations/sqlite/0008_trust.sql")),
-    // 0009 is story 2.3's (in flight): renumber at merge if needed.
+    // 0009 was reserved for story 2.3, which merged after 0010 and took
+    // 0011: a database that already ran 0010 never runs an older number.
+    // 0009 stays unused.
     (
         10,
         include_str!("../../migrations/sqlite/0010_policies.sql"),
+    ),
+    (
+        11,
+        include_str!("../../migrations/sqlite/0011_federation.sql"),
     ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
@@ -92,6 +99,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         10,
         include_str!("../../migrations/postgres/0010_policies.sql"),
+    ),
+    (
+        11,
+        include_str!("../../migrations/postgres/0011_federation.sql"),
     ),
 ];
 
@@ -645,9 +656,8 @@ mod tests {
             let m = backend.migrations();
             let mut prev = 0;
             for (n, sql) in m {
-                // In order; a number may be skipped while the story that
-                // owns it is on another branch (0009, story 2.3), never
-                // reused.
+                // In order; a number may be skipped (0009, reserved for
+                // story 2.3, which merged as 0011), never reused.
                 assert!(*n > prev, "{backend:?} {n} numbered in order");
                 prev = *n;
                 let mc = min_compatible(sql);

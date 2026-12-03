@@ -95,7 +95,8 @@ jobs:
   # suite, the scheduler suite, the auth suite (with its route sweep), the
   # trust suite, the client harness's auth scenarios, the load suite's auth
   # lookup run, the sign-in suite, the audit and download-log suite, the
-  # download-log load run and the policies suite (story 3.2). They are
+  # download-log load run, the policies suite (story 3.2) and the trusted
+  # publishing suite (story 2.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -168,6 +169,11 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test audit_downloads --locked
       - name: Download-log load run on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test load_download_log --locked -- --nocapture
+      # Story 2.3 crit 1-6: federation rules, the token exchange against
+      # the in-process CI issuer (never GitHub), the publish hold, the
+      # enforce switch and revocation.
+      - name: Trusted publishing on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test trusted_publishing --locked
       - name: Auth reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -178,6 +184,25 @@ jobs:
             target/tmp/conformance/load-auth-report.json
             target/tmp/conformance/load-download-log-report.json
           if-no-files-found: warn
+
+  # Story 2.3 crit 7 (E02 R6): the real GitHub path. The job starts
+  # openseat-registry, saves a ci rule for GitHub's issuer, exchanges its
+  # own id-token (audience openseat-registry) for a 15-minute token,
+  # uploads with it, and checks a request after the expiry gets 401. The
+  # test fails here if the job has no id-token.
+  trusted-publishing-github:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REGISTRY_TEST_REQUIRE_GITHUB_OIDC: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Exchange this job's id-token and publish
+        run: cargo test -p registry-server --features test-fixtures --test github_oidc --locked -- --nocapture
 
   # Story 1.4 (crit 1–4, 6, 7): the HA install of three `serve` processes
   # over Postgres and an S3-compatible service, the scripted UJ-1 run on

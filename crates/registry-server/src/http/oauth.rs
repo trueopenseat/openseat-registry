@@ -1,13 +1,17 @@
-//! Console sign-in under the reserved `oauth` segment (spine AD-14;
-//! oauth-token-exchange.yaml `/login`, `/callback`, `/logout`; AD-51).
-//! `/oauth/token` and `/oauth/revoke` arrive with story 2.3.
+//! The reserved `oauth` segment (spine AD-14; oauth-token-exchange.yaml):
+//! console sign-in (`/login`, `/callback`, `/logout`; AD-51), the RFC 8693
+//! token exchange (`/token`) and RFC 7009 revocation (`/revoke`; AD-55).
+//! `/token` and `/revoke` answer OAuth errors in the RFC 6749 §5.2 shape,
+//! with the precise `auth.*` code in `X-OpenSeat-Error`.
 
 use super::{ApiError, SESSION_COOKIE, SIGNIN_COOKIE, State, caller, cookie, not_found};
 use axum::Router;
-use axum::extract::{Query, State as St};
+use axum::extract::{Query, Request, State as St};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use registry_store::{IdentityRepo, NewEvent, Outbox, StoreError};
+use registry_types::event::{self as ev, subject};
 use std::collections::HashMap;
 
 pub fn router() -> Router<State> {
@@ -15,6 +19,191 @@ pub fn router() -> Router<State> {
         .route("/oauth/login", get(login))
         .route("/oauth/callback", get(callback))
         .route("/oauth/logout", post(logout))
+        .route("/oauth/token", post(token))
+        .route("/oauth/revoke", post(revoke))
+}
+
+/// The largest `/oauth/*` form read.
+const MAX_FORM: usize = 64 * 1024;
+
+/// An RFC 6749 §5.2 error response.
+fn oauth_error(status: StatusCode, error: &str, code: &str, description: &str) -> Response {
+    let body = serde_json::json!({ "error": error, "error_description": description });
+    let mut resp = (status, axum::Json(body)).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(code) {
+        h.insert(super::eco::ERROR_HEADER, v);
+    }
+    resp
+}
+
+/// Decodes one `application/x-www-form-urlencoded` component (`+` is a
+/// space, `%XX` a byte); `None` for a broken escape or non-UTF-8 text.
+fn form_decode(text: &[u8]) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                // Two hex digits exactly: `from_str_radix` alone also takes
+                // a sign (`%+1`; review F12).
+                let hex = text.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                let h = std::str::from_utf8(hex).ok()?;
+                out.push(u8::from_str_radix(h, 16).ok()?);
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The pairs of a form body, in order (empty pieces skipped).
+fn parse_form(body: &[u8]) -> Option<Vec<(String, String)>> {
+    body.split(|b| *b == b'&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = match pair.iter().position(|b| *b == b'=') {
+                Some(i) => (&pair[..i], &pair[i + 1..]),
+                None => (pair, &pair[pair.len()..]),
+            };
+            Some((form_decode(k)?, form_decode(v)?))
+        })
+        .collect()
+}
+
+/// Reads an `application/x-www-form-urlencoded` body, in order.
+async fn form(req: Request) -> Result<Vec<(String, String)>, Response> {
+    let bad = |d: &str| {
+        oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "auth.invalid_request",
+            d,
+        )
+    };
+    let form_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            v.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !form_type {
+        return Err(bad("the body must be application/x-www-form-urlencoded"));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_FORM)
+        .await
+        .map_err(|_| bad("the body is too large"))?;
+    parse_form(&bytes).ok_or_else(|| bad("the form is not valid UTF-8 form encoding"))
+}
+
+/// `POST /oauth/token` (RFC 8693): a federated OIDC token for a short-lived
+/// `osr_` token. No client authentication: the subject token is the proof.
+async fn token(St(state): St<State>, req: Request) -> Response {
+    let now = state.clock.now();
+    let ip = super::eco::source_ip(&state, &req);
+    if let Some(wait) = state.exchange_limit.check(&ip, now) {
+        let mut resp = oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow_down",
+            "request.rate_limited",
+            "too many token requests from this address; retry later",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(wait));
+        return resp;
+    }
+    let params = match form(req).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match state.federation.exchange(&params, now).await {
+        Ok(m) => {
+            let body = serde_json::json!({
+                "access_token": m.access_token,
+                "issued_token_type": registry_auth::federation::ACCESS_TOKEN_TYPE,
+                "token_type": "Bearer",
+                "expires_in": m.expires_in,
+                "scope": m.scope,
+            });
+            let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => match e.unavailable {
+            Some(err) => ApiError(err).into_response(),
+            None => oauth_error(
+                StatusCode::BAD_REQUEST,
+                e.error,
+                e.code.as_str(),
+                &e.description,
+            ),
+        },
+    }
+}
+
+/// `POST /oauth/revoke` (RFC 7009): the holder presents the token. The
+/// answer is `200` whether or not it was a live token; a live one is
+/// revoked with effect on the next request and `token.revoked` is
+/// recorded with the token's own principal.
+async fn revoke(St(state): St<State>, req: Request) -> Response {
+    let params = match form(req).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let tokens: Vec<&str> = params
+        .iter()
+        .filter(|(k, _)| k == "token")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let [value] = tokens.as_slice() else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "auth.invalid_request",
+            "one token parameter is required",
+        );
+    };
+    let now = state.clock.now();
+    let bearer = format!("Bearer {value}");
+    let resolved = state.auth.resolve(Some(bearer.as_bytes()), now).await;
+    let row = match state
+        .store
+        .token_by_hash(&openseat_token::hash(value))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return ApiError(e.into()).into_response(),
+    };
+    let (principal, row) = match (resolved, row) {
+        (Ok(c), Some(row)) => (c.principal, row),
+        // Garbage, expired, revoked (a disabled rule's tokens are revoked
+        // with it), or the bootstrap admin token (revoked by replacing its
+        // file): a silent 200.
+        _ => return StatusCode::OK.into_response(),
+    };
+    let mut ob = Outbox::new();
+    ob.event(NewEvent::new(
+        ev::TOKEN_REVOKED,
+        &principal,
+        subject::TOKEN,
+        row.id,
+        serde_json::json!({ "kind": row.kind, "hint": row.hint, "via": "oauth_revoke" }),
+    ));
+    match state.store.revoke_token(row.id, &principal, ob, now).await {
+        Ok(_) | Err(StoreError::NotFound) => StatusCode::OK.into_response(),
+        Err(e) => ApiError(e.into()).into_response(),
+    }
 }
 
 fn redirect(to: &str) -> Response {
@@ -169,6 +358,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forms_decode_in_order() {
+        assert_eq!(
+            parse_form(b"a=1&b=x+y%2Fz&&c=&d").unwrap(),
+            [
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "x y/z".to_owned()),
+                ("c".to_owned(), String::new()),
+                ("d".to_owned(), String::new()),
+            ]
+        );
+        assert!(parse_form(b"a=%zz").is_none());
+        assert!(parse_form(b"a=%2").is_none());
+        assert!(parse_form(b"a=%ff").is_none());
+    }
+
+    #[test]
     fn the_continue_page_escapes_and_stays_on_this_origin() {
         assert_eq!(
             html_escape(r#"/a?b=1&c="<x>'"#),
@@ -196,5 +401,16 @@ mod tests {
             );
             assert!(body.contains(&format!("href=\"{want}\"")), "{to}: {body}");
         }
+    }
+
+    /// Review F12: a `%` escape is two hex digits, never a signed number.
+    #[test]
+    fn form_escapes_are_two_hex_digits() {
+        assert_eq!(form_decode(b"a%2Fb+c").as_deref(), Some("a/b c"));
+        assert_eq!(form_decode(b"%41%7a").as_deref(), Some("Az"));
+        for bad in [&b"%+1"[..], b"%-0", b"%4", b"%zz", b"% 1", b"%"] {
+            assert_eq!(form_decode(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(parse_form(b"token=%+1"), None);
     }
 }

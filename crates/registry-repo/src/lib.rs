@@ -318,7 +318,9 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// Uploads a file to a hosted repository: stage and hash the bytes,
     /// promote them, let the type validate the archive (it parses, never
     /// runs), then stage the decision and move it to `scanning` or
-    /// `rejected` (story 1.1 crit 4, 5, 7, 8).
+    /// `rejected` (story 1.1 crit 4, 5, 7, 8). Without `publish_allowed`
+    /// (the uploader may stage but not publish) the new decision is held
+    /// for someone with `publish` (AD-57).
     pub async fn upload(
         &self,
         p: &Principal,
@@ -326,6 +328,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         up: (&str, &str, &str),
         body: ByteStream,
         declared: Option<Digest>,
+        publish_allowed: bool,
     ) -> Result<Uploaded> {
         if repo.kind != RepoKind::Hosted {
             return Err(Error::new(
@@ -366,6 +369,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             (&package, up.1, up.2),
             Source::Upload,
             priority::HOSTED_UPLOAD,
+            !publish_allowed,
         )
         .await
     }
@@ -383,6 +387,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         names: (&str, &str, &str),
         source: Source,
         prio: i64,
+        hold: bool,
     ) -> Result<Uploaded> {
         let (package, version, filename) = names;
         let package = package.to_owned();
@@ -465,7 +470,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let digest = blob.digest();
         let (decision, art, created) = match self
             .lifecycle
-            .stage(p, repo, artifact, blob, facts, source)
+            .stage(p, repo, artifact, blob, facts, source, hold)
             .await?
         {
             Staged::New(d, a) => (d, *a, true),

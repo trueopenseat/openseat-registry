@@ -104,7 +104,7 @@ fn ms(d: Duration) -> i64 {
 }
 
 /// Housekeeping that need not run every tick (staging sweep, dead-scan
-/// sweep, sign-in sweep) runs every this many ticks: once a minute at the default tick.
+/// sweep, sign-in and jti sweeps) runs every this many ticks: once a minute at the default tick.
 const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
@@ -241,6 +241,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         release_due_holds(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
+        sweep_federation_jti(state).await;
     }
     Ok(())
 }
@@ -264,6 +265,14 @@ async fn sweep_dead_scans(state: &AppState) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "listing dead scans failed"),
+    }
+}
+
+/// Deletes exchanged `jti`s an hour past their subject token's expiry
+/// (AD-54).
+async fn sweep_federation_jti(state: &AppState) {
+    if let Err(e) = state.federation.sweep(state.clock.now()).await {
+        tracing::warn!(error = %e, "sweeping exchanged jti records failed");
     }
 }
 

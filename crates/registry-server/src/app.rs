@@ -118,6 +118,10 @@ pub struct AppState {
     pub extensions: Arc<crate::extensions::Extensions>,
     /// Console sign-in (AD-51), when `[auth.oidc]` is configured.
     pub signin: Option<registry_auth::signin::SignIn<SqlStore>>,
+    /// Federation rules and the token exchange (AD-54, AD-55).
+    pub federation: registry_auth::federation::Federation<SqlStore>,
+    /// `/oauth/token` requests per source IP (`auth.federation.exchange_rate`).
+    pub exchange_limit: crate::http::ExchangeLimit,
     /// The download log writer (AD-53).
     pub downloads: registry_auth::download_log::DownloadLog,
     /// `download_log.trust_forwarded`, parsed.
@@ -591,6 +595,34 @@ fn oidc_signin(
     ))
 }
 
+/// The federation service of `[auth.federation]` (story 2.3).
+fn federation(
+    config: &Config,
+    store: &SqlStore,
+) -> registry_auth::federation::Federation<SqlStore> {
+    let f = &config.auth.federation;
+    let ms = |d: crate::config::Dur| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX);
+    registry_auth::federation::Federation::new(
+        store.clone(),
+        registry_auth::federation::FederationSettings {
+            ci_max_ttl: ms(f.ci_max_ttl),
+            hub_max_ttl: ms(f.hub_max_ttl),
+            jwks_min_refresh: f.jwks_min_refresh.0,
+            algorithms: f.algorithms.clone(),
+            issuers: f
+                .issuers
+                .iter()
+                .map(|t| registry_auth::federation::TrustedIssuer {
+                    issuer: t.issuer.clone(),
+                    subject_claims: t.subject_claims.clone(),
+                })
+                .collect(),
+        },
+        Arc::new(openseat_oidc::UreqFetch::new(f.fetch_timeout.0)),
+        Metrics::global(),
+    )
+}
+
 /// Starts the registry with `config` (already checked).
 pub async fn start(config: Config) -> Result<Running, Error> {
     start_with_types(config, type_registry()).await
@@ -755,6 +787,7 @@ pub async fn start_with_clock(
             &public_url,
         )?),
     };
+    let federation = federation(&config, &store);
     let (downloads, writers) = registry_auth::download_log::DownloadLog::start(
         store.clone(),
         registry_auth::download_log::WriterConfig {
@@ -785,6 +818,8 @@ pub async fn start_with_clock(
         scheduler_ticks: AtomicU64::new(0),
         auth,
         signin,
+        federation,
+        exchange_limit: crate::http::ExchangeLimit::new(config.auth.federation.exchange_rate),
         downloads,
         trusted_proxies,
         token_file: token_file.clone(),

@@ -40,6 +40,12 @@ pub const TOKEN_REVOKED: &str = "token.revoked";
 /// E04: a Starlark repository type's script was loaded or replaced (from
 /// config at start, or through the admin API).
 pub const REPO_TYPE_LOADED: &str = "repo_type.loaded";
+/// E02: a federation rule (trusted publishing or Hub) was saved.
+pub const FEDERATION_RULE_CREATED: &str = "federation_rule.created";
+/// E02: a federation rule changed.
+pub const FEDERATION_RULE_UPDATED: &str = "federation_rule.updated";
+/// E02: a federation rule was deleted (its tokens stop working).
+pub const FEDERATION_RULE_DELETED: &str = "federation_rule.deleted";
 
 /// E03: start-up saw a scanner registration `scanner_registrations` did
 /// not hold (scanner-adapter.yaml; story 3.1 crit 1).
@@ -79,6 +85,7 @@ pub mod subject {
     /// E04: a repository type, by name.
     pub const REPO_TYPE: &str = "repo_type";
     pub const SESSION: &str = "session";
+    pub const FEDERATION_RULE: &str = "federation_rule";
     /// E03: an adapter registration (id = its name).
     pub const SCANNER: &str = "scanner";
     /// E03: an organisation or repository policy set (id = its row id).

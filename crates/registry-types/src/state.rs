@@ -151,6 +151,25 @@ impl Principal {
         }
     }
 
+    /// A CI job through a token minted from federation rule `rule_id`
+    /// (tokens-federation.yaml `x-principal.federated`).
+    pub fn federated(rule_id: &str, token_id: &str) -> Self {
+        Self {
+            kind: PrincipalKind::Federated,
+            id: Some(rule_id.to_owned()),
+            token_id: Some(token_id.to_owned()),
+        }
+    }
+
+    /// A Hub workload through a `hub_job` token of rule `rule_id`.
+    pub fn hub_workload(rule_id: &str, token_id: &str) -> Self {
+        Self {
+            kind: PrincipalKind::HubWorkload,
+            id: Some(rule_id.to_owned()),
+            token_id: Some(token_id.to_owned()),
+        }
+    }
+
     /// A user, through one of their personal tokens.
     pub fn user(user_id: &str, token_id: Option<&str>) -> Self {
         Self {

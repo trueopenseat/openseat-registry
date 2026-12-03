@@ -16,8 +16,8 @@ use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_store::kinds::{reevaluate_decision_job, render_job, scan_job};
 use registry_store::{
     Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Flag, MemberFile, MembershipOp,
-    NewEvent, Outbox, Repository, StageOutcome, StageWrite, Store, StoreError, TransitionWrite,
-    Verdict,
+    NewEvent, Outbox, PublishHold, Repository, StageOutcome, StageWrite, Store, StoreError,
+    TransitionWrite, Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -488,6 +488,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// Stages an artifact into a repository: claims its file and writes
     /// `artifact.staged` (AD-28). Another digest holding the file is
     /// `artifact.version_exists`; the same digest is returned as it is.
+    /// With `hold` (the uploader may stage but not publish) a new decision
+    /// is held for someone with `publish` (AD-57).
+    #[allow(clippy::too_many_arguments)]
     pub async fn stage(
         &self,
         p: &Principal,
@@ -496,6 +499,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         blob: &PromotedBlob,
         facts: Value,
         source: Source,
+        hold: bool,
     ) -> Result<Staged> {
         let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
         // The staged file claims its name in every virtual listing the
@@ -584,6 +588,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     created_at: now,
                 },
                 artifact: artifact.clone(),
+                // A stage-only uploader's file waits for someone with
+                // `publish` (AD-57).
+                hold: hold.then(|| PublishHold {
+                    decision_id: decision.id,
+                    repo_id: repo.id,
+                    artifact_id: artifact.id,
+                    created_at: now,
+                    staged_by_kind: p.kind.as_str().to_owned(),
+                    staged_by_id: p.id.clone(),
+                    released_at: None,
+                    released_by_kind: None,
+                    released_by_id: None,
+                }),
                 decision,
             };
             match self.store.stage(&write, ob, now).await {
@@ -1013,14 +1030,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     // Declared fail-open (OQ-28) publishes unscanned;
                     // otherwise no required adapter covers the type any
                     // more: fail closed, as validated() does (INV-6).
+                    // A stage-only upload waits for `publish` (AD-57).
                     let w = if allows_unscanned(repo) {
+                        let (t, reason) = self.allow_or_hold(d).await?;
                         self.plan(
                             &p,
                             repo,
                             d,
-                            Transition::Allow,
+                            t,
                             None,
-                            None,
+                            reason,
                             Some(UNSCANNED),
                             None,
                             None,
@@ -1082,18 +1101,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
                         extra.not_before = d.not_before.map(|_| None);
-                        let w = self.plan(
-                            &p,
-                            repo,
-                            d,
-                            Transition::Allow,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            ob,
-                        )?;
+                        // The policy allows it; a stage-only upload still
+                        // waits for someone with `publish` (AD-57).
+                        let (t, reason) = self.allow_or_hold(d).await?;
+                        let w = self.plan(&p, repo, d, t, None, reason, None, None, None, ob)?;
                         Ok(with(w, extra))
                     }
                     Outcome::NeedsReview { rule, findings, .. } => {
@@ -1223,11 +1234,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
                 }
+                // A stage-only upload still held for `publish` is never
+                // published by the policy alone: an admin `clear`, which
+                // takes the trusted-publishing gate, releases it (AD-57,
+                // 2.3 review F17).
+                if self.held(d.id).await? {
+                    return Ok(moved.then(|| stay(extra)).into_iter().collect());
+                }
                 match set.decide(&input, was_published) {
                     Outcome::Allow { flags } => {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
-                        let ws = self.clear_writes(&p, repo, d, None, None, ob).await?;
+                        let ws = self.clear_writes(&p, repo, d, None, None, None, ob).await?;
                         Ok(with_all(ws, extra))
                     }
                     _ => Ok(moved.then(|| stay(extra)).into_iter().collect()),
@@ -1324,7 +1342,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     }
 
     /// `quarantined → published`, and back to `yanked` in the same block
-    /// when the quarantine had unyanked it (AD-65; review F6).
+    /// when the quarantine had unyanked it (AD-65; review F6). `detail`
+    /// rides on the clear (a released publish hold, AD-57).
+    #[allow(clippy::too_many_arguments)]
     async fn clear_writes(
         &self,
         p: &Principal,
@@ -1332,6 +1352,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         d: &Decision,
         expected_revision: Option<i64>,
         note: Option<&str>,
+        detail: Option<Value>,
         ob: &mut Outbox,
     ) -> Result<Vec<TransitionWrite>> {
         let w = self.plan(
@@ -1342,7 +1363,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             expected_revision,
             None,
             note,
-            None,
+            detail,
             None,
             ob,
         )?;
@@ -1775,17 +1796,24 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 .map(|a| a.person_key)
                 .collect();
             people.push(person_key);
-            // Two people are two user ids (AD-66, policy.schema.json): the
-            // shared bootstrap credential is nobody in particular, so it
-            // never counts as one of them (review R7).
-            if set.two_person() {
-                people.retain(|k| k.starts_with("user:"));
-            }
-            people.sort();
-            people.dedup();
+            let people = approving_people(people.into_iter(), set.two_person());
             let needed = if set.two_person() { 2 } else { 1 };
-            recorded(&mut ob, "approve", people.len(), needed);
-            if people.len() >= needed {
+            recorded(&mut ob, "approve", people, needed);
+            if people >= needed && self.held(d.id).await? {
+                // Review is done, but a stage-only upload still waits for
+                // someone with `publish` (AD-57): it stays
+                // `awaiting_review`, now for `auth.publish_required`;
+                // `publish` releases it.
+                TransitionWrite {
+                    decision_id: d.id,
+                    from: d.state,
+                    to: d.state,
+                    reason: Some(RegistryCode::AuthPublishRequired.as_str().to_owned()),
+                    expected_revision: Some(revision),
+                    membership: MembershipOp::None,
+                    extra,
+                }
+            } else if people >= needed {
                 self.flag_events(&repo, &d, &artifact, &flags, &mut extra, &mut ob)
                     .await?;
                 let mut w = self.plan(
@@ -1962,14 +1990,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .repository(d.repo_id)
             .await?
             .ok_or(StoreError::NotFound)?;
+        let (t, reason) = self.allow_or_hold(d).await?;
         let mut ob = Outbox::new();
         let w = self.plan(
             &Principal::system(),
             &repo,
             d,
-            Transition::Allow,
+            t,
             None,
-            None,
+            reason,
             Some(UNSCANNED),
             None,
             None,
@@ -2055,6 +2084,209 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or_else(|| StoreError::NotFound.into())
     }
 
+    /// Where an `allow` of `d` leads: `published`, or, while `d` is held
+    /// for someone with `publish` (AD-57), `awaiting_review` with reason
+    /// `auth.publish_required` (the diagram's existing edge; no new state).
+    async fn allow_or_hold(&self, d: &Decision) -> Result<(Transition, Option<&'static str>)> {
+        Ok(if self.held(d.id).await? {
+            (
+                Transition::NeedsReview,
+                Some(RegistryCode::AuthPublishRequired.as_str()),
+            )
+        } else {
+            (Transition::Allow, None)
+        })
+    }
+
+    /// Whether decision `d` is a stage-only upload not yet released for
+    /// `publish` (AD-57).
+    async fn held(&self, d: DecisionId) -> Result<bool> {
+        Ok(self
+            .store
+            .publish_hold(d)
+            .await?
+            .is_some_and(|h| h.released_at.is_none()))
+    }
+
+    /// Releases a stage-only upload (api-v1 `transitionDecision`
+    /// `publish`, AD-57): `awaiting_review → published` by the diagram's
+    /// approve edge, for a decision held with reason
+    /// `auth.publish_required`, compare-and-set on `revision`. The hold is
+    /// released in the same transaction. Anything else is
+    /// `lifecycle.invalid_transition` and writes nothing. The caller checks
+    /// that `p` holds `publish` on the package.
+    ///
+    /// Release never stands in for the policy (E03 AD-66): the file is
+    /// decided again under the effective set first. A missing verdict or
+    /// a minimum age not reached is `lifecycle.invalid_transition`, a
+    /// denying outcome `policy.approval_blocked`, and an outcome that
+    /// needs review needs its approvals, on this revision and these
+    /// verdicts, before the file publishes.
+    pub async fn release_hold(
+        &self,
+        p: &Principal,
+        id: DecisionId,
+        revision: i64,
+        note: Option<&str>,
+    ) -> Result<Decision> {
+        let d = self.store.decision(id).await?.ok_or_else(|| {
+            Error::new(RegistryCode::RequestNotFound, "no such decision")
+                .with_detail(json!({ "kind": "decision" }))
+        })?;
+        if d.state != DecisionState::AwaitingReview
+            || d.reason.as_deref() != Some(RegistryCode::AuthPublishRequired.as_str())
+            || !self.held(d.id).await?
+        {
+            return Err(invalid_transition(
+                d.state,
+                Transition::Approve,
+                "the decision is not held for publish",
+            ));
+        }
+        if d.revision != revision {
+            return Err(Error::new(
+                RegistryCode::ConflictRevision,
+                "the decision changed since it was read",
+            )
+            .with_detail(json!({ "current_revision": d.revision })));
+        }
+        let repo = self
+            .store
+            .repository(d.repo_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let artifact = self
+            .store
+            .artifact(d.artifact_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let set = self.effective(&repo).await?.set;
+        let now = self.clock.now();
+        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let required: Vec<String> = self
+            .required_in(&set, &artifact.media_type)
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+        let input = PolicyInput {
+            required: &required,
+            verdicts: &verdicts,
+            package: &d.package,
+            glob: &glob,
+            born: born(&artifact),
+            now,
+        };
+        let flags = match set.decide(&input, false) {
+            Outcome::Pending => {
+                return Err(invalid_transition(
+                    d.state,
+                    Transition::Approve,
+                    "a required verdict is missing: publish never stands in for scanning",
+                ));
+            }
+            Outcome::Wait { .. } => {
+                return Err(invalid_transition(
+                    d.state,
+                    Transition::Approve,
+                    "the file is younger than the policy's minimum age: publish never stands in for it",
+                ));
+            }
+            o @ (Outcome::Deny { .. } | Outcome::Quarantine { .. }) => {
+                let findings = match &o {
+                    Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
+                        ids(findings)
+                    }
+                    _ => Vec::new(),
+                };
+                return Err(Error::new(
+                    RegistryCode::PolicyApprovalBlocked,
+                    "the policy now denies this file: it cannot be published",
+                )
+                .with_detail(json!({ "outcome": o.name(), "findings": findings })));
+            }
+            Outcome::NeedsReview { flags, .. } => {
+                // Review first (AD-66): the approvals cast on this basis
+                // must already make the quorum.
+                let basis = approval_basis(set.revision(), &verdicts);
+                let approvals = self.store.approvals(d.id).await?;
+                let people = approving_people(
+                    approvals
+                        .into_iter()
+                        .filter(|a| a.basis == basis && a.action == "approve")
+                        .map(|a| a.person_key),
+                    set.two_person(),
+                );
+                if people < if set.two_person() { 2 } else { 1 } {
+                    return Err(invalid_transition(
+                        d.state,
+                        Transition::Approve,
+                        "the policy requires review: the file is approved before it is published",
+                    ));
+                }
+                flags
+            }
+            Outcome::Allow { flags } => flags,
+        };
+        let mut ob = Outbox::new();
+        let moved = d.policy_revision != set.revision();
+        let d = if moved {
+            let mut next = d.clone();
+            next.policy_revision = set.revision().to_owned();
+            ob.event(ev_for(
+                ev::DECISION_REEVALUATED,
+                &Principal::system(),
+                &repo,
+                &next,
+                json!({
+                    "decision_id": next.id.to_string(),
+                    "previous_decision_id": next.id.to_string(),
+                    "policy_revision": next.policy_revision,
+                    "previous_revision": d.policy_revision,
+                    "state": next.state.as_str(),
+                }),
+            ));
+            next
+        } else {
+            d
+        };
+        let mut extra = DecisionExtra {
+            policy_revision: moved.then(|| set.revision().to_owned()),
+            ..DecisionExtra::default()
+        };
+        self.flag_events(&repo, &d, &artifact, &flags, &mut extra, &mut ob)
+            .await?;
+        let mut w = self.plan(
+            p,
+            &repo,
+            &d,
+            Transition::Approve,
+            Some(revision),
+            None,
+            note,
+            None,
+            None,
+            &mut ob,
+        )?;
+        w.extra = extra;
+        let enqueued = !ob.jobs.is_empty();
+        let out = self
+            .store
+            .release_publish_hold(d.id, p, &[w], ob, now)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict => Error::new(
+                    RegistryCode::ConflictRevision,
+                    "the decision changed since it was read",
+                ),
+                other => other.into(),
+            })?;
+        self.changed(enqueued);
+        out.into_iter()
+            .next()
+            .ok_or_else(|| StoreError::NotFound.into())
+    }
+
     /// An admin-requested transition (quarantine, clear, yank, unyank),
     /// compare-and-set on the decision's `revision`. Any edge not in the
     /// diagram is `lifecycle.invalid_transition` and writes nothing.
@@ -2106,11 +2338,24 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .into_iter()
             .find(|m| m.removed_seq.is_none())
             .map(|m| m.id);
+        // `clear` of a decision still held for `publish` (a stage-only
+        // upload a verdict quarantined) is its release too: the hold is
+        // released in the same transaction and the event says so. The
+        // caller has run the trusted-publishing gate (review F17, AD-57).
+        let held = t == Transition::Clear && self.held(d.id).await?;
         let writes = if t == Transition::Clear {
             self.clear_refusal(&repo, &d).await?;
             // A clear of a quarantine that unyanked the file yanks it again.
-            self.clear_writes(p, &repo, &d, Some(revision), note, &mut ob)
-                .await?
+            self.clear_writes(
+                p,
+                &repo,
+                &d,
+                Some(revision),
+                note,
+                held.then(|| json!({ "publish_hold": "released" })),
+                &mut ob,
+            )
+            .await?
         } else {
             vec![self.plan(
                 p,
@@ -2126,17 +2371,21 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             )?]
         };
         let enqueued = !ob.jobs.is_empty();
-        let out = self
-            .store
-            .transition(&writes, ob, self.clock.now())
-            .await
-            .map_err(|e| match e {
-                StoreError::Conflict => Error::new(
-                    RegistryCode::ConflictRevision,
-                    "the decision changed since it was read",
-                ),
-                other => other.into(),
-            })?;
+        let now = self.clock.now();
+        let out = if held {
+            self.store
+                .release_publish_hold(d.id, p, &writes, ob, now)
+                .await
+        } else {
+            self.store.transition(&writes, ob, now).await
+        };
+        let out = out.map_err(|e| match e {
+            StoreError::Conflict => Error::new(
+                RegistryCode::ConflictRevision,
+                "the decision changed since it was read",
+            ),
+            other => other.into(),
+        })?;
         self.changed(enqueued);
         out.into_iter()
             .last()
@@ -2541,6 +2790,19 @@ impl Effective {
 
 /// The basis an approval is cast on (review F19): the policy revision and
 /// the completed verdicts of the digest, as `sha256:` of both.
+/// How many distinct people the approving `person_key`s are. Under
+/// `two_person` they are user ids only (AD-66, policy.schema.json): the
+/// shared bootstrap credential is nobody in particular, so it never counts
+/// as one of them (review R7).
+fn approving_people(keys: impl Iterator<Item = String>, two_person: bool) -> usize {
+    let mut people: Vec<String> = keys
+        .filter(|k| !two_person || k.starts_with("user:"))
+        .collect();
+    people.sort();
+    people.dedup();
+    people.len()
+}
+
 fn approval_basis(revision: &str, verdicts: &[Verdict]) -> String {
     use sha2::Digest as _;
     let mut ids: Vec<String> = verdicts

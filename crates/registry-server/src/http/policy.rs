@@ -404,7 +404,9 @@ async fn get_revision(
 }
 
 /// The review queue (AD-66): current `awaiting_review` decisions the
-/// caller may approve (`approve` on the package's scope), oldest first.
+/// caller may approve (`approve` on the package's scope), oldest first. A
+/// stage-only upload held for `publish` (reason `auth.publish_required`,
+/// AD-57) waits for a publisher, not a reviewer, and is not listed.
 async fn review_queue(
     St(state): St<State>,
     headers: HeaderMap,
@@ -444,6 +446,9 @@ async fn review_queue(
         let Some(last) = page.last() else { break };
         after = Some(last.id);
         for d in page {
+            if d.reason.as_deref() == Some(RegistryCode::AuthPublishRequired.as_str()) {
+                continue;
+            }
             let pair = match repos.entry(d.repo_id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
