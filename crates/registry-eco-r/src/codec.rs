@@ -8,8 +8,10 @@ use registry_repo::types::{TypeError, UpstreamCodec, UpstreamEntry, UpstreamInde
 use serde_json::{Map, Value};
 use std::io::Read;
 
-/// The largest index read once inflated: CRAN's own is about 15 MiB.
-const MAX_INDEX: u64 = 256 << 20;
+/// The largest index read once inflated: CRAN's own is about 15 MiB. The
+/// inflated text, its copy and the parsed paragraphs are all held at once,
+/// so a small gzip bomb must not reach far past that.
+const MAX_INDEX: u64 = 64 << 20;
 
 /// The CRAN upstream codec.
 pub struct CranCodec;
@@ -31,9 +33,70 @@ fn index_text(body: &[u8]) -> Result<String, TypeError> {
         }
         out
     } else {
+        if body.len() as u64 > MAX_INDEX {
+            return Err(bad("the index is too large"));
+        }
         body.to_vec()
     };
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Whether `path` is a `Path` field the proxy may follow: relative to the
+/// repository's `src/contrib/`, of plain segments (letters, digits, `.`,
+/// `_`, `-`; never `.` or `..`). Anything else (an absolute or
+/// scheme-relative URL, a host) is ignored: the upstream's index cannot
+/// send the proxy to another host.
+fn is_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+/// The paragraphs of an upstream index. A paragraph that is not a control
+/// file paragraph is skipped, so one bad stanza does not hide
+/// every package; a document with a bad paragraph and no package paragraph
+/// that parses, or an HTML page, is refused.
+fn index_paragraphs(text: &str) -> Result<Vec<dcf::Paragraph>, TypeError> {
+    if text.trim_start().starts_with('<') {
+        return Err(bad("the index is an HTML page, not PACKAGES"));
+    }
+    let mut out = Vec::new();
+    let mut first_error = None;
+    let mut chunk = String::new();
+    let mut flush = |chunk: &mut String| {
+        if chunk.trim().is_empty() {
+            chunk.clear();
+            return;
+        }
+        match dcf::parse(chunk) {
+            Ok(ps) => out.extend(ps),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+        chunk.clear();
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            flush(&mut chunk);
+        } else {
+            chunk.push_str(line);
+            chunk.push('\n');
+        }
+    }
+    flush(&mut chunk);
+    match first_error {
+        Some(e) if !out.iter().any(|p| p.contains_key("Package")) => {
+            Err(bad(format!("index paragraph: {}", e.problem)))
+        }
+        _ => Ok(out),
+    }
 }
 
 /// One stanza as an upstream entry, its meta the stanza's fields.
@@ -45,7 +108,8 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
     }
     let filename = source_filename(name, version);
     let url = match p.get("Path").map(|s| s.trim().trim_end_matches('/')) {
-        Some(path) if !path.is_empty() && !path.contains("..") => format!("{path}/{filename}"),
+        Some(path) if is_relative_path(path) => format!("{path}/{filename}"),
+        Some(path) if !path.is_empty() => return None,
         _ => filename.clone(),
     };
     let meta: Map<String, Value> = p
@@ -123,8 +187,7 @@ impl UpstreamCodec for CranCodec {
         let mut out: Vec<UpstreamEntry> = if text.trim_start().starts_with('<') {
             archive_links(package, &text)
         } else {
-            dcf::parse(&text)
-                .map_err(|e| bad(format!("index line {}: {}", e.line, e.problem)))?
+            index_paragraphs(&text)?
                 .iter()
                 .filter_map(entry)
                 .filter(|(n, _)| n == package)
@@ -154,9 +217,7 @@ impl UpstreamCodec for CranCodec {
     fn parse_index(&self, body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         let text = index_text(body)?;
         let mut out = UpstreamIndex::new();
-        for p in
-            dcf::parse(&text).map_err(|e| bad(format!("index line {}: {}", e.line, e.problem)))?
-        {
+        for p in index_paragraphs(&text)? {
             if let Some((name, e)) = entry(&p) {
                 let files = out.entry(name).or_default();
                 if !files.iter().any(|f| f.filename == e.filename) {
@@ -170,7 +231,7 @@ impl UpstreamCodec for CranCodec {
     /// A version the index no longer lists stays downloadable under
     /// `Archive/` (CRAN moves superseded and removed versions there):
     /// one known at its index location moves to its Archive URL, one known
-    /// there already stays.
+    /// there already stays, its recorded digest with it.
     fn sync_merge(
         &self,
         base: &str,
@@ -190,7 +251,6 @@ impl UpstreamCodec for CranCodec {
             }
             if !k.url.starts_with(&archive) {
                 k.url = format!("{archive}{}", k.filename);
-                k.sha256 = None;
             }
             out.push(k);
         }
@@ -227,6 +287,74 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].meta["Depends"], "R (>= 3.0)");
         assert!(CranCodec.parse_index(b"not: a\n  \nbroken line\n").is_err());
+    }
+
+    #[test]
+    fn a_path_field_never_leaves_the_upstream() {
+        let stanza = |path: &str| format!("Package: praise\nVersion: 1.0.0\nPath: {path}\n");
+        for hostile in [
+            "//10.0.0.1",
+            "http://169.254.169.254",
+            "https://evil.example/x",
+            "/etc",
+            "../..",
+            "a/../b",
+            "a//b",
+            "a?b",
+            "a:b",
+            "./a",
+        ] {
+            let idx = CranCodec.parse_index(stanza(hostile).as_bytes()).unwrap();
+            assert!(idx.is_empty(), "{hostile}: {idx:?}");
+        }
+        let idx = CranCodec
+            .parse_index(stanza("Older/sub-dir_2").as_bytes())
+            .unwrap();
+        assert_eq!(idx["praise"][0].url, "Older/sub-dir_2/praise_1.0.0.tar.gz");
+        // An announced SHA256 pins the file, lower-cased; a malformed one
+        // pins nothing.
+        let sha = "AB".repeat(32);
+        let text = format!(
+            "Package: praise\nVersion: 1.0.0\nSHA256: {sha}\n\nPackage: glue\nVersion: 1.7.0\nSHA256: xyz\n"
+        );
+        let idx = CranCodec.parse_index(text.as_bytes()).unwrap();
+        assert_eq!(
+            idx["praise"][0].sha256.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
+        assert_eq!(idx["glue"][0].sha256, None);
+    }
+
+    #[test]
+    fn one_bad_stanza_does_not_hide_the_index() {
+        let text =
+            format!("{INDEX}\nPackage: broken\nno colon here\n\nPackage: glue\nVersion: 1.7.0\n");
+        let idx = CranCodec.parse_index(text.as_bytes()).unwrap();
+        assert!(
+            idx.contains_key("praise") && idx.contains_key("glue"),
+            "{idx:?}"
+        );
+        assert!(!idx.contains_key("broken"));
+        let html = b"<!DOCTYPE html>\n<html><body>Package: praise\nVersion: 1.0.0\n</body></html>";
+        assert!(CranCodec.parse_index(html).is_err());
+        assert!(CranCodec.parse_index(&gz("<html>\n<p>oops</p>\n")).is_err());
+    }
+
+    #[test]
+    fn an_index_inflating_past_the_limit_is_refused() {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let zeros = vec![b'\n'; 1 << 20];
+        for _ in 0..=(MAX_INDEX >> 20) {
+            e.write_all(&zeros).unwrap();
+        }
+        let bomb = e.finish().unwrap();
+        assert!(bomb.len() < 1 << 20, "a small body");
+        let err = CranCodec.parse_index(&bomb).unwrap_err();
+        assert!(err.message.contains("too large"), "{}", err.message);
+        let plain = vec![b'\n'; usize::try_from(MAX_INDEX).unwrap() + 1];
+        let err = CranCodec.parse_index(&plain).unwrap_err();
+        assert!(err.message.contains("too large"), "{}", err.message);
     }
 
     #[test]
@@ -272,7 +400,14 @@ mod tests {
             "1.1.0",
             "https://cran.example/src/contrib/praise_1.1.0.tar.gz",
         )];
+        let mut known = known;
+        known[1].sha256 = Some("ab".repeat(32));
         let got = CranCodec.sync_merge(base, "praise", current, known);
+        assert_eq!(
+            got[1].sha256.as_deref(),
+            Some("ab".repeat(32).as_str()),
+            "a moved file keeps its digest"
+        );
         let urls: Vec<&str> = got.iter().map(|e| e.url.as_str()).collect();
         assert_eq!(
             urls,

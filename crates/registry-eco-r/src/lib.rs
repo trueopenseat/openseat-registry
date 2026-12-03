@@ -37,7 +37,8 @@ pub const BINARY_MEDIA_TYPE: &str = "application/vnd.openseat.cran.binary";
 pub const PACKAGES_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
 
 /// Most bytes inflated while looking for `DESCRIPTION`, and most entries.
-const MAX_UNPACKED: u64 = 512 << 20;
+/// (Tests use a small cap so a bomb past it stays cheap to build.)
+const MAX_UNPACKED: u64 = if cfg!(test) { 4 << 20 } else { 512 << 20 };
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DESCRIPTION: u64 = 1 << 20;
 
@@ -72,13 +73,20 @@ pub fn is_name(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'.')
 }
 
+/// The most digits a version component may have: every one then orders
+/// as a number (R itself reads components as integers).
+const MAX_COMPONENT_DIGITS: usize = 18;
+
 /// Whether `s` is an R package version: at least two non-negative
-/// integers separated by `.` or `-`.
+/// integers separated by `.` or `-`, none longer than 18 digits.
 pub fn is_version(s: &str) -> bool {
     s.len() <= 64
         && s.split(['.', '-']).count() >= 2
-        && s.split(['.', '-'])
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && s.split(['.', '-']).all(|p| {
+            !p.is_empty()
+                && p.len() <= MAX_COMPONENT_DIGITS
+                && p.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// Orders two R package versions by their numeric components.
@@ -136,15 +144,65 @@ fn refuse(code: &str, message: impl Into<String>) -> TypeError {
     TypeError::new(code, message)
 }
 
+/// The inflated bytes of an archive, cut at [`MAX_UNPACKED`]: past it a
+/// read fails, and `hit` says why.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    hit: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            self.hit.set(true);
+            return Err(std::io::Error::other("the archive inflates past the limit"));
+        }
+        let max = usize::try_from(self.left)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..max])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 /// Reads `<package>/DESCRIPTION` out of a `.tar.gz` without extracting
-/// anything: the archive's single top-level directory must be the package.
-fn read_description(archive: &ArchiveReader, package: &str) -> Result<String, TypeError> {
-    let not_archive =
-        |e: std::io::Error| refuse("cran.not_an_archive", format!("not a .tar.gz: {e}"));
-    let gz = flate2::read::MultiGzDecoder::new(archive.stream()).take(MAX_UNPACKED);
+/// anything. With `every_entry` (validation) the whole archive is walked:
+/// every entry must sit under the package's single top-level directory,
+/// relative and without `..`; otherwise the walk stops at DESCRIPTION.
+fn read_description(
+    archive: &ArchiveReader,
+    package: &str,
+    every_entry: bool,
+) -> Result<String, TypeError> {
+    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let too_large = || {
+        refuse(
+            "cran.too_large",
+            format!("the archive inflates past {} MiB", MAX_UNPACKED >> 20),
+        )
+    };
+    let not_archive = |e: std::io::Error| {
+        if hit.get() {
+            too_large()
+        } else {
+            refuse("cran.not_an_archive", format!("not a .tar.gz: {e}"))
+        }
+    };
+    let gz = Capped {
+        inner: flate2::read::MultiGzDecoder::new(archive.stream()),
+        left: MAX_UNPACKED,
+        hit: hit.clone(),
+    };
     let mut tar = tar::Archive::new(gz);
     let entries = tar.entries().map_err(not_archive)?;
     let wanted = format!("{package}/DESCRIPTION");
+    let mut found: Option<String> = None;
     for (i, entry) in entries.enumerate() {
         if i >= MAX_ENTRIES {
             return Err(refuse(
@@ -153,14 +211,17 @@ fn read_description(archive: &ArchiveReader, package: &str) -> Result<String, Ty
             ));
         }
         let entry = entry.map_err(not_archive)?;
-        let path = entry
-            .path()
-            .map_err(not_archive)?
-            .to_string_lossy()
-            .trim_start_matches("./")
-            .to_owned();
+        let raw = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if raw.starts_with('/') || raw.split('/').any(|c| c == "..") {
+            return Err(refuse(
+                "cran.unsafe_path",
+                format!("the archive holds `{raw}`, outside its package directory"),
+            ));
+        }
+        let path = raw.trim_start_matches("./").to_owned();
         let top = path.split('/').next().unwrap_or("");
-        if !top.is_empty() && top != package && !path.starts_with("pax_global_header") {
+        let global = path.starts_with("pax_global_header");
+        if !global && !path.is_empty() && top != package {
             return Err(refuse(
                 "cran.package_mismatch",
                 format!(
@@ -168,7 +229,7 @@ fn read_description(archive: &ArchiveReader, package: &str) -> Result<String, Ty
                 ),
             ));
         }
-        if path != wanted {
+        if path != wanted || found.is_some() {
             continue;
         }
         if !entry.header().entry_type().is_file() {
@@ -179,15 +240,29 @@ fn read_description(archive: &ArchiveReader, package: &str) -> Result<String, Ty
         }
         let mut bytes = Vec::new();
         entry
-            .take(MAX_DESCRIPTION)
+            .take(MAX_DESCRIPTION + 1)
             .read_to_end(&mut bytes)
             .map_err(not_archive)?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        if bytes.len() as u64 > MAX_DESCRIPTION {
+            return Err(refuse(
+                "cran.description_invalid",
+                format!("DESCRIPTION is larger than {} KiB", MAX_DESCRIPTION >> 10),
+            ));
+        }
+        found = Some(String::from_utf8_lossy(&bytes).into_owned());
+        if !every_entry {
+            break;
+        }
     }
-    Err(refuse(
-        "cran.description_missing",
-        format!("the archive has no {wanted}"),
-    ))
+    if hit.get() {
+        return Err(too_large());
+    }
+    found.ok_or_else(|| {
+        refuse(
+            "cran.description_missing",
+            format!("the archive has no {wanted}"),
+        )
+    })
 }
 
 /// The DESCRIPTION's one paragraph, checked against the upload path:
@@ -196,8 +271,9 @@ fn description(
     up_package: &str,
     up_version: &str,
     archive: &ArchiveReader,
+    every_entry: bool,
 ) -> Result<dcf::Paragraph, TypeError> {
-    let text = read_description(archive, up_package)?;
+    let text = read_description(archive, up_package, every_entry)?;
     let mut ps = dcf::parse(&text).map_err(|e| {
         refuse(
             "cran.description_invalid",
@@ -258,7 +334,7 @@ fn dependencies(d: &dcf::Paragraph) -> Vec<Value> {
                 Some((n, r)) => (n.trim(), r.trim_end_matches(')').trim()),
                 None => (item, ""),
             };
-            if name.is_empty() || name == "R" {
+            if name == "R" || !is_name(name) {
                 continue;
             }
             out.push(json!({ "name": name, "requirement": req, "kind": field }));
@@ -451,7 +527,7 @@ impl RepoType for CranType {
                 ),
             )
         })?;
-        let d = description(&up.package, &up.version, archive)?;
+        let d = description(&up.package, &up.version, archive, true)?;
         let built = d.get("Built").map(|b| dcf::one_line(b));
         let (media_type, purl) = match &kind {
             FileKind::Source => {
@@ -468,8 +544,13 @@ impl RepoType for CranType {
             }
             FileKind::Binary { target, r_minor } => {
                 // `Built: R 4.5.1; x86_64-pc-linux-gnu; …`
-                let r = built
-                    .as_deref()
+                let Some(built) = built.as_deref().filter(|b| b.starts_with("R ")) else {
+                    return Err(refuse(
+                        "cran.field_missing",
+                        "field `Built`: a binary package's DESCRIPTION must give it (`R <version>; …`)",
+                    ));
+                };
+                let r = Some(built)
                     .and_then(|b| b.strip_prefix("R "))
                     .and_then(|b| b.split(';').next())
                     .map(str::trim)
@@ -500,7 +581,8 @@ impl RepoType for CranType {
     }
 
     fn facts(&self, a: &ValidatedArtifact, archive: &ArchiveReader) -> Result<Value, TypeError> {
-        let d = description(&a.package, &a.version, archive)?;
+        // `validate` walked every entry already.
+        let d = description(&a.package, &a.version, archive, false)?;
         let mut md5 = md5::Md5::new();
         let mut buf = vec![0u8; 256 << 10];
         let mut s = archive.stream();

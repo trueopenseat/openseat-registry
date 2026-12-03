@@ -414,6 +414,21 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
             ("src/contrib/PACKAGES".to_owned(), "part:praise".to_owned()),
         ]
     );
+    let mine: Vec<String> = s
+        .package_parts(r.id, "praise")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.doc_key)
+        .collect();
+    assert_eq!(
+        mine,
+        [
+            "bin/linux/t/4.5/src/contrib/PACKAGES",
+            "src/contrib/PACKAGES"
+        ],
+        "one package's parts only"
+    );
 
     let (_, h) = org_and_repo(s, "hosted-r").await;
     let w = stage_write(&h, "pkg", "1.0", digest(45));

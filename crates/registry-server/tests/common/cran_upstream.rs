@@ -24,6 +24,9 @@ struct Inner {
     index_hits: AtomicUsize,
     file_hits: Mutex<BTreeMap<String, usize>>,
     file_delay_ms: AtomicU64,
+    index_delay_ms: AtomicU64,
+    /// `Archive/<pkg>/` listings answer 404 (a mirror that lost them).
+    archive_down: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -95,6 +98,16 @@ impl CranUpstream {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
     }
 
+    /// Slows each `PACKAGES` read by `ms`.
+    pub fn set_index_delay(&self, ms: u64) {
+        self.inner.index_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Makes every `Archive/<pkg>/` listing answer 404.
+    pub fn set_archive_down(&self, down: bool) {
+        self.inner.archive_down.store(down, Ordering::SeqCst);
+    }
+
     pub fn index_hits(&self) -> usize {
         self.inner.index_hits.load(Ordering::SeqCst)
     }
@@ -136,14 +149,23 @@ fn index_text(s: &Inner) -> String {
     out
 }
 
+async fn index_delay(s: &Inner) {
+    let delay = s.index_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+}
+
 async fn packages(State(s): State<Arc<Inner>>) -> Response {
     s.index_hits.fetch_add(1, Ordering::SeqCst);
+    index_delay(&s).await;
     index_text(&s).into_response()
 }
 
 async fn packages_gz(State(s): State<Arc<Inner>>) -> Response {
     use std::io::Write;
     s.index_hits.fetch_add(1, Ordering::SeqCst);
+    index_delay(&s).await;
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     e.write_all(index_text(&s).as_bytes()).unwrap();
     e.finish().unwrap().into_response()
@@ -204,6 +226,9 @@ async fn archived_file(
 }
 
 async fn archive_listing(State(s): State<Arc<Inner>>, Path(package): Path<String>) -> Response {
+    if s.archive_down.load(Ordering::SeqCst) {
+        return (StatusCode::NOT_FOUND, "lost").into_response();
+    }
     let packages = s.packages.lock().unwrap();
     let Some(versions) = packages.get(&package) else {
         return (StatusCode::NOT_FOUND, "no such package").into_response();

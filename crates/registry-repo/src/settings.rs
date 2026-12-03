@@ -109,7 +109,7 @@ pub struct RepoSettings {
     pub serve_then_scan: bool,
     pub index_mode: IndexMode,
     /// Proxy: `proxy.metadata_refresh`, when the repository sets one
-    /// (story 5.1; else the type's default in `[proxy.<type>]`).
+    /// (story 5.1; else the type's default in `[<type>.proxy]`).
     pub metadata_refresh: Option<Duration>,
     /// Proxy: `proxy.sync`, when the repository sets one.
     pub sync: Option<Duration>,

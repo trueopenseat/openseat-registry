@@ -37,7 +37,16 @@ fn names_and_versions_follow_r() {
     for ok in ["1.0", "1.2.0", "0.1-2", "2024.1.15"] {
         assert!(is_version(ok), "{ok}");
     }
-    for bad in ["1", "1.0a", "v1.0", "1..0", "", "1.0.tar"] {
+    assert!(is_version("1.999999999999999999"), "18 digits");
+    for bad in [
+        "1",
+        "1.0a",
+        "v1.0",
+        "1..0",
+        "",
+        "1.0.tar",
+        "1.9999999999999999999",
+    ] {
         assert!(!is_version(bad), "{bad}");
     }
     use std::cmp::Ordering::*;
@@ -151,6 +160,108 @@ fn a_bad_description_is_refused_naming_the_field() {
     )
     .unwrap_err();
     assert_eq!(e.code, "cran.invalid_filename");
+}
+
+/// A `.tar.gz` whose entry names are written as given, `..` and absolute
+/// ones included (the `tar` builder refuses those).
+fn tar_gz_raw(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut tar = Vec::new();
+    for (path, data) in entries {
+        let mut h = tar::Header::new_old();
+        h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+        h.set_size(data.len() as u64);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.extend_from_slice(h.as_bytes());
+        tar.extend_from_slice(data);
+        tar.resize(tar.len().div_ceil(512) * 512, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&tar).unwrap();
+    gz.finish().unwrap()
+}
+
+#[test]
+fn every_entry_must_sit_in_the_package_directory() {
+    let desc = description("acmeutils", "1.2.0", "");
+    for bad in [
+        "../evil",
+        "/etc/cron.d/x",
+        "acmeutils/../../x",
+        "other/file",
+    ] {
+        let bytes = tar_gz_raw(&[("acmeutils/DESCRIPTION", desc.as_bytes()), (bad, b"x")]);
+        let e = judge("acmeutils", "1.2.0", "acmeutils_1.2.0.tar.gz", bytes).unwrap_err();
+        assert!(
+            ["cran.unsafe_path", "cran.package_mismatch"].contains(&e.code.as_str()),
+            "{bad}: {} {}",
+            e.code,
+            e.message
+        );
+    }
+    let ok = tar_gz_raw(&[
+        ("acmeutils/DESCRIPTION", desc.as_bytes()),
+        ("./acmeutils/NAMESPACE", b""),
+    ]);
+    judge("acmeutils", "1.2.0", "acmeutils_1.2.0.tar.gz", ok).unwrap();
+}
+
+#[test]
+fn an_oversized_description_or_archive_is_refused() {
+    let mut desc = description("acmeutils", "1.2.0", "");
+    desc.push_str(&format!("Note: {}\n", "x".repeat(MAX_DESCRIPTION as usize)));
+    let e = judge(
+        "acmeutils",
+        "1.2.0",
+        "acmeutils_1.2.0.tar.gz",
+        tar_gz_raw(&[("acmeutils/DESCRIPTION", desc.as_bytes())]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "cran.description_invalid", "{}", e.message);
+    assert!(e.message.contains("larger than"), "{}", e.message);
+
+    let big = vec![0u8; usize::try_from(MAX_UNPACKED).unwrap()];
+    let short = description("acmeutils", "1.2.0", "");
+    let bytes = tar_gz_raw(&[
+        ("acmeutils/data.bin", &big),
+        ("acmeutils/DESCRIPTION", short.as_bytes()),
+    ]);
+    let e = judge("acmeutils", "1.2.0", "acmeutils_1.2.0.tar.gz", bytes).unwrap_err();
+    assert_eq!(e.code, "cran.too_large", "{}", e.message);
+}
+
+#[test]
+fn a_binary_without_built_and_junk_dependencies() {
+    let file = "ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz";
+    let bytes = raw_package(&[(
+        "acmeutils/DESCRIPTION",
+        description("acmeutils", "1.2.0", "").as_bytes(),
+    )]);
+    let e = judge("acmeutils", "1.2.0", file, bytes).unwrap_err();
+    assert_eq!(e.code, "cran.field_missing", "{}", e.message);
+    assert!(e.message.contains("`Built`"), "{}", e.message);
+
+    let (_, f) = judge(
+        "acmeutils",
+        "1.2.0",
+        "acmeutils_1.2.0.tar.gz",
+        source_package(
+            "acmeutils",
+            "1.2.0",
+            "Imports: R6, , bad[name], ok.pkg(>= 1)\n",
+        ),
+    )
+    .unwrap();
+    let names: Vec<&str> = f["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["R6", "ok.pkg"]);
 }
 
 #[test]

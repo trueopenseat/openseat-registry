@@ -924,10 +924,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             Vec::new()
         } else {
             self.store
-                .index_doc_parts(repo.id)
+                .package_parts(repo.id, pkg)
                 .await?
                 .into_iter()
-                .filter(|d| d.variant == part_variant)
                 .map(|d| d.doc_key)
                 .collect()
         };
@@ -1044,7 +1043,25 @@ impl<S: Store + Send + Sync> Repos<S> {
             .iter()
             .filter_map(|d| d.variant.strip_prefix("part:").map(str::to_owned))
             .collect();
-        let missing: Vec<&String> = names.iter().filter(|n| !with_part.contains(*n)).collect();
+        // A listed package with no part and none of its own docs was never
+        // rendered: render it now. One whose render gave no part (every
+        // source yanked) has its docs, and is not rendered again.
+        let doc_keys: std::collections::HashSet<String> = self
+            .store
+            .list_index_docs(repo.id)
+            .await?
+            .into_iter()
+            .map(|d| d.doc_key)
+            .collect();
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|n| !with_part.contains(*n))
+            .filter(|n| {
+                !t.package_doc_keys(n)
+                    .iter()
+                    .any(|(k, _)| doc_keys.contains(k))
+            })
+            .collect();
         if !missing.is_empty() {
             for pkg in missing {
                 self.render_package_docs(repo, t, ctx, pkg, seq).await?;
@@ -1093,20 +1110,28 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         pkg: &str,
     ) -> Result<Vec<MemberFileView>> {
-        Ok(self
-            .store
-            .open_member_files(repo.id, pkg)
-            .await?
-            .into_iter()
-            .map(|f| MemberFileView {
+        let mut out = Vec::new();
+        for f in self.store.open_member_files(repo.id, pkg).await? {
+            // A derived file (an E06 binary) is listed only while its
+            // source would serve: the gate refuses it otherwise (OQ-21).
+            if let Some(state) = self
+                .store
+                .derived_source_state(f.membership.decision_id)
+                .await?
+                && !matches!(state, DecisionState::Published | DecisionState::Yanked)
+            {
+                continue;
+            }
+            out.push(MemberFileView {
                 version: f.membership.version,
                 filename: f.membership.filename,
                 digest: Some(f.digest),
                 size: f.size,
                 yanked: f.membership.yanked,
                 facts: f.facts,
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file

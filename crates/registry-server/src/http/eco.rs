@@ -246,11 +246,18 @@ async fn index(
         });
     }
     let served = state.repos.serve_view_index(r, view, m, inm).await?;
+    // A private repository's documents (its aggregate root docs among
+    // them) are never kept by a shared cache.
+    let cache = if r.visibility == Visibility::Public {
+        "no-cache"
+    } else {
+        "private, no-cache"
+    };
     match served {
         IndexResponse::NotModified { etag } => Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, cache)
             .body(Body::empty())
             .unwrap_or_default()),
         IndexResponse::Body {
@@ -261,7 +268,7 @@ async fn index(
             let b = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::ETAG, etag)
-                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CACHE_CONTROL, cache)
                 .header(header::CONTENT_TYPE, media_type)
                 .header(header::CONTENT_LENGTH, body.total);
             let body = if head {

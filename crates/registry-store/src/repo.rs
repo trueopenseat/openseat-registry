@@ -536,6 +536,12 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// One package's parts (variant `part:<package>`), by key.
+    fn package_parts(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// The variants stored under one doc key, by name.
     fn index_doc_variants(
         &self,

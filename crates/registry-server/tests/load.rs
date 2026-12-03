@@ -172,6 +172,11 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             let delay = u64::try_from(dur(&run.scan_delay).as_millis()).unwrap();
             let mut stop_adapter = None;
             if cran {
+                // Upstream before the proxy exists: its create-time sync
+                // lists them (a per-package read never reads the index).
+                for f in 0..run.files {
+                    cran_up.add_package(&format!("l{i}f{f}"), "1.0", "");
+                }
                 let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
                 assert!(r.status.is_success() || r.status.as_u16() == 409);
                 let r = reg
@@ -183,9 +188,6 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     )
                     .await;
                 assert_eq!(r.status.as_u16(), 201, "{}", r.json());
-                for f in 0..run.files {
-                    cran_up.add_package(&format!("l{i}f{f}"), "1.0", "");
-                }
                 let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
                     &reg.base, &reg.token,
                 ));
@@ -247,6 +249,17 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             }
             if let Some(tx) = stop_adapter {
                 let _ = tx.send(true);
+            }
+            // A run whose scans end within the hold serves every file, none
+            // answered 503 (story 5.1 crit 7: installs succeed).
+            if run.name == "first-fetch-within-hold" {
+                assert_eq!(
+                    counts.get("served").copied().unwrap_or(0),
+                    run.files,
+                    "{} {}: {counts:?}",
+                    file.repo_type,
+                    run.name
+                );
             }
             runs.push(json!({
                 "repo_type": file.repo_type,
@@ -310,11 +323,13 @@ fn check_type(p95s: &[Value], t: &str) {
     let pending = row("pending_503");
     assert!(served["server_samples"].as_u64().unwrap() >= served["samples"].as_u64().unwrap());
     assert!(pending["server_samples"].as_u64().unwrap() >= pending["samples"].as_u64().unwrap());
-    // Within its hold, a served first fetch takes less than the hold, by
-    // either clock; the server's bucket bound is never below its samples.
-    assert!(served["p95_ms"].as_u64().unwrap() < 30_000);
+    // Within its hold, a served first fetch takes far less than the 30 s
+    // hold, by either clock (OKR-6 Good: 10 s; the scripted scans take
+    // 200 ms), so a slower path fails the check; the server's bucket bound
+    // is never below its samples.
+    assert!(served["p95_ms"].as_u64().unwrap() < 10_000, "{served}");
     let server_p95 = served["server_p95_ms"].as_u64().expect("a bounded bucket");
-    assert!(server_p95 <= 30_000, "{served}");
+    assert!(server_p95 <= 10_000, "{served}");
     assert!(pending["server_p95_ms"].as_u64().is_some(), "{pending}");
 }
 

@@ -251,11 +251,31 @@ impl Matched {
     }
 }
 
-fn fill(template: &str, params: &BTreeMap<String, String>) -> String {
-    let mut out = template.to_owned();
-    for (k, v) in params {
-        out = out.replace(&format!("{{{k}}}"), v);
+/// `template` with each `{name}` replaced by its param, in one pass: a
+/// value is never read as a template itself (a path segment holding
+/// `{version}` stays that text). An unknown or unclosed placeholder stays
+/// as written.
+pub(crate) fn fill(template: &str, params: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after
+            .find('}')
+            .and_then(|close| params.get(&after[..close]).map(|v| (close, v)))
+        {
+            Some((close, v)) => {
+                out.push_str(v);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -800,6 +820,11 @@ mod tests {
                 },
             },
         ];
+        // A captured value is text, never a template: a segment holding
+        // `{version}` names exactly that, not the version.
+        let m = match_route(&routes, Method::Get, "bin/{version}/4.5/x1_1.0.tar.gz").unwrap();
+        assert_eq!(m.param("target"), "{version}");
+        assert_eq!(m.filename(), "{version}/4.5/x1_1.0.tar.gz");
         let m = match_route(&routes, Method::Get, "src/contrib/data.table_1.15.4.tar.gz").unwrap();
         assert_eq!(m.param("package"), "data.table");
         assert_eq!(m.param("version"), "1.15.4");

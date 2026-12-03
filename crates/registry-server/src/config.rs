@@ -364,7 +364,9 @@ pub struct CranProxyCfg {
     /// than this is read again when a request needs it.
     pub metadata_refresh: Dur,
     /// How often the scheduler reads the whole upstream index with nobody
-    /// asking, so dated views record what the upstream had each day.
+    /// asking, so a proxy's `PACKAGES` follows its upstream between reads.
+    /// (Dated views list membership only, AD-17: the sync records no
+    /// upstream history.)
     pub sync: Dur,
 }
 
@@ -1496,6 +1498,12 @@ mod tests {
             refused_key("[scheduler]\nrenew_every = \"0ms\"\n"),
             "scheduler.renew_every"
         );
+        for field in ["metadata_refresh", "sync"] {
+            assert_eq!(
+                refused_key(&format!("[cran.proxy]\n{field} = \"0s\"\n")),
+                format!("cran.proxy.{field}")
+            );
+        }
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
             "limits.max_upload"

@@ -275,6 +275,55 @@ async fn crit1_a_hosted_repository_publishes_and_serves_source_packages() {
         reg.settle().await;
         let after = reg.get("/default/internal-r/src/contrib/PACKAGES").await;
         assert_eq!(text(&after), index, "a refused upload lists nothing");
+        // Each refusal is recorded as a rejected decision.
+        let decided = reg.files("internal-r", "acmeutils").await;
+        for v in ["2.0.0", "2.0.1", "2.0.2", "2.0.3"] {
+            assert!(
+                decided
+                    .iter()
+                    .any(|d| d["artifact"]["version"] == v && d["state"] == "rejected"),
+                "{v}: {decided:?}"
+            );
+        }
+
+        // A private repository's index is never kept by a shared cache.
+        for (name, visibility, cache) in [
+            ("public-r", "public", "no-cache"),
+            ("secret-r", "private", "private, no-cache"),
+        ] {
+            let r = reg
+                .post(
+                    "/api/v1/orgs/default/repos",
+                    json!({ "name": name, "kind": "hosted", "repo_type": "cran",
+                            "visibility": visibility, "config": {} }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+            for doc in ["PACKAGES", "PACKAGES.gz"] {
+                let path = format!("/default/{name}/src/contrib/{doc}");
+                let mut r = reg.admin_get(&path).await;
+                for _ in 0..400 {
+                    if r.status == StatusCode::OK {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    r = reg.admin_get(&path).await;
+                }
+                assert_eq!(r.status, StatusCode::OK, "{path}: {}", text(&r));
+                assert_eq!(r.header("cache-control"), Some(cache), "{name} {doc}");
+                let etag = r.header("etag").unwrap().to_owned();
+                let r = reg
+                    .send(
+                        reg.http
+                            .get(format!("{}{path}", reg.base))
+                            .bearer_auth(&reg.token)
+                            .header("if-none-match", etag),
+                    )
+                    .await;
+                assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+                assert_eq!(r.header("cache-control"), Some(cache), "{name} {doc} 304");
+            }
+        }
         reg.stop().await;
     }
 }
@@ -338,8 +387,40 @@ async fn crit2_versions_are_immutable_and_history_is_kept() {
             .get("/default/internal-r/src/contrib/Archive/acmeutils/acmeutils_1.3.0.tar.gz")
             .await;
         assert_eq!(r.status, StatusCode::OK);
+
+        // A package whose every version is yanked has no part of PACKAGES;
+        // a later root render does not render it again.
+        let (lonely, _) = publish(&reg, "internal-r", "lonely", "1.0", "").await;
+        let r = reg.transition(&lonely, "yank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_text("/default/internal-r/src/contrib/Archive/lonely/", |t| {
+            t.contains("lonely_1.0.tar.gz")
+        })
+        .await;
+        reg.settle().await;
+        let seq = archive_seq(&reg, "lonely").await;
+        publish(&reg, "internal-r", "other", "1.0", "").await;
+        reg.wait_text("/default/internal-r/src/contrib/PACKAGES", |t| {
+            t.contains("Package: other")
+        })
+        .await;
+        reg.settle().await;
+        assert_eq!(archive_seq(&reg, "lonely").await, seq, "not rendered again");
         reg.stop().await;
     }
+}
+
+/// The render sequence of a package's stored `Archive/` document.
+async fn archive_seq(reg: &Reg, package: &str) -> i64 {
+    use sqlx::Connection;
+    let mut conn = common::db(reg).await;
+    let seq: i64 = sqlx::query_scalar("SELECT rendered_seq FROM index_docs WHERE doc_key = $1")
+        .bind(format!("src/contrib/Archive/{package}/"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    seq
 }
 
 /// Runs the binary with `args`; its exit code, stdout and stderr.
@@ -362,6 +443,9 @@ fn run(args: Vec<String>, dir: std::path::PathBuf) -> (i32, String, String) {
 /// fetched within the 30 s default hold, pre-scans a package's newest
 /// version when its index is read, and `seed --from lockfile renv.lock`
 /// queues every pinned package and version, archived ones included.
+/// (The pre-scan is proven for a direct `Archive/<package>/` read, the
+/// only package index the cran layout has; `install.packages` and pak read
+/// `PACKAGES` alone, which pre-scans nothing: code review F28, a decision.)
 #[tokio::test(flavor = "multi_thread")]
 async fn crit3_a_cran_proxy_fetches_holds_prescans_and_seeds() {
     for b in backends() {
@@ -699,12 +783,16 @@ async fn derived_binary(reg: &Reg, repo: &str, file: &str, bytes: Vec<u8>, sourc
 
 /// Crit 5 (R4): a derived binary for `ubuntu-24.04-x86_64`, R 4.5, linked
 /// to its published source decision, is listed and served under its
-/// target's canonical path and nowhere else; when the source is
-/// quarantined the binary is refused too.
+/// target's canonical path and nowhere else, in the live and the dated
+/// view; no HTTP route uploads one; it serves while its source is
+/// published or yanked, and when the source is quarantined the binary is
+/// refused too and leaves its target's `PACKAGES`. A binary whose source
+/// decision is missing is not served; a target whose only binary is
+/// yanked loses its `PACKAGES`.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit5_canonical_binary_paths_list_derived_binaries_per_target() {
     for b in backends() {
-        let reg = start_r(b).await;
+        let (reg, clock) = start_r_at_day(b).await;
         hosted(&reg, "internal-r").await;
         let (source_id, source) = publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         let bin = binary_package("acmeutils", "1.2.0", "4.5.1");
@@ -751,13 +839,89 @@ async fn crit5_canonical_binary_paths_list_derived_binaries_per_target() {
             .get("/default/internal-r/src/contrib/Archive/acmeutils/")
             .await;
         assert!(!text(&listing).contains("ubuntu"), "{}", text(&listing));
-        // The binary inherits its source's quarantine (OQ-21).
+        // No HTTP route uploads a binary (E06 builds them).
+        let r = reg
+            .put(&format!("{base}/acmeutils_1.2.0.tar.gz"), bin.clone(), &[])
+            .await;
+        refused(
+            &r,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "request.method_not_allowed",
+        );
+
+        // The dated view lists the day's binaries per target too.
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        let dated = reg
+            .get(&format!(
+                "/default/internal-r@{DAY}/bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib/PACKAGES"
+            ))
+            .await;
+        assert_eq!(dated.status, StatusCode::OK, "{}", text(&dated));
+        assert_eq!(stanzas(&text(&dated))["acmeutils"]["MD5sum"], md5_hex(&bin));
+
+        // A target whose only binary is yanked loses its documents.
+        let old = "/default/internal-r/bin/linux/ubuntu-20.04-x86_64/4.5/src/contrib";
+        let bin20 = binary_package("acmeutils", "1.2.0", "4.5.0");
+        let bin20_id = derived_binary(
+            &reg,
+            "internal-r",
+            "ubuntu-20.04-x86_64/4.5/acmeutils_1.2.0.tar.gz",
+            bin20,
+            &source_id,
+        )
+        .await;
+        reg.wait_text(&format!("{old}/PACKAGES"), |t| t.contains("acmeutils"))
+            .await;
+        let r = reg.transition(&bin20_id, "yank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for doc in ["PACKAGES", "PACKAGES.gz"] {
+            wait_status(&reg, &format!("{old}/{doc}"), StatusCode::NOT_FOUND).await;
+        }
+
+        // A binary whose source decision is missing is not served.
+        let orphan = "/default/internal-r/bin/linux/debian-12-x86_64/4.5/src/contrib";
+        derived_binary(
+            &reg,
+            "internal-r",
+            "debian-12-x86_64/4.5/acmeutils_1.2.0.tar.gz",
+            binary_package("acmeutils", "1.2.0", "4.5.2"),
+            "no-such-decision",
+        )
+        .await;
+        let r = reg.get(&format!("{orphan}/acmeutils_1.2.0.tar.gz")).await;
+        refused(&r, StatusCode::NOT_FOUND, "artifact.not_found");
+
+        // A yanked source still lets its binary serve (an exact pin).
+        let r = reg.transition(&source_id, "yank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = reg.get(&format!("{base}/acmeutils_1.2.0.tar.gz")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        assert_eq!(r.body, bin);
+        let r = reg.transition(&source_id, "unyank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        // The binary inherits its source's quarantine (OQ-21), and its
+        // target's PACKAGES stops listing it.
         let r = reg.transition(&source_id, "quarantine").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         let r = reg.get(&format!("{base}/acmeutils_1.2.0.tar.gz")).await;
         refused(&r, StatusCode::FORBIDDEN, "artifact.quarantined");
+        wait_status(&reg, &format!("{base}/PACKAGES"), StatusCode::NOT_FOUND).await;
         reg.stop().await;
     }
+}
+
+/// Waits until `path` answers `status`.
+async fn wait_status(reg: &Reg, path: &str, status: StatusCode) -> Resp {
+    for _ in 0..400 {
+        let r = reg.get(path).await;
+        if r.status == status {
+            return r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let r = reg.get(path).await;
+    panic!("{path} never answered {status}: {} {}", r.status, text(&r));
 }
 
 /// Crit 6 (R2): without proxy timing keys, `check` prints the CRAN proxy's
@@ -839,4 +1003,220 @@ async fn crit6_proxy_refresh_and_sync_are_configured() {
         reg.stop().await;
         up.stop();
     }
+}
+
+/// ADR-003: the Starlark manifest declares the native cran type's routes
+/// and aggregates one for one (the Host API lacks nothing it uses).
+#[test]
+fn the_starlark_manifest_takes_the_cran_layout() {
+    use registry_repo::types::{Method, RepoType, RouteKind};
+    let t = registry_eco_r::CranType::new();
+    let routes: Vec<Value> = t
+        .routes()
+        .iter()
+        .map(|r| {
+            let method = match r.method {
+                Method::Get => "GET",
+                Method::Put => "PUT",
+                Method::Post => "POST",
+            };
+            match &r.kind {
+                RouteKind::IndexDoc { key } => {
+                    json!({ "method": method, "pattern": r.pattern, "kind": "index_doc", "key": key })
+                }
+                RouteKind::BlobAt { filename } => {
+                    json!({ "method": method, "pattern": r.pattern, "kind": "blob", "filename": filename })
+                }
+                RouteKind::UploadAt { filename } => {
+                    json!({ "method": method, "pattern": r.pattern, "kind": "upload", "filename": filename })
+                }
+                other => panic!("cran has no {other:?} route"),
+            }
+        })
+        .collect();
+    let aggregates: Vec<Value> = t
+        .manifest()
+        .aggregates
+        .iter()
+        .map(|a| {
+            json!({ "key": a.key, "gzip_key": a.gzip_key, "media_type": a.media_type,
+                    "separator": a.separator })
+        })
+        .collect();
+    let declared = json!({
+        "name": "cranlike", "api": 1, "media_types": [SRC, BIN_MT], "purl_type": "cran",
+        "routes": routes, "aggregates": aggregates,
+    });
+    let got = registry_ext::manifest::parse(declared.as_object().unwrap())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.routes, t.routes());
+    assert_eq!(got.manifest.aggregates, t.manifest().aggregates);
+}
+
+/// R2: a CRAN proxy reads its upstream's whole index once per metadata
+/// refresh, never once per package; a version the index stops listing
+/// moves to `Archive/` and still downloads; an `Archive/` listing the
+/// upstream loses takes no known version away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cran_proxy_keeps_its_archive_and_reads_its_index_once() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let praise = up.add_package("praise", "1.0.0", "");
+        let glue16 = up.add_package("glue", "1.6.0", "");
+        up.add_package("glue", "1.7.0", "");
+        up.add_package("R6", "2.5.1", "");
+        let (reg, clock) = start_r_at_day(b).await;
+        let cp = proxy(&reg, "cran-proxy", &up.url, json!({})).await;
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise")
+        })
+        .await;
+        wait_synced(&reg, &cp).await;
+        reg.settle().await;
+
+        // Per-package reads take the synced index: no index read each.
+        let hits = up.index_hits();
+        for pkg in ["glue", "praise", "R6"] {
+            let r = reg
+                .get(&format!("/default/cran-proxy/src/contrib/Archive/{pkg}/"))
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{pkg}: {}", text(&r));
+        }
+        let listing = reg
+            .get("/default/cran-proxy/src/contrib/Archive/glue/")
+            .await;
+        assert!(
+            text(&listing).contains("glue_1.6.0.tar.gz"),
+            "{}",
+            text(&listing)
+        );
+        assert_eq!(up.index_hits(), hits, "the index is read per refresh only");
+
+        // A package the last sync did not list: a minute later, asking for
+        // it syncs the index once.
+        let fresh = up.add_package("fresh", "0.1", "");
+        clock.set(midnight() + 22 * HOUR + 2 * 60_000);
+        let r = reg
+            .get("/default/cran-proxy/src/contrib/fresh_0.1.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        assert_eq!(r.body, fresh);
+        assert_eq!(up.index_hits(), hits + 1, "one sync for the unlisted name");
+
+        // The upstream loses its Archive/ listings: nothing known goes.
+        up.set_archive_down(true);
+        clock.set(midnight() + 22 * HOUR + 2 * HOUR);
+        let listing = reg
+            .get("/default/cran-proxy/src/contrib/Archive/glue/")
+            .await;
+        assert!(
+            text(&listing).contains("glue_1.6.0.tar.gz"),
+            "{}",
+            text(&listing)
+        );
+        let r = reg
+            .get("/default/cran-proxy/src/contrib/Archive/glue/glue_1.6.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        assert_eq!(r.body, glue16);
+        up.set_archive_down(false);
+
+        // A new version upstream: the old one moves to Archive/ and still
+        // downloads (never fetched before).
+        up.add_package("praise", "1.1.0", "");
+        clock.set(midnight() + 22 * HOUR + 4 * HOUR);
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise\nVersion: 1.1.0")
+        })
+        .await;
+        let r = reg
+            .get("/default/cran-proxy/src/contrib/Archive/praise/praise_1.0.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        assert_eq!(r.body, praise);
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// R2: a proxy's first root read waits for its index sync up to the hold,
+/// then answers `503 proxy.first_fetch_pending`; one whose upstream never
+/// answered says so rather than listing nothing; once synced, an outage
+/// serves what is known; and a virtual's root read alone keeps its proxy
+/// member's index current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_root_read_syncs_within_the_hold() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("praise", "1.0.0", "");
+        up.set_index_delay(3_000);
+        let (reg, clock) = start_r_at_day(b).await;
+        proxy(
+            &reg,
+            "slow",
+            &up.url,
+            json!({ "first_fetch": { "hold": "1s" } }),
+        )
+        .await;
+        let r = reg.get("/default/slow/src/contrib/PACKAGES").await;
+        refused(
+            &r,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "proxy.first_fetch_pending",
+        );
+        reg.wait_text("/default/slow/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise")
+        })
+        .await;
+        up.set_index_delay(0);
+
+        // An upstream that never answered: its error, not an empty index.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        proxy(&reg, "dead", &dead, json!({})).await;
+        let r = reg.get("/default/dead/src/contrib/PACKAGES").await;
+        refused(&r, StatusCode::BAD_GATEWAY, "proxy.upstream_unreachable");
+
+        // A virtual over a daily-synced proxy: its root read alone syncs
+        // the member once the member's metadata is older than its refresh.
+        let cp = proxy(&reg, "cran-proxy", &up.url, json!({})).await;
+        let v = create(&reg, "r", "virtual", json!({ "members": ["cran-proxy"] })).await;
+        assert_eq!(v.status, StatusCode::CREATED, "{}", v.json());
+        reg.wait_text("/default/r/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise")
+        })
+        .await;
+        wait_synced(&reg, &cp).await;
+        up.add_package("newpkg", "0.1", "");
+        clock.set(midnight() + 22 * HOUR + 2 * HOUR);
+        reg.wait_text("/default/r/src/contrib/PACKAGES", |t| {
+            t.contains("Package: newpkg")
+        })
+        .await;
+
+        // Synced once, then the upstream goes away: what is known serves.
+        let before = reg.get("/default/cran-proxy/src/contrib/PACKAGES").await;
+        assert!(text(&before).contains("newpkg"), "{}", text(&before));
+        up.stop();
+        clock.set(midnight() + 22 * HOUR + 4 * HOUR);
+        let after = reg.get("/default/cran-proxy/src/contrib/PACKAGES").await;
+        assert_eq!(after.status, StatusCode::OK, "{}", text(&after));
+        assert_eq!(text(&after), text(&before));
+        reg.stop().await;
+    }
+}
+
+/// Waits until the proxy's queued index syncs are done.
+async fn wait_synced(reg: &Reg, created: &Value) {
+    let id = created["id"].as_str().expect("repository id").to_owned();
+    reg.wait_jobs("proxy.sync", |jobs| {
+        let mine: Vec<&Value> = jobs
+            .iter()
+            .filter(|j| j.to_string().contains(&id))
+            .collect();
+        !mine.is_empty() && mine.iter().all(|j| j["state"] == "done")
+    })
+    .await;
 }

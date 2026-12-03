@@ -355,7 +355,13 @@ async fn scenarios(b: Backend, work: &Path, report: &mut Report) {
         ("pak", pak_install("secretpkg", "secretpkg")),
     ] {
         let out = r_run(work, &format!("{b:?}-anon-{client}"), &private, &body).await;
-        let ok = !out.0 && !out.1.contains("VERSION=");
+        // Refused at the private index, not for any other reason: pak names
+        // the 401; R's own reader says it could not open that index.
+        let at_index = out.1.contains("401")
+            || out
+                .1
+                .contains(&format!("cannot open URL '{private}/src/contrib/PACKAGES'"));
+        let ok = !out.0 && !out.1.contains("VERSION=") && at_index;
         report.record(b, client, "auth_uniform_401", ok, &out.1, json!({}));
         assert!(ok, "{client} without a credential: {}", out.1);
     }
@@ -518,7 +524,10 @@ async fn hold_scenarios(b: Backend, work: &Path, report: &mut Report) {
         &pak_install("slowpak", "slowpak"),
     )
     .await;
-    let ok = installed(&out, "1.0.0");
+    // The scan takes 3 s from its lease and the hold is 1 s: an install
+    // that took 3 s or more was answered 503 first, and retried.
+    let elapsed = started.elapsed();
+    let ok = installed(&out, "1.0.0") && elapsed >= std::time::Duration::from_secs(3);
     report.record(
         b,
         "pak",
@@ -528,7 +537,7 @@ async fn hold_scenarios(b: Backend, work: &Path, report: &mut Report) {
         json!({ "hold_s": 1, "scan_s": 3, "client_timeout_s": R_TIMEOUT_S, "client_retries_503": true,
                 "elapsed_ms": started.elapsed().as_millis() as u64 }),
     );
-    assert!(ok, "pak hold: {}", out.1);
+    assert!(ok, "pak hold ({elapsed:?}): {}", out.1);
     let started = Instant::now();
     let out = r_run(
         work,
