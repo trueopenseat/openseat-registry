@@ -299,6 +299,12 @@ impl<S: Store + Send + Sync> Jobs<S> {
     /// Runs `handler` on `job`, renewing the lease every third of its TTL
     /// so a long run is not reaped and run twice. `None` when the lease was
     /// lost anyway: the run is dropped, so its effects stop.
+    ///
+    /// The run is polled while a heartbeat waits: a run holding the store's
+    /// writer (SQLite has one connection) inside a transaction must reach
+    /// its commit for the heartbeat's write to get the connection, so
+    /// pausing the run for the heartbeat would deadlock the two until the
+    /// pool's acquire timeout, with every other writer stuck behind them.
     async fn handle_with_heartbeat(
         &self,
         handler: &dyn InternalHandler,
@@ -306,21 +312,21 @@ impl<S: Store + Send + Sync> Jobs<S> {
     ) -> Option<Result<Outbox>> {
         let every = (self.cfg.lease_ttl / 3).max(Duration::from_millis(1));
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        let run = handler.handle(job);
-        tokio::pin!(run);
-        loop {
-            tokio::select! {
-                out = &mut run => return Some(out),
-                _ = beat.tick() => {
-                    match self.heartbeat(job.id, job.fencing).await {
-                        Ok(_) => {}
-                        Err(e) if e.code == RegistryCode::JobsLeaseLost => return None,
-                        Err(e) => {
-                            tracing::warn!(job = %job.id, error = %e, "heartbeat failed; retrying");
-                        }
+        let beats = async {
+            loop {
+                beat.tick().await;
+                match self.heartbeat(job.id, job.fencing).await {
+                    Ok(_) => {}
+                    Err(e) if e.code == RegistryCode::JobsLeaseLost => return,
+                    Err(e) => {
+                        tracing::warn!(job = %job.id, error = %e, "heartbeat failed; retrying");
                     }
                 }
             }
+        };
+        tokio::select! {
+            out = handler.handle(job) => Some(out),
+            () = beats => None,
         }
     }
 }
@@ -456,5 +462,85 @@ mod tests {
         assert_eq!(done.state, JobState::Done);
         assert_eq!(done.attempts, 1, "never reaped and leased again");
         assert_eq!(done.fencing, 1);
+    }
+
+    /// Holds the store's writer in an open transaction across a wait
+    /// longer than the heartbeat interval, then commits.
+    struct InTx(registry_store::SqlStore, Duration);
+
+    impl InternalHandler for InTx {
+        fn handle<'a>(
+            &'a self,
+            _job: &'a Job,
+        ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+            Box::pin(async move {
+                let tx = self.0.writer_pool().begin().await.unwrap();
+                tokio::time::sleep(self.1).await;
+                tx.commit().await.unwrap();
+                Ok(Outbox::new())
+            })
+        }
+    }
+
+    /// A heartbeat due while the run holds SQLite's one writer connection
+    /// waits for the run's commit instead of pausing the run: the two never
+    /// deadlock until the pool's acquire timeout (the proxy.fetch stall of
+    /// story 3.3's CI).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_never_stalls_a_run_holding_the_writer() {
+        use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
+        use registry_types::JobState;
+        use registry_types::time::SystemClock;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqlStore::open(
+            &StoreTarget::Sqlite {
+                path: dir.path().join("registry.db"),
+                readers: 2,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let cfg = JobConfig {
+            lease_ttl: Duration::from_millis(600),
+            poll_interval: Duration::from_millis(20),
+            ..JobConfig::default()
+        };
+        let jobs = Jobs::new(store.clone(), cfg, Arc::new(SystemClock), Metrics::global());
+        let repo = registry_types::id::RepoId::new();
+        let mut ob = Outbox::new();
+        ob.job(render_job(repo, None));
+        store
+            .write_outbox(ob, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let worker = {
+            let jobs = jobs.clone();
+            let handler = Arc::new(InTx(store.clone(), Duration::from_millis(350)));
+            tokio::spawn(async move {
+                jobs.run_internal("index.render", "render-0", handler, stop_rx)
+                    .await;
+            })
+        };
+        let key = render_job(repo, None).idempotency_key;
+        let started = tokio::time::Instant::now();
+        let done = loop {
+            let j = store
+                .job_by_key("index.render", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            if j.state == JobState::Done || started.elapsed() > Duration::from_secs(10) {
+                break j;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let took = started.elapsed();
+        let _ = stop_tx.send(true);
+        worker.await.unwrap();
+        assert_eq!(done.state, JobState::Done);
+        assert_eq!(done.attempts, 1);
+        assert!(took < Duration::from_secs(5), "stalled for {took:?}");
     }
 }

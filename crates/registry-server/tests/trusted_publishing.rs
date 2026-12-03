@@ -1808,6 +1808,36 @@ async fn clearing_a_held_upload_is_gated_and_releases_it() {
         // The scanner is back: the quarantines stay until an admin clears
         // them, and the repository's config can change again.
         let reg = reg.restart(&text).await;
+        // While the required verdict is missing a clear is refused (AD-65,
+        // story 3.3: `POST …/rescan` is the way out); the scanner then
+        // answers. A held upload stays quarantined until the clear.
+        let r = reg.transition(&first, "clear").await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["code"], "policy.exemption_required");
+        assert_eq!(r.json()["detail"]["reason"], "scanner_unavailable");
+        for id in [&first, &second] {
+            let digest = reg.decision(id).await["artifact"]["digest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            reg.state()
+                .lifecycle()
+                .record_verdict(
+                    None,
+                    registry_lifecycle::NewVerdict {
+                        digest: digest.parse().unwrap(),
+                        adapter: "stub".into(),
+                        adapter_version: "1".into(),
+                        db_epoch: "0".into(),
+                        status: "completed".into(),
+                        verdict: "clean".into(),
+                        envelope: json!({ "findings": [] }),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(reg.decision(id).await["state"], "quarantined", "held");
+        }
         // Not enforcing: the admin's clear publishes and releases the hold.
         let seq = reg.last_seq().await;
         let r = reg.transition(&first, "clear").await;

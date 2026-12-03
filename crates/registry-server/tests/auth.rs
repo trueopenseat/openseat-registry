@@ -1029,7 +1029,14 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         reg.repo("stubs").await;
         let (worker, worker_id) = token(
             &reg,
-            json!({ "kind": "worker", "name": "scanner-1", "grants": grants(&[("jobs:lease", "pool/scanners")]) }),
+            json!({ "kind": "worker", "name": "scanner-1", "grants": grants(&[("jobs:lease", "pool/scanners"), ("jobs:lease", "scanner/stub")]) }),
+        )
+        .await;
+        // A worker of the same pool answering for another adapter (story
+        // 3.3 review F11).
+        let (other_adapter, _) = token(
+            &reg,
+            json!({ "kind": "worker", "name": "scanner-2", "grants": grants(&[("jobs:lease", "pool/scanners"), ("jobs:lease", "scanner/osv")]) }),
         )
         .await;
         let (builder, _) = token(
@@ -1119,6 +1126,38 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         let still = reg.jobs("scan").await;
         assert_eq!(still[0]["state"], scan[0]["state"], "the job is untouched");
         assert_eq!(still[0]["attempts"], scan[0]["attempts"]);
+
+        // A worker of the job's pool not granted its adapter may not
+        // record its verdict, whatever its lease (story 3.3 review F11).
+        let r = call(
+            &reg,
+            Method::POST,
+            &format!("/api/v1/jobs/{job}/result"),
+            Auth::Bearer(&other_adapter),
+            Some(json!({
+                "fencing": 1,
+                "idempotency_key": scan[0]["idempotency_key"],
+                "outcome": "done",
+                "result": {
+                    "schema": "openseat.scan-result/v1",
+                    "job_id": job,
+                    "subject": { "digest": scan[0]["payload"]["digest"] },
+                    "scanner": { "name": "stub", "version": "1", "db_version": "0" },
+                    "status": "completed",
+                    "verdict": "clean",
+                    "findings": [],
+                },
+            })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.forbidden");
+        assert_eq!(r.json()["detail"]["resource"], "scanner/stub");
+        assert_eq!(
+            reg.decision(&id).await["state"],
+            "scanning",
+            "no verdict was recorded"
+        );
 
         // The stub adapter, as an external worker with the worker token.
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
@@ -1244,6 +1283,7 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
         reg.wait_state(&decision, "published").await;
         let pubd = upload(&reg, "acme", "pub", "demo", "1.0", Auth::Bearer(&reg.token)).await;
         let pub_decision = pubd.json()["decision_id"].as_str().unwrap().to_owned();
+        let pub_digest = pubd.json()["digest"].as_str().unwrap().to_owned();
         reg.wait_state(&pub_decision, "published").await;
         wait_ok(&reg, "/acme/pub/simple/demo/").await;
         let job = reg.jobs("scan").await[0]["id"].as_str().unwrap().to_owned();
@@ -1563,6 +1603,68 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
                 Private,
                 json!(null),
             ),
+            // E03 story 3.3.
+            (M::GET, "/api/v1/scanners".into(), Rights, json!(null)),
+            (
+                M::PUT,
+                "/api/v1/scanners/stub/state".into(),
+                Rights,
+                json!({ "version": "1", "db_epoch": "sweep" }),
+            ),
+            (
+                M::POST,
+                format!("/api/v1/decisions/{pub_decision}/rescan"),
+                Rights,
+                json!({}),
+            ),
+            (
+                M::GET,
+                "/api/v1/orgs/acme/repos/internal/exemptions".into(),
+                Private,
+                json!(null),
+            ),
+            (
+                M::POST,
+                "/api/v1/orgs/acme/repos/internal/exemptions".into(),
+                Private,
+                json!({ "digest": pub_digest, "finding": "X", "reason": "sweep", "expires_in": "1d" }),
+            ),
+            (
+                M::DELETE,
+                format!("/api/v1/orgs/acme/repos/internal/exemptions/{seed}"),
+                Private,
+                json!(null),
+            ),
+            (
+                M::GET,
+                "/api/v1/orgs/acme/repos/pub/exemptions".into(),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                format!("/api/v1/digests/{pub_digest}"),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                format!("/api/v1/digests/{pub_digest}/evidence"),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                "/api/v1/gate-audit?from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z".into(),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                "/api/v1/stats/quarantine".into(),
+                Rights,
+                json!(null),
+            ),
         ];
         let mut table = Vec::new();
         for (method, path, want, body) in &routes {
@@ -1600,7 +1702,10 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
                         [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&none),
                         "{method} {path}: no grant {none}"
                     );
-                    let worker_route = path.starts_with("/api/v1/jobs/") && *method == M::POST;
+                    // A worker leases its pool's jobs and announces its
+                    // adapter's epoch (AD-56, AD-62).
+                    let worker_route = (path.starts_with("/api/v1/jobs/") && *method == M::POST)
+                        || (path.starts_with("/api/v1/scanners/") && *method == M::PUT);
                     if eco {
                         assert_eq!(work, StatusCode::UNAUTHORIZED, "{method} {path}: worker");
                     } else if !worker_route {

@@ -59,6 +59,7 @@ pub fn router() -> Router<State> {
         .merge(super::federation::router())
         .merge(super::audit::router())
         .merge(super::policy::router())
+        .merge(super::trust::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -316,7 +317,7 @@ pub(super) async fn find_repo(
 /// package actions). An anonymous caller gets `401` before any lookup;
 /// an unknown id is the same `401` as a decision the caller may not see,
 /// unless the caller reads the whole installation (INV-7: no oracle).
-async fn find_decision(
+pub(super) async fn find_decision(
     state: &State,
     c: &Caller,
     id: &str,
@@ -1155,6 +1156,7 @@ async fn transition(
     let p = c.principal;
     let d = match req.transition {
         AdminTransition::Approve | AdminTransition::ReviewReject => {
+            let revoked = revoked_approvers(&state, &found).await?;
             state
                 .lifecycle()
                 .review(
@@ -1163,6 +1165,7 @@ async fn transition(
                     matches!(req.transition, AdminTransition::Approve),
                     req.revision,
                     req.note.as_deref(),
+                    &revoked,
                 )
                 .await?
         }
@@ -1183,6 +1186,59 @@ async fn transition(
         StatusCode::OK,
         decision_json(&state, &d, true).await?,
     ))
+}
+
+/// The earlier approvers of `d` whose approvals no longer count: a user
+/// disabled, deleted, or no longer holding `approve` on the package (story
+/// 3.2 review F19; re-checked when the review completes, story 3.3). The
+/// bootstrap admin keeps its rights.
+async fn revoked_approvers(state: &State, d: &Decision) -> Result<Vec<String>, Error> {
+    use registry_store::{IdentityRepo, PolicyRepo};
+    let approvals = state.store.approvals(d.id).await?;
+    if approvals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let r = state
+        .store
+        .repository(d.repo_id)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    let o = state
+        .store
+        .org(r.org_id)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    let target = Target::Package {
+        org: &o.name,
+        repo: &r.name,
+        public: r.visibility == Visibility::Public,
+        package: &d.package,
+    };
+    let mut out = Vec::new();
+    for a in approvals {
+        if a.action != "approve" || a.principal_kind != "user" || out.contains(&a.person_key) {
+            continue;
+        }
+        let still = match a.principal_id.parse::<registry_types::id::RowId>() {
+            Ok(uid) => match state.store.user(uid).await? {
+                Some(u) if u.state == "active" => {
+                    let bindings = state.store.role_bindings(uid).await?;
+                    let now = Caller::session(
+                        registry_types::Principal::user(&a.principal_id, None),
+                        registry_auth::authn::owner_rights(&bindings),
+                        String::new(),
+                    );
+                    now.can(Action::Approve, &target)
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !still {
+            out.push(a.person_key);
+        }
+    }
+    Ok(out)
 }
 
 /// An event as a caller sees it: one who may not read `[decide]`

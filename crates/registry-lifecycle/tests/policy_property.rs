@@ -306,7 +306,11 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
                     let who = r.pick(&people).clone();
                     let approve = r.below(4) != 0;
                     log.push(format!("review {approve} by {:?} in {}", who.id, cur.state));
-                    match w.lc.review(&who, id, approve, cur.revision, None).await {
+                    match w
+                        .lc
+                        .review(&who, id, approve, cur.revision, None, &[])
+                        .await
+                    {
                         Ok(_) => assert_eq!(cur.state, DecisionState::AwaitingReview),
                         Err(e) => assert!(
                             [
@@ -586,12 +590,12 @@ async fn a_verdict_during_review_invalidates_an_approval_read_before_it() {
     );
     let u1 = Principal::user("u1", None);
     let e =
-        w.lc.review(&u1, d.id, true, read.revision, None)
+        w.lc.review(&u1, d.id, true, read.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::ConflictRevision);
     let e =
-        w.lc.review(&u1, d.id, true, after.revision, None)
+        w.lc.review(&u1, d.id, true, after.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::PolicyApprovalBlocked);
@@ -626,13 +630,13 @@ async fn approvals_are_by_other_people_once_each() {
     assert_eq!(cur.state, DecisionState::AwaitingReview);
     // R6: the uploader cannot approve its own upload.
     let e =
-        w.lc.review(&u1, d.id, true, cur.revision, None)
+        w.lc.review(&u1, d.id, true, cur.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::AuthForbidden);
     // G8: a worker (no person) cannot approve.
     let e =
-        w.lc.review(&Principal::worker("a"), d.id, true, cur.revision, None)
+        w.lc.review(&Principal::worker("a"), d.id, true, cur.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::AuthForbidden);
@@ -647,12 +651,13 @@ async fn approvals_are_by_other_people_once_each() {
             true,
             cur.revision,
             None,
+            &[],
         )
         .await
         .unwrap();
     assert_eq!(after_admin.state, DecisionState::AwaitingReview);
     let after_u2 =
-        w.lc.review(&u2, d.id, true, after_admin.revision, None)
+        w.lc.review(&u2, d.id, true, after_admin.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(
@@ -662,7 +667,7 @@ async fn approvals_are_by_other_people_once_each() {
     );
     // R24: a repeat approval writes nothing.
     let again =
-        w.lc.review(&u2, d.id, true, after_u2.revision, None)
+        w.lc.review(&u2, d.id, true, after_u2.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(again.revision, after_u2.revision);
@@ -681,7 +686,7 @@ async fn approvals_are_by_other_people_once_each() {
     )
     .await;
     let e =
-        w.lc.review(&u3, d.id, true, again.revision, None)
+        w.lc.review(&u3, d.id, true, again.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
@@ -693,7 +698,7 @@ async fn approvals_are_by_other_people_once_each() {
     w.clock.set(w.clock.now() + 4 * HOUR);
     let seq = w.lc.store().last_seq().await.unwrap();
     let mid =
-        w.lc.review(&u2, d.id, true, again.revision, None)
+        w.lc.review(&u2, d.id, true, again.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(
@@ -702,7 +707,7 @@ async fn approvals_are_by_other_people_once_each() {
         "u2's earlier approval is stale"
     );
     let done =
-        w.lc.review(&u3, d.id, true, mid.revision, None)
+        w.lc.review(&u3, d.id, true, mid.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(done.state, DecisionState::Published);
@@ -952,7 +957,7 @@ async fn approvals_count_only_on_their_basis() {
         .unwrap();
     let r = state_of(&w, d.id).await;
     let r =
-        w.lc.review(&u1, d.id, true, r.revision, None)
+        w.lc.review(&u1, d.id, true, r.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(r.state, DecisionState::AwaitingReview);
@@ -962,7 +967,7 @@ async fn approvals_count_only_on_their_basis() {
         .unwrap();
     let r = state_of(&w, d.id).await;
     let r =
-        w.lc.review(&u2, d.id, true, r.revision, None)
+        w.lc.review(&u2, d.id, true, r.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(
@@ -971,7 +976,7 @@ async fn approvals_count_only_on_their_basis() {
         "u1 approved other verdicts"
     );
     let r =
-        w.lc.review(&u1, d.id, true, r.revision, None)
+        w.lc.review(&u1, d.id, true, r.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(r.state, DecisionState::Published);
@@ -1434,7 +1439,7 @@ async fn an_approval_during_a_machine_fault_is_busy_not_blocked() {
         ),
     ] {
         let e = lc
-            .review(&u1, d.id, true, held.revision, None)
+            .review(&u1, d.id, true, held.revision, None, &[])
             .await
             .unwrap_err();
         assert_eq!(e.code, want, "{e:?}");
@@ -1450,4 +1455,84 @@ async fn an_approval_during_a_machine_fault_is_busy_not_blocked() {
             DecisionState::AwaitingReview
         );
     }
+}
+
+/// A `decide()` runner that allows every file and keeps each `ctx` it
+/// was given.
+#[derive(Default)]
+struct Records(std::sync::Mutex<Vec<serde_json::Value>>);
+
+impl registry_lifecycle::policy::DecideRunner for Records {
+    fn check<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> registry_lifecycle::policy::BoxFuture<
+        'a,
+        Result<i64, registry_lifecycle::policy::CheckError>,
+    > {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        _: &'a registry_lifecycle::policy::DecideScript,
+        ctx: serde_json::Value,
+    ) -> registry_lifecycle::policy::BoxFuture<
+        'a,
+        Result<registry_lifecycle::policy::ScriptAnswer, registry_lifecycle::policy::ScriptFault>,
+    > {
+        self.0.lock().unwrap().push(ctx);
+        Box::pin(async { Ok(registry_lifecycle::policy::ScriptAnswer::Allow) })
+    }
+}
+
+/// Stories 3.3 and 4.4 together: once an exemption takes a denied
+/// finding out of the declarative steps, the `decide()` script runs and
+/// its `ctx.exemptions` shows that exemption (policy-api-v1 `ctx`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decide_script_sees_the_active_exemptions() {
+    let w = world().await;
+    let repo = second_repo(&w, "exempt-ctx").await;
+    let admin = Principal::bootstrap_admin();
+    let seen = Arc::new(Records::default());
+    let lc = w.lc.clone().decide_runner(seen.clone());
+    let (d, a) = stage_as(&w, &repo, &admin, "pkg").await;
+    lc.record_verdict(None, verdict_of(a.digest, "findings", vuln_v1(), "1"))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&w, d.id).await.state, DecisionState::Published);
+    put_set(
+        &w,
+        &repo,
+        "api = 1\n[deny]\nfindings = [\"V-1\"]\n[decide]\nscript = \"policy(api = 1)\"\n",
+    )
+    .await;
+    lc.reevaluate_repo(repo.id).await.unwrap();
+    assert_eq!(
+        state_of(&w, d.id).await.reason.as_deref(),
+        Some("policy.denied_finding")
+    );
+    assert!(
+        seen.0.lock().unwrap().is_empty(),
+        "a denial stands without the script"
+    );
+    lc.grant_exemption(
+        &admin,
+        &repo,
+        registry_lifecycle::NewExemption {
+            digest: a.digest,
+            finding: "V-1".into(),
+            adapter: None,
+            reason: "not reachable".into(),
+            expires_in: 86_400_000,
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = seen.0.lock().unwrap().last().cloned().expect("decide ran");
+    assert_eq!(
+        ctx["exemptions"],
+        json!([{ "id": "V-1", "adapter": "a", "kind": "vuln" }]),
+        "{ctx}"
+    );
 }

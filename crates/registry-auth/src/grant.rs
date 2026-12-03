@@ -76,6 +76,10 @@ pub enum Resource {
     Package(String, String, String),
     /// `pool/<name>`: a worker pool.
     Pool(String),
+    /// `scanner/<name>`: the adapter a worker answers for: it may
+    /// announce that adapter's data epoch and post its scan results
+    /// (story 3.3 review F11).
+    Scanner(String),
 }
 
 impl Resource {
@@ -83,6 +87,11 @@ impl Resource {
     pub fn parse(text: &str) -> Option<Self> {
         if text == "*" {
             return Some(Resource::Installation);
+        }
+        if let Some(name) = text.strip_prefix("scanner/") {
+            return name::check(name)
+                .is_ok()
+                .then(|| Resource::Scanner(name.to_owned()));
         }
         if let Some(pool) = text.strip_prefix("pool/") {
             return name::check(pool)
@@ -109,8 +118,8 @@ impl Resource {
     pub fn includes(&self, other: &Resource) -> bool {
         use Resource::*;
         match (self, other) {
-            (Pool(a), Pool(b)) => a == b,
-            (Pool(_), _) | (_, Pool(_)) => false,
+            (Pool(a), Pool(b)) | (Scanner(a), Scanner(b)) => a == b,
+            (Pool(_) | Scanner(_), _) | (_, Pool(_) | Scanner(_)) => false,
             (Installation, _) => true,
             (Org(o), Org(p)) => o == p,
             (Org(o), Repo(p, _) | Package(p, _, _)) => o == p,
@@ -129,6 +138,7 @@ impl fmt::Display for Resource {
             Resource::Repo(o, r) => write!(f, "{o}/{r}"),
             Resource::Package(o, r, g) => write!(f, "{o}/{r}/{g}"),
             Resource::Pool(p) => write!(f, "pool/{p}"),
+            Resource::Scanner(s) => write!(f, "scanner/{s}"),
         }
     }
 }
@@ -204,8 +214,8 @@ impl Grant {
 
     /// Parses and checks one grant (AD-48): a known action and resource,
     /// `read` only on `*`, `<org>/*` or `<org>/<repo>` (a package-level
-    /// read would leak index names), `jobs:lease` only on a pool and
-    /// nothing else on one. `field` names the grant in the error.
+    /// read would leak index names), `jobs:lease` only on a pool or a
+    /// scanner and nothing else on either. `field` names the grant in the error.
     pub fn parse(action: &str, resource: &str, field: &str) -> Result<Grant, Error> {
         let a = Action::parse(action)
             .ok_or_else(|| invalid_grant(&format!("{field}.action"), "not an action"))?;
@@ -216,17 +226,17 @@ impl Grant {
             )
         })?;
         match (&a, &r) {
-            (Action::JobsLease, Resource::Pool(_)) => {}
+            (Action::JobsLease, Resource::Pool(_) | Resource::Scanner(_)) => {}
             (Action::JobsLease, _) => {
                 return Err(invalid_grant(
                     &format!("{field}.resource"),
-                    "jobs:lease is granted on pool/<name> only",
+                    "jobs:lease is granted on pool/<name> or scanner/<name> only",
                 ));
             }
-            (_, Resource::Pool(_)) => {
+            (_, Resource::Pool(_) | Resource::Scanner(_)) => {
                 return Err(invalid_grant(
                     &format!("{field}.action"),
-                    "a pool takes jobs:lease only",
+                    "a pool or a scanner takes jobs:lease only",
                 ));
             }
             (Action::Read, Resource::Package(..)) => {
@@ -320,7 +330,20 @@ mod tests {
         assert!(Grant::parse("read", "acme/internal", "g").is_ok());
         assert!(Grant::parse("stage", "acme/internal/acme*", "g").is_ok());
         assert!(Grant::parse("jobs:lease", "pool/scanners", "g").is_ok());
+        // Story 3.3 review F11: the adapter a worker answers for.
+        let s = Grant::parse("jobs:lease", "scanner/osv", "g").unwrap();
+        assert_eq!(s.resource.to_string(), "scanner/osv");
+        assert!(s.includes(&s));
+        assert!(!s.includes(&Grant::parse("jobs:lease", "scanner/stub", "g").unwrap()));
+        assert!(
+            !Grant::parse("jobs:lease", "pool/osv", "g")
+                .unwrap()
+                .includes(&s)
+        );
         for (a, r) in [
+            ("admin", "scanner/osv"),
+            ("jobs:lease", "scanner/"),
+            ("jobs:lease", "scanner/Big"),
             ("read", "acme/internal/acme*"),
             ("jobs:lease", "acme/internal"),
             ("jobs:lease", "*"),

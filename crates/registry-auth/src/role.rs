@@ -62,7 +62,7 @@ impl Role {
             Resource::Org(_) => 1,
             Resource::Repo(..) => 2,
             Resource::Package(..) => 3,
-            Resource::Pool(_) => 4,
+            Resource::Pool(_) | Resource::Scanner(_) => 4,
         };
         let allowed: &[u8] = match self {
             Role::Admin => &[0, 1],
