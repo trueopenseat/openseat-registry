@@ -517,7 +517,8 @@ mod tests {
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(w.run(rx));
         for _ in 0..400 {
-            if let Some(r) = c.results.lock().unwrap().first().cloned() {
+            let first = c.results.lock().unwrap().first().cloned();
+            if let Some(r) = first {
                 let _ = tx.send(true);
                 let _ = task.await;
                 return r;

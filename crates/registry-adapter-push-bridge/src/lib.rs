@@ -552,7 +552,7 @@ impl Bridge {
                 .call("POST", "/scan".into(), None, Some(request.clone()))
                 .await?;
             match a.status {
-                200 | 201 | 202 => {
+                200..=202 => {
                     let v: Value = serde_json::from_slice(&a.body).unwrap_or(Value::Null);
                     match v["id"].as_str().filter(|s| !s.is_empty()) {
                         Some(id) => break id.to_owned(),
