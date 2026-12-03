@@ -1,0 +1,14 @@
+{
+  "ok": {
+    "extra": {
+      "complete_listing": true,
+      "data_files": 2,
+      "description": "",
+      "meta_sha256": "cd3a90d60d7778173470ae57d769cf0c7dd809c0b6e0a0eee324900826e3b672"
+    },
+    "licence": "CC-BY-4.0",
+    "name": "weather",
+    "purl": "pkg:generic/weather@1.2.0",
+    "version": "1.2.0"
+  }
+}

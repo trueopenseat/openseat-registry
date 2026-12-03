@@ -1,0 +1,148 @@
+{
+  "about": "Host API and Policy API surface at N (story 4.3; host-api-v1 Versioning). Within an api changes are additive only: the surface check (registry-ext tests/api_surface.rs) fails when a name recorded here is removed or renamed, and when a new one is not recorded yet. Edit this file by hand, only to add.",
+  "host": {
+    "api": 1,
+    "constants": [],
+    "facts": [
+      "declared_permissions",
+      "dependencies",
+      "entry_points",
+      "extra",
+      "licence",
+      "name",
+      "publisher",
+      "purl",
+      "version"
+    ],
+    "functions": {
+      "archive.entries": [
+        "limit",
+        "until",
+        "inflate"
+      ],
+      "archive.format": [],
+      "archive.git_tree_hash": [
+        "prefix"
+      ],
+      "archive.list": [],
+      "archive.read": [
+        "path",
+        "max",
+        "inflate"
+      ],
+      "archive.sha256": [
+        "path"
+      ],
+      "artifact": [
+        "package",
+        "version",
+        "filename",
+        "media_type",
+        "purl"
+      ],
+      "doc": [
+        "key",
+        "media_type",
+        "json",
+        "text",
+        "variant"
+      ],
+      "fail": [
+        "code",
+        "message"
+      ],
+      "name.normalise": [
+        "raw"
+      ],
+      "parse.dcf": [
+        "text"
+      ],
+      "parse.json": [
+        "text"
+      ],
+      "parse.toml": [
+        "text"
+      ],
+      "parse.yaml_frontmatter": [
+        "text"
+      ],
+      "pep440.compare": [
+        "a",
+        "b"
+      ],
+      "pep440.normalise": [
+        "v"
+      ],
+      "repo_type": [
+        "**kw"
+      ],
+      "semver.compare": [
+        "a",
+        "b"
+      ],
+      "semver.parse": [
+        "v"
+      ],
+      "sha256": [
+        "text"
+      ]
+    },
+    "manifest": [
+      "api",
+      "media_types",
+      "name",
+      "names",
+      "purl_type",
+      "routes"
+    ],
+    "names": [
+      "code",
+      "extra",
+      "lowercase",
+      "max_len"
+    ],
+    "route_keys": [
+      "key",
+      "kind",
+      "method",
+      "name",
+      "pattern"
+    ],
+    "route_kinds": [
+      "blob",
+      "index_doc",
+      "json_api",
+      "upload"
+    ],
+    "route_methods": [
+      "GET",
+      "POST",
+      "PUT"
+    ],
+    "script_functions": [
+      "facts",
+      "render_package",
+      "render_root",
+      "validate"
+    ]
+  },
+  "policy": {
+    "api": 1,
+    "constants": [
+      "allow",
+      "deny",
+      "needs_review"
+    ],
+    "functions": {
+      "policy": [
+        "**kw"
+      ]
+    },
+    "manifest": [
+      "api"
+    ],
+    "script_functions": [
+      "decide"
+    ]
+  }
+}

@@ -8,6 +8,11 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# The test-only api pair (N = 2, N−1 = 1) the kit's version tests run
+# (story 4.3). Never on in a release build.
+test-fixtures = []
+
 [dependencies]
 openseat-starlark-host.workspace = true
 registry-repo.workspace = true
@@ -23,6 +28,7 @@ semver.workspace = true
 openseat-telemetry.workspace = true
 
 [dev-dependencies]
+registry-ext = { workspace = true, features = ["test-fixtures"] }
 registry-testkit.workspace = true
 tempfile.workspace = true
 

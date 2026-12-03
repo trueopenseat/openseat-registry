@@ -2,7 +2,7 @@
 //! functions).
 
 use crate::archive::{self, Archive, Charge};
-use crate::manifest::NameRule;
+use crate::manifest::{Apis, NameRule};
 use crate::{text, versions};
 use openseat_starlark_host::{Host, HostFault, Json, Meter};
 use sha2::Digest as _;
@@ -33,15 +33,21 @@ pub struct RegistryHost {
     pub names: Option<NameRule>,
     /// What `repo_type(...)` declared (load only).
     pub declared: Option<serde_json::Map<String, Json>>,
+    /// The api the script declared, and the host's range: a function the
+    /// range removed at that api is refused (load: the newest api).
+    pub api: u64,
+    pub apis: Apis,
 }
 
 impl RegistryHost {
-    pub fn new(phase: Phase) -> Self {
+    pub fn new(phase: Phase, apis: Apis) -> Self {
         Self {
             phase,
             archive: None,
             names: None,
             declared: None,
+            api: apis.n(),
+            apis,
         }
     }
 }
@@ -162,6 +168,12 @@ impl Host for RegistryHost {
         kwargs: serde_json::Map<String, Json>,
         meter: &Meter<'_>,
     ) -> Result<Json, HostFault> {
+        if self.apis.removed_at(name, self.api) {
+            return Err(HostFault::Error(format!(
+                "{name}() is not in api {}; it was removed from the Host API",
+                self.api
+            )));
+        }
         match name {
             "repo_type" => {
                 if self.phase != Phase::Load {

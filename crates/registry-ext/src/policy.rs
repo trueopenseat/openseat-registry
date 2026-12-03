@@ -6,7 +6,7 @@
 //! artifact). It runs under the same facade, sandbox and kind of limits as
 //! a repository type.
 
-use crate::{CALLS, LIMIT_EXCEEDED};
+use crate::{Apis, CALLS, LIMIT_EXCEEDED};
 use openseat_starlark_host::{Failure, Host, HostFault, Json, LimitKind, Limits, Meter, Script};
 use openseat_telemetry::Metrics;
 use registry_types::RegistryCode;
@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 
 pub use openseat_starlark_host::Pool;
 
-const PRELUDE: &str = include_str!("policy_prelude.star");
-const FUNCTIONS: &[&str] = &["decide"];
-
-/// The policy APIs this host runs: N (and N−1 once a v2 exists).
-pub const SUPPORTED_APIS: &[i64] = &[1];
+/// The prelude a policy script sees (Policy API v1's names).
+pub const PRELUDE: &str = include_str!("policy_prelude.star");
+/// The functions a policy script defines.
+pub const FUNCTIONS: &[&str] = &["decide"];
+/// The keyword arguments of `policy(...)`.
+pub const POLICY_KEYS: &[&str] = &["api"];
 
 /// The limits of a policy script (policy-api-v1.md Limits).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +77,9 @@ pub struct PolicyFault {
 /// Why a policy script did not load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicyLoadError {
-    /// It declares a policy api this host does not run.
-    Unsupported { api: i64 },
+    /// It declares a policy api this host does not run; `supported` names
+    /// the ones it runs.
+    Unsupported { api: i64, supported: Vec<u64> },
     /// The script is wrong.
     Invalid(String),
     /// Loading could not finish now (busy, wall clock): not the script's.
@@ -87,9 +89,9 @@ pub enum PolicyLoadError {
 impl std::fmt::Display for PolicyLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PolicyLoadError::Unsupported { api } => write!(
+            PolicyLoadError::Unsupported { api, supported } => write!(
                 f,
-                "the script declares policy api {api}; this host runs {SUPPORTED_APIS:?}"
+                "ext.api_unsupported: the script declares policy api {api}; this host runs api {supported:?}"
             ),
             PolicyLoadError::Invalid(m) => f.write_str(m),
             PolicyLoadError::Fault(p) => f.write_str(&p.message),
@@ -199,6 +201,16 @@ impl PolicyScript {
     /// Loads `text` in `pool`: it must call `policy(api = N)` once with an
     /// api this host runs and define `decide`.
     pub fn load_in(pool: &Pool, text: &str, limits: PolicyLimits) -> Result<Self, PolicyLoadError> {
+        Self::load_at(pool, text, limits, Apis::POLICY)
+    }
+
+    /// As [`PolicyScript::load_in`], on a host running `apis` (N and N−1).
+    pub fn load_at(
+        pool: &Pool,
+        text: &str,
+        limits: PolicyLimits,
+        apis: Apis,
+    ) -> Result<Self, PolicyLoadError> {
         let out = Script::load_in(
             pool,
             "decide.star",
@@ -233,7 +245,7 @@ impl PolicyScript {
         let declared = host.declared.ok_or_else(|| {
             PolicyLoadError::Invalid("the script does not call policy(api = ...)".to_owned())
         })?;
-        if let Some(k) = declared.keys().find(|k| k.as_str() != "api") {
+        if let Some(k) = declared.keys().find(|k| !POLICY_KEYS.contains(&k.as_str())) {
             return Err(PolicyLoadError::Invalid(format!(
                 "policy() has no argument `{k}`"
             )));
@@ -241,8 +253,11 @@ impl PolicyScript {
         let api = declared.get("api").and_then(Json::as_i64).ok_or_else(|| {
             PolicyLoadError::Invalid("policy(api = N) needs an integer api".into())
         })?;
-        if !SUPPORTED_APIS.contains(&api) {
-            return Err(PolicyLoadError::Unsupported { api });
+        if !u64::try_from(api).is_ok_and(|a| apis.runs(a)) {
+            return Err(PolicyLoadError::Unsupported {
+                api,
+                supported: apis.supported(),
+            });
         }
         Ok(Self {
             digest: format!("sha256:{}", script.digest()),

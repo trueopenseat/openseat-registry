@@ -1,0 +1,215 @@
+# Writing a repository type for OpenSeat Registry
+
+This guide is the SDK's documentation. With it and the `openseat-registry`
+binary of a release you can write a repository type in Starlark, prove it
+with the golden-file kit, and load it into a running registry without a new
+release. Nothing else is needed: no Rust toolchain, no checkout of the
+registry's source.
+
+The contract you write against is **Host API v1** (`host-api-v1.md` in the
+project's specification); this guide is the working subset. A `decide()`
+policy script (Policy API v1) is proven the same way; see
+[Policy scripts](#policy-scripts).
+
+## 1. Start a project
+
+```sh
+mkdir my-type && cd my-type
+openseat-registry ext new . --name mytype
+```
+
+`ext new` writes three files into an empty directory:
+
+| File | What it is |
+|---|---|
+| `mytype.star` | A working type: a `.tar.gz` holding `META.toml` with `name` and `version` |
+| `cases.json` | The kit's cases for it |
+| `AUTHORING.md` | This guide |
+
+A project is one directory with one `.star` script, `cases.json` and,
+once generated, `golden/`. Keep it in its own repository.
+
+## 2. Write the script
+
+A script declares the type once, at its top, and defines four pure
+functions. The host owns HTTP, authentication, ranges, ETags, caching and
+error bodies; the script only judges an upload and renders documents.
+
+```python
+repo_type(
+    name = "mytype",          # lowercase, digits, '-'; at most 32
+    api = 1,                  # the Host API version the script is written for
+    media_types = ["application/vnd.example.mytype+gzip"],
+    purl_type = "generic",
+    names = {"lowercase": True, "max_len": 100, "extra": "._-", "code": "mytype.invalid_name"},
+    routes = [
+        {"method": "GET", "pattern": "index/", "kind": "index_doc", "key": "index/"},
+        {"method": "GET", "pattern": "index/{package}/", "kind": "index_doc", "key": "index/{package}/"},
+        {"method": "GET", "pattern": "files/{package}/{version}/{filename}", "kind": "blob"},
+        {"method": "PUT", "pattern": "upload/{package}/{version}/{filename}", "kind": "upload"},
+    ],
+)
+
+def validate(upload):                     # -> artifact(...), or fail(code, message)
+def facts(artifact):                      # -> dict
+def render_package(ctx, package, files):  # -> [doc(...), ...]
+def render_root(ctx, names):              # -> [doc(...), ...]
+```
+
+- `names` is declared, never scripted: package names are normalised on
+  every request. `extra` lists the punctuation allowed besides letters and
+  digits (never first); `code` is your refusal code.
+- Route patterns are relative; `{package}`, `{version}` and `{filename}`
+  are whole path segments. An `index_doc` route serves the document your
+  renders return under its `key`; a render may return only the keys its
+  routes declare (`render_package` the `{package}` ones, `render_root` the
+  others).
+- `validate(upload)` gets `{package, version, filename, size}` (`package`
+  already normalised) and returns
+  `artifact(package, version, filename, media_type, purl)`, or refuses
+  with `fail(code, message)`. Your codes are your own (`mytype.*`);
+  `ext.*` codes are the host's. The purl must start with
+  `pkg:<purl_type>/` and name the upload's package and version.
+- `facts(artifact)` returns a dict with `purl` and optionally `name`,
+  `version`, `licence`, `publisher` (strings), `dependencies` (a list of
+  dicts with a string `name`), `entry_points`, `declared_permissions`
+  (lists of strings) and `extra` (a free dict). Policies read facts.
+- `render_package(ctx, package, files)` gets `ctx{base_path, public_url}`
+  and the package's files `[{version, filename, sha256, size, yanked,
+  facts}]` (`sha256` may be `None` for a proxied file not fetched yet);
+  `render_root(ctx, names)` gets the sorted package names. Both return
+  `doc(key, media_type, json = …)` or `doc(key, media_type, text = …)`.
+  JSON is encoded with sorted keys and no spaces, so output is
+  byte-stable.
+
+### Host functions
+
+| Function | Returns |
+|---|---|
+| `archive.format()` | `"tar.gz"`, `"zip"` or `None` |
+| `archive.read(path, max = None, inflate = None)` | text of the member; `None` if missing, not a file or not UTF-8 (over 1 MiB without `max`) |
+| `archive.entries(limit = None, until = None, inflate = None)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error` |
+| `archive.list()` | every member, or `None` past a bound |
+| `archive.sha256(path)`, `archive.git_tree_hash(prefix = "")` | hex digests; `None` as for `read` |
+| `parse.toml(text)`, `parse.json(text)`, `parse.dcf(text)`, `parse.yaml_frontmatter(text)` | the parsed value; `None` on bad input |
+| `semver.parse(v)`, `semver.compare(a, b)`, `pep440.normalise(v)`, `pep440.compare(a, b)` | parsed versions, -1/0/1; `None` on bad input |
+| `sha256(text)`, `name.normalise(raw)` | hex digest; the normalised name or `None` |
+
+`archive.*` works only in `validate` and `facts`, on the current upload.
+Parsers return `None` rather than failing, so you choose the refusal code.
+
+### Rules that keep a type safe
+
+- A script has no network, clock, randomness, storage, credentials or other
+  packages. Everything it sees is in its arguments.
+- Treat archive content as hostile: never let it size a loop or an
+  allocation. Use `limit`, `until` and `max`.
+- Each call runs under tick, heap, wall-clock, result and read limits
+  (host-api-v1 Limits). A breach fails the call with
+  `ext.limit_exceeded`, and the upload is not published.
+- A script is installed by an operator, not a publisher.
+
+## 3. Write cases
+
+`cases.json` is a list of `{name, function, input}`. A case name is
+letters, digits, `-`, `_` and `.`; its golden file is `golden/<name>.json`.
+
+| `function` | `input` |
+|---|---|
+| `normalise_name` | `{raw}` |
+| `validate`, `facts` | `{upload: {package, version, filename, size}, archive}` (`facts` runs `validate` first) |
+| `render_package` | `{ctx: {base_path, public_url}, package, files: [{version, filename, sha256, size, yanked, facts}]}` |
+| `render_root` | `{ctx, names}` |
+| `decide` | `{ctx}` (policy scripts) |
+
+An `archive` is built by the kit:
+
+- `{"entries": [[path, text], [path, "", "dir"], [path, hex, "hex"]]}`: a
+  `.tar.gz` with those members, in order;
+- `{"zip": [[path, text], …]}`: a deflated `.zip`;
+- `{"raw": text}`: bytes as given (not an archive).
+
+Write a case for each refusal code your type has, for each document it
+renders, and for the edges of its format (a missing manifest, an unknown
+field, a wrong name or version, an empty package list).
+
+## 4. Generate and review the golden files
+
+```sh
+openseat-registry ext golden .
+```
+
+This runs every case and writes `golden/<case>.json`: `{"ok": …}` for a
+result (a render's docs with `key`, `variant`, `media_type` and `body`) or
+`{"err": "<code>"}` for a refusal. Messages are not compared, only codes.
+**Read every file before you commit it**: the golden files are your type's
+contract. Run `ext golden` again only when you mean to change it.
+
+## 5. Check
+
+```sh
+openseat-registry ext check .
+```
+
+The kit loads the script exactly as the registry does (same limits, same
+api check), runs every case and compares with `golden/`. It exits 0 when
+all pass. A difference names the case and, for a render, the document:
+
+```
+case `render-package-two-files`: doc `index/demo/` (variant default): body differs at byte 61: expected …, got …
+```
+
+`--report <file>` also writes the result as JSON, for CI. Run `ext check`
+in your repository's CI on every change.
+
+## 6. Load it into a registry
+
+An operator adds the script to the registry's configuration and restarts:
+
+```toml
+[extensions.repo_types.mytype]
+script = "/etc/openseat-registry/types/mytype.star"
+```
+
+or, without a restart, an installation admin loads it through the API:
+
+```sh
+curl -X PUT "$REGISTRY/api/v1/repo-types/mytype" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  --data "$(jq -Rs '{script: .}' mytype.star)"
+```
+
+Then create a repository of the type (`"repo_type": "mytype"`) and upload
+to its `upload` route. Uploads are validated, scanned, gated and published
+like a native type's; every artifact and document records the script's
+digest. Replacing the script re-renders the type's documents.
+
+A script declaring an `api` the registry does not run is refused at load
+with `ext.api_unsupported`, naming the versions it runs.
+
+## Versions
+
+- A registry runs Host API N and N−1. This release runs api 1 (there is no
+  N−1 until api 2 exists).
+- Within an api, changes are additive only: new host functions, new
+  optional manifest keys and arguments, higher default limits. A script
+  written for api 1 keeps working on every registry that runs api 1.
+- A script must not depend on a name being absent. An unknown manifest key
+  is refused, so a script for a newer registry fails closed on an older one.
+- When api 2 ships, an api-1 script keeps loading (as N−1) for one more
+  api; move it to api 2 before api 3.
+
+## Policy scripts
+
+A `decide()` script (Policy API v1) declares `policy(api = 1)` and defines
+`decide(ctx)`, answering `allow`, `deny` or `needs_review` from
+`ctx{api, verdicts, facts, exemptions}`. Its project is laid out the same
+way; every case is a `decide` case:
+
+```json
+{"name": "copyleft-needs-review", "function": "decide",
+ "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": []}}}
+```
+
+`ext golden` and `ext check` work on it unchanged; a golden file holds
+`{"ok": "allow"}` or `{"err": "<ext code>"}`.

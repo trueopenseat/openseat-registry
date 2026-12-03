@@ -111,9 +111,13 @@ fn load_named(
 /// A load's error for the extension pool: a fault keeps its code (busy,
 /// a wall clock), so the caller can tell it from a bad script.
 fn load_type_error(e: LoadError) -> registry_repo::types::TypeError {
-    match e.fault {
-        Some(code) => registry_repo::types::TypeError::fault(code, e.message),
-        None => registry_repo::types::TypeError::new("ext.load", e.message),
+    match (e.fault, e.api_unsupported) {
+        (Some(code), _) => registry_repo::types::TypeError::fault(code, e.message),
+        (None, Some(_)) => registry_repo::types::TypeError::new(
+            RegistryCode::ExtApiUnsupported.as_str(),
+            e.message,
+        ),
+        (None, None) => registry_repo::types::TypeError::new("ext.load", e.message),
     }
 }
 
@@ -476,6 +480,16 @@ impl Extensions {
             .await
             .map_err(|e| match e.fault {
                 Some(_) => e.into_error(),
+                // An api this host does not run (host-api-v1 Versioning).
+                None if e.code == RegistryCode::ExtApiUnsupported.as_str() => Error::new(
+                    RegistryCode::ExtApiUnsupported,
+                    "the script declares a Host API version this host does not run",
+                )
+                .with_detail(json!({
+                    "field": "script",
+                    "problem": e.message,
+                    "supported": registry_ext::Apis::HOST.supported(),
+                })),
                 None => invalid("script", e.message),
             })?;
         let t = Arc::new(t);
@@ -619,7 +633,9 @@ impl DecideRunner for PolicyRunner {
         Box::pin(async move {
             match self.load(script.into()).await {
                 Ok(p) => Ok(p.api()),
-                Err(PolicyLoadError::Unsupported { api }) => Err(CheckError::Unsupported { api }),
+                Err(PolicyLoadError::Unsupported { api, .. }) => {
+                    Err(CheckError::Unsupported { api })
+                }
                 Err(PolicyLoadError::Invalid(m)) => Err(CheckError::Invalid(m)),
                 Err(PolicyLoadError::Fault(f)) => {
                     Err(CheckError::Fault(Error::new(f.code, f.message)))

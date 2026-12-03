@@ -1,8 +1,13 @@
-//! Spike 4.1 timing run (ticket Approach 5; epic R8): each function of the
-//! Starlark stub against the native stub through the `RepoType` trait,
-//! p50 and p99 per scale, with the Starlark ticks and peak heap that size
-//! the proposed limits. Ignored by default (it is a measurement, not a
-//! check); run it in release:
+//! The kit's timing mode (spike 4.1 timing run; story 4.3 crit 5; epic
+//! R8): each function of the Starlark stub against the native stub through
+//! the `RepoType` trait, p50 and p99 per scale, with the Starlark ticks and
+//! peak heap that size the limits, and a `render_p99` summary (Starlark,
+//! native and their ratio per render and scale) against the trigger
+//! "within 2× native at p99". It reports and asserts no time: results
+//! depend on the runner. CI's `extension-kit` job runs it on the reference
+//! runner and keeps the report with each release candidate's kit results.
+//! Ignored by default (it is a measurement, not a check); run it in
+//! release:
 //!
 //! `cargo test -p registry-ext --release --test measure -- --ignored --nocapture`
 //!
@@ -201,9 +206,46 @@ fn starlark_against_native() {
 
     let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/conformance");
     std::fs::create_dir_all(&out).unwrap();
+    let render_p99: Vec<Value> = rows
+        .iter()
+        .filter(|r| {
+            r["function"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("render_"))
+        })
+        .map(|r| {
+            json!({
+                "function": r["function"], "scale": r["scale"],
+                "starlark_ms": r["starlark_ms"]["p99"], "native_ms": r["native_ms"]["p99"],
+                "ratio": r["p99_ratio"],
+            })
+        })
+        .collect();
+    for r in &render_p99 {
+        println!(
+            "render p99 {} at {}: starlark {:.3} ms, native {:.3} ms, {:.1}x",
+            r["function"].as_str().unwrap(),
+            r["scale"],
+            r["starlark_ms"].as_f64().unwrap(),
+            r["native_ms"].as_f64().unwrap(),
+            r["ratio"].as_f64().unwrap()
+        );
+    }
     std::fs::write(
         out.join("ext-measure.json"),
-        serde_json::to_string_pretty(&json!({ "rows": rows, "load_mean_ms": load_ms })).unwrap(),
+        serde_json::to_string_pretty(&json!({
+            "rows": rows,
+            "load_mean_ms": load_ms,
+            "render_p99": render_p99,
+            "trigger": "PyPI moves to Starlark when Starlark render p99 is within 2x native (spine, Explicitly deferred)",
+            "runner": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()),
+                "release": !cfg!(debug_assertions),
+            },
+        }))
+        .unwrap(),
     )
     .unwrap();
 }

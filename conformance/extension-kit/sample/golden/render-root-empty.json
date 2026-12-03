@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"datapacks\":[]}",
+      "key": "datapacks/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

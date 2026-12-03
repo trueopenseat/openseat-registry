@@ -66,6 +66,143 @@ enum Command {
         #[command(flatten)]
         cmd: SeedCommand,
     },
+    /// The extension SDK: start, generate golden files for and check a
+    /// Starlark repository type or decide() script (AUTHORING.md).
+    Ext {
+        #[command(subcommand)]
+        cmd: ExtCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExtCommand {
+    /// Start a type project in an empty directory.
+    New {
+        dir: PathBuf,
+        /// The type's name.
+        #[arg(long)]
+        name: String,
+    },
+    /// Run every case and write golden/<case>.json (review before
+    /// committing).
+    Golden {
+        dir: PathBuf,
+        /// The script, when the directory holds several.
+        #[arg(long)]
+        script: Option<PathBuf>,
+    },
+    /// Run every case and compare with golden/; exit 1 on any difference.
+    Check {
+        dir: PathBuf,
+        #[arg(long)]
+        script: Option<PathBuf>,
+        /// Also write the result as JSON.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Print the authoring guide.
+    Guide,
+}
+
+/// Runs an `ext` subcommand (story 4.3): the kit loads a script as the
+/// registry does, at the api range this binary runs.
+fn ext(cmd: ExtCommand) -> ExitCode {
+    use registry_ext::{Apis, kit};
+    let failed = |m: String| {
+        eprintln!("error: {m}");
+        ExitCode::FAILURE
+    };
+    match cmd {
+        ExtCommand::Guide => {
+            print!("{}", kit::AUTHORING);
+            ExitCode::SUCCESS
+        }
+        ExtCommand::New { dir, name } => match kit::new_project(&dir, &name) {
+            Ok(files) => {
+                for f in files {
+                    println!("wrote {}", f.display());
+                }
+                println!(
+                    "next: add cases, then `openseat-registry ext golden {0}` and `openseat-registry ext check {0}`",
+                    dir.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => failed(e),
+        },
+        ExtCommand::Golden { dir, script } => {
+            let run = || -> Result<usize, String> {
+                let k = kit::load_dir(&dir, script.as_deref())?;
+                let subject = kit::load_subject(&k.script, &k.cases, Apis::HOST)?;
+                let out = kit::outputs(&subject, &k.cases);
+                kit::write_golden(&k.golden, &out)?;
+                Ok(out.len())
+            };
+            match run() {
+                Ok(n) => {
+                    println!(
+                        "wrote {n} golden files to {}; review them before committing",
+                        dir.join("golden").display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => failed(e),
+            }
+        }
+        ExtCommand::Check {
+            dir,
+            script,
+            report,
+        } => {
+            let k = match kit::load_dir(&dir, script.as_deref()) {
+                Ok(k) => k,
+                Err(e) => return failed(e),
+            };
+            let (r, digest) = match kit::load_subject(&k.script, &k.cases, Apis::HOST) {
+                Ok(subject) => (
+                    kit::check(&k.golden, &kit::outputs(&subject, &k.cases)),
+                    subject.digest(),
+                ),
+                Err(e) => (
+                    kit::Report {
+                        passed: Vec::new(),
+                        failures: vec![format!("the script does not load: {e}")],
+                    },
+                    None,
+                ),
+            };
+            if let Some(path) = report {
+                let mut v = r.to_json();
+                v["script"] = serde_json::json!(k.script.display().to_string());
+                v["script_digest"] = serde_json::json!(digest);
+                v["api_supported"] = serde_json::json!(Apis::HOST.supported());
+                if let Err(e) =
+                    std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default())
+                {
+                    return failed(format!("cannot write {}: {e}", path.display()));
+                }
+            }
+            for f in &r.failures {
+                eprintln!("FAIL {f}");
+            }
+            if r.ok() {
+                println!(
+                    "ok: {} cases pass ({})",
+                    r.passed.len(),
+                    digest.unwrap_or_default()
+                );
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "{} of {} cases pass; {} problems",
+                    r.passed.len(),
+                    k.cases.as_array().map_or(0, Vec::len),
+                    r.failures.len()
+                );
+                ExitCode::FAILURE
+            }
+        }
+    }
 }
 
 fn fail(e: &Error) -> ExitCode {
@@ -205,6 +342,7 @@ fn main() -> ExitCode {
                 Err(e) => fail(&e),
             }
         }
+        Command::Ext { cmd } => ext(cmd),
         Command::Repo { conn, cmd } => {
             match Client::connect(&conn).and_then(|client| registry_cli::run_repo(&client, &cmd)) {
                 Ok(v) => {

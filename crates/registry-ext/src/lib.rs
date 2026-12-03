@@ -15,12 +15,14 @@ mod host;
 pub mod kit;
 pub mod manifest;
 pub mod policy;
+pub mod surface;
 mod text;
 mod versions;
 
 pub use archive::{MAX_ENTRIES, MAX_READ, MAX_UNPACKED};
 use host::{Phase, RegistryHost};
-use manifest::NameRule;
+pub use manifest::Apis;
+use manifest::{NameRule, Refused};
 pub use openseat_starlark_host::Pool;
 use openseat_starlark_host::{Failure, Json, LimitKind, Limits, Outcome, Script};
 use openseat_telemetry::Metrics;
@@ -40,8 +42,22 @@ pub const BAD_RESULT: &str = "ext.bad_result";
 /// version than the upload (host-api-v1 What the host checks).
 pub const PURL_MISMATCH: &str = "ext.purl_mismatch";
 
-const PRELUDE: &str = include_str!("prelude.star");
-const FUNCTIONS: &[&str] = &["validate", "facts", "render_package", "render_root"];
+/// The prelude a repository-type script sees (Host API v1's names).
+pub const PRELUDE: &str = include_str!("prelude.star");
+/// The functions a repository-type script defines.
+pub const FUNCTIONS: &[&str] = &["validate", "facts", "render_package", "render_root"];
+/// The keys of a facts dict (host-api-v1 Facts).
+pub const FACT_KEYS: &[&str] = &[
+    "purl",
+    "name",
+    "version",
+    "licence",
+    "dependencies",
+    "publisher",
+    "entry_points",
+    "declared_permissions",
+    "extra",
+];
 
 /// Per-function limits (host-api-v1 Limits). Defaults may be raised within
 /// api 1, never lowered; an operator sets them per type, below
@@ -238,6 +254,9 @@ pub struct LoadError {
     /// Set when the failure is not the script's (a full pool, a wall clock
     /// passed): the code to answer with, and loading again may succeed.
     pub fault: Option<RegistryCode>,
+    /// Set when the script declares an api the host does not run
+    /// (`ext.api_unsupported`): the api it declares and the ones it runs.
+    pub api_unsupported: Option<(u64, Vec<u64>)>,
 }
 
 impl LoadError {
@@ -245,6 +264,7 @@ impl LoadError {
         Self {
             message,
             fault: Some(code),
+            api_unsupported: None,
         }
     }
 }
@@ -254,6 +274,7 @@ impl From<String> for LoadError {
         Self {
             message,
             fault: None,
+            api_unsupported: None,
         }
     }
 }
@@ -279,6 +300,8 @@ pub struct StarlarkType {
     routes: Vec<Route>,
     names: NameRule,
     limits: ExtLimits,
+    /// The apis of the host that loaded it (what its api lacks).
+    apis: Apis,
     metrics: Metrics,
 }
 
@@ -368,6 +391,9 @@ fn string_field(o: &Json, key: &str) -> Option<String> {
 fn check_facts(facts: &Json, purl: &str) -> Result<(), String> {
     let o = facts.as_object().ok_or("must return a dict")?;
     for (k, v) in o {
+        if !FACT_KEYS.contains(&k.as_str()) {
+            return Err(format!("facts have no key `{k}`"));
+        }
         let ok = match k.as_str() {
             "purl" => v.as_str() == Some(purl),
             "name" | "version" | "licence" | "publisher" => v.is_string(),
@@ -425,6 +451,18 @@ impl StarlarkType {
         text: &str,
         limits: ExtLimits,
     ) -> Result<Self, LoadError> {
+        Self::try_load_at(pool, file_name, text, limits, Apis::HOST)
+    }
+
+    /// As [`StarlarkType::try_load_in`], on a host running `apis` (N and
+    /// N−1; the kit's tests run a test-only pair).
+    pub fn try_load_at(
+        pool: &Pool,
+        file_name: &str,
+        text: &str,
+        limits: ExtLimits,
+        apis: Apis,
+    ) -> Result<Self, LoadError> {
         let out = Script::load_in(
             pool,
             file_name,
@@ -432,7 +470,7 @@ impl StarlarkType {
             PRELUDE,
             FUNCTIONS,
             &limits.load,
-            RegistryHost::new(Phase::Load),
+            RegistryHost::new(Phase::Load, apis),
         );
         let (script, host) = out.result.map_err(|f| match f {
             Failure::Limit {
@@ -452,7 +490,14 @@ impl StarlarkType {
         let declared = host
             .declared
             .ok_or_else(|| LoadError::from("the script does not call repo_type(...)"))?;
-        let d = manifest::parse(&declared).map_err(LoadError::from)?;
+        let d = manifest::parse(&declared, &apis).map_err(|r| match r {
+            Refused::Api(api, message) => LoadError {
+                message,
+                fault: None,
+                api_unsupported: Some((api, apis.supported())),
+            },
+            Refused::Invalid(m) => LoadError::from(m),
+        })?;
         Ok(Self {
             digest: format!("sha256:{}", script.digest()),
             script,
@@ -460,6 +505,7 @@ impl StarlarkType {
             routes: d.routes,
             names: d.names,
             limits,
+            apis,
             metrics: Metrics::global(),
         })
     }
@@ -479,6 +525,8 @@ impl StarlarkType {
             archive: archive.map(|a| archive::Archive::new(a.clone())),
             names: Some(self.names.clone()),
             declared: None,
+            api: u64::from(self.manifest.api),
+            apis: self.apis,
         }
     }
 

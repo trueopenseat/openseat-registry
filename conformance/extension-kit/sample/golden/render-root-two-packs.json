@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"datapacks\":[{\"index\":\"/default/packs/datapacks/climate/index.json\",\"name\":\"climate\"},{\"index\":\"/default/packs/datapacks/weather/index.json\",\"name\":\"weather\"}]}",
+      "key": "datapacks/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

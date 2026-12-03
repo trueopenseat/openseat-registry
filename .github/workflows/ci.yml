@@ -96,7 +96,8 @@ jobs:
   # trust suite, the client harness's auth scenarios, the load suite's auth
   # lookup run, the sign-in suite, the audit and download-log suite, the
   # download-log load run, the policies suite (story 3.2), the decide()
-  # policies suite (story 4.4) and the trusted
+  # policies suite (story 4.4), the extension SDK suite (story 4.3) and the
+  # trusted
   # publishing suite (story 2.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
@@ -139,6 +140,10 @@ jobs:
       # config and through the admin API, on Postgres.
       - name: Starlark repository types on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test ext_stub --locked
+      # Story 4.3 crit 1 and 3: the third-party sample loaded from config
+      # serves an upload end to end; an unsupported api is refused.
+      - name: Extension SDK and third-party type (story 4.3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test ext_sdk --locked
       - name: Virtual repositories and snapshots on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test virtual_snapshots --locked
       - name: Scheduler housekeeping and fence on Postgres ${{ matrix.postgres }}
@@ -188,6 +193,49 @@ jobs:
             target/tmp/conformance/auth-report.json
             target/tmp/conformance/load-auth-report.json
             target/tmp/conformance/load-download-log-report.json
+          if-no-files-found: warn
+
+  # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,
+  # "Extension golden-file kit (N and N−1)"): the kit over the Starlark
+  # stub, E01's native stub through the RepoType adapter, the third-party
+  # sample and the decide() sample; N and N−1 side by side; the API-surface
+  # check; the SDK run from directories outside the checkout, as an author
+  # runs it; and the timing mode on this reference runner. release.yml runs
+  # this workflow on each release candidate, so the reports below are
+  # recorded with its kit results.
+  extension-kit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Golden files, N and N−1, API surface
+        run: cargo test -p registry-ext --locked --test golden --test api_versions --test api_surface
+      - name: SDK from outside the checkout
+        run: |
+          cargo build -p registry-server --bin openseat-registry --locked
+          bin="$PWD/target/debug/openseat-registry"
+          reports="$PWD/target/conformance/extension-kit"
+          mkdir -p "$reports"
+          for kit in stub policy-sample sample; do
+            cp -r "conformance/extension-kit/$kit" "$RUNNER_TEMP/$kit"
+            (cd "$RUNNER_TEMP/$kit" && "$bin" ext check . --report "$reports/$kit.json")
+          done
+          mkdir "$RUNNER_TEMP/new-type"
+          cd "$RUNNER_TEMP/new-type"
+          "$bin" ext new . --name mytype
+          "$bin" ext golden .
+          "$bin" ext check . --report "$reports/template.json"
+      - name: Timing mode (Starlark versus native render p99)
+        run: cargo test -p registry-ext --release --locked --test measure -- --ignored --nocapture
+      - name: Extension kit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-kit-reports
+          path: |
+            target/conformance/extension-kit/
+            target/tmp/conformance/ext-measure.json
           if-no-files-found: warn
 
   # Story 2.3 crit 7 (E02 R6): the real GitHub path. The job starts
