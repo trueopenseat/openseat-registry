@@ -765,6 +765,28 @@ async fn a_stale_epoch_answer_is_retried_then_fails_closed() {
         assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
         let rescan = rescans_at(&reg, "e1", 1).await.remove(0);
         assert_eq!(rescan["state"], "dead", "{rescan}");
+        // A re-evaluation (a policy change) finds only the verdict from
+        // before e1: it releases nothing.
+        let r = reg
+            .send(
+                reg.http
+                    .put(format!(
+                        "{}/api/v1/orgs/default/repos/stubs/policy",
+                        reg.base
+                    ))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/toml")
+                    .body("api = 1\n[exemptions]\nmax_ttl = \"7d\"\n"),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.json());
+        let before = d["policy_revision"].clone();
+        let moved = reg
+            .wait_json_admin(&format!("/api/v1/decisions/{kept}"), |v| {
+                v["policy_revision"] != before
+            })
+            .await;
+        assert_eq!(moved["state"], "quarantined", "{moved}");
         let digest = rescan["payload"]["digest"].as_str().unwrap().to_owned();
         let v = reg.admin_get(&format!("/api/v1/digests/{digest}")).await;
         assert!(
