@@ -63,8 +63,10 @@ async fn crit1_the_simple_api_negotiates_json_and_html() {
             assert_eq!(h.status, StatusCode::OK);
             assert!(h.header("content-type").unwrap().starts_with("text/html"));
             assert!(String::from_utf8_lossy(&h.body).starts_with("<!DOCTYPE html>"));
+            assert_eq!(h.header("vary"), Some("Accept"), "{path}");
             let none = reg.get(path).await;
             assert_eq!(none.status, StatusCode::OK);
+            assert_eq!(none.header("vary"), Some("Accept"), "{path}");
             assert_eq!(none.body, h.body, "no Accept reads HTML");
             assert_eq!(none.header("etag"), h.header("etag"));
             let (jt, ht) = (j.header("etag").unwrap(), h.header("etag").unwrap());
@@ -456,6 +458,10 @@ async fn crit4_the_pypi_proxy_holds_within_pips_timeout() {
             started.elapsed() >= std::time::Duration::from_secs(12),
             "held the 12 s default"
         );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(14),
+            "and no longer: pip gives up at 15 s"
+        );
         // With the scanner running the retry is served.
         let _adapter = pypi::scan(&reg);
         let r = reg.get(&url).await;
@@ -486,31 +492,34 @@ async fn crit4_the_pypi_proxy_holds_within_pips_timeout() {
         let locked = Dist::new("locked", "0.5");
         up.add(&seeded);
         up.add(&locked);
-        let req = registry_cli::parse_lockfile_named(
-            "requirements.txt",
-            "seeded==3.1 \\\n    --hash=sha256:00\n# a comment\n",
-        )
-        .unwrap();
-        let uv = registry_cli::parse_lockfile_named(
-            "uv.lock",
+        // Through the CLI, as `seed --from lockfile <path>` runs it: the
+        // repository's type picks the parser, the file's name the format.
+        let req = reg.dir.path().join("requirements.txt");
+        std::fs::write(&req, "seeded==3.1 \\\n    --hash=sha256:00\n# a comment\n").unwrap();
+        let uv = reg.dir.path().join("uv.lock");
+        std::fs::write(
+            &uv,
             "version = 1\n[[package]]\nname = \"locked\"\nversion = \"0.5\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
         )
         .unwrap();
-        for packages in [req, uv] {
-            let r = reg
-                .post(
-                    "/api/v1/orgs/default/repos/pypi-proxy/seeds",
-                    json!({ "packages": packages }),
+        for lock in [req, uv] {
+            let (base, token) = (reg.base.clone(), reg.token.clone());
+            let out = tokio::task::spawn_blocking(move || {
+                let client = registry_cli::Client::new(&base, Some(token));
+                registry_cli::run_seed(
+                    &client,
+                    &registry_cli::SeedCommand {
+                        org: "default".into(),
+                        repo: "pypi-proxy".into(),
+                        from: "lockfile".into(),
+                        file: Some(lock),
+                    },
                 )
-                .await;
-            assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
-            let id = r.json()["id"].as_str().unwrap().to_owned();
-            pypi::wait_admin(
-                &reg,
-                &format!("/api/v1/orgs/default/repos/pypi-proxy/seeds/{id}"),
-                |s| s["state"] == "done",
-            )
-            .await;
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(out["state"], "done", "{out}");
         }
         for (name, version) in [("seeded", "3.1"), ("locked", "0.5")] {
             reg.wait_file_state("pypi-proxy", name, version, "published")
@@ -560,6 +569,24 @@ async fn crit5_virtuals_and_dated_views_serve_python() {
         up.add(&theirs);
         up.add(&only_up);
         let ids = pypi::publish(&reg, "py", &mine, false).await;
+        let yank = async |id: &str, note: Option<&str>| {
+            for t in ["unyank", "yank"] {
+                let d = reg.decision(id).await;
+                if t == "unyank" && d["state"] != "yanked" {
+                    continue;
+                }
+                let mut body = json!({ "transition": t, "revision": d["revision"] });
+                if let (Some(n), "yank") = (note, t) {
+                    body["note"] = json!(n);
+                }
+                let r = reg
+                    .post(&format!("/api/v1/decisions/{id}/transitions"), body)
+                    .await;
+                assert_eq!(r.status, StatusCode::OK, "{t}: {}", r.json());
+            }
+        };
+        // Yanked before the day closes, with a note.
+        yank(&ids[0], Some("old reason")).await;
         // The hosted name shadows the proxy's; a name only upstream holds
         // resolves from the proxy.
         let page = wait_page(&reg, "/default/python/simple/acme/", |p| {
@@ -581,6 +608,51 @@ async fn crit5_virtuals_and_dated_views_serve_python() {
         clock.set(midnight + DAY_MS + HOUR);
         pypi::publish(&reg, "py", &Dist::new("acme", "1.1"), false).await;
         reg.wait_closed(DAY).await;
+        // Yanked again after the close with another note: the dated view
+        // keeps the note in force that day, the live one the new note.
+        yank(&ids[0], Some("new reason")).await;
+        let yanked_of = |p: &Value| {
+            p["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["filename"] == mine.wheel_name())
+                .map(|f| f["yanked"].clone())
+        };
+        wait_page(&reg, "/default/py/simple/acme/", |p| {
+            yanked_of(p) == Some(json!("new reason"))
+        })
+        .await;
+        let dated = json_page(&reg, &format!("/default/py@{DAY}/simple/acme/")).await;
+        assert_eq!(yanked_of(&dated.json()), Some(json!("old reason")));
+        // Re-yanked without a note: yanked, the old note gone.
+        yank(&ids[0], None).await;
+        wait_page(&reg, "/default/py/simple/acme/", |p| {
+            yanked_of(p) == Some(json!(true))
+        })
+        .await;
+        // An unnormalised name on a dated path stays on that day.
+        let r = reg
+            .send(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap()
+                    .get(format!("{}/default/python@{DAY}/simple/Acme/", reg.base)),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            r.header("location").map(str::to_owned),
+            Some(format!("/default/python@{DAY}/simple/acme/"))
+        );
+        let h = reg
+            .get_with(
+                &format!("/default/python@{DAY}/simple/acme/"),
+                &[("accept", "text/html")],
+            )
+            .await;
+        assert_eq!(h.header("vary"), Some("Accept"));
         for repo in ["py", "python"] {
             let dated = json_page(&reg, &format!("/default/{repo}@{DAY}/simple/acme/")).await;
             assert_eq!(
@@ -608,6 +680,8 @@ async fn crit5_virtuals_and_dated_views_serve_python() {
             .await;
             assert_eq!(live["versions"], json!(["1.0", "1.1"]));
         }
+        let r = reg.transition(&ids[0], "unyank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         // Quarantined later: every path refuses it, listing stays history.
         let r = reg.transition(&ids[0], "quarantine").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -696,5 +770,233 @@ async fn crit6_proxy_timings_are_per_repository_and_sync_rereads_upstream() {
         assert!(!jobs.is_empty(), "the scheduler queued a sync");
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// A multipart body of `parts` (name, filename, bytes), in this order.
+fn raw_form(parts: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
+    let boundary = "osr-review-boundary";
+    let mut body = Vec::new();
+    for (name, file, data) in parts {
+        let disposition = match file {
+            Some(f) => format!("form-data; name=\"{name}\"; filename=\"{f}\""),
+            None => format!("form-data; name=\"{name}\""),
+        };
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: {disposition}\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// Story 7.1 code review: the legacy form is bounded and says one thing
+/// (F12, F13, F47, G4); pip's percent-encoded local and epoch versions
+/// download (F1); one filename is one claim whatever version text the
+/// metadata used (F2); the legacy route keeps trusted-publishing
+/// enforcement and the disabled-organisation refusal (G5).
+#[tokio::test(flavor = "multi_thread")]
+async fn review_the_legacy_route_refuses_malformed_forms_and_reaches_every_version() {
+    for b in backends() {
+        let (reg, _scan) = pypi::start(b, true, "").await;
+        pypi::repo(&reg, "py", "hosted", "public", json!({})).await;
+        let post = async |repo: &str, (ct, body): (String, Vec<u8>)| {
+            reg.send(
+                reg.http
+                    .post(format!("{}/default/{repo}/legacy/", reg.base))
+                    .basic_auth("__token__", Some(&reg.token))
+                    .header("content-type", ct)
+                    .body(body),
+            )
+            .await
+        };
+        let invalid = |r: &common::Resp, field: &str| {
+            problem(r, StatusCode::BAD_REQUEST, "request.invalid");
+            assert_eq!(r.json()["openseat"]["field"], field, "{}", r.json());
+        };
+        let d = Dist::new("acme", "1.0");
+        let (wn, wheel) = (d.wheel_name(), d.wheel());
+        // The fields come before `content` (G4).
+        let r = post(
+            "py",
+            raw_form(&[
+                ("content", Some(&wn), &wheel),
+                (":action", None, b"file_upload"),
+                ("name", None, b"acme"),
+                ("version", None, b"1.0"),
+            ]),
+        )
+        .await;
+        invalid(&r, ":action");
+        // A version past what PEP 440 parsing reads (F13).
+        let long = format!("1.{}", "0".repeat(200));
+        invalid(
+            &post("py", pypi::form("acme", &long, &wn, &wheel, None)).await,
+            "version",
+        );
+        // A field naming the upload twice, differently (F47).
+        let r = post(
+            "py",
+            raw_form(&[
+                (":action", None, b"file_upload"),
+                ("name", None, b"acme"),
+                ("name", None, b"other"),
+                ("version", None, b"1.0"),
+                ("content", Some(&wn), &wheel),
+            ]),
+        )
+        .await;
+        invalid(&r, "name");
+        // More than 8 MiB of fields before `content` (F12); only a few
+        // bytes over, so the client has sent all of it when refused.
+        let mib = vec![b'x'; 1 << 20];
+        let names: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
+        let mut parts: Vec<(&str, Option<&str>, &[u8])> = Vec::new();
+        for n in &names {
+            parts.push((n, None, &mib));
+        }
+        parts.push((":action", None, b"file_upload"));
+        parts.push(("content", Some(&wn), &wheel));
+        invalid(&post("py", raw_form(&parts)).await, "body");
+        // None of these staged anything.
+        assert_eq!(
+            json_page(&reg, "/default/py/simple/acme/").await.status,
+            StatusCode::NOT_FOUND
+        );
+        // A local, epoch'd version: pip asks for `%2B` and `%21` (F1).
+        let local = Dist::new("acme", "1!1.0+cpu");
+        pypi::publish(&reg, "py", &local, false).await;
+        let page = wait_page(&reg, "/default/py/simple/acme/", |p| {
+            filenames(p).len() == 1
+        })
+        .await;
+        let url = page["files"][0]["url"].as_str().unwrap().to_owned();
+        assert!(url.contains("1%211.0%2Bcpu"), "{url}");
+        for u in [url.clone(), url.replace("%21", "!").replace("%2B", "+")] {
+            let r = reg.get(&u).await;
+            assert_eq!(r.status, StatusCode::OK, "{u}");
+            assert_eq!(r.body, local.wheel());
+            assert_eq!(
+                reg.get(&format!("{u}.metadata")).await.status,
+                StatusCode::OK
+            );
+        }
+        // Metadata `2.0` in a file named `2.0.0`, then a rebuild whose
+        // metadata says `2.0.0`: one filename, one claim (F2).
+        let mut m = Dist::new("acme", "2.0");
+        let bytes = m.wheel();
+        m.version = "2.0.0".into();
+        let name = m.wheel_name();
+        let r = pypi::upload(&reg, "py", &reg.token, "acme", "2.0", &name, &bytes).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(r.json()["version"], "2.0.0");
+        let rebuilt = m.clone().payload("rebuilt").wheel();
+        let r = pypi::upload(&reg, "py", &reg.token, "acme", "2.0.0", &name, &rebuilt).await;
+        problem(&r, StatusCode::CONFLICT, "artifact.version_exists");
+        // Trusted-publishing enforcement holds on the legacy route (G5).
+        pypi::repo(
+            &reg,
+            "tp",
+            "hosted",
+            "public",
+            json!({ "trusted_publishing": { "enforce": true } }),
+        )
+        .await;
+        let r = pypi::upload(&reg, "tp", &reg.token, "acme", "1.0", &wn, &wheel).await;
+        problem(
+            &r,
+            StatusCode::FORBIDDEN,
+            "auth.trusted_publishing_required",
+        );
+        // So does a disabled organisation's refusal (G5).
+        let org = reg.get("/api/v1/orgs/default").await.json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default",
+                json!({ "revision": org["revision"], "state": "disabled" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = pypi::upload(&reg, "py", &reg.token, "acme", "1.0", &wn, &wheel).await;
+        problem(&r, StatusCode::FORBIDDEN, "org.disabled");
+        reg.stop().await;
+    }
+}
+
+/// Story 7.1 code review G6, G11: a proxy's own metadata refresh decides
+/// when a read goes upstream again; an upstream that speaks only PEP 503
+/// HTML (relative hrefs, the hash in the fragment) proxies.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_proxy_refresh_is_per_repository_and_html_upstreams_proxy() {
+    for b in backends() {
+        let (reg, _scan) = pypi::start(b, true, "").await;
+        // An HTML-only upstream.
+        let html = FakePypi::start().await;
+        html.serve_html();
+        let d = Dist::new("acme", "1.0");
+        html.add(&d);
+        proxy(&reg, "html-proxy", &html, json!({})).await;
+        let page = wait_page(&reg, "/default/html-proxy/simple/acme/", |p| {
+            filenames(p).len() == 2
+        })
+        .await;
+        assert!(page["files"][0]["hashes"]["sha256"].is_string(), "{page}");
+        let r = reg
+            .get(&file_url("html-proxy", "acme", "1.0", &d.wheel_name()))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(r.body, d.wheel());
+        // A one-second refresh reads upstream again on a later read.
+        let fresh = FakePypi::start().await;
+        fresh.add(&d);
+        proxy(
+            &reg,
+            "fresh",
+            &fresh,
+            json!({ "proxy": { "metadata_refresh": "1s" } }),
+        )
+        .await;
+        wait_page(&reg, "/default/fresh/simple/acme/", |p| {
+            !filenames(p).is_empty()
+        })
+        .await;
+        fresh.add(&Dist::new("acme", "1.1"));
+        wait_page(&reg, "/default/fresh/simple/acme/", |p| {
+            p["versions"] == json!(["1.0", "1.1"])
+        })
+        .await;
+        // An hour's refresh keeps the recorded page for repeated reads.
+        let stale = FakePypi::start().await;
+        stale.add(&d);
+        proxy(
+            &reg,
+            "stale",
+            &stale,
+            json!({ "proxy": { "metadata_refresh": "1h" } }),
+        )
+        .await;
+        wait_page(&reg, "/default/stale/simple/acme/", |p| {
+            !filenames(p).is_empty()
+        })
+        .await;
+        let hits = stale.page_hits();
+        stale.add(&Dist::new("acme", "1.1"));
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let p = json_page(&reg, "/default/stale/simple/acme/").await.json();
+            assert_eq!(p["versions"], json!(["1.0"]));
+        }
+        assert_eq!(stale.page_hits(), hits, "no read went upstream");
+        reg.stop().await;
+        for up in [html, fresh, stale] {
+            up.stop();
+        }
     }
 }

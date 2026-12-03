@@ -10,7 +10,7 @@
 
 use crate::settings::RepoSettings;
 use crate::types::{RepoType, UpstreamCodec};
-use crate::upstream::{resolve, unreachable};
+use crate::upstream::{file_url_allowed, resolve, unreachable};
 use crate::{Repos, Served};
 use registry_blob::ByteRange;
 use registry_lifecycle::Source;
@@ -198,24 +198,37 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// cadence passed since this process last queued one (the scheduler's
     /// housekeeping; a new scheduler queues each once at its start, which
     /// re-reads only packages whose metadata is older than the cadence).
-    pub async fn due_syncs(&self) -> Result<Vec<registry_store::NewJob>> {
+    /// A job counts as queued only once [`Repos::syncs_queued`] records
+    /// it, after its outbox write: a failed write leaves it due.
+    pub async fn due_syncs(&self) -> Result<Vec<(RepoId, registry_store::NewJob)>> {
         let now = std::time::Instant::now();
         let mut out = Vec::new();
-        for repo in self.all_repositories(|r| r.kind == RepoKind::Proxy).await? {
+        let proxies = self.all_repositories(|r| r.kind == RepoKind::Proxy).await?;
+        let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+        // Forget repositories that are gone.
+        last.retain(|id, _| proxies.iter().any(|r| r.id == *id));
+        for repo in proxies {
             let (_, Some(sync)) = self.proxy_timings(&repo) else {
                 continue;
             };
-            let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
             if last
                 .get(&repo.id)
                 .is_some_and(|at| now.duration_since(*at) < sync)
             {
                 continue;
             }
-            last.insert(repo.id, now);
-            out.push(registry_store::kinds::proxy_sync_job(repo.id));
+            out.push((repo.id, registry_store::kinds::proxy_sync_job(repo.id)));
         }
         Ok(out)
+    }
+
+    /// Records that the syncs of `ids` were queued now.
+    pub fn syncs_queued(&self, ids: &[RepoId]) {
+        let now = std::time::Instant::now();
+        let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            last.insert(*id, now);
+        }
     }
 
     /// The `proxy.sync` handler: every package the proxy observed upstream
@@ -238,6 +251,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Ok(Outbox::new());
         };
         if repo.kind != RepoKind::Proxy {
+            return Ok(Outbox::new());
+        }
+        // A repository that takes no writes, or a disabled organisation's,
+        // reads nothing upstream on its own.
+        let org_disabled = self
+            .store
+            .org(repo.org_id)
+            .await?
+            .is_none_or(|o| o.state == registry_types::OrgState::Disabled);
+        if repo.state != registry_types::RepoState::Active || org_disabled {
             return Ok(Outbox::new());
         }
         let mut after: Option<String> = None;
@@ -286,6 +309,18 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .parse_package(package, &body)
                 .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?
                 .into_iter()
+                .filter(|e| {
+                    let ok = file_url_allowed(base, &resolve(&url, &e.url));
+                    if !ok {
+                        tracing::warn!(
+                            repo = %repo.id,
+                            package,
+                            file = %e.filename,
+                            "an upstream file URL off the upstream's origin was ignored"
+                        );
+                    }
+                    ok
+                })
                 .map(|e| ObservedFile {
                     url: resolve(&url, &e.url),
                     version: e.version,

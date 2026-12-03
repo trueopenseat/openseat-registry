@@ -25,13 +25,21 @@ struct JsonFile {
 }
 
 /// An entry for `filename` of `package` at `url`, when it is a
-/// distribution of that project with a PEP 440 version.
+/// distribution of that project with a PEP 440 version. A sha256 that is
+/// announced but malformed drops the entry: it is never read as "no
+/// hash", which would let the fetch through unchecked.
 fn entry(
     package: &str,
     filename: &str,
     url: &str,
     sha256: Option<String>,
 ) -> Option<UpstreamEntry> {
+    if sha256
+        .as_ref()
+        .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
     let d = parse_filename(filename).ok()?;
     if name::normalise(&d.name)? != package {
         return None;
@@ -41,7 +49,7 @@ fn entry(
         version,
         filename: filename.to_owned(),
         url: url.split('#').next().unwrap_or(url).to_owned(),
-        sha256: sha256.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        sha256,
     })
 }
 
@@ -63,6 +71,11 @@ fn anchors(html: &str) -> Vec<(String, String)> {
     let mut at = 0;
     while let Some(i) = lower[at..].find("<a") {
         let start = at + i;
+        // `<a` followed by whitespace or `>` only: not `<abbr>`, `<area>`.
+        if !lower[start + 2..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>') {
+            at = start + 2;
+            continue;
+        }
         let Some(tag_end) = lower[start..].find('>').map(|j| start + j) else {
             break;
         };
@@ -73,7 +86,12 @@ fn anchors(html: &str) -> Vec<(String, String)> {
         let text = html[tag_end + 1..close].trim().to_owned();
         at = close;
         let tl = tag.to_ascii_lowercase();
-        let Some(h) = tl.find("href=") else {
+        // `href=` as its own attribute, never the tail of `data-href=`.
+        let Some(h) = tl
+            .match_indices("href=")
+            .map(|(i, _)| i)
+            .find(|&i| tl[..i].ends_with(|c: char| c.is_ascii_whitespace()))
+        else {
             continue;
         };
         let rest = &tag[h + 5..];
@@ -96,8 +114,9 @@ impl UpstreamCodec for PypiCodec {
 
     fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError> {
         let text = String::from_utf8_lossy(body);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let mut out: Vec<UpstreamEntry> = if text.trim_start().starts_with('{') {
-            let page: JsonPage = serde_json::from_str(&text)
+            let page: JsonPage = serde_json::from_str(text)
                 .map_err(|e| TypeError::new("pypi.bad_upstream", e.to_string()))?;
             page.files
                 .into_iter()
@@ -107,20 +126,22 @@ impl UpstreamCodec for PypiCodec {
                 })
                 .collect()
         } else {
-            anchors(&text)
+            anchors(text)
                 .into_iter()
                 .filter_map(|(href, text)| {
                     let sha = href
                         .split_once("#sha256=")
                         .map(|(_, h)| h.to_ascii_lowercase());
-                    let filename = if text.is_empty() {
+                    // The link text names the file (PEP 503); text that is
+                    // no filename (decorated, nested) leaves the href's.
+                    let filename = if parse_filename(&text).is_ok() {
+                        text
+                    } else {
                         href.split('#')
                             .next()
                             .and_then(|u| u.rsplit('/').next())
                             .unwrap_or("")
                             .to_owned()
-                    } else {
-                        text
                     };
                     entry(package, &filename, &href, sha)
                 })
@@ -165,11 +186,25 @@ mod tests {
           {"filename":"acme_utils-0.1.exe","url":"x","hashes":{}}
         ]}"#;
         let got = PypiCodec.parse_package("acme-utils", body).unwrap();
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(got[0].sha256, None, "a short hash is no sha256");
-        assert_eq!(got[1].filename, "acme_utils-1.0.tar.gz");
-        assert_eq!(got[1].url, "../../files/acme_utils-1.0.tar.gz");
-        assert!(got[1].sha256.is_some());
+        assert_eq!(got.len(), 1, "a malformed sha256 drops the file: {got:?}");
+        assert_eq!(got[0].filename, "acme_utils-1.0.tar.gz");
+        assert_eq!(got[0].url, "../../files/acme_utils-1.0.tar.gz");
+        assert!(got[0].sha256.is_some());
+        // A byte order mark does not turn JSON into HTML.
+        let mut bom = "\u{feff}".as_bytes().to_vec();
+        bom.extend_from_slice(body);
+        assert_eq!(PypiCodec.parse_package("acme-utils", &bom).unwrap(), got);
+    }
+
+    #[test]
+    fn html_anchors_are_read_by_their_own_tag_and_attribute() {
+        let body = b"<html><body><abbr title=x>note</abbr>\n<a data-href=\"https://evil/acme-1.0.tar.gz\" href=\"https://f/acme-1.0.tar.gz\">acme-1.0.tar.gz</a>\n<a href=\"https://f/acme-2.0.tar.gz\"><span>acme 2.0</span></a></body></html>";
+        let got = PypiCodec.parse_package("acme", body).unwrap();
+        let urls: Vec<&str> = got.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://f/acme-1.0.tar.gz", "https://f/acme-2.0.tar.gz"]
+        );
     }
 
     #[test]

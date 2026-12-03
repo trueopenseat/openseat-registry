@@ -35,7 +35,7 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 /// A zip of stored (uncompressed) members.
-fn zip(members: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub fn zip(members: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in members {

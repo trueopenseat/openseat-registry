@@ -273,11 +273,17 @@ async fn queue_proxy_syncs(state: &AppState) {
         return;
     }
     let mut ob = Outbox::new();
-    for j in due {
+    let mut ids = Vec::with_capacity(due.len());
+    for (id, j) in due {
+        ids.push(id);
         ob.job(j);
     }
     match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now()).await {
-        Ok(_) => state.jobs.notify_enqueued(),
+        // Only a queued sync waits a cadence; a failed write stays due.
+        Ok(_) => {
+            state.repos.syncs_queued(&ids);
+            state.jobs.notify_enqueued();
+        }
         Err(e) => tracing::warn!(error = %e, "queueing proxy syncs failed"),
     }
 }

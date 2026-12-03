@@ -117,7 +117,13 @@ fn rows<'a>(ctx: &RenderCtx, package: &str, files: &'a [MemberFileView]) -> Vec<
 fn versions(files: &[MemberFileView]) -> Vec<String> {
     let mut v: Vec<String> = files.iter().map(|f| f.version.clone()).collect();
     v.sort_by(|a, b| version::order(a, b));
-    v.dedup();
+    // One entry per PEP 440 version (`1.0` and `1.0.0` are one).
+    v.dedup_by(|a, b| {
+        a == b
+            || version::Version::parse(a)
+                .zip(version::Version::parse(b))
+                .is_some_and(|(x, y)| x == y)
+    });
     v
 }
 
@@ -268,7 +274,13 @@ pub fn negotiate(accept: Option<&str>) -> Option<&'static str> {
             if let Some((k, v)) = p.split_once('=')
                 && k.trim().eq_ignore_ascii_case("q")
             {
-                q = v.trim().parse().unwrap_or(0.0);
+                // RFC 9110 qvalues are 0 to 1; anything else reads as 0.
+                q = v
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .unwrap_or(0.0);
             }
         }
         let matches: [Option<u8>; 2] = match mt.as_str() {
@@ -284,8 +296,12 @@ pub fn negotiate(accept: Option<&str>) -> Option<&'static str> {
             _ => [None, None],
         };
         for (slot, m) in best.iter_mut().zip(matches) {
+            // The most specific range gives the quality; among equally
+            // specific ones, the highest.
             if let Some(spec) = m
-                && slot.0.is_none_or(|(s, _)| spec > s)
+                && slot
+                    .0
+                    .is_none_or(|(s, sq)| spec > s || (spec == s && q > sq))
             {
                 slot.0 = Some((spec, q));
             }
@@ -357,6 +373,36 @@ mod tests {
             "q=0 refuses JSON however */* reads"
         );
         assert_eq!(negotiate(Some("text/html;q=0")), None);
+        assert_eq!(
+            negotiate(Some(
+                "text/html;q=0.1, application/vnd.pypi.simple.v1+html, application/vnd.pypi.simple.v1+json;q=0.5"
+            )),
+            Some(VARIANT_HTML),
+            "the highest q among equally specific ranges"
+        );
+        for bad in ["NaN", "5", "-1", "x"] {
+            assert_eq!(
+                negotiate(Some(&format!(
+                    "application/vnd.pypi.simple.v1+json;q={bad}, text/html;q=0.5"
+                ))),
+                Some(VARIANT_HTML),
+                "q={bad} reads as 0"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_versions_are_listed_once() {
+        let docs = package(
+            &ctx(),
+            "acme",
+            &[
+                file("1.0", "acme-1.0.tar.gz", None),
+                file("1.0.0", "acme-1.0.0-py3-none-any.whl", None),
+            ],
+        );
+        let j: Value = serde_json::from_slice(&docs[0].bytes).unwrap();
+        assert_eq!(j["versions"], json!(["1.0"]));
     }
 
     #[test]

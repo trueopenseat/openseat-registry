@@ -183,6 +183,25 @@ where
                         self.state = State::End;
                         return Ok(None);
                     }
+                    // RFC 2046: a delimiter is followed by optional
+                    // whitespace and CRLF. Anything else means the bytes
+                    // were no delimiter: refused, never cut there.
+                    let eol = loop {
+                        if let Some(i) = self.find(b"\r\n") {
+                            break i;
+                        }
+                        if self.buf.len() > MAX_HEADERS {
+                            return Err(invalid("a part's headers are too long"));
+                        }
+                        if !self.fill().await? {
+                            return Err(invalid("the body ends inside a delimiter"));
+                        }
+                    };
+                    if !self.buf[..eol].iter().all(|b| matches!(b, b' ' | b'\t')) {
+                        return Err(invalid(
+                            "a boundary inside a part is followed by other bytes",
+                        ));
+                    }
                     let end = loop {
                         if let Some(i) = self.find(b"\r\n\r\n") {
                             break i;
@@ -334,6 +353,22 @@ mod tests {
             vec![Ok(Bytes::from_static(b"no boundary here"))];
         let mut m = Multipart::new(futures_util::stream::iter(chunks), b);
         assert!(m.next_part().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delimiter_followed_by_other_bytes_is_refused() {
+        let b = "B";
+        let raw = b"--B\r\nContent-Disposition: form-data; name=\"content\"; filename=\"a.whl\"\r\n\r\nPK\r\n--BX\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n9\r\n--B--\r\n";
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from_static(raw))];
+        let mut m = Multipart::new(futures_util::stream::iter(chunks), b);
+        assert_eq!(m.next_part().await.unwrap().unwrap().name, "content");
+        while m.chunk().await.unwrap().is_some() {}
+        let e = m.next_part().await.unwrap_err();
+        assert_eq!(e.code, RegistryCode::RequestInvalid);
+        // Transport padding before the CRLF is allowed.
+        let raw = b"--B \t\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--";
+        let got = read_all(raw.to_vec(), b, 3).await;
+        assert_eq!(got[0].1, b"1");
     }
 
     #[test]

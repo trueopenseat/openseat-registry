@@ -104,16 +104,14 @@ pub fn parse_lockfile(text: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// Parses a lockfile by its name: `uv.lock` as a uv lockfile, `*.txt` as
-/// pip requirements, anything else as the stub format (E07 adds the
-/// Python ones; one parser per type).
-pub fn parse_lockfile_named(file_name: &str, text: &str) -> Result<Vec<Value>> {
-    if file_name == "uv.lock" {
-        parse_uv_lock(text)
-    } else if file_name.ends_with(".txt") {
-        parse_requirements(text)
-    } else {
-        parse_lockfile(text)
+/// Parses a lockfile for a repository of `repo_type` (one parser per
+/// type): for `pypi`, `uv.lock` as a uv lockfile and anything else as pip
+/// requirements; for every other type, the stub format.
+pub fn parse_lockfile_for(repo_type: &str, file_name: &str, text: &str) -> Result<Vec<Value>> {
+    match repo_type {
+        "pypi" if file_name == "uv.lock" => parse_uv_lock(text),
+        "pypi" => parse_requirements(text),
+        _ => parse_lockfile(text),
     }
 }
 
@@ -148,20 +146,31 @@ pub fn parse_requirements(text: &str) -> Result<Vec<Value>> {
         {
             line = &line[..i];
         }
+        let last = n + 1 == lines.len();
         if let Some(cont) = line.trim_end().strip_suffix('\\') {
             logical.push_str(cont);
             logical.push(' ');
-            continue;
+            // A continuation on the last line ends the requirement.
+            if !last {
+                continue;
+            }
+        } else {
+            logical.push_str(line);
         }
-        logical.push_str(line);
         let req = std::mem::take(&mut logical);
         let req = req.trim();
         if req.is_empty() || req.starts_with('-') {
             continue;
         }
-        // Markers and per-requirement options do not change what is seeded.
+        // Markers and per-requirement options (`--hash`, after any
+        // whitespace) do not change what is seeded.
         let req = req.split(';').next().unwrap_or("");
-        let req = req.split(" --").next().unwrap_or("").trim();
+        let cut = req
+            .match_indices("--")
+            .map(|(i, _)| i)
+            .find(|&i| req[..i].ends_with(char::is_whitespace))
+            .unwrap_or(req.len());
+        let req = req[..cut].trim();
         let name_end = req
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
             .unwrap_or(req.len());
@@ -182,11 +191,18 @@ pub fn parse_requirements(text: &str) -> Result<Vec<Value>> {
             };
             rest = r[close + 1..].trim_start();
         }
+        // A direct reference (`name @ url`) is not on an index: seeding it
+        // by name would fetch whatever the upstream has under that name.
+        if rest.starts_with('@') {
+            continue;
+        }
         let pinned = rest
             .strip_prefix("===")
             .or_else(|| rest.strip_prefix("=="))
             .map(str::trim)
-            .filter(|v| !v.is_empty() && !v.contains([',', '*', ' ']));
+            .filter(|v| {
+                !v.is_empty() && !v.contains(|c: char| c == ',' || c == '*' || c.is_whitespace())
+            });
         out.push(match pinned {
             Some(v) => json!({ "name": name, "version": v }),
             None => json!({ "name": name }),
@@ -251,7 +267,10 @@ pub fn run_seed(client: &Client, cmd: &SeedCommand) -> Result<Value> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        json!({ "packages": parse_lockfile_named(&file_name, &text)? })
+        // The repository's type picks the parser, never the file name alone.
+        let repo = client.get(&format!("/orgs/{}/repos/{}", cmd.org, cmd.repo))?;
+        let repo_type = repo["repo_type"].as_str().unwrap_or_default();
+        json!({ "packages": parse_lockfile_for(repo_type, &file_name, &text)? })
     } else if let Some(n) = cmd
         .from
         .strip_prefix("top-")
@@ -470,15 +489,28 @@ mod tests {
                 json!({ "name": "scipy", "version": "1.14.1" }),
                 json!({ "name": "flask" }),
                 json!({ "name": "urllib3" }),
-                json!({ "name": "my-lib" }),
+            ],
+            "a direct reference (my-lib @ url) is not seeded"
+        );
+        // A continuation on the last line; options after a tab.
+        assert_eq!(
+            parse_requirements("a==1.0\t--hash=sha256:aa\nc==2.0 \\").unwrap(),
+            vec![
+                json!({ "name": "a", "version": "1.0" }),
+                json!({ "name": "c", "version": "2.0" })
             ]
         );
         let e = parse_requirements("ok==1\n==2\n").unwrap_err();
         assert!(e.message.contains("line 2"), "{}", e.message);
         assert!(parse_requirements("a[x==1\n").is_err());
         assert_eq!(
-            parse_lockfile_named("requirements-dev.txt", "a==1\n").unwrap(),
+            parse_lockfile_for("pypi", "requirements-dev.txt", "a==1\n").unwrap(),
             vec![json!({ "name": "a", "version": "1" })]
+        );
+        // Another type's `.txt` lockfile keeps its own (stub) format.
+        assert_eq!(
+            parse_lockfile_for("stub", "packages.txt", "@scope/x==1\n").unwrap(),
+            vec![json!({ "name": "@scope/x", "version": "1" })]
         );
     }
 
@@ -509,7 +541,7 @@ name = "vendored"
 version = "1.0"
 source = { git = "https://example/v.git" }
 "#;
-        let got = parse_lockfile_named("uv.lock", text).unwrap();
+        let got = parse_lockfile_for("pypi", "uv.lock", text).unwrap();
         assert_eq!(
             got,
             vec![

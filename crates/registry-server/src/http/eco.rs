@@ -161,7 +161,16 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             Some(d) => format!("{repo}@{d}"),
             None => repo.to_owned(),
         };
-        let rest_normal = rest.replacen(&format!("{raw}/"), &format!("{normal}/"), 1);
+        // The route's own document key, with the normalised name: the
+        // path as given may have spelled the name percent-encoded.
+        let mut params = matched.params.clone();
+        params.insert("package".to_owned(), normal);
+        let rest_normal = registry_repo::types::Matched {
+            kind: matched.kind.clone(),
+            params,
+        }
+        .doc_key()
+        .unwrap_or_default();
         let mut location = format!("/{org}/{repo_seg}/{rest_normal}");
         if let Some(q) = req.uri().query() {
             location.push('?');
@@ -722,6 +731,15 @@ async fn upload(
 
 /// The most bytes of one non-file field of the legacy upload form.
 const MAX_FORM_FIELD: usize = 1 << 20;
+/// The most bytes of all the parts before `content`, and the most parts.
+const MAX_FORM_BEFORE_CONTENT: usize = 8 << 20;
+const MAX_FORM_PARTS: usize = 1_000;
+/// The longest version and filename the form may name (PEP 440 versions
+/// are parsed up to 128 bytes; filenames are one path segment).
+const MAX_FORM_VERSION: usize = 128;
+const MAX_FORM_FILENAME: usize = 255;
+/// Fields that name the upload: a second, different value is refused.
+const SINGLE_FIELDS: [&str; 4] = [":action", "name", "version", "sha256_digest"];
 
 fn form_invalid(field: &str, problem: &str) -> Error {
     Error::new(RegistryCode::RequestInvalid, "the upload form is not valid")
@@ -758,23 +776,56 @@ async fn form_upload(
     let stream = req.into_body().into_data_stream();
     let mut form = super::multipart::Multipart::new(stream, &b);
     let mut fields: std::collections::BTreeMap<String, String> = Default::default();
+    let mut read = 0usize;
+    let mut parts = 0usize;
+    let too_big = || form_invalid("body", "the fields before content are too large");
     let filename = loop {
         let Some(part) = form.next_part().await? else {
             return Err(form_invalid("content", "the form has no content part"));
         };
+        parts += 1;
+        if parts > MAX_FORM_PARTS {
+            return Err(form_invalid("body", "the form has too many parts"));
+        }
         if part.name == "content" {
             break part
                 .filename
                 .ok_or_else(|| form_invalid("content", "a file part with a filename"))?;
         }
         if part.filename.is_some() {
-            // Signatures and other files ride along; this story stores none.
+            // Signatures and other files ride along; this story stores
+            // none, but their bytes count against the bound.
+            while let Some(c) = form.chunk().await? {
+                read += c.len();
+                if read > MAX_FORM_BEFORE_CONTENT {
+                    return Err(too_big());
+                }
+            }
             continue;
         }
         let v = form.text(MAX_FORM_FIELD).await?;
-        // Repeated fields (classifiers, requires_dist) keep their first value.
-        fields.entry(part.name).or_insert(v);
+        read += v.len();
+        if read > MAX_FORM_BEFORE_CONTENT {
+            return Err(too_big());
+        }
+        // Repeated fields (classifiers, requires_dist) keep their first
+        // value; a field naming the upload may not say two things.
+        match fields.get(&part.name) {
+            Some(prev) if prev != &v && SINGLE_FIELDS.contains(&part.name.as_str()) => {
+                return Err(form_invalid(
+                    &part.name,
+                    "given twice with different values",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                fields.insert(part.name, v);
+            }
+        }
     };
+    if filename.len() > MAX_FORM_FILENAME {
+        return Err(form_invalid("content", "a filename of at most 255 bytes"));
+    }
     match fields.get(":action").map(String::as_str) {
         Some("file_upload") => {}
         _ => return Err(form_invalid(":action", "file_upload")),
@@ -785,6 +836,9 @@ async fn form_upload(
     let version = fields
         .get("version")
         .ok_or_else(|| form_invalid("version", "required before content"))?;
+    if version.len() > MAX_FORM_VERSION {
+        return Err(form_invalid("version", "at most 128 bytes"));
+    }
     let package = t.normalise_name(raw_name).map_err(|e| e.into_error())?;
     let target = Target::Package {
         org: &o.name,

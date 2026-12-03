@@ -524,7 +524,15 @@ async fn proxy_first_fetch_within_the_hold_with_real_clients() {
             // The client's file request is held, then refused: no scanner
             // runs, so the hold cannot end any other way.
             wait_held(&reg, 1).await;
+            let held = std::time::Instant::now();
             wait_held(&reg, 0).await;
+            // The server ends the hold itself, inside pip's 15 s timeout:
+            // a longer hold would be the client giving up instead.
+            assert!(
+                held.elapsed() < std::time::Duration::from_secs(14),
+                "{c}: the hold ended after {:?}",
+                held.elapsed()
+            );
             let _scanner = pypi::scan(&reg);
             let r = run.await.unwrap();
             check(b, c, "503-retry-within-hold", &r, true);

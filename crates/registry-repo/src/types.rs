@@ -171,6 +171,11 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
         let Some(params) = match_pattern(&r.pattern, path) else {
             continue;
         };
+        // A client may percent-encode a segment (pip writes `+` as `%2B`,
+        // `!` as `%21`): the route sees what it names.
+        let Some(params) = decode_params(params) else {
+            continue;
+        };
         if r.method != method {
             path_matched = true;
             continue;
@@ -181,6 +186,37 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
         });
     }
     Err(path_matched)
+}
+
+/// Percent-decodes each parameter; `None` for a malformed escape, a
+/// value that is not UTF-8, or one that decodes to an empty, `.` or `..`
+/// segment.
+fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in params {
+        let b = v.as_bytes();
+        let mut bytes = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                let hex = b.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                bytes.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                i += 3;
+            } else {
+                bytes.push(b[i]);
+                i += 1;
+            }
+        }
+        let d = String::from_utf8(bytes).ok()?;
+        if d.is_empty() || d == "." || d == ".." {
+            return None;
+        }
+        out.insert(k, d);
+    }
+    Some(out)
 }
 
 pub(crate) fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, String>> {
@@ -657,6 +693,28 @@ mod tests {
             Err(false)
         );
         assert_eq!(match_route(&routes(), Method::Put, "simple/"), Err(true));
+        // Percent-encoded segments are decoded (pip quotes `+` and `!`).
+        let m = match_route(
+            &routes(),
+            Method::Get,
+            "files/p/1%211.0%2Blocal/p-1%211.0%2Blocal-py3-none-any.whl",
+        )
+        .unwrap();
+        assert_eq!(m.param("version"), "1!1.0+local");
+        assert_eq!(m.param("filename"), "p-1!1.0+local-py3-none-any.whl");
+        for bad in [
+            "files/p/%2e%2e/x",
+            "files/p/1.0/%zz",
+            "files/p/1.0/%+1",
+            "files/p/1.0/%ff",
+            "files/p/1.0/%2",
+        ] {
+            assert_eq!(
+                match_route(&routes(), Method::Get, bad),
+                Err(false),
+                "{bad}"
+            );
+        }
         assert_eq!(
             match_route(&routes(), Method::Get, "sha256/abc"),
             Err(false)

@@ -28,8 +28,9 @@ pub enum Local {
     Text(String),
 }
 
-/// A parsed PEP 440 version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A parsed PEP 440 version. Equality is PEP 440's, as the order's
+/// (`1.0 == 1.0.0`), so `==`, sorting and deduplication agree.
+#[derive(Clone, Debug)]
 pub struct Version {
     pub epoch: u64,
     pub release: Vec<u64>,
@@ -39,13 +40,15 @@ pub struct Version {
     pub local: Vec<Local>,
 }
 
-/// Reads a run of ASCII digits at the start of `s`.
-fn digits(s: &str) -> (Option<u64>, &str) {
+/// Reads a run of ASCII digits at the start of `s`: `Some(None)` when
+/// there is none, `None` when the run does not fit a `u64` (such a
+/// version is refused, never read as another one).
+fn digits(s: &str) -> Option<(Option<u64>, &str)> {
     let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     if end == 0 {
-        return (None, s);
+        return Some((None, s));
     }
-    (s[..end].parse().ok(), &s[end..])
+    Some((Some(s[..end].parse().ok()?), &s[end..]))
 }
 
 /// Drops one optional separator (`.`, `-` or `_`).
@@ -74,7 +77,7 @@ impl Version {
         }
         let mut release = Vec::new();
         loop {
-            let (n, rest) = digits(s);
+            let (n, rest) = digits(s)?;
             release.push(n?);
             s = rest;
             match s.strip_prefix('.') {
@@ -96,7 +99,7 @@ impl Version {
         ] {
             if let Some(rest) = after_sep.strip_prefix(spelling) {
                 let rest = sep(rest);
-                let (n, rest) = digits(rest);
+                let (n, rest) = digits(rest)?;
                 pre = Some((phase, n.unwrap_or(0)));
                 s = rest;
                 break;
@@ -106,7 +109,7 @@ impl Version {
         if let Some(rest) = s.strip_prefix('-')
             && rest.starts_with(|c: char| c.is_ascii_digit())
         {
-            let (n, rest) = digits(rest);
+            let (n, rest) = digits(rest)?;
             post = n;
             s = rest;
         } else {
@@ -114,7 +117,7 @@ impl Version {
             for spelling in ["post", "rev", "r"] {
                 if let Some(rest) = after_sep.strip_prefix(spelling) {
                     let rest = sep(rest);
-                    let (n, rest) = digits(rest);
+                    let (n, rest) = digits(rest)?;
                     post = Some(n.unwrap_or(0));
                     s = rest;
                     break;
@@ -125,7 +128,7 @@ impl Version {
         let after_sep = sep(s);
         if let Some(rest) = after_sep.strip_prefix("dev") {
             let rest = sep(rest);
-            let (n, rest) = digits(rest);
+            let (n, rest) = digits(rest)?;
             dev = Some(n.unwrap_or(0));
             s = rest;
         }
@@ -138,9 +141,10 @@ impl Version {
                 if part.is_empty() || !part.chars().all(|c| c.is_ascii_alphanumeric()) {
                     return None;
                 }
-                local.push(match part.parse::<u64>() {
-                    Ok(n) if part.chars().all(|c| c.is_ascii_digit()) => Local::Num(n),
-                    _ => Local::Text(part.to_owned()),
+                local.push(if part.chars().all(|c| c.is_ascii_digit()) {
+                    Local::Num(part.parse().ok()?)
+                } else {
+                    Local::Text(part.to_owned())
                 });
             }
         }
@@ -243,6 +247,14 @@ impl Ord for Version {
     }
 }
 
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Version {}
+
 impl PartialOrd for Version {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -290,7 +302,21 @@ mod tests {
         ] {
             assert_eq!(canonical(raw).as_deref(), Some(want), "{raw}");
         }
-        for bad in ["", "abc", "1.0+", "1..0", "1.0-", "1.0.x", "1.0+a/b"] {
+        for bad in [
+            "",
+            "abc",
+            "1.0+",
+            "1..0",
+            "1.0-",
+            "1.0.x",
+            "1.0+a/b",
+            // A number past u64 is refused, never read as 0 or dropped.
+            "1.0a99999999999999999999",
+            "1.0-99999999999999999999",
+            "1.0.post99999999999999999999",
+            "1.0.dev99999999999999999999",
+            "1.0+99999999999999999999",
+        ] {
             assert_eq!(canonical(bad), None, "{bad}");
         }
     }
@@ -341,6 +367,12 @@ mod tests {
             Ordering::Equal
         );
         assert_eq!(order("1.10", "1.9"), Ordering::Greater);
+        assert_eq!(
+            Version::parse("1.0"),
+            Version::parse("1.0.0"),
+            "equality agrees with the order"
+        );
+        assert_ne!(Version::parse("1.0"), Version::parse("1.0.post0"));
         assert!(Version::parse("2.0rc1").unwrap().is_prerelease());
     }
 }

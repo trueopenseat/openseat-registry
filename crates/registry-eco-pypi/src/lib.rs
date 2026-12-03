@@ -195,16 +195,19 @@ impl RepoType for PypiType {
                 "versions disagree: metadata {meta_version}, filename {file_version}, upload {up_version}"
             )));
         }
+        // The version is keyed by the filename's spelling: one filename is
+        // then one claim, whatever text the metadata or the form used for
+        // an equal version (`1.0` and `1.0.0` would otherwise be two).
         Ok(ValidatedArtifact {
             package: package.clone(),
-            version: meta_version.clone(),
+            version: file_version.clone(),
             filename: up.filename.clone(),
             media_type: match r.kind {
                 Kind::Wheel => WHEEL_MEDIA_TYPE,
                 Kind::Sdist | Kind::SdistZip => SDIST_MEDIA_TYPE,
             }
             .to_owned(),
-            purl: format!("pkg:pypi/{package}@{meta_version}"),
+            purl: format!("pkg:pypi/{package}@{file_version}"),
         })
     }
 
@@ -242,7 +245,8 @@ impl RepoType for PypiType {
     }
 
     /// The core metadata of a wheel, and of an sdist whose metadata is
-    /// version 2.2 or later (PEP 643: only then is it reliable).
+    /// version 2.2 or later and marks no field `Dynamic` (PEP 643: only
+    /// then is it what the build will produce).
     fn sidecars(
         &self,
         a: &ValidatedArtifact,
@@ -251,12 +255,14 @@ impl RepoType for PypiType {
         let r = read(&a.filename, archive)?;
         let reliable = match r.kind {
             Kind::Wheel => true,
-            Kind::Sdist | Kind::SdistZip => r
-                .meta
-                .get("Metadata-Version")
-                .and_then(version::Version::parse)
-                .zip(version::Version::parse("2.2"))
-                .is_some_and(|(v, min)| v >= min),
+            Kind::Sdist | Kind::SdistZip => {
+                r.meta
+                    .get("Metadata-Version")
+                    .and_then(version::Version::parse)
+                    .zip(version::Version::parse("2.2"))
+                    .is_some_and(|(v, min)| v >= min)
+                    && r.meta.get("Dynamic").is_none()
+            }
         };
         if !reliable {
             return Ok(Vec::new());
@@ -381,6 +387,56 @@ mod tests {
         let v = t.validate(&u, &a).unwrap();
         assert_eq!(v.media_type, SDIST_MEDIA_TYPE);
         assert_eq!(t.sidecars(&v, &a).unwrap().len(), 1, "metadata 2.2+");
+    }
+
+    #[test]
+    fn one_filename_is_one_version_key() {
+        let t = PypiType::new();
+        // The metadata says `1.0`, the filename `1.0.0`: keyed by the
+        // filename, as an upload whose metadata says `1.0.0` is.
+        let mut d = Dist::new("acme", "1.0");
+        let bytes = d.wheel();
+        d.version = "1.0.0".into();
+        let name = d.wheel_name();
+        let (u, a) = up("acme", "1.0", &name, &bytes);
+        let v = t.validate(&u, &a).unwrap();
+        let (u2, a2) = up("acme", "1.0.0", &name, &d.wheel());
+        let v2 = t.validate(&u2, &a2).unwrap();
+        assert_eq!(
+            (v.version.as_str(), v2.version.as_str()),
+            ("1.0.0", "1.0.0")
+        );
+        assert_eq!(v.purl, "pkg:pypi/acme@1.0.0");
+    }
+
+    #[test]
+    fn sdist_metadata_is_served_only_when_reliable() {
+        let t = PypiType::new();
+        let mut cases = Vec::new();
+        let mut old = Dist::new("acme", "1.0");
+        old.metadata_version = "2.1".into();
+        cases.push((old.sdist_name(), old.sdist(), 0));
+        // `Dynamic` is not in the fixture: write a PKG-INFO with it.
+        let dynamic = Dist::new("acme", "1.0");
+        let text = format!("{}Dynamic: Requires-Dist\n", dynamic.metadata_text());
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut h = tar::Header::new_gnu();
+        h.set_size(text.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, "acme-1.0/PKG-INFO", text.as_bytes())
+            .unwrap();
+        let gz = b.into_inner().unwrap().finish().unwrap();
+        cases.push((dynamic.sdist_name(), gz, 0));
+        cases.push((dynamic.sdist_name(), dynamic.sdist(), 1));
+        for (name, bytes, want) in cases {
+            let (u, a) = up("acme", "1.0", &name, &bytes);
+            let v = t.validate(&u, &a).unwrap();
+            assert_eq!(t.sidecars(&v, &a).unwrap().len(), want, "{name}");
+        }
     }
 
     #[test]
