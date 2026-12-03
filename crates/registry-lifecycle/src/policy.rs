@@ -1032,6 +1032,58 @@ pub fn fault_rejects(code: &str, transient: bool) -> bool {
     !transient && code == RegistryCode::ExtLimitExceeded.as_str()
 }
 
+/// How many times a new upload is evaluated again after a machine fault
+/// of its `decide()` script (a wall clock, a full extension pool) before
+/// it falls back to review (ADR-003 ruling 9: "retry"; story 4.4 review
+/// F6). With [`MACHINE_RETRY_BASE`] the retries come 30 s, 1, 2, 4 and 8
+/// minutes apart: about a quarter of an hour of a busy machine before a
+/// person is asked.
+pub const MACHINE_RETRIES: u32 = 5;
+
+/// The delay before the first retry after a machine fault; each next one
+/// doubles it.
+pub const MACHINE_RETRY_BASE: Millis = 30_000;
+
+/// The delay before retry `n` (1-based) after a machine fault:
+/// `MACHINE_RETRY_BASE * 2^(n-1)`.
+pub fn machine_retry_delay(n: u32) -> Millis {
+    MACHINE_RETRY_BASE.saturating_mul(1 << (n.clamp(1, 16) - 1))
+}
+
+/// The policy `api` a `[decide]` script declares (`policy(api = N)`),
+/// read from its text, for callers who may not see the script (story
+/// 4.4 review F8). Every stored script passed the host's load at save,
+/// which requires that call.
+pub fn declared_api(script: &str) -> Option<i64> {
+    script.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix("policy(")?;
+        let rest = rest.trim_start().strip_prefix("api")?;
+        let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    })
+}
+
+/// A normalised (or effective) set as a caller who is not an
+/// installation admin sees it: a `[decide]` table is only its digest and
+/// policy api, never the script text (story 4.4 review F8, owner
+/// decision; OQ-45: scripts are the operator's).
+pub fn without_script(normalised: &Value) -> Value {
+    let mut v = normalised.clone();
+    if let Some(d) = v.get_mut("decide").and_then(Value::as_object_mut) {
+        let api = d.get("api").and_then(Value::as_i64).or_else(|| {
+            d.get("script")
+                .and_then(Value::as_str)
+                .and_then(declared_api)
+        });
+        let digest = d.get("digest").cloned().unwrap_or(Value::Null);
+        d.clear();
+        d.insert("digest".into(), digest);
+        d.insert("api".into(), json!(api));
+    }
+    v
+}
+
 /// Applies a script's answer to the declarative outcome: only `Allow` is
 /// refined, and only to itself, `NeedsReview` or `Deny`; a fault is
 /// `Failed`. Every other outcome stands as it is (AD-10; arch-epic E03:
@@ -1662,6 +1714,33 @@ mod tests {
         assert!(over.is_empty(), "{over:?}");
         let org_api = PolicySet::org(Some(&with_api));
         assert!(org_api.widenings(&with_script("", ALLOW)).is_empty());
+    }
+
+    /// Review F6: machine-fault retries back off 30 s, 1, 2, 4, 8 min.
+    #[test]
+    fn machine_retries_back_off_by_doubling() {
+        let d: Vec<Millis> = (1..=MACHINE_RETRIES).map(machine_retry_delay).collect();
+        assert_eq!(d, vec![30_000, 60_000, 120_000, 240_000, 480_000]);
+    }
+
+    /// Review F8 (owner decision): callers who are not installation
+    /// admins see a script's digest and api, never its text.
+    #[test]
+    fn without_the_script_only_digest_and_api_remain() {
+        let script = "policy(api = 1)\n\ndef decide(ctx):\n    return allow\n";
+        let text = format!("api = 1\nmin_age = \"1h\"\n[decide]\nscript = '''\n{script}'''\n");
+        let set = PolicySet::org(Some(&Stated::parse(&text).unwrap()));
+        let v = without_script(set.normalised());
+        assert_eq!(
+            v["decide"],
+            json!({ "digest": script_digest(script), "api": 1 })
+        );
+        assert_eq!(v["min_age"], set.normalised()["min_age"]);
+        assert!(!v.to_string().contains("return allow"));
+        assert_eq!(declared_api("  policy( api=2 )\n"), Some(2));
+        assert_eq!(declared_api("def decide(ctx):\n"), None);
+        let plain = PolicySet::org(None);
+        assert_eq!(without_script(plain.normalised()), *plain.normalised());
     }
 
     #[test]

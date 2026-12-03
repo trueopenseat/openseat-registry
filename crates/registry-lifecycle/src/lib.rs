@@ -1196,18 +1196,64 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         Ok(with(w, extra))
                     }
                     // The decide() script failed (E04 story 4.4): never
-                    // published. `fail_mode` decides between review and
-                    // rejection only for a deterministic limit breach
+                    // published. A machine fault (wall clock, full pool)
+                    // leaves the upload `scanning` and evaluates it again
+                    // later, backing off, up to MACHINE_RETRIES times
+                    // (ADR-003 ruling 9: retry; review F6). Then, or for
+                    // any other fault, `fail_mode` decides between review
+                    // and rejection only for a deterministic limit breach
                     // (ticks, heap, result); the operator's fault (a
                     // script error, a bad result, a script that no longer
-                    // loads) and the machine's (wall clock, full pool)
-                    // hold for review whatever it says: neither leaves a
-                    // `rejected` decision (ADR-003 ruling 9).
+                    // loads) and the machine's hold for review whatever
+                    // it says: neither leaves a `rejected` decision.
                     Outcome::Failed {
                         code,
                         problem,
                         transient,
                     } => {
+                        let mut retries = None;
+                        if transient {
+                            // A retry already waiting (the evaluation
+                            // that follows a recorded verdict, a sweep)
+                            // is not another try: the timer stands.
+                            if d.not_before.is_some_and(|t| t > now) {
+                                return Ok(moved.then(|| stay(extra)).into_iter().collect());
+                            }
+                            let tries = self.machine_retries(d.id).await?;
+                            if tries < policy::MACHINE_RETRIES {
+                                let n = tries + 1;
+                                let at = now + policy::machine_retry_delay(n);
+                                tracing::warn!(
+                                    decision = %d.id,
+                                    retry = n,
+                                    code = %code,
+                                    "a decide() script could not run (the machine's fault): retrying later"
+                                );
+                                ob.event(ev_for(
+                                    ev::POLICY_EVALUATION_FAILED,
+                                    &p,
+                                    repo,
+                                    d,
+                                    json!({
+                                        "decision_id": d.id.to_string(),
+                                        "policy_revision": revision,
+                                        "state": d.state.as_str(),
+                                        "rule": policy::DECIDE_RULE,
+                                        "code": code,
+                                        "problem": problem,
+                                        "transient": true,
+                                        "retry": n,
+                                        "retries": policy::MACHINE_RETRIES,
+                                        "retry_at": registry_types::time::rfc3339(at),
+                                    }),
+                                ));
+                                extra.not_before = Some(Some(at));
+                                ob.job(reevaluate_decision_job(repo.id, artifact.id, at));
+                                return Ok(vec![stay(extra)]);
+                            }
+                            retries = Some(tries);
+                            extra.not_before = d.not_before.map(|_| None);
+                        }
                         let reject =
                             policy::fault_rejects(&code, transient) && set.fail_mode() == "reject";
                         let w = self.plan(
@@ -1222,12 +1268,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             None,
                             Some(RegistryCode::PolicyEvaluationFailed.as_str()),
                             None,
-                            Some(json!({
-                                "rule": policy::DECIDE_RULE,
-                                "code": code,
-                                "problem": problem,
-                                "fail_mode": if reject { "reject" } else { "review" },
-                            })),
+                            Some({
+                                let mut detail = json!({
+                                    "rule": policy::DECIDE_RULE,
+                                    "code": code,
+                                    "problem": problem,
+                                    "fail_mode": if reject { "reject" } else { "review" },
+                                });
+                                if let Some(n) = retries {
+                                    detail["retries"] = json!(n);
+                                }
+                                detail
+                            }),
                             None,
                             ob,
                         )?;
@@ -1298,6 +1350,39 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             .await?;
                         Ok(with_all(ws, extra))
                     }
+                    // AD-65 `Failed` on a published or yanked file: it
+                    // stays served, but no policy judges it while the
+                    // script fails, so each new judgement (a new policy
+                    // revision, a new verdict) that fails is recorded as
+                    // `policy.evaluation_failed`, which /notifications
+                    // shows (review F7; delivery is E12's).
+                    Outcome::Failed {
+                        code,
+                        problem,
+                        transient,
+                    } if moved || fresh => {
+                        tracing::warn!(
+                            decision = %d.id,
+                            code = %code,
+                            "a decide() script fails on a served file: it stays served"
+                        );
+                        ob.event(ev_for(
+                            ev::POLICY_EVALUATION_FAILED,
+                            &p,
+                            repo,
+                            d,
+                            json!({
+                                "decision_id": d.id.to_string(),
+                                "policy_revision": revision,
+                                "state": d.state.as_str(),
+                                "rule": policy::DECIDE_RULE,
+                                "code": code,
+                                "problem": problem,
+                                "transient": transient,
+                            }),
+                        ));
+                        Ok(vec![stay(extra)])
+                    }
                     _ => Ok(moved.then(|| stay(extra)).into_iter().collect()),
                 }
             }
@@ -1349,6 +1434,21 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             // Admin quarantines are never cleared by policy.
             _ => Ok(moved.then(|| stay(extra)).into_iter().collect()),
         }
+    }
+
+    /// How many machine-fault retries decision `d` has had: its
+    /// `policy.evaluation_failed` events (a `scanning` decision records
+    /// one per retry and nothing else of that type; review F6).
+    async fn machine_retries(&self, d: DecisionId) -> Result<u32> {
+        let filter = AuditFilter {
+            subject_kind: Some(subject::DECISION.to_owned()),
+            subject_id: Some(d.to_string()),
+            event_type: Some(ev::POLICY_EVALUATION_FAILED.to_owned()),
+            ..AuditFilter::default()
+        };
+        let limit = i64::from(policy::MACHINE_RETRIES) + 1;
+        let found = self.store.search_events(&filter, 0, limit).await?;
+        Ok(u32::try_from(found.len()).unwrap_or(u32::MAX))
     }
 
     /// `published → quarantined` by policy, closing the open membership.
@@ -2860,13 +2960,14 @@ pub fn priority_band(prio: i64) -> &'static str {
 /// a person never stands in for a script that cannot answer (E04 story
 /// 4.4); fixing the script is the way out.
 fn script_blocks(o: &Outcome, verb: &str) -> Error {
-    let (code, problem, transient) = match o {
+    // The script's raw error is the operator's (review F8, owner
+    // decision): the caller gets its code; the problem is in the
+    // operator's log and in events only installation admins read whole.
+    let (code, transient) = match o {
         Outcome::Failed {
-            code,
-            problem,
-            transient,
-        } => (code.as_str(), problem.as_str(), *transient),
-        _ => ("", "", false),
+            code, transient, ..
+        } => (code.as_str(), *transient),
+        _ => ("", false),
     };
     // The machine's fault (a full pool, a wall clock) clears by itself:
     // `request.busy` (503, Retry-After), not a refusal (ADR-003 ruling 9).
@@ -2875,7 +2976,7 @@ fn script_blocks(o: &Outcome, verb: &str) -> Error {
             RegistryCode::RequestBusy,
             format!("the policy's decide() script could not run now: the file cannot be {verb} yet; retry shortly"),
         )
-        .with_detail(json!({ "outcome": o.name(), "code": code, "problem": problem }));
+        .with_detail(json!({ "outcome": o.name(), "code": code }));
     }
     Error::new(
         RegistryCode::PolicyApprovalBlocked,
@@ -2885,7 +2986,6 @@ fn script_blocks(o: &Outcome, verb: &str) -> Error {
         "outcome": o.name(),
         "findings": Vec::<String>::new(),
         "code": code,
-        "problem": problem,
     }))
 }
 

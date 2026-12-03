@@ -1185,7 +1185,27 @@ async fn transition(
     ))
 }
 
-/// An event as the API shows it (events.yaml envelope).
+/// An event as a caller sees it: one who may not read `[decide]`
+/// scripts whole (not an installation admin) gets a failed evaluation's
+/// code without the script's raw error, `problem` (story 4.4 review F8,
+/// owner decision).
+pub(super) fn event_json_for(e: &registry_store::Event, scripts: bool) -> Value {
+    let mut v = event_json(e);
+    let failed = e.event_type == ev::POLICY_EVALUATION_FAILED
+        || e.reason.as_deref() == Some(RegistryCode::PolicyEvaluationFailed.as_str());
+    if !scripts && failed {
+        let payload = &mut v["payload"];
+        if let Some(m) = payload.as_object_mut() {
+            m.remove("problem");
+        }
+        if let Some(m) = payload.get_mut("detail").and_then(Value::as_object_mut) {
+            m.remove("problem");
+        }
+    }
+    v
+}
+
+/// An event as the API shows it whole (events.yaml envelope).
 pub(super) fn event_json(e: &registry_store::Event) -> Value {
     json!({
         "seq": e.seq,

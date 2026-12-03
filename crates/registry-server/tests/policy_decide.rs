@@ -122,6 +122,19 @@ async fn event_of(reg: &Reg, id: &str, ty: &str) -> Value {
         .unwrap_or_else(|| panic!("no {ty} for {id}"))
 }
 
+/// `/notifications` after `seq`, as `token`.
+async fn notifications(reg: &Reg, token: &str, seq: i64) -> Vec<Value> {
+    let r = reg
+        .send(
+            reg.http
+                .get(format!("{}/api/v1/notifications?after={seq}", reg.base))
+                .bearer_auth(token),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    r.json()["items"].as_array().unwrap().clone()
+}
+
 /// POSTs `transition` on decision `id` as `token`, at its current revision.
 async fn transition(reg: &Reg, token: &str, id: &str, transition: &str) -> Resp {
     let d = reg.decision(id).await;
@@ -345,11 +358,87 @@ async fn crit1_crit2_crit4_a_script_refines_and_its_digest_is_the_revision() {
             })
             .collect();
         assert!(moved.is_empty(), "{moved:?}");
+        // Review F7: the served file whose script now fails is recorded
+        // as `policy.evaluation_failed` and shown in /notifications; the
+        // script's raw error only to installation admins (F8).
+        let failed = |items: &[Value]| -> Vec<Value> {
+            items
+                .iter()
+                .filter(|e| {
+                    e["type"] == "policy.evaluation_failed" && e["subject"]["id"] == apache.as_str()
+                })
+                .cloned()
+                .collect()
+        };
+        let whole = failed(&notifications(&reg, &reg.token, seq).await);
+        assert_eq!(whole.len(), 1, "{whole:?}");
+        let p = &whole[0]["payload"];
+        assert_eq!(p["state"], "published", "{p}");
+        assert_eq!(p["code"], "ext.script_error", "{p}");
+        assert_eq!(p["policy_revision"], rev_d.as_str(), "{p}");
+        assert!(
+            p["problem"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("decide")),
+            "{p}"
+        );
+        let admin = org_admin(&reg).await;
+        let theirs = failed(&notifications(&reg, &admin, seq).await);
+        assert_eq!(theirs.len(), 1, "{theirs:?}");
+        assert_eq!(theirs[0]["payload"]["code"], "ext.script_error");
+        assert!(theirs[0]["payload"].get("problem").is_none(), "{theirs:?}");
+        let r = reg
+            .send(
+                reg.http
+                    .get(format!(
+                        "{}/api/v1/audit?org=default&type=policy.evaluation_failed",
+                        reg.base
+                    ))
+                    .bearer_auth(&admin),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let audited = failed(r.json()["items"].as_array().unwrap());
+        assert_eq!(audited.len(), 1, "{}", r.json());
+        assert!(
+            audited[0]["payload"].get("problem").is_none(),
+            "{audited:?}"
+        );
+        // Review F8 (owner decision): the organisation admin sees the
+        // script's digest and api, never its text; the operator sees it.
+        let theirs = reg
+            .send(
+                reg.http
+                    .get(format!("{}/api/v1/orgs/default/repos/lic/policy", reg.base))
+                    .bearer_auth(&admin),
+            )
+            .await;
+        assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.json());
+        let v = theirs.json();
+        let want = json!({ "digest": digest_of(SCRIPT_D), "api": 1 });
+        assert_eq!(v["effective"]["decide"], want, "{v}");
+        assert_eq!(v["repo_set"]["normalised"]["decide"], want, "{v}");
+        assert_eq!(v["repo_set"]["script_withheld"], true, "{v}");
+        let source = v["repo_set"]["source"].as_str().unwrap();
+        assert!(!source.contains("decide"), "{source}");
+        assert!(source.contains("fail_mode"), "{source}");
+        assert!(!v.to_string().contains("nope"), "{v}");
+        let ours = reg.admin_get("/api/v1/orgs/default/repos/lic/policy").await;
+        assert_eq!(ours.json()["effective"]["decide"]["script"], SCRIPT_D);
+        assert!(
+            ours.json()["repo_set"]["source"]
+                .as_str()
+                .unwrap()
+                .contains(SCRIPT_D)
+        );
+        assert!(ours.json()["repo_set"].get("script_withheld").is_none());
         // Review G2: while the script fails, a clear is blocked as failed.
         let r = transition(&reg, &reg.token, &mit, "clear").await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
         assert_eq!(r.json()["code"], "policy.approval_blocked");
         assert_eq!(r.json()["detail"]["outcome"], "failed");
+        assert_eq!(r.json()["detail"]["code"], "ext.script_error");
+        assert!(r.json()["detail"].get("problem").is_none(), "{}", r.json());
         assert_eq!(
             on_revision(&reg, &mit, &rev_d).await["state"],
             "quarantined"
@@ -500,7 +589,19 @@ async fn crit3_a_failing_script_fails_closed() {
             .await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.json());
             let id = upload(&reg, name, "pkg", stub_archive("pkg", "1.0", None, None)).await;
-            let d = wait_for(&reg, &id, state, |d| d["state"] == state).await;
+            // A slow machine's wall clock is retried later (review F6):
+            // it stays `scanning` with a retry recorded, never rejected.
+            let d = wait_for(&reg, &id, state, |d| {
+                d["state"] == state || (name == "spins" && d["not_before"].is_string())
+            })
+            .await;
+            if d["state"] == "scanning" {
+                let e = event_of(&reg, &id, "policy.evaluation_failed").await;
+                assert_eq!(e["payload"]["code"], code, "{e}");
+                assert_eq!(e["payload"]["retry"], 1, "{e}");
+                ids.push(id);
+                continue;
+            }
             assert_eq!(d["reason"], "policy.evaluation_failed", "{d}");
             let ty = if state == "rejected" {
                 "decision.rejected"
@@ -535,6 +636,9 @@ async fn crit3_a_failing_script_fails_closed() {
         assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
         assert_eq!(r.json()["code"], "policy.approval_blocked");
         assert_eq!(r.json()["detail"]["outcome"], "failed");
+        // Review F8: a reviewer gets the code, not the script's error.
+        assert_eq!(r.json()["detail"]["code"], "ext.script_error");
+        assert!(r.json()["detail"].get("problem").is_none(), "{}", r.json());
         assert_eq!(reg.decision(&id).await["state"], "awaiting_review");
 
         // Review G1: a stage-only upload held for `publish` cannot be

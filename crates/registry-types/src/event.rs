@@ -67,6 +67,12 @@ pub const DECISION_APPROVAL_RECORDED: &str = "decision.approval_recorded";
 /// E03 (AD-63): an organisation or repository policy set was saved or
 /// removed.
 pub const POLICY_UPDATED: &str = "policy.updated";
+/// E04 (story 4.4, AD-65 `Failed`): a policy's `decide()` script could not
+/// judge a current decision that stays where it is: a `scanning` one
+/// retried after a machine fault (`retry`, `retry_at`), or a published
+/// or yanked one that stays served (no policy judges it until the script
+/// answers again).
+pub const POLICY_EVALUATION_FAILED: &str = "policy.evaluation_failed";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {

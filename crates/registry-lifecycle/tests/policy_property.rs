@@ -1163,6 +1163,10 @@ async fn a_failing_decide_script_follows_fail_mode_unless_the_machine_failed() {
         lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
             .await
             .unwrap();
+        if transient {
+            // The machine's fault is retried first (review F6).
+            exhaust_machine_retries(&w, &lc, &d, &a).await;
+        }
         let now = state_of(&w, d.id).await;
         assert_eq!(now.state, state, "{name}");
         assert_eq!(now.reason.as_deref(), Some("policy.evaluation_failed"));
@@ -1198,7 +1202,196 @@ async fn a_failing_decide_script_follows_fail_mode_unless_the_machine_failed() {
             "review"
         };
         assert_eq!(detail["fail_mode"], mode, "{name}: {detail}");
+        let retries = if transient {
+            json!(registry_lifecycle::policy::MACHINE_RETRIES)
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(detail["retries"], retries, "{name}: {detail}");
     }
+}
+
+/// Evaluates `d` at each machine-fault retry until none is left: every
+/// retry leaves it `scanning`, records `policy.evaluation_failed` and
+/// sets `not_before` at the next backoff step.
+async fn exhaust_machine_retries(
+    w: &World,
+    lc: &Lifecycle<SqlStore>,
+    d: &registry_store::Decision,
+    a: &registry_store::Artifact,
+) {
+    for n in 1..=registry_lifecycle::policy::MACHINE_RETRIES {
+        let held = state_of(w, d.id).await;
+        assert_eq!(held.state, DecisionState::Scanning, "retry {n}");
+        let at = held.not_before.expect("a retry timer");
+        assert_backoff(w, at, n);
+        assert_eq!(retry_events(lc, d.id).await.len(), n as usize);
+        w.clock.set(at);
+        lc.reevaluate_artifact(a.id).await.unwrap();
+    }
+}
+
+/// `at` is retry `n`'s backoff after an evaluation just now (the test
+/// clock runs with real time).
+fn assert_backoff(w: &World, at: i64, n: u32) {
+    let from = at - registry_lifecycle::policy::machine_retry_delay(n);
+    let now = w.clock.now();
+    assert!(
+        from <= now && now - from < 10_000,
+        "retry {n}: {at} at {now}"
+    );
+}
+
+/// The `policy.evaluation_failed` events of decision `id`.
+async fn retry_events(lc: &Lifecycle<SqlStore>, id: DecisionId) -> Vec<registry_store::Event> {
+    lc.store()
+        .events_after(0, 1000, None, Some("policy.evaluation_failed"))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.subject_id == id.to_string())
+        .collect()
+}
+
+/// A `decide()` runner that allows every file.
+struct Allows;
+
+impl registry_lifecycle::policy::DecideRunner for Allows {
+    fn check<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> registry_lifecycle::policy::BoxFuture<
+        'a,
+        Result<i64, registry_lifecycle::policy::CheckError>,
+    > {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        _: &'a registry_lifecycle::policy::DecideScript,
+        _: serde_json::Value,
+    ) -> registry_lifecycle::policy::BoxFuture<
+        'a,
+        Result<registry_lifecycle::policy::ScriptAnswer, registry_lifecycle::policy::ScriptFault>,
+    > {
+        Box::pin(async { Ok(registry_lifecycle::policy::ScriptAnswer::Allow) })
+    }
+}
+
+fn faulty(w: &World, code: &str, transient: bool) -> Lifecycle<SqlStore> {
+    w.lc.clone()
+        .decide_runner(Arc::new(Faulty(registry_lifecycle::policy::ScriptFault {
+            code: code.into(),
+            message: "decide: it failed".into(),
+            transient,
+        })))
+}
+
+/// Review F6: a machine fault (a full pool, a wall clock) leaves a new
+/// upload `scanning` and evaluates it again by the decision timer, 30 s,
+/// then 1 min later; an evaluation before the timer is due is not
+/// another try; once the machine answers, the upload is published,
+/// never held for a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_fault_is_retried_with_backoff_until_the_script_answers() {
+    let w = world().await;
+    let repo = second_repo(&w, "retry").await;
+    put_set(
+        &w,
+        &repo,
+        "api = 1\nfail_mode = \"reject\"\n[decide]\nscript = \"policy(api = 1)\"\n",
+    )
+    .await;
+    let busy = faulty(&w, "request.busy", true);
+    let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "retrypkg").await;
+    busy.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let held = state_of(&w, d.id).await;
+    assert_eq!(held.state, DecisionState::Scanning);
+    assert_backoff(&w, held.not_before.unwrap(), 1);
+    let events = retry_events(&busy, d.id).await;
+    assert_eq!(events.len(), 1);
+    let p = &events[0].payload;
+    assert_eq!(p["retry"], 1, "{p}");
+    assert_eq!(p["code"], "request.busy", "{p}");
+    assert_eq!(p["state"], "scanning", "{p}");
+    assert_eq!(p["transient"], true, "{p}");
+    // Not yet due: the timer stands, no try is counted.
+    busy.reevaluate_artifact(a.id).await.unwrap();
+    assert_eq!(retry_events(&busy, d.id).await.len(), 1);
+    assert_eq!(state_of(&w, d.id).await.not_before, held.not_before);
+    // Due: the second try fails too and backs off to 1 min.
+    w.clock.set(held.not_before.unwrap());
+    assert_eq!(busy.release_due_holds(100).await.unwrap(), 1);
+    let again = state_of(&w, d.id).await;
+    assert_eq!(again.state, DecisionState::Scanning);
+    assert_backoff(&w, again.not_before.unwrap(), 2);
+    assert_eq!(retry_events(&busy, d.id).await.len(), 2);
+    // The machine recovers: the next try publishes.
+    w.clock.set(again.not_before.unwrap());
+    let ok = w.lc.clone().decide_runner(Arc::new(Allows));
+    ok.reevaluate_artifact(a.id).await.unwrap();
+    let done = state_of(&w, d.id).await;
+    assert_eq!(done.state, DecisionState::Published);
+    assert_eq!(done.not_before, None);
+}
+
+/// Review F7: a published file whose script now fails stays served
+/// (AD-65), and the failing judgement is recorded once per new policy
+/// revision or verdict as `policy.evaluation_failed`, naming its code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_file_whose_script_fails_stays_and_is_recorded() {
+    let w = world().await;
+    let repo = second_repo(&w, "served").await;
+    put_set(
+        &w,
+        &repo,
+        "api = 1\n[decide]\nscript = \"policy(api = 1)\"\n",
+    )
+    .await;
+    let ok = w.lc.clone().decide_runner(Arc::new(Allows));
+    let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "servedpkg").await;
+    ok.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&w, d.id).await.state, DecisionState::Published);
+    for (n, (code, transient)) in [("ext.script_error", false), ("request.busy", true)]
+        .into_iter()
+        .enumerate()
+    {
+        let lc = faulty(&w, code, transient);
+        // A new revision (another script) re-evaluates the file.
+        put_set(
+            &w,
+            &repo,
+            &format!("api = 1\n[decide]\nscript = \"policy(api = 1)\\n# {n}\"\n"),
+        )
+        .await;
+        lc.reevaluate_repo(repo.id).await.unwrap();
+        // A sweep with nothing new records nothing more.
+        lc.reevaluate_repo(repo.id).await.unwrap();
+        let now = state_of(&w, d.id).await;
+        assert_eq!(now.state, DecisionState::Published, "{code}");
+        let events = retry_events(&lc, d.id).await;
+        assert_eq!(events.len(), n + 1, "{code}: {events:?}");
+        let p = &events[n].payload;
+        assert_eq!(p["state"], "published", "{p}");
+        assert_eq!(p["code"], code, "{p}");
+        assert_eq!(p["transient"], transient, "{p}");
+        assert_eq!(p["policy_revision"], now.policy_revision.as_str(), "{p}");
+        assert_eq!(p["problem"], "decide: it failed", "{p}");
+    }
+    assert!(
+        w.lc.store()
+            .events_after(0, 1000, Some(repo.id), None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.event_type != "decision.quarantined"),
+        "the file stays served"
+    );
 }
 
 /// Review B6, I5: while the script cannot run for the machine's reason
@@ -1222,7 +1415,9 @@ async fn an_approval_during_a_machine_fault_is_busy_not_blocked() {
                 transient,
             })))
     };
-    let lc = fault("request.busy", true);
+    // Held for review by the operator's fault (a machine fault would
+    // retry first, review F6).
+    let lc = fault("ext.script_error", false);
     let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "busypkg").await;
     lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
         .await
@@ -1243,7 +1438,13 @@ async fn an_approval_during_a_machine_fault_is_busy_not_blocked() {
             .await
             .unwrap_err();
         assert_eq!(e.code, want, "{e:?}");
-        assert_eq!(e.detail.as_ref().unwrap()["outcome"], "failed");
+        let detail = e.detail.as_ref().unwrap();
+        assert_eq!(detail["outcome"], "failed");
+        // Review F8 (owner decision): the caller gets the code, never the
+        // script's raw error.
+        assert!(detail.get("code").is_some(), "{detail}");
+        assert!(detail.get("problem").is_none(), "{detail}");
+        assert!(!e.message.contains("it failed"), "{e:?}");
         assert_eq!(
             state_of(&w, d.id).await.state,
             DecisionState::AwaitingReview
