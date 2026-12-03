@@ -242,6 +242,13 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<DecisionId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// Digests with a current `scanning` decision whose `min_age` hold
+    /// (`not_before`) is due at `now` (the release sweep, OQ-39).
+    fn due_holds(
+        &self,
+        now: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
     /// Current decisions in `state` in every repository, ordered by id,
     /// ids after `after` (the review queue, AD-66).
     fn decisions_in_state(

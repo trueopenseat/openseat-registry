@@ -210,7 +210,7 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
 }
 
 /// The tick's housekeeping: view-cache eviction every tick and, when
-/// `sweeps`, the dead-scan, staging and sign-in sweeps. Each is idempotent (a CAS
+/// `sweeps`, the dead-scan, min_age release, staging and sign-in sweeps. Each is idempotent (a CAS
 /// on the decision revision, TTL and idle cutoffs), so its writes carry no
 /// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
 /// before any of it, and a scheduler that no longer holds it does none of
@@ -231,6 +231,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
     evict_view_cache(state, state.config.scheduler.view_cache_idle.0).await;
     if sweeps {
         sweep_dead_scans(state).await;
+        release_due_holds(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
     }
@@ -256,6 +257,16 @@ async fn sweep_dead_scans(state: &AppState) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "listing dead scans failed"),
+    }
+}
+
+/// Releases the min_age holds that are due (OQ-39) even when their timer
+/// job went dead or fired early (story 3.2 review F11).
+async fn release_due_holds(state: &AppState) {
+    match state.lifecycle().release_due_holds(100).await {
+        Ok(n) if n > 0 => tracing::info!(moved = n, "released due min_age holds"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "the min_age release sweep failed"),
     }
 }
 

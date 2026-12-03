@@ -1274,3 +1274,31 @@ async fn the_first_start_moves_builtin_decisions_to_the_declarative_policy() {
         reg.stop().await;
     }
 }
+
+/// Review F7: a stored policy that requires an adapter the configuration
+/// no longer registers stops the server from starting (it would silently
+/// stop gating).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_requiring_an_unregistered_adapter_refuses_the_start() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), SCANNERS).await;
+        let reg = common::start_text(b, dir, &text).await;
+        org_repo(&reg, "default", "apps", "public").await;
+        let r = put_policy(
+            &reg,
+            "/api/v1/orgs/default/repos/apps/policy",
+            "api = 1\nrequired_adapters = [\"osv\"]\n",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let without = text.replace(
+            "[scanners.osv]\nrequired = false\nmedia_types = [\"application/vnd.openseat.stub.archive\"]\negress = \"metadata\"\n",
+            "",
+        );
+        assert_ne!(without, text);
+        let (code, message) = reg.restart_refused(&without).await;
+        assert_eq!(code, "config.invalid", "{message}");
+        assert!(message.contains("`osv`"), "{message}");
+    }
+}

@@ -40,7 +40,8 @@ CREATE TABLE approvals (
     principal_id TEXT NOT NULL,
     person_key TEXT NOT NULL,
     note TEXT,
-    UNIQUE (decision_id, person_key, action)
+    basis TEXT NOT NULL,
+    UNIQUE (decision_id, person_key, action, basis)
 );
 
 CREATE TABLE decision_flags (
@@ -57,3 +58,4 @@ CREATE TABLE decision_flags (
 ALTER TABLE decisions ADD COLUMN not_before BIGINT;
 ALTER TABLE decisions ADD COLUMN derived_from_decision_id TEXT;
 CREATE INDEX decisions_state_current ON decisions (state) WHERE current = 1;
+CREATE INDEX decisions_not_before ON decisions (not_before) WHERE current = 1 AND state = 'scanning';

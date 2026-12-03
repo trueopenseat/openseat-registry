@@ -366,6 +366,10 @@ pub struct PolicyInput<'a> {
     pub verdicts: &'a [Verdict],
     /// The type-normalised package name.
     pub package: &'a str,
+    /// A package glob normalised as the repository type normalises names
+    /// (review F10): `deny.packages`, `allow.packages` and
+    /// `review.packages` match through it.
+    pub glob: &'a (dyn Fn(&str) -> String + Sync),
     /// When the file came to be (upstream publication or staging).
     pub born: Millis,
     pub now: Millis,
@@ -393,6 +397,30 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '*')
+}
+
+/// `pattern` with each literal run between `*` and `?` normalised by
+/// `name` (a repository type's name normalisation); a run it refuses (a
+/// fragment is not always a name) is lowercased instead.
+pub fn normalise_glob(pattern: &str, name: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if !run.is_empty() {
+            out.push_str(&name(run).unwrap_or_else(|| run.to_ascii_lowercase()));
+            run.clear();
+        }
+    };
+    for c in pattern.chars() {
+        if c == '*' || c == '?' {
+            flush(&mut run, &mut out);
+            out.push(c);
+        } else {
+            run.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 /// An effective policy set: every key with its value, and its revision.
@@ -667,13 +695,13 @@ impl PolicySet {
         if self
             .list("deny.packages")
             .iter()
-            .any(|g| glob_match(g, i.package))
+            .any(|g| glob_match(&(i.glob)(g), i.package))
         {
             return deny("deny.packages", Vec::new());
         }
         if let Some(allowed) = self.values.get("allow.packages").and_then(Value::as_array) {
             let allowed: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
-            if !allowed.iter().any(|g| glob_match(g, i.package)) {
+            if !allowed.iter().any(|g| glob_match(&(i.glob)(g), i.package)) {
                 return deny("allow.packages", Vec::new());
             }
         }
@@ -754,7 +782,7 @@ impl PolicySet {
             if self
                 .list("review.packages")
                 .iter()
-                .any(|g| glob_match(g, i.package))
+                .any(|g| glob_match(&(i.glob)(g), i.package))
             {
                 return Outcome::NeedsReview {
                     rule: "review.packages".to_owned(),
@@ -809,6 +837,10 @@ mod tests {
         json!({ "id": id, "kind": "vuln", "severity": severity, "aliases": [format!("CVE-{id}")] })
     }
 
+    fn same(g: &str) -> String {
+        g.to_owned()
+    }
+
     fn set(text: &str) -> PolicySet {
         PolicySet::org(Some(&Stated::parse(text).unwrap()))
     }
@@ -822,6 +854,7 @@ mod tests {
             required,
             verdicts,
             package,
+            glob: &same,
             born: 0,
             now: 10 * 86_400_000,
         }
@@ -1211,6 +1244,37 @@ mod tests {
             "malicious.action",
             &json!("quarantine"),
             &json!("flag")
+        ));
+    }
+
+    /// Review F10: globs are normalised as the type normalises names.
+    #[test]
+    fn globs_are_normalised_like_names() {
+        let pep503 = |n: &str| -> Option<String> {
+            Some(
+                n.to_ascii_lowercase()
+                    .split(['_', '.', '-'])
+                    .collect::<Vec<_>>()
+                    .join("-"),
+            )
+        };
+        assert_eq!(normalise_glob("Evil_Pkg", pep503), "evil-pkg");
+        assert_eq!(normalise_glob("evil_*_x?", pep503), "evil-*-x?");
+        assert_eq!(normalise_glob("ABC*", |_| None), "abc*");
+        let deny = set("api = 1\n[deny]\npackages = [\"evil_pkg\"]");
+        let req = vec!["osv".to_owned()];
+        let clean = [verdict("osv", "clean", json!([]), 1)];
+        let norm = |g: &str| normalise_glob(g, pep503);
+        let i = PolicyInput {
+            glob: &norm,
+            ..input(&req, &clean, "evil-pkg")
+        };
+        assert!(
+            matches!(deny.decide(&i, false), Outcome::Deny { rule, .. } if rule == "deny.packages")
+        );
+        assert!(matches!(
+            deny.decide(&input(&req, &clean, "evil-pkg"), false),
+            Outcome::Allow { .. }
         ));
     }
 }

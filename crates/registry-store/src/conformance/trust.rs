@@ -299,6 +299,7 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
             principal_id: "u1".to_owned(),
             person_key: "user:u1".to_owned(),
             note: None,
+            basis: "sha256:b1".to_owned(),
         });
         // The compare-and-set on the state alone.
         s.transition(&[w], Outbox::new(), T0 + 4).await.unwrap();
@@ -306,6 +307,32 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
     let a = s.approvals(d.id).await.unwrap();
     assert_eq!(a.len(), 1, "the same person approves once");
     assert_eq!(a[0].person_key, "user:u1");
+    assert_eq!(a[0].basis, "sha256:b1");
+    // On another basis (policy revision and verdicts), the same person's
+    // approval is a row of its own (review F19).
+    let mut w = step(
+        &out[0],
+        DecisionState::Published,
+        DecisionState::Published,
+        MembershipOp::None,
+    );
+    w.extra.approval = Some(Approval {
+        id: RowId::new(),
+        created_at: T0 + 9,
+        repo_id: r.id,
+        artifact_id: d.artifact_id,
+        decision_id: d.id,
+        action: "approve".to_owned(),
+        principal_kind: "user".to_owned(),
+        principal_id: "u1".to_owned(),
+        person_key: "user:u1".to_owned(),
+        note: None,
+        basis: "sha256:b2".to_owned(),
+    });
+    s.transition(&[w], Outbox::new(), T0 + 9).await.unwrap();
+    let a = s.approvals(d.id).await.unwrap();
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1].basis, "sha256:b2");
 
     // Every repository's current decisions in one state, by id (the
     // review queue; review R20).
@@ -358,5 +385,31 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
             .await
             .unwrap()
             .contains(&r.id)
+    );
+
+    // Due min_age holds (the release sweep, review F11).
+    let held = stage_write(&r, "pkg", "4.0", digest(98));
+    let StageOutcome::Created(h) = s.stage(&held, Outbox::new(), T0).await.unwrap() else {
+        panic!("a new decision");
+    };
+    let mut w = step(
+        &h,
+        DecisionState::Staged,
+        DecisionState::Scanning,
+        MembershipOp::None,
+    );
+    w.extra.not_before = Some(Some(T0 + 50));
+    s.transition(&[w], Outbox::new(), T0).await.unwrap();
+    assert!(
+        !s.due_holds(T0 + 49, 100)
+            .await
+            .unwrap()
+            .contains(&digest(98))
+    );
+    assert!(
+        s.due_holds(T0 + 50, 100)
+            .await
+            .unwrap()
+            .contains(&digest(98))
     );
 }

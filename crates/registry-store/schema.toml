@@ -354,6 +354,7 @@ principal_kind = "text"
 principal_id = "text"
 person_key = "text"
 note = "text?"
+basis = "text"
 
 [tables.decision_flags]
 repo_id = "text"

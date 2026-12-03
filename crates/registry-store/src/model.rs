@@ -455,6 +455,10 @@ pub struct Approval {
     /// Who the person is, across their tokens: `<kind>:<id>`.
     pub person_key: String,
     pub note: Option<String>,
+    /// What was approved: `sha256:` of the policy revision and the
+    /// digest's completed verdicts. Only approvals on the decision's
+    /// current basis count (review F19).
+    pub basis: String,
 }
 
 /// An organisation default (`repo_id = None`) or repository policy set

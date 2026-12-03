@@ -453,6 +453,23 @@ impl LifecycleRepo for SqlStore {
         rows.iter().map(decision_from).collect()
     }
 
+    async fn due_holds(&self, now: Millis, limit: i64) -> StoreResult<Vec<Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+             WHERE d.current = 1 AND d.state = 'scanning'
+               AND d.not_before IS NOT NULL AND d.not_before <= $1
+             ORDER BY a.digest LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|t| t.parse().map_err(|_| super::corrupt("digest", t)))
+            .collect()
+    }
+
     async fn decisions_in_state(
         &self,
         state: DecisionState,

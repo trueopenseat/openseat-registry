@@ -69,6 +69,8 @@ openseat_error::codes! {
         PolicyUnknownAdapter => "policy.unknown_adapter", Some(400), Caller;
         PolicyApprovalBlocked => "policy.approval_blocked", Some(409), Caller;
         PolicyDeniedFinding => "policy.denied_finding", None, Publisher;
+        PolicyExemptionRequired => "policy.exemption_required", Some(409), Caller;
+        PolicyEvaluationFailed => "policy.evaluation_failed", None, Registry;
         JobsEgressRefused => "jobs.egress_refused", None, Registry;
     }
 }
@@ -80,7 +82,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(65));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(67));
     }
 
     #[test]

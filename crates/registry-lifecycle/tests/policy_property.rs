@@ -682,12 +682,23 @@ async fn approvals_are_by_other_people_once_each() {
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
     assert!(e.message.contains("minimum age"), "{}", e.message);
-    // Old enough: the second user publishes, and the revision move is an
-    // event before the publication.
+    // Old enough. The policy changed, so the earlier approvals were cast
+    // on another basis and no longer count (review F19): two users
+    // approve again, and the revision move is an event before the
+    // publication.
     w.clock.set(w.clock.now() + 4 * HOUR);
     let seq = w.lc.store().last_seq().await.unwrap();
+    let mid =
+        w.lc.review(&u2, d.id, true, again.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        mid.state,
+        DecisionState::AwaitingReview,
+        "u2's earlier approval is stale"
+    );
     let done =
-        w.lc.review(&u3, d.id, true, again.revision, None)
+        w.lc.review(&u3, d.id, true, mid.revision, None)
             .await
             .unwrap();
     assert_eq!(done.state, DecisionState::Published);
@@ -712,10 +723,11 @@ async fn approvals_are_by_other_people_once_each() {
     );
 }
 
-/// Review R18: one digest that cannot be evaluated does not stop the
-/// re-evaluation of a repository's other files.
+/// Review R18 and F12: a repository whose stored set cannot be read does
+/// not stop the evaluation of the files it shares with others: its own
+/// decision goes by fail_mode `review`, the others move on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_failing_digest_does_not_stop_a_repository_reevaluation() {
+async fn one_unreadable_policy_does_not_stop_a_repository_reevaluation() {
     let w = world().await;
     let repo = second_repo(&w, "mixed").await;
     let other = second_repo(&w, "broken").await;
@@ -728,7 +740,7 @@ async fn one_failing_digest_does_not_stop_a_repository_reevaluation() {
         .unwrap();
     let blob = w.blobs.promote(st, None).await.unwrap();
     let (shared, _) = stage_blob(&w, &repo, &admin, "shared", &blob).await;
-    let (_, _) = stage_blob(&w, &other, &admin, "shared", &blob).await;
+    let (theirs, _) = stage_blob(&w, &other, &admin, "shared", &blob).await;
     let (alone, _) = stage_as(&w, &repo, &admin, "alone").await;
     // The other repository's stored set no longer parses (as after a
     // parser change), so the shared digest cannot be evaluated.
@@ -741,10 +753,326 @@ async fn one_failing_digest_does_not_stop_a_repository_reevaluation() {
             .set
             .revision()
             .to_owned();
-    assert!(
-        w.lc.reevaluate_repo(repo.id).await.is_err(),
-        "the job retries"
-    );
+    w.lc.reevaluate_repo(repo.id).await.unwrap();
     assert_eq!(state_of(&w, alone.id).await.policy_revision, want);
-    assert_ne!(state_of(&w, shared.id).await.policy_revision, want);
+    assert_eq!(state_of(&w, shared.id).await.policy_revision, want);
+    let failed = state_of(&w, theirs.id).await;
+    assert_eq!(failed.state, DecisionState::AwaitingReview);
+    assert_eq!(failed.reason.as_deref(), Some("policy.evaluation_failed"));
+}
+
+/// Review F12: an upload into a repository whose policy cannot be read is
+/// staged, scanned and held for review (fail_mode `review`, never
+/// `rejected`), and its verdict is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_policy_holds_for_review_and_keeps_the_verdict() {
+    let w = world().await;
+    let repo = second_repo(&w, "unreadable").await;
+    put_set(&w, &repo, "api = 2\n").await;
+    let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "pkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let now = state_of(&w, d.id).await;
+    assert_eq!(now.state, DecisionState::AwaitingReview);
+    assert_eq!(now.reason.as_deref(), Some("policy.evaluation_failed"));
+    assert_eq!(
+        w.lc.store()
+            .verdicts_for_digest(a.digest)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Review F5: a malicious quarantine is not released by a later clean
+/// verdict nor by dropping the requirement; an admin clear releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malicious_quarantine_waits_for_an_admin_or_an_exemption() {
+    let w = world().await;
+    let repo = second_repo(&w, "mal").await;
+    let admin = Principal::bootstrap_admin();
+    let (d, a) = stage_as(&w, &repo, &admin, "pkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "malicious", malware(), "1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&w, d.id).await.reason.as_deref(),
+        Some("policy.malicious")
+    );
+    w.clock.set(w.clock.now() + 1_000);
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&w, d.id).await.state,
+        DecisionState::Quarantined,
+        "a later clean verdict does not release it"
+    );
+    // `b`'s malicious verdict counts while a policy requires `b`; then
+    // the requirement is dropped.
+    put_set(&w, &repo, "api = 1\nrequired_adapters = [\"b\"]\n").await;
+    let mut vb = verdict_of(a.digest, "malicious", malware(), "1");
+    vb.adapter = "b".into();
+    w.lc.record_verdict(None, vb).await.unwrap();
+    put_set(&w, &repo, "api = 1\n").await;
+    w.lc.reevaluate_repo(repo.id).await.unwrap();
+    let q = state_of(&w, d.id).await;
+    assert_eq!(
+        q.state,
+        DecisionState::Quarantined,
+        "never released automatically"
+    );
+    // An admin may: the policy no longer finds it malicious.
+    let cleared =
+        w.lc.transition(
+            &admin,
+            d.id,
+            registry_types::Transition::Clear,
+            q.revision,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.state, DecisionState::Published);
+}
+
+fn vuln_v1() -> serde_json::Value {
+    json!([{ "id": "V-1", "kind": "vuln", "severity": "high" }])
+}
+
+/// Review F24: an admin clear is refused while the policy still denies
+/// the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_clear_is_refused_while_the_policy_denies() {
+    let w = world().await;
+    let repo = second_repo(&w, "refuse").await;
+    let admin = Principal::bootstrap_admin();
+    let (d, a) = stage_as(&w, &repo, &admin, "pkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "findings", vuln_v1(), "1"))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&w, d.id).await.state, DecisionState::Published);
+    put_set(&w, &repo, "api = 1\n[deny]\nfindings = [\"V-1\"]\n").await;
+    w.lc.reevaluate_repo(repo.id).await.unwrap();
+    let q = state_of(&w, d.id).await;
+    assert_eq!(q.reason.as_deref(), Some("policy.denied_finding"));
+    let e =
+        w.lc.transition(
+            &admin,
+            d.id,
+            registry_types::Transition::Clear,
+            q.revision,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, RegistryCode::PolicyExemptionRequired);
+    assert_eq!(e.detail.unwrap()["findings"], json!(["V-1"]));
+    assert_eq!(
+        state_of(&w, d.id).await.revision,
+        q.revision,
+        "nothing changes"
+    );
+}
+
+async fn open_memberships(w: &World, d: DecisionId) -> Vec<registry_store::Membership> {
+    w.lc.store()
+        .memberships_of_decision(d)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.removed_seq.is_none())
+        .collect()
+}
+
+/// Review F6: a yanked file the policy now denies is unyanked and
+/// quarantined in one block (no pin serves it); a later clear yanks it
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yanked_file_the_policy_denies_is_quarantined_then_yanked_again() {
+    let w = world().await;
+    let repo = second_repo(&w, "yanked").await;
+    let admin = Principal::bootstrap_admin();
+    let (d, a) = stage_as(&w, &repo, &admin, "pkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "findings", vuln_v1(), "1"))
+        .await
+        .unwrap();
+    let p = state_of(&w, d.id).await;
+    let y =
+        w.lc.transition(
+            &admin,
+            d.id,
+            registry_types::Transition::Yank,
+            p.revision,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(y.state, DecisionState::Yanked);
+    put_set(&w, &repo, "api = 1\n[deny]\nfindings = [\"V-1\"]\n").await;
+    w.lc.reevaluate_repo(repo.id).await.unwrap();
+    let q = state_of(&w, d.id).await;
+    assert_eq!(q.state, DecisionState::Quarantined);
+    assert_eq!(q.reason.as_deref(), Some("policy.denied_finding"));
+    assert!(
+        open_memberships(&w, d.id).await.is_empty(),
+        "no membership serves it by pin"
+    );
+    // The denial goes: the clear yanks it again.
+    put_set(&w, &repo, "api = 1\n").await;
+    w.lc.reevaluate_repo(repo.id).await.unwrap();
+    assert_eq!(state_of(&w, d.id).await.state, DecisionState::Yanked);
+    let open = open_memberships(&w, d.id).await;
+    assert_eq!(open.len(), 1);
+    assert!(open[0].yanked);
+}
+
+/// Review F19: approvals count only on the basis they were cast on (the
+/// policy revision and the verdicts): a new verdict makes them stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approvals_count_only_on_their_basis() {
+    let w = world().await;
+    let repo = second_repo(&w, "basis").await;
+    put_set(
+        &w,
+        &repo,
+        "api = 1\n[review]\npackages = [\"p*\"]\ntwo_person = true\n",
+    )
+    .await;
+    let (u1, u2) = (Principal::user("u1", None), Principal::user("u2", None));
+    let (d, a) = stage_as(&w, &repo, &Principal::user("u3", None), "pkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let r = state_of(&w, d.id).await;
+    let r =
+        w.lc.review(&u1, d.id, true, r.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(r.state, DecisionState::AwaitingReview);
+    w.clock.set(w.clock.now() + 1_000);
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "2"))
+        .await
+        .unwrap();
+    let r = state_of(&w, d.id).await;
+    let r =
+        w.lc.review(&u2, d.id, true, r.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        r.state,
+        DecisionState::AwaitingReview,
+        "u1 approved other verdicts"
+    );
+    let r =
+        w.lc.review(&u1, d.id, true, r.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(r.state, DecisionState::Published);
+}
+
+/// Review F11: the release sweep publishes a decision whose min_age hold
+/// is due even without its timer job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn due_min_age_holds_are_released_by_the_sweep() {
+    let w = world().await;
+    let repo = second_repo(&w, "aged").await;
+    put_set(&w, &repo, "api = 1\nmin_age = \"1h\"\n").await;
+    let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "pkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let held = state_of(&w, d.id).await;
+    assert_eq!(held.state, DecisionState::Scanning);
+    assert!(held.not_before.is_some());
+    assert_eq!(w.lc.release_due_holds(100).await.unwrap(), 0, "not yet due");
+    w.clock.set(w.clock.now() + 2 * HOUR);
+    assert_eq!(w.lc.release_due_holds(100).await.unwrap(), 1);
+    assert_eq!(state_of(&w, d.id).await.state, DecisionState::Published);
+}
+
+/// Review F13: a newly required adapter's missing scan is enqueued, and
+/// one that answered `unsupported` fails the decision closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_scans_are_enqueued_and_unsupported_fails_closed() {
+    use registry_store::{JobRepo, LeaseQuery};
+    let w = world().await;
+    let repo = second_repo(&w, "scans").await;
+    let admin = Principal::bootstrap_admin();
+    put_set(&w, &repo, "api = 1\nmin_age = \"3h\"\n").await;
+    let (held, ha) = stage_as(&w, &repo, &admin, "heldpkg").await;
+    let (unsup, ua) = stage_as(&w, &repo, &admin, "unsuppkg").await;
+    for a in [&ha, &ua] {
+        w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+            .await
+            .unwrap();
+    }
+    // `b` (advisory) answered `unsupported` for the second file.
+    let store = w.lc.store();
+    let leased = store
+        .lease_jobs(
+            &LeaseQuery {
+                kinds: vec!["scan".into()],
+                capabilities: vec!["adapter:b".into()],
+                max: 10,
+                holder: "t".into(),
+                ttl: HOUR,
+                pools: None,
+            },
+            w.clock.now(),
+        )
+        .await
+        .unwrap();
+    let job = leased
+        .iter()
+        .find(|j| j.subject_digest == Some(ua.digest))
+        .expect("b's scan of the second file");
+    store
+        .complete_job(
+            job.id,
+            job.fencing,
+            "r1",
+            Some(json!({ "status": "unsupported" })),
+            Outbox::new(),
+            w.clock.now(),
+        )
+        .await
+        .unwrap();
+    // A registration added later (`c`) and `b`, both now required.
+    let mut regs: Vec<ScannerReg> = w.lc.scanners().to_vec();
+    regs.push(ScannerReg {
+        name: "c".into(),
+        required: false,
+        media_types: vec![MEDIA.into()],
+        ..ScannerReg::default()
+    });
+    let lc2 = Lifecycle::new(store.clone(), w.blobs.clone(), regs, w.clock.clone());
+    put_set(
+        &w,
+        &repo,
+        "api = 1\nmin_age = \"3h\"\nrequired_adapters = [\"b\", \"c\"]\n",
+    )
+    .await;
+    lc2.reevaluate_repo(repo.id).await.unwrap();
+    let c_scan = format!("scan:{}:c:1:0", ha.digest);
+    assert!(
+        store.job_by_key("scan", &c_scan).await.unwrap().is_some(),
+        "c's scan enqueued"
+    );
+    assert_eq!(state_of(&w, held.id).await.state, DecisionState::Scanning);
+    let q = state_of(&w, unsup.id).await;
+    assert_eq!(q.state, DecisionState::Quarantined);
+    assert_eq!(q.reason.as_deref(), Some("lifecycle.scanner_unavailable"));
+    let events = store
+        .events_after(0, 1000, Some(repo.id), Some("decision.quarantined"))
+        .await
+        .unwrap();
+    let e = events
+        .iter()
+        .find(|e| e.subject_id == unsup.id.to_string())
+        .unwrap();
+    assert_eq!(e.payload["detail"]["cause"], "unsupported");
+    assert_eq!(e.payload["detail"]["adapter"], "b");
 }

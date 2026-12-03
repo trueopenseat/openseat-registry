@@ -25,7 +25,7 @@ fn set_from(r: &AnyRow) -> StoreResult<PolicySetRow> {
 }
 
 const APPROVAL_COLS: &str = "id, created_at, repo_id, artifact_id, decision_id, action, \
-    principal_kind, principal_id, person_key, note";
+    principal_kind, principal_id, person_key, note, basis";
 
 fn approval_from(r: &AnyRow) -> StoreResult<Approval> {
     Ok(Approval {
@@ -39,6 +39,7 @@ fn approval_from(r: &AnyRow) -> StoreResult<Approval> {
         principal_id: get(r, "principal_id")?,
         person_key: get(r, "person_key")?,
         note: get(r, "note")?,
+        basis: get(r, "basis")?,
     })
 }
 
@@ -120,9 +121,9 @@ pub(super) async fn insert_approval(
 ) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO approvals (id, created_at, repo_id, artifact_id, decision_id, action,
-            principal_kind, principal_id, person_key, note)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         ON CONFLICT (decision_id, person_key, action) DO NOTHING",
+            principal_kind, principal_id, person_key, note, basis)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (decision_id, person_key, action, basis) DO NOTHING",
     )
     .bind(a.id.to_string())
     .bind(a.created_at)
@@ -134,6 +135,7 @@ pub(super) async fn insert_approval(
     .bind(a.principal_id.clone())
     .bind(a.person_key.clone())
     .bind(a.note.clone())
+    .bind(a.basis.clone())
     .execute(&mut **tx)
     .await
     .map_err(map_error)?;

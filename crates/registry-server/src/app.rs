@@ -396,6 +396,50 @@ async fn record_scanner_registrations(
 /// Quarantines, at start, every decision still waiting for a scan that no
 /// required adapter in this config covers: with the scanner gone it would
 /// otherwise wait forever (fail closed, OQ-28, INV-6).
+/// Refuses to start while a stored policy set requires an adapter this
+/// configuration does not register: it would silently stop gating (AD-63
+/// "minus nothing", INV-6; story 3.2 review F7). A set that does not
+/// parse is left to fail_mode (review F12).
+async fn policies_name_registered_adapters(
+    store: &SqlStore,
+    lifecycle: &Lifecycle<SqlStore>,
+) -> Result<(), Error> {
+    use registry_store::{OrgRepo, PolicyRepo};
+    let mut after: Option<String> = None;
+    loop {
+        let orgs = store.list_orgs(after.as_deref(), 200).await?;
+        let Some(last) = orgs.last() else {
+            return Ok(());
+        };
+        after = Some(last.name.clone());
+        for o in &orgs {
+            for set in store.policy_sets_of_org(o.id).await? {
+                let Ok(stated) = registry_lifecycle::policy::Stated::parse(&set.source) else {
+                    continue;
+                };
+                for a in stated.required_adapters() {
+                    if lifecycle.scanner(&a).is_none() {
+                        let scope = match set.repo_id {
+                            Some(r) => format!("repository {r} of organisation {}", o.name),
+                            None => format!("organisation {}", o.name),
+                        };
+                        return Err(Error::new(
+                            RegistryCode::ConfigInvalid,
+                            format!(
+                                "the policy of {scope} requires adapter `{a}`, which is not registered"
+                            ),
+                        )
+                        .with_detail(serde_json::json!({
+                            "key": format!("scanners.{a}"),
+                            "problem": format!("required by the policy of {scope}"),
+                        })));
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn fail_closed_uncovered(
     store: &SqlStore,
     lifecycle: &Lifecycle<SqlStore>,
@@ -646,10 +690,17 @@ pub async fn start_with_clock(
     // other replicas' moves reach them by polling (AD-38).
     let wake = Arc::new(Notify::new());
     let woken = wake.clone();
+    // Policy globs are normalised as each repository type normalises
+    // package names (story 3.2 review F10).
+    let names = types.clone();
     let lifecycle = Lifecycle::new(store.clone(), blobs.clone(), scanners, clock.clone())
         .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()))
-        .on_change(Arc::new(move || woken.notify_waiters()));
+        .on_change(Arc::new(move || woken.notify_waiters()))
+        .name_normaliser(Arc::new(move |ty, n| {
+            names.get(ty).and_then(|t| t.normalise_name(n).ok())
+        }));
 
+    policies_name_registered_adapters(&store, &lifecycle).await?;
     fail_closed_uncovered(&store, &lifecycle).await?;
     reevaluate_builtin(&store, clock.now()).await?;
 

@@ -256,8 +256,173 @@ fn severity_of(entry: &Value, malicious: bool) -> Severity {
         "high" => Severity::High,
         "moderate" | "medium" => Severity::Medium,
         "low" => Severity::Low,
-        _ => Severity::Unknown,
+        // No severity word: the CVSS vectors the entry carries (OSV
+        // `severity[]`, also per affected package), the highest wins
+        // (story 3.2 review F8). Still `unknown` without one.
+        _ => cvss_vectors(entry)
+            .filter_map(|v| cvss_score(&v))
+            .fold(None, |best: Option<f64>, s| {
+                Some(best.map_or(s, |b| b.max(s)))
+            })
+            .map_or(Severity::Unknown, severity_of_score),
     }
+}
+
+/// The CVSS vectors of an OSV entry: `severity[]` and each affected
+/// package's `severity[]`.
+fn cvss_vectors(entry: &Value) -> impl Iterator<Item = String> + '_ {
+    let top = entry["severity"].as_array().into_iter().flatten();
+    let per = entry["affected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|a| a["severity"].as_array().into_iter().flatten());
+    top.chain(per)
+        .filter_map(|s| s["score"].as_str())
+        .map(str::to_owned)
+}
+
+/// The qualitative rating of a CVSS base score (CVSS v3.1 §5).
+fn severity_of_score(score: f64) -> Severity {
+    if score >= 9.0 {
+        Severity::Critical
+    } else if score >= 7.0 {
+        Severity::High
+    } else if score >= 4.0 {
+        Severity::Medium
+    } else if score > 0.0 {
+        Severity::Low
+    } else {
+        Severity::None
+    }
+}
+
+/// The base score of a CVSS v3.0/v3.1 or v2 vector; `None` for any other
+/// (CVSS v4 included) or a malformed one.
+pub fn cvss_score(vector: &str) -> Option<f64> {
+    let v = vector.trim();
+    if let Some(rest) = v
+        .strip_prefix("CVSS:3.1/")
+        .or_else(|| v.strip_prefix("CVSS:3.0/"))
+    {
+        return cvss3(rest);
+    }
+    if v.starts_with("CVSS:") {
+        return None;
+    }
+    cvss2(v.trim_start_matches('(').trim_end_matches(')'))
+}
+
+fn metrics(text: &str) -> Option<std::collections::HashMap<&str, &str>> {
+    let mut m = std::collections::HashMap::new();
+    for part in text.split('/') {
+        let (k, v) = part.split_once(':')?;
+        m.insert(k, v);
+    }
+    Some(m)
+}
+
+fn cvss3(text: &str) -> Option<f64> {
+    let m = metrics(text)?;
+    let changed = match *m.get("S")? {
+        "U" => false,
+        "C" => true,
+        _ => return None,
+    };
+    let av = match *m.get("AV")? {
+        "N" => 0.85,
+        "A" => 0.62,
+        "L" => 0.55,
+        "P" => 0.2,
+        _ => return None,
+    };
+    let ac = match *m.get("AC")? {
+        "L" => 0.77,
+        "H" => 0.44,
+        _ => return None,
+    };
+    let pr = match (*m.get("PR")?, changed) {
+        ("N", _) => 0.85,
+        ("L", false) => 0.62,
+        ("L", true) => 0.68,
+        ("H", false) => 0.27,
+        ("H", true) => 0.5,
+        _ => return None,
+    };
+    let ui = match *m.get("UI")? {
+        "N" => 0.85,
+        "R" => 0.62,
+        _ => return None,
+    };
+    let cia = |k: &str| -> Option<f64> {
+        match *m.get(k)? {
+            "H" => Some(0.56),
+            "L" => Some(0.22),
+            "N" => Some(0.0),
+            _ => None,
+        }
+    };
+    let iss = 1.0 - (1.0 - cia("C")?) * (1.0 - cia("I")?) * (1.0 - cia("A")?);
+    let impact = if changed {
+        7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15)
+    } else {
+        6.42 * iss
+    };
+    if impact <= 0.0 {
+        return Some(0.0);
+    }
+    let exploitability = 8.22 * av * ac * pr * ui;
+    let base = if changed {
+        (1.08 * (impact + exploitability)).min(10.0)
+    } else {
+        (impact + exploitability).min(10.0)
+    };
+    Some(roundup(base))
+}
+
+/// CVSS v3.1 Appendix A `Roundup`.
+fn roundup(x: f64) -> f64 {
+    let int = (x * 100_000.0).round() as i64;
+    if int % 10_000 == 0 {
+        int as f64 / 100_000.0
+    } else {
+        ((int / 10_000) + 1) as f64 / 10.0
+    }
+}
+
+fn cvss2(text: &str) -> Option<f64> {
+    let m = metrics(text)?;
+    let av = match *m.get("AV")? {
+        "L" => 0.395,
+        "A" => 0.646,
+        "N" => 1.0,
+        _ => return None,
+    };
+    let ac = match *m.get("AC")? {
+        "H" => 0.35,
+        "M" => 0.61,
+        "L" => 0.71,
+        _ => return None,
+    };
+    let au = match *m.get("Au")? {
+        "M" => 0.45,
+        "S" => 0.56,
+        "N" => 0.704,
+        _ => return None,
+    };
+    let cia = |k: &str| -> Option<f64> {
+        match *m.get(k)? {
+            "N" => Some(0.0),
+            "P" => Some(0.275),
+            "C" => Some(0.660),
+            _ => None,
+        }
+    };
+    let impact = 10.41 * (1.0 - (1.0 - cia("C")?) * (1.0 - cia("I")?) * (1.0 - cia("A")?));
+    let exploitability = 20.0 * av * ac * au;
+    let f = if impact == 0.0 { 0.0 } else { 1.176 };
+    let base = ((0.6 * impact) + (0.4 * exploitability) - 1.5) * f;
+    Some((base * 10.0).round() / 10.0)
 }
 
 fn texts(v: &Value) -> Vec<String> {
@@ -479,6 +644,50 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 3.2 review F8: CVSS vectors map to a severity.
+    #[test]
+    fn cvss_vectors_map_to_severities() {
+        let score = |v: &str| cvss_score(v).unwrap();
+        assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), 9.8);
+        assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"), 5.4);
+        assert_eq!(score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"), 3.3);
+        assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), 6.1);
+        assert_eq!(score("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"), 10.0);
+        assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"), 0.0);
+        assert_eq!(score("AV:N/AC:L/Au:N/C:P/I:P/A:P"), 7.5);
+        assert_eq!(
+            cvss_score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"),
+            None
+        );
+        assert_eq!(cvss_score("CVSS:3.1/AV:X"), None);
+        let entry = |sev: Value| json!({ "id": "GHSA-1", "severity": sev });
+        assert_eq!(
+            severity_of(
+                &entry(
+                    json!([{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }])
+                ),
+                false
+            ),
+            Severity::Critical
+        );
+        assert_eq!(
+            severity_of(
+                &json!({ "affected": [{ "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N" }] }] }),
+                false
+            ),
+            Severity::Medium
+        );
+        // A severity word wins; without either, unknown.
+        assert_eq!(
+            severity_of(
+                &json!({ "database_specific": { "severity": "LOW" }, "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }] }),
+                false
+            ),
+            Severity::Low
+        );
+        assert_eq!(severity_of(&json!({}), false), Severity::Unknown);
+    }
     use serde_json::json;
 
     fn write(dir: &Path, name: &str, v: &Value) {
