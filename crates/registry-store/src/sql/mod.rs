@@ -254,6 +254,13 @@ impl SqlStore {
         self.readers.close().await;
     }
 
+    /// For the load suite's calibration probe: the writer pool, the one
+    /// the download log commits through.
+    #[doc(hidden)]
+    pub fn writer_pool(&self) -> &AnyPool {
+        &self.writer
+    }
+
     /// For tests of the migration rules: records a migration as applied
     /// without running it.
     #[doc(hidden)]
