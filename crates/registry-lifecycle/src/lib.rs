@@ -3693,7 +3693,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     &r.db_epoch,
                     "rescan",
                 );
-                job.not_before = Some(start.saturating_add(n.saturating_mul(60_000) / rate));
+                let slot = start.saturating_add(n.saturating_mul(60_000) / rate);
+                job.not_before = Some(slot);
+                // The slot, kept: a job's `not_before` is rewritten when it
+                // ends, so the kit's epoch scenario reads the spacing here
+                // (story 3.4: concurrent answers end in the same ms).
+                job.payload["rescan_slot"] = json!(registry_types::time::rfc3339(slot));
                 ob.job(job);
                 n += 1;
             }

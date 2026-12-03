@@ -792,7 +792,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             rescans.len(),
             rescans
                 .iter()
-                .map(|j| format!("{}:{}:{}", j["priority"], j["state"], j["not_before"]))
+                .map(|j| format!(
+                    "{}:{}:{}:attempts {}",
+                    j["priority"], j["state"], j["payload"]["rescan_slot"], j["attempts"]
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
@@ -831,9 +834,17 @@ fn rescans_answered(rescans: &[Value]) -> bool {
 /// Whether the rescans start one after another (each `1 / rescan.max_rate`
 /// after the one before): no two at the same moment.
 fn rescans_spaced(rescans: &[Value]) -> bool {
+    // The slot the fan-out gave each job (its payload's `rescan_slot`;
+    // `not_before` is rewritten when a job ends, so two answered together
+    // would share it).
     let mut starts: Vec<String> = rescans
         .iter()
-        .filter_map(|j| j["not_before"].as_str().map(str::to_owned))
+        .filter_map(|j| {
+            j["payload"]["rescan_slot"]
+                .as_str()
+                .or_else(|| j["not_before"].as_str())
+                .map(str::to_owned)
+        })
         .collect();
     starts.sort();
     starts.len() == rescans.len() && starts.windows(2).all(|w| w[0] < w[1])
@@ -871,6 +882,13 @@ mod tests {
             job("2026-12-03T00:00:00.100Z", Value::Null),
         ];
         assert!(!rescans_spaced(&together));
+        // Answered in the same ms (their `not_before` rewritten alike),
+        // judged by the slots the fan-out gave them.
+        let slotted = [
+            json!({ "not_before": "2026-12-03T00:00:01.000Z", "payload": { "rescan_slot": "2026-12-03T00:00:00.000Z" } }),
+            json!({ "not_before": "2026-12-03T00:00:01.000Z", "payload": { "rescan_slot": "2026-12-03T00:00:00.100Z" } }),
+        ];
+        assert!(rescans_spaced(&slotted));
     }
 
     #[test]
