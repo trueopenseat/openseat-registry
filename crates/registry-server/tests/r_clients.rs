@@ -474,26 +474,38 @@ async fn hold_scenarios(b: Backend, work: &Path, report: &mut Report) {
         .await;
     }
     let short = format!("{}/default/short", reg.base);
-    for (client, pkg, body) in [
-        ("install.packages", "slowpkg", base_install("slowpkg")),
-        ("pak", "slowpak", pak_install("slowpak", "slowpak")),
-    ] {
-        let first = r_run(work, &format!("{b:?}-hold-503-{client}"), &short, &body).await;
-        let refused = !first.0 && !first.1.contains("VERSION=");
-        reg.wait_file_state("short", pkg, "1.0.0", "published")
-            .await;
-        let second = r_run(work, &format!("{b:?}-hold-retry-{client}"), &short, &body).await;
-        let ok = refused && installed(&second, "1.0.0");
-        report.record(
-            b,
-            client,
-            "hold_past_timeout_then_retry",
-            ok,
-            &format!("{}\n---\n{}", first.1, second.1),
-            json!({ "hold_s": 1, "scan_s": 3, "client_timeout_s": R_TIMEOUT_S }),
-        );
-        assert!(ok, "{client} hold: first {} / second {}", first.1, second.1);
-    }
+    // install.packages does not retry: the 503 fails it, and the same
+    // install succeeds once the scan is done.
+    let body = base_install("slowpkg");
+    let first = r_run(work, &format!("{b:?}-hold-503-install.packages"), &short, &body).await;
+    let refused = !first.0 && first.1.contains("503") && !first.1.contains("VERSION=");
+    reg.wait_file_state("short", "slowpkg", "1.0.0", "published").await;
+    let second = r_run(work, &format!("{b:?}-hold-retry-install.packages"), &short, &body).await;
+    let ok = refused && installed(&second, "1.0.0");
+    report.record(
+        b,
+        "install.packages",
+        "hold_past_timeout_then_rerun",
+        ok,
+        &format!("{}\n---\n{}", first.1, second.1),
+        json!({ "hold_s": 1, "scan_s": 3, "client_timeout_s": R_TIMEOUT_S, "client_retries_503": false }),
+    );
+    assert!(ok, "install.packages hold: first {} / second {}", first.1, second.1);
+    // pak retries a 503 after Retry-After by itself: the first install
+    // succeeds, no sooner than the scan allows.
+    let started = Instant::now();
+    let out = r_run(work, &format!("{b:?}-hold-503-pak"), &short, &pak_install("slowpak", "slowpak")).await;
+    let ok = installed(&out, "1.0.0");
+    report.record(
+        b,
+        "pak",
+        "hold_past_timeout_retried",
+        ok,
+        &out.1,
+        json!({ "hold_s": 1, "scan_s": 3, "client_timeout_s": R_TIMEOUT_S, "client_retries_503": true,
+                "elapsed_ms": started.elapsed().as_millis() as u64 }),
+    );
+    assert!(ok, "pak hold: {}", out.1);
     let started = Instant::now();
     let out = r_run(
         work,

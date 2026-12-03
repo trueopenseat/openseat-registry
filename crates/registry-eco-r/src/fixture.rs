@@ -11,6 +11,8 @@ pub fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
     for (path, data) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(data.len() as u64);
+        // R's own untar takes only explicit entry types ('0', not NUL).
+        header.set_entry_type(tar::EntryType::Regular);
         header.set_mode(0o644);
         header.set_mtime(1_700_000_000);
         header.set_cksum();
