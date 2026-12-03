@@ -582,9 +582,15 @@ async fn a_heartbeat_tells_a_scan_nobody_waits_for_to_cancel() {
 // ---- Story 3.3 code review (G3, G6, G7): rescans at the lease ----
 
 /// TIMINGS with a rescan rate high enough that every rescan is due at
-/// once.
+/// once, and a job lease that never runs out between a lease and its
+/// result. These tests never let a lease expire; with TIMINGS' 600ms
+/// (meant for crit 6's expiry) a slow runner took longer than that
+/// between `next_scan` and its result post, and the result was refused
+/// `jobs.lease_lost` at the job's own fencing number.
 fn rescan_timings(max_rate: u32) -> String {
-    format!("{TIMINGS}[rescan]\nmax_rate = {max_rate}\npage_size = 100\n")
+    let timings = TIMINGS.replace("lease_ttl = \"600ms\"", "lease_ttl = \"60s\"");
+    assert_ne!(timings, TIMINGS, "TIMINGS sets jobs.lease_ttl");
+    format!("{timings}[rescan]\nmax_rate = {max_rate}\npage_size = 100\n")
 }
 
 /// Uploads `name` 1.0 to `stubs` and publishes it on a clean verdict
