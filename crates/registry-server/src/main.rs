@@ -108,7 +108,7 @@ fn main() -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return fail(&e),
             };
-            if let Err(e) = c.check(registry_server::app::embeddable_adapters()) {
+            if let Err(e) = registry_server::app::check_config(&c) {
                 return fail(&e);
             }
             // `[extensions.repo_types]` are loaded as `serve` loads them, so
@@ -130,6 +130,28 @@ fn main() -> ExitCode {
                     "#   {} {}",
                     m.name,
                     registry_types::time::format_duration(m.default_hold)
+                );
+            }
+            // Story 3.1 crit 1: each adapter with its role, effective
+            // timeout and egress (AD-59).
+            println!("# scanner adapters (role, timeout, egress, pool, embedded):");
+            if c.scanners.is_empty() {
+                println!("#   (none)");
+            }
+            for (name, s) in &c.scanners {
+                let hosts = if s.egress_hosts.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", s.egress_hosts.join(","))
+                };
+                println!(
+                    "#   {name} {} timeout={} egress={}{hosts} pool={} embedded={} media_types={}",
+                    if s.required { "required" } else { "advisory" },
+                    registry_types::time::format_duration(s.timeout.0),
+                    s.egress.as_str(),
+                    s.pool,
+                    s.embedded,
+                    s.media_types.join(","),
                 );
             }
             ExitCode::SUCCESS

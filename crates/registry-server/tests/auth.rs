@@ -1448,6 +1448,22 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
                 Rights,
                 json!(null),
             ),
+            // story 2.2: the audit and download logs
+            (M::GET, "/api/v1/audit".into(), Rights, json!(null)),
+            (M::GET, "/api/v1/audit?org=acme".into(), Rights, json!(null)),
+            (
+                M::GET,
+                "/api/v1/audit?format=jsonl".into(),
+                Rights,
+                json!(null),
+            ),
+            (M::GET, "/api/v1/downloads".into(), Rights, json!(null)),
+            (
+                M::GET,
+                "/api/v1/downloads?format=jsonl".into(),
+                Rights,
+                json!(null),
+            ),
             // job-lease
             (M::GET, "/api/v1/jobs".into(), Rights, json!(null)),
             (M::POST, "/api/v1/jobs/lease".into(), Rights, lease),

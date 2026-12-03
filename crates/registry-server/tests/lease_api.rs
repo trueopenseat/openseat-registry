@@ -35,16 +35,25 @@ async fn lease(reg: &Reg, worker: &str, wait: &str) -> Vec<Value> {
     r.json()["jobs"].as_array().cloned().unwrap()
 }
 
+/// A v1 result envelope (result-envelope.schema.json) for a leased job.
+fn envelope(job: &Value, status: &str, verdict: &str) -> Value {
+    json!({
+        "schema": "openseat.scan-result/v1",
+        "job_id": job["id"],
+        "subject": { "digest": job["payload"]["digest"] },
+        "scanner": { "name": "stub", "version": "1", "db_version": "0" },
+        "status": status,
+        "verdict": verdict,
+        "findings": [],
+    })
+}
+
 fn clean_result(job: &Value, fencing: &Value) -> Value {
     json!({
         "fencing": fencing,
         "idempotency_key": job["idempotency_key"],
         "outcome": "done",
-        "result": {
-            "scanner": { "name": "stub", "version": "1", "db_version": "0" },
-            "status": "completed",
-            "verdict": "clean",
-        },
+        "result": envelope(job, "completed", "clean"),
     })
 }
 
@@ -220,6 +229,49 @@ async fn crit6_leases_are_fenced_and_results_at_least_once() {
             )
             .await;
         assert_eq!(r.json()["code"], "jobs.result_invalid");
+        // Story 3.1 (AD-61): the envelope must be about this job's digest,
+        // by this job's adapter, for this job; each mismatch names its
+        // field and records nothing.
+        let id = j["id"].as_str().unwrap();
+        for (field, change) in [
+            (
+                "subject.digest",
+                json!({ "subject": { "digest": format!("sha256:{}", "0".repeat(64)) } }),
+            ),
+            (
+                "scanner.name",
+                json!({ "scanner": { "name": "other", "version": "1", "db_version": "0" } }),
+            ),
+            (
+                "job_id",
+                json!({ "job_id": "01890a5d-ac96-774b-bcce-b302099a8057" }),
+            ),
+            ("findings", json!({ "verdict": "malicious" })),
+        ] {
+            let mut env = envelope(&j, "completed", "clean");
+            for (k, v) in change.as_object().unwrap() {
+                env[k] = v.clone();
+            }
+            let r = reg
+                .post(
+                    &format!("/api/v1/jobs/{id}/result"),
+                    json!({ "fencing": j["fencing"], "idempotency_key": j["idempotency_key"],
+                            "outcome": "done", "result": env }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{field}");
+            assert_eq!(r.json()["code"], "jobs.result_invalid", "{field}");
+            assert_eq!(r.json()["detail"]["field"], field);
+        }
+        assert_eq!(
+            reg.events(0)
+                .await
+                .iter()
+                .filter(|e| e["type"] == "verdict.recorded")
+                .count(),
+            1,
+            "no verdict from a refused result"
+        );
         reg.stop().await;
     }
 }
@@ -251,6 +303,9 @@ async fn crit7_workers_read_through_signed_expiring_urls() {
                     "purl",
                     "facts",
                     "adapter",
+                    "egress",
+                    "db_epoch",
+                    "cause",
                     "blob_url"
                 ]
                 .contains(k),
@@ -401,11 +456,7 @@ async fn a_scan_failed_until_dead_quarantines_its_file() {
                     "fencing": job["fencing"],
                     "idempotency_key": job["idempotency_key"],
                     "outcome": "done",
-                    "result": {
-                        "scanner": { "name": "stub", "version": "1", "db_version": "0" },
-                        "status": "failed",
-                        "verdict": "error",
-                    },
+                    "result": envelope(&job, "failed", "error"),
                 })
             };
             let r = reg
@@ -427,6 +478,53 @@ async fn a_scan_failed_until_dead_quarantines_its_file() {
             .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert_eq!(r.json()["code"], "artifact.quarantined");
+        reg.stop().await;
+    }
+}
+
+/// Review F22: an `unsupported` result completes its job without a retry,
+/// fails the waiting decision closed (cause `unsupported`), and its raw
+/// report is stored as a blob, never inline in the job row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsupported_result_stores_its_report_as_a_blob() {
+    use base64::Engine as _;
+    for b in backends() {
+        let reg = start_external(b, TIMINGS).await;
+        reg.repo("stubs").await;
+        let up = reg
+            .upload(
+                "stubs",
+                "odd",
+                "1.0",
+                registry_testkit::stub_archive("odd", "1.0", None, None),
+            )
+            .await;
+        let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+        let job = next_scan(&reg).await;
+        let mut env = envelope(&job, "unsupported", "error");
+        env["reports"] = json!([{
+            "media_type": "text/plain",
+            "content": base64::engine::general_purpose::STANDARD.encode(b"cannot read this"),
+        }]);
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                json!({ "fencing": job["fencing"], "idempotency_key": job["idempotency_key"],
+                        "outcome": "done", "result": env }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let d = reg.wait_state(&decision, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable");
+        let scan = reg.jobs("scan").await.remove(0);
+        assert_eq!(scan["state"], "done");
+        assert_eq!(scan["attempts"], 1);
+        assert!(scan["result"].get("reports").is_none(), "{scan}");
+        let blobs = scan["result"]["report_blobs"].as_array().unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0]["media_type"], "text/plain");
+        assert_eq!(blobs[0]["size"], 16);
+        assert!(blobs[0]["digest"].as_str().unwrap().starts_with("sha256:"));
         reg.stop().await;
     }
 }

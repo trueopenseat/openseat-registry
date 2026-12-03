@@ -54,6 +54,13 @@ struct Proxy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Scanning {
+    #[serde(default)]
+    content_opt_in: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Raw {
     #[serde(default)]
     upstream: Option<Upstream>,
@@ -67,6 +74,8 @@ struct Raw {
     allowlist: Option<Vec<String>>,
     #[serde(default)]
     members: Option<Vec<String>>,
+    #[serde(default)]
+    scanning: Option<Scanning>,
 }
 
 /// A repository's settings, checked.
@@ -85,6 +94,9 @@ pub struct RepoSettings {
     pub allow_unscanned: bool,
     pub allowlist: Option<Vec<String>>,
     pub members: Option<Vec<String>>,
+    /// E03 (AD-60, INV-10): the `content` adapters a private repository
+    /// lets receive its files.
+    pub content_opt_in: Vec<String>,
 }
 
 fn invalid(field: &str, problem: &str) -> Error {
@@ -222,6 +234,10 @@ impl RepoSettings {
             allow_unscanned: raw.allow_unscanned.unwrap_or(false),
             allowlist: raw.allowlist,
             members: raw.members,
+            content_opt_in: raw
+                .scanning
+                .and_then(|s| s.content_opt_in)
+                .unwrap_or_default(),
         })
     }
 

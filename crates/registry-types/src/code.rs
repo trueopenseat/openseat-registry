@@ -1,6 +1,6 @@
 //! The registry's error codes: the table of `error-codes.md` (E01 owns
 //! every row below except `auth.*` and `ext.*`, which it uses; E02
-//! owns the `auth.*` rows).
+//! owns the `auth.*` rows; E03 owns `policy.*` and `jobs.egress_refused`).
 
 openseat_error::codes! {
     /// A stable `<area>.<reason>` error code of the registry.
@@ -61,6 +61,7 @@ openseat_error::codes! {
         AuthForbidden => "auth.forbidden", Some(403), Caller;
         AuthInvalidGrant => "auth.invalid_grant", Some(400), Caller;
         AuthGrantExceedsRights => "auth.grant_exceeds_rights", Some(403), Caller;
+        AuthIssuerUnreachable => "auth.issuer_unreachable", Some(400), Upstream;
         // E04 story 4.2 (host-api-v1 Error codes, ADR-003 ruling 9): as a
         // top-level code, a wall-clock breach (machine-dependent); a tick,
         // heap, result or read breach is a refusal carried in
@@ -68,6 +69,8 @@ openseat_error::codes! {
         ExtLimitExceeded => "ext.limit_exceeded", Some(503), Registry;
         ExtScriptError => "ext.script_error", Some(500), Operator;
         ExtBadResult => "ext.bad_result", Some(500), Operator;
+        PolicyMalicious => "policy.malicious", None, Publisher;
+        JobsEgressRefused => "jobs.egress_refused", None, Registry;
     }
 }
 
@@ -78,7 +81,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(59));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(62));
     }
 
     #[test]

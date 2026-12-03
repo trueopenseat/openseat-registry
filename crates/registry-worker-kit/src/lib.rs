@@ -7,6 +7,8 @@
 //! `/api/v1/jobs/*` from another process. Both speak the same wire types,
 //! so an adapter is the same code either way.
 
+pub mod envelope;
+
 use registry_types::{Error, RegistryCode, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

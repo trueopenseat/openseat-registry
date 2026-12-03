@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openseat.dev/schemas/registry/scan-result/v1.json",
+  "title": "Scan result envelope v1",
+  "description": "Status: proposed (E03). Owner: E03. Spine AD-9; arch-epic-e03-trust-pipeline AD-61. The `result` of a `scan` job (job-lease.yaml JobResult, outcome=done). E01 reads scanner.name/version/db_version, status and verdict (ratified from registry-server lease.rs); E03 validates the whole envelope and stores it on the verdict row (verdicts.envelope) with `reports` moved to blobs: the stored envelope carries `report_blobs: [{media_type, digest, size}]` in place of `reports` (story 3.1), and an `unsupported` job's stored result does the same. Additive within v1: new optional fields only; unknown fields are kept but ignored. Status/verdict matrix: completed → clean|findings|malicious; failed → error (job retried as failure, no verdict row); unsupported → error (no verdict row; the job completes; a required adapter that answers unsupported for a covered media type fails the decision closed as scanner_unavailable).",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "job_id", "subject", "scanner", "status", "verdict", "findings"],
+  "properties": {
+    "schema": { "const": "openseat.scan-result/v1" },
+    "job_id": { "type": "string", "format": "uuid" },
+    "subject": {
+      "type": "object",
+      "required": ["digest"],
+      "properties": {
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "must equal the job's subject digest (else jobs.result_invalid field subject.digest)" },
+        "media_type": { "type": "string" },
+        "purl": { "type": "string" }
+      }
+    },
+    "scanner": {
+      "type": "object",
+      "required": ["name", "version", "db_version"],
+      "properties": {
+        "name": { "type": "string", "description": "must equal the job's adapter (registration name)" },
+        "version": { "type": "string", "minLength": 1 },
+        "db_version": { "type": "string", "minLength": 1, "description": "the db_epoch the scan used; '0' for adapters without data (E01 default ratified)" },
+        "vendor": { "type": "string" }
+      }
+    },
+    "status": { "enum": ["completed", "failed", "unsupported"] },
+    "verdict": { "enum": ["clean", "findings", "malicious", "error"] },
+    "started_at": { "type": "string", "format": "date-time" },
+    "finished_at": { "type": "string", "format": "date-time" },
+    "findings": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": { "$ref": "#/$defs/finding" },
+      "description": "empty iff verdict is clean or error"
+    },
+    "reports": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["media_type", "content"],
+        "properties": {
+          "media_type": { "type": "string", "description": "e.g. application/sarif+json, application/vnd.osv+json, application/vnd.cyclonedx+json, application/vnd.security.vulnerability.report; version=1.1" },
+          "content": { "type": "string", "contentEncoding": "base64", "description": "raw report; total decoded size ≤ scanning.max_report (4 MiB); stored as a blob, replaced by {media_type, digest, size} on the verdict row" }
+        }
+      }
+    },
+    "notes": { "type": "string", "maxLength": 2000 }
+  },
+  "allOf": [
+    { "if": { "properties": { "verdict": { "enum": ["findings", "malicious"] } } }, "then": { "properties": { "findings": { "minItems": 1 }, "status": { "const": "completed" } } } },
+    { "if": { "properties": { "verdict": { "const": "clean" } } }, "then": { "properties": { "findings": { "maxItems": 0 }, "status": { "const": "completed" } } } },
+    { "if": { "properties": { "status": { "enum": ["failed", "unsupported"] } } }, "then": { "properties": { "verdict": { "const": "error" } } } },
+    { "if": { "properties": { "verdict": { "const": "malicious" } } }, "then": { "properties": { "findings": { "contains": { "properties": { "kind": { "const": "malware" } } } } } } },
+    { "if": { "properties": { "verdict": { "const": "error" } } }, "then": { "properties": { "findings": { "maxItems": 0 }, "status": { "enum": ["failed", "unsupported"] } } } }
+  ],
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id", "kind", "severity", "message"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200, "description": "stable per finding across scans (advisory id such as GHSA-…, OSV id, MAL-…, or '<adapter>:<rule>:<location hash>'); exemptions and deny lists match on it" },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "kind": { "enum": ["vuln", "malware", "secret", "ai-risk", "policy"] },
+        "severity": { "enum": ["none", "low", "medium", "high", "critical", "unknown"] },
+        "cvss": { "type": "string" },
+        "location": { "type": "string", "description": "path inside the archive, line, or package@version for dependency findings" },
+        "message": { "type": "string", "maxLength": 2000 },
+        "fixed_in": { "type": "array", "items": { "type": "string" } },
+        "url": { "type": "string" },
+        "stage": { "type": "string", "description": "informational (e.g. static, semantic); policy never reads it" }
+      }
+    }
+  }
+}

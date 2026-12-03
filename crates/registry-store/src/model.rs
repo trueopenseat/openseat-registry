@@ -606,3 +606,120 @@ pub struct TokenFilter {
     pub owner_id: Option<String>,
     pub kind: Option<String>,
 }
+
+/// A console session (AD-51). The value is never stored: only `hash`,
+/// the lowercase hex SHA-256 of the cookie value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: RowId,
+    pub hash: String,
+    pub user_id: RowId,
+    pub created_at: Millis,
+    pub expires_at: Millis,
+    pub ended_at: Option<Millis>,
+    pub idp_issuer: String,
+}
+
+/// A sign-in in progress (AD-51): single use, deleted when taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OidcLogin {
+    /// SHA-256 hex of the `state` sent to the IdP.
+    pub state_hash: String,
+    pub created_at: Millis,
+    pub expires_at: Millis,
+    /// SHA-256 hex of the `nonce` sent to the IdP.
+    pub nonce_hash: String,
+    /// The PKCE verifier, kept server-side so any replica finishes it.
+    pub code_verifier: String,
+    pub return_to: Option<String>,
+}
+
+/// Who signs in: a linked user, a local user linked now, or a new one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInUser {
+    Existing(RowId),
+    /// Links an IdP subject to a local user that has none yet.
+    Link {
+        id: RowId,
+        issuer: String,
+        subject: String,
+    },
+    Create(User),
+}
+
+/// Everything one sign-in writes, in one transaction (AD-49, AD-51).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInWrite {
+    pub user: SignInUser,
+    /// `idp` bindings to add and to remove (by id).
+    pub add: Vec<RoleBinding>,
+    pub remove: Vec<RowId>,
+    pub session: SessionRow,
+}
+
+/// One logged download (AD-53).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadRow {
+    pub id: RowId,
+    pub at: Millis,
+    pub principal: registry_types::Principal,
+    pub org_id: OrgId,
+    /// The repository the client addressed (a virtual stays the virtual).
+    pub repo_id: RepoId,
+    /// The member that held the file (`repo_id` unless virtual).
+    pub served_repo_id: RepoId,
+    /// `YYYY-MM-DD` for a dated path.
+    pub view: Option<String>,
+    pub digest: Option<Digest>,
+    pub path: String,
+    pub decision_id: Option<DecisionId>,
+    pub client: String,
+    pub source_ip: String,
+    pub ranged: bool,
+}
+
+/// Anonymous downloads of one (day, repository, digest, decision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadAgg {
+    /// `YYYY-MM-DD` (UTC).
+    pub day: String,
+    pub repo_id: RepoId,
+    pub digest: Digest,
+    pub decision_id: Option<DecisionId>,
+    pub count: i64,
+}
+
+/// Which download rows a search returns (AND of the present filters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadFilter {
+    pub digest: Option<Digest>,
+    pub principal_id: Option<String>,
+    pub token_id: Option<String>,
+    pub org_id: Option<OrgId>,
+    pub repo_id: Option<RepoId>,
+    /// `at >= from`.
+    pub from: Option<Millis>,
+    /// `at < to`.
+    pub to: Option<Millis>,
+}
+
+/// Which events an audit search returns (AND of the present filters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditFilter {
+    pub principal_kind: Option<String>,
+    pub principal_id: Option<String>,
+    pub token_id: Option<String>,
+    pub subject_kind: Option<String>,
+    pub subject_id: Option<String>,
+    /// An exact type.
+    pub event_type: Option<String>,
+    /// `<noun>.`: every type of a noun.
+    pub type_prefix: Option<String>,
+    pub org_id: Option<OrgId>,
+    pub repo_id: Option<RepoId>,
+    pub digest: Option<Digest>,
+    /// `at >= from`.
+    pub from: Option<Millis>,
+    /// `at < to`.
+    pub to: Option<Millis>,
+}

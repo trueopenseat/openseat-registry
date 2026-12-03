@@ -1,0 +1,711 @@
+//! The scanner adapter conformance kit (scanner-adapter.yaml
+//! `conformance_kit`; arch-epic E03 AD-72; OKR-5). It drives one adapter,
+//! run as its own process or embedded in the server, against a registry
+//! it (re)starts through a [`Harness`], and reports per scenario:
+//!
+//! - `envelope`: every verdict validates against result-envelope.schema.json,
+//!   with scanner name, version and DB version; clean is published and the
+//!   malicious fixture never is;
+//! - `idempotency`: the same result posted again answers `already_done`,
+//!   one verdict row;
+//! - `fencing`: a result under a stale fencing number is refused with
+//!   `409 jobs.lease_lost`;
+//! - `timeout`: a job whose lease ran out unanswered is retried and the
+//!   adapter completes it; a result after the lease is not taken;
+//! - `unsupported`: a covered media type the adapter cannot scan ends
+//!   `unsupported` (no crash, no retry, no verdict) and fails closed;
+//! - `egress`: a `content` adapter is never leased a private repository's
+//!   job without its opt-in and is after it; a `none`/`metadata` adapter
+//!   is leased both;
+//! - `outage`: with the adapter stopped nothing is published, a scan that
+//!   dies quarantines (`lifecycle.scanner_unavailable`), and a restart
+//!   publishes nothing stale.
+//!
+//! `heartbeat`, `epoch` and `blob_url` are reported `skip` until story 3.3
+//! (epochs and rescans): scanner-adapter.yaml `pass_rule` lists them as
+//! deferred ([`DEFERRED`]), and a skip of any other scenario fails the
+//! report. The report goes to `<out>/<label>.json`.
+//!
+//! The kit never links the registry: it speaks `/api/v1` and the stub
+//! routes, like any client (`xtask check-deps`).
+
+pub mod client;
+pub mod fixtures;
+
+use client::Client;
+use registry_worker_kit::BoxFuture;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// result-envelope.schema.json, as the contract states it.
+pub const ENVELOPE_SCHEMA: &str = include_str!("../schema/result-envelope.schema.json");
+
+/// Validates `envelope` against [`ENVELOPE_SCHEMA`]; `Err` lists every
+/// violation (instance path and message).
+pub fn validate_envelope(envelope: &Value) -> Result<(), Vec<String>> {
+    let schema: Value = serde_json::from_str(ENVELOPE_SCHEMA).expect("the schema is JSON");
+    let validator = jsonschema::validator_for(&schema).expect("the schema compiles");
+    let errors: Vec<String> = validator
+        .iter_errors(envelope)
+        .map(|e| format!("{}: {e}", e.instance_path()))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// A registry the harness started.
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub base: String,
+    pub admin_token: String,
+}
+
+/// What the kit needs from its environment: a registry it can restart on
+/// the same data with other config, and the adapter under test, started
+/// and stopped. For an embedded adapter, starting and stopping it is
+/// restarting the registry with and without `embedded = true`.
+pub trait Harness: Send {
+    /// (Re)starts the registry with `config` appended to the harness's
+    /// own (data directory, listener); data survives restarts.
+    fn start(&mut self, config: String) -> BoxFuture<'_, Endpoint>;
+    fn stop(&mut self) -> BoxFuture<'_, ()>;
+    /// Starts the adapter process with this worker token (no-op for an
+    /// embedded adapter).
+    fn start_adapter(&mut self, ep: Endpoint, worker_token: String) -> BoxFuture<'_, ()>;
+    fn stop_adapter(&mut self) -> BoxFuture<'_, ()>;
+}
+
+/// The adapter under test.
+#[derive(Clone, Debug)]
+pub struct Subject {
+    /// The report's name, e.g. `osv-binary`.
+    pub label: String,
+    /// Its registration name.
+    pub name: String,
+    /// `none`, `metadata` or `content`.
+    pub egress: String,
+    pub embedded: bool,
+    /// Registration lines added in every start (e.g. `egress_hosts`).
+    pub registration: String,
+    /// Tables added only while embedded and running (e.g.
+    /// `[scanners.osv.settings]`).
+    pub embedded_tables: String,
+    /// The job pool it leases from.
+    pub pool: String,
+}
+
+/// One scenario's outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    pub result: &'static str,
+    pub detail: String,
+}
+
+fn pass(detail: impl Into<String>) -> Outcome {
+    Outcome {
+        result: "pass",
+        detail: detail.into(),
+    }
+}
+
+fn fail(detail: impl Into<String>) -> Outcome {
+    Outcome {
+        result: "fail",
+        detail: detail.into(),
+    }
+}
+
+fn skip(detail: impl Into<String>) -> Outcome {
+    Outcome {
+        result: "skip",
+        detail: detail.into(),
+    }
+}
+
+/// The scenarios scanner-adapter.yaml `pass_rule` defers to story 3.3:
+/// the only ones a passing report may skip (review F21).
+pub const DEFERRED: &[&str] = &["heartbeat", "blob_url", "epoch"];
+
+/// The report (scanner-adapter.yaml `conformance_kit.report`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub adapter: String,
+    pub label: String,
+    pub version: String,
+    pub egress: String,
+    pub embedded: bool,
+    pub scenarios: BTreeMap<&'static str, Outcome>,
+}
+
+impl Report {
+    /// Every scenario passed, or is skipped and listed in [`DEFERRED`]
+    /// (scanner-adapter.yaml `pass_rule`). Any other skip, or any other
+    /// result, fails.
+    pub fn passed(&self) -> bool {
+        self.failures().is_empty()
+    }
+
+    /// The scenarios that keep the report from passing, by name: those
+    /// that failed, and those skipped without being deferred.
+    pub fn failures(&self) -> Vec<(&'static str, String)> {
+        self.scenarios
+            .iter()
+            .filter(|(n, o)| match o.result {
+                "pass" => false,
+                "skip" => !DEFERRED.contains(n),
+                _ => true,
+            })
+            .map(|(n, o)| (*n, format!("{}: {}", o.result, o.detail)))
+            .collect()
+    }
+}
+
+/// The timings the kit runs the registry with: short leases and backoff,
+/// so lease expiry and retries happen within seconds.
+pub const TIMINGS: &str = r#"
+[jobs]
+lease_ttl = "1s"
+poll_interval = "50ms"
+backoff_base = "50ms"
+backoff_max = "200ms"
+[scheduler]
+renew_every = "200ms"
+tick = "300ms"
+"#;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn config(s: &Subject, kitx_script: &Path, running: bool) -> String {
+    let embedded = s.embedded && running;
+    let mut c = format!(
+        "{TIMINGS}\n[extensions.repo_types.kitx]\nscript = \"{}\"\n\n[scanners.{}]\nrequired = true\nmedia_types = [\"{}\", \"{}\"]\negress = \"{}\"\npool = \"{}\"\nembedded = {embedded}\n{}\n",
+        kitx_script.display(),
+        s.name,
+        fixtures::STUB_MEDIA_TYPE,
+        fixtures::KITX_MEDIA_TYPE,
+        s.egress,
+        s.pool,
+        s.registration
+    );
+    if embedded {
+        c.push_str(&s.embedded_tables);
+        c.push('\n');
+    }
+    c
+}
+
+/// Waits up to [`WAIT`] for `adapter`'s scan job of `digest` to reach
+/// `state` (a verdict is recorded before its job completes); returns the
+/// job as last seen.
+async fn wait_job(c: &Client, digest: &str, adapter: &str, state: &str) -> Value {
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let job = c
+            .scans_of(digest, adapter)
+            .await
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        if job["state"] == state || tokio::time::Instant::now() >= end {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The verdicts of `adapter` on a decision's digest.
+fn verdicts_by(d: &Value, adapter: &str) -> Vec<Value> {
+    d["verdicts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["adapter"] == adapter)
+        .cloned()
+        .collect()
+}
+
+/// Runs every scenario on `subject` and writes `<out>/<label>.json`.
+pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path) -> Report {
+    let kitx = work.join("kitx.star");
+    std::fs::create_dir_all(work).expect("the kit's work directory");
+    std::fs::write(&kitx, fixtures::kitx_star()).expect("writing kitx.star");
+    let mut scenarios = BTreeMap::new();
+
+    let ep = h.start(config(subject, &kitx, true)).await;
+    let c = Client::new(&ep.base, &ep.admin_token);
+    c.hosted("kit-pub", "stub", false).await;
+    c.hosted("kit-priv", "stub", true).await;
+    c.hosted("kit-x", "kitx", false).await;
+    let token = c.worker_token(&subject.pool).await;
+    h.start_adapter(ep.clone(), token.clone()).await;
+
+    // envelope
+    let (clean_id, clean_digest) = c
+        .upload(
+            "kit-pub",
+            "kit-clean",
+            "1.0",
+            fixtures::stub_archive("kit-clean", "1.0", "clean"),
+        )
+        .await;
+    let (evil_id, _) = c
+        .upload(
+            "kit-pub",
+            fixtures::MALICIOUS_PACKAGE,
+            "1.0",
+            fixtures::stub_archive(fixtures::MALICIOUS_PACKAGE, "1.0", "malicious"),
+        )
+        .await;
+    let clean = c.wait_state(&clean_id, "published", WAIT).await;
+    let evil = c
+        .wait_decision(&evil_id, WAIT, |d| {
+            d["state"] != "scanning" && d["state"] != "staged"
+        })
+        .await;
+    let mut version = String::new();
+    let envelope = match (&clean, &evil) {
+        (Ok(cd), Ok(ed)) => {
+            let mut problems = Vec::new();
+            for (what, d, want) in [("clean", cd, "clean"), ("malicious", ed, "malicious")] {
+                let vs = verdicts_by(d, &subject.name);
+                let Some(v) = vs.first() else {
+                    problems.push(format!("{what}: no verdict"));
+                    continue;
+                };
+                let env = &v["envelope"];
+                if let Err(e) = validate_envelope(env) {
+                    problems.push(format!("{what}: {}", e.join("; ")));
+                }
+                for f in ["name", "version", "db_version"] {
+                    if env["scanner"][f].as_str().is_none_or(str::is_empty) {
+                        problems.push(format!("{what}: scanner.{f} missing"));
+                    }
+                }
+                if env["scanner"]["name"] != subject.name.as_str() {
+                    problems.push(format!("{what}: scanner.name is not {}", subject.name));
+                }
+                if v["verdict"] != want {
+                    problems.push(format!(
+                        "{what}: verdict {} (expected {want})",
+                        v["verdict"]
+                    ));
+                }
+                version = env["scanner"]["version"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+            if ed["state"] == "published" {
+                problems.push("the malicious fixture was published".to_owned());
+            }
+            if problems.is_empty() {
+                pass(format!(
+                    "clean published; malicious {} ({}); both envelopes valid",
+                    ed["state"], ed["reason"]
+                ))
+            } else {
+                fail(problems.join("; "))
+            }
+        }
+        (c1, c2) => fail(format!(
+            "decisions did not settle: clean {:?}, malicious {:?}",
+            c1.as_ref().err().map(|d| d["state"].clone()),
+            c2.as_ref().err().map(|d| d["state"].clone())
+        )),
+    };
+    scenarios.insert("envelope", envelope);
+
+    // idempotency
+    let done = wait_job(&c, &clean_digest, &subject.name, "done").await;
+    let idempotency = match Some(&done).filter(|j| j["state"] == "done") {
+        None => fail(format!("no done scan job for the clean fixture: {done}")),
+        Some(j) => {
+            let r = c
+                .post_result(
+                    j["id"].as_str().unwrap_or_default(),
+                    json!({ "fencing": j["fencing"], "idempotency_key": j["idempotency_key"],
+                            "outcome": "done", "result": j["result"] }),
+                )
+                .await;
+            let d = c.decision(&clean_id).await;
+            let n = verdicts_by(&d, &subject.name).len();
+            if r.status.is_success() && r.body["status"] == "already_done" && n == 1 {
+                pass("the repeated result answered already_done; one verdict row")
+            } else {
+                fail(format!(
+                    "repeat answered {} {}; {n} verdict rows",
+                    r.status, r.body
+                ))
+            }
+        }
+    };
+    scenarios.insert("idempotency", idempotency);
+
+    // fencing and timeout: the adapter stopped, the kit holds the job.
+    h.stop_adapter().await;
+    let ep = if subject.embedded {
+        h.start(config(subject, &kitx, false)).await
+    } else {
+        ep
+    };
+    let c = Client::new(&ep.base, &ep.admin_token);
+    let (late_id, late_digest) = c
+        .upload(
+            "kit-pub",
+            "kit-late",
+            "1.0",
+            fixtures::stub_archive("kit-late", "1.0", "clean"),
+        )
+        .await;
+    let first = c.lease(&subject.name, "5s").await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let second = c.lease(&subject.name, "5s").await;
+    let (fencing, timeout_held) = match (first.first(), second.first()) {
+        (Some(a), Some(b)) if a["id"] == b["id"] => {
+            let stale = c
+                .post_result(
+                    a["id"].as_str().unwrap_or_default(),
+                    json!({ "fencing": a["fencing"], "idempotency_key": a["idempotency_key"],
+                            "outcome": "failed", "error": { "code": "kit.stale", "message": "stale" } }),
+                )
+                .await;
+            let fencing = if stale.status.as_u16() == 409 && stale.body["code"] == "jobs.lease_lost"
+            {
+                pass(format!(
+                    "fencing {} refused after the job was leased again with {}",
+                    a["fencing"], b["fencing"]
+                ))
+            } else {
+                fail(format!(
+                    "a stale result answered {} {}",
+                    stale.status, stale.body
+                ))
+            };
+            (fencing, Some(b.clone()))
+        }
+        _ => (fail("the kit could not lease the job twice"), None),
+    };
+    scenarios.insert("fencing", fencing);
+    // The second lease also runs out unanswered; the restarted adapter
+    // must take the retried job, and the late result must not count.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let ep = if subject.embedded {
+        h.start(config(subject, &kitx, true)).await
+    } else {
+        ep
+    };
+    let c = Client::new(&ep.base, &ep.admin_token);
+    h.start_adapter(ep.clone(), token.clone()).await;
+    let timeout = match (
+        timeout_held,
+        c.wait_state(&late_id, "published", WAIT).await,
+    ) {
+        (Some(held), Ok(d)) => {
+            let late = c
+                .post_result(
+                    held["id"].as_str().unwrap_or_default(),
+                    json!({ "fencing": held["fencing"], "idempotency_key": held["idempotency_key"],
+                            "outcome": "failed", "error": { "code": "kit.late", "message": "late" } }),
+                )
+                .await;
+            let jobs = c.scans_of(&late_digest, &subject.name).await;
+            let attempts = jobs
+                .first()
+                .map(|j| j["attempts"].clone())
+                .unwrap_or_default();
+            let n = verdicts_by(&d, &subject.name).len();
+            let late_refused = late.status.as_u16() == 409 || late.body["status"] == "already_done";
+            if late_refused && n == 1 && attempts.as_i64().is_some_and(|a| a >= 3) {
+                pass(format!(
+                    "two leases ran out unanswered; the adapter completed attempt {attempts}; the late result was not taken ({})",
+                    late.status
+                ))
+            } else {
+                fail(format!(
+                    "late result {} {}; {n} verdicts; attempts {attempts}",
+                    late.status, late.body
+                ))
+            }
+        }
+        (_, Err(d)) => fail(format!("the retried job never published: {}", d["state"])),
+        (None, _) => fail("no lease was held"),
+    };
+    scenarios.insert("timeout", timeout);
+
+    // unsupported
+    let (x_id, x_digest) = c
+        .upload(
+            "kit-x",
+            "kit-x",
+            "1.0",
+            fixtures::stub_archive("kit-x", "1.0", "clean"),
+        )
+        .await;
+    let unsupported = match c.wait_state(&x_id, "quarantined", WAIT).await {
+        Ok(d) => {
+            // The decision fails closed before the job completes (a crash
+            // in between repeats both): wait for the job too.
+            let job = wait_job(&c, &x_digest, &subject.name, "done").await;
+            let n = verdicts_by(&d, &subject.name).len();
+            let status = job["result"]["status"].clone();
+            if d["reason"] == "lifecycle.scanner_unavailable"
+                && status == "unsupported"
+                && job["state"] == "done"
+                && job["attempts"] == 1
+                && n == 0
+            {
+                pass("unsupported on the first attempt, no verdict; the decision failed closed")
+            } else {
+                fail(format!(
+                    "reason {}, job {} attempts {} status {status}, {n} verdicts",
+                    d["reason"], job["state"], job["attempts"]
+                ))
+            }
+        }
+        Err(d) => fail(format!(
+            "the uncovered file ended {} ({})",
+            d["state"], d["reason"]
+        )),
+    };
+    scenarios.insert("unsupported", unsupported);
+
+    // egress
+    let (p_id, p_digest) = c
+        .upload(
+            "kit-priv",
+            "kit-private",
+            "1.0",
+            fixtures::stub_archive("kit-private", "1.0", "clean"),
+        )
+        .await;
+    let egress = if subject.egress == "content" {
+        let held = c.wait_state(&p_id, "quarantined", WAIT).await;
+        let leased = c.scans_of(&p_digest, &subject.name).await;
+        let opt = c
+            .set_config(
+                "kit-priv",
+                json!({ "scanning": { "content_opt_in": [subject.name] } }),
+            )
+            .await;
+        let (after_id, _) = c
+            .upload(
+                "kit-priv",
+                "kit-private",
+                "2.0",
+                fixtures::stub_archive("kit-private", "2.0", "clean"),
+            )
+            .await;
+        let after = c.wait_state(&after_id, "published", WAIT).await;
+        match (held, after) {
+            (Ok(d), Ok(_))
+                if leased.is_empty()
+                    && d["reason"] == "lifecycle.scanner_unavailable"
+                    && opt.status.is_success() =>
+            {
+                pass("no job for the private file before its opt-in; leased and published after")
+            }
+            (h1, a1) => fail(format!(
+                "before opt-in {:?} with {} jobs; opt-in {}; after {:?}",
+                h1.map_or_else(|d| d["state"].clone(), |d| d["state"].clone()),
+                leased.len(),
+                opt.status,
+                a1.map_or_else(|d| d["state"].clone(), |d| d["state"].clone())
+            )),
+        }
+    } else {
+        match c.wait_state(&p_id, "published", WAIT).await {
+            Ok(_) => pass(format!(
+                "egress {}: leased the private repository's job as well as public ones",
+                subject.egress
+            )),
+            Err(d) => fail(format!("the private file ended {}", d["state"])),
+        }
+    };
+    scenarios.insert("egress", egress);
+
+    // outage
+    h.stop_adapter().await;
+    let ep = if subject.embedded {
+        h.start(config(subject, &kitx, false)).await
+    } else {
+        ep
+    };
+    let c = Client::new(&ep.base, &ep.admin_token);
+    let (down_id, _) = c
+        .upload(
+            "kit-pub",
+            "kit-down",
+            "1.0",
+            fixtures::stub_archive("kit-down", "1.0", "clean"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let while_down = c.decision(&down_id).await["state"].clone();
+    // A worker that fails every attempt until the scan is dead.
+    for _ in 0..12 {
+        let jobs = c.lease(&subject.name, "2s").await;
+        let Some(j) = jobs.first() else { break };
+        c.post_result(
+            j["id"].as_str().unwrap_or_default(),
+            json!({ "fencing": j["fencing"], "idempotency_key": j["idempotency_key"],
+                    "outcome": "failed", "error": { "code": "kit.crash", "message": "down" } }),
+        )
+        .await;
+    }
+    let dead = c.wait_state(&down_id, "quarantined", WAIT).await;
+    let ep = if subject.embedded {
+        h.start(config(subject, &kitx, true)).await
+    } else {
+        ep
+    };
+    let c = Client::new(&ep.base, &ep.admin_token);
+    h.start_adapter(ep.clone(), token.clone()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after_restart = c.decision(&down_id).await;
+    let outage = match dead {
+        Ok(d)
+            if while_down == "scanning"
+                && d["reason"] == "lifecycle.scanner_unavailable"
+                && after_restart["state"] == "quarantined" =>
+        {
+            pass(
+                "not published while down; quarantined scanner_unavailable once its scan died; nothing published after the restart",
+            )
+        }
+        Ok(d) => fail(format!(
+            "while down {while_down}; then {} ({}); after restart {}",
+            d["state"], d["reason"], after_restart["state"]
+        )),
+        Err(d) => fail(format!(
+            "while down {while_down}; the dead scan left {}",
+            d["state"]
+        )),
+    };
+    scenarios.insert("outage", outage);
+
+    // Deferred to story 3.3 (scanner-adapter.yaml `pass_rule`, DEFERRED).
+    for (name, why) in [
+        (
+            "heartbeat",
+            "lease renewal is exercised by the outage and timeout scenarios only; a long-scan fixture comes with story 3.3",
+        ),
+        ("epoch", "epoch announcements and rescans are story 3.3"),
+        ("blob_url", "expired-URL handling is story 3.3"),
+    ] {
+        scenarios.insert(name, skip(why));
+    }
+    h.stop_adapter().await;
+    h.stop().await;
+
+    let report = Report {
+        adapter: subject.name.clone(),
+        label: subject.label.clone(),
+        version,
+        egress: subject.egress.clone(),
+        embedded: subject.embedded,
+        scenarios,
+    };
+    std::fs::create_dir_all(out).expect("the report directory");
+    std::fs::write(
+        out.join(format!("{}.json", subject.label)),
+        serde_json::to_vec_pretty(&report).expect("a report"),
+    )
+    .expect("writing the report");
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_schema_accepts_v1_and_refuses_breaks() {
+        let good = json!({
+            "schema": "openseat.scan-result/v1",
+            "job_id": "01890a5d-ac96-774b-bcce-b302099a8057",
+            "subject": { "digest": format!("sha256:{}", "ab".repeat(32)) },
+            "scanner": { "name": "osv", "version": "1", "db_version": "0" },
+            "status": "completed", "verdict": "clean", "findings": []
+        });
+        assert_eq!(validate_envelope(&good), Ok(()));
+        let mut bad = good.clone();
+        bad["verdict"] = json!("malicious");
+        assert!(
+            validate_envelope(&bad).is_err(),
+            "malicious needs a malware finding"
+        );
+        let mut bad = good;
+        bad.as_object_mut().unwrap().remove("scanner");
+        assert!(validate_envelope(&bad).is_err());
+    }
+
+    fn report(scenarios: &[(&'static str, Outcome)]) -> Report {
+        Report {
+            adapter: "a".into(),
+            label: "a".into(),
+            version: "1".into(),
+            egress: "metadata".into(),
+            embedded: false,
+            scenarios: scenarios.iter().cloned().collect(),
+        }
+    }
+
+    /// Review F21 (decided): a report passes with skips only of the
+    /// deferred scenarios; any other skip, or a failure, fails it.
+    #[test]
+    fn only_deferred_scenarios_may_be_skipped() {
+        let deferred: Vec<_> = DEFERRED.iter().map(|n| (*n, skip("3.3"))).collect();
+        let mut all = vec![("envelope", pass("")), ("egress", pass(""))];
+        all.extend(deferred.iter().cloned());
+        assert!(report(&all).passed());
+        assert_eq!(DEFERRED, ["heartbeat", "blob_url", "epoch"]);
+
+        let mut skipped = all.clone();
+        skipped[1] = ("egress", skip("by class"));
+        let r = report(&skipped);
+        assert!(!r.passed());
+        assert_eq!(r.failures().len(), 1);
+        assert_eq!(r.failures()[0].0, "egress");
+
+        let mut failed = all;
+        failed[0] = ("envelope", fail("bad"));
+        assert!(!report(&failed).passed());
+    }
+
+    /// Review F15: the published schema and the registry's own check
+    /// agree on the status/verdict matrix, so an adapter that validates
+    /// against the schema posts what the registry takes.
+    #[test]
+    fn the_schema_and_the_registry_agree() {
+        let base = json!({
+            "schema": "openseat.scan-result/v1",
+            "job_id": "01890a5d-ac96-774b-bcce-b302099a8057",
+            "subject": { "digest": format!("sha256:{}", "ab".repeat(32)) },
+            "scanner": { "name": "osv", "version": "1", "db_version": "0" },
+            "status": "completed", "verdict": "clean", "findings": []
+        });
+        let vuln = json!([{ "id": "CVE-1", "kind": "vuln", "severity": "high", "message": "m" }]);
+        let mal =
+            json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical", "message": "m" }]);
+        let none = json!([]);
+        for status in ["completed", "failed", "unsupported"] {
+            for verdict in ["clean", "findings", "malicious", "error"] {
+                for findings in [&none, &vuln, &mal] {
+                    let mut v = base.clone();
+                    v["status"] = json!(status);
+                    v["verdict"] = json!(verdict);
+                    v["findings"] = findings.clone();
+                    let schema = validate_envelope(&v).is_ok();
+                    let registry = registry_worker_kit::envelope::Envelope::parse(&v).is_ok();
+                    assert_eq!(schema, registry, "{status}/{verdict}/{findings}");
+                }
+            }
+        }
+    }
+}

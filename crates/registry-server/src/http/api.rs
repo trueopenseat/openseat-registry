@@ -55,6 +55,7 @@ pub fn router() -> Router<State> {
         .route("/meta", get(meta))
         .route("/repo-types/{name}", axum::routing::put(load_repo_type))
         .merge(super::identity::router())
+        .merge(super::audit::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -202,7 +203,18 @@ async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Resu
             .verdicts_for_digest(a.digest)
             .await?
             .into_iter()
-            .map(|x| json!({ "adapter": x.adapter, "verdict": x.verdict, "at": rfc3339(x.created_at) }))
+            .map(|x| {
+                json!({
+                    "adapter": x.adapter,
+                    "adapter_version": x.adapter_version,
+                    "db_epoch": x.db_epoch,
+                    "status": x.status,
+                    "verdict": x.verdict,
+                    "job_id": x.job_id.map(|j| j.to_string()),
+                    "envelope": x.envelope,
+                    "at": rfc3339(x.created_at),
+                })
+            })
             .collect();
         v["verdicts"] = json!(verdicts);
     }
@@ -512,6 +524,22 @@ fn check_repo_config(
     config: &Value,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
+    // An opt-in names registered content adapters only (AD-60).
+    if let Some(bad) = settings.content_opt_in.iter().find(|n| {
+        state
+            .lifecycle()
+            .scanner(n)
+            .is_none_or(|s| s.egress != registry_lifecycle::Egress::Content)
+    }) {
+        return Err(
+            Error::new(RegistryCode::RequestInvalid, "the request is not valid").with_detail(
+                json!({
+                    "field": "config.scanning.content_opt_in",
+                    "problem": format!("`{bad}` is not a registered content adapter"),
+                }),
+            ),
+        );
+    }
     if let Some(t) = state.repos.types().get(repo_type) {
         // Names are matched normalised (AD-45): a pattern the type would
         // write otherwise could never match (review F6).
@@ -846,6 +874,21 @@ async fn update_repo(
             .ok()
             .and_then(|s| s.upstream_url)
     };
+    if r.kind != RepoKind::Virtual
+        && (stored.visibility != r.visibility
+            || registry_lifecycle::content_opt_in(&stored)
+                != registry_lifecycle::content_opt_in(&r))
+    {
+        // A content adapter may now receive files it could not before
+        // (opt-in added, made public): offer the scans the waiting files
+        // may now have (AD-60). Removals are enforced at lease time. The
+        // update is committed: a failure here is logged, never answered
+        // as the update's (review F19); the next upload or opt-in change
+        // offers them again.
+        if let Err(e) = state.lifecycle().enqueue_eligible(&stored).await {
+            tracing::warn!(repo = %stored.id, code = %e.code, error = %e.message, "offering scans after a repository change failed");
+        }
+    }
     if r.kind == RepoKind::Proxy && upstream(&r) != upstream(&stored) {
         // A new upstream: what the old one listed (and where its files
         // were) no longer counts; packages are read again on their next
@@ -1024,6 +1067,28 @@ async fn transition(
     ))
 }
 
+/// An event as the API shows it (events.yaml envelope).
+pub(super) fn event_json(e: &registry_store::Event) -> Value {
+    json!({
+        "seq": e.seq,
+        "id": e.id.to_string(),
+        "type": e.event_type,
+        "at": rfc3339(e.at),
+        "principal": {
+            "kind": e.principal.kind.as_str(),
+            "id": e.principal.id,
+            "token_id": e.principal.token_id,
+        },
+        "org_id": e.org_id.map(|i| i.to_string()),
+        "repo_id": e.repo_id.map(|i| i.to_string()),
+        "subject": { "kind": e.subject_kind, "id": e.subject_id },
+        "digest": e.digest.map(|d| d.to_string()),
+        "package": e.package,
+        "reason": e.reason,
+        "payload": e.payload,
+    })
+}
+
 async fn list_events(
     St(state): St<State>,
     headers: HeaderMap,
@@ -1048,29 +1113,7 @@ async fn list_events(
         .events_after(after, lim, repo, q.get("type").map(String::as_str))
         .await?;
     let last_seq = events.last().map_or(after, |e| e.seq);
-    let items: Vec<Value> = events
-        .into_iter()
-        .map(|e| {
-            json!({
-                "seq": e.seq,
-                "id": e.id.to_string(),
-                "type": e.event_type,
-                "at": rfc3339(e.at),
-                "principal": {
-                    "kind": e.principal.kind.as_str(),
-                    "id": e.principal.id,
-                    "token_id": e.principal.token_id,
-                },
-                "org_id": e.org_id.map(|i| i.to_string()),
-                "repo_id": e.repo_id.map(|i| i.to_string()),
-                "subject": { "kind": e.subject_kind, "id": e.subject_id },
-                "digest": e.digest.map(|d| d.to_string()),
-                "package": e.package,
-                "reason": e.reason,
-                "payload": e.payload,
-            })
-        })
-        .collect();
+    let items: Vec<Value> = events.iter().map(event_json).collect();
     Ok(json_response(
         StatusCode::OK,
         json!({ "items": items, "last_seq": last_seq }),
@@ -1117,6 +1160,13 @@ async fn list_jobs(
                 "lease_expires_at": j.lease_expires_at.map(rfc3339),
                 "last_error": j.last_error,
                 "created_at": rfc3339(j.created_at),
+                // E03: what an operator (and the adapter kit) needs to
+                // see a scan's subject, adapter and outcome.
+                "idempotency_key": j.idempotency_key,
+                "fencing": j.fencing,
+                "subject_digest": j.subject_digest.map(|d| d.to_string()),
+                "payload": j.payload,
+                "result": j.result,
             })
         })
         .collect();

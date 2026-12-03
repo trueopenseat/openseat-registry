@@ -401,6 +401,18 @@ pub enum Egress {
     Content,
 }
 
+impl Egress {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Egress::None => "none",
+            Egress::Metadata => "metadata",
+            Egress::Content => "content",
+        }
+    }
+}
+
+/// `[scanners.<name>]`: one adapter registration (scanner-adapter.yaml
+/// `registration`; arch-epic E03 AD-59).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScannerCfg {
@@ -414,10 +426,48 @@ pub struct ScannerCfg {
     pub egress: Egress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// E03: where a `content` adapter sends content (required iff
+    /// `egress = "content"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_hosts: Vec<String>,
+    /// E03: the job pool of its scans (E02 AD-56).
+    #[serde(default = "scanners_pool")]
+    pub pool: String,
+    /// E03: fan out rescans when its data epoch changes (story 3.3).
+    #[serde(default = "yes")]
+    pub rescan: bool,
+    /// E03: reporting label for registrations served by one binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// E03: an embedded adapter's own settings (the OSV adapter's
+    /// database directory, feed URLs, refresh interval, ecosystem map).
+    /// Read by that adapter, strictly; only with `embedded = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<toml::Table>,
 }
 
 fn sixty_seconds() -> Dur {
     Dur::secs(60)
+}
+
+fn scanners_pool() -> String {
+    registry_store::kinds::SCAN_POOL.to_owned()
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A scanner name or pool: `^[a-z0-9][a-z0-9-]{0,62}$` (names; pools also
+/// allow `.` and `_`).
+fn well_formed(text: &str, extra: &[u8]) -> bool {
+    let b = text.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || extra.contains(c)
+        })
 }
 
 /// The whole file.
@@ -446,8 +496,10 @@ pub struct Config {
     pub build: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rescan: Option<toml::Table>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub download_log: Option<toml::Table>,
+    /// `[download_log]` (E02 AD-53).
+    pub download_log: DownloadLogCfg,
+    /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).
+    pub signin: SigninCfg,
     /// E04 (spike 4.1): Starlark repository types loaded at start.
     #[serde(skip_serializing_if = "ExtensionsCfg::is_empty")]
     pub extensions: ExtensionsCfg,
@@ -547,18 +599,32 @@ impl ExtRepoTypeCfg {
     }
 }
 
-/// `[auth]`: tokens in story 2.1; `oidc`, `federation` and `metrics` are
-/// read by later stories and only reserved here.
+/// `[auth]`: tokens (story 2.1) and console sign-in (story 2.2);
+/// `federation` and `metrics` are read by later stories and only
+/// reserved here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthCfg {
     pub tokens: TokensCfg,
+    /// Console sign-in (AD-51); absent = off.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub oidc: Option<toml::Table>,
+    pub oidc: Option<OidcCfg>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub federation: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<toml::Table>,
+}
+
+/// `[signin]`: how a first console sign-in finds a local user (owner
+/// ruling OQ-46; AD-51 as amended 2026-12-02).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SigninCfg {
+    /// Link an unlinked local user whose login equals the IdP's login
+    /// claim (`auth.oidc.login_claim`). Off by default: where people can
+    /// choose that claim, it would hand them the account of that name.
+    /// Linking by verified email does not depend on it.
+    pub link_by_username: bool,
 }
 
 /// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry
@@ -570,6 +636,165 @@ pub struct TokensCfg {
     /// set, a personal token issued without `expires_in` gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub personal_max_ttl: Option<Dur>,
+}
+
+fn default_scopes() -> Vec<String> {
+    ["profile", "email", "groups"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn default_login_claim() -> String {
+    "preferred_username".to_owned()
+}
+
+fn default_group_claim() -> String {
+    "groups".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_session_ttl() -> Dur {
+    Dur::secs(12 * 3600)
+}
+
+/// The longest `auth.oidc.login_ttl` (story 2.2 review F10).
+const MAX_LOGIN_TTL: Duration = Duration::from_secs(15 * 60);
+
+fn default_login_ttl() -> Dur {
+    Dur::secs(600)
+}
+
+/// `[auth.oidc]` (config-schema.json E02; AD-51). The client secret is
+/// read from a file only (AD-42: no secrets in the file).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcCfg {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret_file: PathBuf,
+    #[serde(default = "default_scopes")]
+    pub scopes: Vec<String>,
+    /// Matched against `users.login` when linking a local user.
+    #[serde(default = "default_login_claim")]
+    pub login_claim: String,
+    #[serde(default = "default_group_claim")]
+    pub group_claim: String,
+    #[serde(default = "default_true")]
+    pub create_users: bool,
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl: Dur,
+    #[serde(default = "default_login_ttl")]
+    pub login_ttl: Dur,
+    /// Group → role bindings applied at each sign-in (source `idp`).
+    #[serde(default)]
+    pub roles: Vec<OidcRoleCfg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcRoleCfg {
+    pub group: String,
+    pub role: String,
+    pub resource: String,
+}
+
+/// `download_log.anonymous`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonymousLog {
+    /// Counts per (day, repository, digest, decision).
+    #[default]
+    Aggregate,
+    /// One row each, before the body, like authenticated downloads.
+    Full,
+}
+
+/// `[download_log]` (config-schema.json E02; AD-53).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DownloadLogCfg {
+    pub anonymous: AnonymousLog,
+    pub commit_window: Dur,
+    pub max_batch: u64,
+    /// User-Agent bytes kept.
+    pub client_max: Size,
+    /// Proxies whose `X-Forwarded-For` first hop is the source address.
+    pub trust_forwarded: Vec<String>,
+}
+
+impl Default for DownloadLogCfg {
+    fn default() -> Self {
+        Self {
+            anonymous: AnonymousLog::Aggregate,
+            commit_window: Dur(Duration::from_millis(20)),
+            max_batch: 512,
+            client_max: Size(256),
+            trust_forwarded: Vec::new(),
+        }
+    }
+}
+
+/// An address range written `<ip>/<bits>` (or one address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    pub net: std::net::IpAddr,
+    pub bits: u8,
+}
+
+impl Cidr {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (ip, bits) = match text.split_once('/') {
+            Some((ip, b)) => (
+                ip.parse::<std::net::IpAddr>().ok()?,
+                Some(b.parse::<u8>().ok()?),
+            ),
+            None => (text.parse().ok()?, None),
+        };
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let bits = bits.unwrap_or(max);
+        if bits > max {
+            return None;
+        }
+        // An IPv4-mapped network (`::ffff:10.0.0.0/104`) is the IPv4 one:
+        // peers are compared in canonical form.
+        if let std::net::IpAddr::V6(v6) = ip
+            && let Some(v4) = v6.to_ipv4_mapped()
+            && bits >= 96
+        {
+            return Some(Self {
+                net: std::net::IpAddr::V4(v4),
+                bits: bits - 96,
+            });
+        }
+        Some(Self { net: ip, bits })
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        fn prefix(a: &[u8], b: &[u8], bits: u8) -> bool {
+            let full = usize::from(bits / 8);
+            let rest = bits % 8;
+            if a[..full] != b[..full] {
+                return false;
+            }
+            rest == 0 || {
+                let mask = 0xffu8 << (8 - rest);
+                (a[full] & mask) == (b[full] & mask)
+            }
+        }
+        match (self.net, ip.to_canonical()) {
+            (std::net::IpAddr::V4(n), std::net::IpAddr::V4(i)) => {
+                prefix(&n.octets(), &i.octets(), self.bits)
+            }
+            (std::net::IpAddr::V6(n), std::net::IpAddr::V6(i)) => {
+                prefix(&n.octets(), &i.octets(), self.bits)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn invalid(key: &str, problem: impl Into<String>) -> Error {
@@ -758,6 +983,69 @@ impl Config {
                 "at least 1m (or absent for no maximum)",
             ));
         }
+        if let Some(o) = &self.auth.oidc {
+            if !openseat_oidc::acceptable_url(&o.issuer) {
+                return Err(invalid(
+                    "auth.oidc.issuer",
+                    "an https:// URL (http:// only on a loopback host)",
+                ));
+            }
+            if o.client_id.trim().is_empty() {
+                return Err(invalid("auth.oidc.client_id", "must not be empty"));
+            }
+            if o.login_claim.is_empty() {
+                return Err(invalid("auth.oidc.login_claim", "must not be empty"));
+            }
+            if o.group_claim.is_empty() {
+                return Err(invalid("auth.oidc.group_claim", "must not be empty"));
+            }
+            if o.session_ttl.0 < Duration::from_secs(60) {
+                return Err(invalid("auth.oidc.session_ttl", "at least 1m"));
+            }
+            if o.login_ttl.0.is_zero() || o.login_ttl.0 > MAX_LOGIN_TTL {
+                // Short: pending sign-ins are capped (story 2.2 review F10).
+                return Err(invalid("auth.oidc.login_ttl", "longer than 0, at most 15m"));
+            }
+            for r in &o.roles {
+                let role = registry_auth::Role::parse(&r.role).ok_or_else(|| {
+                    invalid(
+                        "auth.oidc.roles.role",
+                        format!("`{}` is not a role", r.role),
+                    )
+                })?;
+                let on = registry_auth::Resource::parse(&r.resource).ok_or_else(|| {
+                    invalid(
+                        "auth.oidc.roles.resource",
+                        format!("`{}` is not a resource", r.resource),
+                    )
+                })?;
+                role.expand(&on).map_err(|e| {
+                    invalid(
+                        "auth.oidc.roles.resource",
+                        format!("{} on {}: {}", r.role, r.resource, e.message),
+                    )
+                })?;
+            }
+        }
+        let dl = &self.download_log;
+        if dl.max_batch == 0 {
+            return Err(invalid("download_log.max_batch", "at least 1"));
+        }
+        if dl.commit_window.0 > Duration::from_secs(1) {
+            return Err(invalid(
+                "download_log.commit_window",
+                "at most 1s (the AD-19 budget is 50ms)",
+            ));
+        }
+        if dl.client_max.0 == 0 {
+            return Err(invalid("download_log.client_max", "at least 1B"));
+        }
+        if let Some(bad) = dl.trust_forwarded.iter().find(|c| Cidr::parse(c).is_none()) {
+            return Err(invalid(
+                "download_log.trust_forwarded",
+                format!("`{bad}` is not an address or a CIDR like 10.0.0.0/8"),
+            ));
+        }
         if self.blobs.staging_ttl.0 < Duration::from_secs(3600) {
             return Err(invalid(
                 "blobs.staging_ttl",
@@ -782,14 +1070,11 @@ impl Config {
         }
         for (name, s) in &self.scanners {
             let key = format!("scanners.{name}");
-            if s.media_types.is_empty() {
+            if !well_formed(name, &[]) {
                 return Err(invalid(
-                    &format!("{key}.media_types"),
-                    "at least one media type",
+                    &key,
+                    "an adapter name matches ^[a-z0-9][a-z0-9-]{0,62}$",
                 ));
-            }
-            if s.timeout.0.is_zero() {
-                return Err(invalid(&format!("{key}.timeout"), "must be longer than 0"));
             }
             if s.embedded {
                 if s.egress == Egress::Content {
@@ -804,6 +1089,51 @@ impl Config {
                         "this binary has no embedded adapter of that name",
                     ));
                 }
+            }
+            if s.media_types.is_empty() {
+                return Err(invalid(
+                    &format!("{key}.media_types"),
+                    "at least one media type",
+                ));
+            }
+            if s.timeout.0.is_zero() {
+                return Err(invalid(&format!("{key}.timeout"), "must be longer than 0"));
+            }
+            match (s.egress, s.egress_hosts.is_empty()) {
+                (Egress::Content, true) => {
+                    return Err(invalid(
+                        &format!("{key}.egress_hosts"),
+                        "at least one host with egress = \"content\"",
+                    ));
+                }
+                (Egress::None | Egress::Metadata, false) => {
+                    return Err(invalid(
+                        &format!("{key}.egress_hosts"),
+                        "only with egress = \"content\"",
+                    ));
+                }
+                _ => {}
+            }
+            if s.egress_hosts
+                .iter()
+                .any(|h| h.is_empty() || h.contains(['/', ' ', ':', '@']))
+            {
+                return Err(invalid(
+                    &format!("{key}.egress_hosts"),
+                    "host names like scanner.example.com",
+                ));
+            }
+            if !well_formed(&s.pool, b"._") {
+                return Err(invalid(
+                    &format!("{key}.pool"),
+                    "a pool name matches ^[a-z0-9][a-z0-9._-]{0,62}$",
+                ));
+            }
+            if s.settings.is_some() && !s.embedded {
+                return Err(invalid(
+                    &format!("{key}.settings"),
+                    "only an embedded adapter reads settings; an external one takes its own flags",
+                ));
             }
         }
         Ok(())
@@ -834,6 +1164,116 @@ mod tests {
             c,
             "check prints a file that reads back"
         );
+    }
+
+    #[test]
+    fn oidc_and_download_log_are_read_and_checked() {
+        let c = parse(
+            "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"registry\"\nclient_secret_file = \"/run/secret\"\n[[auth.oidc.roles]]\ngroup = \"admins\"\nrole = \"admin\"\nresource = \"acme/*\"\n[download_log]\nanonymous = \"full\"\ntrust_forwarded = [\"10.0.0.0/8\"]\n",
+        )
+        .unwrap();
+        let o = c.auth.oidc.as_ref().unwrap();
+        assert_eq!(o.scopes, ["profile", "email", "groups"]);
+        assert_eq!(o.login_claim, "preferred_username");
+        assert!(o.create_users);
+        assert_eq!(o.session_ttl, Dur::secs(12 * 3600));
+        assert!(!c.signin.link_by_username, "off by default (OQ-46)");
+        assert!(
+            parse("[signin]\nlink_by_username = true\n")
+                .unwrap()
+                .signin
+                .link_by_username
+        );
+        assert_eq!(
+            parse("[signin]\nlink_by_login = true\n").unwrap_err().code,
+            RegistryCode::ConfigUnknownKey
+        );
+        assert_eq!(c.download_log.anonymous, AnonymousLog::Full);
+        assert_eq!(c.download_log.commit_window, Dur(Duration::from_millis(20)));
+        assert!(c.check(&[]).is_ok());
+        assert_eq!(parse(&c.effective_toml()).unwrap(), c);
+        for (text, key) in [
+            (
+                "[auth.oidc]\nissuer = \"http://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\n",
+                "auth.oidc.issuer",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\n[[auth.oidc.roles]]\ngroup = \"g\"\nrole = \"reader\"\nresource = \"acme/internal/pkg*\"\n",
+                "auth.oidc.roles.resource",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\n[[auth.oidc.roles]]\ngroup = \"g\"\nrole = \"owner\"\nresource = \"*\"\n",
+                "auth.oidc.roles.role",
+            ),
+            (
+                "[download_log]\ntrust_forwarded = [\"10.0.0.0/33\"]\n",
+                "download_log.trust_forwarded",
+            ),
+            ("[download_log]\nmax_batch = 0\n", "download_log.max_batch"),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\nlogin_claim = \"\"\n",
+                "auth.oidc.login_claim",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\ngroup_claim = \"\"\n",
+                "auth.oidc.group_claim",
+            ),
+            (
+                "[auth.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"r\"\nclient_secret_file = \"/s\"\nlogin_ttl = \"16m\"\n",
+                "auth.oidc.login_ttl",
+            ),
+        ] {
+            let e = parse(text).unwrap().check(&[]).unwrap_err();
+            assert_eq!(e.detail.unwrap()["key"], key, "{text}");
+        }
+        assert_eq!(
+            parse("[auth.oidc]\nissuer = \"https://i\"\nclient_id = \"r\"\n")
+                .unwrap_err()
+                .code,
+            RegistryCode::ConfigInvalid,
+            "client_secret_file is required"
+        );
+    }
+
+    #[test]
+    fn cidrs_match_addresses() {
+        let c = Cidr::parse("10.1.0.0/16").unwrap();
+        assert!(c.contains("10.1.200.3".parse().unwrap()));
+        assert!(c.contains("::ffff:10.1.0.9".parse().unwrap()));
+        assert!(!c.contains("10.2.0.1".parse().unwrap()));
+        let one = Cidr::parse("127.0.0.1").unwrap();
+        assert!(one.contains("127.0.0.1".parse().unwrap()));
+        assert!(!one.contains("127.0.0.2".parse().unwrap()));
+        assert!(
+            Cidr::parse("fd00::/8")
+                .unwrap()
+                .contains("fd12::1".parse().unwrap())
+        );
+        assert!(Cidr::parse("10.0.0.0/33").is_none());
+        assert!(Cidr::parse("nope").is_none());
+        // Prefixes that end inside an octet.
+        let twelve = Cidr::parse("10.16.0.0/12").unwrap();
+        assert!(twelve.contains("10.16.0.0".parse().unwrap()));
+        assert!(twelve.contains("10.31.255.255".parse().unwrap()));
+        assert!(!twelve.contains("10.32.0.0".parse().unwrap()));
+        assert!(!twelve.contains("10.15.255.255".parse().unwrap()));
+        let twenty = Cidr::parse("192.168.16.0/20").unwrap();
+        assert!(twenty.contains("192.168.31.1".parse().unwrap()));
+        assert!(!twenty.contains("192.168.32.1".parse().unwrap()));
+        let seven = Cidr::parse("fc00::/7").unwrap();
+        assert!(seven.contains("fc00::1".parse().unwrap()));
+        assert!(seven.contains("fdff::1".parse().unwrap()));
+        assert!(!seven.contains("fe00::1".parse().unwrap()));
+        assert!(
+            Cidr::parse("10.0.0.0/0")
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+        // An IPv4-mapped network is the IPv4 one.
+        let mapped = Cidr::parse("::ffff:10.0.0.0/104").unwrap();
+        assert_eq!(mapped, Cidr::parse("10.0.0.0/8").unwrap());
+        assert!(mapped.contains("10.2.3.4".parse().unwrap()));
+        assert!(mapped.contains("::ffff:10.2.3.4".parse().unwrap()));
     }
 
     #[test]
@@ -1011,6 +1451,64 @@ mod tests {
         assert_eq!(
             refused_key("[blobs]\nstaging_ttl = \"10m\"\n"),
             "blobs.staging_ttl"
+        );
+    }
+
+    /// Story 3.1 crit 1 (AD-59): registrations take egress hosts only
+    /// with `content`, need them with it, never embed `content`, and keep
+    /// names and pools well formed; settings belong to embedded adapters.
+    #[test]
+    fn scanner_registrations_are_checked() {
+        let reg =
+            |extra: &str| format!("[scanners.x]\nrequired = false\nmedia_types = [\"m\"]\n{extra}");
+        assert_eq!(
+            refused_key(&reg("egress = \"content\"\n")),
+            "scanners.x.egress_hosts"
+        );
+        assert_eq!(
+            refused_key(&reg("egress_hosts = [\"a.example\"]\n")),
+            "scanners.x.egress_hosts"
+        );
+        assert_eq!(
+            refused_key(&reg(
+                "egress = \"content\"\negress_hosts = [\"https://a\"]\n"
+            )),
+            "scanners.x.egress_hosts"
+        );
+        assert_eq!(
+            refused_key(&reg("pool = \"Bad Pool\"\n")),
+            "scanners.x.pool"
+        );
+        assert_eq!(
+            refused_key(&reg("[scanners.x.settings]\ndb_dir = \"/x\"\n")),
+            "scanners.x.settings"
+        );
+        assert_eq!(
+            refused_key("[scanners.Bad]\nrequired = true\nmedia_types = [\"m\"]\n"),
+            "scanners.Bad"
+        );
+        // Embedded content is refused naming `embedded`, hosts or not.
+        assert_eq!(
+            refused_key(
+                "[scanners.stub]\nrequired = true\nmedia_types = [\"m\"]\nembedded = true\negress = \"content\"\negress_hosts = [\"a.example\"]\n"
+            ),
+            "scanners.stub.embedded"
+        );
+        let ok = parse(&reg(
+            "egress = \"content\"\negress_hosts = [\"scanner.example\"]\npool = \"saas.scanners\"\ngroup = \"g\"\nrescan = false\n",
+        ))
+        .unwrap();
+        assert!(ok.check(&["stub"]).is_ok());
+        let x = &ok.scanners["x"];
+        assert_eq!((x.pool.as_str(), x.rescan), ("saas.scanners", false));
+        let d = parse(&reg("")).unwrap();
+        assert_eq!(d.scanners["x"].pool, "scanners");
+        assert!(d.scanners["x"].rescan);
+        assert_eq!(d.scanners["x"].egress, Egress::Metadata);
+        assert_eq!(
+            parse(&d.effective_toml()).unwrap(),
+            d,
+            "check prints a file that reads back"
         );
     }
 

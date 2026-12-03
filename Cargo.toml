@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
+members = ["crates/*", "conformance/adapter", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ openseat-error = { path = "crates/openseat-error" }
 openseat-telemetry = { path = "crates/openseat-telemetry" }
 openseat-starlark-host = { path = "crates/openseat-starlark-host" }
 openseat-token = { path = "crates/openseat-token" }
+openseat-oidc = { path = "crates/openseat-oidc" }
 registry-auth = { path = "crates/registry-auth" }
 registry-types = { path = "crates/registry-types" }
 registry-store = { path = "crates/registry-store" }
@@ -28,6 +29,9 @@ registry-worker-kit = { path = "crates/registry-worker-kit" }
 registry-testkit = { path = "crates/registry-testkit" }
 registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }
+registry-server = { path = "crates/registry-server" }
+registry-adapter-osv = { path = "crates/registry-adapter-osv" }
+registry-adapter-kit = { path = "conformance/adapter" }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
@@ -59,6 +63,7 @@ base64 = "0.22"
 getrandom = "0.3"
 futures-channel = "0.3"
 hex = "0.4"
+ring = "0.17"
 tempfile = "3"
 serde_path_to_error = "=0.1.20"
 # Exact: no stability promise across 0.x; imported only by

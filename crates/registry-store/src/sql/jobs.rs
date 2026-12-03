@@ -126,6 +126,24 @@ pub(crate) async fn enqueue(
         .map_err(map_error)?;
     }
     if job.dedupe == Dedupe::Rearm {
+        // A run that failed (or lost its lease) and waits out its retry
+        // backoff rendered the state before this change, if it rendered
+        // anything: the change is new work, not a retry, so it runs now.
+        // Otherwise every change in the meantime would wait for an earlier
+        // failure's backoff (up to `jobs.backoff_max`). Its attempts stay,
+        // so a render that keeps failing still goes dead.
+        sqlx::query(
+            "UPDATE jobs SET not_before = $1, payload = $2, updated_at = $1,
+                revision = revision + 1
+             WHERE kind = $3 AND idempotency_key = $4 AND state = 'failed' AND not_before > $1",
+        )
+        .bind(now)
+        .bind(job.payload.to_string())
+        .bind(job.kind.clone())
+        .bind(job.idempotency_key.clone())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
         // A run in progress may have read the state before this change:
         // it runs once more when it finishes.
         sqlx::query(
@@ -190,6 +208,14 @@ impl SqlStore {
         } else {
             JobState::Failed
         };
+        // A change enqueued while this run was in progress (`rearm`) is new
+        // work, not a retry: as an enqueue after the failure would (see
+        // `enqueue`), it runs again now instead of after the backoff.
+        let not_before = if job.rearm {
+            now
+        } else {
+            now.saturating_add(backoff)
+        };
         sqlx::query(
             "UPDATE jobs SET state = $1, not_before = $2, lease_holder = NULL,
                 lease_expires_at = NULL, last_error = $3, finished_at = $4, rearm = 0,
@@ -197,7 +223,7 @@ impl SqlStore {
              WHERE id = $6",
         )
         .bind(state.as_str())
-        .bind(now.saturating_add(backoff))
+        .bind(not_before)
         .bind(error.to_owned())
         .bind(if dead { Some(now) } else { None })
         .bind(now)
@@ -397,6 +423,22 @@ impl JobRepo for SqlStore {
         let mut tx = self.begin_write().await?;
         let job = Self::leased_job(&mut tx, id, fencing, now).await?;
         let out = self.fail_in(&mut tx, &job, error, backoff, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
+    async fn kill_job(
+        &self,
+        id: JobId,
+        fencing: i64,
+        error: &str,
+        now: Millis,
+    ) -> StoreResult<Job> {
+        let mut tx = self.begin_write().await?;
+        let mut job = Self::leased_job(&mut tx, id, fencing, now).await?;
+        // Dead at once: the attempt count no longer matters.
+        job.attempts = job.attempts.max(job.max_attempts);
+        let out = self.fail_in(&mut tx, &job, error, 0, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(out)
     }

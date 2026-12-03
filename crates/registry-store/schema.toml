@@ -278,3 +278,50 @@ fed_subject = "text?"
 fed_jti = "text?"
 fed_claims = "text?"
 act = "text?"
+
+[tables.sessions]
+id = "text"
+hash = "text"
+user_id = "text"
+created_at = "int"
+expires_at = "int"
+ended_at = "int?"
+idp_issuer = "text"
+
+[tables.oidc_logins]
+state_hash = "text"
+created_at = "int"
+expires_at = "int"
+nonce_hash = "text"
+code_verifier = "text"
+return_to = "text?"
+
+[tables.download_log]
+id = "text"
+at = "int"
+principal_kind = "text"
+principal_id = "text?"
+token_id = "text?"
+org_id = "text"
+repo_id = "text"
+served_repo_id = "text"
+view = "text?"
+digest = "text?"
+path = "text"
+decision_id = "text?"
+client = "text"
+source_ip = "text"
+ranged = "int"
+
+[tables.download_agg]
+day = "text"
+repo_id = "text"
+digest = "text"
+decision_id = "text"
+count = "int"
+
+# 0008_trust (E03 story 3.1)
+[tables.scanner_registrations]
+name = "text"
+registration = "text"
+updated_at = "int"

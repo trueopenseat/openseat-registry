@@ -23,6 +23,12 @@ pub const SNAPSHOT_CLOSED: &str = "snapshot.closed";
 pub const SEED_STARTED: &str = "seed.started";
 /// E02: a local user record was created (story 2.1) or signed in (2.2).
 pub const USER_CREATED: &str = "user.created";
+/// E02: a first sign-in attached an IdP subject to a local user (AD-51).
+pub const USER_LINKED: &str = "user.linked";
+/// E02: a console session was created by a sign-in (AD-51).
+pub const SESSION_CREATED: &str = "session.created";
+/// E02: a console session ended (sign-out).
+pub const SESSION_ENDED: &str = "session.ended";
 /// E02: a role was bound to a user on a resource.
 pub const ROLE_GRANTED: &str = "role.granted";
 /// E02: a role binding was removed.
@@ -34,6 +40,14 @@ pub const TOKEN_REVOKED: &str = "token.revoked";
 /// E04: a Starlark repository type's script was loaded or replaced (from
 /// config at start, or through the admin API).
 pub const REPO_TYPE_LOADED: &str = "repo_type.loaded";
+
+/// E03: start-up saw a scanner registration `scanner_registrations` did
+/// not hold (scanner-adapter.yaml; story 3.1 crit 1).
+pub const SCANNER_REGISTERED: &str = "scanner.registered";
+/// E03: a registration changed since the last start.
+pub const SCANNER_UPDATED: &str = "scanner.updated";
+/// E03: a registration is gone from the config.
+pub const SCANNER_REMOVED: &str = "scanner.removed";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
@@ -51,6 +65,9 @@ pub mod subject {
     pub const TOKEN: &str = "token";
     /// E04: a repository type, by name.
     pub const REPO_TYPE: &str = "repo_type";
+    pub const SESSION: &str = "session";
+    /// E03: an adapter registration (id = its name).
+    pub const SCANNER: &str = "scanner";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

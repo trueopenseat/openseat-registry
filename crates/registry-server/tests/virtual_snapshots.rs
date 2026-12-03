@@ -547,6 +547,22 @@ async fn crit5_dated_views_show_history() {
                 ))
                 .await;
             assert_eq!(r.status, StatusCode::OK);
+            // An authenticated dated download is logged with its view
+            // (AD-53), the member that held it as the served repository.
+            let path = format!("/default/{repo}@{DAY}/files/pkg/1.0/pkg-1.0.tar.gz");
+            assert_eq!(reg.admin_get(&path).await.status, StatusCode::OK);
+            let rows = reg
+                .admin_get(&format!(
+                    "/api/v1/downloads?repo=default/{repo}&aggregates=false"
+                ))
+                .await
+                .json();
+            let rows = rows["items"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{repo}: {rows:?}");
+            assert_eq!(rows[0]["view"], DAY);
+            assert_eq!(rows[0]["repo"], repo);
+            assert_eq!(rows[0]["served_repo"], "h");
+            assert_eq!(rows[0]["path"], "files/pkg/1.0/pkg-1.0.tar.gz");
             refused(
                 &reg.get(&format!(
                     "/default/{repo}@{DAY}/files/pkg/2.0/pkg-2.0.tar.gz"

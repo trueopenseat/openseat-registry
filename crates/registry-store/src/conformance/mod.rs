@@ -9,6 +9,8 @@ pub mod concurrency;
 pub mod crud;
 pub mod identity;
 pub mod jobs;
+pub mod signin_logs;
+pub mod trust;
 pub mod upstream;
 pub mod views;
 
@@ -39,6 +41,7 @@ where
     crud::leases(&open().await).await;
     jobs::enqueue_dedupes_and_raises_priority(&open().await).await;
     jobs::rearm_kinds_run_again(&open().await).await;
+    jobs::a_change_never_waits_out_a_failed_renders_backoff(&open().await).await;
     jobs::leases_follow_priority_capabilities_and_fencing(&open().await).await;
     jobs::unleasable_jobs_never_starve_leasable_ones(&open().await).await;
     jobs::results_are_fenced_and_idempotent(&open().await).await;
@@ -47,8 +50,15 @@ where
     jobs::a_stale_scheduler_cannot_reap(&open().await).await;
     jobs::dead_scans_with_waiting_decisions_are_found(&open().await).await;
     jobs::first_fetch_work_outranks_everything(&open().await).await;
+    trust::scanner_registrations_are_compare_and_set(&open().await).await;
+    trust::report_blobs_and_decisions_of_a_digest(&open().await).await;
+    trust::a_leased_job_can_be_killed(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
+    signin_logs::sign_in_writes_user_bindings_and_session_together(&open().await).await;
+    signin_logs::pending_sign_ins_are_single_use_and_expire(&open().await).await;
+    signin_logs::download_rows_and_aggregates(&open().await).await;
+    signin_logs::audit_search_filters_the_event_log(&open().await).await;
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;
     upstream::seeds(&open().await).await;
