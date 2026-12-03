@@ -50,6 +50,14 @@ struct FirstFetch {
 struct Proxy {
     #[serde(default)]
     index_mode: Option<IndexMode>,
+    /// Story 5.1: how old the upstream's metadata may be before a read
+    /// asks the upstream again.
+    #[serde(default)]
+    metadata_refresh: Option<String>,
+    /// Story 5.1: how often the scheduler reads an index upstream (CRAN
+    /// `PACKAGES`) with nobody asking.
+    #[serde(default)]
+    upstream_sync: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +108,11 @@ pub struct RepoSettings {
     /// fail-open).
     pub serve_then_scan: bool,
     pub index_mode: IndexMode,
+    /// Proxy: `proxy.metadata_refresh`, when the repository sets one
+    /// (story 5.1; else the type's default in `[proxy.<type>]`).
+    pub metadata_refresh: Option<Duration>,
+    /// Proxy: `proxy.upstream_sync`, when the repository sets one.
+    pub upstream_sync: Option<Duration>,
     /// Publish without a scan when no required adapter covers a file
     /// (OQ-28; audited fail-open).
     pub allow_unscanned: bool,
@@ -128,6 +141,10 @@ fn upstream_invalid(url: &str) -> Error {
     )
     .with_detail(json!({ "url": url }))
 }
+
+/// The shortest `proxy.metadata_refresh` or `proxy.upstream_sync` a
+/// repository may set.
+pub const MIN_PROXY_TIMING: Duration = Duration::from_secs(1);
 
 /// The longest first-fetch hold a repository may set: a held request
 /// keeps a `max_held` permit, and clients rarely wait longer.
@@ -229,6 +246,26 @@ impl RepoSettings {
                 (hold, f.serve_then_scan.unwrap_or(false))
             }
         };
+        let timing = |field: &str, v: Option<&str>| -> Result<Option<Duration>, Error> {
+            v.map(|t| match parse_duration(t) {
+                Some(d) if d >= MIN_PROXY_TIMING => Ok(d),
+                _ => Err(invalid(
+                    &format!("config.proxy.{field}"),
+                    "a duration of at least 1s, like 30m, 1h or 24h",
+                )),
+            })
+            .transpose()
+        };
+        let metadata_refresh = timing(
+            "metadata_refresh",
+            raw.proxy
+                .as_ref()
+                .and_then(|p| p.metadata_refresh.as_deref()),
+        )?;
+        let upstream_sync = timing(
+            "upstream_sync",
+            raw.proxy.as_ref().and_then(|p| p.upstream_sync.as_deref()),
+        )?;
         if let Some(list) = &raw.allowlist
             && list.iter().any(|p| p.is_empty())
         {
@@ -248,6 +285,8 @@ impl RepoSettings {
             hold,
             serve_then_scan,
             index_mode: raw.proxy.and_then(|p| p.index_mode).unwrap_or_default(),
+            metadata_refresh,
+            upstream_sync,
             allow_unscanned: raw.allow_unscanned.unwrap_or(false),
             allowlist: raw.allowlist,
             members: raw.members,

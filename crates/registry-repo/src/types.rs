@@ -62,7 +62,15 @@ pub struct UpstreamEntry {
     pub url: String,
     /// Lowercase hex sha256, when the upstream announces one.
     pub sha256: Option<String>,
+    /// What the upstream says about the file beyond its location (an
+    /// index stanza's fields), recorded with the observation and handed
+    /// to renders as the file's facts until the file is fetched; `Null`
+    /// when the type keeps nothing (story 5.1).
+    pub meta: Value,
 }
+
+/// One package's entries in an upstream's whole index.
+pub type UpstreamIndex = BTreeMap<String, Vec<UpstreamEntry>>;
 
 /// How a type reads its ecosystem's upstream metadata (arch-epic E01
 /// `UpstreamCodec`; a native-only hook pending E04, OQ-24). Pure: the host
@@ -78,6 +86,36 @@ pub trait UpstreamCodec: Send + Sync {
     fn version_order(&self, a: &str, b: &str) -> std::cmp::Ordering {
         compare_versions(a, b)
     }
+    /// Every document that lists one package's files, read in order and
+    /// merged (a CRAN package: the current index, then its `Archive/`
+    /// listing). A document the upstream does not have adds nothing.
+    fn package_urls(&self, base: &str, package: &str) -> Vec<String> {
+        vec![self.package_url(base, package)]
+    }
+    /// The document listing every package at once, for an upstream whose
+    /// clients read one index (CRAN `PACKAGES`): the proxy observes it on
+    /// its root reads and its sync cadence (story 5.1). `None`: packages
+    /// are observed one at a time only.
+    fn index_url(&self, _base: &str) -> Option<String> {
+        None
+    }
+    /// Parses [`Self::index_url`]'s document.
+    fn parse_index(&self, _body: &[u8]) -> Result<UpstreamIndex, TypeError> {
+        Ok(UpstreamIndex::new())
+    }
+    /// What one package's observations become after an index sync:
+    /// `current` from the index, `known` as recorded before. The default
+    /// keeps what the index lists; a type whose index omits older files
+    /// that stay downloadable (CRAN's `Archive/`) carries them over.
+    fn sync_merge(
+        &self,
+        _base: &str,
+        _package: &str,
+        current: Vec<UpstreamEntry>,
+        _known: Vec<UpstreamEntry>,
+    ) -> Vec<UpstreamEntry> {
+        current
+    }
 }
 
 /// What a type declares about itself.
@@ -92,6 +130,45 @@ pub struct Manifest {
     pub default_hold: Duration,
     /// purl type of its packages.
     pub purl_type: String,
+    /// Root documents the host assembles from per-package parts (story
+    /// 5.1): an index that lists every package with its fields in one
+    /// file, which `render_root` (names only) cannot write.
+    pub aggregates: Vec<Aggregate>,
+}
+
+/// A root document assembled by the host (story 5.1; host-api-v1
+/// `aggregates`). `render_package` returns a package's part of it as a
+/// doc whose `key` is the aggregate's key, its placeholders filled, and
+/// whose variant is [`PART_VARIANT`]. On a root render the host joins the
+/// parts of the listed packages in name order, `separator` between them,
+/// and stores the result under `key` (and, gzipped with no timestamp,
+/// under `gzip_key`). A key without placeholders is always rendered, if
+/// empty; a key with them is rendered for each value some part names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aggregate {
+    /// The document's key; `{name}` placeholders other than `{package}`.
+    pub key: String,
+    /// The key of its gzip, the same placeholders.
+    pub gzip_key: Option<String>,
+    pub media_type: String,
+    pub separator: String,
+}
+
+/// The variant a package's part of an [`Aggregate`] is returned under.
+pub const PART_VARIANT: &str = "part";
+
+impl Aggregate {
+    /// The placeholders of a concrete aggregate key, when it is one of
+    /// this aggregate's.
+    pub fn matches(&self, key: &str) -> Option<BTreeMap<String, String>> {
+        match_pattern(&self.key, key)
+    }
+
+    /// Its gzip's key for the concrete `key`.
+    pub fn gzip_for(&self, key: &str) -> Option<String> {
+        let params = self.matches(key)?;
+        self.gzip_key.as_ref().map(|g| fill(g, &params))
+    }
 }
 
 /// HTTP methods a route can take.
@@ -110,8 +187,15 @@ pub enum RouteKind {
     IndexDoc { key: String },
     /// A file of the repository, by `{package}/{version}/{filename}`.
     Blob,
+    /// A file of the repository, by `{package}` and `{version}`, its
+    /// stored file name the template `filename` filled from the path
+    /// (story 5.1: `src/contrib/{package}_{version}.tar.gz`).
+    BlobAt { filename: String },
     /// An upload of a file, by `{package}/{version}/{filename}`.
     Upload,
+    /// An upload by `{package}` and `{version}`, its file name the
+    /// template `filename` filled from the path.
+    UploadAt { filename: String },
     /// A type-specific JSON endpoint.
     JsonApi { name: String },
 }
@@ -136,6 +220,26 @@ pub struct Matched {
 impl Matched {
     pub fn param(&self, name: &str) -> &str {
         self.params.get(name).map_or("", String::as_str)
+    }
+
+    /// The stored file name a blob or upload route names.
+    pub fn filename(&self) -> String {
+        match &self.kind {
+            RouteKind::BlobAt { filename } | RouteKind::UploadAt { filename } => {
+                fill(filename, &self.params)
+            }
+            _ => self.param("filename").to_owned(),
+        }
+    }
+
+    /// Whether the route serves a file.
+    pub fn is_blob(&self) -> bool {
+        matches!(self.kind, RouteKind::Blob | RouteKind::BlobAt { .. })
+    }
+
+    /// Whether the route takes an upload.
+    pub fn is_upload(&self) -> bool {
+        matches!(self.kind, RouteKind::Upload | RouteKind::UploadAt { .. })
     }
 
     /// The doc key of an index route, its template filled.
@@ -183,16 +287,115 @@ pub(crate) fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String
     }
     let mut params = BTreeMap::new();
     for (pp, ss) in p.iter().zip(&s) {
-        if let Some(name) = pp.strip_prefix('{').and_then(|n| n.strip_suffix('}')) {
-            if ss.is_empty() || *ss == "." || *ss == ".." {
-                return None;
-            }
-            params.insert(name.to_owned(), (*ss).to_owned());
-        } else if pp != ss {
+        if !match_segment(pp, ss, &mut params) {
             return None;
         }
     }
     Some(params)
+}
+
+/// One piece of a pattern segment.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece<'a> {
+    Text(&'a str),
+    Hole(&'a str),
+}
+
+/// A segment's pieces: text and `{name}` placeholders (story 5.1: a
+/// segment may hold several, with text between them, as in
+/// `{package}_{version}.tar.gz`). `None` for a malformed segment: an
+/// unclosed brace, an empty name, or two placeholders with no text
+/// between them (which would be ambiguous).
+fn pieces(segment: &str) -> Option<Vec<Piece<'_>>> {
+    let mut out = Vec::new();
+    let mut rest = segment;
+    while !rest.is_empty() {
+        match rest.find('{') {
+            Some(0) => {
+                let end = rest.find('}')?;
+                let name = &rest[1..end];
+                if name.is_empty() || name.contains('{') {
+                    return None;
+                }
+                if matches!(out.last(), Some(Piece::Hole(_))) {
+                    return None;
+                }
+                out.push(Piece::Hole(name));
+                rest = &rest[end + 1..];
+            }
+            Some(i) => {
+                out.push(Piece::Text(&rest[..i]));
+                rest = &rest[i..];
+            }
+            None => {
+                if rest.contains('}') {
+                    return None;
+                }
+                out.push(Piece::Text(rest));
+                rest = "";
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `pattern` is a segment [`match_pattern`] can use: its
+/// placeholders are well formed and separated by text.
+pub fn segment_is_valid(pattern: &str) -> bool {
+    pieces(pattern).is_some()
+}
+
+/// Matches one segment. Each placeholder takes the shortest non-empty
+/// text up to the next piece of text (the last one, up to the segment's
+/// fixed end); a placeholder named again must take the same text.
+fn match_segment(pattern: &str, seg: &str, params: &mut BTreeMap<String, String>) -> bool {
+    let Some(ps) = pieces(pattern) else {
+        return false;
+    };
+    let mut at = 0;
+    for (i, piece) in ps.iter().enumerate() {
+        match piece {
+            Piece::Text(t) => {
+                if !seg[at..].starts_with(t) {
+                    return false;
+                }
+                at += t.len();
+            }
+            Piece::Hole(name) => {
+                let end = match ps.get(i + 1) {
+                    None => seg.len(),
+                    // The last text piece ends the segment.
+                    Some(Piece::Text(t)) if i + 2 == ps.len() => {
+                        if seg.len() < at + t.len() || !seg.ends_with(t) {
+                            return false;
+                        }
+                        seg.len() - t.len()
+                    }
+                    Some(Piece::Text(t)) => match seg[at..].find(t) {
+                        Some(j) => at + j,
+                        None => return false,
+                    },
+                    Some(Piece::Hole(_)) => return false,
+                };
+                if end <= at {
+                    return false;
+                }
+                let v = &seg[at..end];
+                if v == "." || v == ".." {
+                    return false;
+                }
+                if let Some(prev) = params.get(*name) {
+                    if prev != v {
+                        return false;
+                    }
+                } else {
+                    params.insert((*name).to_owned(), v.to_owned());
+                }
+                at = end;
+            }
+        }
+    }
+    at == seg.len()
 }
 
 /// What the upload route says about the file.
@@ -570,6 +773,89 @@ mod tests {
                 kind: RouteKind::Blob,
             },
         ]
+    }
+
+    #[test]
+    fn segment_templates_match_cran_file_names() {
+        let routes = vec![
+            Route {
+                method: Method::Get,
+                pattern: "src/contrib/{package}_{version}.tar.gz".into(),
+                kind: RouteKind::BlobAt {
+                    filename: "{package}_{version}.tar.gz".into(),
+                },
+            },
+            Route {
+                method: Method::Get,
+                pattern: "src/contrib/Archive/{package}/{package}_{version}.tar.gz".into(),
+                kind: RouteKind::BlobAt {
+                    filename: "{package}_{version}.tar.gz".into(),
+                },
+            },
+            Route {
+                method: Method::Get,
+                pattern: "bin/{target}/{rminor}/{package}_{version}.tar.gz".into(),
+                kind: RouteKind::BlobAt {
+                    filename: "{target}/{rminor}/{package}_{version}.tar.gz".into(),
+                },
+            },
+        ];
+        let m = match_route(&routes, Method::Get, "src/contrib/data.table_1.15.4.tar.gz").unwrap();
+        assert_eq!(m.param("package"), "data.table");
+        assert_eq!(m.param("version"), "1.15.4");
+        assert_eq!(m.filename(), "data.table_1.15.4.tar.gz");
+        assert!(m.is_blob() && !m.is_upload());
+        let m = match_route(
+            &routes,
+            Method::Get,
+            "src/contrib/Archive/a1/a1_0.1-2.tar.gz",
+        )
+        .unwrap();
+        assert_eq!((m.param("package"), m.param("version")), ("a1", "0.1-2"));
+        // A repeated placeholder must take the same text.
+        assert_eq!(
+            match_route(&routes, Method::Get, "src/contrib/Archive/a1/b2_0.1.tar.gz"),
+            Err(false)
+        );
+        let m = match_route(
+            &routes,
+            Method::Get,
+            "bin/ubuntu-24.04-x86_64/4.5/x_1.0.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(m.filename(), "ubuntu-24.04-x86_64/4.5/x_1.0.tar.gz");
+        for bad in [
+            "src/contrib/_1.0.tar.gz",
+            "src/contrib/x_.tar.gz",
+            "src/contrib/x1.0.tar.gz",
+            "src/contrib/x_1.0.zip",
+            "src/contrib/PACKAGES",
+            "src/contrib/.._1.tar.gz",
+        ] {
+            assert_eq!(match_route(&routes, Method::Get, bad), Err(false), "{bad}");
+        }
+        assert!(segment_is_valid("{package}_{version}.tar.gz"));
+        assert!(segment_is_valid("plain"));
+        for bad in ["{a}{b}", "{a", "a}", "{}", "x{a{b}}"] {
+            assert!(!segment_is_valid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn aggregates_name_their_concrete_keys() {
+        let a = Aggregate {
+            key: "bin/linux/{target}/{rminor}/src/contrib/PACKAGES".into(),
+            gzip_key: Some("bin/linux/{target}/{rminor}/src/contrib/PACKAGES.gz".into()),
+            media_type: "text/plain".into(),
+            separator: "\n".into(),
+        };
+        let k = "bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib/PACKAGES";
+        assert_eq!(a.matches(k).unwrap()["target"], "ubuntu-24.04-x86_64");
+        assert_eq!(
+            a.gzip_for(k).as_deref(),
+            Some("bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib/PACKAGES.gz")
+        );
+        assert!(a.matches("src/contrib/PACKAGES").is_none());
     }
 
     #[test]

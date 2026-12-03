@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod ci_issuer;
+pub mod cran_upstream;
 pub mod idp;
 pub mod replica;
 pub mod upstream;
@@ -381,6 +382,25 @@ impl Reg {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("{path} never held: {}", self.get(path).await.json());
+    }
+
+    /// Waits until `check` holds for the text at `path` (story 5.1: CRAN
+    /// `PACKAGES` and archive listings are text).
+    pub async fn wait_text(&self, path: &str, check: impl Fn(&str) -> bool) -> String {
+        for _ in 0..400 {
+            let r = self.get(path).await;
+            let text = String::from_utf8_lossy(&r.body).into_owned();
+            if r.status == StatusCode::OK && check(&text) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let r = self.get(path).await;
+        panic!(
+            "{path} never held: {} {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+        );
     }
 
     /// Uploads and waits until published; returns the decision id and

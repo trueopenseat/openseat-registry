@@ -107,6 +107,9 @@ pub mod kind {
     pub const PROXY_SEED: &str = "proxy.seed";
     /// Handles one package of a seed: metadata read, then fetches.
     pub const PROXY_SEED_PACKAGE: &str = "proxy.seed_package";
+    /// Story 5.1: reads a proxy's whole upstream index (CRAN `PACKAGES`)
+    /// and records what changed.
+    pub const PROXY_SYNC: &str = "proxy.sync";
     /// E03 (AD-65): re-evaluates a repository's current decisions after a
     /// policy change, or one decision at a timer (min_age), without scans.
     pub const POLICY_REEVALUATE: &str = "policy.reevaluate";

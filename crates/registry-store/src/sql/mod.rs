@@ -71,6 +71,12 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         11,
         include_str!("../../migrations/sqlite/0011_federation.sql"),
     ),
+    // 0012 is story 3.3's (E03), 0013 was left to story 4.3, 0015 is
+    // story 7.1's (E07).
+    (
+        14,
+        include_str!("../../migrations/sqlite/0014_upstream_meta.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -103,6 +109,12 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         11,
         include_str!("../../migrations/postgres/0011_federation.sql"),
+    ),
+    // 0012 is story 3.3's (E03), 0013 was left to story 4.3, 0015 is
+    // story 7.1's (E07).
+    (
+        14,
+        include_str!("../../migrations/postgres/0014_upstream_meta.sql"),
     ),
 ];
 

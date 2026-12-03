@@ -150,6 +150,12 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
         .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
     effective["observed_from"] = json!(r.observed_from);
+    if let Value::Object(t) = state.repos.effective_timings(r) {
+        // Story 5.1: the proxy's metadata refresh and upstream sync.
+        for (k, v) in t {
+            effective[k] = v;
+        }
+    }
     effective["base_url"] = json!(format!(
         "{}/{}/{}",
         state.public_url.trim_end_matches('/'),
@@ -773,6 +779,11 @@ async fn create_repo(
             // packages, below, before the creation is acknowledged. The
             // job is the backstop if that render fails.
             ob.job(registry_store::kinds::render_job(r.id, None));
+            // A proxy whose upstream has one index reads it now, so its
+            // first client finds it listed (story 5.1).
+            if state.repos.upstream_sync(&r).is_some() {
+                ob.job(registry_store::kinds::sync_job(r.id));
+            }
             state.store.insert_repository(&r, ob, now).await
         }
     };

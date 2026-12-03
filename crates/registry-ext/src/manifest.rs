@@ -3,7 +3,9 @@
 //! evaluates natively, so serving a request never runs Starlark (AD-13).
 
 use openseat_starlark_host::Json;
-use registry_repo::types::{Manifest, Method, Route, RouteKind, default_hold};
+use registry_repo::types::{
+    Aggregate, Manifest, Method, Route, RouteKind, default_hold, segment_is_valid,
+};
 
 /// The Host API versions this host runs: N and N−1 (AD-11). Version 1 is
 /// the first, so there is no N−1 yet.
@@ -82,14 +84,86 @@ fn check_pattern(pattern: &str) -> Result<(), String> {
         return Err(format!("repo_type(): route `{pattern}` must be relative"));
     }
     for seg in pattern.split('/') {
-        if (seg.contains('{') || seg.contains('}')) && !PLACEHOLDERS.contains(&seg) {
+        if !(seg.contains('{') || seg.contains('}')) || PLACEHOLDERS.contains(&seg) {
+            continue;
+        }
+        // Story 5.1: a segment may hold placeholders with text between
+        // them (`{package}_{version}.tar.gz`); names are lowercase words.
+        let names_ok = seg
+            .split('{')
+            .skip(1)
+            .filter_map(|p| p.split_once('}').map(|(n, _)| n))
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        if !segment_is_valid(seg) || !names_ok {
             return Err(format!(
-                "repo_type(): route `{pattern}`: `{seg}` is not one of {}",
+                "repo_type(): route `{pattern}`: `{seg}` is not a placeholder ({}) nor text with placeholders between it",
                 PLACEHOLDERS.join(", ")
             ));
         }
     }
     Ok(())
+}
+
+/// The placeholder names of a template, in order.
+fn holes(template: &str) -> Vec<&str> {
+    template
+        .split('{')
+        .skip(1)
+        .filter_map(|p| p.split_once('}').map(|(n, _)| n))
+        .collect()
+}
+
+/// Checks `aggregates = [...]` (story 5.1, host-api-v1 `aggregates`).
+fn aggregates(list: Option<&Json>) -> Result<Vec<Aggregate>, String> {
+    let Some(list) = list else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or("repo_type(): `aggregates` must be a list of dicts")?;
+    let mut out = Vec::new();
+    for a in list {
+        let a = a
+            .as_object()
+            .ok_or("repo_type(): each aggregate is a dict")?;
+        known_keys(
+            a,
+            "an aggregate",
+            &["key", "gzip_key", "media_type", "separator"],
+        )?;
+        let key = str_of(a, "key")?.to_owned();
+        check_pattern(&key)?;
+        if key.is_empty() || key.contains("{package}") {
+            return Err(format!(
+                "repo_type(): aggregate `{key}` must be a root key (no {{package}})"
+            ));
+        }
+        let gzip_key = match a.get("gzip_key") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(g)) => {
+                check_pattern(g)?;
+                if holes(g) != holes(&key) || *g == key {
+                    return Err(format!(
+                        "repo_type(): aggregate `{key}`: `gzip_key` must be another key with the same placeholders"
+                    ));
+                }
+                Some(g.clone())
+            }
+            Some(_) => return Err("repo_type(): `gzip_key` must be a string".to_owned()),
+        };
+        let separator = match a.get("separator") {
+            None | Some(Json::Null) => String::new(),
+            Some(Json::String(s)) => s.clone(),
+            Some(_) => return Err("repo_type(): `separator` must be a string".to_owned()),
+        };
+        out.push(Aggregate {
+            key,
+            gzip_key,
+            media_type: str_of(a, "media_type")?.to_owned(),
+            separator,
+        });
+    }
+    Ok(out)
 }
 
 /// Checks a doc key: relative, not empty, and `{package}` its only
@@ -162,7 +236,15 @@ fn name_rule(type_name: &str, n: &serde_json::Map<String, Json>) -> Result<NameR
 
 /// Checks and parses `repo_type(...)`'s keyword arguments.
 pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
-    const KEYS: &[&str] = &["name", "api", "media_types", "purl_type", "names", "routes"];
+    const KEYS: &[&str] = &[
+        "name",
+        "api",
+        "media_types",
+        "purl_type",
+        "names",
+        "routes",
+        "aggregates",
+    ];
     if let Some(k) = d.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!("repo_type() has no argument `{k}`"));
     }
@@ -212,6 +294,7 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
         let extra_key = match r.get("kind").and_then(Json::as_str) {
             Some("index_doc") => Some("key"),
             Some("json_api") => Some("name"),
+            Some("blob" | "upload") => Some("filename"),
             _ => None,
         };
         let keys: Vec<&str> = ["method", "pattern", "kind"]
@@ -242,8 +325,37 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
                 check_key(&key)?;
                 RouteKind::IndexDoc { key }
             }
-            "blob" => RouteKind::Blob,
-            "upload" => RouteKind::Upload,
+            // Story 5.1: a `filename` template names the stored file when
+            // the path does not hold it whole.
+            k @ ("blob" | "upload") => match r.get("filename") {
+                None | Some(Json::Null) => {
+                    if k == "blob" {
+                        RouteKind::Blob
+                    } else {
+                        RouteKind::Upload
+                    }
+                }
+                Some(Json::String(f)) => {
+                    let declared = holes(&pattern);
+                    if f.is_empty() || holes(f).iter().any(|h| !declared.contains(h)) {
+                        return Err(format!(
+                            "repo_type(): route `{pattern}`: `filename` may use only the route's placeholders"
+                        ));
+                    }
+                    if !declared.contains(&"package") || !declared.contains(&"version") {
+                        return Err(format!(
+                            "repo_type(): route `{pattern}` with a `filename` needs {{package}} and {{version}}"
+                        ));
+                    }
+                    let filename = f.clone();
+                    if k == "blob" {
+                        RouteKind::BlobAt { filename }
+                    } else {
+                        RouteKind::UploadAt { filename }
+                    }
+                }
+                Some(_) => return Err("repo_type(): `filename` must be a string".to_owned()),
+            },
             "json_api" => RouteKind::JsonApi {
                 name: str_of(r, "name")?.to_owned(),
             },
@@ -262,6 +374,7 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
             media_types,
             default_hold: default_hold(name),
             purl_type,
+            aggregates: aggregates(d.get("aggregates"))?,
         },
         routes,
         names,

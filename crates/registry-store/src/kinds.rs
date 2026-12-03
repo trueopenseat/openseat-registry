@@ -65,6 +65,12 @@ pub const KINDS: &[KindSpec] = &[
         max_attempts: 3,
     },
     KindSpec {
+        name: kind::PROXY_SYNC,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 3,
+    },
+    KindSpec {
         name: kind::POLICY_REEVALUATE,
         executor: Executor::Internal,
         dedupe: Dedupe::Rearm,
@@ -306,6 +312,24 @@ pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// Reads a proxy's whole upstream index (key `sync:<repo>`; story 5.1).
+pub fn sync_job(repo: RepoId) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_SYNC.to_owned(),
+        idempotency_key: format!("sync:{repo}"),
+        priority: priority::PRESCAN,
+        max_attempts: spec(kind::PROXY_SYNC).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string() }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 1_800_000,
         pool: None,
         not_before: None,
     }

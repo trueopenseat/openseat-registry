@@ -503,6 +503,9 @@ pub struct UpstreamFile {
     pub upstream_sha256: Option<String>,
     pub observed_at: Millis,
     pub refreshed_at: Millis,
+    /// What the upstream's index says about the file (story 5.1); `Null`
+    /// when the type keeps nothing.
+    pub meta: serde_json::Value,
 }
 
 /// A file seen in an upstream package document.
@@ -512,6 +515,8 @@ pub struct ObservedFile {
     pub filename: String,
     pub url: String,
     pub upstream_sha256: Option<String>,
+    /// See [`UpstreamFile::meta`].
+    pub meta: serde_json::Value,
 }
 
 /// One column of the live schema, for the parity check (AD-27).

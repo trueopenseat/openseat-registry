@@ -79,8 +79,9 @@ pub fn check_config(config: &Config) -> Result<(), Error> {
 
 /// Repository types compiled into this binary.
 pub fn type_registry() -> TypeRegistry {
-    #[allow(unused_mut)]
     let mut types = TypeRegistry::new();
+    // E05 story 5.1: R (native; ADR-003).
+    types.register(Arc::new(registry_eco_r::CranType::new()));
     #[cfg(feature = "test-fixtures")]
     types.register(Arc::new(registry_testkit::StubType::new()));
     types
@@ -756,6 +757,15 @@ pub async fn start_with_clock(
             prescan_versions: usize::try_from(config.first_fetch.prescan_versions)
                 .unwrap_or(usize::MAX),
             follow_interval: config.events.follow_interval.0,
+            type_timings: [(
+                "cran".to_owned(),
+                registry_repo::proxy::TypeTimings {
+                    metadata_refresh: config.proxy.cran.metadata_refresh.0,
+                    upstream_sync: config.proxy.cran.upstream_sync.0,
+                },
+            )]
+            .into_iter()
+            .collect(),
             ..ProxyConfig::default()
         },
         wake,

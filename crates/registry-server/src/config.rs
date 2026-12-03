@@ -347,6 +347,37 @@ impl Default for FirstFetchCfg {
     }
 }
 
+/// `[proxy]` (E05 story 5.1; config-schema.json `proxy`): the proxy
+/// timings of each repository type that has its own; a repository may set
+/// its own (`config.proxy.metadata_refresh`, `config.proxy.upstream_sync`).
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProxyCfg {
+    /// `[proxy.cran]`.
+    pub cran: ProxyTypeCfg,
+}
+
+/// One type's proxy timings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProxyTypeCfg {
+    /// Upstream metadata (`PACKAGES`, a package's archive listing) older
+    /// than this is read again when a request needs it.
+    pub metadata_refresh: Dur,
+    /// How often the scheduler reads the whole upstream index with nobody
+    /// asking, so dated views record what the upstream had each day.
+    pub upstream_sync: Dur,
+}
+
+impl Default for ProxyTypeCfg {
+    fn default() -> Self {
+        Self {
+            metadata_refresh: Dur::secs(3600),
+            upstream_sync: Dur::secs(86_400),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsCfg {
@@ -484,6 +515,8 @@ pub struct Config {
     pub scheduler: SchedulerCfg,
     pub events: EventsCfg,
     pub first_fetch: FirstFetchCfg,
+    /// `[proxy]` (E05 story 5.1): per repository type proxy timings.
+    pub proxy: ProxyCfg,
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
@@ -935,6 +968,11 @@ impl Config {
             ("scheduler.tick", self.scheduler.tick),
             ("events.follow_interval", self.events.follow_interval),
             ("first_fetch.retry_after", self.first_fetch.retry_after),
+            (
+                "proxy.cran.metadata_refresh",
+                self.proxy.cran.metadata_refresh,
+            ),
+            ("proxy.cran.upstream_sync", self.proxy.cran.upstream_sync),
         ] {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));

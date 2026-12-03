@@ -132,6 +132,14 @@ fn main() -> ExitCode {
                     registry_types::time::format_duration(m.default_hold)
                 );
             }
+            // Story 5.1 crit 6: each type's proxy timings (a proxy's own
+            // config.proxy.metadata_refresh and upstream_sync win).
+            println!("# proxy timings by repository type (metadata refresh, upstream sync):");
+            println!(
+                "#   cran {} {}",
+                registry_types::time::format_duration(c.proxy.cran.metadata_refresh.0),
+                registry_types::time::format_duration(c.proxy.cran.upstream_sync.0)
+            );
             // Story 3.1 crit 1: each adapter with its role, effective
             // timeout and egress (AD-59).
             println!("# scanner adapters (role, timeout, egress, pool, embedded):");
