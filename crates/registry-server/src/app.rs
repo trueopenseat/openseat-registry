@@ -19,7 +19,7 @@ use registry_types::{Error, RegistryCode};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -136,11 +136,19 @@ pub struct AppState {
     pub public_url: String,
     pub scheduler_active: AtomicBool,
     pub scheduler_fencing: AtomicI64,
+    /// Scheduler ticks this process has finished while active.
+    pub scheduler_ticks: AtomicU64,
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
     /// The credential resolver (E02 AD-46).
     pub auth: registry_auth::Authn<SqlStore>,
+    /// Console sign-in (AD-51), when `[auth.oidc]` is configured.
+    pub signin: Option<registry_auth::signin::SignIn<SqlStore>>,
+    /// The download log writer (AD-53).
+    pub downloads: registry_auth::download_log::DownloadLog,
+    /// `download_log.trust_forwarded`, parsed.
+    pub trusted_proxies: Vec<crate::config::Cidr>,
 }
 
 impl AppState {
@@ -480,6 +488,70 @@ pub fn blob_url_signer(config: &Config) -> Result<Signer, Error> {
     Signer::new(keys)
 }
 
+/// The console sign-in service of `[auth.oidc]` (its client secret read
+/// from its file now).
+fn oidc_signin(
+    o: &crate::config::OidcCfg,
+    link_by_username: bool,
+    store: &SqlStore,
+    public_url: &str,
+) -> Result<registry_auth::signin::SignIn<SqlStore>, Error> {
+    let secret = std::fs::read_to_string(&o.client_secret_file)
+        .map(|s| s.trim().to_owned())
+        .map_err(|e| {
+            Error::new(
+                RegistryCode::ConfigInvalid,
+                format!(
+                    "cannot read auth.oidc.client_secret_file {}: {e}",
+                    o.client_secret_file.display()
+                ),
+            )
+            .with_detail(serde_json::json!({ "key": "auth.oidc.client_secret_file", "problem": e.to_string() }))
+        })?;
+    if secret.is_empty() {
+        return Err(Error::new(
+            RegistryCode::ConfigInvalid,
+            format!(
+                "auth.oidc.client_secret_file {} is empty",
+                o.client_secret_file.display()
+            ),
+        )
+        .with_detail(serde_json::json!({ "key": "auth.oidc.client_secret_file", "problem": "the file is empty" })));
+    }
+    let ms = |d: crate::config::Dur| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX);
+    let roles = o
+        .roles
+        .iter()
+        .filter_map(|r| {
+            Some(registry_auth::signin::GroupRole {
+                group: r.group.clone(),
+                role: registry_auth::Role::parse(&r.role)?,
+                resource: registry_auth::Resource::parse(&r.resource)?,
+            })
+        })
+        .collect();
+    Ok(registry_auth::signin::SignIn::new(
+        store.clone(),
+        registry_auth::signin::OidcSettings {
+            issuer: o.issuer.clone(),
+            client_id: o.client_id.clone(),
+            client_secret: secret,
+            redirect_uri: format!("{}/oauth/callback", public_url.trim_end_matches('/')),
+            scopes: o.scopes.clone(),
+            login_claim: o.login_claim.clone(),
+            link_by_username,
+            group_claim: o.group_claim.clone(),
+            create_users: o.create_users,
+            session_ttl: ms(o.session_ttl),
+            login_ttl: ms(o.login_ttl),
+            roles,
+            algorithms: vec!["RS256".to_owned(), "ES256".to_owned()],
+        },
+        Arc::new(openseat_oidc::UreqFetch::default()),
+        Metrics::global(),
+    ))
+}
+
 /// Starts the registry with `config` (already checked).
 pub async fn start(config: Config) -> Result<Running, Error> {
     start_with_types(config, type_registry()).await
@@ -623,6 +695,36 @@ pub async fn start_with_clock(
         metrics: Metrics::global(),
     });
     let instance = instance_name(&config);
+    let (stop, stop_rx) = watch::channel(false);
+    // The download-log writer stops after the HTTP server has drained:
+    // requests still served during a graceful shutdown get their rows.
+    let (log_stop, log_stop_rx) = watch::channel(false);
+    let mut tasks = Vec::new();
+    let signin = match &config.auth.oidc {
+        None => None,
+        Some(o) => Some(oidc_signin(
+            o,
+            config.signin.link_by_username,
+            &store,
+            &public_url,
+        )?),
+    };
+    let (downloads, writers) = registry_auth::download_log::DownloadLog::start(
+        store.clone(),
+        registry_auth::download_log::WriterConfig {
+            window: config.download_log.commit_window.0,
+            max_batch: usize::try_from(config.download_log.max_batch).unwrap_or(512),
+            flush_every: Duration::from_secs(1),
+        },
+        Metrics::global(),
+        log_stop_rx,
+    );
+    let trusted_proxies = config
+        .download_log
+        .trust_forwarded
+        .iter()
+        .filter_map(|c| crate::config::Cidr::parse(c))
+        .collect();
     let state = Arc::new(AppState {
         config: config.clone(),
         store: store.clone(),
@@ -634,13 +736,14 @@ pub async fn start_with_clock(
         public_url,
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
+        scheduler_ticks: AtomicU64::new(0),
         auth,
+        signin,
+        downloads,
+        trusted_proxies,
         token_file: token_file.clone(),
         lease,
     });
-
-    let (stop, stop_rx) = watch::channel(false);
-    let mut tasks = Vec::new();
 
     // Without the serve role the listener answers the health probes only.
     let router = if state.has_role(Role::Serve) {
@@ -650,13 +753,20 @@ pub async fn start_with_clock(
     };
     let mut http_stop = stop_rx.clone();
     tasks.push(tokio::spawn(async move {
-        let served = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = http_stop.wait_for(|s| *s).await;
-            })
-            .await;
+        let served = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = http_stop.wait_for(|s| *s).await;
+        })
+        .await;
         if let Err(e) = served {
             tracing::error!(error = %e, "the HTTP server stopped");
+        }
+        let _ = log_stop.send(true);
+        for w in writers {
+            let _ = w.await;
         }
     }));
 

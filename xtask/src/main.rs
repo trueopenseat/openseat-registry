@@ -18,6 +18,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("openseat-telemetry", &[]),
     // E02 (arch-epic-e02 Crate boundaries; AD-24 in-workspace shared crate).
     ("openseat-token", &["openseat-error"]),
+    ("openseat-oidc", &["openseat-error", "openseat-token"]),
     ("registry-types", &["openseat-error"]),
     (
         "registry-store",
@@ -96,6 +97,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-testkit",
             "registry-auth",
             "openseat-token",
+            "openseat-oidc",
             // E03 AD-71: the embedded OSV adapter (feature embedded-osv).
             "registry-adapter-osv",
         ],

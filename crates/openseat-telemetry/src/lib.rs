@@ -33,6 +33,11 @@ pub mod names {
     /// lease, 0 while it is paused (data empty or older than
     /// `feed.max_age`), by adapter and state.
     pub const SCAN_DB_READY: &str = "registry.scan.db_ready";
+    /// A download-log row from enqueue to its commit (AD-53; the AD-19
+    /// budget is a p95 of 50 ms).
+    pub const DOWNLOAD_LOG_COMMIT_DURATION: &str = "registry.download_log.commit.duration";
+    /// Rows written per download-log transaction.
+    pub const DOWNLOAD_LOG_BATCH_SIZE: &str = "registry.download_log.batch_size";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -44,6 +49,8 @@ pub mod names {
         SCAN_DURATION,
         SCAN_DB_AGE,
         SCAN_DB_READY,
+        DOWNLOAD_LOG_COMMIT_DURATION,
+        DOWNLOAD_LOG_BATCH_SIZE,
     ];
 }
 
@@ -71,6 +78,13 @@ const AUTH_SECONDS: &[f64] = &[
     0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0,
 ];
 
+/// The download-log commit, around AD-19's 50 ms budget.
+const COMMIT_SECONDS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.075, 0.1, 0.25, 1.0,
+];
+
+const BATCH_ROWS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0];
+
 /// The instruments, created once on a meter.
 #[derive(Clone, Debug)]
 pub struct Metrics {
@@ -83,6 +97,8 @@ pub struct Metrics {
     pub scan_duration: Histogram<f64>,
     pub scan_db_age: Gauge<f64>,
     pub scan_db_ready: Gauge<i64>,
+    pub download_log_commit_duration: Histogram<f64>,
+    pub download_log_batch_size: Histogram<f64>,
 }
 
 impl Metrics {
@@ -140,6 +156,19 @@ impl Metrics {
                 .with_description(
                     "1 when an adapter's data lets it lease scan jobs; 0 while empty or stale.",
                 )
+                .build(),
+            download_log_commit_duration: meter
+                .f64_histogram(names::DOWNLOAD_LOG_COMMIT_DURATION)
+                .with_unit("s")
+                .with_description(
+                    "Time from a download's log row being queued to its commit (AD-53).",
+                )
+                .with_boundaries(COMMIT_SECONDS.to_vec())
+                .build(),
+            download_log_batch_size: meter
+                .f64_histogram(names::DOWNLOAD_LOG_BATCH_SIZE)
+                .with_description("Download-log rows per committed transaction.")
+                .with_boundaries(BATCH_ROWS.to_vec())
                 .build(),
         }
     }
@@ -221,6 +250,19 @@ impl Metrics {
                 KeyValue::new(attr::STATE, state.to_owned()),
             ],
         );
+    }
+
+    /// One download-log row committed (`result`: `ok` or `error`).
+    pub fn download_logged(&self, duration: Duration, result: &str) {
+        self.download_log_commit_duration.record(
+            duration.as_secs_f64(),
+            &[KeyValue::new(attr::RESULT, result.to_owned())],
+        );
+    }
+
+    /// One download-log transaction of `rows` rows.
+    pub fn download_batch(&self, rows: usize) {
+        self.download_log_batch_size.record(rows as f64, &[]);
     }
 
     pub fn queue_depth(&self, kind: &str, depth: i64) {

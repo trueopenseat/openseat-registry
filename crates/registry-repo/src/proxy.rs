@@ -950,20 +950,28 @@ impl<S: Store + Send + Sync> Repos<S> {
             // Declared fail-open: the bytes go out now; the fetch just
             // queued still takes the file through the gate. A HEAD needs
             // no bytes, so it costs the upstream nothing.
+            let digest = file.upstream_sha256.as_deref().and_then(Digest::from_hex);
             if head {
                 return Ok(Served::Upstream {
                     body: registry_blob::bytes_stream(bytes::Bytes::new()),
                     length: None,
+                    repo_id: repo.id,
+                    digest,
                 });
             }
             let (body, length) = self.upstream.get_stream(&file.url).await?;
             // Bytes that are not what the upstream announced are cut off
             // before their end, as the gate's own fetch would refuse them.
-            let body = match file.upstream_sha256.as_deref().and_then(Digest::from_hex) {
+            let body = match digest {
                 Some(expect) => registry_blob::verify_digest(body, expect),
                 None => body,
             };
-            return Ok(Served::Upstream { body, length });
+            return Ok(Served::Upstream {
+                body,
+                length,
+                repo_id: repo.id,
+                digest,
+            });
         }
         let mut lifted = self.lift_pending_scans(repo, file).await?;
         if deadline <= Instant::now() {

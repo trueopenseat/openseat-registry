@@ -599,6 +599,14 @@ pub trait EventRepo: Send + Sync {
         repo: Option<RepoId>,
         event_type: Option<&str>,
     ) -> impl Future<Output = StoreResult<Vec<Event>>> + Send;
+    /// The audit view of the event log (AD-52): events with `seq > after`
+    /// matching every present filter, ascending.
+    fn search_events(
+        &self,
+        filter: &AuditFilter,
+        after: i64,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Event>>> + Send;
     /// The highest `seq` written, 0 when none.
     fn last_seq(&self) -> impl Future<Output = StoreResult<i64>> + Send;
 }
@@ -825,6 +833,86 @@ pub trait IdentityRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    // ---- story 2.2: console sign-in (AD-49, AD-51) ----
+
+    /// The user linked to this IdP subject.
+    fn user_by_idp(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> impl Future<Output = StoreResult<Option<User>>> + Send;
+    fn user_by_login(&self, login: &str) -> impl Future<Output = StoreResult<Option<User>>> + Send;
+    /// Users whose email is `email` ignoring ASCII case (story 2.2 review
+    /// F11), oldest first.
+    fn users_by_email(&self, email: &str) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
+    fn insert_oidc_login(&self, login: &OidcLogin) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes and returns the sign-in started with this state, if it has
+    /// not expired (single use: a second take finds nothing).
+    fn take_oidc_login(
+        &self,
+        state_hash: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<OidcLogin>>> + Send;
+    /// How many sign-ins are pending (unexpired at `now`), swept or not.
+    fn pending_oidc_logins(&self, now: Millis) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// Deletes expired sign-ins and sessions that ended or expired before
+    /// `sessions_before`.
+    fn sweep_sign_ins(
+        &self,
+        now: Millis,
+        sessions_before: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Writes a sign-in in one transaction: the user (created, linked or
+    /// stamped `last_login_at`), the `idp` binding changes, the session and
+    /// `outbox`. [`StoreError::Conflict`] when another sign-in changed the
+    /// same rows first (nothing written).
+    fn sign_in(
+        &self,
+        write: &SignInWrite,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn session_by_hash(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<SessionRow>>> + Send;
+    /// Ends the session at `now` with `outbox`; `false` (nothing written)
+    /// when it had ended already.
+    fn end_session(
+        &self,
+        id: RowId,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
+/// The download log (AD-53). Rows are never deleted (INV-9).
+pub trait DownloadRepo: Send + Sync {
+    /// Inserts `rows` in one transaction.
+    fn insert_downloads(
+        &self,
+        rows: &[DownloadRow],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Adds each aggregate's count to its (day, repo, digest, decision)
+    /// row, in one transaction; safe across replicas.
+    fn add_download_counts(
+        &self,
+        counts: &[DownloadAgg],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Rows after the `(at, id)` cursor, in `(at, id)` order.
+    fn search_downloads(
+        &self,
+        filter: &DownloadFilter,
+        after: Option<(Millis, RowId)>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<DownloadRow>>> + Send;
+    /// Aggregates matching the digest, repository and day range of
+    /// `filter` (principal and token filters match none).
+    fn search_download_counts(
+        &self,
+        filter: &DownloadFilter,
+    ) -> impl Future<Output = StoreResult<Vec<DownloadAgg>>> + Send;
 }
 
 /// Facts about the store itself.
@@ -857,6 +945,7 @@ pub trait Store:
     + LeaseRepo
     + BootstrapRepo
     + IdentityRepo
+    + DownloadRepo
     + StoreMeta
     + Clone
     + 'static
@@ -878,6 +967,7 @@ impl<T> Store for T where
         + LeaseRepo
         + BootstrapRepo
         + IdentityRepo
+        + DownloadRepo
         + StoreMeta
         + Clone
         + 'static

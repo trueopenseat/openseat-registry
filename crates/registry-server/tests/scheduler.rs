@@ -237,8 +237,11 @@ tick = "200ms"
 /// AD-40 as amended 2026-12-02 (story 1.4 review F5): housekeeping is
 /// unfenced but checks the scheduler fence once first. While the fence
 /// holds it sweeps old staging; once another process holds the scheduler
-/// lease it sweeps nothing and reports the scheduler fenced out. The tick
-/// is an hour, so only the direct calls here run housekeeping.
+/// lease it sweeps nothing and reports the scheduler fenced out. A
+/// starting scheduler ticks once (housekeeping and its staging sweep
+/// included) right after it wins the election, then every hour here: the
+/// test waits for that first tick to finish, so only the direct calls
+/// below run housekeeping.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_scheduler_skips_housekeeping() {
     for b in backends() {
@@ -263,9 +266,14 @@ tick = "1h"
         )
         .await;
         let state = reg.state();
-        eventually(Duration::from_secs(5), "the scheduler active", async || {
-            state.scheduler_active.load(Ordering::SeqCst)
-        })
+        eventually(
+            Duration::from_secs(5),
+            "the scheduler active, its first tick done",
+            async || {
+                state.scheduler_active.load(Ordering::SeqCst)
+                    && state.scheduler_ticks.load(Ordering::SeqCst) >= 1
+            },
+        )
         .await;
         let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
         let staging = reg.blob_dir().join("staging");
@@ -299,6 +307,11 @@ tick = "1h"
             Err(registry_server::scheduler::FencedOut)
         );
         assert!(kept.exists(), "the stale scheduler swept nothing");
+        assert_eq!(
+            state.scheduler_ticks.load(Ordering::SeqCst),
+            1,
+            "no background tick ran during the test"
+        );
         reg.stop().await;
     }
 }

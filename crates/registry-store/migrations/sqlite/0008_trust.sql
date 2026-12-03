@@ -1,5 +1,5 @@
 -- min_compatible: 1
--- 0007_trust (E03 story 3.1; arch-epic-e03 Data schema, story 3.1 rows,
+-- 0008_trust (E03 story 3.1; arch-epic-e03 Data schema, story 3.1 rows,
 -- AD-59): the scanner registrations last seen at start, so a changed
 -- [scanners.<name>] table is recorded once as scanner.registered,
 -- scanner.updated or scanner.removed (story 3.1 crit 1). Report blobs of
@@ -10,5 +10,5 @@
 CREATE TABLE scanner_registrations (
     name TEXT PRIMARY KEY NOT NULL,
     registration TEXT NOT NULL,
-    updated_at BIGINT NOT NULL
-);
+    updated_at INTEGER NOT NULL
+) STRICT;

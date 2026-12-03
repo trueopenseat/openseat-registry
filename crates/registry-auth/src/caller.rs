@@ -113,6 +113,8 @@ pub struct Caller {
     grants: Vec<Grant>,
     /// When the credential itself expires (`None`: never, or not a token).
     expires_at: Option<Millis>,
+    /// The console session the caller presented (AD-51), if any.
+    session_id: Option<String>,
 }
 
 impl Caller {
@@ -123,6 +125,7 @@ impl Caller {
             rights: Rights::None,
             grants: Vec::new(),
             expires_at: None,
+            session_id: None,
         }
     }
 
@@ -133,6 +136,7 @@ impl Caller {
             rights: Rights::All,
             grants: vec![Grant::new(Action::Admin, Resource::Installation)],
             expires_at: None,
+            session_id: None,
         }
     }
 
@@ -144,6 +148,20 @@ impl Caller {
             rights: Rights::Sets(vec![grants.clone(), owner]),
             grants,
             expires_at: None,
+            session_id: None,
+        }
+    }
+
+    /// A user's console session (AD-51): no grants of its own, the user's
+    /// current rights (tokens-federation.yaml `x-session.rights`).
+    pub fn session(principal: Principal, owner: Vec<Grant>, session_id: String) -> Self {
+        Self {
+            principal,
+            kind: CallerKind::User,
+            rights: Rights::Sets(vec![owner.clone()]),
+            grants: owner,
+            expires_at: None,
+            session_id: Some(session_id),
         }
     }
 
@@ -155,6 +173,7 @@ impl Caller {
             rights: Rights::Sets(vec![grants.clone()]),
             grants,
             expires_at: None,
+            session_id: None,
         }
     }
 
@@ -168,6 +187,11 @@ impl Caller {
     /// When the caller's credential expires (`None`: it does not).
     pub fn expires_at(&self) -> Option<Millis> {
         self.expires_at
+    }
+
+    /// The console session id when the caller signed in with one.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 
     pub fn is_anonymous(&self) -> bool {

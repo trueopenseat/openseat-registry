@@ -152,6 +152,49 @@ impl EventRepo for SqlStore {
         rows.iter().map(event_from).collect()
     }
 
+    async fn search_events(
+        &self,
+        f: &crate::model::AuditFilter,
+        after: i64,
+        limit: i64,
+    ) -> StoreResult<Vec<Event>> {
+        use super::downloads::{Bind, Where};
+        let mut w = Where::default();
+        w.add("seq > {}", Bind::Int(after));
+        w.text("principal_kind = {}", f.principal_kind.as_deref());
+        w.text("principal_id = {}", f.principal_id.as_deref());
+        w.text("principal_token_id = {}", f.token_id.as_deref());
+        w.text("subject_kind = {}", f.subject_kind.as_deref());
+        w.text("subject_id = {}", f.subject_id.as_deref());
+        w.text("type = {}", f.event_type.as_deref());
+        if let Some(p) = &f.type_prefix {
+            // A prefix by equality on a substring: no LIKE pattern to
+            // escape and no collation range.
+            let n = i64::try_from(p.chars().count()).unwrap_or(i64::MAX);
+            w.add(
+                &format!("substr(type, 1, {n}) = {{}}"),
+                Bind::Text(p.clone()),
+            );
+        }
+        w.text("org_id = {}", f.org_id.map(|o| o.to_string()).as_deref());
+        w.text("repo_id = {}", f.repo_id.map(|r| r.to_string()).as_deref());
+        w.text("digest = {}", f.digest.map(|d| d.to_string()).as_deref());
+        w.int("at >= {}", f.from);
+        w.int("at < {}", f.to);
+        let n = w.next();
+        let sql = format!(
+            "SELECT {EVENT_COLS} FROM events WHERE {} ORDER BY seq LIMIT ${n}",
+            w.sql()
+        );
+        let rows = w
+            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)))
+            .bind(limit)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        rows.iter().map(event_from).collect()
+    }
+
     async fn last_seq(&self) -> StoreResult<i64> {
         sqlx::query_scalar("SELECT value FROM event_seq WHERE id = 1")
             .fetch_one(&self.readers)

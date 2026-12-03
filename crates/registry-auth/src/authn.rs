@@ -77,6 +77,15 @@ pub fn credential(value: &[u8]) -> Option<String> {
     openseat_token::plausible(&token).then_some(token)
 }
 
+/// Whether a session cookie value has the form this registry gives one:
+/// 43 base64url characters (32 random bytes).
+pub fn session_value_plausible(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The grants a user's role bindings expand to (their owner rights).
 pub fn owner_rights(bindings: &[registry_store::RoleBinding]) -> Vec<Grant> {
     let mut out = Vec::new();
@@ -108,11 +117,25 @@ impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
         authorization: Option<&[u8]>,
         now: Millis,
     ) -> Result<Caller, Error> {
-        let Some(value) = authorization else {
-            return Ok(Caller::anonymous());
-        };
+        self.resolve_request(authorization, None, now).await
+    }
+
+    /// As [`Authn::resolve`], with the console session cookie's value
+    /// (AD-51): `Authorization` wins when both are sent; a session that
+    /// is unknown, ended, expired or whose user is not active is the
+    /// identical `401`, never anonymous.
+    pub async fn resolve_request(
+        &self,
+        authorization: Option<&[u8]>,
+        session: Option<&str>,
+        now: Millis,
+    ) -> Result<Caller, Error> {
         let started = Instant::now();
-        let out = self.lookup(value, now).await;
+        let out = match (authorization, session) {
+            (Some(value), _) => self.lookup(value, now).await,
+            (None, Some(cookie)) => self.session_caller(cookie, now).await,
+            (None, None) => return Ok(Caller::anonymous()),
+        };
         let result = match &out {
             Ok(_) => "ok",
             Err(Ok(r)) => {
@@ -150,6 +173,45 @@ impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
                 None => Err(Ok(Refusal::Unknown)),
             },
         }
+    }
+
+    async fn session_caller(
+        &self,
+        value: &str,
+        now: Millis,
+    ) -> Result<Caller, Result<Refusal, Error>> {
+        if !session_value_plausible(value) {
+            return Err(Ok(Refusal::Malformed));
+        }
+        let row = self
+            .store
+            .session_by_hash(&openseat_token::hash(value))
+            .await
+            .map_err(|e| Err(e.into()))?
+            .ok_or(Ok(Refusal::Unknown))?;
+        if row.ended_at.is_some() {
+            return Err(Ok(Refusal::Revoked));
+        }
+        if now >= row.expires_at {
+            return Err(Ok(Refusal::Expired));
+        }
+        let user = self
+            .store
+            .user(row.user_id)
+            .await
+            .map_err(|e| Err(e.into()))?
+            .filter(|u| u.state == "active")
+            .ok_or(Ok(Refusal::Disabled))?;
+        let bindings = self
+            .store
+            .role_bindings(user.id)
+            .await
+            .map_err(|e| Err(e.into()))?;
+        Ok(Caller::session(
+            Principal::user(&user.id.to_string(), None),
+            owner_rights(&bindings),
+            row.id.to_string(),
+        ))
     }
 
     async fn token_caller(

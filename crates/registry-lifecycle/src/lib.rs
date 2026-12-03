@@ -687,6 +687,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             job_id: job,
             envelope: v.envelope.clone(),
         };
+        // evaluate_digest evaluates the digest's scanning decisions once
+        // more after the verdict commits, so a decision that entered
+        // `scanning` before that commit is seen (main f25ea4c).
         self.evaluate_digest(v.digest, Some(verdict)).await
     }
 

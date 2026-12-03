@@ -594,6 +594,60 @@ async fn crit9_serve_then_scan_is_fail_open_and_audited() {
         );
         // The gate still decides afterwards.
         reg.wait_file_state("px", "open", "1.0", "published").await;
+        // AD-53: fail-open bytes are logged with the digest the upstream
+        // announced (no decision yet): the anonymous download is counted,
+        // an authenticated one is a row naming the serving repository.
+        let digest = format!("sha256:{}", common::sha256_hex(&bytes));
+        let mut aggs = Value::Null;
+        for _ in 0..100 {
+            aggs = reg
+                .admin_get(&format!("/api/v1/downloads?digest={digest}"))
+                .await
+                .json()["aggregates"]
+                .clone();
+            if aggs.as_array().is_some_and(|a| !a.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(aggs[0]["count"], 1, "{b:?}: {aggs}");
+        assert_eq!(aggs[0]["repo"], "px");
+        assert_eq!(aggs[0]["decision_id"], Value::Null);
+        let logged = up.add_stub("logged", "1.0", None, 0);
+        let r = reg.admin_get(&file_path("px", "logged", "1.0")).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, logged);
+        let ld = format!("sha256:{}", common::sha256_hex(&logged));
+        let rows = reg
+            .admin_get(&format!("/api/v1/downloads?digest={ld}&aggregates=false"))
+            .await
+            .json();
+        let rows = rows["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{b:?}: {rows:?}");
+        assert_eq!(rows[0]["served_repo"], "px");
+        assert_eq!(rows[0]["decision_id"], Value::Null);
+        assert_eq!(rows[0]["digest"], ld.as_str());
+        // An upstream that announces no digest: the anonymous download
+        // cannot be counted, so it is a row (never dropped).
+        up.add_stub("hidden", "1.0", None, 0);
+        up.hide_digest("hidden-1.0.tar.gz");
+        assert_eq!(
+            reg.get(&file_path("px", "hidden", "1.0")).await.status,
+            StatusCode::OK
+        );
+        let rows = reg
+            .admin_get("/api/v1/downloads?repo=default/px&aggregates=false")
+            .await
+            .json();
+        let anon: Vec<&Value> = rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["principal"]["kind"] == "anonymous")
+            .collect();
+        assert_eq!(anon.len(), 1, "{b:?}: {rows}");
+        assert_eq!(anon[0]["path"], "files/hidden/1.0/hidden-1.0.tar.gz");
+        assert_eq!(anon[0]["digest"], Value::Null);
 
         // A HEAD costs the upstream nothing: the only GET is the gate's.
         up.add_stub("head", "1.0", None, 0);
