@@ -32,6 +32,9 @@ registry-ext = { path = "crates/registry-ext" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-adapter-kit = { path = "conformance/adapter" }
+registry-adapter-guarddog = { path = "crates/registry-adapter-guarddog" }
+registry-adapter-skillspector = { path = "crates/registry-adapter-skillspector" }
+registry-adapter-push-bridge = { path = "crates/registry-adapter-push-bridge" }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }

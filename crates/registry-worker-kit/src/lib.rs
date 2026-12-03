@@ -8,6 +8,7 @@
 //! so an adapter is the same code either way.
 
 pub mod envelope;
+pub mod scan_worker;
 
 use registry_types::{Error, RegistryCode, Result};
 use serde::{Deserialize, Serialize};

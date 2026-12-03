@@ -81,12 +81,53 @@ jobs:
       # 3.3 adds the kit's heartbeat, blob_url and epoch scenarios, and
       # crit 3 (R9, R13): the rescan load run wrote load-rescan-report.json
       # (rescan rate, first fetch overtaking, cached-index p95).
+      # Story 3.4 crit 1-5 (E03 R3, R10, R11): the kit also ran over
+      # GuardDog, both SkillSpector stages and the push-bridged fixture
+      # scanner, on recorded tool outputs (the adapters-real-tools job runs
+      # the real tools). The matrix lists every reference adapter with pass
+      # or fail per scenario and fails unless OSV and GuardDog pass
+      # (OKR-5 Passable).
+      - name: Adapter breadth matrix
+        run: cargo xtask adapter-matrix
       # Publish the kit's matrix.
       - name: Adapter conformance kit reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: adapter-conformance-reports
+          path: target/conformance/adapter/
+          if-no-files-found: warn
+
+  # Story 3.4 (E03 R10, R11): GuardDog and SkillSpector's static stage
+  # through the kit with the real tools, at their pinned versions, instead
+  # of the recorded outputs. A missing tool fails the tests here. The
+  # semantic stage needs a model endpoint, which CI has none of: it runs on
+  # its recorded report (REGISTRY_TEST_SKILLSPECTOR_SEMANTIC would name a
+  # tool with its model configured).
+  adapters-real-tools:
+    runs-on: ubuntu-24.04
+    env:
+      REGISTRY_TEST_REQUIRE_REAL_SCANNERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: GuardDog 3.2.0 and SkillSpector 2.13.7
+        run: |
+          python -m venv "$RUNNER_TEMP/scanners"
+          "$RUNNER_TEMP/scanners/bin/pip" install --quiet guarddog==3.2.0 skillspector==2.13.7
+          echo "REGISTRY_TEST_GUARDDOG=$RUNNER_TEMP/scanners/bin/guarddog" >>"$GITHUB_ENV"
+          echo "REGISTRY_TEST_SKILLSPECTOR=$RUNNER_TEMP/scanners/bin/skillspector" >>"$GITHUB_ENV"
+      - name: Kit over the real tools
+        run: cargo test -p registry-adapter-guarddog -p registry-adapter-skillspector --locked -- --nocapture
+      - name: Real-tool kit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapter-conformance-real-tools
           path: target/conformance/adapter/
           if-no-files-found: warn
 

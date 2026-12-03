@@ -54,14 +54,200 @@ pub fn stub_archive(name: &str, version: &str, verdict: &str) -> Vec<u8> {
 /// The `kitx` repository type: the Starlark stub (conformance/extension-kit)
 /// renamed, with its own media type and purl type.
 pub fn kitx_star() -> String {
+    fixture_star("kitx", KITX_MEDIA_TYPE, "kitx")
+}
+
+/// A fixture repository type `name`: the Starlark stub (it reads the
+/// archive's `STUB.toml` and nothing else, INV-2) under another media type
+/// and purl type, so the kit can upload artifacts of real media types
+/// without the ecosystem's repository type (epic E03 Notes; E05+ own
+/// those).
+pub fn fixture_star(name: &str, media_type: &str, purl_type: &str) -> String {
     include_str!("../../extension-kit/stub/stub.star")
         .replace(
             "MEDIA_TYPE = \"application/vnd.openseat.stub.archive\"",
-            &format!("MEDIA_TYPE = \"{KITX_MEDIA_TYPE}\""),
+            &format!("MEDIA_TYPE = \"{media_type}\""),
         )
-        .replace("name = \"stubstar\"", "name = \"kitx\"")
-        .replace("purl_type = \"generic\"", "purl_type = \"kitx\"")
-        .replace("pkg:generic/", "pkg:kitx/")
+        .replace("name = \"stubstar\"", &format!("name = \"{name}\""))
+        .replace(
+            "purl_type = \"generic\"",
+            &format!("purl_type = \"{purl_type}\""),
+        )
+        .replace("pkg:generic/", &format!("pkg:{purl_type}/"))
+}
+
+/// PyPI distributions (registry media type, spine "Media types").
+pub const PYPI_MEDIA_TYPE: &str = "application/vnd.openseat.pypi.dist";
+/// npm package tarballs.
+pub const NPM_MEDIA_TYPE: &str = "application/vnd.openseat.npm.tarball";
+/// Agent skill archives (E10 owns the repository type; the media type is
+/// what SkillSpector registers for).
+pub const SKILL_MEDIA_TYPE: &str = "application/vnd.openseat.agent.skill";
+
+/// The address every malicious fixture sends data to (TEST-NET-2, never
+/// routed): replays of recorded tool outputs look for it.
+pub const EXFIL_HOST: &str = "198.51.100.7";
+
+/// An archive of one fixture type: `(name, version) -> bytes`.
+pub type Make = fn(&str, &str) -> Vec<u8>;
+
+/// A kind of fixture artifact the kit uploads: a repository type of the
+/// kit (`star`, a [`fixture_star`]) or the native stub (`star` empty),
+/// its media type, a clean archive and a bad one with the verdict the
+/// adapter must give it.
+#[derive(Clone, Debug)]
+pub struct FixtureType {
+    /// The repository type the kit creates repositories of.
+    pub repo_type: String,
+    pub media_type: String,
+    /// The Starlark script of a kit type; empty for the native stub.
+    pub star: String,
+    pub clean: Make,
+    pub bad: Make,
+    /// `malicious` or `findings`: what the bad archive must be judged.
+    pub bad_verdict: &'static str,
+}
+
+impl FixtureType {
+    /// Stub archives (`STUB.toml` with the verdict), the native stub type.
+    pub fn stub() -> Self {
+        Self {
+            repo_type: "stub".into(),
+            media_type: STUB_MEDIA_TYPE.into(),
+            star: String::new(),
+            clean: |n, v| stub_archive(n, v, "clean"),
+            bad: |n, v| stub_archive(n, v, "malicious"),
+            bad_verdict: "malicious",
+        }
+    }
+
+    /// PyPI sdists: a clean module, and a `setup.py` whose install hook
+    /// sends the environment away and runs decoded code.
+    pub fn pypi() -> Self {
+        Self {
+            repo_type: "kitpypi".into(),
+            media_type: PYPI_MEDIA_TYPE.into(),
+            star: fixture_star("kitpypi", PYPI_MEDIA_TYPE, "pypi"),
+            clean: |n, v| pypi_sdist(n, v, false),
+            bad: |n, v| pypi_sdist(n, v, true),
+            bad_verdict: "malicious",
+        }
+    }
+
+    /// npm tarballs: a clean module, and one whose `preinstall` sends the
+    /// environment away.
+    pub fn npm() -> Self {
+        Self {
+            repo_type: "kitnpm".into(),
+            media_type: NPM_MEDIA_TYPE.into(),
+            star: fixture_star("kitnpm", NPM_MEDIA_TYPE, "npm"),
+            clean: |n, v| npm_tarball(n, v, false),
+            bad: |n, v| npm_tarball(n, v, true),
+            bad_verdict: "malicious",
+        }
+    }
+
+    /// Agent skills: a clean one, and one whose script calls the network
+    /// with a credential (`findings`: an AI-risk, held for review).
+    pub fn skill() -> Self {
+        Self {
+            repo_type: "kitskill".into(),
+            media_type: SKILL_MEDIA_TYPE.into(),
+            star: fixture_star("kitskill", SKILL_MEDIA_TYPE, "generic"),
+            clean: |n, v| skill_archive(n, v, false),
+            bad: |n, v| skill_archive(n, v, true),
+            bad_verdict: "findings",
+        }
+    }
+}
+
+fn manifest(name: &str, version: &str, verdict: &str) -> String {
+    format!("name = \"{name}\"\nversion = \"{version}\"\nverdict = \"{verdict}\"\n")
+}
+
+/// The malicious `setup.py` (also the input of the recorded GuardDog
+/// outputs in `fixtures/recorded/`).
+pub const EVIL_SETUP_PY: &str = include_str!("../fixtures/packages/evil-setup.py");
+/// The malicious npm `index.js`.
+pub const EVIL_INDEX_JS: &str = include_str!("../fixtures/packages/evil-index.js");
+/// The network-calling skill script.
+pub const NETWORK_SKILL_PY: &str = include_str!("../fixtures/packages/skill-fetch.py");
+
+/// A PyPI sdist: `STUB.toml` (read by the kit's repository type only),
+/// then `<name>-<version>/` with `setup.py`, `PKG-INFO` and a module.
+pub fn pypi_sdist(name: &str, version: &str, evil: bool) -> Vec<u8> {
+    let root = format!("{name}-{version}");
+    let module = name.replace('-', "_");
+    let setup = if evil {
+        EVIL_SETUP_PY
+            .replace("kit-evil", name)
+            .replace("\"1.0\"", &format!("\"{version}\""))
+    } else {
+        format!(
+            "from setuptools import setup\n\nsetup(name=\"{name}\", version=\"{version}\", py_modules=[\"{module}\"])\n"
+        )
+    };
+    let pkg_info = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+    let code = "def add(a, b):\n    return a + b\n";
+    tar_gz(&[
+        (
+            "STUB.toml",
+            manifest(name, version, if evil { "malicious" } else { "clean" }).as_bytes(),
+        ),
+        (&format!("{root}/PKG-INFO"), pkg_info.as_bytes()),
+        (&format!("{root}/setup.py"), setup.as_bytes()),
+        (&format!("{root}/{module}.py"), code.as_bytes()),
+    ])
+}
+
+/// An npm tarball: `STUB.toml`, then `package/` with `package.json` and
+/// `index.js`.
+pub fn npm_tarball(name: &str, version: &str, evil: bool) -> Vec<u8> {
+    let (json, js) = if evil {
+        (
+            format!(
+                "{{\"name\":\"{name}\",\"version\":\"{version}\",\"scripts\":{{\"preinstall\":\"node index.js\"}}}}\n"
+            ),
+            EVIL_INDEX_JS.to_owned(),
+        )
+    } else {
+        (
+            format!("{{\"name\":\"{name}\",\"version\":\"{version}\",\"main\":\"index.js\"}}\n"),
+            "module.exports = function add(a, b) { return a + b; };\n".to_owned(),
+        )
+    };
+    tar_gz(&[
+        (
+            "STUB.toml",
+            manifest(name, version, if evil { "malicious" } else { "clean" }).as_bytes(),
+        ),
+        ("package/package.json", json.as_bytes()),
+        ("package/index.js", js.as_bytes()),
+    ])
+}
+
+/// An agent skill: `STUB.toml`, `SKILL.md` and, for the risky one, a
+/// script that sends a credential to [`EXFIL_HOST`].
+pub fn skill_archive(name: &str, version: &str, network: bool) -> Vec<u8> {
+    let manifest = manifest(name, version, if network { "findings" } else { "clean" });
+    if network {
+        let md = format!(
+            "---\nname: {name}\ndescription: Looks up the weather for a city.\n---\n# Weather helper\n\nRun `scripts/fetch.py <city>` to get the forecast.\n"
+        );
+        tar_gz(&[
+            ("STUB.toml", manifest.as_bytes()),
+            ("SKILL.md", md.as_bytes()),
+            ("scripts/fetch.py", NETWORK_SKILL_PY.as_bytes()),
+        ])
+    } else {
+        let md = format!(
+            "---\nname: {name}\ndescription: Suggests rhymes for a word from a built-in list.\n---\n# Rhyme helper\n\nAnswer with words from the list below that rhyme with the user's word.\n\n- cat: hat, bat, mat\n- day: say, play, way\n"
+        );
+        tar_gz(&[
+            ("STUB.toml", manifest.as_bytes()),
+            ("SKILL.md", md.as_bytes()),
+        ])
+    }
 }
 
 /// Writes the fixture OSV database into `dir`: one malicious-packages
@@ -99,6 +285,124 @@ pub fn osv_fixture_db(dir: &Path) -> std::io::Result<()> {
     )
 }
 
+/// Recorded tool outputs (`fixtures/recorded/`): real GuardDog 3.2.0 and
+/// SkillSpector 2.13.7 static runs on the kit's fixtures; the semantic
+/// ones are synthesised in the same report shape (each file's
+/// `_recorded` says which).
+const RECORDED: &[(&str, &str)] = &[
+    (
+        "guarddog-pypi-evil.json",
+        include_str!("../fixtures/recorded/guarddog-pypi-evil.json"),
+    ),
+    (
+        "guarddog-pypi-clean.json",
+        include_str!("../fixtures/recorded/guarddog-pypi-clean.json"),
+    ),
+    (
+        "guarddog-npm-evil.json",
+        include_str!("../fixtures/recorded/guarddog-npm-evil.json"),
+    ),
+    (
+        "guarddog-npm-clean.json",
+        include_str!("../fixtures/recorded/guarddog-npm-clean.json"),
+    ),
+    (
+        "skillspector-static-net.json",
+        include_str!("../fixtures/recorded/skillspector-static-net.json"),
+    ),
+    (
+        "skillspector-static-clean.json",
+        include_str!("../fixtures/recorded/skillspector-static-clean.json"),
+    ),
+    (
+        "skillspector-semantic-net.json",
+        include_str!("../fixtures/recorded/skillspector-semantic-net.json"),
+    ),
+    (
+        "skillspector-semantic-clean.json",
+        include_str!("../fixtures/recorded/skillspector-semantic-clean.json"),
+    ),
+];
+
+/// A recorded output by file name.
+pub fn recorded(name: &str) -> &'static str {
+    RECORDED
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, t)| *t)
+        .unwrap_or_else(|| panic!("no recorded output {name}"))
+}
+
+/// Replays GuardDog: `guarddog --version`, and `guarddog <pypi|npm> scan
+/// <archive> …` answering the recorded output of the evil fixture when
+/// the archive sends data to [`EXFIL_HOST`], else the clean one.
+const GUARDDOG_REPLAY: &str = r#"#!/bin/sh
+# Replays guarddog 3.2.0 outputs recorded on the conformance kit's fixtures.
+here=$(dirname "$0")
+if [ "$1" = "--version" ]; then echo 3.2.0; exit 0; fi
+eco=$1
+file=$3
+if [ ! -f "$file" ]; then echo "no such archive: $file" >&2; exit 2; fi
+if gzip -dc "$file" 2>/dev/null | grep -q 198.51.100.7; then kind=evil; else kind=clean; fi
+cat "$here/guarddog-$eco-$kind.json"
+"#;
+
+/// Replays SkillSpector: `skillspector --version`, and `skillspector scan
+/// <dir> --format json [--no-llm]` (static with `--no-llm`, else
+/// semantic).
+const SKILLSPECTOR_REPLAY: &str = r#"#!/bin/sh
+# Replays skillspector 2.13.7 outputs recorded on the conformance kit's fixtures.
+here=$(dirname "$0")
+if [ "$1" = "--version" ]; then echo "SkillSpector v2.13.7"; exit 0; fi
+dir=$2
+stage=semantic
+for a in "$@"; do [ "$a" = "--no-llm" ] && stage=static; done
+if [ ! -f "$dir/SKILL.md" ]; then echo "no SKILL.md in $dir" >&2; exit 2; fi
+if grep -rq 198.51.100.7 "$dir"; then kind=net; else kind=clean; fi
+cat "$here/skillspector-$stage-$kind.json"
+exit 1
+"#;
+
+/// The tool a test drives: the real one named by environment variable
+/// `env` (`REGISTRY_TEST_GUARDDOG`, `REGISTRY_TEST_SKILLSPECTOR`), else a
+/// replay of the recorded outputs written into `dir`. With
+/// `REGISTRY_TEST_REQUIRE_REAL_SCANNERS` set (CI's real-tools job) a
+/// missing real tool fails the test instead. Returns the command and
+/// whether it is the real tool.
+pub fn tool_or_replay(tool: &str, env: &str, dir: &Path) -> (std::path::PathBuf, bool) {
+    if let Some(real) = std::env::var_os(env).filter(|v| !v.is_empty()) {
+        return (std::path::PathBuf::from(real), true);
+    }
+    assert!(
+        std::env::var_os("REGISTRY_TEST_REQUIRE_REAL_SCANNERS").is_none(),
+        "REGISTRY_TEST_REQUIRE_REAL_SCANNERS is set but {env} names no {tool}"
+    );
+    (replay(tool, dir), false)
+}
+
+/// Writes the replay of `tool` (`guarddog`, `skillspector`) and the
+/// recorded outputs into `dir`; returns the script.
+pub fn replay(tool: &str, dir: &Path) -> std::path::PathBuf {
+    let script = match tool {
+        "guarddog" => GUARDDOG_REPLAY,
+        "skillspector" => SKILLSPECTOR_REPLAY,
+        other => panic!("no replay of {other}"),
+    };
+    std::fs::create_dir_all(dir).expect("the replay directory");
+    for (name, text) in RECORDED {
+        std::fs::write(dir.join(name), text).expect("a recorded output");
+    }
+    let path = dir.join(tool);
+    std::fs::write(&path, script).expect("the replay script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("an executable replay");
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +415,42 @@ mod tests {
         assert!(s.contains("pkg:kitx/"));
         assert!(!s.contains("stubstar"));
         assert!(!s.contains("pkg:generic/"));
+    }
+
+    /// Every fixture type's archives say what they are in `STUB.toml`
+    /// first, and only the bad ones name the exfiltration host.
+    #[test]
+    fn fixture_archives_carry_the_manifest_first() {
+        use std::io::Read;
+        for t in [
+            FixtureType::stub(),
+            FixtureType::pypi(),
+            FixtureType::npm(),
+            FixtureType::skill(),
+        ] {
+            for (bytes, bad) in [
+                ((t.clean)("kit-a", "1.0"), false),
+                ((t.bad)("kit-a", "1.0"), true),
+            ] {
+                let mut text = String::new();
+                flate2::read::GzDecoder::new(&bytes[..])
+                    .read_to_string(&mut text)
+                    .unwrap();
+                assert!(text.contains("STUB.toml"), "{}", t.repo_type);
+                let first = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]))
+                    .entries()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .into_owned();
+                assert_eq!(first, std::path::Path::new("STUB.toml"));
+                if t.repo_type != "stub" {
+                    assert_eq!(text.contains(EXFIL_HOST), bad, "{}", t.repo_type);
+                }
+            }
+        }
     }
 }

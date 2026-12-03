@@ -112,6 +112,20 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "registry-adapter-kit",
         &["registry-worker-kit", "registry-types", "openseat-error"],
     ),
+    // Story 3.4 (AD-70, AD-71): GuardDog, SkillSpector and the push bridge
+    // are separate binaries on the worker kit, never linked by the server.
+    (
+        "registry-adapter-guarddog",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    (
+        "registry-adapter-skillspector",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    (
+        "registry-adapter-push-bridge",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",
@@ -135,16 +149,30 @@ const EXTERNAL_ONLY: &[(&str, &[&str])] = &[("starlark", &["openseat-starlark-ho
 /// Workspace crates a crate's tests may use beyond [`ALLOWED`]: an
 /// adapter's tests start a registry in process to drive it, and run the
 /// conformance kit over it (E03 AD-72). Never a normal dependency.
-const DEV_ALLOWED: &[(&str, &[&str])] = &[(
-    "registry-adapter-osv",
-    &[
-        "registry-server",
-        "registry-testkit",
-        "registry-adapter-kit",
-        "registry-store",
-        "registry-blob",
-    ],
-)];
+const DEV_ALLOWED: &[(&str, &[&str])] = &[
+    (
+        "registry-adapter-osv",
+        &[
+            "registry-server",
+            "registry-testkit",
+            "registry-adapter-kit",
+            "registry-store",
+            "registry-blob",
+        ],
+    ),
+    (
+        "registry-adapter-guarddog",
+        &["registry-server", "registry-adapter-kit"],
+    ),
+    (
+        "registry-adapter-skillspector",
+        &["registry-server", "registry-adapter-kit"],
+    ),
+    (
+        "registry-adapter-push-bridge",
+        &["registry-server", "registry-adapter-kit"],
+    ),
+];
 
 /// Crates that may depend on a workspace crate only optionally (behind a
 /// feature). Whether that feature may be a default one is
@@ -214,10 +242,153 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("adapter-matrix") => {
+            let dir = target_dir().join("conformance/adapter");
+            match adapter_matrix(&dir) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(problems) => {
+                    for p in problems {
+                        eprintln!("adapter-matrix: {p}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-deps");
+            eprintln!("usage: cargo xtask check-deps | adapter-matrix");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `CARGO_TARGET_DIR` (relative to the workspace root) or `target/`.
+fn target_dir() -> PathBuf {
+    let root = workspace_root();
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map_or_else(|| root.join("target"), |t| root.join(t))
+}
+
+/// The kit reports every reference adapter must have (story 3.4 crit 5;
+/// E03 R11, OKR-5): `(report label, counts toward OKR-5 as)`. The
+/// push-bridged fixture proves the bridge; it is no adapter of its own.
+const MATRIX: &[(&str, Option<&str>)] = &[
+    ("osv-binary", Some("osv")),
+    ("osv-embedded", Some("osv")),
+    ("guarddog", Some("guarddog")),
+    ("skillspector-static", Some("skillspector")),
+    ("skillspector-semantic", Some("skillspector")),
+    ("push-bridge-harbor-fixture", None),
+];
+
+/// OKR-5 Passable: these adapters pass the kit.
+const PASSABLE: &[&str] = &["osv", "guarddog"];
+
+/// Whether a kit report passed: every scenario `pass`.
+fn report_passed(r: &serde_json::Value) -> bool {
+    r["scenarios"]
+        .as_object()
+        .is_some_and(|s| !s.is_empty() && s.values().all(|o| o["result"] == "pass"))
+}
+
+/// The breadth matrix of the kit reports (crit 5): every reference
+/// adapter's label with pass or fail per scenario, and which OKR-5
+/// adapters pass. `Err` lists missing or failing reports.
+fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
+    use serde_json::json;
+    let mut rows = Vec::new();
+    let mut problems = Vec::new();
+    let mut okr: BTreeMap<&str, bool> = BTreeMap::new();
+    for (label, counts) in MATRIX {
+        let Some(r) = reports.iter().find(|r| r["label"] == *label) else {
+            problems.push(format!("no kit report for `{label}`"));
+            if let Some(a) = counts {
+                okr.insert(a, false);
+            }
+            continue;
+        };
+        let passed = report_passed(r);
+        if !passed {
+            problems.push(format!("`{label}` did not pass the kit"));
+        }
+        if let Some(a) = counts {
+            let e = okr.entry(a).or_insert(true);
+            *e = *e && passed;
+        }
+        let scenarios: BTreeMap<String, serde_json::Value> = r["scenarios"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(n, o)| (n.clone(), o["result"].clone()))
+            .collect();
+        rows.push(json!({
+            "label": label, "adapter": r["adapter"], "egress": r["egress"],
+            "embedded": r["embedded"], "version": r["version"], "passed": passed,
+            "scenarios": scenarios,
+        }));
+    }
+    let passing: Vec<&str> = okr.iter().filter(|(_, p)| **p).map(|(a, _)| *a).collect();
+    let passable = PASSABLE.iter().all(|a| passing.contains(a));
+    if !passable {
+        problems.push(format!(
+            "OKR-5 Passable needs {} to pass",
+            PASSABLE.join(" and ")
+        ));
+    }
+    let m = json!({
+        "reports": rows,
+        "okr5": { "adapters_passing": passing, "passable": passable },
+    });
+    (m, problems)
+}
+
+/// Reads `<dir>/*.json` (the kit's reports), writes `<dir>/matrix.json`
+/// and prints one line per report.
+fn adapter_matrix(dir: &Path) -> Result<(), Vec<String>> {
+    let mut reports = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| vec![format!("{}: {e} (run the kit tests first)", dir.display())])?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "json")
+            && p.file_name().is_some_and(|n| n != "matrix.json")
+        {
+            let text =
+                std::fs::read_to_string(&p).map_err(|e| vec![format!("{}: {e}", p.display())])?;
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => reports.push(v),
+                Err(e) => return Err(vec![format!("{}: {e}", p.display())]),
+            }
+        }
+    }
+    let (m, problems) = matrix(&reports);
+    for r in m["reports"].as_array().into_iter().flatten() {
+        let failing: Vec<&String> = r["scenarios"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| *v != "pass")
+            .map(|(n, _)| n)
+            .collect();
+        println!(
+            "{:<28} {:<8} {}",
+            r["label"].as_str().unwrap_or_default(),
+            if r["passed"] == true { "pass" } else { "FAIL" },
+            if failing.is_empty() {
+                String::new()
+            } else {
+                format!("failing: {failing:?}")
+            }
+        );
+    }
+    println!("OKR-5 adapters passing: {}", m["okr5"]["adapters_passing"]);
+    let out = dir.join("matrix.json");
+    std::fs::write(&out, serde_json::to_vec_pretty(&m).unwrap_or_default())
+        .map_err(|e| vec![format!("{}: {e}", out.display())])?;
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
     }
 }
 
@@ -463,6 +634,48 @@ mod tests {
             ("registry-worker-kit", &["registry-types", "openseat-error"]),
         ]);
         assert!(violations(&g).is_empty());
+    }
+
+    /// Story 3.4 crit 5: the matrix lists every reference adapter and
+    /// fails while one is missing or failing; OSV and GuardDog passing is
+    /// OKR-5 Passable.
+    #[test]
+    fn the_adapter_matrix_needs_every_reference_adapter() {
+        use serde_json::json;
+        let report = |label: &str, adapter: &str, result: &str| {
+            json!({ "label": label, "adapter": adapter, "egress": "none", "embedded": false,
+                    "version": "1", "scenarios": { "envelope": { "result": "pass" }, "outage": { "result": result } } })
+        };
+        let all: Vec<_> = super::MATRIX
+            .iter()
+            .map(|(l, a)| report(l, a.unwrap_or("bridged"), "pass"))
+            .collect();
+        let (m, problems) = super::matrix(&all);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(m["okr5"]["passable"], true);
+        assert_eq!(
+            m["okr5"]["adapters_passing"],
+            json!(["guarddog", "osv", "skillspector"])
+        );
+        assert_eq!(m["reports"].as_array().unwrap().len(), super::MATRIX.len());
+
+        let mut failing = all.clone();
+        failing[2] = report("guarddog", "guarddog", "fail");
+        let (m, problems) = super::matrix(&failing);
+        assert_eq!(m["okr5"]["passable"], false);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("`guarddog` did not pass")),
+            "{problems:?}"
+        );
+        let (_, problems) = super::matrix(&all[1..]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("no kit report for `osv-binary`")),
+            "{problems:?}"
+        );
     }
 
     /// E03: an adapter reaches the server only through the lease API; its

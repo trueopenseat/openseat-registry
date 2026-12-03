@@ -1127,6 +1127,21 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         assert_eq!(still[0]["state"], scan[0]["state"], "the job is untouched");
         assert_eq!(still[0]["attempts"], scan[0]["attempts"]);
 
+        // Nor does a worker of the job's pool lease it without a grant on
+        // its adapter (story 3.4: the push bridge authenticates per
+        // adapter).
+        let r = call(
+            &reg,
+            Method::POST,
+            "/api/v1/jobs/lease",
+            Auth::Bearer(&other_adapter),
+            Some(lease_body.clone()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["jobs"], json!([]), "not its adapter's job");
+        assert_eq!(reg.jobs("scan").await[0]["attempts"], scan[0]["attempts"]);
+
         // A worker of the job's pool not granted its adapter may not
         // record its verdict, whatever its lease (story 3.3 review F11).
         let r = call(

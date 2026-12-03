@@ -1,0 +1,27 @@
+[package]
+name = "registry-adapter-guarddog"
+description = "The GuardDog scanner adapter: a lease worker of egress class none that runs Datadog GuardDog (pinned 3.2.0, Apache-2.0) as a subprocess on each job's PyPI or npm archive, never in the server (arch-epic E03 AD-71; INV-2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openseat-registry-adapter-guarddog"
+path = "src/bin/main.rs"
+
+[dependencies]
+registry-worker-kit.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tempfile.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+registry-server = { workspace = true, features = ["test-fixtures"] }
+registry-adapter-kit.workspace = true
+
+[lints]
+workspace = true

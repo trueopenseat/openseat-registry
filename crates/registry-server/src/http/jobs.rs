@@ -2,7 +2,8 @@
 //! for external workers (E03 adapters, E06 runners). A worker token
 //! granted `(jobs:lease, pool/<name>)` sees only its pools' jobs, and
 //! posts a scan job's result only with `(jobs:lease, scanner/<adapter>)`
-//! for its adapter (story 3.3 review F11); the
+//! for its adapter (story 3.3 review F11), and leases only those
+//! adapters' scan jobs (story 3.4); the
 //! bootstrap admin and `admin` on `*` see every job (E02 AD-56). Any other
 //! caller is refused: `401` without a valid credential, else `403`.
 
@@ -48,8 +49,19 @@ fn pools_of(c: &registry_auth::Caller) -> Result<Pools, Error> {
 }
 
 pub(super) async fn lease(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
-    let pools = pools(&state, &headers).await?;
-    let req: LeaseRequest = body(&raw)?;
+    let c = caller(&state, &headers).await?;
+    let pools = pools_of(&c)?;
+    let mut req: LeaseRequest = body(&raw)?;
+    // A worker leases scan jobs only of the adapters it answers for
+    // (`(jobs:lease, scanner/<name>)`; story 3.4): a capability
+    // `adapter:<name>` it holds no grant for is dropped, so a push bridge
+    // or adapter never takes a job whose result it could not post.
+    if let Some(scanners) = c.lease_scanners() {
+        req.capabilities.retain(|cap| {
+            cap.strip_prefix("adapter:")
+                .is_none_or(|name| scanners.iter().any(|s| s == name))
+        });
+    }
     let jobs = state.lease.lease_in(req, pools).await?;
     Ok((StatusCode::OK, axum::Json(json!({ "jobs": jobs }))).into_response())
 }

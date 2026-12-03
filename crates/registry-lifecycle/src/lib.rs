@@ -903,14 +903,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             )
             .digest(artifact.digest),
         );
-        if blocked.is_none() {
-            let at = self.epochs().await?;
-            // Required and advisory adapters alike, when the repository may
-            // send them the file; an advisory one never gates (R1).
-            for s in self.covering(&artifact.media_type) {
-                if eligible(s, repo) {
-                    ob.job(self.scan_for(artifact, s, scan_priority, &at));
-                }
+        // Required and advisory adapters alike, when the repository may
+        // send them the file; an advisory one never gates (R1). A file
+        // that fails closed below for a required content adapter it may
+        // not reach is still scanned by the others (story 3.4 crit 3: the
+        // static SkillSpector stage scans a private skill whose semantic
+        // stage never sees it); their verdicts cannot release it while
+        // the content verdict is missing (the policy answers Pending).
+        let at = self.epochs().await?;
+        for s in self.covering(&artifact.media_type) {
+            if eligible(s, repo) {
+                ob.job(self.scan_for(artifact, s, scan_priority, &at));
             }
         }
         let enqueued = !ob.jobs.is_empty();
