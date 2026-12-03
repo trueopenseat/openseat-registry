@@ -527,7 +527,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             };
             match self.store.stage(&write, ob, now).await {
                 Ok(StageOutcome::Created(d)) => {
-                    self.changed(!virtuals.is_empty());
+                    if !virtuals.is_empty() {
+                        // Only the workers: staging moves no decision a
+                        // held request waits on.
+                        (self.on_enqueue)();
+                    }
                     return Ok(Staged::New(d, Box::new(artifact)));
                 }
                 Ok(StageOutcome::Existing(d)) => return Ok(Staged::Existing(d)),
