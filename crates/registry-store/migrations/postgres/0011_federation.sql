@@ -1,5 +1,5 @@
 -- min_compatible: 1
--- 0009_federation (E02 story 2.3; arch-epic-e02 Data schema, story 2.3
+-- 0011_federation (E02 story 2.3; arch-epic-e02 Data schema, story 2.3
 -- rows, AD-54, AD-55, AD-57): federation rules (trusted publishing `ci`,
 -- and `hub`, which E11 profiles), the discovery documents and JWKS each
 -- issuer last served, the `jti` of every exchanged subject token (the

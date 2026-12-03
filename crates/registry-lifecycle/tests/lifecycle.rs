@@ -3,14 +3,13 @@
 
 use bytes::Bytes;
 use registry_blob::{BlobStore, bytes_stream};
-use registry_lifecycle::policy::RequiredClean;
 use registry_lifecycle::{Egress, Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source, Staged};
 use registry_store::kinds::render_job;
 use registry_store::{
-    EventRepo, JobRepo, LifecycleRepo, OrgRepo, Organisation, Outbox, Repository, RepositoryRepo,
-    SqlStore, StoreTarget,
+    EventRepo, JobRepo, LifecycleRepo, OrgRepo, Organisation, Outbox, PolicyRepo, PolicySetRow,
+    Repository, RepositoryRepo, SqlStore, StoreTarget,
 };
-use registry_types::id::{OrgId, RepoId};
+use registry_types::id::{OrgId, RepoId, RowId};
 use registry_types::time::SystemClock;
 use registry_types::{
     DecisionState, OrgState, Principal, RegistryCode, RepoKind, RepoState, Transition, Visibility,
@@ -68,7 +67,6 @@ async fn setup() -> (
     let lc = Lifecycle::new(
         store,
         blobs.clone(),
-        Arc::new(RequiredClean),
         vec![ScannerReg {
             name: "stub".into(),
             required: true,
@@ -441,7 +439,6 @@ fn lifecycle_without_scanners(lc: &Lifecycle<SqlStore>, blobs: &BlobStore) -> Li
     Lifecycle::new(
         lc.store().clone(),
         blobs.clone(),
-        Arc::new(RequiredClean),
         vec![],
         Arc::new(SystemClock),
     )
@@ -647,7 +644,6 @@ fn lifecycle_with(
     Lifecycle::new(
         lc.store().clone(),
         blobs.clone(),
-        Arc::new(RequiredClean),
         scanners,
         Arc::new(SystemClock),
     )
@@ -1102,6 +1098,7 @@ async fn release_hold_publishes_only_a_held_decision() {
                 reason: Some("policy.review".to_owned()),
                 expected_revision: None,
                 membership: registry_store::MembershipOp::None,
+                extra: registry_store::DecisionExtra::default(),
             }],
             Outbox::new(),
             20,
@@ -1151,4 +1148,67 @@ async fn release_hold_publishes_only_a_held_decision() {
             .code,
         RegistryCode::LifecycleInvalidTransition
     );
+}
+
+/// Story 2.3 x 3.2: a stage-only upload the policy sends to review is
+/// reviewed first. The approval that completes the review does not publish
+/// it: it stays `awaiting_review`, now for `auth.publish_required`, and
+/// `publish` releases it (AD-57, AD-66).
+#[tokio::test]
+async fn a_held_upload_under_review_is_approved_then_released() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let text = "api = 1\n[review]\npackages = [\"pkg\"]\n";
+    let row = PolicySetRow {
+        id: RowId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 0,
+        org_id: repo.org_id,
+        repo_id: Some(repo.id),
+        source: text.to_owned(),
+        normalised: "{}".to_owned(),
+    };
+    lc.store()
+        .put_policy_set(&row, Some(0), &[], Outbox::new(), 5)
+        .await
+        .unwrap();
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged_held(&lc, &blobs, &repo, "1.0", b"held review", true).await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let out = lc.record_verdict(None, clean(a.digest)).await.unwrap();
+    assert_eq!(out[0].state, DecisionState::AwaitingReview);
+    assert_eq!(out[0].reason, None, "awaiting the policy's review");
+    let releaser = Principal::user("u-releaser", Some("t-releaser"));
+    // Not yet reviewed: `publish` is refused and writes nothing.
+    let e = lc
+        .release_hold(&releaser, d.id, out[0].revision, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
+    let reviewer = Principal::user("u-reviewer", None);
+    let reviewed = lc
+        .review(&reviewer, d.id, true, out[0].revision, None)
+        .await
+        .unwrap();
+    assert_eq!(reviewed.state, DecisionState::AwaitingReview, "still held");
+    assert_eq!(
+        reviewed.reason.as_deref(),
+        Some(RegistryCode::AuthPublishRequired.as_str())
+    );
+    assert!(
+        lc.store()
+            .publish_hold(d.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .released_at
+            .is_none()
+    );
+    let done = lc
+        .release_hold(&releaser, d.id, reviewed.revision, None)
+        .await
+        .unwrap();
+    assert_eq!(done.state, DecisionState::Published);
+    let hold = lc.store().publish_hold(d.id).await.unwrap().unwrap();
+    assert!(hold.released_at.is_some());
 }

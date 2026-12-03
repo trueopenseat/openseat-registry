@@ -18,6 +18,7 @@ mod jobs;
 mod lifecycle;
 mod meta;
 mod orgs;
+mod policies;
 mod rows;
 mod scanners;
 mod seeds;
@@ -59,9 +60,16 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0007_sessions_and_logs.sql"),
     ),
     (8, include_str!("../../migrations/sqlite/0008_trust.sql")),
+    // 0009 was reserved for story 2.3, which merged after 0010 and took
+    // 0011: a database that already ran 0010 never runs an older number.
+    // 0009 stays unused.
     (
-        9,
-        include_str!("../../migrations/sqlite/0009_federation.sql"),
+        10,
+        include_str!("../../migrations/sqlite/0010_policies.sql"),
+    ),
+    (
+        11,
+        include_str!("../../migrations/sqlite/0011_federation.sql"),
     ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
@@ -89,8 +97,12 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     ),
     (8, include_str!("../../migrations/postgres/0008_trust.sql")),
     (
-        9,
-        include_str!("../../migrations/postgres/0009_federation.sql"),
+        10,
+        include_str!("../../migrations/postgres/0010_policies.sql"),
+    ),
+    (
+        11,
+        include_str!("../../migrations/postgres/0011_federation.sql"),
     ),
 ];
 
@@ -642,8 +654,12 @@ mod tests {
     fn every_migration_keeps_the_previous_build_running() {
         for backend in [Backend::Sqlite, Backend::Postgres] {
             let m = backend.migrations();
-            for (i, (n, sql)) in m.iter().enumerate() {
-                assert_eq!(*n, i64::try_from(i).unwrap() + 1, "numbered in order");
+            let mut prev = 0;
+            for (n, sql) in m {
+                // In order; a number may be skipped (0009, reserved for
+                // story 2.3, which merged as 0011), never reused.
+                assert!(*n > prev, "{backend:?} {n} numbered in order");
+                prev = *n;
                 let mc = min_compatible(sql);
                 assert!(mc >= 1, "{backend:?} {n} declares min_compatible");
                 if *n > 1 {

@@ -107,6 +107,26 @@ impl<S: Store + Send + Sync> Jobs<S> {
         wait: Duration,
         pools: Option<&[String]>,
     ) -> Result<Vec<Job>> {
+        self.lease_until(kinds, capabilities, max, holder, wait, pools, None)
+            .await
+    }
+
+    /// As [`Jobs::lease`]; `stop` turning true ends the wait between
+    /// attempts early, with nothing leased. It never interrupts an attempt:
+    /// dropped after its commit, the jobs it took would stay leased to a
+    /// caller that never runs them until their leases expire, and every
+    /// change meanwhile would only re-arm them.
+    #[allow(clippy::too_many_arguments)]
+    async fn lease_until(
+        &self,
+        kinds: &[String],
+        capabilities: &[String],
+        max: usize,
+        holder: &str,
+        wait: Duration,
+        pools: Option<&[String]>,
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Vec<Job>> {
         if let Some(unknown) = kinds.iter().find(|k| spec(k).is_none()) {
             return Err(
                 Error::new(RegistryCode::JobsUnknownKind, "the kind is not registered")
@@ -133,7 +153,21 @@ impl<S: Store + Send + Sync> Jobs<S> {
                 return Ok(Vec::new());
             }
             let nap = (deadline - now).min(self.cfg.poll_interval);
-            let _ = tokio::time::timeout(nap, woken).await;
+            match stop.as_deref_mut() {
+                None => {
+                    let _ = tokio::time::timeout(nap, woken).await;
+                }
+                Some(stop) => {
+                    tokio::select! {
+                        _ = tokio::time::timeout(nap, woken) => {}
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                return Ok(Vec::new());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -205,7 +239,9 @@ impl<S: Store + Send + Sync> Jobs<S> {
         }
     }
 
-    /// Runs internal jobs of `kind` until `stop` turns true.
+    /// Runs internal jobs of `kind` until `stop` turns true (or its sender
+    /// is dropped). A lease attempt in progress then still finishes, and
+    /// the jobs it leased run first.
     pub async fn run_internal(
         &self,
         kind: &str,
@@ -214,11 +250,22 @@ impl<S: Store + Send + Sync> Jobs<S> {
         mut stop: watch::Receiver<bool>,
     ) {
         let kinds = vec![kind.to_owned()];
-        while !*stop.borrow() {
-            let leased = tokio::select! {
-                r = self.lease(&kinds, &[], 1, holder, self.cfg.poll_interval * 4, None) => r,
-                _ = stop.changed() => break,
-            };
+        // A dropped sender stops the loop too.
+        while !*stop.borrow() && stop.has_changed().is_ok() {
+            // `stop` ends the long-poll's wait, never a lease attempt: what
+            // an attempt leased is run below even when stopping, so no job
+            // is left leased to this worker after it is gone.
+            let leased = self
+                .lease_until(
+                    &kinds,
+                    &[],
+                    1,
+                    holder,
+                    self.cfg.poll_interval * 4,
+                    None,
+                    Some(&mut stop),
+                )
+                .await;
             let jobs = match leased {
                 Ok(j) => j,
                 Err(e) => {

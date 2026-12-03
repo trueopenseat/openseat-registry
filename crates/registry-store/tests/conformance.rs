@@ -61,7 +61,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(applied[0].applied_at, T0, "0001 is not applied again");
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 99],
+        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 99],
         "an additive newer migration is compatible"
     );
     s.record_fake_migration(100, 100, T0).await.unwrap();
@@ -69,7 +69,10 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     drop(s);
     assert_eq!(
         SqlStore::open(&target, T0).await.err(),
-        Some(StoreError::SchemaTooNew { db: 100, binary: 9 })
+        Some(StoreError::SchemaTooNew {
+            db: 100,
+            binary: 11
+        })
     );
 }
 
@@ -90,7 +93,10 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
     s.record_fake_migration(100, 100, T0).await.unwrap();
     assert_eq!(
         SqlStore::open(&target, T0).await.err(),
-        Some(StoreError::SchemaTooNew { db: 100, binary: 9 })
+        Some(StoreError::SchemaTooNew {
+            db: 100,
+            binary: 11
+        })
     );
 }
 
@@ -264,4 +270,117 @@ fn uuid_like() -> String {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Postgres: a change that enqueues an `index.render` already queued holds
+/// that job until it commits. Leased in between, the render would run on
+/// the state before the change while the change's enqueue saw the job
+/// queued and re-armed nothing: the change would never be rendered. Here
+/// the change's commit waits (a deferred trigger on an advisory lock the
+/// test holds) while a worker leases; it gets nothing until the commit,
+/// then the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_lease_never_takes_a_render_from_an_uncommitted_change() {
+    use registry_store::kinds::render_job;
+    use registry_store::{LifecycleRepo, NewJob, Outbox};
+    use sqlx::Connection;
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _) = fresh_schema(&base).await;
+    let s = SqlStore::open(
+        &StoreTarget::Postgres {
+            url: url.clone(),
+            max_connections: 8,
+        },
+        T0,
+    )
+    .await
+    .unwrap();
+    let render = render_job(registry_types::id::RepoId::new(), Some("pkg"));
+    let mut ob = Outbox::new();
+    ob.job(render.clone());
+    s.write_outbox(ob, T0).await.unwrap();
+
+    // The change's commit waits for `key`: a deferred trigger on the job
+    // only it inserts (one no worker here can lease).
+    let key = (T0 + i64::from(std::process::id())) % 1_000_000_000 + 1;
+    let gate_job = NewJob {
+        idempotency_key: format!("gate:{key}"),
+        capabilities_required: vec!["adapter:nobody".to_owned()],
+        ..render.clone()
+    };
+    let mut gate = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION commit_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER commit_gate AFTER INSERT ON jobs
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            WHEN (NEW.idempotency_key = 'gate:{key}')
+            EXECUTE FUNCTION commit_gate();
+         SELECT pg_advisory_lock({key});"
+    )))
+    .execute(&mut gate)
+    .await
+    .unwrap();
+    let change = {
+        let s = s.clone();
+        let mut ob = Outbox::new();
+        ob.job(render.clone());
+        ob.job(gate_job);
+        tokio::spawn(async move { s.write_outbox(ob, T0 + 10).await })
+    };
+    let mut probe = sqlx::AnyConnection::connect(&url).await.unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted AND objid::bigint = $1",
+        )
+        .bind(key)
+        .fetch_one(&mut probe)
+        .await
+        .unwrap();
+        if waiting == 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the change reached its commit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let q = LeaseQuery {
+        kinds: vec!["index.render".to_owned()],
+        capabilities: vec![],
+        max: 4,
+        holder: "render-0".to_owned(),
+        ttl: 60_000,
+        pools: None,
+    };
+    let early = s.lease_jobs(&q, T0 + 20).await.unwrap();
+    assert!(
+        early.is_empty(),
+        "nothing is leased before the change commits: {early:?}"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_advisory_unlock({key})"
+    )))
+    .execute(&mut gate)
+    .await
+    .unwrap();
+    change.await.unwrap().unwrap();
+    let after = s.lease_jobs(&q, T0 + 30).await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .map(|j| j.idempotency_key.as_str())
+            .collect::<Vec<_>>(),
+        [render.idempotency_key.as_str()],
+        "the render is leased once the change committed"
+    );
+    drop((gate, probe));
+    s.close().await;
 }

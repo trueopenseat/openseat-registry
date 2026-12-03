@@ -1742,15 +1742,9 @@ async fn deleting_a_busy_rule_records_every_revocation() {
     }
 }
 
-/// A stage-only upload of `name` `version` whose stub scan answers
-/// `verdict`.
-async fn upload_verdict(
-    reg: &Reg,
-    token: &str,
-    name: &str,
-    version: &str,
-    verdict: &str,
-) -> String {
+/// A stage-only upload of `name` `version` whose stub scan takes ten
+/// minutes, so it is still waiting for its verdict.
+async fn upload_waiting(reg: &Reg, token: &str, name: &str, version: &str) -> String {
     let r = reg
         .send(
             reg.http
@@ -1762,8 +1756,8 @@ async fn upload_verdict(
                 .body(registry_testkit::stub_archive(
                     name,
                     version,
-                    Some(verdict),
                     None,
+                    Some(600_000),
                 )),
         )
         .await;
@@ -1771,14 +1765,17 @@ async fn upload_verdict(
     r.json()["decision_id"].as_str().unwrap().to_owned()
 }
 
-/// Review F17 (AD-57): `clear` of a held upload a verdict quarantined is
+/// Review F17 (AD-57): `clear` of a held upload that was quarantined is
 /// its release: the trusted-publishing gate applies, and the clear and the
-/// hold release are both recorded.
+/// hold release are both recorded. The quarantine is a scanner failure (a
+/// restart made the scanner optional while the scans waited): a malicious
+/// verdict's quarantine is not cleared without an exemption (story 3.2
+/// review F24).
 #[tokio::test(flavor = "multi_thread")]
 async fn clearing_a_held_upload_is_gated_and_releases_it() {
     for b in backends() {
         let ci = CiIssuer::start().await;
-        let (reg, _) = start(b, &ci).await;
+        let (reg, _, text) = start_with(b, &ci, "").await;
         let alice = setup(&reg).await;
         let r = save_rule(
             &reg,
@@ -1796,10 +1793,21 @@ async fn clearing_a_held_upload_is_gated_and_releases_it() {
             .as_str()
             .unwrap()
             .to_owned();
-        let first = upload_verdict(&reg, &t, "acmeutils", "1.0", "malicious").await;
-        let second = upload_verdict(&reg, &t, "acmeutils", "2.0", "malicious").await;
-        reg.wait_state(&first, "quarantined").await;
-        reg.wait_state(&second, "quarantined").await;
+        let first = upload_waiting(&reg, &t, "acmeutils", "1.0").await;
+        let second = upload_waiting(&reg, &t, "acmeutils", "2.0").await;
+        // A restart without the required scanner fails the waiting files
+        // closed (review F4).
+        let reg = reg
+            .restart(&text.replace("required = true", "required = false"))
+            .await;
+        for id in [&first, &second] {
+            let d = reg.decision(id).await;
+            assert_eq!(d["state"], "quarantined", "{d}");
+            assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
+        }
+        // The scanner is back: the quarantines stay until an admin clears
+        // them, and the repository's config can change again.
+        let reg = reg.restart(&text).await;
         // Not enforcing: the admin's clear publishes and releases the hold.
         let seq = reg.last_seq().await;
         let r = reg.transition(&first, "clear").await;

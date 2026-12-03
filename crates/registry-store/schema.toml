@@ -98,6 +98,8 @@ flagged = "int"
 package = "text"
 version = "text"
 filename = "text"
+not_before = "int?"
+derived_from_decision_id = "text?"
 
 [tables.verdicts]
 id = "text"
@@ -326,7 +328,45 @@ name = "text"
 registration = "text"
 updated_at = "int"
 
-# 0009_federation (E02 story 2.3).
+# 0010_policies (E03 story 3.2)
+[tables.policy_sets]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+org_id = "text"
+repo_id = "text?"
+source = "text"
+normalised = "text"
+
+[tables.policy_revisions]
+hash = "text"
+created_at = "int"
+normalised = "text"
+
+[tables.approvals]
+id = "text"
+created_at = "int"
+repo_id = "text"
+artifact_id = "text"
+decision_id = "text"
+action = "text"
+principal_kind = "text"
+principal_id = "text"
+person_key = "text"
+note = "text?"
+basis = "text"
+
+[tables.decision_flags]
+repo_id = "text"
+artifact_id = "text"
+adapter = "text"
+finding_id = "text"
+kind = "text"
+severity = "text"
+created_at = "int"
+
+# 0011_federation (E02 story 2.3)
 [tables.federation_rules]
 id = "text"
 created_at = "int"

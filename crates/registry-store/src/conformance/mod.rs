@@ -54,6 +54,7 @@ where
     trust::scanner_registrations_are_compare_and_set(&open().await).await;
     trust::report_blobs_and_decisions_of_a_digest(&open().await).await;
     trust::a_leased_job_can_be_killed(&open().await).await;
+    trust::policy_sets_flags_and_approvals(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     federation::rules_tokens_and_replays(&open().await).await;
@@ -191,6 +192,7 @@ pub(crate) fn stage_write(
             package: package.to_owned(),
             version: version.to_owned(),
             filename,
+            not_before: None,
         },
         artifact,
         hold: None,
@@ -210,6 +212,7 @@ pub(crate) fn step(
         reason: None,
         expected_revision: None,
         membership: m,
+        extra: Default::default(),
     }
 }
 
@@ -273,6 +276,7 @@ pub(crate) fn new_job(kind: &str, key: &str, priority: i64, dedupe: Dedupe) -> N
         subject_digest: None,
         timeout_ms: 60_000,
         pool: None,
+        not_before: None,
     }
 }
 

@@ -1253,6 +1253,7 @@ async fn the_upstream_index_mode_at_its_edges() {
                     reason: None,
                     expected_revision: None,
                     membership: MembershipOp::None,
+                    extra: Default::default(),
                 }],
                 ob,
                 registry_types::time::now_ms(),

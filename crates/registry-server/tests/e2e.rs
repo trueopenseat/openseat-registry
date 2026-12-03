@@ -250,7 +250,11 @@ async fn crit4_upload_moves_through_the_gate_and_appears_only_when_published() {
         let d = reg.decision(&id).await;
         assert_eq!(d["verdicts"][0]["adapter"], "stub");
         assert_eq!(d["verdicts"][0]["verdict"], "clean");
-        assert_eq!(d["policy_revision"], "builtin:required-clean@2");
+        // Story 3.2: the built-in declarative default's revision (AD-63).
+        assert_eq!(
+            d["policy_revision"],
+            registry_lifecycle::policy::PolicySet::builtin().revision()
+        );
         reg.stop().await;
     }
 }
@@ -656,7 +660,11 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
     use registry_types::DecisionState;
     use registry_types::id::{ArtifactId, DecisionId};
     for b in backends() {
-        let reg = start(b).await;
+        // The stub scanner runs as an external worker, started only after
+        // the upload has answered: `validated` wakes the scanners before it
+        // reads the decision back, so an in-process scanner could publish
+        // first and the response would (rightly) say `published`.
+        let reg = common::start_external(b, "").await;
         reg.repo("stubs").await;
         let state = reg.state();
         let org = {
@@ -703,6 +711,7 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
             package: "demo".into(),
             version: "1.0".into(),
             filename: "demo-1.0.tar.gz".into(),
+            not_before: None,
         };
         let out = state
             .store
@@ -727,6 +736,7 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.json()["decision_id"], staged.id.to_string());
         assert_eq!(r.json()["state"], "scanning");
+        let _adapter = reg.spawn_adapter();
         reg.wait_state(&staged.id.to_string(), "published").await;
         let got = reg
             .get("/default/stubs/files/demo/1.0/demo-1.0.tar.gz")

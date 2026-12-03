@@ -25,8 +25,9 @@ pub const EDGES: &[(S, T, S)] = &[
     (S::Yanked, T::Unyank, S::Published),
 ];
 
-/// Transitions an admin may ask for through the API in E01. E03 adds
-/// `approve` and `review_reject` with its review queue.
+/// Transitions an admin may ask for through `Lifecycle::transition`.
+/// E03's `approve` and `review_reject` are not here: they go through
+/// `Lifecycle::review`, which needs `approve` in scope (AD-66).
 pub const ADMIN: &[T] = &[T::Quarantine, T::Clear, T::Yank, T::Unyank];
 
 /// Where `t` leads from `from`, if that edge is in the diagram.

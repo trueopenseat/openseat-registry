@@ -83,6 +83,7 @@ pub async fn memberships_at_a_seq<S: Store>(s: &S) {
                     open_event: open,
                     yanked: true,
                 },
+                extra: Default::default(),
             },
             step(
                 &two,

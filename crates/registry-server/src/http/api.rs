@@ -15,7 +15,8 @@ use registry_repo::proxy::{SeedPackage, SeedStatus};
 use registry_repo::settings::RepoSettings;
 use registry_store::{
     Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox,
-    Repository, RepositoryRepo, SnapshotRepo, StoreError, StoreMeta, UpstreamRepo, VirtualRepo,
+    PolicyRepo, Repository, RepositoryRepo, SnapshotRepo, StoreError, StoreMeta, UpstreamRepo,
+    VirtualRepo,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{DecisionId, JobId, OrgId, RepoId, RowId};
@@ -30,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-type ApiResult = Result<Response, ApiError>;
+pub(super) type ApiResult = Result<Response, ApiError>;
 
 pub fn router() -> Router<State> {
     Router::new()
@@ -56,6 +57,7 @@ pub fn router() -> Router<State> {
         .merge(super::identity::router())
         .merge(super::federation::router())
         .merge(super::audit::router())
+        .merge(super::policy::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -71,7 +73,7 @@ async fn no_method() -> ApiError {
     ))
 }
 
-fn json_response(status: StatusCode, v: Value) -> Response {
+pub(super) fn json_response(status: StatusCode, v: Value) -> Response {
     (status, axum::Json(v)).into_response()
 }
 
@@ -89,7 +91,7 @@ fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Error> {
     })
 }
 
-fn invalid(field: &str, problem: &str) -> Error {
+pub(super) fn invalid(field: &str, problem: &str) -> Error {
     Error::new(RegistryCode::RequestInvalid, "the request is not valid")
         .with_detail(json!({ "field": field, "problem": problem }))
 }
@@ -169,7 +171,11 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
     })
 }
 
-async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Result<Value, Error> {
+pub(super) async fn decision_json(
+    state: &State,
+    d: &Decision,
+    with_verdicts: bool,
+) -> Result<Value, Error> {
     let a = state
         .store
         .artifact(d.artifact_id)
@@ -194,7 +200,47 @@ async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Resu
         },
         "created_at": rfc3339(d.created_at),
         "updated_at": rfc3339(d.updated_at),
+        // E03 (story 3.2): the min_age release time and the findings
+        // behind the flagged annotation (AD-68).
+        "not_before": d.not_before.map(rfc3339),
     });
+    let flags = state.store.decision_flags(d.repo_id, d.artifact_id).await?;
+    v["flags"] = json!(
+        flags
+            .iter()
+            .map(|f| json!({
+                "adapter": f.adapter,
+                "id": f.finding_id,
+                "kind": f.kind,
+                "severity": f.severity,
+            }))
+            .collect::<Vec<_>>()
+    );
+    let mut waiting = Vec::new();
+    match d.state {
+        DecisionState::Scanning if d.not_before.is_some() => waiting.push("min_age"),
+        DecisionState::Scanning => waiting.push("verdicts"),
+        DecisionState::AwaitingReview => waiting.push("review"),
+        _ => {}
+    }
+    v["waiting_for"] = json!(waiting);
+    if with_verdicts {
+        let approvals: Vec<Value> = state
+            .store
+            .approvals(d.id)
+            .await?
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "principal": { "kind": a.principal_kind, "id": a.principal_id },
+                    "action": a.action,
+                    "at": rfc3339(a.created_at),
+                    "note": a.note,
+                })
+            })
+            .collect();
+        v["approvals"] = json!(approvals);
+    }
     if with_verdicts {
         let verdicts: Vec<Value> = state
             .store
@@ -219,7 +265,7 @@ async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Resu
     Ok(v)
 }
 
-async fn find_org(state: &State, name: &str) -> Result<Organisation, Error> {
+pub(super) async fn find_org(state: &State, name: &str) -> Result<Organisation, Error> {
     state
         .store
         .org_by_name(name)
@@ -228,7 +274,7 @@ async fn find_org(state: &State, name: &str) -> Result<Organisation, Error> {
 }
 
 /// The repository behind a target of a repository object.
-fn repo_target<'a>(o: &'a Organisation, r: &'a Repository) -> Target<'a> {
+pub(super) fn repo_target<'a>(o: &'a Organisation, r: &'a Repository) -> Target<'a> {
     Target::Repo {
         org: &o.name,
         repo: &r.name,
@@ -239,7 +285,7 @@ fn repo_target<'a>(o: &'a Organisation, r: &'a Repository) -> Target<'a> {
 /// The repository, readable by `c`: a private one needs `read` on it, and
 /// a caller without gets the same `401` whether it exists or not (INV-7);
 /// only a caller reading the whole organisation sees a `404`.
-async fn find_repo(
+pub(super) async fn find_repo(
     state: &State,
     c: &Caller,
     org: &str,
@@ -297,7 +343,7 @@ async fn find_decision(
         .ok_or(StoreError::NotFound)?;
     let public = r.visibility == Visibility::Public;
     let target = match action {
-        Action::Yank | Action::Publish | Action::Stage => Target::Package {
+        Action::Yank | Action::Publish | Action::Stage | Action::Approve => Target::Package {
             org: &o.name,
             repo: &r.name,
             public,
@@ -966,7 +1012,7 @@ async fn list_files(
     Ok(json_response(StatusCode::OK, page(items, more, last)))
 }
 
-fn decision_id(text: &str) -> Result<DecisionId, Error> {
+pub(super) fn decision_id(text: &str) -> Result<DecisionId, Error> {
     text.parse().map_err(|_| not_found("decision"))
 }
 
@@ -993,6 +1039,9 @@ enum AdminTransition {
     Unyank,
     /// Release of a stage-only upload (E02 AD-57): the approve edge.
     Publish,
+    /// E03 (AD-66): needs `approve` on the package.
+    Approve,
+    ReviewReject,
 }
 
 impl From<AdminTransition> for Transition {
@@ -1002,7 +1051,8 @@ impl From<AdminTransition> for Transition {
             AdminTransition::Clear => Transition::Clear,
             AdminTransition::Yank => Transition::Yank,
             AdminTransition::Unyank => Transition::Unyank,
-            AdminTransition::Publish => Transition::Approve,
+            AdminTransition::Publish | AdminTransition::Approve => Transition::Approve,
+            AdminTransition::ReviewReject => Transition::ReviewReject,
         }
     }
 }
@@ -1032,11 +1082,13 @@ async fn transition(
     }
     // Quarantine and clear need `admin` on the repository; yank and
     // un-yank `yank` on the package; publish `publish` on the package
-    // (api-v1 E02 transitionDecision).
+    // (api-v1 E02 transitionDecision); approve and review_reject `approve`
+    // on the package (E03 AD-66).
     let action = match req.transition {
         AdminTransition::Quarantine | AdminTransition::Clear => Action::Admin,
         AdminTransition::Yank | AdminTransition::Unyank => Action::Yank,
         AdminTransition::Publish => Action::Publish,
+        AdminTransition::Approve | AdminTransition::ReviewReject => Action::Approve,
     };
     let found = find_decision(&state, &c, &id, action).await?;
     if matches!(req.transition, AdminTransition::Publish) {
@@ -1084,16 +1136,32 @@ async fn transition(
         super::eco::trusted_publishing_gate(&c, &o, &r)?;
     }
     let p = c.principal;
-    let d = state
-        .lifecycle()
-        .transition(
-            &p,
-            decision_id(&id)?,
-            req.transition.into(),
-            req.revision,
-            req.note.as_deref(),
-        )
-        .await?;
+    let d = match req.transition {
+        AdminTransition::Approve | AdminTransition::ReviewReject => {
+            state
+                .lifecycle()
+                .review(
+                    &p,
+                    decision_id(&id)?,
+                    matches!(req.transition, AdminTransition::Approve),
+                    req.revision,
+                    req.note.as_deref(),
+                )
+                .await?
+        }
+        _ => {
+            state
+                .lifecycle()
+                .transition(
+                    &p,
+                    decision_id(&id)?,
+                    req.transition.into(),
+                    req.revision,
+                    req.note.as_deref(),
+                )
+                .await?
+        }
+    };
     Ok(json_response(
         StatusCode::OK,
         decision_json(&state, &d, true).await?,
