@@ -92,6 +92,20 @@ pub(crate) async fn enqueue(
     if inserted == 1 {
         return Ok(());
     }
+    if job.dedupe == Dedupe::Rearm {
+        // Lock the row first (Postgres; SQLite has one writer). A lease
+        // taking it right now commits before the checks below, which then
+        // see it leased and re-arm it; a lease after this waits (skips it)
+        // until this change commits. Unlocked, a queued job could be leased
+        // and run on the state before this change while every check below
+        // saw it queued: nothing re-armed it, and the change never rendered.
+        sqlx::query("UPDATE jobs SET revision = revision WHERE kind = $1 AND idempotency_key = $2")
+            .bind(job.kind.clone())
+            .bind(job.idempotency_key.clone())
+            .execute(&mut **tx)
+            .await
+            .map_err(map_error)?;
+    }
     sqlx::query(
         "UPDATE jobs SET priority = $1, updated_at = $2, revision = revision + 1
          WHERE kind = $3 AND idempotency_key = $4 AND priority > $1",
