@@ -71,6 +71,30 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
+/// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
+/// run is done or superseded.
+struct FanoutHandler(Arc<AppState>);
+
+impl InternalHandler for FanoutHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(async move {
+            match job.payload["run_id"]
+                .as_str()
+                .and_then(|r| r.parse::<registry_types::id::RowId>().ok())
+            {
+                Some(run) => {
+                    self.0.lifecycle().fanout(run).await?;
+                }
+                None => tracing::warn!(job = %job.id, "rescan.fanout without a run"),
+            }
+            Ok(Outbox::new())
+        })
+    }
+}
+
 /// `policy.reevaluate` (AD-65): a repository after a policy change, or
 /// one file at its min_age timer. No scans.
 struct ReevaluateHandler(Arc<AppState>);
@@ -239,6 +263,8 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
     if sweeps {
         sweep_dead_scans(state).await;
         release_due_holds(state).await;
+        expire_exemptions(state).await;
+        report_false_quarantine_rate(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
         sweep_federation_jti(state).await;
@@ -283,6 +309,24 @@ async fn release_due_holds(state: &AppState) {
         Ok(n) if n > 0 => tracing::info!(moved = n, "released due min_age holds"),
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "the min_age release sweep failed"),
+    }
+}
+
+/// Ends the exemptions whose expiry passed even when their timer job went
+/// dead or fired early (AD-67).
+async fn expire_exemptions(state: &AppState) {
+    match state.lifecycle().expire_exemptions(None, 100).await {
+        Ok(n) if n > 0 => tracing::info!(ended = n, "ended expired exemptions"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "the exemption expiry sweep failed"),
+    }
+}
+
+/// `registry.quarantine.false_rate` over the last 30 days (AD-68).
+async fn report_false_quarantine_rate(state: &AppState) {
+    match state.lifecycle().quarantine_stats(30 * 86_400_000).await {
+        Ok(st) => state.lease.metrics.false_quarantine_rate(st.rate()),
+        Err(e) => tracing::warn!(error = %e, "computing the false-quarantine rate failed"),
     }
 }
 
@@ -381,6 +425,7 @@ fn start_workers(
     let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
     let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
     let reevaluate: Arc<dyn InternalHandler> = Arc::new(ReevaluateHandler(state.clone()));
+    let fanout: Arc<dyn InternalHandler> = Arc::new(FanoutHandler(state.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
@@ -388,6 +433,7 @@ fn start_workers(
         (kind::PROXY_SEED, "seed", seed),
         (kind::PROXY_SEED_PACKAGE, "seed-package", seed_package),
         (kind::POLICY_REEVALUATE, "reevaluate", reevaluate),
+        (kind::RESCAN_FANOUT, "fanout", fanout),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

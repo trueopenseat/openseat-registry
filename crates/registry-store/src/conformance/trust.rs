@@ -5,6 +5,7 @@
 use super::*;
 use crate::repo::StoreError;
 use registry_types::JobState;
+use registry_types::id::RowId;
 use std::collections::BTreeMap;
 
 pub async fn scanner_registrations_are_compare_and_set<S: Store>(s: &S) {
@@ -249,6 +250,7 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
         flags: Some(vec![flag("B"), flag("A")]),
         not_before: Some(Some(T0 + 5)),
         approval: None,
+        publish_basis: None,
     };
     let out = s.transition(&[w], Outbox::new(), T0 + 2).await.unwrap();
     assert_eq!(out[0].state, DecisionState::Published);
@@ -412,4 +414,169 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
             .unwrap()
             .contains(&digest(98))
     );
+}
+
+/// Story 3.3 (AD-62, AD-67, AD-69): announced scanner state by
+/// compare-and-set, rescan runs superseded by a newer epoch and paged by
+/// digest, exemptions ended once, and the basis a decision entered
+/// `published` on.
+pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "trusty").await;
+    let a = publish(s, &r, "a", "1.0", digest(31)).await;
+    assert_eq!(
+        a.publish_basis.as_deref(),
+        Some("verdicts"),
+        "the default basis"
+    );
+    let b = publish(s, &r, "b", "1.0", digest(32)).await;
+    let state = |epoch: &str| ScannerState {
+        name: "osv".into(),
+        version: "1".into(),
+        db_epoch: epoch.into(),
+        announced_at: T0,
+        announced_by_kind: "worker".into(),
+        announced_by_id: None,
+    };
+    let run = |epoch: &str| RescanRun {
+        id: RowId::new(),
+        created_at: T0,
+        adapter: "osv".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        cursor: None,
+        enqueued: 0,
+        state: "running".into(),
+        finished_at: None,
+    };
+    let announce = |st: ScannerState, expected: Option<(String, String)>, rr: RescanRun| {
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Scanner {
+            state: st,
+            expected,
+        });
+        ob.trust(TrustWrite::RescanRun(rr));
+        ob
+    };
+    let r1 = run("e1");
+    s.write_outbox(announce(state("e1"), None, r1.clone()), T0)
+        .await
+        .unwrap();
+    assert_eq!(s.scanner_state("osv").await.unwrap(), Some(state("e1")));
+    // A stale compare-and-set writes nothing.
+    assert_eq!(
+        s.write_outbox(announce(state("e2"), None, run("e2")), T0)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(s.rescan_runs(10).await.unwrap().len(), 1);
+    let r2 = run("e2");
+    s.write_outbox(
+        announce(state("e2"), Some(("1".into(), "e1".into())), r2.clone()),
+        T0 + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.scanner_states().await.unwrap(), vec![state("e2")]);
+    assert_eq!(
+        s.rescan_run(r1.id).await.unwrap().unwrap().state,
+        "superseded",
+        "a newer epoch supersedes the running run"
+    );
+    // Paging: both digests, then the one after the cursor; a verdict at
+    // the run's epoch leaves the page.
+    let media = vec!["application/vnd.openseat.stub.archive".to_owned()];
+    let all = s
+        .rescan_page("osv", "1", "e2", &media, None, 10)
+        .await
+        .unwrap();
+    let mut want = vec![a_digest(s, &a).await, a_digest(s, &b).await];
+    want.sort_by_key(ToString::to_string);
+    let mut got = all.clone();
+    got.sort_by_key(ToString::to_string);
+    assert_eq!(got, want);
+    let first = all[0].to_string();
+    let rest = s
+        .rescan_page("osv", "1", "e2", &media, Some(&first), 10)
+        .await
+        .unwrap();
+    assert_eq!(rest, vec![all[1]]);
+    assert!(
+        s.rescan_page("osv", "1", "e2", &[], None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::AdvanceRun {
+        id: r2.id,
+        cursor: Some(first.clone()),
+        enqueued: 1,
+        done: true,
+        at: T0 + 2,
+    });
+    s.write_outbox(ob.clone(), T0 + 2).await.unwrap();
+    let done = s.rescan_run(r2.id).await.unwrap().unwrap();
+    assert_eq!((done.state.as_str(), done.enqueued), ("done", 1));
+    assert_eq!(s.write_outbox(ob, T0 + 3).await, Err(StoreError::Conflict));
+
+    // Exemptions: granted, listed, due, ended once.
+    let e = Exemption {
+        id: RowId::new(),
+        created_at: T0,
+        repo_id: r.id,
+        digest: digest(31),
+        finding_id: "MAL-1".into(),
+        adapter: Some("osv".into()),
+        reason: "false positive".into(),
+        expires_at: T0 + 100,
+        approver_kind: "user".into(),
+        approver_id: Some("u1".into()),
+        state: "active".into(),
+        ended_at: None,
+        ended_by_kind: None,
+        ended_by_id: None,
+    };
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Exemption(e.clone()));
+    s.write_outbox(ob, T0).await.unwrap();
+    assert_eq!(s.exemption(e.id).await.unwrap(), Some(e.clone()));
+    assert_eq!(
+        s.exemptions(Some(r.id), Some(digest(31)), Some("active"))
+            .await
+            .unwrap(),
+        vec![e.clone()]
+    );
+    assert!(
+        s.exemptions(None, Some(digest(32)), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(s.due_exemptions(T0 + 99, 10).await.unwrap().is_empty());
+    assert_eq!(
+        s.due_exemptions(T0 + 100, 10).await.unwrap(),
+        vec![e.clone()]
+    );
+    assert!(e.active_at(T0 + 50) && !e.active_at(T0 + 100));
+    let end = TrustWrite::EndExemption {
+        id: e.id,
+        state: "expired".into(),
+        by_kind: "system".into(),
+        by_id: None,
+        at: T0 + 100,
+    };
+    let mut ob = Outbox::new();
+    ob.trust(end.clone());
+    s.write_outbox(ob.clone(), T0 + 100).await.unwrap();
+    let ended = s.exemption(e.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, "expired");
+    assert_eq!(ended.ended_at, Some(T0 + 100));
+    assert_eq!(
+        s.write_outbox(ob, T0 + 101).await,
+        Err(StoreError::Conflict)
+    );
+}
+
+async fn a_digest<S: Store>(s: &S, d: &Decision) -> Digest {
+    s.artifact(d.artifact_id).await.unwrap().unwrap().digest
 }

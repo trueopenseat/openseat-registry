@@ -1188,7 +1188,7 @@ async fn a_held_upload_under_review_is_approved_then_released() {
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
     let reviewer = Principal::user("u-reviewer", None);
     let reviewed = lc
-        .review(&reviewer, d.id, true, out[0].revision, None)
+        .review(&reviewer, d.id, true, out[0].revision, None, &[])
         .await
         .unwrap();
     assert_eq!(reviewed.state, DecisionState::AwaitingReview, "still held");

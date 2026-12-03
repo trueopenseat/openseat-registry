@@ -291,6 +291,26 @@ impl Default for JobsCfg {
     }
 }
 
+/// `[rescan]` (config-schema.json E03, AD-62): the installation-wide
+/// rescan throttle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RescanCfg {
+    /// Rescan jobs started per minute.
+    pub max_rate: u32,
+    /// Digests per `rescan.fanout` page.
+    pub page_size: u32,
+}
+
+impl Default for RescanCfg {
+    fn default() -> Self {
+        Self {
+            max_rate: 600,
+            page_size: 1000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SchedulerCfg {
@@ -494,8 +514,8 @@ pub struct Config {
     pub policy: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<toml::Table>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rescan: Option<toml::Table>,
+    /// `[rescan]` (E03 AD-62; story 3.3).
+    pub rescan: RescanCfg,
     /// `[download_log]` (E02 AD-53).
     pub download_log: DownloadLogCfg,
     /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).
@@ -945,6 +965,12 @@ impl Config {
         }
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
+        }
+        if self.rescan.max_rate == 0 {
+            return Err(invalid("rescan.max_rate", "at least 1"));
+        }
+        if self.rescan.page_size == 0 {
+            return Err(invalid("rescan.page_size", "at least 1"));
         }
         if self
             .extensions

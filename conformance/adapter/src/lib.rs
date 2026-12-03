@@ -19,11 +19,16 @@
 //!   is leased both;
 //! - `outage`: with the adapter stopped nothing is published, a scan that
 //!   dies quarantines (`lifecycle.scanner_unavailable`), and a restart
-//!   publishes nothing stale.
+//!   publishes nothing stale;
+//! - `heartbeat` (story 3.3): a scan longer than its lease (the harness
+//!   slows blob reads) heartbeats and keeps it: one attempt;
+//! - `blob_url` (story 3.3): an expired signed URL is a failed attempt,
+//!   the retry with a fresh one reads the bytes;
+//! - `epoch` (story 3.3): a new data epoch announced for the adapter fans
+//!   out rescans of what is published, at rescan priority, spaced by
+//!   `rescan.max_rate`, and the adapter answers them.
 //!
-//! `heartbeat`, `epoch` and `blob_url` are reported `skip` until story 3.3
-//! (epochs and rescans): scanner-adapter.yaml `pass_rule` lists them as
-//! deferred ([`DEFERRED`]), and a skip of any other scenario fails the
+//! A skip of any scenario outside [`DEFERRED`] (now empty) fails the
 //! report. The report goes to `<out>/<label>.json`.
 //!
 //! The kit never links the registry: it speaks `/api/v1` and the stub
@@ -79,6 +84,12 @@ pub trait Harness: Send {
     /// embedded adapter).
     fn start_adapter(&mut self, ep: Endpoint, worker_token: String) -> BoxFuture<'_, ()>;
     fn stop_adapter(&mut self) -> BoxFuture<'_, ()>;
+    /// Makes every signed blob read take `delay` longer (`None`: back to
+    /// normal): the slow-scan fixture of the `heartbeat` scenario.
+    fn slow_blob_reads(&mut self, delay: Option<Duration>) -> BoxFuture<'_, ()>;
+    /// Makes the next `n` scan leases carry an already expired blob URL
+    /// (the `blob_url` scenario).
+    fn expire_blob_urls(&mut self, n: u32) -> BoxFuture<'_, ()>;
 }
 
 /// The adapter under test.
@@ -121,6 +132,9 @@ fn fail(detail: impl Into<String>) -> Outcome {
     }
 }
 
+/// A scenario not run (only those in [`DEFERRED`] may be, in a passing
+/// report).
+#[cfg_attr(not(test), allow(dead_code))]
 fn skip(detail: impl Into<String>) -> Outcome {
     Outcome {
         result: "skip",
@@ -130,7 +144,7 @@ fn skip(detail: impl Into<String>) -> Outcome {
 
 /// The scenarios scanner-adapter.yaml `pass_rule` defers to story 3.3:
 /// the only ones a passing report may skip (review F21).
-pub const DEFERRED: &[&str] = &["heartbeat", "blob_url", "epoch"];
+pub const DEFERRED: &[&str] = &[];
 
 /// The report (scanner-adapter.yaml `conformance_kit.report`).
 #[derive(Clone, Debug, Serialize)]
@@ -589,17 +603,126 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     };
     scenarios.insert("outage", outage);
 
-    // Deferred to story 3.3 (scanner-adapter.yaml `pass_rule`, DEFERRED).
-    for (name, why) in [
-        (
-            "heartbeat",
-            "lease renewal is exercised by the outage and timeout scenarios only; a long-scan fixture comes with story 3.3",
+    // heartbeat: every blob read takes 2.5 s, over two lease lengths.
+    h.slow_blob_reads(Some(Duration::from_millis(2500))).await;
+    let (slow_id, slow_digest) = c
+        .upload(
+            "kit-pub",
+            "kit-slow",
+            "1.0",
+            fixtures::stub_archive("kit-slow", "1.0", "clean"),
+        )
+        .await;
+    let slow = c.wait_state(&slow_id, "published", WAIT).await;
+    h.slow_blob_reads(None).await;
+    let job = wait_job(&c, &slow_digest, &subject.name, "done").await;
+    let heartbeat = match slow {
+        Ok(_) if job["state"] == "done" && job["attempts"] == 1 => pass(
+            "a scan longer than two leases heartbeated, kept its lease and completed on its first attempt",
         ),
-        ("epoch", "epoch announcements and rescans are story 3.3"),
-        ("blob_url", "expired-URL handling is story 3.3"),
-    ] {
-        scenarios.insert(name, skip(why));
-    }
+        Ok(_) => fail(format!(
+            "the slow scan ended {} after {} attempts",
+            job["state"], job["attempts"]
+        )),
+        Err(d) => fail(format!("the slow scan left the file {}", d["state"])),
+    };
+    scenarios.insert("heartbeat", heartbeat);
+
+    // blob_url: the first lease carries an expired URL.
+    h.expire_blob_urls(1).await;
+    let (url_id, url_digest) = c
+        .upload(
+            "kit-pub",
+            "kit-url",
+            "1.0",
+            fixtures::stub_archive("kit-url", "1.0", "clean"),
+        )
+        .await;
+    let read = c.wait_state(&url_id, "published", WAIT).await;
+    let job = wait_job(&c, &url_digest, &subject.name, "done").await;
+    let blob_url = match read {
+        Ok(d)
+            if job["attempts"].as_i64().is_some_and(|a| a >= 2)
+                && verdicts_by(&d, &subject.name).len() == 1 =>
+        {
+            pass(format!(
+                "the expired URL was a failed attempt; attempt {} read the bytes by a fresh one",
+                job["attempts"]
+            ))
+        }
+        Ok(d) => fail(format!(
+            "published after {} attempts with {} verdicts: the expired URL was not refused",
+            job["attempts"],
+            verdicts_by(&d, &subject.name).len()
+        )),
+        Err(d) => fail(format!("the file ended {} ({})", d["state"], d["reason"])),
+    };
+    scenarios.insert("blob_url", blob_url);
+
+    // epoch: a new epoch announced for the adapter rescans what is
+    // published.
+    let epoch = "kit-epoch-1";
+    let announced = c
+        .put(
+            &format!("/api/v1/scanners/{}/state", subject.name),
+            json!({ "version": if version.is_empty() { "1" } else { &version }, "db_epoch": epoch }),
+        )
+        .await;
+    let end = tokio::time::Instant::now() + WAIT;
+    let rescans = loop {
+        let jobs: Vec<Value> = c
+            .scan_jobs()
+            .await
+            .into_iter()
+            .filter(|j| {
+                j["payload"]["adapter"] == subject.name.as_str()
+                    && j["payload"]["cause"] == "rescan"
+                    && j["payload"]["db_epoch"] == epoch
+            })
+            .collect();
+        let settled = !jobs.is_empty() && jobs.iter().all(|j| j["state"] == "done");
+        if settled || tokio::time::Instant::now() >= end {
+            break jobs;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let mut starts: Vec<String> = rescans
+        .iter()
+        .filter_map(|j| j["not_before"].as_str().map(str::to_owned))
+        .collect();
+    starts.sort();
+    // Each one `1 / rescan.max_rate` after the one before (the first ones
+    // may start at once when the fan-out ran late).
+    let spaced = starts.len() < 2 || starts.first() != starts.last();
+    let of_clean = rescans
+        .iter()
+        .any(|j| j["payload"]["digest"] == clean_digest.as_str());
+    let epoch_result = if announced.status.is_success()
+        && announced.body["changed"] == true
+        && of_clean
+        && spaced
+        && rescans
+            .iter()
+            .all(|j| j["priority"] == 80 && j["state"] == "done")
+    {
+        pass(format!(
+            "{} rescans at priority 80, spaced by rescan.max_rate, all answered",
+            rescans.len()
+        ))
+    } else {
+        fail(format!(
+            "announce {} {}; {} rescans ({}), clean file among them {of_clean}, spaced {spaced}",
+            announced.status,
+            announced.body,
+            rescans.len(),
+            rescans
+                .iter()
+                .map(|j| format!("{}:{}:{}", j["priority"], j["state"], j["not_before"]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    scenarios.insert("epoch", epoch_result);
     h.stop_adapter().await;
     h.stop().await;
 
@@ -660,11 +783,13 @@ mod tests {
     /// deferred scenarios; any other skip, or a failure, fails it.
     #[test]
     fn only_deferred_scenarios_may_be_skipped() {
-        let deferred: Vec<_> = DEFERRED.iter().map(|n| (*n, skip("3.3"))).collect();
         let mut all = vec![("envelope", pass("")), ("egress", pass(""))];
-        all.extend(deferred.iter().cloned());
         assert!(report(&all).passed());
-        assert_eq!(DEFERRED, ["heartbeat", "blob_url", "epoch"]);
+        // Story 3.3 added the last deferred scenarios' hooks.
+        assert!(DEFERRED.is_empty());
+        all.push(("heartbeat", skip("no hook")));
+        assert!(!report(&all).passed(), "no scenario may be skipped now");
+        all.pop();
 
         let mut skipped = all.clone();
         skipped[1] = ("egress", skip("by class"));

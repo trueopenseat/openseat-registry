@@ -306,7 +306,11 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
                     let who = r.pick(&people).clone();
                     let approve = r.below(4) != 0;
                     log.push(format!("review {approve} by {:?} in {}", who.id, cur.state));
-                    match w.lc.review(&who, id, approve, cur.revision, None).await {
+                    match w
+                        .lc
+                        .review(&who, id, approve, cur.revision, None, &[])
+                        .await
+                    {
                         Ok(_) => assert_eq!(cur.state, DecisionState::AwaitingReview),
                         Err(e) => assert!(
                             [
@@ -586,12 +590,12 @@ async fn a_verdict_during_review_invalidates_an_approval_read_before_it() {
     );
     let u1 = Principal::user("u1", None);
     let e =
-        w.lc.review(&u1, d.id, true, read.revision, None)
+        w.lc.review(&u1, d.id, true, read.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::ConflictRevision);
     let e =
-        w.lc.review(&u1, d.id, true, after.revision, None)
+        w.lc.review(&u1, d.id, true, after.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::PolicyApprovalBlocked);
@@ -626,13 +630,13 @@ async fn approvals_are_by_other_people_once_each() {
     assert_eq!(cur.state, DecisionState::AwaitingReview);
     // R6: the uploader cannot approve its own upload.
     let e =
-        w.lc.review(&u1, d.id, true, cur.revision, None)
+        w.lc.review(&u1, d.id, true, cur.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::AuthForbidden);
     // G8: a worker (no person) cannot approve.
     let e =
-        w.lc.review(&Principal::worker("a"), d.id, true, cur.revision, None)
+        w.lc.review(&Principal::worker("a"), d.id, true, cur.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::AuthForbidden);
@@ -647,12 +651,13 @@ async fn approvals_are_by_other_people_once_each() {
             true,
             cur.revision,
             None,
+            &[],
         )
         .await
         .unwrap();
     assert_eq!(after_admin.state, DecisionState::AwaitingReview);
     let after_u2 =
-        w.lc.review(&u2, d.id, true, after_admin.revision, None)
+        w.lc.review(&u2, d.id, true, after_admin.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(
@@ -662,7 +667,7 @@ async fn approvals_are_by_other_people_once_each() {
     );
     // R24: a repeat approval writes nothing.
     let again =
-        w.lc.review(&u2, d.id, true, after_u2.revision, None)
+        w.lc.review(&u2, d.id, true, after_u2.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(again.revision, after_u2.revision);
@@ -681,7 +686,7 @@ async fn approvals_are_by_other_people_once_each() {
     )
     .await;
     let e =
-        w.lc.review(&u3, d.id, true, again.revision, None)
+        w.lc.review(&u3, d.id, true, again.revision, None, &[])
             .await
             .unwrap_err();
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
@@ -693,7 +698,7 @@ async fn approvals_are_by_other_people_once_each() {
     w.clock.set(w.clock.now() + 4 * HOUR);
     let seq = w.lc.store().last_seq().await.unwrap();
     let mid =
-        w.lc.review(&u2, d.id, true, again.revision, None)
+        w.lc.review(&u2, d.id, true, again.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(
@@ -702,7 +707,7 @@ async fn approvals_are_by_other_people_once_each() {
         "u2's earlier approval is stale"
     );
     let done =
-        w.lc.review(&u3, d.id, true, mid.revision, None)
+        w.lc.review(&u3, d.id, true, mid.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(done.state, DecisionState::Published);
@@ -952,7 +957,7 @@ async fn approvals_count_only_on_their_basis() {
         .unwrap();
     let r = state_of(&w, d.id).await;
     let r =
-        w.lc.review(&u1, d.id, true, r.revision, None)
+        w.lc.review(&u1, d.id, true, r.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(r.state, DecisionState::AwaitingReview);
@@ -962,7 +967,7 @@ async fn approvals_count_only_on_their_basis() {
         .unwrap();
     let r = state_of(&w, d.id).await;
     let r =
-        w.lc.review(&u2, d.id, true, r.revision, None)
+        w.lc.review(&u2, d.id, true, r.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(
@@ -971,7 +976,7 @@ async fn approvals_count_only_on_their_basis() {
         "u1 approved other verdicts"
     );
     let r =
-        w.lc.review(&u1, d.id, true, r.revision, None)
+        w.lc.review(&u1, d.id, true, r.revision, None, &[])
             .await
             .unwrap();
     assert_eq!(r.state, DecisionState::Published);

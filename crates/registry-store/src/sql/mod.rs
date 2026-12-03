@@ -22,6 +22,7 @@ mod policies;
 mod rows;
 mod scanners;
 mod seeds;
+mod trust;
 mod upstream;
 mod views;
 
@@ -71,6 +72,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         11,
         include_str!("../../migrations/sqlite/0011_federation.sql"),
     ),
+    (
+        12,
+        include_str!("../../migrations/sqlite/0012_feed_quarantine.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -103,6 +108,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         11,
         include_str!("../../migrations/postgres/0011_federation.sql"),
+    ),
+    (
+        12,
+        include_str!("../../migrations/postgres/0012_feed_quarantine.sql"),
     ),
 ];
 
@@ -562,6 +571,7 @@ pub(crate) async fn write_outbox(
     outbox: &Outbox,
     now: Millis,
 ) -> StoreResult<Vec<i64>> {
+    trust::apply(tx, &outbox.trust).await?;
     let mut seqs = Vec::with_capacity(outbox.events.len());
     if !outbox.events.is_empty() {
         let n = i64::try_from(outbox.events.len()).unwrap_or(i64::MAX);

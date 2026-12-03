@@ -250,6 +250,7 @@ impl SqlStore {
             let outbox = Outbox {
                 events: vec![dead_event(job, error)],
                 jobs: vec![],
+                trust: vec![],
             };
             write_outbox(self, tx, &outbox, now).await?;
         }

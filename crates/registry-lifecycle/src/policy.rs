@@ -14,7 +14,7 @@
 //! birth time are passed in), so a decision is reproducible from
 //! (revision, verdicts, facts).
 
-use registry_store::Verdict;
+use registry_store::{Exemption, Verdict};
 use registry_types::{Error, Millis, RegistryCode};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -373,6 +373,16 @@ pub struct PolicyInput<'a> {
     /// When the file came to be (upstream publication or staging).
     pub born: Millis,
     pub now: Millis,
+    /// The exemptions of this repository and digest active at `now`
+    /// (AD-64 step 2, AD-67).
+    pub exemptions: &'a [Exemption],
+}
+
+/// Whether `e` exempts `f`: its finding id or one of its aliases, and the
+/// adapter when the exemption names one (AD-67).
+pub fn exempts(e: &Exemption, f: &FindingRef) -> bool {
+    e.adapter.as_ref().is_none_or(|a| *a == f.adapter)
+        && (e.finding_id == f.id || f.aliases.contains(&e.finding_id))
 }
 
 /// `*` (any run) and `?` (one character) over a lowercase name.
@@ -592,6 +602,12 @@ impl PolicySet {
             == Some(true)
     }
 
+    /// `exemptions.max_ttl` as written and in milliseconds (AD-67).
+    pub fn exemption_max_ttl(&self) -> (String, i64) {
+        let t = self.text("exemptions.max_ttl");
+        (t.to_owned(), duration_ms(t).unwrap_or(0))
+    }
+
     /// `min_age` in milliseconds.
     pub fn min_age_ms(&self) -> i64 {
         duration_ms(self.text("min_age")).unwrap_or(0)
@@ -605,9 +621,10 @@ impl PolicySet {
         }
     }
 
-    /// Decides one decision in the fixed order of AD-64; `published`
-    /// selects the rules for a decision that is (or was) published.
-    pub fn decide(&self, i: &PolicyInput<'_>, published: bool) -> Outcome {
+    /// Every finding of the latest completed verdict of each required
+    /// adapter (AD-64 step 1), exemptions not applied; `None` while a
+    /// required verdict is missing.
+    fn findings_of(i: &PolicyInput<'_>) -> Option<Vec<FindingRef>> {
         // 1. Every required adapter needs a completed verdict; its latest
         // one counts (the only ones that gate: advisory never does, R1).
         let mut latest = Vec::with_capacity(i.required.len());
@@ -617,10 +634,7 @@ impl PolicySet {
                 .iter()
                 .filter(|v| &v.adapter == adapter && v.status == "completed")
                 .max_by_key(|v| (v.created_at, v.id));
-            match v {
-                Some(v) => latest.push(v),
-                None => return Outcome::Pending,
-            }
+            latest.push(v?);
         }
         let mut findings = Vec::new();
         let mut malicious_adapters = Vec::new();
@@ -660,14 +674,54 @@ impl PolicySet {
                 });
             }
         }
+        // A malicious verdict that describes no malware finding still is
+        // one, under an id an exemption can name (AD-67).
+        for a in &malicious_adapters {
+            if !findings
+                .iter()
+                .any(|f| &f.adapter == a && f.kind == "malware")
+            {
+                findings.push(FindingRef {
+                    adapter: a.clone(),
+                    id: format!("{a}:malicious"),
+                    aliases: Vec::new(),
+                    kind: "malware".to_owned(),
+                    severity: "critical".to_owned(),
+                });
+            }
+        }
         findings.sort();
-        // 2. Exemptions: story 3.3.
-        // 3. Malicious.
+        Some(findings)
+    }
+
+    /// The findings an active exemption covers (AD-67: such a decision is
+    /// published on the basis of an exemption).
+    pub fn exempted(i: &PolicyInput<'_>) -> Vec<FindingRef> {
+        Self::findings_of(i)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| i.exemptions.iter().any(|e| exempts(e, f)))
+            .collect()
+    }
+
+    /// Decides one decision in the fixed order of AD-64; `published`
+    /// selects the rules for a decision that is (or was) published.
+    pub fn decide(&self, i: &PolicyInput<'_>, published: bool) -> Outcome {
+        // 1. Every required adapter needs a completed verdict; its latest
+        // one counts (the only ones that gate: advisory never does, R1).
+        let Some(mut findings) = Self::findings_of(i) else {
+            return Outcome::Pending;
+        };
+        // 2. Findings an active exemption covers are dropped (AD-64).
+        findings.retain(|f| !i.exemptions.iter().any(|e| exempts(e, f)));
+        // 3. Malicious: a malware finding no exemption covers. A malicious
+        // verdict whose every malware finding is exempted no longer is.
         let malware: Vec<FindingRef> = findings
             .iter()
             .filter(|f| f.kind == "malware")
             .cloned()
             .collect();
+        let mut malicious_adapters: Vec<String> = Vec::new();
         for f in &malware {
             if !malicious_adapters.contains(&f.adapter) {
                 malicious_adapters.push(f.adapter.clone());
@@ -857,6 +911,7 @@ mod tests {
             glob: &same,
             born: 0,
             now: 10 * 86_400_000,
+            exemptions: &[],
         }
     }
 
@@ -997,6 +1052,87 @@ mod tests {
         assert!(glob_match("a?me*", "acmex"));
         assert!(glob_match("*", ""));
         assert!(!glob_match("beta*", "acmeutils"));
+    }
+
+    fn exemption(finding: &str, adapter: Option<&str>) -> Exemption {
+        Exemption {
+            id: registry_types::id::RowId::new(),
+            created_at: 0,
+            repo_id: registry_types::id::RepoId::new(),
+            digest: Digest::from_bytes([1; 32]),
+            finding_id: finding.into(),
+            adapter: adapter.map(str::to_owned),
+            reason: "false positive".into(),
+            expires_at: i64::MAX,
+            approver_kind: "user".into(),
+            approver_id: Some("u".into()),
+            state: "active".into(),
+            ended_at: None,
+            ended_by_kind: None,
+            ended_by_id: None,
+        }
+    }
+
+    /// AD-64 step 2 (story 3.3 crit 4): an exempted finding no longer
+    /// counts, by id or alias and for the adapter it names; a malicious
+    /// verdict is exempted through its malware findings, or its
+    /// `<adapter>:malicious` id when it lists none.
+    #[test]
+    fn exemptions_drop_the_findings_they_name() {
+        let req = vec!["osv".to_owned()];
+        let base = set("api = 1\n[vulnerabilities]\ndeny_at = \"critical\"\n");
+        let mal = [verdict(
+            "osv",
+            "malicious",
+            json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]),
+            1,
+        )];
+        let with = |ex: &'static [Exemption]| PolicyInput {
+            exemptions: ex,
+            ..input(&req, &mal, "p")
+        };
+        let by_id: &'static [Exemption] = Box::leak(Box::new([exemption("MAL-1", None)]));
+        assert!(matches!(
+            base.decide(&with(by_id), true),
+            Outcome::Allow { .. }
+        ));
+        let other: &'static [Exemption] =
+            Box::leak(Box::new([exemption("MAL-1", Some("guarddog"))]));
+        assert!(matches!(
+            base.decide(&with(other), true),
+            Outcome::Quarantine { .. }
+        ));
+        // Alias, on a vuln that denies a new decision.
+        let crit = [verdict(
+            "osv",
+            "findings",
+            json!([vuln("1", "critical")]),
+            1,
+        )];
+        let alias: &'static [Exemption] = Box::leak(Box::new([exemption("CVE-1", Some("osv"))]));
+        let i = PolicyInput {
+            exemptions: alias,
+            ..input(&req, &crit, "p")
+        };
+        assert!(matches!(base.decide(&i, false), Outcome::Allow { .. }));
+        assert!(matches!(
+            base.decide(&input(&req, &crit, "p"), false),
+            Outcome::Deny { .. }
+        ));
+        // A malicious verdict that lists nothing.
+        let bare = [verdict("osv", "malicious", json!([]), 1)];
+        let q = base.decide(&input(&req, &bare, "p"), true);
+        assert!(
+            matches!(&q, Outcome::Quarantine { findings, .. } if findings[0].id == "osv:malicious"),
+            "{q:?}"
+        );
+        let synthetic: &'static [Exemption] =
+            Box::leak(Box::new([exemption("osv:malicious", None)]));
+        let i = PolicyInput {
+            exemptions: synthetic,
+            ..input(&req, &bare, "p")
+        };
+        assert!(matches!(base.decide(&i, true), Outcome::Allow { .. }));
     }
 
     #[test]

@@ -87,6 +87,16 @@ impl Client {
         .await
     }
 
+    pub async fn put(&self, path: &str, body: Value) -> Answer {
+        self.send(
+            self.http
+                .put(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .json(&body),
+        )
+        .await
+    }
+
     pub async fn patch(&self, path: &str, body: Value) -> Answer {
         self.send(
             self.http

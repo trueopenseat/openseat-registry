@@ -81,6 +81,13 @@ pub struct Decision {
     /// E03 (AD-64, OQ-39): a `scanning` decision younger than its
     /// policy's `min_age` is released at this time.
     pub not_before: Option<Millis>,
+    /// E03 (AD-69): how it entered `published` last: `verdicts`,
+    /// `exemption`, `unscanned` or `derived`; `None` before E03 or never
+    /// published.
+    pub publish_basis: Option<String>,
+    /// E03 (OQ-21): the source decision of a derived artifact (E06 writes
+    /// it; the gate audit reads it).
+    pub derived_from: Option<DecisionId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,6 +344,9 @@ pub struct BootstrapAdmin {
 pub struct Outbox {
     pub events: Vec<NewEvent>,
     pub jobs: Vec<NewJob>,
+    /// E03 story 3.3: exemption, scanner-state and rescan-run rows written
+    /// in the same transaction (AD-62, AD-67), applied before the events.
+    pub trust: Vec<TrustWrite>,
 }
 
 impl Outbox {
@@ -354,6 +364,104 @@ impl Outbox {
     pub fn job(&mut self, j: NewJob) {
         self.jobs.push(j);
     }
+
+    /// Adds an exemption, scanner-state or rescan-run write.
+    pub fn trust(&mut self, w: TrustWrite) {
+        self.trust.push(w);
+    }
+}
+
+/// An adapter's announced version and data epoch (scanner-adapter.yaml
+/// `epochs`; AD-62).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannerState {
+    pub name: String,
+    pub version: String,
+    pub db_epoch: String,
+    pub announced_at: Millis,
+    pub announced_by_kind: String,
+    pub announced_by_id: Option<String>,
+}
+
+/// One fan-out of rescans for an adapter's (version, epoch) (AD-62).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RescanRun {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub adapter: String,
+    pub adapter_version: String,
+    pub db_epoch: String,
+    /// The last digest a page enqueued (`None` before the first page).
+    pub cursor: Option<String>,
+    pub enqueued: i64,
+    /// `running`, `done` or `superseded`.
+    pub state: String,
+    pub finished_at: Option<Millis>,
+}
+
+/// An exemption of one finding of one digest in one repository (AD-67).
+/// Never deleted (INV-9): revoked and expired ones stay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exemption {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub repo_id: RepoId,
+    pub digest: Digest,
+    /// A finding id or one of its aliases.
+    pub finding_id: String,
+    /// Only that adapter's finding, when set.
+    pub adapter: Option<String>,
+    pub reason: String,
+    pub expires_at: Millis,
+    pub approver_kind: String,
+    pub approver_id: Option<String>,
+    /// `active`, `expired` or `revoked`.
+    pub state: String,
+    pub ended_at: Option<Millis>,
+    pub ended_by_kind: Option<String>,
+    pub ended_by_id: Option<String>,
+}
+
+impl Exemption {
+    /// Whether it exempted its finding at `at` (granted before, not yet
+    /// ended or expired).
+    pub fn active_at(&self, at: Millis) -> bool {
+        self.created_at <= at && at < self.expires_at && self.ended_at.is_none_or(|e| at < e)
+    }
+}
+
+/// A trust-table write carried by an [`Outbox`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrustWrite {
+    /// Inserts an exemption.
+    Exemption(Exemption),
+    /// Ends an active exemption (`expired` or `revoked`); one already
+    /// ended fails the transaction with `Conflict`.
+    EndExemption {
+        id: RowId,
+        state: String,
+        by_kind: String,
+        by_id: Option<String>,
+        at: Millis,
+    },
+    /// Sets an adapter's state, compare-and-set on the `(version, epoch)`
+    /// read before (`None`: no row).
+    Scanner {
+        state: ScannerState,
+        expected: Option<(String, String)>,
+    },
+    /// Inserts a rescan run; the adapter's other `running` runs become
+    /// `superseded`.
+    RescanRun(RescanRun),
+    /// Records a page of a `running` run (else `Conflict`): the new cursor,
+    /// the jobs it enqueued, and whether it was the last.
+    AdvanceRun {
+        id: RowId,
+        cursor: Option<String>,
+        enqueued: i64,
+        done: bool,
+        at: Millis,
+    },
 }
 
 /// The result of staging an artifact into a repository (AD-28).
@@ -432,6 +540,9 @@ pub struct DecisionExtra {
     /// An approval row to insert (AD-66); a repeat by the same person and
     /// action is not inserted again.
     pub approval: Option<Approval>,
+    /// E03 (AD-69): the basis of an entry into `published` (from any state
+    /// but `yanked`); `None` there means `verdicts`. Ignored otherwise.
+    pub publish_basis: Option<String>,
 }
 
 /// A finding behind the `flagged` annotation (AD-68).

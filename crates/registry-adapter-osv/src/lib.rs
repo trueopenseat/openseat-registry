@@ -561,8 +561,23 @@ impl OsvAdapter {
             });
         }
         let mut paused = false;
+        // The epoch last announced (scanner-adapter.yaml `epochs`): at
+        // start and whenever the data changes, the registry is told, and
+        // it fans out rescans of what it published (AD-62).
+        let mut announced: Option<String> = None;
         while !*stop.borrow() {
             let st = self.status();
+            if st.state == DataState::Ready && announced.as_deref() != Some(st.epoch.as_str()) {
+                match self.client.announce(&self.name, VERSION, &st.epoch).await {
+                    Ok(a) => {
+                        tracing::info!(adapter = %self.name, epoch = %st.epoch, changed = a.changed, "OSV data epoch announced");
+                        announced = Some(st.epoch.clone());
+                    }
+                    Err(e) => {
+                        tracing::warn!(adapter = %self.name, error = %e, "could not announce the data epoch; trying again");
+                    }
+                }
+            }
             if let Some(o) = &self.observer {
                 o(&self.name, &st);
             }
@@ -779,6 +794,23 @@ mod tests {
                 Ok(tempfile::tempfile().unwrap())
             })
         }
+
+        fn announce(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::Announced>,
+        > {
+            Box::pin(async {
+                Ok(registry_worker_kit::Announced {
+                    changed: false,
+                    rescan_run: None,
+                })
+            })
+        }
     }
 
     fn slow_job() -> LeasedJob {
@@ -847,6 +879,23 @@ mod tests {
             _: BlobLimits,
         ) -> registry_worker_kit::BoxFuture<'_, registry_types::Result<std::fs::File>> {
             unreachable!("no job is leased")
+        }
+
+        fn announce(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::Announced>,
+        > {
+            Box::pin(async {
+                Ok(registry_worker_kit::Announced {
+                    changed: false,
+                    rescan_run: None,
+                })
+            })
         }
     }
 

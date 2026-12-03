@@ -16,6 +16,7 @@ pub async fn signed(
     headers: HeaderMap,
 ) -> Response {
     let range = super::eco::range(&headers);
+    state.lease.test_blob_delay().await;
     match state.repos.open_signed(&hex, query.as_deref(), range).await {
         Ok(b) => {
             let partial = b.range.start > 0 || b.range.end < b.total;

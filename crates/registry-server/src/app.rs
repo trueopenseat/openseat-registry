@@ -126,6 +126,10 @@ pub struct AppState {
     pub downloads: registry_auth::download_log::DownloadLog,
     /// `download_log.trust_forwarded`, parsed.
     pub trusted_proxies: Vec<crate::config::Cidr>,
+    /// The embedded OSV adapters running in this process (an operator's
+    /// or a test's handle to refresh their data now).
+    #[cfg(feature = "embedded-osv")]
+    pub embedded_osv: std::sync::Mutex<Vec<registry_adapter_osv::OsvAdapter>>,
 }
 
 impl AppState {
@@ -258,6 +262,7 @@ pub fn scanner_regs(config: &Config) -> Vec<ScannerReg> {
             },
             egress_hosts: s.egress_hosts.clone(),
             pool: s.pool.clone(),
+            rescan: s.rescan,
         })
         .collect()
 }
@@ -700,7 +705,13 @@ pub async fn start_with_clock(
     // Policy globs are normalised as each repository type normalises
     // package names (story 3.2 review F10).
     let names = types.clone();
+    let released = metrics.clone();
     let lifecycle = Lifecycle::new(store.clone(), blobs.clone(), scanners, clock.clone())
+        .rescan_cfg(registry_lifecycle::RescanCfg {
+            max_rate: i64::from(config.rescan.max_rate),
+            page_size: i64::from(config.rescan.page_size),
+        })
+        .on_released_clean(Arc::new(move |n| released.released_clean(n)))
         .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()))
         .on_change(Arc::new(move || woken.notify_waiters()))
         .name_normaliser(Arc::new(move |ty, n| {
@@ -771,6 +782,11 @@ pub async fn start_with_clock(
         url_margin: config.blob_urls.margin.0,
         blobs: blobs.clone(),
         metrics: Metrics::global(),
+        leased_at: std::sync::Mutex::default(),
+        #[cfg(feature = "test-fixtures")]
+        test_blob_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "test-fixtures")]
+        test_expired_urls: std::sync::atomic::AtomicU64::new(0),
     });
     let instance = instance_name(&config);
     let (stop, stop_rx) = watch::channel(false);
@@ -825,6 +841,8 @@ pub async fn start_with_clock(
         token_file: token_file.clone(),
         lease,
         extensions,
+        #[cfg(feature = "embedded-osv")]
+        embedded_osv: std::sync::Mutex::default(),
     });
 
     // Without the serve role the listener answers the health probes only.
@@ -906,6 +924,9 @@ pub async fn start_with_clock(
             let adapter = adapter.with_observer(Arc::new(move |name, st| {
                 metrics.scan_data(name, st.age, st.state.as_str());
             }));
+            if let Ok(mut held) = state.embedded_osv.lock() {
+                held.push(adapter.clone());
+            }
             tasks.push(tokio::spawn(adapter.run(stop_rx.clone())));
         }
     }

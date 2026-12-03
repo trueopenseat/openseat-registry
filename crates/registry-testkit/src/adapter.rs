@@ -161,10 +161,26 @@ impl StubAdapter {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
+                    // A slow read keeps its lease too (the kit's
+                    // `heartbeat` scenario slows blob reads).
                     let read = self
                         .client
-                        .read_blob(url, registry_worker_kit::BlobLimits::for_job(&job))
-                        .await;
+                        .read_blob(url, registry_worker_kit::BlobLimits::for_job(&job));
+                    tokio::pin!(read);
+                    let ttl = u64::try_from(job.lease_ttl_ms).unwrap_or(60_000).max(3);
+                    let every = Duration::from_millis(ttl / 3);
+                    let mut beat =
+                        tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                    let read = loop {
+                        tokio::select! {
+                            r = &mut read => break r,
+                            _ = beat.tick() => {
+                                if let Err(e) = self.client.heartbeat(&job.id, job.fencing).await {
+                                    tracing::warn!(job = %job.id, error = %e, "stub adapter heartbeat failed");
+                                }
+                            }
+                        }
+                    };
                     let ok = match read.as_ref().map(|f| {
                         let mut bytes = Vec::new();
                         std::io::Read::read_to_end(&mut &*f, &mut bytes).map(|_| bytes)
@@ -311,6 +327,23 @@ mod tests {
             _limits: registry_worker_kit::BlobLimits,
         ) -> BoxFuture<'_, Result<std::fs::File>> {
             Box::pin(async { Ok(tempfile::tempfile().unwrap()) })
+        }
+
+        fn announce(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::Announced>,
+        > {
+            Box::pin(async {
+                Ok(registry_worker_kit::Announced {
+                    changed: false,
+                    rescan_run: None,
+                })
+            })
         }
     }
 

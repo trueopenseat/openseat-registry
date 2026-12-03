@@ -1244,6 +1244,7 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
         reg.wait_state(&decision, "published").await;
         let pubd = upload(&reg, "acme", "pub", "demo", "1.0", Auth::Bearer(&reg.token)).await;
         let pub_decision = pubd.json()["decision_id"].as_str().unwrap().to_owned();
+        let pub_digest = pubd.json()["digest"].as_str().unwrap().to_owned();
         reg.wait_state(&pub_decision, "published").await;
         wait_ok(&reg, "/acme/pub/simple/demo/").await;
         let job = reg.jobs("scan").await[0]["id"].as_str().unwrap().to_owned();
@@ -1563,6 +1564,68 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
                 Private,
                 json!(null),
             ),
+            // E03 story 3.3.
+            (M::GET, "/api/v1/scanners".into(), Rights, json!(null)),
+            (
+                M::PUT,
+                "/api/v1/scanners/stub/state".into(),
+                Rights,
+                json!({ "version": "1", "db_epoch": "sweep" }),
+            ),
+            (
+                M::POST,
+                format!("/api/v1/decisions/{pub_decision}/rescan"),
+                Rights,
+                json!({}),
+            ),
+            (
+                M::GET,
+                "/api/v1/orgs/acme/repos/internal/exemptions".into(),
+                Private,
+                json!(null),
+            ),
+            (
+                M::POST,
+                "/api/v1/orgs/acme/repos/internal/exemptions".into(),
+                Private,
+                json!({ "digest": pub_digest, "finding": "X", "reason": "sweep", "expires_in": "1d" }),
+            ),
+            (
+                M::DELETE,
+                format!("/api/v1/orgs/acme/repos/internal/exemptions/{seed}"),
+                Private,
+                json!(null),
+            ),
+            (
+                M::GET,
+                "/api/v1/orgs/acme/repos/pub/exemptions".into(),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                format!("/api/v1/digests/{pub_digest}"),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                format!("/api/v1/digests/{pub_digest}/evidence"),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                "/api/v1/gate-audit?from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z".into(),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::GET,
+                "/api/v1/stats/quarantine".into(),
+                Rights,
+                json!(null),
+            ),
         ];
         let mut table = Vec::new();
         for (method, path, want, body) in &routes {
@@ -1600,7 +1663,10 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
                         [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&none),
                         "{method} {path}: no grant {none}"
                     );
-                    let worker_route = path.starts_with("/api/v1/jobs/") && *method == M::POST;
+                    // A worker leases its pool's jobs and announces its
+                    // adapter's epoch (AD-56, AD-62).
+                    let worker_route = (path.starts_with("/api/v1/jobs/") && *method == M::POST)
+                        || (path.starts_with("/api/v1/scanners/") && *method == M::PUT);
                     if eco {
                         assert_eq!(work, StatusCode::UNAUTHORIZED, "{method} {path}: worker");
                     } else if !worker_route {

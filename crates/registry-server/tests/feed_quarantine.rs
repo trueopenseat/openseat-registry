@@ -1,0 +1,1152 @@
+//! Story 3.3 (E03 R7, R8, R9, R12, R13; UJ-4 with the stub type): a
+//! malicious-feed update quarantines a published digest on every hosted,
+//! virtual and dated path; admins are notified and export who downloaded
+//! it; exemptions release a false positive and expire; a clean rescan
+//! clears and counts as a false quarantine; admin quarantine and clear;
+//! the gate audit proves every served download was backed. On SQLite and
+//! on Postgres (`REGISTRY_TEST_POSTGRES_URL`), where criterion 1 runs on
+//! three serving replicas. The OSV adapter runs embedded over a feed this
+//! test serves; nothing reaches osv.dev or GitHub.
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use common::upstream::StubUpstream;
+use common::{Backend, Reg, Resp, backends, config_text_timed, start_text_clocked};
+use registry_lifecycle::NewVerdict;
+use registry_testkit::stub_archive;
+use registry_types::time::{Clock, OffsetClock, parse_utc_date};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const STUB: &str = "application/vnd.openseat.stub.archive";
+const DAY: &str = "2030-03-10";
+const HOUR: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+
+/// Short job and scheduler timings.
+const FAST: &str = r#"
+[jobs]
+poll_interval = "50ms"
+backoff_base = "50ms"
+backoff_max = "200ms"
+lease_ttl = "2s"
+[scheduler]
+renew_every = "200ms"
+tick = "300ms"
+"#;
+
+fn midnight() -> i64 {
+    parse_utc_date(DAY).unwrap()
+}
+
+/// One OSV entry listing `name` of the stub type's ecosystem as malicious.
+fn mal_entry(id: &str, name: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "id": id,
+        "summary": format!("Malicious code in {name}"),
+        "affected": [{ "package": { "ecosystem": "OpenSeat-Stub", "name": name },
+            "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }] }]
+    }))
+    .unwrap()
+}
+
+/// The malicious-packages feed: one `.json` OSV entry this test changes.
+struct Feed {
+    url: String,
+    body: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Feed {
+    async fn start() -> Feed {
+        use axum::routing::get;
+        let body = Arc::new(Mutex::new(mal_entry("MAL-2026-0001", "nothing-here")));
+        let served = body.clone();
+        let app = axum::Router::new().route(
+            "/mal.json",
+            get(move || {
+                let b = served.lock().unwrap().clone();
+                async move { b }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mal.json", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Feed { url, body }
+    }
+
+    fn list(&self, entry: Vec<u8>) {
+        *self.body.lock().unwrap() = entry;
+    }
+}
+
+/// `[scanners.osv]`: required, embedded, fed by `feed`.
+fn osv_embedded(db: &std::path::Path, feed: &str) -> String {
+    format!(
+        "[scanners.osv]\nrequired = true\nmedia_types = [\"{STUB}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\nfeeds = [\"{feed}\"]\nrefresh = \"6h\"\n[scanners.osv.settings.ecosystems]\ngeneric = \"OpenSeat-Stub\"\n",
+        db.display()
+    )
+}
+
+/// The same registration served by no worker of this process (the other
+/// replicas: the first one's embedded adapter leases for all).
+const OSV_ELSEWHERE: &str = "[scanners.osv]\nrequired = true\nmedia_types = [\"application/vnd.openseat.stub.archive\"]\negress = \"metadata\"\n";
+
+/// The embedded required stub (exemption, review and gate scenarios).
+const STUB_SCANNERS: &str = r#"
+[scanners.stub]
+required = true
+media_types = ["application/vnd.openseat.stub.archive"]
+embedded = true
+egress = "none"
+"#;
+
+async fn start_clocked(b: Backend, scanners: &str, at: i64) -> (Reg, Arc<OffsetClock>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text_timed(b, dir.path(), scanners, FAST).await;
+    let clock = Arc::new(OffsetClock::at(at));
+    let reg = start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    (reg, clock, text)
+}
+
+/// As [`start_clocked`], with a `public_url` every replica shares.
+async fn start_clocked_at_url(
+    b: Backend,
+    scanners: &str,
+    at: i64,
+) -> (Reg, Arc<OffsetClock>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text_timed(b, dir.path(), scanners, FAST)
+        .await
+        .replacen(
+            "listen = \"127.0.0.1:0\"",
+            "listen = \"127.0.0.1:0\"\npublic_url = \"http://registry.test\"",
+            1,
+        );
+    let clock = Arc::new(OffsetClock::at(at));
+    let reg = start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    (reg, clock, text)
+}
+
+async fn hosted(reg: &Reg, name: &str, visibility: &str, config: Value) {
+    let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+    assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": "hosted", "repo_type": "stub",
+                    "visibility": visibility, "config": config }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+}
+
+async fn upload(
+    reg: &Reg,
+    repo: &str,
+    name: &str,
+    version: &str,
+    bytes: Vec<u8>,
+) -> (String, String) {
+    let r = reg.upload(repo, name, version, bytes).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    (
+        r.json()["decision_id"].as_str().unwrap().to_owned(),
+        r.json()["digest"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The decision once `check` holds (up to 30 s: feed refresh, epoch,
+/// fan-out and rescan run in between).
+async fn wait_decision(reg: &Reg, id: &str, what: &str, check: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..1200 {
+        let d = reg.decision(id).await;
+        if check(&d) {
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{id} never {what}: {}", reg.decision(id).await);
+}
+
+async fn events_of(reg: &Reg, after: i64, ty: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut cursor = after;
+    loop {
+        let page = reg.events(cursor).await;
+        let Some(last) = page.last() else { return out };
+        cursor = last["seq"].as_i64().unwrap();
+        out.extend(page.into_iter().filter(|e| e["type"] == ty));
+    }
+}
+
+/// A user bound to `role` on `resource`, and a personal token of theirs
+/// with `grants`: (user id, binding id, token).
+async fn person(
+    reg: &Reg,
+    login: &str,
+    role: &str,
+    resource: &str,
+    grants: &[(&str, &str)],
+) -> (String, String, String) {
+    let u = reg.post("/api/v1/users", json!({ "login": login })).await;
+    assert_eq!(u.status, StatusCode::CREATED, "{}", u.json());
+    let id = u.json()["id"].as_str().unwrap().to_owned();
+    let b = reg
+        .post(
+            &format!("/api/v1/users/{id}/roles"),
+            json!({ "role": role, "resource": resource }),
+        )
+        .await;
+    assert!(b.status.is_success(), "{}", b.json());
+    let binding = b.json()["id"].as_str().unwrap_or_default().to_owned();
+    let grants: Vec<Value> = grants
+        .iter()
+        .map(|(a, r)| json!({ "action": a, "resource": r }))
+        .collect();
+    let t = reg
+        .post(
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": login, "owner": id, "grants": grants }),
+        )
+        .await;
+    assert!(t.status.is_success(), "{}", t.json());
+    (id, binding, t.json()["token"].as_str().unwrap().to_owned())
+}
+
+async fn send(
+    reg: &Reg,
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Resp {
+    let mut rb = reg.http.request(method, format!("{}{path}", reg.base));
+    if let Some(t) = token {
+        rb = rb.bearer_auth(t);
+    }
+    if let Some(b) = body {
+        rb = rb.json(&b);
+    }
+    reg.send(rb).await
+}
+
+fn refused(r: &Resp, status: StatusCode, code: &str) {
+    assert_eq!(r.status, status, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["code"], code, "{}", r.json());
+}
+
+/// Refreshes every embedded OSV adapter of `reg` now (its feeds are
+/// fetched again; the run loop announces the new epoch).
+async fn refresh_feeds(reg: &Reg) {
+    let adapters = reg.state().embedded_osv.lock().unwrap().clone();
+    assert!(!adapters.is_empty(), "an embedded OSV adapter runs");
+    for a in adapters {
+        tokio::task::spawn_blocking(move || a.refresh())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// Crit 1 and 2 (UJ-4): a malicious-feed update quarantines a digest
+/// published in a public hosted repository, through a public virtual and
+/// in a closed dated view, and in a private repository; downloads answer
+/// 403 on every path (401 first for an unauthorised caller of the private
+/// one); the dated index still lists it; admins are notified; the
+/// evidence export lists every logged download, the anonymous counts and
+/// the decision history. On Postgres, three serving replicas: none serves
+/// the digest once the quarantine committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crit1_crit2_a_feed_hit_quarantines_everywhere_and_admins_export_the_evidence() {
+    for b in backends() {
+        let feed = Feed::start().await;
+        let db = tempfile::tempdir().unwrap();
+        let scanners = osv_embedded(db.path(), &feed.url);
+        // Replicas of one install share its public URL (dated views are
+        // keyed by the render context, which names it).
+        let scanners = format!(
+            "{scanners}
+"
+        );
+        let (reg, clock, text) = start_clocked_at_url(b, &scanners, midnight() + 22 * HOUR).await;
+        // Postgres: two more serving replicas on the same database.
+        let mut others = Vec::new();
+        if b == Backend::Postgres {
+            let elsewhere = text.replace(&scanners, OSV_ELSEWHERE);
+            for _ in 0..2 {
+                let c = registry_server::config::parse(&elsewhere).unwrap();
+                others.push(
+                    registry_server::start_with_clock(
+                        c,
+                        registry_server::app::type_registry(),
+                        clock.clone(),
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }
+        }
+        let remotes: Vec<Reg> = others
+            .iter()
+            .map(|r| Reg::remote(&format!("http://{}", r.addr), &reg.token, b))
+            .collect();
+        let replicas: Vec<&Reg> = std::iter::once(&reg).chain(remotes.iter()).collect();
+
+        hosted(&reg, "apps", "public", json!({})).await;
+        hosted(&reg, "secret", "private", json!({})).await;
+        let v = reg.create_virtual("pub", &["apps"], json!({})).await;
+        assert_eq!(v.status, StatusCode::CREATED, "{}", v.json());
+        let bytes = stub_archive("uj4", "1.0", None, None);
+        let (id, digest) = upload(&reg, "apps", "uj4", "1.0", bytes.clone()).await;
+        let (secret_id, secret_digest) = upload(&reg, "secret", "uj4", "1.0", bytes).await;
+        assert_eq!(digest, secret_digest, "the same bytes in both");
+        let d = reg.wait_state(&id, "published").await;
+        assert!(
+            d["policy_revision"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        reg.wait_state(&secret_id, "published").await;
+        // Yesterday closes with the file listed.
+        clock.set(midnight() + DAY_MS + HOUR);
+        upload(
+            &reg,
+            "apps",
+            "later",
+            "1.0",
+            stub_archive("later", "1.0", None, None),
+        )
+        .await;
+        reg.wait_closed(DAY).await;
+
+        let hosted_path = "/default/apps/files/uj4/1.0/uj4-1.0.tar.gz";
+        let virtual_path = "/default/pub/files/uj4/1.0/uj4-1.0.tar.gz";
+        let dated_path = format!("/default/apps@{DAY}/files/uj4/1.0/uj4-1.0.tar.gz");
+        let dated_index = format!("/default/apps@{DAY}/simple/uj4/");
+        let secret_path = "/default/secret/files/uj4/1.0/uj4-1.0.tar.gz";
+        // Downloaded earlier: by two tokens, and anonymously.
+        let (alice, _, alice_tok) = person(
+            &reg,
+            "alice",
+            "reader",
+            "default/apps",
+            &[("read", "default/apps")],
+        )
+        .await;
+        let (bob, _, bob_tok) = person(
+            &reg,
+            "bob",
+            "reader",
+            "default/apps",
+            &[("read", "default/apps")],
+        )
+        .await;
+        for (t, path) in [(&alice_tok, hosted_path), (&bob_tok, virtual_path)] {
+            let r = send(&reg, reqwest::Method::GET, path, Some(t), None).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+        }
+        for path in [hosted_path, hosted_path, dated_path.as_str()] {
+            assert_eq!(reg.get(path).await.status, StatusCode::OK, "{path}");
+        }
+        assert_eq!(reg.admin_get(secret_path).await.status, StatusCode::OK);
+
+        // The feed lists the package; the adapter reads it, announces the
+        // new epoch, and the rescan quarantines every decision.
+        let seq = reg.last_seq().await;
+        feed.list(mal_entry("MAL-2026-3301", "uj4"));
+        refresh_feeds(&reg).await;
+        let q = wait_decision(&reg, &id, "quarantined", |d| d["state"] == "quarantined").await;
+        // No replica serves it once the quarantine committed (the gate
+        // reads the store; nothing caches a decision).
+        for r in &replicas {
+            for path in [hosted_path, virtual_path, dated_path.as_str()] {
+                let resp = r.get(path).await;
+                refused(&resp, StatusCode::FORBIDDEN, "artifact.quarantined");
+                assert_eq!(
+                    resp.json()["detail"]["reason"],
+                    "policy.malicious",
+                    "{path}"
+                );
+                assert_eq!(resp.json()["detail"]["digest"], digest.as_str());
+            }
+            // INV-7: the private repository answers 401 before anything.
+            assert_eq!(r.get(secret_path).await.status, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(q["reason"], "policy.malicious");
+        let s = wait_decision(&reg, &secret_id, "quarantined", |d| {
+            d["state"] == "quarantined"
+        })
+        .await;
+        assert_eq!(s["reason"], "policy.malicious");
+        refused(
+            &reg.admin_get(secret_path).await,
+            StatusCode::FORBIDDEN,
+            "artifact.quarantined",
+        );
+        // The index is history: the dated view still lists the file.
+        reg.settle().await;
+        let mut idx = reg.get(&dated_index).await;
+        for _ in 0..400 {
+            if idx.status == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            idx = reg.get(&dated_index).await;
+        }
+        assert_eq!(
+            idx.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&idx.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&idx.body).contains("uj4-1.0.tar.gz"),
+            "{}",
+            String::from_utf8_lossy(&idx.body)
+        );
+        // Membership closed; the epoch change, its rescan and the
+        // quarantines are events; admins are notified of both repositories.
+        let epochs = events_of(&reg, seq, "scanner.epoch_changed").await;
+        assert_eq!(epochs.len(), 1, "{epochs:?}");
+        assert!(epochs[0]["payload"]["rescan_run"].is_string());
+        let removed = events_of(&reg, seq, "membership.removed").await;
+        assert!(
+            removed
+                .iter()
+                .any(|e| e["payload"]["decision_id"] == id.as_str()
+                    && e["payload"]["cause"] == "quarantined"),
+            "{removed:?}"
+        );
+        let rescans: Vec<Value> = reg
+            .jobs("scan")
+            .await
+            .into_iter()
+            .filter(|j| {
+                j["payload"]["cause"] == "rescan" && j["payload"]["digest"] == digest.as_str()
+            })
+            .collect();
+        assert!(!rescans.is_empty());
+        assert!(rescans.iter().all(|j| j["priority"] == 80));
+        let feed_items = reg
+            .admin_get(&format!("/api/v1/notifications?after={seq}"))
+            .await
+            .json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        let quarantined: Vec<&Value> = feed_items
+            .iter()
+            .filter(|e| e["type"] == "decision.quarantined")
+            .collect();
+        assert_eq!(quarantined.len(), 2, "{feed_items:?}");
+        for e in &quarantined {
+            assert_eq!(e["digest"], digest.as_str());
+            assert_eq!(e["reason"], "policy.malicious");
+        }
+        let repos: std::collections::BTreeSet<&str> = quarantined
+            .iter()
+            .map(|e| e["repo_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(repos.len(), 2, "both repositories are named");
+        assert!(
+            feed_items
+                .iter()
+                .any(|e| e["type"] == "scanner.epoch_changed")
+        );
+
+        // Crit 2: who downloaded it, as evidence.
+        let who = reg
+            .wait_json_admin(&format!("/api/v1/downloads?digest={digest}"), |v| {
+                !v["aggregates"].as_array().unwrap().is_empty()
+            })
+            .await;
+        let principals: std::collections::BTreeSet<String> = who["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["principal"]["id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            principals.contains(&alice) && principals.contains(&bob),
+            "{who}"
+        );
+        let ev = reg
+            .admin_get(&format!("/api/v1/digests/{digest}/evidence"))
+            .await;
+        assert_eq!(ev.status, StatusCode::OK);
+        assert_eq!(ev.header("content-type"), Some("application/x-ndjson"));
+        let lines: Vec<Value> = String::from_utf8_lossy(&ev.body)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["kind"], "digest");
+        assert_eq!(lines[0]["decisions"].as_array().unwrap().len(), 2);
+        let kinds = |k: &str| lines.iter().filter(|l| l["kind"] == k).count();
+        assert!(kinds("verdict") >= 2, "the clean and the malicious verdict");
+        assert!(kinds("policy_revision") >= 1);
+        let downloads: Vec<&Value> = lines.iter().filter(|l| l["kind"] == "download").collect();
+        for d in &downloads {
+            for f in ["principal", "repo", "path", "at", "client"] {
+                assert!(!d[f].is_null(), "{f} in {d}");
+            }
+        }
+        assert!(
+            downloads
+                .iter()
+                .any(|d| d["principal"]["id"] == alice.as_str() && d["repo"] == "apps")
+        );
+        assert!(
+            downloads
+                .iter()
+                .any(|d| d["principal"]["id"] == bob.as_str() && d["repo"] == "pub")
+        );
+        assert!(kinds("aggregate") >= 1, "the anonymous counts");
+        let types: Vec<&str> = lines
+            .iter()
+            .filter(|l| l["kind"] == "event")
+            .map(|l| l["event"]["type"].as_str().unwrap())
+            .collect();
+        for t in [
+            "artifact.staged",
+            "verdict.recorded",
+            "decision.published",
+            "decision.quarantined",
+        ] {
+            assert!(types.contains(&t), "{t} in {types:?}");
+        }
+        let seqs: Vec<i64> = lines
+            .iter()
+            .filter(|l| l["kind"] == "event")
+            .map(|l| l["event"]["seq"].as_i64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "in seq order");
+        // Bytes stay (INV-3): only the purge deletes them.
+        assert!(
+            common::files_under(&reg.blob_dir())
+                .iter()
+                .any(|f| f.contains(&digest["sha256:".len()..])),
+            "the quarantined bytes are kept"
+        );
+        // Nobody without admin sees the evidence (no oracle).
+        let r = send(
+            &reg,
+            reqwest::Method::GET,
+            &format!("/api/v1/digests/{digest}/evidence"),
+            Some(&alice_tok),
+            None,
+        )
+        .await;
+        refused(&r, StatusCode::NOT_FOUND, "request.not_found");
+        for r in others {
+            r.shutdown().await;
+        }
+        reg.stop().await;
+    }
+}
+
+/// Crit 4 (R7): an admin's exemption releases a false positive and is
+/// audited; a package maintainer is refused; the expiry (clock injected)
+/// quarantines again, and so does a revocation, at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit4_exemptions_release_a_false_positive_and_expire() {
+    for b in backends() {
+        let (reg, clock, _) = start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let (id, digest) = reg.publish("apps", "fp", "1.0").await;
+        let path = "/default/apps/files/fp/1.0/fp-1.0.tar.gz";
+        // A rescan finds it malicious: a false positive.
+        reg.state()
+            .lifecycle()
+            .record_verdict(
+                None,
+                NewVerdict {
+                    digest: digest.parse().unwrap(),
+                    adapter: "stub".into(),
+                    adapter_version: "1".into(),
+                    db_epoch: "e2".into(),
+                    status: "completed".into(),
+                    verdict: "malicious".into(),
+                    envelope: json!({ "findings": [
+                        { "id": "MAL-FP-1", "aliases": ["GHSA-fp"], "kind": "malware", "severity": "critical" }
+                    ] }),
+                },
+            )
+            .await
+            .unwrap();
+        let d = reg.wait_state(&id, "quarantined").await;
+        assert_eq!(d["reason"], "policy.malicious");
+        let exemptions = "/api/v1/orgs/default/repos/apps/exemptions";
+        let grant = |finding: &str, expires: &str| json!({ "digest": digest, "finding": finding, "reason": "a false positive, reviewed", "expires_in": expires });
+        // A package maintainer may not.
+        let (_, _, maint) = person(
+            &reg,
+            "maint",
+            "package_maintainer",
+            "default/apps/fp",
+            &[("read", "default/apps"), ("yank", "default/apps/fp")],
+        )
+        .await;
+        let r = send(
+            &reg,
+            reqwest::Method::POST,
+            exemptions,
+            Some(&maint),
+            Some(grant("MAL-FP-1", "7d")),
+        )
+        .await;
+        refused(&r, StatusCode::FORBIDDEN, "auth.forbidden");
+        // Unknown finding, and an expiry beyond max_ttl (2160h).
+        refused(
+            &reg.post(exemptions, grant("MAL-NOPE", "7d")).await,
+            StatusCode::BAD_REQUEST,
+            "policy.finding_unknown",
+        );
+        refused(
+            &reg.post(exemptions, grant("MAL-FP-1", "100d")).await,
+            StatusCode::BAD_REQUEST,
+            "policy.exemption_too_long",
+        );
+        assert_eq!(reg.decision(&id).await["state"], "quarantined");
+        // The admin's exemption, by alias: published, audited.
+        let seq = reg.last_seq().await;
+        let r = reg.post(exemptions, grant("GHSA-fp", "7d")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let ex = r.json();
+        assert_eq!(ex["state"], "active");
+        assert_eq!(ex["decision"]["state"], "published");
+        assert_eq!(reg.get(path).await.status, StatusCode::OK);
+        let granted = events_of(&reg, seq, "exemption.granted").await;
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0]["payload"]["finding"], "GHSA-fp");
+        assert_eq!(granted[0]["digest"], digest.as_str());
+        let published = events_of(&reg, seq, "decision.published").await;
+        assert_eq!(published[0]["payload"]["detail"]["released"], "exemption");
+        let listed = reg
+            .admin_get(&format!("{exemptions}?state=active"))
+            .await
+            .json();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        // The expiry passes: the scheduler quarantines it again.
+        clock.set(clock.now() + 8 * DAY_MS);
+        let d = wait_decision(&reg, &id, "quarantined again", |d| {
+            d["state"] == "quarantined"
+        })
+        .await;
+        assert_eq!(d["reason"], "policy.malicious");
+        refused(
+            &reg.get(path).await,
+            StatusCode::FORBIDDEN,
+            "artifact.quarantined",
+        );
+        let expired = events_of(&reg, seq, "exemption.expired").await;
+        assert_eq!(expired.len(), 1, "{expired:?}");
+        let listed = reg
+            .admin_get(&format!("{exemptions}?state=expired"))
+            .await
+            .json();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        // Granted again, then revoked: quarantined at once.
+        let r = reg.post(exemptions, grant("MAL-FP-1", "7d")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(reg.decision(&id).await["state"], "published");
+        let ex_id = r.json()["id"].as_str().unwrap().to_owned();
+        let r = send(
+            &reg,
+            reqwest::Method::DELETE,
+            &format!("{exemptions}/{ex_id}"),
+            Some(&maint),
+            None,
+        )
+        .await;
+        refused(&r, StatusCode::FORBIDDEN, "auth.forbidden");
+        let r = send(
+            &reg,
+            reqwest::Method::DELETE,
+            &format!("{exemptions}/{ex_id}"),
+            Some(&reg.token),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let d = reg.decision(&id).await;
+        assert_eq!(d["state"], "quarantined", "at once");
+        assert_eq!(events_of(&reg, seq, "exemption.revoked").await.len(), 1);
+        reg.stop().await;
+    }
+}
+
+/// Crit 5 (R8, R13): a digest quarantined by a rescan finding that a
+/// later DB epoch withdraws is released by the next clean rescan, counted
+/// `released_clean`; the false-quarantine rate is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit5_a_clean_rescan_clears_and_counts_as_a_false_quarantine() {
+    for b in backends() {
+        let (reg, _clock, _) =
+            start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let (id, digest) = reg.publish("apps", "flaky", "1.0").await;
+        let (kept, kept_digest) = reg.publish("apps", "kept", "1.0").await;
+        let verdict = |d: &str, epoch: &str, v: &str, findings: Value| NewVerdict {
+            digest: d.parse().unwrap(),
+            adapter: "stub".into(),
+            adapter_version: "1".into(),
+            db_epoch: epoch.into(),
+            status: "completed".into(),
+            verdict: v.into(),
+            envelope: json!({ "findings": findings }),
+        };
+        let lc = reg.state().lifecycle().clone();
+        let mal = json!([{ "id": "MAL-9", "kind": "malware", "severity": "critical" }]);
+        lc.record_verdict(None, verdict(&digest, "e2", "malicious", mal.clone()))
+            .await
+            .unwrap();
+        lc.record_verdict(None, verdict(&kept_digest, "e2", "malicious", mal))
+            .await
+            .unwrap();
+        reg.wait_state(&id, "quarantined").await;
+        reg.wait_state(&kept, "quarantined").await;
+        let stats = reg.admin_get("/api/v1/stats/quarantine").await.json();
+        assert_eq!(stats["released_clean"], 0);
+        let before_q = stats["quarantined"].as_u64().unwrap();
+        assert!(before_q >= 2);
+        // The next epoch withdraws the finding of one of them.
+        let seq = reg.last_seq().await;
+        lc.record_verdict(None, verdict(&digest, "e3", "clean", json!([])))
+            .await
+            .unwrap();
+        let d = reg.wait_state(&id, "published").await;
+        assert_eq!(d["state"], "published");
+        assert_eq!(reg.decision(&kept).await["state"], "quarantined");
+        let published = events_of(&reg, seq, "decision.published").await;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0]["payload"]["detail"]["released"], "clean");
+        let stats = reg
+            .admin_get("/api/v1/stats/quarantine?window=30d")
+            .await
+            .json();
+        assert_eq!(stats["released_clean"], 1, "{stats}");
+        assert_eq!(stats["quarantined"].as_u64().unwrap(), before_q);
+        let rate = stats["rate"].as_f64().unwrap();
+        assert!((rate - 1.0 / before_q as f64).abs() < 1e-9, "{stats}");
+        refused(
+            &reg.admin_get("/api/v1/stats/quarantine?window=3x").await,
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        );
+        // A policy change alone never releases a malicious quarantine as
+        // clean: an admin may clear only once no denial is left.
+        let r = reg.transition(&kept, "clear").await;
+        refused(&r, StatusCode::CONFLICT, "policy.exemption_required");
+        reg.stop().await;
+    }
+}
+
+/// Crit 6 (R8): an admin quarantines a published decision with a note and
+/// later clears it: both apply on the hosted, virtual and dated paths, and
+/// the notes are in the audit log. While a required verdict is missing a
+/// clear is refused; a manual rescan is the way out, and the later
+/// verdict releases the `scanner_unavailable` quarantine.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit6_admin_quarantine_and_clear() {
+    for b in backends() {
+        let scanners = format!(
+            "{STUB_SCANNERS}\n[scanners.slow]\nrequired = true\nmedia_types = [\"{STUB}\"]\negress = \"none\"\n"
+        );
+        let (reg, clock, _) = start_clocked(b, &scanners, midnight() + 22 * HOUR).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let v = reg.create_virtual("pub", &["apps"], json!({})).await;
+        assert_eq!(v.status, StatusCode::CREATED);
+        // `slow` is served by a worker of this test.
+        let client = Arc::new(registry_worker_kit::InProcessLeaseClient::new(
+            reg.state().lease.clone(),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(
+            registry_testkit::StubAdapter::new(client.clone(), "slow", "1", "slow-1").run(rx),
+        );
+        let (id, _) = reg.publish("apps", "adm", "1.0").await;
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.publish("apps", "later", "1.0").await;
+        reg.wait_closed(DAY).await;
+        let paths = [
+            "/default/apps/files/adm/1.0/adm-1.0.tar.gz".to_owned(),
+            "/default/pub/files/adm/1.0/adm-1.0.tar.gz".to_owned(),
+            format!("/default/apps@{DAY}/files/adm/1.0/adm-1.0.tar.gz"),
+        ];
+        let seq = reg.last_seq().await;
+        let d = reg.decision(&id).await;
+        let r = reg
+            .post(
+                &format!("/api/v1/decisions/{id}/transitions"),
+                json!({ "transition": "quarantine", "revision": d["revision"], "note": "incident 42" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for p in &paths {
+            refused(
+                &reg.get(p).await,
+                StatusCode::FORBIDDEN,
+                "artifact.quarantined",
+            );
+        }
+        let d = reg.decision(&id).await;
+        let r = reg
+            .post(
+                &format!("/api/v1/decisions/{id}/transitions"),
+                json!({ "transition": "clear", "revision": d["revision"], "note": "incident 42 closed" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for p in &paths {
+            assert_eq!(reg.get(p).await.status, StatusCode::OK, "{p}");
+        }
+        let audit = reg
+            .admin_get(&format!("/api/v1/audit?after={seq}&type=decision.*"))
+            .await
+            .json();
+        let notes: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["payload"]["note"].as_str())
+            .collect();
+        assert!(
+            notes.contains(&"incident 42") && notes.contains(&"incident 42 closed"),
+            "{notes:?}"
+        );
+
+        // A required verdict missing: `slow` stops, its scan dies.
+        tx.send(true).unwrap();
+        let (down, _) = upload(
+            &reg,
+            "apps",
+            "down",
+            "1.0",
+            stub_archive("down", "1.0", None, None),
+        )
+        .await;
+        for _ in 0..40 {
+            let jobs: Vec<Value> = reg
+                .admin_get("/api/v1/jobs?kind=scan&limit=500")
+                .await
+                .json()["items"]
+                .as_array()
+                .cloned()
+                .unwrap();
+            let Some(j) = jobs.iter().find(|j| {
+                j["payload"]["adapter"] == "slow" && j["state"] != "dead" && j["state"] != "done"
+            }) else {
+                if reg.decision(&down).await["state"] == "quarantined" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let _ = j;
+            let leased = reg
+                .post(
+                    "/api/v1/jobs/lease",
+                    json!({ "kinds": ["scan"], "capabilities": ["adapter:slow"], "max": 1, "wait": "1s", "worker": "crash" }),
+                )
+                .await
+                .json();
+            if let Some(l) = leased["jobs"].as_array().and_then(|a| a.first()) {
+                reg.post(
+                    &format!("/api/v1/jobs/{}/result", l["id"].as_str().unwrap()),
+                    json!({ "fencing": l["fencing"], "idempotency_key": l["idempotency_key"],
+                            "outcome": "failed", "error": { "code": "test.crash", "message": "down" } }),
+                )
+                .await;
+            }
+        }
+        let d = reg.wait_state(&down, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable");
+        let r = reg.transition(&down, "clear").await;
+        refused(&r, StatusCode::CONFLICT, "policy.exemption_required");
+        assert_eq!(r.json()["detail"]["reason"], "scanner_unavailable");
+        // The adapter is back; a rescan brings the verdict, which
+        // releases the quarantine (a later verdict clears it).
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(registry_testkit::StubAdapter::new(client, "slow", "1", "slow-2").run(rx));
+        let r = reg
+            .post(&format!("/api/v1/decisions/{down}/rescan"), json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+        assert_eq!(
+            r.json()["jobs"].as_array().unwrap().len(),
+            2,
+            "both required adapters"
+        );
+        let d = wait_decision(&reg, &down, "published", |d| d["state"] == "published").await;
+        assert_eq!(d["state"], "published");
+        tx.send(true).unwrap();
+        reg.stop().await;
+    }
+}
+
+/// Crit 7 (R12, OKR-4, OQ-21, OQ-28): after the scenarios, the gate audit
+/// classifies every logged download and anonymous count: all backed by a
+/// published decision with every required verdict, an exemption, or a
+/// backed source (a derived fixture); `unbacked` is 0; a repository with
+/// `allow_unscanned` and a proxy with `serve_then_scan` are listed
+/// fail-open, their downloads apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit7_the_gate_audit_proves_what_was_served() {
+    for b in backends() {
+        let (reg, _clock, _) =
+            start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        let t0 = registry_types::time::rfc3339(registry_types::time::now_ms() - 60_000);
+        hosted(&reg, "apps", "public", json!({})).await;
+        hosted(&reg, "open", "public", json!({ "allow_unscanned": true })).await;
+        let (_, reader) = {
+            let (_, _, t) = person(
+                &reg,
+                "reader",
+                "reader",
+                "default/apps",
+                &[("read", "default/apps")],
+            )
+            .await;
+            ((), t)
+        };
+        // Backed by verdicts.
+        reg.publish("apps", "plain", "1.0").await;
+        // Backed by an exemption.
+        let (ex_id, ex_digest) = reg.publish("apps", "exempt", "1.0").await;
+        reg.state()
+            .lifecycle()
+            .record_verdict(
+                None,
+                NewVerdict {
+                    digest: ex_digest.parse().unwrap(),
+                    adapter: "stub".into(),
+                    adapter_version: "1".into(),
+                    db_epoch: "e2".into(),
+                    status: "completed".into(),
+                    verdict: "malicious".into(),
+                    envelope: json!({ "findings": [{ "id": "MAL-X", "kind": "malware", "severity": "critical" }] }),
+                },
+            )
+            .await
+            .unwrap();
+        reg.wait_state(&ex_id, "quarantined").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/apps/exemptions",
+                json!({ "digest": ex_digest, "finding": "MAL-X", "reason": "reviewed by security", "expires_in": "2d" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        // A derived artifact linked to the backed `plain` (E06 writes the
+        // link; the fixture sets it).
+        let (derived_id, _) = reg.publish("apps", "derived", "1.0").await;
+        let plain_id = reg.files("apps", "plain").await[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("UPDATE decisions SET derived_from_decision_id = $1, publish_basis = 'derived' WHERE id = $2")
+                .bind(plain_id.clone())
+                .bind(derived_id.clone())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        // A fail-open repository's download.
+        reg.publish("open", "loose", "1.0").await;
+        // A serve_then_scan proxy's first fetch.
+        let up = StubUpstream::start().await;
+        up.add("stream", "1.0", stub_archive("stream", "1.0", None, None));
+        reg.proxy(
+            "px",
+            &up.url,
+            json!({ "first_fetch": { "serve_then_scan": true } }),
+        )
+        .await;
+        for path in [
+            "/default/apps/files/plain/1.0/plain-1.0.tar.gz",
+            "/default/apps/files/exempt/1.0/exempt-1.0.tar.gz",
+            "/default/apps/files/derived/1.0/derived-1.0.tar.gz",
+            "/default/open/files/loose/1.0/loose-1.0.tar.gz",
+        ] {
+            let r = send(&reg, reqwest::Method::GET, path, Some(&reader), None).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.json());
+            assert_eq!(
+                reg.get(path).await.status,
+                StatusCode::OK,
+                "anonymous {path}"
+            );
+        }
+        let r = send(
+            &reg,
+            reqwest::Method::GET,
+            "/default/px/files/stream/1.0/stream-1.0.tar.gz",
+            Some(&reader),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        let t1 = registry_types::time::rfc3339(registry_types::time::now_ms() + 60_000);
+        let path = format!("/api/v1/gate-audit?from={t0}&to={t1}&detail=true");
+        // The anonymous counts are flushed by the download-log writer.
+        let audit = reg
+            .wait_json_admin(&path, |v| v["downloads"].as_i64().unwrap_or(0) >= 9)
+            .await;
+        let by = &audit["by_basis"];
+        assert_eq!(audit["unbacked_downloads"], 0, "{audit}");
+        assert_eq!(by["unbacked"], 0, "{audit}");
+        assert_eq!(audit["backed_share"], 1.0, "{audit}");
+        assert!(by["backed"].as_i64().unwrap() >= 2, "{audit}");
+        assert_eq!(by["exempted"], 2, "{audit}");
+        assert_eq!(by["derived_backed"], 2, "{audit}");
+        assert!(by["fail_open"].as_i64().unwrap() >= 1, "{audit}");
+        let open: Vec<&Value> = audit["fail_open_repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect();
+        let find = |name: &str| open.iter().find(|r| r["repo"] == name).copied();
+        let px = find("default/px").expect("the serve_then_scan proxy is listed");
+        assert!(
+            px["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("serve_then_scan"))
+        );
+        assert!(px["downloads"].as_i64().unwrap() >= 1);
+        let loose = find("default/open").expect("the allow_unscanned repository is listed");
+        assert!(
+            loose["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("allow_unscanned"))
+        );
+        assert!(find("default/apps").is_none(), "{audit}");
+        // Only an installation admin runs it.
+        let r = send(&reg, reqwest::Method::GET, &path, Some(&reader), None).await;
+        refused(&r, StatusCode::FORBIDDEN, "auth.forbidden");
+        up.stop();
+        reg.stop().await;
+    }
+}
+
+/// Story 3.2 review F19, re-checked here: an approval stops counting once
+/// its approver lost `approve` on the package.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_approvers_approval_no_longer_counts() {
+    for b in backends() {
+        let (reg, _clock, _) =
+            start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "private", json!({})).await;
+        let r = reg
+            .send(
+                reg.http
+                    .put(format!(
+                        "{}/api/v1/orgs/default/repos/apps/policy",
+                        reg.base
+                    ))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/toml")
+                    .body("api = 1\n[review]\npackages = [\"rev*\"]\ntwo_person = true\n"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let grants = [("read", "default/apps"), ("approve", "default/apps/rev*")];
+        let (a_id, a_binding, a) = person(
+            &reg,
+            "ann",
+            "package_maintainer",
+            "default/apps/rev*",
+            &grants,
+        )
+        .await;
+        let (_, _, bea) = person(
+            &reg,
+            "bea",
+            "package_maintainer",
+            "default/apps/rev*",
+            &grants,
+        )
+        .await;
+        let (_, _, cid) = person(
+            &reg,
+            "cid",
+            "package_maintainer",
+            "default/apps/rev*",
+            &grants,
+        )
+        .await;
+        let (id, _) = upload(
+            &reg,
+            "apps",
+            "review-me",
+            "1.0",
+            stub_archive("review-me", "1.0", None, None),
+        )
+        .await;
+        reg.wait_state(&id, "awaiting_review").await;
+        let approve = |t: String| {
+            let reg = &reg;
+            let id = id.clone();
+            async move {
+                let d = reg.decision(&id).await;
+                send(
+                    reg,
+                    reqwest::Method::POST,
+                    &format!("/api/v1/decisions/{id}/transitions"),
+                    Some(&t),
+                    Some(json!({ "transition": "approve", "revision": d["revision"] })),
+                )
+                .await
+            }
+        };
+        let r = approve(a.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "awaiting_review");
+        // Ann loses the role.
+        let r = send(
+            &reg,
+            reqwest::Method::DELETE,
+            &format!("/api/v1/users/{a_id}/roles/{a_binding}"),
+            Some(&reg.token),
+            None,
+        )
+        .await;
+        assert!(r.status.is_success(), "{}", r.status);
+        let r = approve(bea).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            r.json()["state"],
+            "awaiting_review",
+            "Ann's approval no longer counts"
+        );
+        let r = approve(cid).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "published");
+        reg.stop().await;
+    }
+}
