@@ -21,7 +21,7 @@
 //! tighten it to `NeedsReview` or `Deny`, never anything looser; a script
 //! that fails is [`Outcome::Failed`], which `fail_mode` decides.
 
-use registry_store::Verdict;
+use registry_store::{Exemption, Verdict};
 use registry_types::{Error, Millis, RegistryCode};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -449,6 +449,20 @@ pub struct PolicyInput<'a> {
     /// When the file came to be (upstream publication or staging).
     pub born: Millis,
     pub now: Millis,
+    /// The exemptions of this repository and digest active at `now`
+    /// (AD-64 step 2, AD-67).
+    pub exemptions: &'a [Exemption],
+}
+
+/// Whether `e` exempts `f`: its finding id or one of its aliases, and the
+/// adapter when the exemption names one (AD-67). A malware finding is
+/// exempted only by an exemption granted for a malware finding: an
+/// exemption of a vulnerability never clears malware that shares an id
+/// or alias with it (OQ-31; story 3.3 review F7).
+pub fn exempts(e: &Exemption, f: &FindingRef) -> bool {
+    e.adapter.as_ref().is_none_or(|a| *a == f.adapter)
+        && (f.kind != "malware" || e.finding_kind.as_deref() == Some("malware"))
+        && (e.finding_id == f.id || f.aliases.contains(&e.finding_id))
 }
 
 /// `*` (any run) and `?` (one character) over a lowercase name.
@@ -535,6 +549,23 @@ impl PolicySet {
         Self::from_values(
             KEYS.iter()
                 .map(|k| ((*k).to_owned(), default_of(k)))
+                .collect(),
+        )
+    }
+
+    /// The set a stored revision holds, from its normalised JSON (a key it
+    /// lacks takes its default): the gate audit judges a download under
+    /// the revision its decision was made under (story 3.3 review F8).
+    pub fn from_normalised(normalised: &Value) -> PolicySet {
+        Self::from_values(
+            KEYS.iter()
+                .map(|k| {
+                    let v = match k.split_once('.') {
+                        Some((table, sub)) => normalised.get(table).and_then(|t| t.get(sub)),
+                        None => normalised.get(*k),
+                    };
+                    ((*k).to_owned(), v.cloned().unwrap_or_else(|| default_of(k)))
+                })
                 .collect(),
         )
     }
@@ -705,6 +736,12 @@ impl PolicySet {
             == Some(true)
     }
 
+    /// `exemptions.max_ttl` as written and in milliseconds (AD-67).
+    pub fn exemption_max_ttl(&self) -> (String, i64) {
+        let t = self.text("exemptions.max_ttl");
+        (t.to_owned(), duration_ms(t).unwrap_or(0))
+    }
+
     /// `min_age` in milliseconds.
     pub fn min_age_ms(&self) -> i64 {
         duration_ms(self.text("min_age")).unwrap_or(0)
@@ -718,9 +755,10 @@ impl PolicySet {
         }
     }
 
-    /// Decides one decision in the fixed order of AD-64; `published`
-    /// selects the rules for a decision that is (or was) published.
-    pub fn decide(&self, i: &PolicyInput<'_>, published: bool) -> Outcome {
+    /// Every finding of the latest completed verdict of each required
+    /// adapter (AD-64 step 1), exemptions not applied; `None` while a
+    /// required verdict is missing.
+    fn findings_of(i: &PolicyInput<'_>) -> Option<Vec<FindingRef>> {
         // 1. Every required adapter needs a completed verdict; its latest
         // one counts (the only ones that gate: advisory never does, R1).
         let mut latest = Vec::with_capacity(i.required.len());
@@ -730,10 +768,7 @@ impl PolicySet {
                 .iter()
                 .filter(|v| &v.adapter == adapter && v.status == "completed")
                 .max_by_key(|v| (v.created_at, v.id));
-            match v {
-                Some(v) => latest.push(v),
-                None => return Outcome::Pending,
-            }
+            latest.push(v?);
         }
         let mut findings = Vec::new();
         let mut malicious_adapters = Vec::new();
@@ -773,14 +808,54 @@ impl PolicySet {
                 });
             }
         }
+        // A malicious verdict that describes no malware finding still is
+        // one, under an id an exemption can name (AD-67).
+        for a in &malicious_adapters {
+            if !findings
+                .iter()
+                .any(|f| &f.adapter == a && f.kind == "malware")
+            {
+                findings.push(FindingRef {
+                    adapter: a.clone(),
+                    id: format!("{a}:malicious"),
+                    aliases: Vec::new(),
+                    kind: "malware".to_owned(),
+                    severity: "critical".to_owned(),
+                });
+            }
+        }
         findings.sort();
-        // 2. Exemptions: story 3.3.
-        // 3. Malicious.
+        Some(findings)
+    }
+
+    /// The findings an active exemption covers (AD-67: such a decision is
+    /// published on the basis of an exemption).
+    pub fn exempted(i: &PolicyInput<'_>) -> Vec<FindingRef> {
+        Self::findings_of(i)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| i.exemptions.iter().any(|e| exempts(e, f)))
+            .collect()
+    }
+
+    /// Decides one decision in the fixed order of AD-64; `published`
+    /// selects the rules for a decision that is (or was) published.
+    pub fn decide(&self, i: &PolicyInput<'_>, published: bool) -> Outcome {
+        // 1. Every required adapter needs a completed verdict; its latest
+        // one counts (the only ones that gate: advisory never does, R1).
+        let Some(mut findings) = Self::findings_of(i) else {
+            return Outcome::Pending;
+        };
+        // 2. Findings an active exemption covers are dropped (AD-64).
+        findings.retain(|f| !i.exemptions.iter().any(|e| exempts(e, f)));
+        // 3. Malicious: a malware finding no exemption covers. A malicious
+        // verdict whose every malware finding is exempted no longer is.
         let malware: Vec<FindingRef> = findings
             .iter()
             .filter(|f| f.kind == "malware")
             .cloned()
             .collect();
+        let mut malicious_adapters: Vec<String> = Vec::new();
         for f in &malware {
             if !malicious_adapters.contains(&f.adapter) {
                 malicious_adapters.push(f.adapter.clone());
@@ -1118,13 +1193,33 @@ pub fn refine(declarative: Outcome, answer: Result<ScriptAnswer, ScriptFault>) -
 /// that apply to it, and nothing else: no principal, package list, time
 /// or storage. A verdict of an adapter this repository does not require
 /// (advisory, or required by another repository's policy) is left out:
-/// whether it exists depends on other repositories' configuration.
+/// whether it exists depends on other repositories' configuration. Each
+/// exemption (the repository's and digest's active ones, AD-67) shows the
+/// finding id or alias it names, the adapter it is limited to and the
+/// finding kind it was granted for (`null` when unset), sorted, with no
+/// reason, approver or time.
 pub fn decide_ctx(
     required: &[String],
     verdicts: &[Verdict],
     facts: &Value,
-    exemptions: &[Value],
+    exemptions: &[Exemption],
 ) -> Value {
+    let mut shown: Vec<(&str, Option<&str>, Option<&str>)> = exemptions
+        .iter()
+        .map(|e| {
+            (
+                e.finding_id.as_str(),
+                e.adapter.as_deref(),
+                e.finding_kind.as_deref(),
+            )
+        })
+        .collect();
+    shown.sort_unstable();
+    shown.dedup();
+    let exemptions: Vec<Value> = shown
+        .into_iter()
+        .map(|(id, adapter, kind)| json!({ "id": id, "adapter": adapter, "kind": kind }))
+        .collect();
     let mut latest: BTreeMap<&str, &Verdict> = BTreeMap::new();
     for v in verdicts
         .iter()
@@ -1215,6 +1310,7 @@ mod tests {
             glob: &same,
             born: 0,
             now: 10 * 86_400_000,
+            exemptions: &[],
         }
     }
 
@@ -1362,6 +1458,140 @@ mod tests {
         assert!(glob_match("a?me*", "acmex"));
         assert!(glob_match("*", ""));
         assert!(!glob_match("beta*", "acmeutils"));
+    }
+
+    fn exemption(finding: &str, adapter: Option<&str>) -> Exemption {
+        exemption_of("malware", finding, adapter)
+    }
+
+    fn exemption_of(kind: &str, finding: &str, adapter: Option<&str>) -> Exemption {
+        Exemption {
+            id: registry_types::id::RowId::new(),
+            created_at: 0,
+            repo_id: registry_types::id::RepoId::new(),
+            digest: Digest::from_bytes([1; 32]),
+            finding_id: finding.into(),
+            adapter: adapter.map(str::to_owned),
+            finding_kind: Some(kind.to_owned()),
+            reason: "false positive".into(),
+            expires_at: i64::MAX,
+            approver_kind: "user".into(),
+            approver_id: Some("u".into()),
+            state: "active".into(),
+            ended_at: None,
+            ended_by_kind: None,
+            ended_by_id: None,
+        }
+    }
+
+    /// AD-64 step 2 (story 3.3 crit 4): an exempted finding no longer
+    /// counts, by id or alias and for the adapter it names; a malicious
+    /// verdict is exempted through its malware findings, or its
+    /// `<adapter>:malicious` id when it lists none.
+    #[test]
+    fn exemptions_drop_the_findings_they_name() {
+        let req = vec!["osv".to_owned()];
+        let base = set("api = 1\n[vulnerabilities]\ndeny_at = \"critical\"\n");
+        let mal = [verdict(
+            "osv",
+            "malicious",
+            json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]),
+            1,
+        )];
+        let with = |ex: &'static [Exemption]| PolicyInput {
+            exemptions: ex,
+            ..input(&req, &mal, "p")
+        };
+        let by_id: &'static [Exemption] = Box::leak(Box::new([exemption("MAL-1", None)]));
+        assert!(matches!(
+            base.decide(&with(by_id), true),
+            Outcome::Allow { .. }
+        ));
+        let other: &'static [Exemption] =
+            Box::leak(Box::new([exemption("MAL-1", Some("guarddog"))]));
+        assert!(matches!(
+            base.decide(&with(other), true),
+            Outcome::Quarantine { .. }
+        ));
+        // Alias, on a vuln that denies a new decision.
+        let crit = [verdict(
+            "osv",
+            "findings",
+            json!([vuln("1", "critical")]),
+            1,
+        )];
+        let alias: &'static [Exemption] =
+            Box::leak(Box::new([exemption_of("vuln", "CVE-1", Some("osv"))]));
+        let i = PolicyInput {
+            exemptions: alias,
+            ..input(&req, &crit, "p")
+        };
+        assert!(matches!(base.decide(&i, false), Outcome::Allow { .. }));
+        assert!(matches!(
+            base.decide(&input(&req, &crit, "p"), false),
+            Outcome::Deny { .. }
+        ));
+        // A malicious verdict that lists nothing.
+        let bare = [verdict("osv", "malicious", json!([]), 1)];
+        let q = base.decide(&input(&req, &bare, "p"), true);
+        assert!(
+            matches!(&q, Outcome::Quarantine { findings, .. } if findings[0].id == "osv:malicious"),
+            "{q:?}"
+        );
+        let synthetic: &'static [Exemption] =
+            Box::leak(Box::new([exemption("osv:malicious", None)]));
+        let i = PolicyInput {
+            exemptions: synthetic,
+            ..input(&req, &bare, "p")
+        };
+        assert!(matches!(base.decide(&i, true), Outcome::Allow { .. }));
+    }
+
+    /// Story 3.3 review F7: an exemption granted for a vulnerability never
+    /// clears a malware finding sharing its id or alias; one granted for
+    /// the malware finding does (OQ-31).
+    #[test]
+    fn a_vulnerability_exemption_never_clears_malware() {
+        let req = vec!["osv".to_owned()];
+        let base = set("api = 1\n[vulnerabilities]\ndeny_at = \"critical\"\n");
+        let mal = [verdict(
+            "osv",
+            "malicious",
+            json!([{ "id": "MAL-1", "aliases": ["GHSA-1"], "kind": "malware", "severity": "critical" }]),
+            1,
+        )];
+        let with = |ex: &'static [Exemption]| PolicyInput {
+            exemptions: ex,
+            ..input(&req, &mal, "p")
+        };
+        for (kind, finding) in [("vuln", "GHSA-1"), ("vuln", "MAL-1"), ("policy", "MAL-1")] {
+            let ex: &'static [Exemption] =
+                Box::leak(Box::new([exemption_of(kind, finding, Some("osv"))]));
+            assert!(
+                matches!(base.decide(&with(ex), true), Outcome::Quarantine { .. }),
+                "{kind} {finding}"
+            );
+        }
+        for finding in ["MAL-1", "GHSA-1"] {
+            let ex: &'static [Exemption] =
+                Box::leak(Box::new([exemption_of("malware", finding, Some("osv"))]));
+            assert!(
+                matches!(base.decide(&with(ex), true), Outcome::Allow { .. }),
+                "{finding}"
+            );
+        }
+    }
+
+    /// Story 3.3 review F8: a stored revision's set is rebuilt as it was.
+    #[test]
+    fn a_normalised_set_round_trips() {
+        let s = set("api = 1\nmin_age = \"3d\"\n[vulnerabilities]\ndeny_at = \"high\"\n");
+        let back = PolicySet::from_normalised(s.normalised());
+        assert_eq!(back.revision(), s.revision());
+        assert_eq!(
+            PolicySet::from_normalised(&json!({})).revision(),
+            PolicySet::builtin().revision()
+        );
     }
 
     #[test]
@@ -1907,5 +2137,29 @@ mod tests {
         for p in recorded["policy"].as_array().unwrap() {
             assert_eq!(p["inputs"], observed, "policy api {}", p["api"]);
         }
+    }
+
+    /// Story 3.3 meets 4.4: `ctx.exemptions` holds the active exemptions
+    /// passed in, by finding, adapter and kind only (no reason, approver
+    /// or expiry), sorted and without duplicates.
+    #[test]
+    fn the_context_shows_the_exemptions_that_apply() {
+        let ctx = decide_ctx(
+            &[],
+            &[],
+            &Value::Null,
+            &[
+                exemption_of("vuln", "GHSA-2", None),
+                exemption("CVE-1", Some("osv")),
+                exemption_of("vuln", "GHSA-2", None),
+            ],
+        );
+        assert_eq!(
+            ctx["exemptions"],
+            json!([
+                { "id": "CVE-1", "adapter": "osv", "kind": "malware" },
+                { "id": "GHSA-2", "adapter": null, "kind": "vuln" },
+            ])
+        );
     }
 }

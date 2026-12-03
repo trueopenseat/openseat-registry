@@ -54,6 +54,9 @@ async fn the_osv_adapter_passes_the_kit_as_a_process() {
         "unsupported",
         "outage",
         "egress",
+        "heartbeat",
+        "blob_url",
+        "epoch",
     ] {
         assert_eq!(r.scenarios[name].result, "pass", "{name}: {}", show(&r));
     }
@@ -78,6 +81,9 @@ async fn the_osv_adapter_passes_the_kit_embedded() {
         "unsupported",
         "outage",
         "egress",
+        "heartbeat",
+        "blob_url",
+        "epoch",
     ] {
         assert_eq!(r.scenarios[name].result, "pass", "{name}: {}", show(&r));
     }

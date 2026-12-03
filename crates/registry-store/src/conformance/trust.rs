@@ -5,6 +5,7 @@
 use super::*;
 use crate::repo::StoreError;
 use registry_types::JobState;
+use registry_types::id::RowId;
 use std::collections::BTreeMap;
 
 pub async fn scanner_registrations_are_compare_and_set<S: Store>(s: &S) {
@@ -249,6 +250,8 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
         flags: Some(vec![flag("B"), flag("A")]),
         not_before: Some(Some(T0 + 5)),
         approval: None,
+        publish_basis: None,
+        published_required: None,
     };
     let out = s.transition(&[w], Outbox::new(), T0 + 2).await.unwrap();
     assert_eq!(out[0].state, DecisionState::Published);
@@ -412,4 +415,270 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
             .unwrap()
             .contains(&digest(98))
     );
+}
+
+/// Story 3.3 (AD-62, AD-67, AD-69): announced scanner state by
+/// compare-and-set, rescan runs superseded by a newer epoch and paged by
+/// digest, exemptions ended once, and the basis a decision entered
+/// `published` on.
+pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "trusty").await;
+    let a = publish(s, &r, "a", "1.0", digest(31)).await;
+    assert_eq!(
+        a.publish_basis.as_deref(),
+        Some("verdicts"),
+        "the default basis"
+    );
+    assert_eq!(a.published_required, None, "none given");
+    // The required adapters ride with the basis (story 3.3 review F9).
+    let mut w = step(
+        &a,
+        DecisionState::Published,
+        DecisionState::Published,
+        MembershipOp::None,
+    );
+    w.extra.publish_basis = Some("exemption".into());
+    w.extra.published_required = Some(vec!["osv".into(), "stub".into()]);
+    let a = s
+        .transition(&[w], Outbox::new(), T0)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(a.publish_basis.as_deref(), Some("exemption"));
+    assert_eq!(
+        a.published_required,
+        Some(vec!["osv".to_owned(), "stub".to_owned()])
+    );
+    let b = publish(s, &r, "b", "1.0", digest(32)).await;
+    let state = |epoch: &str| ScannerState {
+        name: "osv".into(),
+        version: "1".into(),
+        db_epoch: epoch.into(),
+        announced_at: T0,
+        announced_by_kind: "worker".into(),
+        announced_by_id: None,
+    };
+    let run = |epoch: &str| RescanRun {
+        id: RowId::new(),
+        created_at: T0,
+        adapter: "osv".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        cursor: None,
+        enqueued: 0,
+        state: "running".into(),
+        finished_at: None,
+    };
+    let announce = |st: ScannerState, expected: Option<(String, String)>, rr: RescanRun| {
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Scanner {
+            state: st,
+            expected,
+        });
+        ob.trust(TrustWrite::RescanRun(rr));
+        ob
+    };
+    let r1 = run("e1");
+    s.write_outbox(announce(state("e1"), None, r1.clone()), T0)
+        .await
+        .unwrap();
+    assert_eq!(s.scanner_state("osv").await.unwrap(), Some(state("e1")));
+    // A stale compare-and-set writes nothing.
+    assert_eq!(
+        s.write_outbox(announce(state("e2"), None, run("e2")), T0)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(s.rescan_runs(10).await.unwrap().len(), 1);
+    let r2 = run("e2");
+    s.write_outbox(
+        announce(state("e2"), Some(("1".into(), "e1".into())), r2.clone()),
+        T0 + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.scanner_states().await.unwrap(), vec![state("e2")]);
+    assert_eq!(
+        s.rescan_run(r1.id).await.unwrap().unwrap().state,
+        "superseded",
+        "a newer epoch supersedes the running run"
+    );
+    // Paging: both digests, then the one after the cursor; a verdict at
+    // the run's epoch leaves the page.
+    let media = vec!["application/vnd.openseat.stub.archive".to_owned()];
+    let all = s
+        .rescan_page("osv", "1", "e2", T0, &media, None, 10)
+        .await
+        .unwrap();
+    let mut want = vec![a_digest(s, &a).await, a_digest(s, &b).await];
+    want.sort_by_key(ToString::to_string);
+    let mut got = all.clone();
+    got.sort_by_key(ToString::to_string);
+    assert_eq!(got, want);
+    let first = all[0].to_string();
+    let rest = s
+        .rescan_page("osv", "1", "e2", T0, &media, Some(&first), 10)
+        .await
+        .unwrap();
+    assert_eq!(rest, vec![all[1]]);
+    assert!(
+        s.rescan_page("osv", "1", "e2", T0, &[], None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::AdvanceRun {
+        id: r2.id,
+        cursor: Some(first.clone()),
+        enqueued: 1,
+        done: true,
+        at: T0 + 2,
+    });
+    s.write_outbox(ob.clone(), T0 + 2).await.unwrap();
+    let done = s.rescan_run(r2.id).await.unwrap().unwrap();
+    assert_eq!((done.state.as_str(), done.enqueued), ("done", 1));
+    assert_eq!(s.write_outbox(ob, T0 + 3).await, Err(StoreError::Conflict));
+
+    // Exemptions: granted, listed, due, ended once.
+    let e = Exemption {
+        id: RowId::new(),
+        created_at: T0,
+        repo_id: r.id,
+        digest: digest(31),
+        finding_id: "MAL-1".into(),
+        adapter: Some("osv".into()),
+        finding_kind: Some("malware".into()),
+        reason: "false positive".into(),
+        expires_at: T0 + 100,
+        approver_kind: "user".into(),
+        approver_id: Some("u1".into()),
+        state: "active".into(),
+        ended_at: None,
+        ended_by_kind: None,
+        ended_by_id: None,
+    };
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Exemption(e.clone()));
+    s.write_outbox(ob, T0).await.unwrap();
+    assert_eq!(s.exemption(e.id).await.unwrap(), Some(e.clone()));
+    assert_eq!(
+        s.exemptions(Some(r.id), Some(digest(31)), Some("active"))
+            .await
+            .unwrap(),
+        vec![e.clone()]
+    );
+    assert!(
+        s.exemptions(None, Some(digest(32)), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(s.due_exemptions(T0 + 99, 10).await.unwrap().is_empty());
+    assert_eq!(
+        s.due_exemptions(T0 + 100, 10).await.unwrap(),
+        vec![e.clone()]
+    );
+    assert!(e.active_at(T0 + 50) && !e.active_at(T0 + 100));
+    let end = TrustWrite::EndExemption {
+        id: e.id,
+        state: "expired".into(),
+        by_kind: "system".into(),
+        by_id: None,
+        at: T0 + 100,
+    };
+    let mut ob = Outbox::new();
+    ob.trust(end.clone());
+    s.write_outbox(ob.clone(), T0 + 100).await.unwrap();
+    let ended = s.exemption(e.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, "expired");
+    assert_eq!(ended.ended_at, Some(T0 + 100));
+    assert_eq!(
+        s.write_outbox(ob, T0 + 101).await,
+        Err(StoreError::Conflict)
+    );
+}
+
+async fn a_digest<S: Store>(s: &S, d: &Decision) -> Digest {
+    s.artifact(d.artifact_id).await.unwrap().unwrap().digest
+}
+
+/// Story 3.3 review F2, F12: an epoch announced again starts a new run
+/// and the earlier run keeps its row; a `scanning` decision is in a run's
+/// page.
+pub async fn announced_runs_keep_their_history<S: Store>(s: &S) {
+    let state = |epoch: &str| ScannerState {
+        name: "osv".into(),
+        version: "1".into(),
+        db_epoch: epoch.into(),
+        announced_at: T0,
+        announced_by_kind: "worker".into(),
+        announced_by_id: None,
+    };
+    let run = |epoch: &str| RescanRun {
+        id: RowId::new(),
+        created_at: T0,
+        adapter: "osv".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        cursor: None,
+        enqueued: 0,
+        state: "running".into(),
+        finished_at: None,
+    };
+    let announce = |epoch: &str, expected: Option<(String, String)>, rr: RescanRun| {
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Scanner {
+            state: state(epoch),
+            expected,
+        });
+        ob.trust(TrustWrite::RescanRun(rr));
+        ob
+    };
+    let mut prev: Option<(String, String)> = None;
+    // F12: e1, e2, then e1 again: three runs, the first keeps its row.
+    let (r1, r2, r3) = (run("e1"), run("e2"), run("e1"));
+    for (epoch, r) in [("e1", &r1), ("e2", &r2), ("e1", &r3)] {
+        s.write_outbox(announce(epoch, prev.clone(), r.clone()), T0 + 1)
+            .await
+            .unwrap();
+        prev = Some(("1".into(), epoch.into()));
+    }
+    let first = s
+        .rescan_run(r1.id)
+        .await
+        .unwrap()
+        .expect("the first run is kept");
+    assert_eq!(first.state, "superseded");
+    assert_eq!(
+        s.rescan_run(r2.id).await.unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(s.rescan_run(r3.id).await.unwrap().unwrap().state, "running");
+    let open = s.running_rescan_runs().await.unwrap();
+    assert_eq!(open.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r3.id]);
+    // F2: a decision still `scanning` is rescanned too.
+    let (_, repo) = org_and_repo(s, "held").await;
+    let w = stage_write(&repo, "held", "1.0", digest(41));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("expected a new decision");
+    };
+    s.transition(
+        &[step(
+            &d,
+            DecisionState::Staged,
+            DecisionState::Scanning,
+            MembershipOp::None,
+        )],
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    let media = vec!["application/vnd.openseat.stub.archive".to_owned()];
+    let page = s
+        .rescan_page("osv", "1", "e1", T0, &media, None, 10)
+        .await
+        .unwrap();
+    assert!(page.contains(&digest(41)), "{page:?}");
 }

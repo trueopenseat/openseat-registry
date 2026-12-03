@@ -77,7 +77,10 @@ jobs:
       # Story 3.1 crit 8 (E03 R11, OKR-5): the adapter conformance kit ran
       # in the Test step over the OSV adapter (its own process and
       # embedded), the E01 stub and a content-class stub; crit 9 (R14):
-      # the scan-latency load run wrote load-scan-report.json above.
+      # the scan-latency load run wrote load-scan-report.json above. Story
+      # 3.3 adds the kit's heartbeat, blob_url and epoch scenarios, and
+      # crit 3 (R9, R13): the rescan load run wrote load-rescan-report.json
+      # (rescan rate, first fetch overtaking, cached-index p95).
       # Publish the kit's matrix.
       - name: Adapter conformance kit reports
         if: always()
@@ -96,9 +99,9 @@ jobs:
   # trust suite, the client harness's auth scenarios, the load suite's auth
   # lookup run, the sign-in suite, the audit and download-log suite, the
   # download-log load run, the policies suite (story 3.2), the decide()
-  # policies suite (story 4.4), the extension SDK suite (story 4.3) and the
-  # trusted
-  # publishing suite (story 2.3). They are
+  # policies suite (story 4.4), the extension SDK suite (story 4.3), the
+  # trusted publishing suite (story 2.3) and the feed quarantine suite
+  # (story 3.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -160,6 +163,12 @@ jobs:
       # two-person rule, re-evaluation without rescans.
       - name: Declarative policies and review (story 3.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test policies --locked
+      # Story 3.3 crit 1, 2, 4-7 (E03 R7-R9, R12, R13; UJ-4): a feed hit
+      # quarantines everywhere (three serving replicas), the evidence
+      # export, exemptions, released_clean, admin quarantine and clear, and
+      # the gate audit.
+      - name: Feed quarantine and the gate audit (story 3.3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test feed_quarantine --locked
       # Story 4.4 crit 1-5 (E04 R7): a Starlark decide() script refines a
       # policy set, fails closed and is part of the revision.
       - name: Starlark decide() policies (story 4.4) on Postgres ${{ matrix.postgres }}

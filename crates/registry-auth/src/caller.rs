@@ -22,6 +22,8 @@ pub enum Target<'a> {
         package: &'a str,
     },
     Pool(&'a str),
+    /// The adapter a worker answers for (story 3.3 review F11).
+    Scanner(&'a str),
 }
 
 impl Target<'_> {
@@ -35,6 +37,7 @@ impl Target<'_> {
                 org, repo, package, ..
             } => format!("{org}/{repo}/{package}"),
             Target::Pool(p) => format!("pool/{p}"),
+            Target::Scanner(s) => format!("scanner/{s}"),
         }
     }
 
@@ -55,8 +58,9 @@ impl Target<'_> {
 /// against the request's package name).
 fn resource_covers(r: &Resource, t: &Target) -> bool {
     match (r, t) {
-        (Resource::Pool(a), Target::Pool(b)) => a == b,
-        (Resource::Pool(_), _) | (_, Target::Pool(_)) => false,
+        (Resource::Pool(a), Target::Pool(b)) | (Resource::Scanner(a), Target::Scanner(b)) => a == b,
+        (Resource::Pool(_) | Resource::Scanner(_), _)
+        | (_, Target::Pool(_) | Target::Scanner(_)) => false,
         (Resource::Installation, _) => true,
         (Resource::Org(o), Target::Org(p)) => o == p,
         (Resource::Org(o), Target::Repo { org, .. } | Target::Package { org, .. }) => o == org,
@@ -400,6 +404,30 @@ impl Caller {
     }
 }
 
+impl Caller {
+    /// The adapters the caller may announce and post scan results for:
+    /// `None` for every adapter (the bootstrap admin and `admin` on `*`),
+    /// else those of its `(jobs:lease, scanner/<name>)` grants that every
+    /// rights set allows (story 3.3 review F11).
+    pub fn lease_scanners(&self) -> Option<Vec<String>> {
+        if self.can(Action::Admin, &Target::Installation) {
+            return None;
+        }
+        let mut names: Vec<String> = self
+            .grants
+            .iter()
+            .filter_map(|g| match (&g.action, &g.resource) {
+                (Action::JobsLease, Resource::Scanner(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .filter(|s| self.can(Action::JobsLease, &Target::Scanner(s)))
+            .collect();
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+}
+
 /// What two grants both allow, when it is itself a grant: the narrower
 /// action on the narrower resource (a package-level `read` allows nothing
 /// and is dropped).
@@ -575,6 +603,20 @@ mod tests {
         assert!(admin.require(Action::Admin, &PRIVATE).is_ok());
         assert_eq!(admin.lease_pools(), None);
         assert_eq!(alice(vec![g("read", "acme/*")]).lease_pools(), Some(vec![]));
+        // Story 3.3 review F11: the adapters a worker answers for.
+        assert_eq!(admin.lease_scanners(), None);
+        let osv = Caller::worker(
+            Principal::worker_token("w"),
+            vec![
+                g("jobs:lease", "pool/scanners"),
+                g("jobs:lease", "scanner/osv"),
+            ],
+        );
+        assert_eq!(osv.lease_scanners(), Some(vec!["osv".to_owned()]));
+        assert_eq!(osv.lease_pools(), Some(vec!["scanners".to_owned()]));
+        assert!(osv.can(Action::JobsLease, &Target::Scanner("osv")));
+        assert!(!osv.can(Action::JobsLease, &Target::Scanner("stub")));
+        assert_eq!(worker.lease_scanners(), Some(vec![]));
     }
 
     #[test]

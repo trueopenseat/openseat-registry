@@ -813,6 +813,62 @@ pub trait PolicyRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Flag>>> + Send;
 }
 
+/// E03 story 3.3: announced scanner state, rescan runs and exemptions
+/// (AD-62, AD-67). Writes go through [`crate::Outbox::trust`].
+pub trait TrustRepo: Send + Sync {
+    fn scanner_state(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<ScannerState>>> + Send;
+    /// Every adapter's announced state, by name.
+    fn scanner_states(&self) -> impl Future<Output = StoreResult<Vec<ScannerState>>> + Send;
+    fn rescan_run(&self, id: RowId) -> impl Future<Output = StoreResult<Option<RescanRun>>> + Send;
+    /// The newest runs first, at most `limit`.
+    fn rescan_runs(&self, limit: i64) -> impl Future<Output = StoreResult<Vec<RescanRun>>> + Send;
+    /// The runs still `running`, oldest first (the sweep that re-arms a
+    /// dead fan-out; story 3.3 review F5).
+    fn running_rescan_runs(&self) -> impl Future<Output = StoreResult<Vec<RescanRun>>> + Send;
+    /// The latest `not_before` of a rescan (priority `RESCAN`) scan job
+    /// still waiting to run: where the installation-wide rescan schedule
+    /// continues (story 3.3 review F13).
+    fn last_rescan_slot(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// One page of a run (AD-62): digests after `after`, in digest order,
+    /// with a current decision in `scanning` (a held or still-scanned file
+    /// would otherwise publish on older data; story 3.3 review F2),
+    /// `published`, `yanked`, `awaiting_review` or `quarantined` for any
+    /// reason but `lifecycle.admin_quarantine`,
+    /// of one of `media_types`, and no verdict by `adapter` at
+    /// (`version`, `epoch`) recorded since `since` (the run's start): a
+    /// verdict an adapter gave at that epoch before announcing it is
+    /// judged again now that the epoch is current (story 3.3 review F1).
+    #[allow(clippy::too_many_arguments)]
+    fn rescan_page(
+        &self,
+        adapter: &str,
+        version: &str,
+        epoch: &str,
+        since: Millis,
+        media_types: &[String],
+        after: Option<&str>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    fn exemption(&self, id: RowId) -> impl Future<Output = StoreResult<Option<Exemption>>> + Send;
+    /// Exemptions of a repository (`None`: every repository) and digest,
+    /// oldest first, in `state` when given.
+    fn exemptions(
+        &self,
+        repo: Option<RepoId>,
+        digest: Option<Digest>,
+        state: Option<&str>,
+    ) -> impl Future<Output = StoreResult<Vec<Exemption>>> + Send;
+    /// Active exemptions whose expiry is at or before `now`, oldest first.
+    fn due_exemptions(
+        &self,
+        now: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Exemption>>> + Send;
+}
+
 /// Named fenced leases (Hub `LeaseRepo`, verbatim semantics).
 pub trait LeaseRepo: Send + Sync {
     /// Takes or renews the lease; `None` while another holder's is valid.
@@ -1099,6 +1155,7 @@ pub trait StoreMeta: Send + Sync {
 /// Everything a registry store provides.
 pub trait Store:
     ScannerRepo
+    + TrustRepo
     + PolicyRepo
     + OrgRepo
     + RepositoryRepo
@@ -1123,6 +1180,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: ScannerRepo
+        + TrustRepo
         + PolicyRepo
         + OrgRepo
         + RepositoryRepo

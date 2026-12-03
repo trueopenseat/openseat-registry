@@ -70,6 +70,12 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Rearm,
         max_attempts: 5,
     },
+    KindSpec {
+        name: kind::RESCAN_FANOUT,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 5,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -161,6 +167,32 @@ pub fn reevaluate_decision_job(repo: RepoId, artifact: ArtifactId, at: Millis) -
         timeout_ms: 300_000,
         pool: None,
         not_before: Some(at),
+    }
+}
+
+/// One page of rescan run `run` (key `rescan:<adapter>:<version>:<db_epoch>`,
+/// AD-62): rearmed until the run is done or superseded.
+pub fn rescan_fanout_job(adapter: &str, version: &str, epoch: &str, run: RowId) -> NewJob {
+    NewJob {
+        kind: kind::RESCAN_FANOUT.to_owned(),
+        // One job per run: an epoch announced again is a new run, never
+        // the earlier run's job re-armed (story 3.3 review F12).
+        idempotency_key: format!(
+            "rescan:{}:{}:{}:{run}",
+            key_part(adapter),
+            key_part(version),
+            key_part(epoch)
+        ),
+        priority: priority::RESCAN,
+        max_attempts: spec(kind::RESCAN_FANOUT).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "run_id": run.to_string(), "adapter": adapter }),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
     }
 }
 
