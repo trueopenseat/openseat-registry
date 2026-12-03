@@ -522,6 +522,21 @@ impl Reg {
             .unwrap_or_default()
     }
 
+    /// Waits until the jobs of `kind` satisfy `check`. A decision commits
+    /// before its job is marked `done`, so a test that saw the decision
+    /// change waits here rather than reading the jobs once.
+    pub async fn wait_jobs(&self, kind: &str, check: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        for _ in 0..400 {
+            let jobs = self.jobs(kind).await;
+            if check(&jobs) {
+                return jobs;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let jobs = self.jobs(kind).await;
+        panic!("{kind} jobs never held: {jobs:?}");
+    }
+
     /// The current decisions of a repository's package.
     pub async fn files(&self, repo: &str, package: &str) -> Vec<Value> {
         self.admin_get(&format!(
