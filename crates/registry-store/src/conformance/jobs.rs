@@ -122,6 +122,66 @@ pub async fn rearm_kinds_run_again<S: Store>(s: &S) {
     assert_eq!(back.attempts, 0);
 }
 
+/// A render that failed or lost its lease waits out a retry backoff; a
+/// change enqueued meanwhile is new work and must not wait for it (CI
+/// flake of PR #6 and #7: a test's clock jump expired a render's lease,
+/// the reaper backed it off ~5 s, and the next change's render waited).
+pub async fn a_change_never_waits_out_a_failed_renders_backoff<S: Store>(s: &S) {
+    let render = || new_job("index.render", "render:r:b", 20, Dedupe::Rearm);
+    let q = lease_query(&["index.render"], &[], 1);
+    let backoff = |_: i64, _| 5_000;
+
+    // Lost its lease (reaped): an enqueue afterwards runs it now.
+    enqueue(s, vec![render()], T0).await;
+    let j = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    let reaped = s.reap_expired(T0 + 60_000, &backoff, None).await.unwrap();
+    assert_eq!(reaped[0].not_before, T0 + 65_000, "a plain retry backs off");
+    assert!(s.lease_jobs(&q, T0 + 60_001).await.unwrap().is_empty());
+    enqueue(s, vec![render()], T0 + 60_002).await;
+    let again = s.job(j.id).await.unwrap().unwrap();
+    assert_eq!(again.state, JobState::Failed);
+    assert_eq!(again.not_before, T0 + 60_002);
+    assert_eq!(
+        again.attempts, 1,
+        "attempts stay: a broken render still dies"
+    );
+    let j2 = s.lease_jobs(&q, T0 + 60_002).await.unwrap().remove(0);
+    assert_eq!(j2.id, j.id);
+
+    // Failed: likewise.
+    s.fail_job(j2.id, j2.fencing, "boom", 5_000, T0 + 60_003)
+        .await
+        .unwrap();
+    assert!(s.lease_jobs(&q, T0 + 60_004).await.unwrap().is_empty());
+    enqueue(s, vec![render()], T0 + 60_005).await;
+    let j3 = s.lease_jobs(&q, T0 + 60_005).await.unwrap().remove(0);
+    assert_eq!(j3.attempts, 3);
+
+    // Enqueued while running (re-armed), then the run lost its lease: no
+    // backoff either.
+    let mut other = new_job("index.render", "render:r:c", 20, Dedupe::Rearm);
+    other.max_attempts = 5;
+    enqueue(s, vec![other.clone()], T0).await;
+    let k = s.lease_jobs(&q, T0).await.unwrap().remove(0);
+    assert_eq!(k.idempotency_key, "render:r:c");
+    enqueue(s, vec![other], T0 + 1).await;
+    let reaped = s.reap_expired(T0 + 70_000, &backoff, None).await.unwrap();
+    let k2 = reaped.iter().find(|r| r.id == k.id).unwrap();
+    assert_eq!(k2.not_before, T0 + 70_000);
+    assert!(!k2.rearm);
+
+    // A forever kind still backs off whatever is enqueued.
+    let scan = || new_job("scan", "scan:b", 20, Dedupe::Forever);
+    enqueue(s, vec![scan()], T0).await;
+    let sq = lease_query(&["scan"], &[], 1);
+    let sj = s.lease_jobs(&sq, T0).await.unwrap().remove(0);
+    s.fail_job(sj.id, sj.fencing, "boom", 5_000, T0)
+        .await
+        .unwrap();
+    enqueue(s, vec![scan()], T0 + 1).await;
+    assert!(s.lease_jobs(&sq, T0 + 1).await.unwrap().is_empty());
+}
+
 pub async fn leases_follow_priority_capabilities_and_fencing<S: Store>(s: &S) {
     let mut needs_stub = new_job("scan", "scan:caps", 0, Dedupe::Forever);
     needs_stub.capabilities_required = vec!["adapter:stub".to_owned()];

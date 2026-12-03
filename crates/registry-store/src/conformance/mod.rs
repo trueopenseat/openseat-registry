@@ -40,6 +40,7 @@ where
     crud::leases(&open().await).await;
     jobs::enqueue_dedupes_and_raises_priority(&open().await).await;
     jobs::rearm_kinds_run_again(&open().await).await;
+    jobs::a_change_never_waits_out_a_failed_renders_backoff(&open().await).await;
     jobs::leases_follow_priority_capabilities_and_fencing(&open().await).await;
     jobs::unleasable_jobs_never_starve_leasable_ones(&open().await).await;
     jobs::results_are_fenced_and_idempotent(&open().await).await;
