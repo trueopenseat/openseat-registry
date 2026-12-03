@@ -78,7 +78,8 @@ pub(crate) fn artifact_prefixed(r: &AnyRow, p: &str) -> StoreResult<Artifact> {
 }
 
 pub(crate) const DECISION_COLS: &str = "id, created_at, updated_at, revision, repo_id, \
-    artifact_id, policy_revision, current, state, reason, flagged, package, version, filename";
+    artifact_id, policy_revision, current, state, reason, flagged, package, version, filename, \
+    not_before";
 
 pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
     Ok(Decision {
@@ -96,6 +97,7 @@ pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
         package: get(r, "package")?,
         version: get(r, "version")?,
         filename: get(r, "filename")?,
+        not_before: get(r, "not_before")?,
     })
 }
 

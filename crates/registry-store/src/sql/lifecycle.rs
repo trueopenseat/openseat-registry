@@ -36,9 +36,18 @@ impl SqlStore {
         now: Millis,
     ) -> StoreResult<Vec<Decision>> {
         for w in writes {
+            let x = &w.extra;
+            // A state-keeping write leaves `reason` as it is unless it
+            // names one (story 3.2: revision moves, flags, timers,
+            // approvals).
+            let keep_reason = w.from == w.to && w.reason.is_none();
             let changed = sqlx::query(
-                "UPDATE decisions SET state = $1, reason = $2, updated_at = $3,
-                    revision = revision + 1
+                "UPDATE decisions SET state = $1,
+                    reason = CASE WHEN $7 = 1 THEN reason ELSE $2 END,
+                    updated_at = $3, revision = revision + 1,
+                    policy_revision = COALESCE($8, policy_revision),
+                    not_before = CASE WHEN $9 = 1 THEN $10 ELSE not_before END,
+                    flagged = CASE WHEN $11 = 1 THEN $12 ELSE flagged END
                  WHERE id = $4 AND state = $5 AND current = 1
                    AND ($6 < 0 OR revision = $6)",
             )
@@ -48,6 +57,12 @@ impl SqlStore {
             .bind(w.decision_id.to_string())
             .bind(w.from.as_str())
             .bind(w.expected_revision.unwrap_or(-1))
+            .bind(i64::from(keep_reason))
+            .bind(x.policy_revision.clone())
+            .bind(i64::from(x.not_before.is_some()))
+            .bind(x.not_before.flatten())
+            .bind(i64::from(x.flags.is_some()))
+            .bind(i64::from(x.flags.as_ref().is_some_and(|f| !f.is_empty())))
             .execute(&mut **tx)
             .await
             .map_err(map_error)?
@@ -57,6 +72,15 @@ impl SqlStore {
                     Some(_) => StoreError::Conflict,
                     None => StoreError::NotFound,
                 });
+            }
+            if let Some(flags) = &x.flags {
+                let d = Self::decision_in(tx, w.decision_id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                super::policies::replace_flags(tx, d.repo_id, d.artifact_id, flags, now).await?;
+            }
+            if let Some(a) = &x.approval {
+                super::policies::insert_approval(tx, a).await?;
             }
         }
         let seqs = write_outbox(self, tx, outbox, now).await?;
@@ -429,11 +453,48 @@ impl LifecycleRepo for SqlStore {
         rows.iter().map(decision_from).collect()
     }
 
+    async fn due_holds(&self, now: Millis, limit: i64) -> StoreResult<Vec<Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+             WHERE d.current = 1 AND d.state = 'scanning'
+               AND d.not_before IS NOT NULL AND d.not_before <= $1
+             ORDER BY a.digest LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|t| t.parse().map_err(|_| super::corrupt("digest", t)))
+            .collect()
+    }
+
+    async fn decisions_in_state(
+        &self,
+        state: DecisionState,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> StoreResult<Vec<Decision>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions
+             WHERE state = $1 AND current = 1 AND id > $2
+             ORDER BY id LIMIT $3"
+        )))
+        .bind(state.as_str())
+        .bind(after.map(|a| a.to_string()).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(decision_from).collect()
+    }
+
     async fn scanning_for_digest(&self, digest: Digest) -> StoreResult<Vec<(Decision, Artifact)>> {
         let rows = sqlx::query(
             "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
                 d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
-                d.filename,
+                d.filename, d.not_before,
                 a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
                 a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
                 a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
@@ -455,7 +516,7 @@ impl LifecycleRepo for SqlStore {
         let rows = sqlx::query(
             "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
                 d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
-                d.filename,
+                d.filename, d.not_before,
                 a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
                 a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
                 a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,

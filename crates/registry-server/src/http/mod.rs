@@ -11,6 +11,7 @@ mod eco;
 mod identity;
 mod jobs;
 mod oauth;
+mod policy;
 
 use crate::app::AppState;
 use axum::Router;

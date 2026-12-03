@@ -32,8 +32,13 @@ pub async fn migrations_are_recorded<S: Store>(s: &S) {
     let applied = s.applied_migrations().await.unwrap();
     assert!(!applied.is_empty());
     let numbers: Vec<i64> = applied.iter().map(|m| m.number).collect();
-    let expected: Vec<i64> = (1..=s.schema_version()).collect();
-    assert_eq!(numbers, expected);
+    // Applied in order from 1 up to the newest the binary embeds. A
+    // number may be missing while the story that owns it is on another
+    // branch (0009, story 2.3, while 0010 is story 3.2's): numbers are
+    // reserved per story and renumbered at merge, never reused.
+    assert_eq!(numbers.first(), Some(&1));
+    assert_eq!(numbers.last(), Some(&s.schema_version()));
+    assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
     for m in &applied {
         assert!(m.min_compatible >= 1 && m.min_compatible <= m.number);
         assert!(m.applied_at > 0);
@@ -268,6 +273,7 @@ pub async fn transitions_and_membership<S: Store>(s: &S) {
                     open_event: open,
                     yanked: true,
                 },
+                extra: Default::default(),
             }],
             ob,
             T0 + 1,
@@ -292,6 +298,7 @@ pub async fn transitions_and_membership<S: Store>(s: &S) {
         reason: None,
         expected_revision: Some(d.revision),
         membership: MembershipOp::None,
+        extra: Default::default(),
     };
     assert_eq!(
         s.transition(&[stale], outbox(vec![event("decision.unyanked", d.id)]), T0)
@@ -311,6 +318,7 @@ pub async fn transitions_and_membership<S: Store>(s: &S) {
             reason: Some("lifecycle.scanner_unavailable".to_owned()),
             expected_revision: None,
             membership: MembershipOp::Close { event: close },
+            extra: Default::default(),
         }],
         ob,
         T0 + 2,

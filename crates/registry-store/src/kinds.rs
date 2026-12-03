@@ -4,8 +4,9 @@
 
 use crate::model::{Dedupe, NewJob};
 use registry_types::Digest;
+use registry_types::Millis;
 use registry_types::event::{kind, priority};
-use registry_types::id::{RepoId, RowId};
+use registry_types::id::{ArtifactId, RepoId, RowId};
 use serde_json::Value;
 
 /// The pool scan jobs are leased from until E03's adapter registration
@@ -63,6 +64,12 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Forever,
         max_attempts: 3,
     },
+    KindSpec {
+        name: kind::POLICY_REEVALUATE,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 5,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -91,6 +98,7 @@ pub fn scan_job(
         subject_digest: Some(digest),
         timeout_ms,
         pool: Some(SCAN_POOL.to_owned()),
+        not_before: None,
     }
 }
 
@@ -109,6 +117,50 @@ pub fn render_job(repo: RepoId, package: Option<&str>) -> NewJob {
         subject_digest: None,
         timeout_ms: 60_000,
         pool: None,
+        not_before: None,
+    }
+}
+
+/// Re-evaluates every current decision of a repository under its
+/// effective policy (key `reeval:repo:<repo_id>`; AD-65), without scans.
+/// Rearmed: a policy change during a run runs it once more.
+pub fn reevaluate_repo_job(repo: RepoId) -> NewJob {
+    NewJob {
+        kind: kind::POLICY_REEVALUATE.to_owned(),
+        idempotency_key: format!("reeval:repo:{repo}"),
+        priority: priority::RENDER,
+        max_attempts: spec(kind::POLICY_REEVALUATE).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string() }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// A timer re-evaluating one decision at `at` (a min_age release, AD-64,
+/// OQ-39): key `reeval:decision:<repo_id>:<artifact_id>:<at>`, one per
+/// release time, so a later timer never folds into a finished one.
+pub fn reevaluate_decision_job(repo: RepoId, artifact: ArtifactId, at: Millis) -> NewJob {
+    NewJob {
+        kind: kind::POLICY_REEVALUATE.to_owned(),
+        idempotency_key: format!("reeval:decision:{repo}:{artifact}:{at}"),
+        priority: priority::RENDER,
+        max_attempts: spec(kind::POLICY_REEVALUATE).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Forever,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "artifact_id": artifact.to_string(),
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: Some(at),
     }
 }
 
@@ -160,6 +212,7 @@ pub fn snapshot_render_job(date: &str) -> NewJob {
         subject_digest: None,
         timeout_ms: 60_000,
         pool: None,
+        not_before: None,
     }
 }
 
@@ -212,6 +265,7 @@ pub fn fetch_job(
         subject_digest: None,
         timeout_ms: 300_000,
         pool: None,
+        not_before: None,
     }
 }
 
@@ -231,6 +285,7 @@ pub fn seed_job(repo: RepoId, seed: RowId) -> NewJob {
         subject_digest: None,
         timeout_ms: 300_000,
         pool: None,
+        not_before: None,
     }
 }
 
@@ -252,6 +307,7 @@ pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
         subject_digest: None,
         timeout_ms: 300_000,
         pool: None,
+        not_before: None,
     }
 }
 

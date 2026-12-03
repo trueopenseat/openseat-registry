@@ -91,6 +91,16 @@ struct StubToml {
     verdict: Option<String>,
     #[serde(default)]
     scan_delay_ms: Option<u64>,
+    /// Story 3.2: what the `findings` verdict's finding is (`vuln`,
+    /// `secret`, `ai-risk`, `policy`; default `policy`).
+    #[serde(default)]
+    finding_kind: Option<String>,
+    /// Its severity (default `high`).
+    #[serde(default)]
+    severity: Option<String>,
+    /// Its id (default `STUB-VULN-1`).
+    #[serde(default)]
+    finding_id: Option<String>,
 }
 
 fn is_name(s: &str) -> bool {
@@ -227,12 +237,24 @@ impl RepoType for StubType {
             .as_ref()
             .and_then(|m| m.verdict.clone())
             .unwrap_or_else(|| "clean".to_owned());
-        let delay = m.and_then(|m| m.scan_delay_ms).unwrap_or(0);
+        let delay = m.as_ref().and_then(|m| m.scan_delay_ms).unwrap_or(0);
+        let mut extra = json!({ "verdict": verdict, "scan_delay_ms": delay });
+        if let Some(m) = &m {
+            for (k, v) in [
+                ("finding_kind", &m.finding_kind),
+                ("severity", &m.severity),
+                ("finding_id", &m.finding_id),
+            ] {
+                if let Some(v) = v {
+                    extra[k] = json!(v);
+                }
+            }
+        }
         Ok(json!({
             "purl": a.purl,
             "name": a.package,
             "version": a.version,
-            "extra": { "verdict": verdict, "scan_delay_ms": delay },
+            "extra": extra,
         }))
     }
 
@@ -367,6 +389,24 @@ pub fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
         .into_inner()
         .and_then(|gz| gz.finish())
         .expect("in-memory gzip")
+}
+
+/// A stub archive whose `findings` verdict declares one finding of
+/// `kind` and `severity` with id `id` (story 3.2).
+pub fn stub_archive_finding(
+    name: &str,
+    version: &str,
+    kind: &str,
+    severity: &str,
+    id: &str,
+) -> Vec<u8> {
+    let toml = format!(
+        "name = \"{name}\"\nversion = \"{version}\"\nverdict = \"findings\"\nfinding_kind = \"{kind}\"\nseverity = \"{severity}\"\nfinding_id = \"{id}\"\n"
+    );
+    tar_gz(&[
+        ("STUB.toml", toml.as_bytes()),
+        ("README", b"a stub package\n"),
+    ])
 }
 
 /// A valid stub archive.

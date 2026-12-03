@@ -48,6 +48,19 @@ pub const SCANNER_REGISTERED: &str = "scanner.registered";
 pub const SCANNER_UPDATED: &str = "scanner.updated";
 /// E03: a registration is gone from the config.
 pub const SCANNER_REMOVED: &str = "scanner.removed";
+/// E03 (AD-68): the flag set of a published decision grew (an annotation,
+/// not a state; membership unchanged).
+pub const DECISION_FLAGGED: &str = "decision.flagged";
+/// E03: every flagging finding of a decision is gone.
+pub const DECISION_UNFLAGGED: &str = "decision.unflagged";
+/// E03 (AD-65): a policy change moved a current decision to a new policy
+/// revision (story 3.2: in place, `previous_revision` in the payload).
+pub const DECISION_REEVALUATED: &str = "decision.reevaluated";
+/// E03 (AD-66): one approval or rejection by a reviewer.
+pub const DECISION_APPROVAL_RECORDED: &str = "decision.approval_recorded";
+/// E03 (AD-63): an organisation or repository policy set was saved or
+/// removed.
+pub const POLICY_UPDATED: &str = "policy.updated";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
@@ -68,6 +81,8 @@ pub mod subject {
     pub const SESSION: &str = "session";
     /// E03: an adapter registration (id = its name).
     pub const SCANNER: &str = "scanner";
+    /// E03: an organisation or repository policy set (id = its row id).
+    pub const POLICY_SET: &str = "policy_set";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).
@@ -79,6 +94,9 @@ pub mod kind {
     pub const PROXY_SEED: &str = "proxy.seed";
     /// Handles one package of a seed: metadata read, then fetches.
     pub const PROXY_SEED_PACKAGE: &str = "proxy.seed_package";
+    /// E03 (AD-65): re-evaluates a repository's current decisions after a
+    /// policy change, or one decision at a timer (min_age), without scans.
+    pub const POLICY_REEVALUATE: &str = "policy.reevaluate";
 }
 
 /// Job priority bands: lower runs first (AD-32).

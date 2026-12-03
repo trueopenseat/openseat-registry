@@ -242,6 +242,21 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<DecisionId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// Digests with a current `scanning` decision whose `min_age` hold
+    /// (`not_before`) is due at `now` (the release sweep, OQ-39).
+    fn due_holds(
+        &self,
+        now: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// Current decisions in `state` in every repository, ordered by id,
+    /// ids after `after` (the review queue, AD-66).
+    fn decisions_in_state(
+        &self,
+        state: DecisionState,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
     /// Current decisions in state `scanning` whose artifact has `digest`,
     /// in any repository.
     fn scanning_for_digest(
@@ -722,6 +737,66 @@ pub trait ScannerRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
+/// Policy sets, revisions, approvals and flags (E03 AD-63, AD-66, AD-68).
+pub trait PolicyRepo: Send + Sync {
+    /// The organisation's default set (`repo = None`) or a repository's.
+    fn policy_set(
+        &self,
+        org: OrgId,
+        repo: Option<RepoId>,
+    ) -> impl Future<Output = StoreResult<Option<PolicySetRow>>> + Send;
+    /// Every set of the organisation, its default included.
+    fn policy_sets_of_org(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = StoreResult<Vec<PolicySetRow>>> + Send;
+    /// Saves the set of `set.org_id`/`set.repo_id` (insert, or update
+    /// source and normalised, `revision + 1`), compare-and-set on
+    /// `expected` (the revision read last; `Some(0)`: must not exist) when
+    /// given; records `revisions` (immutable, idempotent by hash) and the
+    /// outbox in the same transaction. Returns the stored row.
+    fn put_policy_set(
+        &self,
+        set: &PolicySetRow,
+        expected: Option<i64>,
+        revisions: &[PolicyRevisionRow],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<PolicySetRow>> + Send;
+    /// Removes a repository's set; [`StoreError::NotFound`] when it has
+    /// none, [`StoreError::Conflict`] when `expected` is given and is not
+    /// its revision (compare-and-set, `If-Match`).
+    fn delete_policy_set(
+        &self,
+        org: OrgId,
+        repo: RepoId,
+        expected: Option<i64>,
+        revisions: &[PolicyRevisionRow],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn policy_revision(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = StoreResult<Option<PolicyRevisionRow>>> + Send;
+    /// The approvals recorded on a decision, oldest first.
+    fn approvals(
+        &self,
+        decision: DecisionId,
+    ) -> impl Future<Output = StoreResult<Vec<Approval>>> + Send;
+    /// Repositories holding a current, still movable decision made under
+    /// a built-in revision (`builtin:…`, E01/E02 binaries): the first
+    /// start of story 3.2 re-evaluates them (AD-65 rollout).
+    fn repos_with_builtin_decisions(&self)
+    -> impl Future<Output = StoreResult<Vec<RepoId>>> + Send;
+    /// The findings behind a file's `flagged` annotation.
+    fn decision_flags(
+        &self,
+        repo: RepoId,
+        artifact: ArtifactId,
+    ) -> impl Future<Output = StoreResult<Vec<Flag>>> + Send;
+}
+
 /// Named fenced leases (Hub `LeaseRepo`, verbatim semantics).
 pub trait LeaseRepo: Send + Sync {
     /// Takes or renews the lease; `None` while another holder's is valid.
@@ -938,6 +1013,7 @@ pub trait StoreMeta: Send + Sync {
 /// Everything a registry store provides.
 pub trait Store:
     ScannerRepo
+    + PolicyRepo
     + OrgRepo
     + RepositoryRepo
     + LifecycleRepo
@@ -960,6 +1036,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: ScannerRepo
+        + PolicyRepo
         + OrgRepo
         + RepositoryRepo
         + LifecycleRepo

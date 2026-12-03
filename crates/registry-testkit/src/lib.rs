@@ -5,7 +5,8 @@
 //! `test-fixtures`; never shipped.
 //!
 //! Stub archive: a `.tar.gz` holding `STUB.toml`
-//! `{name, version, verdict? = "clean"|"findings"|"malicious", scan_delay_ms?}`.
+//! `{name, version, verdict? = "clean"|"findings"|"malicious", scan_delay_ms?,
+//! finding_kind?, severity?, finding_id?}`.
 //! The type parses `STUB.toml` and nothing else; it never executes or
 //! extracts anything (INV-2).
 
@@ -15,4 +16,4 @@ pub mod stub;
 
 pub use adapter::{Script, StubAdapter};
 pub use conformance::{SnapshotAdapter, StubSnapshotAdapter, UpstreamItem, snapshot_adapter};
-pub use stub::{STUB_MEDIA_TYPE, StubCodec, StubType, stub_archive, tar_gz};
+pub use stub::{STUB_MEDIA_TYPE, StubCodec, StubType, stub_archive, stub_archive_finding, tar_gz};

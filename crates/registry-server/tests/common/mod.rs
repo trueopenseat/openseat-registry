@@ -433,6 +433,27 @@ impl Reg {
         start_text(backend, dir, text).await
     }
 
+    /// Stops the registry and tries to start it again on the same data
+    /// with `text`, expecting the start to be refused: its error code and
+    /// message.
+    #[allow(dead_code)]
+    pub async fn restart_refused(mut self, text: &str) -> (String, String) {
+        if let Some(r) = self.running.take() {
+            r.shutdown().await;
+        }
+        let c: Config = config::parse(text).unwrap();
+        match registry_server::start_with_clock(
+            c,
+            registry_server::app::type_registry(),
+            std::sync::Arc::new(registry_types::time::SystemClock),
+        )
+        .await
+        {
+            Ok(_) => panic!("the registry started"),
+            Err(e) => (e.code.as_str().to_owned(), e.message.to_string()),
+        }
+    }
+
     pub async fn put(&self, path: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> Resp {
         let mut rb = self
             .http

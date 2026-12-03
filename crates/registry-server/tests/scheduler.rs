@@ -315,3 +315,139 @@ tick = "1h"
         reg.stop().await;
     }
 }
+
+/// A scheduler that stands down while one of its workers is leasing never
+/// strands the job that lease takes. The render worker's lease commit is
+/// held at COMMIT (a deferred trigger waiting on an advisory lock the test
+/// holds) while the scheduler is fenced out; then the commit goes through.
+/// The worker runs the job it leased. Dropped instead, the job stayed
+/// leased to a worker that no longer runs for `jobs.lease_ttl` (60 s), and
+/// every re-render enqueued meanwhile only re-armed it: the index froze
+/// (CI: virtual_snapshots::crit6, whose clock jump fences the scheduler out
+/// while renders are being leased). Postgres only: SQLite cannot hold a
+/// commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stand_down_never_strands_the_lease_in_flight() {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    use sqlx::Row;
+    if common::postgres_url().is_none() {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: Postgres run skipped");
+        return;
+    }
+    let timings = r#"
+[jobs]
+poll_interval = "50ms"
+[scheduler]
+lease_ttl = "2h"
+renew_every = "1h"
+tick = "200ms"
+"#;
+    let reg = start_external(common::Backend::Postgres, timings).await;
+    reg.repo("h").await;
+    let state = reg.state();
+    eventually(Duration::from_secs(5), "the scheduler active", async || {
+        state.scheduler_active.load(Ordering::SeqCst)
+    })
+    .await;
+    let store = state.store.clone();
+    let org = store.org_by_name("default").await.unwrap().unwrap();
+    let repo = store
+        .repository_by_name(org.id, "h")
+        .await
+        .unwrap()
+        .unwrap();
+    let render = registry_store::kinds::render_job(repo.id, Some("pkg"));
+    // The registry's own renders are done: only the one below is leased.
+    eventually(Duration::from_secs(5), "no render pending", async || {
+        store
+            .list_jobs(None, Some("index.render"), None, 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|j| j.state == JobState::Done)
+    })
+    .await;
+
+    // Taking a render lease waits at COMMIT while the test holds `key`.
+    let key = now_ms() % 1_000_000_000 + 1;
+    let mut gate = common::writable_db(&reg).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION render_lease_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER render_lease_gate AFTER UPDATE ON jobs
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            WHEN (NEW.kind = 'index.render' AND NEW.state = 'leased' AND OLD.state <> 'leased')
+            EXECUTE FUNCTION render_lease_gate();
+         SELECT pg_advisory_lock({key});"
+    )))
+    .execute(&mut gate)
+    .await
+    .unwrap();
+    let mut ob = Outbox::new();
+    ob.job(render.clone());
+    store.write_outbox(ob, now_ms()).await.unwrap();
+    state.jobs.notify_enqueued();
+    let mut probe = common::writable_db(&reg).await;
+    eventually(Duration::from_secs(5), "a lease commit held", async || {
+        sqlx::query(
+            "SELECT COUNT(*) AS n FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted AND objid::bigint = $1",
+        )
+        .bind(key)
+        .fetch_one(&mut probe)
+        .await
+        .unwrap()
+        .get::<i64, _>("n")
+            == 1
+    })
+    .await;
+
+    // Another process takes the scheduler lease: the next tick is fenced
+    // out and stands this one down, its workers with it.
+    sqlx::query(
+        "UPDATE leases SET holder = 'newer', fencing = fencing + 1, revision = revision + 1
+         WHERE name = 'scheduler'",
+    )
+    .execute(&mut probe)
+    .await
+    .unwrap();
+    // Stood down, or waiting for the worker that holds the lease call.
+    let started = Instant::now();
+    while state.scheduler_active.load(Ordering::SeqCst)
+        && started.elapsed() < Duration::from_secs(2)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The commit goes through: the job is leased to that worker, which
+    // runs it, though its scheduler stood down meanwhile.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_advisory_unlock({key})"
+    )))
+    .execute(&mut gate)
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let job = loop {
+        let job = store
+            .job_by_key("index.render", &render.idempotency_key)
+            .await
+            .unwrap()
+            .unwrap();
+        if job.state == JobState::Done || started.elapsed() > Duration::from_secs(5) {
+            break job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        job.state,
+        JobState::Done,
+        "the leased job was run, not stranded with its lease: {job:?}"
+    );
+    assert!(
+        !state.scheduler_active.load(Ordering::SeqCst),
+        "the scheduler stood down"
+    );
+    drop((gate, probe));
+    reg.stop().await;
+}

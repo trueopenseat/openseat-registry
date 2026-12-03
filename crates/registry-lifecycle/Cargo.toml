@@ -16,6 +16,9 @@ openseat-error.workspace = true
 openseat-telemetry.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -32,6 +32,85 @@ pub fn router() -> Router<State> {
     Router::new()
         .route("/audit", get(search_audit))
         .route("/downloads", get(search_downloads))
+        .route("/notifications", get(notifications))
+}
+
+/// The event types of the admin notification feed (api-v1 E03
+/// `/notifications`, AD-68).
+const NOTIFY: &[&str] = &[
+    "decision.quarantined",
+    "decision.flagged",
+    "decision.unflagged",
+    "decision.review_requested",
+    "exemption.expired",
+    "scanner.epoch_changed",
+    "job.dead",
+    "rescan.finished",
+];
+
+/// `GET /notifications`: a view over the event log (no store of its
+/// own): the notification types for repositories the caller
+/// administers, in seq order with an event cursor. Events of no
+/// repository (scanners, jobs) are shown to admins of the installation.
+/// Delivery channels are OQ-41's.
+async fn notifications(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let c = caller(&state, &headers).await?;
+    if c.is_anonymous() || c.kind == CallerKind::Worker {
+        return Err(super::unauthorized().into());
+    }
+    let after = match q.get("after") {
+        None => 0,
+        Some(a) => a
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| invalid("after", "a seq"))?,
+    };
+    let limit = match q.get("limit") {
+        None => 200,
+        Some(l) => l
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1000).contains(n))
+            .ok_or_else(|| invalid("limit", "an integer from 1 to 1000"))?,
+    };
+    let mut names = Names::default();
+    let mut items = Vec::new();
+    let mut cursor = after;
+    // A bounded scan per request: at most 10 pages of the log.
+    for _ in 0..10 {
+        let page = state.store.events_after(cursor, 1000, None, None).await?;
+        let Some(last) = page.last() else { break };
+        let end = last.seq;
+        for e in &page {
+            cursor = e.seq;
+            if !NOTIFY.contains(&e.event_type.as_str()) {
+                continue;
+            }
+            let shown = match e.repo_id {
+                Some(r) => names.visible(&state, &c, r).await?.is_some(),
+                None => is_installation_admin(&c),
+            };
+            if shown {
+                items.push(event_json(e));
+                if items.len() == limit {
+                    break;
+                }
+            }
+        }
+        if items.len() == limit || cursor < end {
+            break;
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        axum::Json(json!({ "items": items, "last_seq": cursor })),
+    )
+        .into_response())
 }
 
 fn invalid(field: &str, problem: &str) -> Error {
