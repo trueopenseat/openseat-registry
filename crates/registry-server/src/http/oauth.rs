@@ -187,21 +187,9 @@ async fn revoke(St(state): St<State>, req: Request) -> Response {
     };
     let (principal, row) = match (resolved, row) {
         (Ok(c), Some(row)) => (c.principal, row),
-        // A federated token whose rule is disabled does not resolve, yet
-        // re-enabling the rule would revive it: it is revoked too, as its
-        // own principal (review F1).
-        (Err(_), Some(row)) if suspended_federated(&row, now) => {
-            let rule = row.owner_id.clone().unwrap_or_default();
-            let token = row.id.to_string();
-            let p = if row.kind == registry_auth::authn::kinds::HUB_JOB {
-                registry_types::Principal::hub_workload(&rule, &token)
-            } else {
-                registry_types::Principal::federated(&rule, &token)
-            };
-            (p, row)
-        }
-        // Garbage, expired, revoked, or the bootstrap admin token (revoked
-        // by replacing its file): a silent 200.
+        // Garbage, expired, revoked (a disabled rule's tokens are revoked
+        // with it), or the bootstrap admin token (revoked by replacing its
+        // file): a silent 200.
         _ => return StatusCode::OK.into_response(),
     };
     let mut ob = Outbox::new();
@@ -216,15 +204,6 @@ async fn revoke(St(state): St<State>, req: Request) -> Response {
         Ok(_) | Err(StoreError::NotFound) => StatusCode::OK.into_response(),
         Err(e) => ApiError(e.into()).into_response(),
     }
-}
-
-/// A live (unrevoked, unexpired) token minted from a federation rule.
-fn suspended_federated(row: &registry_store::TokenRow, now: registry_types::Millis) -> bool {
-    use registry_auth::authn::kinds;
-    row.revoked_at.is_none()
-        && row.expires_at.is_none_or(|e| e > now)
-        && row.owner_kind == "federation_rule"
-        && (row.kind == kinds::TRUSTED_PUBLISHING || row.kind == kinds::HUB_JOB)
 }
 
 fn redirect(to: &str) -> Response {

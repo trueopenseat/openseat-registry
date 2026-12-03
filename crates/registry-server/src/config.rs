@@ -570,6 +570,18 @@ pub struct FederationCfg {
     pub algorithms: Vec<String>,
     /// `/oauth/token` requests per minute per source IP.
     pub exchange_rate: u32,
+    /// The issuers federation rules may name, each with the claims a rule
+    /// must pin (review F2, F6). Default: GitHub Actions only; a list
+    /// given here replaces it.
+    pub issuers: Vec<TrustedIssuerCfg>,
+}
+
+/// One `[[auth.federation.issuers]]` entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerCfg {
+    pub issuer: String,
+    pub subject_claims: Vec<String>,
 }
 
 impl Default for FederationCfg {
@@ -581,6 +593,13 @@ impl Default for FederationCfg {
             jwks_min_refresh: Dur::secs(60),
             algorithms: vec!["RS256".to_owned(), "ES256".to_owned()],
             exchange_rate: 60,
+            issuers: vec![TrustedIssuerCfg {
+                issuer: registry_auth::federation::GITHUB_ISSUER.to_owned(),
+                subject_claims: registry_auth::federation::GITHUB_SUBJECT_CLAIMS
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect(),
+            }],
         }
     }
 }
@@ -964,6 +983,30 @@ impl Config {
         }
         if f.exchange_rate == 0 {
             return Err(invalid("auth.federation.exchange_rate", "at least 1"));
+        }
+        for (i, t) in f.issuers.iter().enumerate() {
+            let key = format!("auth.federation.issuers[{i}]");
+            if !openseat_oidc::acceptable_url(&t.issuer) || t.issuer.len() > 512 {
+                return Err(invalid(
+                    &format!("{key}.issuer"),
+                    "an https:// URL (http:// only on a loopback host)",
+                ));
+            }
+            if f.issuers[..i].iter().any(|o| o.issuer == t.issuer) {
+                return Err(invalid(&format!("{key}.issuer"), "listed twice"));
+            }
+            let claim_ok = |c: &String| {
+                !c.is_empty()
+                    && c.len() <= 64
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+            };
+            if t.subject_claims.is_empty() || !t.subject_claims.iter().all(claim_ok) {
+                return Err(invalid(
+                    &format!("{key}.subject_claims"),
+                    "one or more claim names",
+                ));
+            }
         }
         if let Some(o) = &self.auth.oidc {
             if !openseat_oidc::acceptable_url(&o.issuer) {
@@ -1424,6 +1467,45 @@ mod tests {
                 "{line}"
             );
         }
+        // Review F6: GitHub Actions is trusted by default; a list replaces it.
+        assert_eq!(d.issuers.len(), 1);
+        assert_eq!(
+            d.issuers[0].issuer,
+            "https://token.actions.githubusercontent.com"
+        );
+        assert!(
+            d.issuers[0]
+                .subject_claims
+                .contains(&"repository".to_owned())
+        );
+        for (entry, key) in [
+            (
+                "issuer = \"ftp://x\"\nsubject_claims = [\"sub\"]",
+                "auth.federation.issuers[0].issuer",
+            ),
+            (
+                "issuer = \"https://ci.example\"\nsubject_claims = []",
+                "auth.federation.issuers[0].subject_claims",
+            ),
+            (
+                "issuer = \"https://ci.example\"\nsubject_claims = [\"a b\"]",
+                "auth.federation.issuers[0].subject_claims",
+            ),
+        ] {
+            assert_eq!(
+                refused_key(&format!("[[auth.federation.issuers]]\n{entry}\n")),
+                key,
+                "{entry}"
+            );
+        }
+        let twice = "[[auth.federation.issuers]]\nissuer = \"https://ci.example\"\nsubject_claims = [\"sub\"]\n";
+        assert_eq!(
+            refused_key(&format!("{twice}{twice}")),
+            "auth.federation.issuers[1].issuer"
+        );
+        let own = parse(twice).unwrap();
+        assert!(own.check(&["stub"]).is_ok());
+        assert_eq!(own.auth.federation.issuers.len(), 1, "replaces the default");
         let ok =
             parse("[auth.federation]\nci_max_ttl = \"15m\"\nalgorithms = [\"PS256\"]\n").unwrap();
         assert!(ok.check(&["stub"]).is_ok());

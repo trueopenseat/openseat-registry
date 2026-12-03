@@ -1062,6 +1062,27 @@ async fn transition(
             decision_json(&state, &d, true).await?,
         ));
     }
+    // Clearing a decision still held for `publish` releases it: the same
+    // trusted-publishing gate as `publish` applies (review F17, AD-57).
+    if matches!(req.transition, AdminTransition::Clear)
+        && state
+            .store
+            .publish_hold(found.id)
+            .await?
+            .is_some_and(|h| h.released_at.is_none())
+    {
+        let r = state
+            .store
+            .repository(found.repo_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let o = state
+            .store
+            .org(r.org_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        super::eco::trusted_publishing_gate(&c, &o, &r)?;
+    }
     let p = c.principal;
     let d = state
         .lifecycle()

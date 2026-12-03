@@ -58,6 +58,42 @@ pub struct FederationSettings {
     pub jwks_min_refresh: Duration,
     /// Subject token algorithms accepted (never `none` or `HS*`).
     pub algorithms: Vec<String>,
+    /// The issuers a rule may name, each with the claims that identify a
+    /// subject (`auth.federation.issuers`; review F2, F6).
+    pub issuers: Vec<TrustedIssuer>,
+}
+
+/// An issuer rules may trust, and the claims a rule must pin with an
+/// `equals` matcher (at least one) so it never trusts every subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedIssuer {
+    pub issuer: String,
+    pub subject_claims: Vec<String>,
+}
+
+/// GitHub Actions' issuer, trusted by default.
+pub const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// The claims that pin a GitHub Actions subject to a repository or owner.
+pub const GITHUB_SUBJECT_CLAIMS: &[&str] = &[
+    "repository",
+    "repository_id",
+    "repository_owner",
+    "repository_owner_id",
+    "sub",
+];
+
+impl TrustedIssuer {
+    /// GitHub Actions' entry.
+    pub fn github() -> Self {
+        Self {
+            issuer: GITHUB_ISSUER.to_owned(),
+            subject_claims: GITHUB_SUBJECT_CLAIMS
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        }
+    }
 }
 
 impl Default for FederationSettings {
@@ -67,6 +103,7 @@ impl Default for FederationSettings {
             hub_max_ttl: 3_600_000,
             jwks_min_refresh: Duration::from_secs(60),
             algorithms: vec!["RS256".to_owned(), "ES256".to_owned()],
+            issuers: vec![TrustedIssuer::github()],
         }
     }
 }
@@ -369,6 +406,11 @@ impl<S: Store> Federation<S> {
         self.settings.algorithms.clone()
     }
 
+    /// The allowlist entry of `issuer`, if it is trusted.
+    fn trusted(&self, issuer: &str) -> Option<&TrustedIssuer> {
+        self.settings.issuers.iter().find(|t| t.issuer == issuer)
+    }
+
     /// The token lifetime cap of a rule kind, as configured now.
     fn cap(&self, kind: &str) -> Millis {
         if kind == HUB {
@@ -439,6 +481,7 @@ impl<S: Store> Federation<S> {
         }
         let matchers = body.get("matchers").cloned().unwrap_or(Value::Null);
         check_matchers(&matchers)?;
+
         let raw_grants = body.get("grants").cloned().unwrap_or(Value::Null);
         let grants = Grant::parse_list(&raw_grants, "grants").map_err(|e| {
             let d = e.detail.unwrap_or(Value::Null);
@@ -473,6 +516,36 @@ impl<S: Store> Federation<S> {
                 .as_bool()
                 .ok_or_else(|| invalid_rule("enabled", "true or false"))?,
         };
+        // An enabled rule names an issuer on the installation's list, with
+        // one answer for any other (no fetch, no detail of why; review F6),
+        // and pins a subject: an `equals` matcher on one of the issuer's
+        // subject claims (review F2). A disabled rule trusts nothing, so
+        // it can always be saved disabled; enabling it checks both.
+        if enabled {
+            let Some(trusted) = self.trusted(issuer) else {
+                return Err(invalid_rule(
+                    "issuer",
+                    "not an issuer this installation trusts (auth.federation.issuers)",
+                ));
+            };
+            let pinned = matchers.as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m.get("equals").is_some()
+                        && m["claim"]
+                            .as_str()
+                            .is_some_and(|c| trusted.subject_claims.iter().any(|s| s == c))
+                })
+            });
+            if !pinned {
+                return Err(invalid_rule(
+                    "matchers",
+                    &format!(
+                        "pin the subject: an equals matcher on one of {}",
+                        trusted.subject_claims.join(", ")
+                    ),
+                ));
+            }
+        }
         let org_name = match body.get("org") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -776,7 +849,14 @@ impl<S: Store> Federation<S> {
             merged.insert(k.clone(), v.clone());
         }
         let k = self.check(c, &merged).await?;
-        let keys = self.fetch_keys(&k.issuer, now).await?;
+        // A disabled rule mints nothing, so saving one needs no issuer
+        // fetch (an admin can disable during an issuer outage); enabling
+        // fetches again (review F13).
+        let keys = if k.enabled {
+            Some(self.fetch_keys(&k.issuer, now).await?)
+        } else {
+            None
+        };
         let next = FederationRule {
             updated_at: now,
             revision: old.revision + 1,
@@ -786,9 +866,30 @@ impl<S: Store> Federation<S> {
             max_ttl_ms: k.max_ttl_ms,
             priority: k.priority,
             enabled: k.enabled,
-            jwks_checked_at: now,
+            jwks_checked_at: if keys.is_some() {
+                now
+            } else {
+                old.jwks_checked_at
+            },
             ..old.clone()
         };
+        // Disabling revokes what the rule minted, in the same transaction;
+        // re-enabling brings nothing back (review F8, AD-50).
+        let disabling = old.enabled && !next.enabled;
+        let mut ob = Outbox::new();
+        if disabling {
+            for t in self.minted(old.id).await? {
+                if t.revoked_at.is_none() {
+                    ob.event(NewEvent::new(
+                        ev::TOKEN_REVOKED,
+                        &c.principal,
+                        subject::TOKEN,
+                        t.id,
+                        json!({ "kind": t.kind, "hint": t.hint, "via": "rule_disabled" }),
+                    ));
+                }
+            }
+        }
         let mut e = NewEvent::new(
             ev::FEDERATION_RULE_UPDATED,
             &c.principal,
@@ -803,10 +904,15 @@ impl<S: Store> Federation<S> {
         if let Some(o) = old.scope_org_id {
             e = e.org(o);
         }
-        let mut ob = Outbox::new();
         ob.event(e);
         self.store
-            .update_federation_rule(&next, &keys, ob, now)
+            .update_federation_rule(
+                &next,
+                keys.as_ref(),
+                disabling.then_some(&c.principal),
+                ob,
+                now,
+            )
             .await
             .map_err(|e| match e {
                 StoreError::Conflict => Error::new(
@@ -817,16 +923,11 @@ impl<S: Store> Federation<S> {
             })
     }
 
-    /// Deletes a rule: every token it minted fails on its next request
-    /// and is marked revoked in the same transaction (`token.revoked` with
-    /// `via: rule_deleted`, then `federation_rule.deleted`).
-    pub async fn delete(&self, c: &Caller, id: &str, now: Millis) -> Result<(), Error> {
-        let rule = self.get(c, id).await?;
-        // Every token the rule minted, page by page: the delete revokes
-        // them all, so each gets its event (review F8).
+    /// Every token rule `id` minted, page by page.
+    async fn minted(&self, id: RowId) -> Result<Vec<TokenRow>, Error> {
         let filter = TokenFilter {
             owner_kind: Some("federation_rule".to_owned()),
-            owner_id: Some(rule.id.to_string()),
+            owner_id: Some(id.to_string()),
             kind: None,
         };
         let mut minted = Vec::new();
@@ -837,6 +938,17 @@ impl<S: Store> Federation<S> {
             after = Some(last.id);
             minted.extend(page);
         }
+        Ok(minted)
+    }
+
+    /// Deletes a rule: every token it minted fails on its next request
+    /// and is marked revoked in the same transaction (`token.revoked` with
+    /// `via: rule_deleted`, then `federation_rule.deleted`).
+    pub async fn delete(&self, c: &Caller, id: &str, now: Millis) -> Result<(), Error> {
+        let rule = self.get(c, id).await?;
+        // The delete revokes every token the rule minted, so each gets its
+        // event (review F8 of the first pass).
+        let minted = self.minted(rule.id).await?;
         let mut ob = Outbox::new();
         for t in minted.iter().filter(|t| t.revoked_at.is_none()) {
             ob.event(NewEvent::new(
@@ -984,7 +1096,12 @@ impl<S: Store> Federation<S> {
             .as_str()
             .ok_or_else(|| OAuthError::request("subject_token has no iss"))?
             .to_owned();
-        let rules = self.store.federation_rules_for_issuer(&iss).await?;
+        // An issuer taken off the list is trusted by no rule any more.
+        let rules = if self.trusted(&iss).is_some() {
+            self.store.federation_rules_for_issuer(&iss).await?
+        } else {
+            Vec::new()
+        };
         if rules.is_empty() {
             return Err(OAuthError::grant(
                 RegistryCode::AuthFederationUntrustedIssuer,

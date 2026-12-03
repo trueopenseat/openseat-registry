@@ -35,6 +35,27 @@ fn rule_from(r: &AnyRow) -> StoreResult<FederationRule> {
     })
 }
 
+/// Marks every unrevoked token minted by rule `id` revoked by `by`.
+async fn revoke_minted_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+    id: RowId,
+    by: &Principal,
+    now: Millis,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE tokens SET revoked_at = $1, revoked_by_kind = $2, revoked_by_id = $3
+         WHERE owner_kind = 'federation_rule' AND owner_id = $4 AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(by.kind.as_str())
+    .bind(by.id.clone())
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
 async fn put_jwks_tx(
     tx: &mut sqlx::Transaction<'static, sqlx::Any>,
     k: &IssuerJwks,
@@ -99,7 +120,8 @@ impl FederationRepo for SqlStore {
     async fn update_federation_rule(
         &self,
         r: &FederationRule,
-        keys: &IssuerJwks,
+        keys: Option<&IssuerJwks>,
+        revoke_by: Option<&Principal>,
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<FederationRule> {
@@ -139,7 +161,12 @@ impl FederationRepo for SqlStore {
                 StoreError::NotFound
             });
         }
-        put_jwks_tx(&mut tx, keys).await?;
+        if let Some(keys) = keys {
+            put_jwks_tx(&mut tx, keys).await?;
+        }
+        if let Some(by) = revoke_by {
+            revoke_minted_tx(&mut tx, r.id, by, now).await?;
+        }
         write_outbox(self, &mut tx, &outbox, now).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {RULE_COLS} FROM federation_rules WHERE id = $1"
@@ -171,17 +198,7 @@ impl FederationRepo for SqlStore {
             tx.rollback().await.map_err(map_error)?;
             return Err(StoreError::NotFound);
         }
-        sqlx::query(
-            "UPDATE tokens SET revoked_at = $1, revoked_by_kind = $2, revoked_by_id = $3
-             WHERE owner_kind = 'federation_rule' AND owner_id = $4 AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(by.kind.as_str())
-        .bind(by.id.clone())
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        revoke_minted_tx(&mut tx, id, by, now).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())

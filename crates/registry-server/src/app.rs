@@ -570,6 +570,14 @@ fn federation(
             hub_max_ttl: ms(f.hub_max_ttl),
             jwks_min_refresh: f.jwks_min_refresh.0,
             algorithms: f.algorithms.clone(),
+            issuers: f
+                .issuers
+                .iter()
+                .map(|t| registry_auth::federation::TrustedIssuer {
+                    issuer: t.issuer.clone(),
+                    subject_claims: t.subject_claims.clone(),
+                })
+                .collect(),
         },
         Arc::new(openseat_oidc::UreqFetch::new(f.fetch_timeout.0)),
         Metrics::global(),

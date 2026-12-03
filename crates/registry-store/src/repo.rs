@@ -917,11 +917,15 @@ pub trait FederationRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Compare-and-set on `revision` (`rule.revision` is the stored one
     /// plus one); [`StoreError::Conflict`] when it moved,
-    /// [`StoreError::NotFound`] when the rule is gone.
+    /// [`StoreError::NotFound`] when the rule is gone. `keys` (when the
+    /// issuer was fetched) are cached; with `revoke_by` every unrevoked
+    /// token the rule minted is marked revoked by it in the same
+    /// transaction (a disabled rule; review F8).
     fn update_federation_rule(
         &self,
         rule: &FederationRule,
-        keys: &IssuerJwks,
+        keys: Option<&IssuerJwks>,
+        revoke_by: Option<&registry_types::Principal>,
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<FederationRule>> + Send;

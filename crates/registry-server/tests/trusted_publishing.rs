@@ -22,19 +22,21 @@ const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ID_TOKEN: &str = "urn:ietf:params:oauth:token-type:id_token";
 
 /// A registry whose clock the test can move; unknown keys refetch the
-/// JWKS at once (`jwks_min_refresh = "0s"`) so rotation is seen.
-async fn start(b: Backend) -> (Reg, Arc<OffsetClock>) {
-    let (reg, clock, _) = start_with(b, "").await;
+/// JWKS at once (`jwks_min_refresh = "0s"`) so rotation is seen; `ci` is
+/// its one trusted issuer (`auth.federation.issuers`).
+async fn start(b: Backend, ci: &CiIssuer) -> (Reg, Arc<OffsetClock>) {
+    let (reg, clock, _) = start_with(b, ci, "").await;
     (reg, clock)
 }
 
 /// As [`start`], with `extra` lines in `[auth.federation]`; the config
 /// text comes back for a restart.
-async fn start_with(b: Backend, extra: &str) -> (Reg, Arc<OffsetClock>, String) {
+async fn start_with(b: Backend, ci: &CiIssuer, extra: &str) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
-        "{}\n[auth.federation]\njwks_min_refresh = \"0s\"\n{extra}\n",
-        common::config_text(b, dir.path()).await
+        "{}\n[auth.federation]\njwks_min_refresh = \"0s\"\n{extra}\n{}",
+        common::config_text(b, dir.path()).await,
+        issuers(&[ci])
     );
     let clock = Arc::new(OffsetClock::at(registry_types::time::now_ms()));
     let reg = common::start_text_clocked(
@@ -46,6 +48,19 @@ async fn start_with(b: Backend, extra: &str) -> (Reg, Arc<OffsetClock>, String) 
     )
     .await;
     (reg, clock, text)
+}
+
+/// `[[auth.federation.issuers]]` entries trusting `cis` with GitHub-like
+/// subject claims.
+fn issuers(cis: &[&CiIssuer]) -> String {
+    cis.iter()
+        .map(|ci| {
+            format!(
+                "[[auth.federation.issuers]]\nissuer = \"{}\"\nsubject_claims = [\"repository\", \"repository_owner\", \"sub\"]\n",
+                ci.issuer
+            )
+        })
+        .collect()
 }
 
 fn grants(list: &[(&str, &str)]) -> Value {
@@ -264,8 +279,8 @@ async fn federated_tokens(reg: &Reg) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn rules_are_checked_when_saved() {
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let before = reg.last_seq().await;
         let fetches = ci.jwks_fetches();
@@ -295,7 +310,6 @@ async fn rules_are_checked_when_saved() {
         assert_eq!(created[0]["subject"]["id"], rule["id"]);
 
         assert_eq!(rule_count(&reg).await, 1);
-        let seq = reg.last_seq().await;
         let refuse = |body: Value, status: StatusCode, code: &'static str| {
             let (reg, alice) = (&reg, alice.clone());
             async move {
@@ -305,11 +319,65 @@ async fn rules_are_checked_when_saved() {
                 r.json()
             }
         };
-        // Unreachable issuer: nothing answers on port 1.
-        let mut body = rule_body(&ci, "down", "ci", &[("stage", "acme/internal/acmeutils")]);
-        body["issuer"] = json!("http://127.0.0.1:1");
-        let e = refuse(body, StatusCode::BAD_REQUEST, "auth.issuer_unreachable").await;
-        assert_eq!(e["detail"]["step"], "discovery");
+        // Review F6: an issuer off `auth.federation.issuers` is refused with
+        // one answer and never fetched (here nothing answers on port 1,
+        // and another live issuer is simply not listed).
+        let other = CiIssuer::start().await;
+        for issuer in ["http://127.0.0.1:1", other.issuer.as_str()] {
+            let mut body = rule_body(
+                &ci,
+                "unlisted",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            );
+            body["issuer"] = json!(issuer);
+            let e = refuse(body, StatusCode::BAD_REQUEST, "auth.invalid_rule").await;
+            assert_eq!(e["detail"]["field"], "issuer");
+            assert_eq!(
+                e["detail"]["problem"],
+                "not an issuer this installation trusts (auth.federation.issuers)"
+            );
+        }
+        assert_eq!(other.jwks_fetches(), 0, "never fetched");
+        // Review F2: a rule pins the subject with an equals matcher on one
+        // of the issuer's subject claims.
+        for matchers in [
+            json!([{ "claim": "ref", "glob": "refs/heads/*" }]),
+            json!([{ "claim": "ref", "equals": "refs/heads/main" }]),
+            json!([{ "claim": "repository", "glob": "**" }]),
+            json!([{ "claim": "workflow", "equals": "release" }]),
+        ] {
+            let mut body = rule_body(
+                &ci,
+                "unpinned",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            );
+            body["matchers"] = matchers.clone();
+            let e = refuse(body, StatusCode::BAD_REQUEST, "auth.invalid_rule").await;
+            assert_eq!(e["detail"]["field"], "matchers", "{matchers}");
+        }
+        // The owner alone, or `sub`, pins it.
+        for (name, claim, value) in [
+            ("by-owner", "repository_owner", "acme"),
+            ("by-sub", "sub", "repo:acme/acmeutils:ref:refs/heads/main"),
+        ] {
+            let mut body = rule_body(&ci, name, "ci", &[("stage", "acme/internal/acmeutils")]);
+            body["matchers"] = json!([{ "claim": claim, "equals": value }]);
+            let r = save_rule(&reg, &alice, body).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{name}: {}", r.json());
+            let id = r.json()["id"].as_str().unwrap().to_owned();
+            let r = call(
+                &reg,
+                reqwest::Method::DELETE,
+                &format!("/api/v1/federation-rules/{id}"),
+                Some(&alice),
+                None,
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT);
+        }
+        let seq = reg.last_seq().await;
         // The issuer answers no longer: discovery fails.
         ci.set_down(true);
         refuse(
@@ -505,7 +573,10 @@ async fn rules_are_checked_when_saved() {
         // Crit 6: a hub rule granting read only is saved and exchanges
         // like a ci rule, for a read-only hub_job token.
         let mut hub = rule_body(&ci, "hub-read", "hub", &[("read", "acme/internal")]);
-        hub["matchers"] = json!([{ "claim": "workflow", "equals": "hub-build" }]);
+        hub["matchers"] = json!([
+            { "claim": "repository", "equals": "acme/hub" },
+            { "claim": "workflow", "equals": "hub-build" },
+        ]);
         let r = save_rule(&reg, &alice, hub).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         assert_eq!(r.json()["max_ttl"], "1h");
@@ -543,8 +614,8 @@ async fn rules_are_checked_when_saved() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ci_job_exchanges_its_id_token_and_publishes() {
     for b in backends() {
-        let (reg, clock) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, clock) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let g = [
             ("stage", "acme/internal/acmeutils"),
@@ -670,8 +741,8 @@ async fn a_ci_job_exchanges_its_id_token_and_publishes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_exchanges_are_refused_and_rotation_is_followed() {
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let g = [("stage", "acme/internal/acmeutils")];
         let r = save_rule(&reg, &alice, rule_body(&ci, "release", "ci", &g)).await;
@@ -932,8 +1003,8 @@ async fn bad_exchanges_are_refused_and_rotation_is_followed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn per_action_grants_and_the_enforce_switch() {
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let r = save_rule(
             &reg,
@@ -1107,8 +1178,8 @@ async fn per_action_grants_and_the_enforce_switch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn revocation_through_rfc_7009_and_rule_deletion() {
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let r = save_rule(
             &reg,
@@ -1209,8 +1280,8 @@ async fn revocation_through_rfc_7009_and_rule_deletion() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_update_is_checked_and_disabling_it_ends_its_tokens() {
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let r = save_rule(
             &reg,
@@ -1249,6 +1320,8 @@ async fn a_rule_update_is_checked_and_disabling_it_ends_its_tokens() {
         let r = patch(json!({ "revision": 7, "enabled": false })).await;
         assert_eq!(r.status, StatusCode::CONFLICT);
         let seq = reg.last_seq().await;
+        // Review F13: disabling needs no issuer fetch (it is down now).
+        ci.set_down(true);
         let r = patch(json!({ "revision": 1, "enabled": false })).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.json()["revision"], 2);
@@ -1256,6 +1329,15 @@ async fn a_rule_update_is_checked_and_disabling_it_ends_its_tokens() {
             events_of(&reg, seq, "federation_rule.updated").await.len(),
             1
         );
+        // Review F8: disabling revoked the token it minted, recorded.
+        let ev = reg.events(seq).await;
+        let types: Vec<&str> = ev.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            ["token.revoked", "federation_rule.updated"],
+            "{ev:?}"
+        );
+        assert_eq!(ev[0]["payload"]["via"], "rule_disabled");
         let r = call(
             &reg,
             reqwest::Method::GET,
@@ -1283,22 +1365,12 @@ async fn a_rule_update_is_checked_and_disabling_it_ends_its_tokens() {
             (got["enabled"].clone(), got["revision"].clone()),
             (json!(false), json!(2))
         );
-        // Review F1: the holder revokes its token while the rule is
-        // disabled; re-enabling the rule does not revive it.
-        let seq = reg.last_seq().await;
-        let r = reg
-            .send(
-                reg.http
-                    .post(format!("{}/oauth/revoke", reg.base))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(format!("token={t}")),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK);
-        let revoked = events_of(&reg, seq, "token.revoked").await;
-        assert_eq!(revoked.len(), 1, "revoked though suspended");
-        assert_eq!(revoked[0]["principal"]["kind"], "federated");
-        assert_eq!(revoked[0]["principal"]["id"], id.as_str());
+        // Review F13: enabling fetches the issuer again.
+        let r = patch(json!({ "revision": 2, "enabled": true })).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.issuer_unreachable");
+        ci.set_down(false);
+        // Review F8: re-enabling brings no token back.
         let r = patch(json!({ "revision": 2, "enabled": true })).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         let r = call(
@@ -1320,8 +1392,8 @@ async fn a_rule_update_is_checked_and_disabling_it_ends_its_tokens() {
 #[tokio::test(flavor = "multi_thread")]
 async fn scope_ttl_and_rule_changes_bound_minted_tokens() {
     for b in backends() {
-        let (reg, clock) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, clock) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let both = [
             ("stage", "acme/internal/acmeutils"),
@@ -1413,8 +1485,8 @@ async fn scope_ttl_and_rule_changes_bound_minted_tokens() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resource_and_audience_parameters_choose_and_check_the_rule() {
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let mut first = rule_body(
             &ci,
@@ -1480,7 +1552,8 @@ async fn resource_and_audience_parameters_choose_and_check_the_rule() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_exchange_is_rate_limited_per_address() {
     for b in backends() {
-        let (reg, clock, _) = start_with(b, "exchange_rate = 2").await;
+        let ci = CiIssuer::start().await;
+        let (reg, clock, _) = start_with(b, &ci, "exchange_rate = 2").await;
         let garbage = || exchange(&reg, "osr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(garbage().await.status, StatusCode::BAD_REQUEST);
         assert_eq!(garbage().await.status, StatusCode::BAD_REQUEST);
@@ -1509,8 +1582,8 @@ async fn the_exchange_is_rate_limited_per_address() {
 async fn stored_keys_and_lowered_caps_after_a_restart() {
     use sqlx::Connection;
     for b in backends() {
-        let (reg, _, text) = start_with(b, "").await;
         let ci = CiIssuer::start().await;
+        let (reg, _, text) = start_with(b, &ci, "").await;
         let alice = setup(&reg).await;
         let r = save_rule(
             &reg,
@@ -1594,8 +1667,8 @@ async fn stored_keys_and_lowered_caps_after_a_restart() {
 async fn deleting_a_busy_rule_records_every_revocation() {
     use sqlx::{Connection, Row};
     for b in backends() {
-        let (reg, _) = start(b).await;
         let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
         let alice = setup(&reg).await;
         let r = save_rule(
             &reg,
@@ -1665,6 +1738,145 @@ async fn deleting_a_busy_rule_records_every_revocation() {
         )
         .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        reg.stop().await;
+    }
+}
+
+/// A stage-only upload of `name` `version` whose stub scan answers
+/// `verdict`.
+async fn upload_verdict(
+    reg: &Reg,
+    token: &str,
+    name: &str,
+    version: &str,
+    verdict: &str,
+) -> String {
+    let r = reg
+        .send(
+            reg.http
+                .put(format!(
+                    "{}/acme/internal/upload/{name}/{version}/{name}-{version}.tar.gz",
+                    reg.base
+                ))
+                .bearer_auth(token)
+                .body(registry_testkit::stub_archive(
+                    name,
+                    version,
+                    Some(verdict),
+                    None,
+                )),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    r.json()["decision_id"].as_str().unwrap().to_owned()
+}
+
+/// Review F17 (AD-57): `clear` of a held upload a verdict quarantined is
+/// its release: the trusted-publishing gate applies, and the clear and the
+/// hold release are both recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_held_upload_is_gated_and_releases_it() {
+    for b in backends() {
+        let ci = CiIssuer::start().await;
+        let (reg, _) = start(b, &ci).await;
+        let alice = setup(&reg).await;
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "stage-only",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let t = exchange(&reg, &ci.id_token(json!({}))).await.json()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let first = upload_verdict(&reg, &t, "acmeutils", "1.0", "malicious").await;
+        let second = upload_verdict(&reg, &t, "acmeutils", "2.0", "malicious").await;
+        reg.wait_state(&first, "quarantined").await;
+        reg.wait_state(&second, "quarantined").await;
+        // Not enforcing: the admin's clear publishes and releases the hold.
+        let seq = reg.last_seq().await;
+        let r = reg.transition(&first, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "published");
+        let ev = reg.events(seq).await;
+        assert!(
+            ev.iter().any(|e| e["subject"]["id"] == first.as_str()
+                && e["payload"]["detail"]["publish_hold"] == "released"),
+            "the clear records the release: {ev:?}"
+        );
+        let holds =
+            common::text_rows(&reg, "publish_holds", &["decision_id", "released_by_kind"]).await;
+        let held = |id: &str| {
+            holds
+                .iter()
+                .find(|h| h["decision_id"].as_deref() == Some(id))
+                .unwrap()["released_by_kind"]
+                .clone()
+        };
+        assert_eq!(held(&first).as_deref(), Some("bootstrap_admin"));
+        assert_eq!(held(&second), None);
+        // Enforcing, admins not exempt: the admin's clear is refused.
+        let repo = reg
+            .admin_get("/api/v1/orgs/acme/repos/internal")
+            .await
+            .json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/acme/repos/internal",
+                json!({ "revision": repo["revision"], "config": { "trusted_publishing": { "enforce": true } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = reg.transition(&second, "clear").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.trusted_publishing_required");
+        assert_eq!(reg.decision(&second).await["state"], "quarantined");
+        reg.stop().await;
+    }
+}
+
+/// Review F6: an issuer taken off `auth.federation.issuers` is trusted by
+/// no rule any more, though its rules remain.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issuer_taken_off_the_list_trusts_nothing() {
+    for b in backends() {
+        let ci = CiIssuer::start().await;
+        let (reg, _, text) = start_with(b, &ci, "").await;
+        let alice = setup(&reg).await;
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "release",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(
+            exchange(&reg, &ci.id_token(json!({}))).await.status,
+            StatusCode::OK
+        );
+        let other = CiIssuer::start().await;
+        let reg = reg
+            .restart(&text.replace(&issuers(&[&ci]), &issuers(&[&other])))
+            .await;
+        let r = exchange(&reg, &ci.id_token(json!({}))).await;
+        assert_eq!(
+            r.header("x-openseat-error"),
+            Some("auth.federation_untrusted_issuer"),
+            "{}",
+            r.json()
+        );
         reg.stop().await;
     }
 }

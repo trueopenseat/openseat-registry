@@ -110,17 +110,25 @@ pub async fn rules_tokens_and_replays<S: Store>(s: &S) {
     off.revision = 2;
     off.updated_at = T0 + 1;
     let stored = s
-        .update_federation_rule(&off, &keys("k3"), outbox(vec![]), T0 + 1)
+        .update_federation_rule(&off, Some(&keys("k3")), None, outbox(vec![]), T0 + 1)
         .await
         .unwrap();
     assert_eq!(stored, off);
     assert_eq!(s.issuer_jwks(ISSUER).await.unwrap(), Some(keys("k3")));
     assert_eq!(
-        s.update_federation_rule(&off, &keys("k3"), outbox(vec![]), T0 + 2)
+        s.update_federation_rule(&off, Some(&keys("k3")), None, outbox(vec![]), T0 + 2)
             .await,
         Err(StoreError::Conflict),
         "a stale revision"
     );
+    // Without keys (a disable needs no fetch) the cached JWKS stays.
+    let mut off3 = off.clone();
+    off3.revision = 3;
+    off3.updated_at = T0 + 3;
+    s.update_federation_rule(&off3, None, None, outbox(vec![]), T0 + 3)
+        .await
+        .unwrap();
+    assert_eq!(s.issuer_jwks(ISSUER).await.unwrap(), Some(keys("k3")));
     let ids: Vec<RowId> = s
         .federation_rules_for_issuer(ISSUER)
         .await

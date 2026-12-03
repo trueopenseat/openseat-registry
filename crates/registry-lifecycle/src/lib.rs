@@ -1207,6 +1207,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .into_iter()
             .find(|m| m.removed_seq.is_none())
             .map(|m| m.id);
+        // `clear` of a decision still held for `publish` (a stage-only
+        // upload a verdict quarantined) is its release too: the hold is
+        // released in the same transaction and the event says so. The
+        // caller has run the trusted-publishing gate (review F17, AD-57).
+        let held = t == Transition::Clear
+            && self
+                .store
+                .publish_hold(d.id)
+                .await?
+                .is_some_and(|h| h.released_at.is_none());
         let w = self.plan(
             p,
             &repo,
@@ -1215,22 +1225,26 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             Some(revision),
             reason,
             note,
-            None,
+            held.then(|| json!({ "publish_hold": "released" })),
             open,
             &mut ob,
         )?;
         let enqueued = !ob.jobs.is_empty();
-        let out = self
-            .store
-            .transition(&[w], ob, self.clock.now())
-            .await
-            .map_err(|e| match e {
-                StoreError::Conflict => Error::new(
-                    RegistryCode::ConflictRevision,
-                    "the decision changed since it was read",
-                ),
-                other => other.into(),
-            })?;
+        let now = self.clock.now();
+        let out = if held {
+            self.store
+                .release_publish_hold(d.id, p, &[w], ob, now)
+                .await
+        } else {
+            self.store.transition(&[w], ob, now).await
+        };
+        let out = out.map_err(|e| match e {
+            StoreError::Conflict => Error::new(
+                RegistryCode::ConflictRevision,
+                "the decision changed since it was read",
+            ),
+            other => other.into(),
+        })?;
         self.changed(enqueued);
         out.into_iter()
             .next()
