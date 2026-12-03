@@ -244,7 +244,20 @@ fn main() -> ExitCode {
         }
         Some("adapter-matrix") => {
             let dir = target_dir().join("conformance/adapter");
-            match adapter_matrix(&dir) {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let real: Vec<String> = match args.as_slice() {
+                [] => Vec::new(),
+                [flag, labels] if flag == "--require-real" => labels
+                    .split(',')
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                _ => {
+                    eprintln!("usage: cargo xtask adapter-matrix [--require-real <label,…>]");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match adapter_matrix(&dir, &real) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(problems) => {
                     for p in problems {
@@ -255,7 +268,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: cargo xtask check-deps | adapter-matrix");
+            eprintln!("usage: cargo xtask check-deps | adapter-matrix [--require-real <label,…>]");
             ExitCode::FAILURE
         }
     }
@@ -324,6 +337,8 @@ fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
         rows.push(json!({
             "label": label, "adapter": r["adapter"], "egress": r["egress"],
             "embedded": r["embedded"], "version": r["version"], "passed": passed,
+            // How the tool ran: native, real, replay or synthesised.
+            "tool": r["tool"].as_str().unwrap_or("unknown"),
             "scenarios": scenarios,
         }));
     }
@@ -342,16 +357,40 @@ fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
     (m, problems)
 }
 
+/// Problems unless every report labelled in `labels` is there, passed,
+/// and ran the real tool (story 3.4 review G1: OKR-5 evidence is never a
+/// replay).
+fn require_real(reports: &[serde_json::Value], labels: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for label in labels {
+        match reports.iter().find(|r| r["label"] == label.as_str()) {
+            None => problems.push(format!("no kit report for `{label}`")),
+            Some(r) if !report_passed(r) => {
+                problems.push(format!("`{label}` did not pass the kit"));
+            }
+            Some(r) if r["tool"] != "real" => problems.push(format!(
+                "`{label}` passed on a {} run, not the real tool",
+                r["tool"].as_str().unwrap_or("unknown")
+            )),
+            Some(_) => {}
+        }
+    }
+    problems
+}
+
 /// Reads `<dir>/*.json` (the kit's reports), writes `<dir>/matrix.json`
-/// and prints one line per report.
-fn adapter_matrix(dir: &Path) -> Result<(), Vec<String>> {
+/// and prints one line per report. With `real` labels, it only checks
+/// that those reports passed on the real tool (and writes
+/// `matrix-real.json`).
+fn adapter_matrix(dir: &Path, real: &[String]) -> Result<(), Vec<String>> {
     let mut reports = Vec::new();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| vec![format!("{}: {e} (run the kit tests first)", dir.display())])?;
     for e in entries.flatten() {
         let p = e.path();
         if p.extension().is_some_and(|x| x == "json")
-            && p.file_name().is_some_and(|n| n != "matrix.json")
+            && p.file_name()
+                .is_some_and(|n| n != "matrix.json" && n != "matrix-real.json")
         {
             let text =
                 std::fs::read_to_string(&p).map_err(|e| vec![format!("{}: {e}", p.display())])?;
@@ -361,7 +400,10 @@ fn adapter_matrix(dir: &Path) -> Result<(), Vec<String>> {
             }
         }
     }
-    let (m, problems) = matrix(&reports);
+    let (m, mut problems) = matrix(&reports);
+    if !real.is_empty() {
+        problems = require_real(&reports, real);
+    }
     for r in m["reports"].as_array().into_iter().flatten() {
         let failing: Vec<&String> = r["scenarios"]
             .as_object()
@@ -371,9 +413,10 @@ fn adapter_matrix(dir: &Path) -> Result<(), Vec<String>> {
             .map(|(n, _)| n)
             .collect();
         println!(
-            "{:<28} {:<8} {}",
+            "{:<28} {:<8} {:<12} {}",
             r["label"].as_str().unwrap_or_default(),
             if r["passed"] == true { "pass" } else { "FAIL" },
+            r["tool"].as_str().unwrap_or_default(),
             if failing.is_empty() {
                 String::new()
             } else {
@@ -382,7 +425,11 @@ fn adapter_matrix(dir: &Path) -> Result<(), Vec<String>> {
         );
     }
     println!("OKR-5 adapters passing: {}", m["okr5"]["adapters_passing"]);
-    let out = dir.join("matrix.json");
+    let out = dir.join(if real.is_empty() {
+        "matrix.json"
+    } else {
+        "matrix-real.json"
+    });
     std::fs::write(&out, serde_json::to_vec_pretty(&m).unwrap_or_default())
         .map_err(|e| vec![format!("{}: {e}", out.display())])?;
     if problems.is_empty() {
@@ -676,6 +723,25 @@ mod tests {
                 .any(|p| p.contains("no kit report for `osv-binary`")),
             "{problems:?}"
         );
+    }
+
+    /// Story 3.4 review G1: the real-tools gate refuses a replayed or
+    /// missing GuardDog report; the matrix shows how each tool ran.
+    #[test]
+    fn okr5_evidence_needs_the_real_tool() {
+        use serde_json::json;
+        let report = |label: &str, tool: &str| {
+            json!({ "label": label, "adapter": label, "egress": "none", "embedded": false,
+                    "version": "1", "tool": tool, "scenarios": { "envelope": { "result": "pass" } } })
+        };
+        let need = vec!["guarddog".to_owned()];
+        assert!(super::require_real(&[report("guarddog", "real")], &need).is_empty());
+        let p = super::require_real(&[report("guarddog", "replay")], &need);
+        assert!(p.iter().any(|p| p.contains("replay run")), "{p:?}");
+        let p = super::require_real(&[], &need);
+        assert!(p.iter().any(|p| p.contains("no kit report")), "{p:?}");
+        let (m, _) = super::matrix(&[report("guarddog", "replay")]);
+        assert_eq!(m["reports"][0]["tool"], "replay");
     }
 
     /// E03: an adapter reaches the server only through the lease API; its

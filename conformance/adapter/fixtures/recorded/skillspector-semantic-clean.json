@@ -1,5 +1,5 @@
 {
- "_recorded": "SYNTHESISED in the skillspector 2.13.7 JSON report shape (static report above plus an LLM issue, llm_available true): no model endpoint was reachable to record a real semantic run",
+ "_recorded": "SYNTHESISED in the skillspector 2.13.7 JSON report shape (the static clean report with llm_available true and no issue added): no model endpoint was reachable to record a real semantic run",
  "skill": {
   "name": "kit-clean",
   "source": "<skill>",

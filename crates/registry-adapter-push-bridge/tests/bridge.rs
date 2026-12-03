@@ -36,11 +36,19 @@ struct Behaviour {
     /// Polls answered 302 before a report is ready.
     polls_before_ready: u32,
     harbor: bool,
+    /// `POST /scan` answers 422 for every type (it lists the stub type).
+    reject_422: bool,
+    /// `POST /scan` answers 503 (Retry-After 1) this many times first.
+    busy_posts: u32,
+    /// The data epoch `/metadata` names.
+    db: String,
 }
 
 #[derive(Default)]
 struct ScanState {
     polls: u32,
+    /// The digest the scan was asked for.
+    digest: String,
     /// `Ok((name, version, stub verdict))`, or why the bytes were unread.
     result: Option<Result<(String, String, String), String>>,
 }
@@ -51,6 +59,8 @@ struct Fixture {
     scans: Mutex<HashMap<String, ScanState>>,
     /// Every `POST /scan` body.
     submitted: Mutex<Vec<Value>>,
+    /// Every `POST /scan` call, busy ones included.
+    posts: Mutex<u32>,
 }
 
 type Shared = Arc<Fixture>;
@@ -102,24 +112,39 @@ async fn metadata(State(f): State<Shared>) -> Response {
             "consumes_mime_types": [STUB_MEDIA_TYPE],
             "produces_mime_types": [registry_adapter_push_bridge::NATIVE, registry_adapter_push_bridge::HARBOR_1_1],
         }],
-        "properties": { registry_adapter_push_bridge::HARBOR_DB_PROPERTY: "2026-12-01T06:00:00Z" },
+        "properties": { registry_adapter_push_bridge::HARBOR_DB_PROPERTY: behaviour(&f).db },
     }))
     .into_response()
 }
 
 async fn submit(State(f): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
-    if let Some(s) = behaviour(&f).fail {
+    let b = behaviour(&f);
+    if let Some(s) = b.fail {
         return StatusCode::from_u16(s).unwrap().into_response();
     }
+    let n = {
+        let mut posts = f.posts.lock().unwrap();
+        *posts += 1;
+        *posts
+    };
+    if n <= b.busy_posts {
+        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")]).into_response();
+    }
     f.submitted.lock().unwrap().push(body.clone());
-    if body["artifact"]["mime_type"] != STUB_MEDIA_TYPE {
+    if b.reject_422 || body["artifact"]["mime_type"] != STUB_MEDIA_TYPE {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
     let id = format!("scan-{}", f.submitted.lock().unwrap().len());
-    f.scans
-        .lock()
-        .unwrap()
-        .insert(id.clone(), ScanState::default());
+    f.scans.lock().unwrap().insert(
+        id.clone(),
+        ScanState {
+            digest: body["artifact"]["digest"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            ..ScanState::default()
+        },
+    );
     let (url, digest) = (
         body["artifact"]["url"]
             .as_str()
@@ -155,6 +180,7 @@ async fn report(
     };
     s.polls += 1;
     let ready = !b.never_ready && s.polls > b.polls_before_ready;
+    let digest = s.digest.clone();
     let Some(result) = s.result.clone().filter(|_| ready) else {
         return StatusCode::FOUND.into_response();
     };
@@ -201,7 +227,7 @@ async fn report(
     axum::Json(json!({
         "schema": "openseat.scan-result/v1",
         "job_id": "00000000-0000-0000-0000-000000000000",
-        "subject": { "digest": format!("sha256:{}", "0".repeat(64)) },
+        "subject": { "digest": digest },
         "scanner": { "name": "fixture-scanner", "version": "1.4.0", "db_version": "2026-12-01T06:00:00Z" },
         "status": "completed", "verdict": verdict, "findings": findings,
     }))
@@ -231,6 +257,9 @@ fn native() -> Behaviour {
         never_ready: false,
         polls_before_ready: 2,
         harbor: false,
+        reject_422: false,
+        busy_posts: 0,
+        db: "2026-12-01T06:00:00Z".to_owned(),
     }
 }
 
@@ -240,6 +269,11 @@ type Entry = (String, String, Option<String>);
 /// Spawns the bridge for `entries`, with the kit's token as the top-level
 /// one.
 fn spawn_bridge(entries: Vec<Entry>, harbor: bool) -> harness::Spawn {
+    spawn_bridge_with(entries, harbor, "")
+}
+
+/// [`spawn_bridge`] with `extra` top-level TOML (`metadata_refresh`).
+fn spawn_bridge_with(entries: Vec<Entry>, harbor: bool, extra: &'static str) -> harness::Spawn {
     Box::new(move |base, token_file, work| {
         let media = if harbor {
             registry_adapter_push_bridge::HARBOR_1_1
@@ -247,7 +281,7 @@ fn spawn_bridge(entries: Vec<Entry>, harbor: bool) -> harness::Spawn {
             registry_adapter_push_bridge::NATIVE
         };
         let mut toml = format!(
-            "registry_url = \"{base}\"\ntoken_file = \"{}\"\nworker = \"test-bridge\"\n",
+            "registry_url = \"{base}\"\ntoken_file = \"{}\"\nworker = \"test-bridge\"\n{extra}",
             token_file.display()
         );
         for (adapter, scanner, token) in &entries {
@@ -610,5 +644,192 @@ async fn the_bridge_authenticates_per_adapter() {
         .expect("both answered");
     assert_eq!(d["verdicts"].as_array().unwrap().len(), 2, "{d}");
     h2.stop_adapter().await;
+    h.stop().await;
+}
+
+/// Starts the bridge over [`ADAPTER`] at `scanner` on a registry where
+/// it is required with `timeout`.
+async fn bridged(
+    root: &Path,
+    scanner: String,
+    timeout: &str,
+    extra: &'static str,
+) -> (ProcessHarness, Client) {
+    let (mut h, c) = setup(
+        root,
+        &[ADAPTER],
+        timeout,
+        spawn_bridge_with(vec![(ADAPTER.to_owned(), scanner, None)], false, extra),
+    )
+    .await;
+    let token = c.worker_token("scanners", ADAPTER).await;
+    h.start_adapter(
+        registry_adapter_kit::Endpoint {
+            base: c.base.clone(),
+            admin_token: c.token.clone(),
+        },
+        token,
+    )
+    .await;
+    (h, c)
+}
+
+/// Review G7: a scanner that lists the type but answers `POST /scan` 422
+/// gives `unsupported` on the first attempt, never a retry; the required
+/// adapter's decision fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_422_is_unsupported_not_retried() {
+    let root = tempfile::tempdir().unwrap();
+    let (_scanner, base) = start_scanner(Behaviour {
+        reject_422: true,
+        ..native()
+    })
+    .await;
+    let (mut h, c) = bridged(root.path(), base, "60s", "").await;
+    let (id, digest) = c
+        .upload(
+            "pub",
+            "u",
+            "1.0",
+            fixtures::stub_archive("u", "1.0", "clean"),
+        )
+        .await;
+    let job = wait_done(&c, &digest).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["attempts"], 1, "{job}");
+    assert_eq!(job["result"]["status"], "unsupported", "{job}");
+    let d = c.decision(&id).await;
+    assert_ne!(d["state"], "published", "{d}");
+    h.stop_adapter().await;
+    h.stop().await;
+}
+
+/// The bridged adapter's scan job of `digest` once done (or the last seen).
+async fn wait_done(c: &Client, digest: &str) -> Value {
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let job = c
+            .scans_of(digest, ADAPTER)
+            .await
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        if job["state"] == "done" || tokio::time::Instant::now() >= end {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Review G8: a busy scanner (503, Retry-After) is asked again within the
+/// job's timeout: the file publishes on its first attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_scanner_is_asked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (scanner, base) = start_scanner(Behaviour {
+        busy_posts: 2,
+        ..native()
+    })
+    .await;
+    let (mut h, c) = bridged(root.path(), base, "60s", "").await;
+    let (id, digest) = c
+        .upload(
+            "pub",
+            "b",
+            "1.0",
+            fixtures::stub_archive("b", "1.0", "clean"),
+        )
+        .await;
+    c.wait_state(&id, "published", WAIT)
+        .await
+        .expect("published after the scanner was busy");
+    assert_eq!(*scanner.posts.lock().unwrap(), 3);
+    let job = wait_done(&c, &digest).await;
+    assert_eq!(job["attempts"], 1, "{job}");
+    h.stop_adapter().await;
+    h.stop().await;
+}
+
+/// Whether a scanner item lists a rescan run at the new epoch.
+fn new_run(item: &Value) -> bool {
+    item["rescan_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["db_epoch"] == "2026-12-02T06:00:00Z")
+}
+
+/// Review G9: a new data epoch in the scanner's `/metadata` restarts the
+/// adapter's worker, which announces it: the registry knows the epoch and
+/// starts a rescan run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_scanner_epoch_is_announced() {
+    let root = tempfile::tempdir().unwrap();
+    let (scanner, base) = start_scanner(native()).await;
+    let (mut h, c) = bridged(root.path(), base, "60s", "metadata_refresh = \"1s\"\n").await;
+    let (id, _) = c
+        .upload(
+            "pub",
+            "e",
+            "1.0",
+            fixtures::stub_archive("e", "1.0", "clean"),
+        )
+        .await;
+    c.wait_state(&id, "published", WAIT)
+        .await
+        .expect("published");
+    scanner.behaviour.lock().unwrap().as_mut().unwrap().db = "2026-12-02T06:00:00Z".to_owned();
+    let end = tokio::time::Instant::now() + WAIT;
+    let item = loop {
+        let items = c.get("/api/v1/scanners").await.body;
+        let item = items["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["name"] == ADAPTER)
+            .cloned()
+            .unwrap_or_default();
+        if item["state"]["db_epoch"] == "2026-12-02T06:00:00Z" && new_run(&item)
+            || tokio::time::Instant::now() >= end
+        {
+            break item;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(item["state"]["db_epoch"], "2026-12-02T06:00:00Z", "{item}");
+    assert!(new_run(&item), "a rescan run at the new epoch: {item}");
+    h.stop_adapter().await;
+    h.stop().await;
+}
+
+/// Review G10: while the scanner's `/metadata` fails from the start the
+/// bridge leases nothing: the job waits without spending attempts and the
+/// decision stays scanning; once the scanner answers, the file publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scanner_down_at_start_holds_the_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let (scanner, base) = start_scanner(Behaviour {
+        fail: Some(500),
+        ..native()
+    })
+    .await;
+    let (mut h, c) = bridged(root.path(), base, "60s", "").await;
+    let (id, digest) = c
+        .upload(
+            "pub",
+            "d",
+            "1.0",
+            fixtures::stub_archive("d", "1.0", "clean"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let job = c.scans_of(&digest, ADAPTER).await[0].clone();
+    assert_eq!(job["attempts"], 0, "{job}");
+    assert_eq!(c.decision(&id).await["state"], "scanning");
+    scanner.behaviour.lock().unwrap().as_mut().unwrap().fail = None;
+    c.wait_state(&id, "published", WAIT)
+        .await
+        .expect("published once the scanner answers");
+    h.stop_adapter().await;
     h.stop().await;
 }

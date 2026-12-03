@@ -223,6 +223,14 @@ impl ScanWorker {
                     match self.client.heartbeat(&job.id, job.fencing).await {
                         Ok(h) if h.cancel => return result(job, JobOutcome::Cancelled, None),
                         Ok(_) => {}
+                        // The lease is gone (re-leased under another fencing
+                        // number, or the job ended): the work stops, and
+                        // the tool with it (push-bridge.yaml `lease_lost`:
+                        // drop the job). Its result would be refused.
+                        Err(e) if lease_lost(&e) => {
+                            tracing_warn(&format!("job {}: lease lost: {e}; dropping it", job.id));
+                            return failed(job, &self.code("lease_lost"), e.to_string());
+                        }
                         Err(e) => tracing_warn(&format!("job {}: heartbeat failed: {e}", job.id)),
                     }
                 }
@@ -266,11 +274,25 @@ impl ScanWorker {
             .iter()
             .map(|s| format!("adapter:{}", s.name))
             .collect();
+        // Jobs in hand. A free slot is leased again as soon as it frees,
+        // whatever the others still take (no head-of-line blocking).
+        let mut batch = tokio::task::JoinSet::new();
         while !*stop.borrow() {
+            while batch.try_join_next().is_some() {}
+            let free = self
+                .max
+                .saturating_sub(u32::try_from(batch.len()).unwrap_or(u32::MAX));
+            if free == 0 {
+                tokio::select! {
+                    _ = batch.join_next() => {}
+                    _ = stop.changed() => break,
+                }
+                continue;
+            }
             let req = crate::LeaseRequest {
                 kinds: vec!["scan".to_owned()],
                 capabilities: capabilities.clone(),
-                max: self.max,
+                max: free,
                 wait: "1s".to_owned(),
                 worker: self.worker.clone(),
             };
@@ -289,7 +311,6 @@ impl ScanWorker {
                     continue;
                 }
             };
-            let mut batch = tokio::task::JoinSet::new();
             for job in jobs {
                 let me = self.clone();
                 batch.spawn(async move {
@@ -307,9 +328,18 @@ impl ScanWorker {
                     }
                 });
             }
-            while batch.join_next().await.is_some() {}
         }
+        while batch.join_next().await.is_some() {}
     }
+}
+
+/// Whether a heartbeat error says the lease is gone (`jobs.lease_lost`,
+/// `jobs.not_found`), not that the registry is briefly unreachable.
+fn lease_lost(e: &registry_types::Error) -> bool {
+    matches!(
+        e.code,
+        registry_types::RegistryCode::JobsLeaseLost | registry_types::RegistryCode::JobsNotFound
+    )
 }
 
 /// Warnings go to stderr (the worker kit has no logging dependency; the
@@ -327,9 +357,34 @@ pub struct ToolRun {
     pub stderr_tail: String,
 }
 
+/// The process group of a tool run: every process it started is killed
+/// when the run ends, however it ends (the tool exited, its output was too
+/// large, or the future was dropped at the job's timeout or on cancel).
+/// GuardDog and SkillSpector start sub-processes (semgrep, Python workers,
+/// model clients) that would otherwise outlive the job, still reading its
+/// bytes and holding the tool's pipes open.
+struct Group(Option<nix::unistd::Pid>);
+
+impl Group {
+    fn kill(&self) {
+        if let Some(pid) = self.0 {
+            // ESRCH (the group is gone already) is fine.
+            let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 /// Runs a tool to completion: no stdin, stdout kept up to `max_stdout`
-/// bytes (more is a failure), stderr's tail kept. The process is killed
-/// when the returned future is dropped (the job's timeout or cancel).
+/// bytes (more is a failure), stderr's tail kept. The tool runs in a
+/// process group of its own; the whole group is killed once the tool
+/// exits, on too much output, and when the returned future is dropped
+/// (the job's timeout or cancel).
 pub async fn run_tool(
     mut cmd: tokio::process::Command,
     max_stdout: usize,
@@ -338,10 +393,17 @@ pub async fn run_tool(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| Failure::new("tool.not_started", format!("cannot start the tool: {e}")))?;
+    let group = Group(
+        child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .map(nix::unistd::Pid::from_raw),
+    );
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
     let read_out = async {
@@ -353,6 +415,9 @@ pub async fn run_tool(
                 return Ok::<_, std::io::Error>((buf, false));
             }
             if buf.len() + n > max_stdout {
+                // Nobody reads the rest: stop the tool, or it blocks
+                // writing and its stderr never ends.
+                group.kill();
                 return Ok((buf, true));
             }
             buf.extend_from_slice(&chunk[..n]);
@@ -372,18 +437,24 @@ pub async fn run_tool(
             }
         }
     };
+    let wait = async {
+        let status = child.wait().await;
+        // The tool is done: what it left running goes too, so the pipes
+        // it shared end (what it wrote stays readable).
+        group.kill();
+        status
+    };
     let io = |e: std::io::Error| Failure::new("tool.io", e.to_string());
-    let (o, e) = tokio::join!(read_out, read_err);
+    let (o, e, status) = tokio::join!(read_out, read_err, wait);
     let (stdout, over) = o.map_err(io)?;
     let stderr_tail = String::from_utf8_lossy(&e.map_err(io)?).into_owned();
     if over {
-        let _ = child.kill().await;
         return Err(Failure::new(
             "tool.output_too_large",
             format!("the tool printed more than {max_stdout} bytes"),
         ));
     }
-    let status = child.wait().await.map_err(io)?;
+    let status = status.map_err(io)?;
     Ok(ToolRun {
         status,
         stdout,
@@ -411,15 +482,22 @@ mod tests {
     /// A lease client serving one job whose blob is `bytes`.
     struct One {
         job: Mutex<Option<LeasedJob>>,
+        /// Jobs for the leases after the first, one per lease.
+        more: Mutex<Vec<LeasedJob>>,
         bytes: Vec<u8>,
         cancel: bool,
+        /// The heartbeat answers that the lease is lost.
+        lost: bool,
         results: Mutex<Vec<JobResult>>,
         announced: Mutex<Vec<String>>,
     }
 
     impl LeaseClient for One {
         fn lease(&self, _: LeaseRequest) -> BoxFuture<'_, Result<Vec<LeasedJob>>> {
-            let j = self.job.lock().unwrap().take();
+            let j = self.job.lock().unwrap().take().or_else(|| {
+                let mut more = self.more.lock().unwrap();
+                (!more.is_empty()).then(|| more.remove(0))
+            });
             Box::pin(async move {
                 if j.is_none() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -429,7 +507,14 @@ mod tests {
         }
         fn heartbeat(&self, _: &str, _: i64) -> BoxFuture<'_, Result<Heartbeat>> {
             let cancel = self.cancel;
+            let lost = self.lost;
             Box::pin(async move {
+                if lost {
+                    return Err(registry_types::Error::new(
+                        registry_types::RegistryCode::JobsLeaseLost,
+                        "the lease was lost",
+                    ));
+                }
                 Ok(Heartbeat {
                     lease_expires_at: String::new(),
                     cancel,
@@ -468,7 +553,9 @@ mod tests {
             _: std::fs::File,
         ) -> BoxFuture<'_, std::result::Result<Envelope, Failure>> {
             let env = Envelope::for_job(job, &s.name, &s.version, &s.db_epoch).completed(vec![]);
-            let d = self.0;
+            let d = job.payload["sleep_ms"]
+                .as_u64()
+                .map_or(self.0, Duration::from_millis);
             Box::pin(async move {
                 tokio::time::sleep(d).await;
                 Ok(env)
@@ -497,8 +584,10 @@ mod tests {
     fn client(j: LeasedJob, bytes: &[u8], cancel: bool) -> Arc<One> {
         Arc::new(One {
             job: Mutex::new(Some(j)),
+            more: Mutex::new(Vec::new()),
             bytes: bytes.to_vec(),
             cancel,
+            lost: false,
             results: Mutex::new(Vec::new()),
             announced: Mutex::new(Vec::new()),
         })
@@ -590,5 +679,153 @@ mod tests {
             run_tool(c, 100).await.unwrap_err().code,
             "tool.output_too_large"
         );
+    }
+
+    /// A [`Scan`] running a shell script as its tool (`$PIDFILE` set).
+    struct Shell {
+        script: String,
+        pidfile: std::path::PathBuf,
+    }
+
+    impl Scan for Shell {
+        fn unsupported(&self, _: &Stage, _: &LeasedJob) -> Option<String> {
+            None
+        }
+        fn scan(
+            &self,
+            s: &Stage,
+            job: &LeasedJob,
+            _: std::fs::File,
+        ) -> BoxFuture<'_, std::result::Result<Envelope, Failure>> {
+            let env = Envelope::for_job(job, &s.name, &s.version, &s.db_epoch).completed(vec![]);
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", &self.script]).env("PIDFILE", &self.pidfile);
+            Box::pin(async move {
+                run_tool(c, 1 << 20).await?;
+                Ok(env)
+            })
+        }
+    }
+
+    /// Whether `pid` runs (a killed orphan nobody reaped yet is a zombie:
+    /// not running).
+    fn alive(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|st| {
+            st.rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .is_some_and(|state| state != 'Z' && state != 'X')
+        })
+    }
+
+    /// Review G3, F10: a tool past the job's timeout is killed with every
+    /// process it started (GuardDog's semgrep, SkillSpector's workers).
+    #[tokio::test]
+    async fn a_timed_out_tool_is_killed_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let shell = Shell {
+            script: "sleep 30 & echo $! >\"$PIDFILE\"; wait".into(),
+            pidfile: pidfile.clone(),
+        };
+        let c = client(job(b"abc", "x/mine", 400), b"abc", false);
+        let w = ScanWorker::new(c.clone(), vec![stage()], "w", "t", 2, Arc::new(shell));
+        let r = w.answer(&stage(), &job(b"abc", "x/mine", 400)).await;
+        assert_eq!(r.error.unwrap().code, "t.timeout");
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while alive(&pid) && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(&pid), "the tool's child {pid} outlived the timeout");
+    }
+
+    /// Review F10 (E4): a tool that exits while a child of its keeps its
+    /// pipes open is done when it exits, not when the child is.
+    #[tokio::test]
+    async fn a_tool_is_done_when_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut c = tokio::process::Command::new("sh");
+        c.args([
+            "-c",
+            "sleep 30 & echo $! >\"$PIDFILE\"; printf done; exit 0",
+        ])
+        .env("PIDFILE", &pidfile);
+        let r = tokio::time::timeout(Duration::from_secs(5), run_tool(c, 100))
+            .await
+            .expect("not held by the child's pipes")
+            .unwrap();
+        assert_eq!(r.stdout, b"done");
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!alive(&pid), "the child {pid} outlived the tool");
+    }
+
+    /// Review F23 (E3): a tool that keeps printing past the bound is
+    /// stopped, and the run answers `tool.output_too_large` at once.
+    #[tokio::test]
+    async fn endless_output_is_cut_off() {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "yes"]);
+        let r = tokio::time::timeout(Duration::from_secs(5), run_tool(c, 1024))
+            .await
+            .expect("no deadlock on a full pipe");
+        assert_eq!(r.unwrap_err().code, "tool.output_too_large");
+    }
+
+    /// Review F30 (E26): a slow job does not keep the free slot idle: the
+    /// next job is leased and answered while the slow one runs.
+    #[tokio::test]
+    async fn a_slow_job_does_not_block_the_free_slot() {
+        let mut slow = job(b"abc", "x/mine", 60_000);
+        slow.id = "slow".into();
+        slow.payload["sleep_ms"] = serde_json::json!(3000);
+        let mut fast = job(b"abc", "x/mine", 60_000);
+        fast.id = "fast".into();
+        fast.payload["sleep_ms"] = serde_json::json!(1);
+        let c = client(slow, b"abc", false);
+        c.more.lock().unwrap().push(fast);
+        let w = ScanWorker::new(
+            c.clone(),
+            vec![stage()],
+            "w",
+            "t",
+            2,
+            Arc::new(Slow(Duration::from_millis(1))),
+        );
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(w.run(rx));
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while c.results.lock().unwrap().is_empty() && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = c
+            .results
+            .lock()
+            .unwrap()
+            .first()
+            .map(|r| r.idempotency_key.clone());
+        let _ = tx.send(true);
+        let _ = task.await;
+        assert!(first.is_some(), "the fast job waited for the slow one");
+    }
+
+    /// Review F31 (E27): a heartbeat answering that the lease is lost
+    /// stops the work (push-bridge.yaml `lease_lost`).
+    #[tokio::test]
+    async fn a_lost_lease_stops_the_work() {
+        let c = Arc::new(One {
+            job: Mutex::new(Some(job(b"abc", "x/mine", 60_000))),
+            more: Mutex::new(Vec::new()),
+            bytes: b"abc".to_vec(),
+            cancel: false,
+            lost: true,
+            results: Mutex::new(Vec::new()),
+            announced: Mutex::new(Vec::new()),
+        });
+        let r = tokio::time::timeout(Duration::from_secs(5), run_one(c, Duration::from_secs(30)))
+            .await
+            .expect("the work stopped when the lease was lost");
+        assert_eq!(r.error.unwrap().code, "t.lease_lost");
     }
 }

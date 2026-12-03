@@ -101,19 +101,35 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
     }
 }
 
+/// Whether `host` is a loopback address: `localhost`, an IPv4 address in
+/// 127.0.0.0/8 or `[::1]` (never a name that merely starts with `127.`).
 fn loopback(host: &str) -> bool {
-    host == "localhost" || host.starts_with("127.") || host == "[::1]"
+    host == "localhost"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|a| a.is_loopback())
+        || host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .and_then(|h| h.parse::<std::net::Ipv6Addr>().ok())
+            .is_some_and(|a| a.is_loopback())
 }
 
-/// The host of an `http(s)://host[:port]/…` URL.
+/// The scheme and host of an `http(s)://host[:port]/…` URL; `None` for
+/// anything else, userinfo (`user@host`) included: the host the bridge
+/// sends its token to is the one it checked.
 fn url_host(url: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split('/').next()?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') || authority.is_empty() {
+        return None;
+    }
     let host = match authority.rsplit_once(':') {
-        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) if !authority.ends_with(']') => return None,
         _ => authority,
     };
-    Some((scheme, host))
+    (!host.is_empty()).then_some((scheme, host))
 }
 
 impl BridgeConfig {
@@ -367,14 +383,37 @@ impl Metadata {
 }
 
 fn harbor_severity(s: &str) -> Severity {
-    match s {
-        "Negligible" => Severity::None,
-        "Low" => Severity::Low,
-        "Medium" => Severity::Medium,
-        "High" => Severity::High,
-        "Critical" => Severity::Critical,
+    match s.to_ascii_lowercase().as_str() {
+        "negligible" => Severity::None,
+        "low" => Severity::Low,
+        "medium" => Severity::Medium,
+        "high" => Severity::High,
+        "critical" => Severity::Critical,
         _ => Severity::Unknown,
     }
+}
+
+/// A scanner-given link, kept only when it is an `http(s)` URL (never
+/// `javascript:` or `data:` reaching the registry's UI and API readers).
+fn web_link(url: Option<&str>) -> Option<String> {
+    let u = url?.trim();
+    let lower = u.to_ascii_lowercase();
+    ((lower.starts_with("https://") || lower.starts_with("http://"))
+        && !u.chars().any(char::is_control))
+    .then(|| truncate(u, 2000))
+}
+
+/// Whether a scan id may go into the report path: letters, digits, `.`,
+/// `_`, `-`, at most 128, never `.` or `..` (the bridge sends its token
+/// with that GET).
+fn safe_scan_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Translates a Harbor 1.1 report into findings (push-bridge.yaml
@@ -404,7 +443,8 @@ pub fn harbor_findings(report: &Value) -> Result<Vec<Finding>, Failure> {
             kind: FindingKind::Vuln,
             severity: harbor_severity(v["severity"].as_str().unwrap_or_default()),
             cvss: None,
-            location: (!package.is_empty()).then(|| format!("{package}@{version}")),
+            location: (!package.is_empty())
+                .then(|| truncate(&format!("{package}@{version}"), 1000)),
             message: truncate(
                 if description.is_empty() {
                     id
@@ -418,7 +458,7 @@ pub fn harbor_findings(report: &Value) -> Result<Vec<Finding>, Failure> {
             } else {
                 vec![fix.to_owned()]
             },
-            url: v["links"][0].as_str().map(str::to_owned),
+            url: web_link(v["links"][0].as_str()),
             stage: None,
             extra: Map::new(),
         });
@@ -441,9 +481,21 @@ pub fn translate(
     let report: Value =
         serde_json::from_slice(body).map_err(|e| bad(format!("the report is not JSON: {e}")))?;
     let base = Envelope::for_job(job, &stage.name, &stage.version, &stage.db_epoch);
+    let want = job.payload["digest"].as_str().unwrap_or_default();
     let mut env = if media_type == NATIVE {
         let mut e: Envelope = serde_json::from_value(report)
             .map_err(|e| bad(format!("the native report is no envelope: {e}")))?;
+        // The report is of these bytes, or it is no answer to this job (a
+        // replayed or cached report of other bytes).
+        if e.subject.digest != want {
+            return Err(bad(format!(
+                "the report is of {}, not of the job's {want}",
+                e.subject.digest
+            )));
+        }
+        for f in &mut e.findings {
+            f.url = web_link(f.url.as_deref());
+        }
         e.job_id = base.job_id.clone();
         e.subject = base.subject.clone();
         let version = std::mem::take(&mut e.scanner.version);
@@ -454,6 +506,22 @@ pub fn translate(
         e.scanner.vendor = meta.vendor.clone().or(e.scanner.vendor);
         e
     } else {
+        // Harbor reports may name the artifact; when they do it must be
+        // this job's (scan id and request id are the scanner's word only).
+        if let Some(d) = report["artifact"]["digest"].as_str()
+            && d != want
+        {
+            return Err(bad(format!(
+                "the report is of {d}, not of the job's {want}"
+            )));
+        }
+        if let Some(m) = report["artifact"]["mime_type"].as_str()
+            && Some(m) != job.payload["media_type"].as_str()
+        {
+            return Err(bad(format!(
+                "the report is of a {m}, not of the job's media type"
+            )));
+        }
         let mut e = base.completed(harbor_findings(&report)?);
         if let Some(v) = report["scanner"]["version"]
             .as_str()
@@ -535,6 +603,12 @@ impl Bridge {
             )
         };
         let p = &job.payload;
+        if !p["blob_url"].is_string() {
+            return Err(Failure::new(
+                "push_bridge.blob_unreadable",
+                "the job carries no blob URL",
+            ));
+        }
         let mut artifact = json!({
             "url": p["blob_url"], "digest": p["digest"], "mime_type": p["media_type"],
         });
@@ -555,7 +629,13 @@ impl Bridge {
                 200..=202 => {
                     let v: Value = serde_json::from_slice(&a.body).unwrap_or(Value::Null);
                     match v["id"].as_str().filter(|s| !s.is_empty()) {
-                        Some(id) => break id.to_owned(),
+                        Some(id) if safe_scan_id(id) => break id.to_owned(),
+                        Some(id) => {
+                            return Err(scanner_error(format!(
+                                "POST /scan answered a scan id the bridge does not send back: {}",
+                                truncate(id, 200)
+                            )));
+                        }
                         None => return Err(scanner_error("POST /scan answered no scan id")),
                     }
                 }
@@ -633,11 +713,75 @@ impl Scan for Bridge {
     }
 }
 
+/// A token read from `path`: trimmed, never empty.
+fn read_token(path: &std::path::Path) -> Result<String, String> {
+    let t = std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .trim()
+        .to_owned();
+    if t.is_empty() {
+        return Err(format!("{}: the file is empty", path.display()));
+    }
+    Ok(t)
+}
+
+/// How a bridged adapter's worker ended: by itself (a panic or a return)
+/// or because the bridge stopped it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The scanner names another (version, epoch): start again at once.
+    NewEpoch,
+    /// The worker ended by itself: start again after a pause.
+    ByItself,
+    /// The bridge is stopping.
+    Stop,
+}
+
+/// Waits for `run` (a bridged adapter's worker) while reading the
+/// scanner's metadata every `refresh`, and ends it: on a new epoch, when
+/// `stop` turns true, or when it ended by itself (never awaited twice).
+pub async fn supervise<F>(
+    run: &mut tokio::task::JoinHandle<()>,
+    inner: &tokio::sync::watch::Sender<bool>,
+    refresh: Duration,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    mut changed: impl FnMut() -> F,
+) -> Ended
+where
+    F: std::future::Future<Output = bool>,
+{
+    let mut finished = false;
+    let ended = loop {
+        tokio::select! {
+            r = &mut *run => {
+                finished = true;
+                if let Err(e) = r {
+                    eprintln!("warn: a bridged worker ended: {e}");
+                }
+                break Ended::ByItself;
+            }
+            () = tokio::time::sleep(refresh) => {}
+            _ = stop.changed() => break Ended::Stop,
+        }
+        if *stop.borrow() {
+            break Ended::Stop;
+        }
+        if changed().await {
+            break Ended::NewEpoch;
+        }
+    };
+    let _ = inner.send(true);
+    if !finished {
+        let _ = (&mut *run).await;
+    }
+    ended
+}
+
 /// Runs the bridge until `stop` turns true: for every bridged adapter, a
 /// lease worker with that adapter's worker token, announcing the epoch
 /// the scanner's `/metadata` names, and started again when a later read
 /// (every `metadata_refresh`) names another (scanner-adapter.yaml
-/// `epochs`).
+/// `epochs`). Every token file is read before any adapter starts.
 pub async fn serve(
     cfg: BridgeConfig,
     stop: tokio::sync::watch::Receiver<bool>,
@@ -647,26 +791,26 @@ pub async fn serve(
         .clone()
         .unwrap_or_else(|| "push-bridge".to_owned());
     let refresh = parse_duration(&cfg.metadata_refresh).unwrap_or(Duration::from_secs(600));
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut ready = Vec::new();
+    let mut problems = Vec::new();
     for b in cfg.bridged {
         let token_file = b
             .token_file
             .clone()
             .or(cfg.token_file.clone())
             .unwrap_or_default();
-        let token = std::fs::read_to_string(&token_file)
-            .map_err(|e| format!("{}: {e}", token_file.display()))?
-            .trim()
-            .to_owned();
-        let auth = match &b.scanner_auth_file {
-            Some(f) => Some(
-                std::fs::read_to_string(f)
-                    .map_err(|e| format!("{}: {e}", f.display()))?
-                    .trim()
-                    .to_owned(),
-            ),
-            None => None,
-        };
+        let token = read_token(&token_file);
+        let auth = b.scanner_auth_file.as_deref().map(read_token).transpose();
+        match (token, auth) {
+            (Ok(t), Ok(a)) => ready.push((b, t, a)),
+            (t, a) => problems.extend(t.err().into_iter().chain(a.err())),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for (b, token, auth) in ready {
         let lease: Arc<dyn registry_worker_kit::LeaseClient> = Arc::new(
             registry_worker_kit::HttpLeaseClient::new(&cfg.registry_url, &token),
         );
@@ -709,25 +853,27 @@ pub async fn serve(
                 let (inner, rx) = tokio::sync::watch::channel(false);
                 let mut run = tokio::spawn(w.run(rx));
                 // Until stopped, or the scanner names another epoch.
-                let again = loop {
-                    tokio::select! {
-                        _ = &mut run => break true,
-                        () = tokio::time::sleep(refresh) => {}
-                        _ = stop.changed() => break false,
-                    }
-                    if *stop.borrow() {
-                        break false;
-                    }
+                let (scanner, adapter, meta) = (&scanner, &b.adapter, &meta);
+                let ended = supervise(&mut run, &inner, refresh, &mut stop, || async move {
                     match scanner.metadata().await.and_then(|v| Metadata::parse(&v)) {
-                        Ok(m) if m.stage(&b.adapter) != meta.stage(&b.adapter) => break true,
-                        Ok(_) => {}
-                        Err(e) => warn(format!("GET /metadata: {}", e.message)),
+                        Ok(m) => m.stage(adapter) != meta.stage(adapter),
+                        Err(e) => {
+                            eprintln!("warn: {adapter}: GET /metadata: {}", e.message);
+                            false
+                        }
                     }
-                };
-                let _ = inner.send(true);
-                let _ = run.await;
-                if !again {
-                    return;
+                })
+                .await;
+                match ended {
+                    Ended::Stop => return,
+                    Ended::NewEpoch => {}
+                    // Not a tight loop against the scanner and the registry.
+                    Ended::ByItself => {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            _ = stop.changed() => return,
+                        }
+                    }
                 }
             }
         });
@@ -812,7 +958,7 @@ mod tests {
         let m = meta();
         let report = json!({
             "schema": "openseat.scan-result/v1", "job_id": "00000000-0000-0000-0000-000000000000",
-            "subject": { "digest": format!("sha256:{}", "b".repeat(64)) },
+            "subject": { "digest": format!("sha256:{}", "a".repeat(64)) },
             "scanner": { "name": "whatever", "version": "3", "db_version": "x" },
             "status": "completed", "verdict": "malicious",
             "findings": [{ "id": "MAL-1", "kind": "malware", "severity": "critical", "message": "m" }]
@@ -925,5 +1071,222 @@ mod tests {
             Bridge::poll_deadline(Duration::from_secs(6)),
             Duration::from_secs(3)
         );
+    }
+
+    /// Review F9: a native report of other bytes (replayed, cached) is no
+    /// answer to this job; nor is a Harbor report naming another artifact.
+    #[test]
+    fn a_report_of_other_bytes_is_refused() {
+        let m = meta();
+        let other = format!("sha256:{}", "b".repeat(64));
+        let native = json!({
+            "schema": "openseat.scan-result/v1", "job_id": "00000000-0000-0000-0000-000000000000",
+            "subject": { "digest": other },
+            "scanner": { "name": "x", "version": "3", "db_version": "x" },
+            "status": "completed", "verdict": "clean", "findings": []
+        });
+        let e = translate(
+            NATIVE,
+            native.to_string().as_bytes(),
+            &job(),
+            &m.stage("hb"),
+            &m,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "push_bridge.bad_report");
+        let harbor = json!({ "artifact": { "digest": other }, "vulnerabilities": [] });
+        let e = translate(
+            HARBOR_1_1,
+            harbor.to_string().as_bytes(),
+            &job(),
+            &m.stage("hb"),
+            &m,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "push_bridge.bad_report");
+        let harbor = json!({ "artifact": { "digest": format!("sha256:{}", "a".repeat(64)), "mime_type": "other" }, "vulnerabilities": [] });
+        assert!(
+            translate(
+                HARBOR_1_1,
+                harbor.to_string().as_bytes(),
+                &job(),
+                &m.stage("hb"),
+                &m
+            )
+            .is_err()
+        );
+        let harbor = json!({ "artifact": { "digest": format!("sha256:{}", "a".repeat(64)), "mime_type": "m" }, "vulnerabilities": [] });
+        assert!(
+            translate(
+                HARBOR_1_1,
+                harbor.to_string().as_bytes(),
+                &job(),
+                &m.stage("hb"),
+                &m
+            )
+            .is_ok()
+        );
+    }
+
+    /// Review F17, F29, F53: links are kept only as http(s) URLs, long
+    /// locations are cut to the contract's bound, severities match in any
+    /// case.
+    #[test]
+    fn harbor_entries_are_sanitised() {
+        let m = meta();
+        let report = json!({ "vulnerabilities": [
+            { "id": "CVE-1", "package": "p".repeat(2000), "version": "1", "severity": "HIGH",
+              "links": ["javascript:alert(1)"] },
+            { "id": "CVE-2", "package": "q", "version": "1", "severity": "critical",
+              "links": ["data:text/html,x"] },
+        ]});
+        let e = translate(
+            HARBOR_1_1,
+            report.to_string().as_bytes(),
+            &job(),
+            &m.stage("hb"),
+            &m,
+        )
+        .unwrap();
+        assert_eq!(e.findings[0].severity, Severity::High);
+        assert_eq!(e.findings[1].severity, Severity::Critical);
+        assert!(e.findings.iter().all(|f| f.url.is_none()));
+        assert_eq!(
+            e.findings[0].location.as_ref().unwrap().chars().count(),
+            1000
+        );
+        let native = json!({
+            "schema": "openseat.scan-result/v1", "job_id": "00000000-0000-0000-0000-000000000000",
+            "subject": { "digest": format!("sha256:{}", "a".repeat(64)) },
+            "scanner": { "name": "x", "version": "3", "db_version": "x" },
+            "status": "completed", "verdict": "findings",
+            "findings": [{ "id": "V-1", "kind": "vuln", "severity": "high", "message": "m", "url": "javascript:x" }]
+        });
+        let e = translate(
+            NATIVE,
+            native.to_string().as_bytes(),
+            &job(),
+            &m.stage("hb"),
+            &m,
+        )
+        .unwrap();
+        assert!(e.findings[0].url.is_none());
+    }
+
+    /// Review F8: `http://` only to a real loopback address: never a host
+    /// named `127.…`, never with userinfo.
+    #[test]
+    fn plain_http_only_to_loopback() {
+        let ok = "registry_url = \"https://r.example\"\ntoken_file = \"/t\"\n[[bridged]]\nadapter = \"hb\"\nscanner_base = \"BASE\"\n";
+        for good in [
+            "http://127.0.0.1:9/api/v1",
+            "http://127.1.2.3/api",
+            "http://localhost:8080",
+            "http://[::1]:8080/api",
+            "https://scanner.example/api/v1",
+        ] {
+            assert!(
+                BridgeConfig::parse(&ok.replace("BASE", good)).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [
+            "http://127.evil.example/api",
+            "http://127.0.0.1:80@evil.example/api",
+            "http://127.0.0.1@evil.example/",
+            "https://user@scanner.example/",
+            "http://localhost.evil.example/",
+            "http://10.0.0.1/",
+        ] {
+            assert!(
+                BridgeConfig::parse(&ok.replace("BASE", bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Review F16: a scan id goes back into the report path only when it
+    /// is a plain token.
+    #[test]
+    fn scan_ids_are_plain_tokens() {
+        assert!(safe_scan_id("scan-1.a_B"));
+        for bad in ["", ".", "..", "../../admin?x=", "a/b", "a%2Fb", "a b"] {
+            assert!(!safe_scan_id(bad), "{bad}");
+        }
+    }
+
+    /// Review F52: a job without a blob URL fails before calling anyone.
+    #[tokio::test]
+    async fn a_job_without_a_blob_url_is_unreadable() {
+        let m = meta();
+        let b = Bridge {
+            adapter: "hb".into(),
+            client: ScannerClient::new("http://127.0.0.1:9/api/v1", None),
+            report_media_type: NATIVE.into(),
+            poll_interval: Duration::from_millis(100),
+            meta: m.clone(),
+        };
+        let e = b.run(&m.stage("hb"), &job()).await.unwrap_err();
+        assert_eq!(e.code, "push_bridge.blob_unreadable");
+    }
+
+    /// Review F54, F55: every token file is read before anything starts;
+    /// an empty one is refused; the error names each bad file.
+    #[tokio::test]
+    async fn token_files_are_read_before_anything_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good");
+        std::fs::write(&good, "osr_x\n").unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, "\n").unwrap();
+        let toml = format!(
+            "registry_url = \"http://127.0.0.1:9\"\ntoken_file = \"{}\"\n[[bridged]]\nadapter = \"a\"\nscanner_base = \"http://127.0.0.1:9\"\nscanner_auth_file = \"{}\"\n[[bridged]]\nadapter = \"b\"\nscanner_base = \"http://127.0.0.1:9\"\ntoken_file = \"{}\"\n",
+            good.display(),
+            empty.display(),
+            dir.path().join("missing").display()
+        );
+        let cfg = BridgeConfig::parse(&toml).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let e = tokio::time::timeout(Duration::from_secs(5), serve(cfg, rx))
+            .await
+            .expect("refused at once")
+            .unwrap_err();
+        assert!(e.contains("empty") && e.contains("missing"), "{e}");
+    }
+
+    /// Review F22: a worker that ends by itself is not awaited twice (a
+    /// tokio panic) and is reported as such, so the bridge pauses before
+    /// starting it again.
+    #[tokio::test]
+    async fn a_worker_that_ends_by_itself_is_supervised() {
+        let mut run = tokio::spawn(async { panic!("a worker bug") });
+        let (inner, _rx) = tokio::sync::watch::channel(false);
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(
+                &mut run,
+                &inner,
+                Duration::from_secs(60),
+                &mut stop,
+                || async { false },
+            ),
+        )
+        .await
+        .expect("supervised");
+        assert_eq!(ended, Ended::ByItself);
+        // A new epoch ends a running worker and waits for it.
+        let mut run = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let ended = supervise(
+            &mut run,
+            &inner,
+            Duration::from_millis(10),
+            &mut stop,
+            || async { true },
+        )
+        .await;
+        assert_eq!(ended, Ended::NewEpoch);
     }
 }

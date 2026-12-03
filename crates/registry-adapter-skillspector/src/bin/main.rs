@@ -8,12 +8,18 @@
 //! SKILLSPECTOR_PROVIDER=openai_compatible SKILLSPECTOR_COMPAT_BASE_URL=https://llm.example/v1 \
 //! SKILLSPECTOR_COMPAT_API_KEY=… openseat-registry-adapter-skillspector \
 //!   --registry https://registry.example --token-file /etc/openseat-registry/skillspector.token \
-//!   --skillspector /opt/skillspector/bin/skillspector --model llm.example/model-x
+//!   --skillspector /opt/skillspector/bin/skillspector --model llm.example/model-x \
+//!   --egress-host llm.example
 //! ```
 //!
 //! Registrations: `[scanners.skillspector-static]` egress `none`, and
 //! `[scanners.skillspector-semantic]` egress `content` with
-//! `egress_hosts = ["llm.example"]` (or `none` for a local model).
+//! `egress_hosts = ["llm.example"]` (or `none` for a local model). The
+//! semantic stage's tool reaches loopback and the `--egress-host`s only
+//! (every proxy variable points at a closed port, `NO_PROXY` lists them):
+//! give it exactly its registration's `egress_hosts`, and none for a local
+//! model. A tool or provider that ignores proxy variables is not held by
+//! this (review F12).
 
 use clap::{Parser, ValueEnum};
 use registry_adapter_skillspector::{
@@ -60,11 +66,17 @@ struct Cli {
     /// The `skillspector` command.
     #[arg(long, default_value = "skillspector")]
     skillspector: PathBuf,
-    /// The semantic stage's model, as the epoch names it (also passed to
-    /// SkillSpector as SKILLSPECTOR_MODEL when set). A new model is a new
-    /// epoch, which rescans what the stage judged.
+    /// The semantic stage's model, as the epoch names it and passed to
+    /// SkillSpector as SKILLSPECTOR_MODEL. Required with the semantic
+    /// stage: a new model is a new epoch, which rescans what the stage
+    /// judged.
     #[arg(long, env = "SKILLSPECTOR_MODEL")]
     model: Option<String>,
+    /// A host the semantic stage may reach: its registration's
+    /// `egress_hosts` (repeat). Without one the semantic stage reaches
+    /// loopback only (a local model, a registration of egress `none`).
+    #[arg(long = "egress-host")]
+    egress_hosts: Vec<String>,
     /// Registry media types it scans (repeat; default the agent skill
     /// archive type).
     #[arg(long = "media-type")]
@@ -84,8 +96,28 @@ fn main() -> ExitCode {
         Ok(t) => t.trim().to_owned(),
         Err(e) => return fail(format!("{}: {e}", cli.token_file.display())),
     };
+    if cli.stage == Serve::Both && cli.static_name == cli.semantic_name {
+        return fail(format!(
+            "--static-name and --semantic-name are both `{}`: each stage is its own registration",
+            cli.static_name
+        ));
+    }
+    if cli.stage != Serve::Static && cli.model.as_deref().is_none_or(str::is_empty) {
+        return fail(
+            "the semantic stage needs --model (or SKILLSPECTOR_MODEL): the model is part of its epoch"
+                .to_owned(),
+        );
+    }
+    if let Some(h) = cli
+        .egress_hosts
+        .iter()
+        .find(|h| h.is_empty() || h.contains([',', '/', ' ', ':']))
+    {
+        return fail(format!("--egress-host `{h}`: a host name"));
+    }
     let mut s = SkillSpector::new(cli.skillspector.clone());
     s.model = cli.model.clone();
+    s.egress_hosts = cli.egress_hosts.clone();
     if !cli.media_types.is_empty() {
         s.media_types = cli.media_types.iter().cloned().collect();
     }
@@ -105,15 +137,9 @@ fn main() -> ExitCode {
             if host.is_empty() { "adapter" } else { &host }
         )
     });
-    let model = cli
-        .model
-        .clone()
-        .or_else(|| {
-            std::env::var("SKILLSPECTOR_PROVIDER")
-                .ok()
-                .map(|p| format!("{p}/default"))
-        })
-        .unwrap_or_else(|| "default".to_owned());
+    // Checked above when the semantic stage is served; the static epoch
+    // does not name a model.
+    let model = cli.model.clone().unwrap_or_default();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -21,7 +21,7 @@ mod harness;
 use harness::{ProcessHarness, assert_passed, out_dir, show};
 use registry_adapter_kit::client::Client;
 use registry_adapter_kit::fixtures::{self, FixtureType};
-use registry_adapter_kit::{Endpoint, Harness, Subject, TIMINGS, run};
+use registry_adapter_kit::{Harness, Subject, TIMINGS, run};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -73,6 +73,12 @@ async fn the_static_stage_passes_the_kit() {
     let mut h = ProcessHarness::new(root.path(), spawn(&tool, "static"));
     let mut s = Subject::new(STATIC, STATIC, "none", false);
     s.fixtures = vec![FixtureType::skill()];
+    s.tool = if real {
+        registry_adapter_kit::REAL
+    } else {
+        registry_adapter_kit::REPLAY
+    }
+    .to_owned();
     if real {
         s.wait = Duration::from_secs(120);
     }
@@ -95,6 +101,14 @@ async fn the_semantic_stage_passes_the_kit_as_a_content_adapter() {
     let mut s = Subject::new(SEMANTIC, SEMANTIC, "content", false);
     s.registration = format!("egress_hosts = [\"{MODEL_HOST}\"]\ngroup = \"skillspector\"\n");
     s.fixtures = vec![FixtureType::skill()];
+    // No model is reachable from CI: the replayed semantic reports are
+    // made up in SkillSpector's shape, not recorded.
+    s.tool = if real {
+        registry_adapter_kit::REAL
+    } else {
+        registry_adapter_kit::SYNTHESISED
+    }
+    .to_owned();
     if real {
         s.wait = Duration::from_secs(180);
     }
@@ -102,11 +116,17 @@ async fn the_semantic_stage_passes_the_kit_as_a_content_adapter() {
     assert_passed(&r);
 }
 
-/// A registry with both stages registered for the skill type, and the one
-/// binary serving both with a token granted both adapters.
+/// A registry with both stages registered for the skill type, and the
+/// binary serving each stage as its own process with a token granted both
+/// adapters: the static stage runs the real `skillspector` when
+/// `REGISTRY_TEST_SKILLSPECTOR` names it (review G2: crit 2 and 3's static
+/// assertions meet the real tool in the real-tools job), the semantic
+/// stage [`semantic_tool`].
 struct Both {
     h: ProcessHarness,
     root: tempfile::TempDir,
+    semantic: harness::Spawn,
+    semantic_child: Option<std::process::Child>,
 }
 
 fn both_config(root: &Path, semantic: &str) -> String {
@@ -124,32 +144,63 @@ const SEMANTIC_CONTENT: &str =
 const SEMANTIC_LOCAL: &str = "required = true\negress = \"none\"\n";
 
 impl Both {
-    async fn start(semantic: &str) -> (Self, Endpoint, Client) {
+    async fn start(semantic: &str) -> (Self, Client) {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("kitskill.star"), FixtureType::skill().star).unwrap();
-        let (tool, _) = semantic_tool(&root.path().join("tool"));
-        let mut h = ProcessHarness::new(root.path(), spawn(&tool, "both"));
-        let ep = h.start(both_config(root.path(), semantic)).await;
-        let c = Client::new(&ep.base, &ep.admin_token);
-        let token = worker_token(&c).await;
-        h.start_adapter(ep.clone(), token).await;
-        (Self { h, root }, ep, c)
+        let (static_tool, _) = fixtures::tool_or_replay(
+            "skillspector",
+            "REGISTRY_TEST_SKILLSPECTOR",
+            &root.path().join("tool-static"),
+        );
+        let (semantic_tool, _) = semantic_tool(&root.path().join("tool-semantic"));
+        let h = ProcessHarness::new(root.path(), spawn(&static_tool, "static"));
+        let mut both = Self {
+            h,
+            root,
+            semantic: spawn(&semantic_tool, "semantic"),
+            semantic_child: None,
+        };
+        let c = both.start_all(semantic).await;
+        (both, c)
     }
 
-    /// Restarts the registry (same data) with another semantic
-    /// registration, and the adapter after it.
-    async fn restart(&mut self, semantic: &str) -> Client {
-        self.h.stop_adapter().await;
+    /// Starts the registry (same data) with `semantic` as the semantic
+    /// registration, then both stages' processes.
+    async fn start_all(&mut self, semantic: &str) -> Client {
         let ep = self.h.start(both_config(self.root.path(), semantic)).await;
         let c = Client::new(&ep.base, &ep.admin_token);
         let token = worker_token(&c).await;
-        self.h.start_adapter(ep, token).await;
+        self.h.start_adapter(ep.clone(), token).await;
+        let token_file = self.h.work.join("worker.token");
+        self.semantic_child = Some((self.semantic)(&ep.base, &token_file, &self.h.work));
         c
     }
 
+    fn stop_semantic(&mut self) {
+        if let Some(mut c) = self.semantic_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Restarts the registry (same data) with another semantic
+    /// registration, and the adapters after it.
+    async fn restart(&mut self, semantic: &str) -> Client {
+        self.stop_semantic();
+        self.h.stop_adapter().await;
+        self.start_all(semantic).await
+    }
+
     async fn stop(mut self) {
+        self.stop_semantic();
         self.h.stop_adapter().await;
         self.h.stop().await;
+    }
+}
+
+impl Drop for Both {
+    fn drop(&mut self) {
+        self.stop_semantic();
     }
 }
 
@@ -182,7 +233,7 @@ fn verdict_of<'a>(d: &'a Value, adapter: &str) -> Option<&'a Value> {
 /// verdict never publishes or quarantines by itself).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_stages_judge_a_public_skill() {
-    let (both, _, c) = Both::start(SEMANTIC_CONTENT).await;
+    let (both, c) = Both::start(SEMANTIC_CONTENT).await;
     c.hosted("skills", "kitskill", false).await;
     let (id, _) = c
         .upload(
@@ -238,7 +289,7 @@ async fn both_stages_judge_a_public_skill() {
 /// (egress none) the semantic stage is leased normally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_skills_reach_a_model_only_with_consent() {
-    let (mut both, _, c) = Both::start(SEMANTIC_CONTENT).await;
+    let (mut both, c) = Both::start(SEMANTIC_CONTENT).await;
     c.hosted("private-skills", "kitskill", true).await;
     let (id, digest) = c
         .upload(
@@ -328,7 +379,7 @@ async fn private_skills_reach_a_model_only_with_consent() {
 /// is decided on the static stage alone, and no semantic job is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_advisory_semantic_stage_never_holds_a_private_skill() {
-    let (both, _, c) =
+    let (both, c) =
         Both::start("required = false\negress = \"content\"\negress_hosts = [\"llm.example\"]\n")
             .await;
     c.hosted("private-skills", "kitskill", true).await;
@@ -347,4 +398,44 @@ async fn an_advisory_semantic_stage_never_holds_a_private_skill() {
     assert!(verdict_of(&d, SEMANTIC).is_none(), "{d}");
     assert!(c.scans_of(&digest, SEMANTIC).await.is_empty());
     both.stop().await;
+}
+
+/// Review F27, F51: the semantic stage does not start without its model
+/// (the model is part of its epoch), and the two stages need two names.
+#[test]
+fn the_adapter_refuses_an_unnamed_model_and_one_name_for_two_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("t");
+    std::fs::write(&token, "osr_x").unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!(
+            "CARGO_BIN_EXE_openseat-registry-adapter-skillspector"
+        ))
+        .args(["--registry", "http://127.0.0.1:9", "--token-file"])
+        .arg(&token)
+        .args(["--skillspector", "/nonexistent/skillspector"])
+        .args(args)
+        .env_remove("SKILLSPECTOR_MODEL")
+        .output()
+        .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, err) = run(&["--stage", "semantic"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("needs --model"), "{err}");
+    let (code, err) = run(&[
+        "--stage",
+        "both",
+        "--model",
+        "m",
+        "--static-name",
+        "x",
+        "--semantic-name",
+        "x",
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("are both `x`"), "{err}");
 }

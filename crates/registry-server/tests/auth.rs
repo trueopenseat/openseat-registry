@@ -1044,6 +1044,13 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
             json!({ "kind": "worker", "name": "builder-1", "grants": grants(&[("jobs:lease", "pool/builders")]) }),
         )
         .await;
+        // A worker of the scanners pool answering for no adapter (story
+        // 3.4 review G11).
+        let (pool_only, _) = token(
+            &reg,
+            json!({ "kind": "worker", "name": "scanner-3", "grants": grants(&[("jobs:lease", "pool/scanners")]) }),
+        )
+        .await;
         let alice = user(&reg, "alice").await;
         bind(&reg, &alice, "reader", "default/*").await;
         let (reader, _) = token(
@@ -1141,6 +1148,36 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.json()["jobs"], json!([]), "not its adapter's job");
         assert_eq!(reg.jobs("scan").await[0]["attempts"], scan[0]["attempts"]);
+        // Nor a worker of the pool granted no adapter at all (review G11).
+        let r = call(
+            &reg,
+            Method::POST,
+            "/api/v1/jobs/lease",
+            Auth::Bearer(&pool_only),
+            Some(lease_body.clone()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            r.json()["jobs"],
+            json!([]),
+            "a pool-only worker leases no scan"
+        );
+        assert_eq!(reg.jobs("scan").await[0]["attempts"], scan[0]["attempts"]);
+        // Nor does it keep another adapter's lease alive (review F18): a
+        // heartbeat is refused like a result.
+        for t in [&other_adapter, &pool_only] {
+            let r = call(
+                &reg,
+                Method::POST,
+                &format!("/api/v1/jobs/{job}/heartbeat"),
+                Auth::Bearer(t),
+                Some(json!({ "fencing": 1 })),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+            assert_eq!(r.json()["detail"]["resource"], "scanner/stub");
+        }
 
         // A worker of the job's pool not granted its adapter may not
         // record its verdict, whatever its lease (story 3.3 review F11).

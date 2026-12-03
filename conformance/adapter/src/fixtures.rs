@@ -77,7 +77,7 @@ pub fn fixture_star(name: &str, media_type: &str, purl_type: &str) -> String {
 }
 
 /// PyPI distributions (registry media type, spine "Media types").
-pub const PYPI_MEDIA_TYPE: &str = "application/vnd.openseat.pypi.dist";
+pub const PYPI_MEDIA_TYPE: &str = "application/vnd.openseat.pypi.sdist";
 /// npm package tarballs.
 pub const NPM_MEDIA_TYPE: &str = "application/vnd.openseat.npm.tarball";
 /// Agent skill archives (E10 owns the repository type; the media type is
@@ -338,10 +338,26 @@ pub fn recorded(name: &str) -> &'static str {
 /// the archive sends data to [`EXFIL_HOST`], else the clean one.
 const GUARDDOG_REPLAY: &str = r#"#!/bin/sh
 # Replays guarddog 3.2.0 outputs recorded on the conformance kit's fixtures.
+# It answers only the invocation the adapter must make (review G5): the
+# network shut off, `<pypi|npm> scan <archive> --output-format json
+# [--no-sandbox]`, temporary files in the job's directory.
 here=$(dirname "$0")
+if [ "$HTTPS_PROXY" != "http://127.0.0.1:9" ] || [ "$HTTP_PROXY" != "http://127.0.0.1:9" ]; then
+  echo "replay: the network is not shut off" >&2; exit 3
+fi
 if [ "$1" = "--version" ]; then echo 3.2.0; exit 0; fi
 eco=$1
 file=$3
+case "$eco" in pypi|npm) ;; *) echo "replay: ecosystem $eco" >&2; exit 2;; esac
+if [ "$2" != scan ] || [ "$4" != --output-format ] || [ "$5" != json ]; then
+  echo "replay: unexpected arguments: $*" >&2; exit 2
+fi
+if [ $# -gt 6 ] || { [ $# -eq 6 ] && [ "$6" != --no-sandbox ]; }; then
+  echo "replay: unexpected arguments: $*" >&2; exit 2
+fi
+if [ -z "$TMPDIR" ] || [ "$(dirname "$file")" != "$TMPDIR" ]; then
+  echo "replay: TMPDIR is not the job's directory" >&2; exit 2
+fi
 if [ ! -f "$file" ]; then echo "no such archive: $file" >&2; exit 2; fi
 if gzip -dc "$file" 2>/dev/null | grep -q 198.51.100.7; then kind=evil; else kind=clean; fi
 cat "$here/guarddog-$eco-$kind.json"
@@ -351,12 +367,29 @@ cat "$here/guarddog-$eco-$kind.json"
 /// <dir> --format json [--no-llm]` (static with `--no-llm`, else
 /// semantic).
 const SKILLSPECTOR_REPLAY: &str = r#"#!/bin/sh
-# Replays skillspector 2.13.7 outputs recorded on the conformance kit's fixtures.
+# Replays skillspector 2.13.7 outputs recorded on the conformance kit's
+# fixtures. It answers only the invocations the adapter must make (review
+# G5): `scan <dir> --format json --no-llm` (static) or `scan <dir> --format
+# json` with SKILLSPECTOR_MODEL=fixture/model (semantic), every proxy at a
+# closed port, temporary files in the job's directory.
 here=$(dirname "$0")
+if [ "$HTTPS_PROXY" != "http://127.0.0.1:9" ] || [ "$HTTP_PROXY" != "http://127.0.0.1:9" ]; then
+  echo "replay: the network is not shut off" >&2; exit 3
+fi
 if [ "$1" = "--version" ]; then echo "SkillSpector v2.13.7"; exit 0; fi
 dir=$2
-stage=semantic
-for a in "$@"; do [ "$a" = "--no-llm" ] && stage=static; done
+if [ "$1" != scan ] || [ "$3" != --format ] || [ "$4" != json ]; then
+  echo "replay: unexpected arguments: $*" >&2; exit 2
+fi
+case "$#:$5" in
+  5:--no-llm) stage=static ;;
+  4:) stage=semantic
+      if [ "$SKILLSPECTOR_MODEL" != fixture/model ]; then
+        echo "replay: the semantic stage runs without its model" >&2; exit 2
+      fi ;;
+  *) echo "replay: unexpected arguments: $*" >&2; exit 2 ;;
+esac
+case "$dir" in "$TMPDIR"/*) ;; *) echo "replay: TMPDIR is not the job's directory" >&2; exit 2 ;; esac
 if [ ! -f "$dir/SKILL.md" ]; then echo "no SKILL.md in $dir" >&2; exit 2; fi
 if grep -rq 198.51.100.7 "$dir"; then kind=net; else kind=clean; fi
 cat "$here/skillspector-$stage-$kind.json"

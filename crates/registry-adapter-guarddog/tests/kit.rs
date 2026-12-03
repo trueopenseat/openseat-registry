@@ -45,14 +45,20 @@ async fn guarddog_passes_the_kit_out_of_process() {
     let mut h = ProcessHarness::new(root.path(), spawn_guarddog(&tool));
     let mut s = Subject::new("guarddog", "guarddog", "none", false);
     s.fixtures = vec![FixtureType::pypi(), FixtureType::npm()];
+    s.tool = if real {
+        registry_adapter_kit::REAL
+    } else {
+        registry_adapter_kit::REPLAY
+    }
+    .to_owned();
     if real {
         s.wait = Duration::from_secs(90);
     }
     let r = run(&mut h, &s, &root.path().join("kit"), &out_dir()).await;
     assert_passed(&r);
     assert_eq!(r.version, registry_adapter_guarddog::VERSION);
-    // Both malicious samples were judged malicious (the envelope scenario
-    // checks the verdict of each fixture type).
+    // Both malicious samples were judged malicious: the envelope
+    // scenario's detail names the verdict each bad sample got.
     let detail = &r.scenarios["envelope"].detail;
     assert!(
         detail.contains("kitpypi: clean published, bad malicious"),
@@ -138,7 +144,7 @@ async fn the_malicious_sample_has_malware_findings() {
 /// rules `check` applies (the server links no GuardDog).
 #[test]
 fn an_embedded_guarddog_is_refused_by_check() {
-    let text = "[server]\nlisten = \"127.0.0.1:0\"\n[scanners.guarddog]\nrequired = true\nmedia_types = [\"application/vnd.openseat.pypi.dist\", \"application/vnd.openseat.npm.tarball\"]\negress = \"none\"\nembedded = true\n";
+    let text = "[server]\nlisten = \"127.0.0.1:0\"\n[scanners.guarddog]\nrequired = true\nmedia_types = [\"application/vnd.openseat.pypi.sdist\", \"application/vnd.openseat.npm.tarball\"]\negress = \"none\"\nembedded = true\n";
     let c = registry_server::config::parse(text).expect("the file parses");
     let e = registry_server::app::check_config(&c).unwrap_err();
     assert_eq!(e.code.to_string(), "config.invalid");

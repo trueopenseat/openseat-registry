@@ -2998,6 +2998,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-channel",
  "hex",
+ "nix 0.31.4",
  "openseat-error",
  "registry-types",
  "rustls",

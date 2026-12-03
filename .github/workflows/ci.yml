@@ -82,11 +82,14 @@ jobs:
       # crit 3 (R9, R13): the rescan load run wrote load-rescan-report.json
       # (rescan rate, first fetch overtaking, cached-index p95).
       # Story 3.4 crit 1-5 (E03 R3, R10, R11): the kit also ran over
-      # GuardDog, both SkillSpector stages and the push-bridged fixture
-      # scanner, on recorded tool outputs (the adapters-real-tools job runs
-      # the real tools). The matrix lists every reference adapter with pass
-      # or fail per scenario and fails unless OSV and GuardDog pass
-      # (OKR-5 Passable).
+      # GuardDog and SkillSpector's static stage on replays of their
+      # recorded outputs, SkillSpector's semantic stage on synthesised
+      # reports (no model is reachable from CI), and the push-bridged
+      # fixture scanner (the adapters-real-tools job runs the real tools).
+      # Each report says how its tool ran (`tool`: native, real, replay or
+      # synthesised). The matrix lists every reference adapter with pass or
+      # fail per scenario and fails unless OSV and GuardDog pass; the
+      # real-tools job checks GuardDog passed on the real tool.
       - name: Adapter breadth matrix
         run: cargo xtask adapter-matrix
       # Publish the kit's matrix.
@@ -115,14 +118,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Every transitive dependency pinned by hash (story 3.4 review F20).
       - name: GuardDog 3.2.0 and SkillSpector 2.13.7
         run: |
           python -m venv "$RUNNER_TEMP/scanners"
-          "$RUNNER_TEMP/scanners/bin/pip" install --quiet guarddog==3.2.0 skillspector==2.13.7
+          "$RUNNER_TEMP/scanners/bin/pip" install --quiet --require-hashes -r .github/scanners/requirements.txt
           echo "REGISTRY_TEST_GUARDDOG=$RUNNER_TEMP/scanners/bin/guarddog" >>"$GITHUB_ENV"
           echo "REGISTRY_TEST_SKILLSPECTOR=$RUNNER_TEMP/scanners/bin/skillspector" >>"$GITHUB_ENV"
       - name: Kit over the real tools
         run: cargo test -p registry-adapter-guarddog -p registry-adapter-skillspector --locked -- --nocapture
+      # OKR-5 evidence (story 3.4 review G1): GuardDog and SkillSpector's
+      # static stage passed the kit on the real tools, not on a replay.
+      - name: Real-tool reports passed
+        run: cargo xtask adapter-matrix --require-real guarddog,skillspector-static
       - name: Real-tool kit reports
         if: always()
         uses: actions/upload-artifact@v4

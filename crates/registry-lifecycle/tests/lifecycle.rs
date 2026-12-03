@@ -1482,6 +1482,25 @@ async fn rescans_of_two_adapters_share_the_rate() {
         at.windows(2).all(|w| w[1] - w[0] >= 1000),
         "one schedule at 60/min: {at:?}"
     );
+    // Story 3.4 review G6: each rescan keeps its slot in the payload
+    // (`rescan_slot`, what the kit's epoch scenario reads once
+    // `not_before` is rewritten): the job's first `not_before`.
+    let jobs: Vec<_> = two
+        .store()
+        .list_jobs(None, Some("scan"), None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|j| j.payload["cause"] == "rescan")
+        .collect();
+    for j in &jobs {
+        assert_eq!(
+            j.payload["rescan_slot"].as_str(),
+            Some(registry_types::time::rfc3339(j.not_before).as_str()),
+            "{:?}",
+            j.payload
+        );
+    }
 }
 
 /// Review F6: ending an exemption bumps the decision's revision even

@@ -22,7 +22,7 @@ use registry_worker_kit::scan_worker::{Failure, Scan, Stage, run_tool, short_has
 use registry_worker_kit::{BoxFuture, LeasedJob};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// This adapter's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,11 +34,24 @@ pub const PINNED_GUARDDOG: &str = "3.2.0";
 /// The media type of the raw report attached to each verdict.
 pub const REPORT_MEDIA_TYPE: &str = "application/vnd.guarddog.report+json";
 
+/// The PyPI wheel media type (api-v1.openapi.yaml: "wheels
+/// application/vnd.openseat.pypi.wheel, sdists
+/// application/vnd.openseat.pypi.sdist (scanner registrations name
+/// these)").
+pub const PYPI_WHEEL: &str = "application/vnd.openseat.pypi.wheel";
+/// The PyPI sdist media type.
+pub const PYPI_SDIST: &str = "application/vnd.openseat.pypi.sdist";
+
 /// Registry media types → GuardDog ecosystem, unless configured otherwise.
 pub const DEFAULT_MEDIA_TYPES: &[(&str, &str)] = &[
-    ("application/vnd.openseat.pypi.dist", "pypi"),
+    (PYPI_WHEEL, "pypi"),
+    (PYPI_SDIST, "pypi"),
     ("application/vnd.openseat.npm.tarball", "npm"),
 ];
+
+/// GuardDog's risk score labels (3.2.0 `RiskLabel`); `high_risk` is
+/// malicious. Any other label is no report this adapter can read.
+pub const RISK_LABELS: &[&str] = &["no_risks_detected", "low", "suspicious", "high_risk"];
 
 /// The ecosystems GuardDog scans that this adapter maps to.
 pub const ECOSYSTEMS: &[&str] = &["pypi", "npm"];
@@ -60,9 +73,12 @@ pub struct GuardDog {
     pub no_sandbox: bool,
 }
 
-/// The tool command with the network shut off (egress none).
+/// The tool command with the network shut off (egress none) and the
+/// registry's own variables removed.
 fn command(tool: &PathBuf) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(tool);
+    c.env_remove("OPENSEAT_REGISTRY_URL")
+        .env_remove("OPENSEAT_WORKER_TOKEN_FILE");
     for v in [
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -77,13 +93,15 @@ fn command(tool: &PathBuf) -> tokio::process::Command {
     c
 }
 
-/// The archive's file name suffix, by its first bytes: GuardDog reads
-/// archives by extension. `None`: not an archive it reads.
-pub fn suffix(head: &[u8], ecosystem: &str) -> Option<&'static str> {
+/// The archive's file name suffix, by its first bytes and media type:
+/// GuardDog reads archives by extension. A zip is a wheel only under the
+/// wheel media type (a zip sdist is a `.zip`). `None`: not an archive it
+/// reads.
+pub fn suffix(head: &[u8], ecosystem: &str, media_type: &str) -> Option<&'static str> {
     match head {
         [0x1f, 0x8b, ..] if ecosystem == "npm" => Some("tgz"),
         [0x1f, 0x8b, ..] => Some("tar.gz"),
-        [b'P', b'K', 3, 4, ..] if ecosystem == "pypi" => Some("whl"),
+        [b'P', b'K', 3, 4, ..] if ecosystem == "pypi" && media_type == PYPI_WHEEL => Some("whl"),
         [b'P', b'K', 3, 4, ..] => Some("zip"),
         _ => None,
     }
@@ -102,7 +120,8 @@ fn severity(text: &str) -> Severity {
 
 fn finding(kind: FindingKind, sev: Severity, rule: &str, loc: &str, message: &str) -> Finding {
     Finding {
-        id: truncate(&format!("guarddog:{rule}:{}", short_hash(loc)), 200),
+        // The rule is cut, never the location hash that keeps ids apart.
+        id: format!("guarddog:{}:{}", truncate(rule, 170), short_hash(loc)),
         aliases: Vec::new(),
         kind,
         severity: sev,
@@ -116,26 +135,48 @@ fn finding(kind: FindingKind, sev: Severity, rule: &str, loc: &str, message: &st
     }
 }
 
+/// Whether a report value says nothing: null, false, or an empty string,
+/// array or object.
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
 /// The findings of a GuardDog JSON report (`guarddog <eco> scan
-/// --output-format json`), or why it is no report. `errors` reported by
-/// GuardDog fail the attempt: a partial scan is no verdict.
+/// --output-format json`), or why it is no report. Anything but an empty
+/// `errors` fails the attempt (a partial scan is no verdict), and so does
+/// a risk label this adapter does not know (it could hide a malicious
+/// one): an unreadable report is never clean.
 pub fn findings(report: &Value) -> Result<Vec<Finding>, Failure> {
     let bad = |m: &str| Failure::new("guarddog.bad_report", m);
     let obj = report
         .as_object()
         .ok_or_else(|| bad("the report is not an object"))?;
     if let Some(errors) = obj.get("errors")
-        && errors.as_object().is_some_and(|e| !e.is_empty())
+        && !empty(errors)
     {
         return Err(Failure::new(
             "guarddog.tool_failed",
             truncate(&format!("GuardDog reported errors: {errors}"), 2000),
         ));
     }
-    if !obj.contains_key("results") {
+    if !obj.get("results").is_some_and(Value::is_object) {
         return Err(bad("the report has no results"));
     }
-    let label = report["risk_score"]["label"].as_str().unwrap_or_default();
+    let Some(label) = report["risk_score"]["label"].as_str() else {
+        return Err(bad("the report has no risk_score.label"));
+    };
+    if !RISK_LABELS.contains(&label) {
+        return Err(bad(&format!(
+            "unknown risk label `{label}` (GuardDog {PINNED_GUARDDOG} labels: {})",
+            RISK_LABELS.join(", ")
+        )));
+    }
     let malicious = label == "high_risk";
     let kind = if malicious {
         FindingKind::Malware
@@ -159,21 +200,29 @@ pub fn findings(report: &Value) -> Result<Vec<Finding>, Failure> {
         ));
     }
     if out.is_empty() {
-        // A report without risk chains: its threat rules that matched.
+        // A report without risk chains: every rule that matched, except
+        // capability rules (what a package may do is no finding). A match
+        // in a shape this adapter does not know is a finding still, never
+        // dropped.
         for (rule, matches) in report["results"].as_object().into_iter().flatten() {
-            if !rule.starts_with("threat-") {
+            if rule.starts_with("capability-") || empty(matches) {
                 continue;
             }
-            for m in matches.as_array().into_iter().flatten() {
-                let loc = m["location"].as_str().unwrap_or_default();
-                if seen.insert((rule.clone(), loc.to_owned())) {
-                    out.push(finding(
-                        kind,
-                        Severity::Medium,
-                        rule,
-                        loc,
-                        m["message"].as_str().unwrap_or_default(),
-                    ));
+            let listed: Vec<&Value> = match matches {
+                Value::Array(a) => a.iter().collect(),
+                other => vec![other],
+            };
+            for m in listed {
+                let (loc, message) = match m {
+                    Value::Object(_) => (
+                        m["location"].as_str().unwrap_or_default().to_owned(),
+                        m["message"].as_str().unwrap_or_default().to_owned(),
+                    ),
+                    Value::String(t) => (String::new(), t.clone()),
+                    other => (String::new(), other.to_string()),
+                };
+                if seen.insert((rule.clone(), loc.clone())) {
+                    out.push(finding(kind, Severity::Medium, rule, &loc, &message));
                 }
             }
         }
@@ -250,6 +299,25 @@ impl GuardDog {
         self.media_types.get(mt).map(String::as_str)
     }
 
+    /// The scan command for `path` (in the job's directory `dir`): the
+    /// tool's temporary files go in `dir` too (`TMPDIR`), so the package
+    /// it extracts goes when the job's directory does, even after a kill.
+    pub fn scan_command(&self, eco: &str, path: &Path, dir: &Path) -> tokio::process::Command {
+        let mut c = command(&self.tool);
+        c.arg(eco)
+            .arg("scan")
+            .arg(path)
+            .args(["--output-format", "json"])
+            .current_dir(dir)
+            .env("TMPDIR", dir)
+            .env("TEMP", dir)
+            .env("TMP", dir);
+        if self.no_sandbox {
+            c.arg("--no-sandbox");
+        }
+        c
+    }
+
     async fn run(
         &self,
         stage: &Stage,
@@ -258,6 +326,10 @@ impl GuardDog {
     ) -> Result<Envelope, Failure> {
         let base = Envelope::for_job(job, &stage.name, &stage.version, &stage.db_epoch);
         let eco = self.ecosystem(job).unwrap_or_default().to_owned();
+        let media_type = job.payload["media_type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let io = |e: std::io::Error| Failure::new("guarddog.io", e.to_string());
         let dir = tempfile::tempdir().map_err(io)?;
         let dir_path = dir.path().to_owned();
@@ -268,7 +340,7 @@ impl GuardDog {
             let mut f = bytes;
             let mut head = [0u8; 4];
             let n = f.read(&mut head)?;
-            let Some(sfx) = suffix(&head[..n], &eco2) else {
+            let Some(sfx) = suffix(&head[..n], &eco2, &media_type) else {
                 return Ok(None);
             };
             use std::io::Seek;
@@ -284,16 +356,20 @@ impl GuardDog {
         let Some(path) = path else {
             return Ok(base.unsupported("not an archive GuardDog reads (tar.gz, tgz, zip, whl)"));
         };
-        let mut c = command(&self.tool);
-        c.arg(&eco)
-            .arg("scan")
-            .arg(&path)
-            .args(["--output-format", "json"])
-            .current_dir(dir.path());
-        if self.no_sandbox {
-            c.arg("--no-sandbox");
-        }
+        let c = self.scan_command(&eco, &path, dir.path());
         let r = run_tool(c, MAX_OUTPUT).await?;
+        // No `--exit-non-zero-on-finding` is passed: any other exit than 0
+        // is a failed run, whatever it printed (a partial report is no
+        // verdict).
+        if !r.status.success() {
+            return Err(Failure::new(
+                "guarddog.tool_failed",
+                truncate(
+                    &format!("GuardDog exited {}: {}", r.status, r.stderr_tail.trim()),
+                    2000,
+                ),
+            ));
+        }
         let report: Value = serde_json::from_slice(&r.stdout).map_err(|e| {
             Failure::new(
                 "guarddog.tool_failed",
@@ -405,7 +481,7 @@ mod tests {
         let a: Vec<String> = findings(&r).unwrap().into_iter().map(|f| f.id).collect();
         let b: Vec<String> = findings(&r).unwrap().into_iter().map(|f| f.id).collect();
         assert_eq!(a, b);
-        r["risk_score"]["label"] = "medium_risk".into();
+        r["risk_score"]["label"] = "suspicious".into();
         let v = verdict(&r);
         assert_eq!(v.verdict, ScanVerdict::Findings);
         assert!(v.findings.iter().all(|f| f.kind == FindingKind::Policy));
@@ -421,15 +497,172 @@ mod tests {
         assert_eq!(verdict(&bare).verdict, ScanVerdict::Malicious);
     }
 
+    /// Review F28: a zip is a wheel only under the wheel media type; the
+    /// defaults are api-v1's PyPI media types.
     #[test]
     fn archives_are_named_for_guarddog() {
-        assert_eq!(suffix(&[0x1f, 0x8b, 8, 0], "pypi"), Some("tar.gz"));
-        assert_eq!(suffix(&[0x1f, 0x8b, 8, 0], "npm"), Some("tgz"));
-        assert_eq!(suffix(b"PK\x03\x04", "pypi"), Some("whl"));
-        assert_eq!(suffix(b"STUB", "pypi"), None);
+        assert_eq!(
+            suffix(&[0x1f, 0x8b, 8, 0], "pypi", PYPI_SDIST),
+            Some("tar.gz")
+        );
+        assert_eq!(suffix(&[0x1f, 0x8b, 8, 0], "npm", "x"), Some("tgz"));
+        assert_eq!(suffix(b"PK\x03\x04", "pypi", PYPI_WHEEL), Some("whl"));
+        assert_eq!(suffix(b"PK\x03\x04", "pypi", PYPI_SDIST), Some("zip"));
+        assert_eq!(suffix(b"STUB", "pypi", PYPI_SDIST), None);
+        let d = GuardDog::new("guarddog".into());
+        assert_eq!(d.media_types[PYPI_WHEEL], "pypi");
+        assert_eq!(d.media_types[PYPI_SDIST], "pypi");
         let mut g = GuardDog::new("guarddog".into());
         assert!(g.set_media_type("x/y", "cargo").is_err());
         g.set_media_type("x/y", "npm").unwrap();
         assert_eq!(g.media_types["x/y"], "npm");
+    }
+
+    /// Review F4, F6: `errors` of any non-empty shape, a missing risk
+    /// label and one GuardDog 3.2.0 never prints are no verdict.
+    #[test]
+    fn unreadable_reports_are_never_clean() {
+        let clean = recorded("guarddog-npm-clean.json");
+        for errors in [
+            serde_json::json!("semgrep was killed"),
+            serde_json::json!(["semgrep was killed"]),
+            serde_json::json!(1),
+        ] {
+            let mut r = clean.clone();
+            r["errors"] = errors.clone();
+            assert_eq!(
+                findings(&r).unwrap_err().code,
+                "guarddog.tool_failed",
+                "{errors}"
+            );
+        }
+        for errors in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let mut r = clean.clone();
+            r["errors"] = errors;
+            assert!(findings(&r).unwrap().is_empty());
+        }
+        let mut r = recorded("guarddog-pypi-evil.json");
+        r["risk_score"]["label"] = "critical_risk".into();
+        assert_eq!(findings(&r).unwrap_err().code, "guarddog.bad_report");
+        r.as_object_mut().unwrap().remove("risk_score");
+        assert_eq!(findings(&r).unwrap_err().code, "guarddog.bad_report");
+        let mut r = clean;
+        r["results"] = serde_json::json!([]);
+        assert_eq!(findings(&r).unwrap_err().code, "guarddog.bad_report");
+    }
+
+    /// Review F11: without risk chains, a match of any rule but a
+    /// capability one is a finding, whatever its shape.
+    #[test]
+    fn no_match_is_dropped() {
+        let mut r = recorded("guarddog-npm-clean.json");
+        r["results"]["threat-renamed-family"] = serde_json::json!({ "x.js:1": "eval" });
+        r["results"]["metadata-typosquat"] = serde_json::json!("looks like `react`");
+        r["results"]["capability-network-outbound"] =
+            serde_json::json!([{ "location": "x.js:2", "message": "may use the network" }]);
+        let f = findings(&r).unwrap();
+        let ids: Vec<&str> = f.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(f.len(), 2, "{ids:?}");
+        assert!(
+            ids.iter()
+                .any(|i| i.starts_with("guarddog:threat-renamed-family:"))
+        );
+        assert!(
+            ids.iter()
+                .any(|i| i.starts_with("guarddog:metadata-typosquat:"))
+        );
+        assert!(f.iter().all(|f| f.kind == FindingKind::Policy));
+    }
+
+    /// Review F50: a long rule name is cut before the location hash, so
+    /// two locations keep two ids.
+    #[test]
+    fn long_rule_ids_stay_apart() {
+        let rule = "r".repeat(400);
+        let a = finding(FindingKind::Policy, Severity::Low, &rule, "a.py:1", "");
+        let b = finding(FindingKind::Policy, Severity::Low, &rule, "a.py:2", "");
+        assert_ne!(a.id, b.id);
+        assert!(a.id.chars().count() <= 200);
+    }
+
+    /// Review G4, F13: the scan runs with every proxy at a closed port,
+    /// without the registry's variables, and its temporary files in the
+    /// job's directory.
+    #[test]
+    fn the_scan_has_no_network_and_a_private_temp_dir() {
+        let g = GuardDog::new("guarddog".into());
+        let dir = Path::new("/tmp/job-dir");
+        let c = g.scan_command("pypi", &dir.join("package.tar.gz"), dir);
+        let envs: BTreeMap<String, Option<String>> = c
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for v in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert_eq!(envs[v].as_deref(), Some(NO_NETWORK), "{v}");
+        }
+        assert_eq!(envs["NO_PROXY"].as_deref(), Some(""));
+        assert_eq!(envs["TMPDIR"].as_deref(), Some("/tmp/job-dir"));
+        assert_eq!(envs["OPENSEAT_WORKER_TOKEN_FILE"], None, "removed");
+        let args: Vec<String> = c
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "pypi",
+                "scan",
+                "/tmp/job-dir/package.tar.gz",
+                "--output-format",
+                "json"
+            ]
+        );
+    }
+
+    /// Review F5: a run that exits non-zero is failed even when it printed
+    /// a parseable, clean-looking report.
+    #[tokio::test]
+    async fn a_failed_run_is_no_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("guarddog");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\necho '{\"results\":{},\"errors\":{},\"risks\":[],\"risk_score\":{\"label\":\"no_risks_detected\"}}'\necho 'semgrep: out of memory' >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let g = GuardDog::new(tool);
+        let mut j = job();
+        j.payload["media_type"] = PYPI_SDIST.into();
+        let mut f = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut f, &[0x1f, 0x8b, 8, 0, 0, 0]).unwrap();
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
+        let stage = Stage {
+            name: "guarddog".into(),
+            version: VERSION.into(),
+            db_epoch: "guarddog:3.2.0".into(),
+        };
+        let e = g.scan(&stage, &j, f).await.unwrap_err();
+        assert_eq!(e.code, "guarddog.tool_failed");
+        assert!(e.message.contains("out of memory"), "{}", e.message);
     }
 }

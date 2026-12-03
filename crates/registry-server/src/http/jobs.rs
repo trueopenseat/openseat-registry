@@ -34,10 +34,6 @@ fn body<T: serde::de::DeserializeOwned>(raw: &Bytes) -> Result<T, Error> {
 }
 
 /// The pools the caller may lease from, or why it may not lease.
-async fn pools(state: &State, headers: &HeaderMap) -> Result<Pools, Error> {
-    pools_of(&caller(state, headers).await?)
-}
-
 fn pools_of(c: &registry_auth::Caller) -> Result<Pools, Error> {
     if c.is_anonymous() {
         return Err(super::unauthorized());
@@ -57,13 +53,23 @@ pub(super) async fn lease(St(state): St<State>, headers: HeaderMap, raw: Bytes) 
     // `adapter:<name>` it holds no grant for is dropped, so a push bridge
     // or adapter never takes a job whose result it could not post.
     if let Some(scanners) = c.lease_scanners() {
-        req.capabilities.retain(|cap| {
-            cap.strip_prefix("adapter:")
-                .is_none_or(|name| scanners.iter().any(|s| s == name))
-        });
+        req.capabilities = granted(req.capabilities, &scanners);
     }
     let jobs = state.lease.lease_in(req, pools).await?;
     Ok((StatusCode::OK, axum::Json(json!({ "jobs": jobs }))).into_response())
+}
+
+/// The lease capabilities kept for a caller granted `scanners`: every
+/// `adapter:<name>` it holds `scanner/<name>` for, and every capability
+/// that names no adapter (E06 runners' own).
+fn granted(capabilities: Vec<String>, scanners: &[String]) -> Vec<String> {
+    capabilities
+        .into_iter()
+        .filter(|cap| {
+            cap.strip_prefix("adapter:")
+                .is_none_or(|name| scanners.iter().any(|s| s == name))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -78,9 +84,13 @@ pub(super) async fn heartbeat(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let pools = pools(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
+    let pools = pools_of(&c)?;
     let b: Beat = body(&raw)?;
-    let h = state.lease.heartbeat_in(&id, b.fencing, &pools).await?;
+    let h = state
+        .lease
+        .heartbeat_for(&id, b.fencing, &pools, &c.lease_scanners())
+        .await?;
     Ok((StatusCode::OK, axum::Json(h)).into_response())
 }
 
@@ -98,4 +108,24 @@ pub(super) async fn result(
         .result_in(&id, r, &pools, &c.lease_scanners())
         .await?;
     Ok((StatusCode::OK, axum::Json(json!({ "status": status }))).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::granted;
+
+    /// Review G11: adapter capabilities need their grant, even with none
+    /// granted at all; other capabilities are kept.
+    #[test]
+    fn only_granted_adapters_are_leased() {
+        let caps = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            granted(caps(&["adapter:a", "adapter:b", "os:linux"]), &caps(&["a"])),
+            caps(&["adapter:a", "os:linux"])
+        );
+        assert_eq!(
+            granted(caps(&["adapter:a", "os:linux"]), &[]),
+            caps(&["os:linux"])
+        );
+    }
 }

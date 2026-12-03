@@ -922,8 +922,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // that fails closed below for a required content adapter it may
         // not reach is still scanned by the others (story 3.4 crit 3: the
         // static SkillSpector stage scans a private skill whose semantic
-        // stage never sees it); their verdicts cannot release it while
-        // the content verdict is missing (the policy answers Pending).
+        // stage never sees it). That decision is quarantined below
+        // (`scan_unavailable`, cause `egress_not_permitted`) in this same
+        // call, and their verdicts never release it: only the jobs run.
+        // A content adapter still gets nothing it may not (`eligible`), a
+        // metadata one what AD-60 allows it ("they receive private jobs").
         let at = self.epochs().await?;
         for s in self.covering(&artifact.media_type) {
             if eligible(s, repo) {

@@ -119,6 +119,12 @@ pub struct Subject {
     /// How long the kit waits for one decision or job to settle: longer
     /// for an adapter that runs a slow tool.
     pub wait: Duration,
+    /// How the adapter's tool ran (story 3.4 review G1): `native` (the
+    /// adapter is the scanner: OSV, the stubs, a bridged fixture),
+    /// `real` (the real third-party tool), `replay` (its recorded
+    /// outputs), or `synthesised` (outputs made up in its shape). The
+    /// report carries it, so "passes the kit" says on what.
+    pub tool: String,
 }
 
 impl Subject {
@@ -134,6 +140,7 @@ impl Subject {
             pool: "scanners".to_owned(),
             fixtures: vec![fixtures::FixtureType::stub()],
             wait: WAIT,
+            tool: NATIVE.to_owned(),
         }
     }
 
@@ -189,8 +196,19 @@ pub struct Report {
     pub version: String,
     pub egress: String,
     pub embedded: bool,
+    /// [`Subject::tool`].
+    pub tool: String,
     pub scenarios: BTreeMap<&'static str, Outcome>,
 }
+
+/// [`Subject::tool`]: the adapter is the scanner.
+pub const NATIVE: &str = "native";
+/// [`Subject::tool`]: the real third-party tool ran.
+pub const REAL: &str = "real";
+/// [`Subject::tool`]: the tool's recorded outputs were replayed.
+pub const REPLAY: &str = "replay";
+/// [`Subject::tool`]: outputs made up in the tool's shape.
+pub const SYNTHESISED: &str = "synthesised";
 
 impl Report {
     /// Every scenario passed, or is skipped and listed in [`DEFERRED`]
@@ -391,9 +409,16 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
                 if ed["state"] == "published" {
                     problems.push(format!("the bad {ty} fixture was published"));
                 }
+                // The verdict the adapter gave, not the one expected
+                // (review O3: a test reading this detail checks what was
+                // judged).
+                let judged = verdicts_by(ed, &subject.name)
+                    .first()
+                    .and_then(|v| v["verdict"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "none".to_owned());
                 settled.push(format!(
-                    "{ty}: clean published, bad {} {} ({})",
-                    bad_verdict, ed["state"], ed["reason"]
+                    "{ty}: clean published, bad {judged} {} ({})",
+                    ed["state"], ed["reason"]
                 ));
             }
             (c1, c2) => problems.push(format!(
@@ -827,6 +852,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
         version,
         egress: subject.egress.clone(),
         embedded: subject.embedded,
+        tool: subject.tool.clone(),
         scenarios,
     };
     std::fs::create_dir_all(out).expect("the report directory");
@@ -947,6 +973,7 @@ mod tests {
             version: "1".into(),
             egress: "metadata".into(),
             embedded: false,
+            tool: NATIVE.into(),
             scenarios: scenarios.iter().cloned().collect(),
         }
     }

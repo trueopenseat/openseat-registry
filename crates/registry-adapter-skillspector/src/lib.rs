@@ -75,6 +75,10 @@ pub struct SkillSpector {
     pub stages: BTreeMap<String, StageKind>,
     /// The semantic stage's model (`SKILLSPECTOR_MODEL` for its runs).
     pub model: Option<String>,
+    /// The hosts the semantic stage may reach besides loopback: its
+    /// registration's `egress_hosts` (none for a local model, egress
+    /// `none`).
+    pub egress_hosts: Vec<String>,
 }
 
 /// The data epoch of a stage: SkillSpector's rules ship with it; the
@@ -94,27 +98,43 @@ pub fn parse_version(text: &str) -> Option<String> {
     (!v.is_empty()).then(|| v.to_owned())
 }
 
-fn command(tool: &Path, kind: StageKind) -> tokio::process::Command {
+/// The tool command for a stage. Every proxy variable points at a closed
+/// port; the static stage reaches nothing, the semantic stage only
+/// loopback (a local model) and `egress_hosts`, its registration's model
+/// hosts (`NO_PROXY`). A semantic stage registered egress `none` and
+/// started without `--egress-host` cannot send a skill to a remote model,
+/// whatever `SKILLSPECTOR_PROVIDER` or its default names (INV-10). The
+/// registry's own variables are removed.
+fn command(tool: &Path, kind: StageKind, egress_hosts: &[String]) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(tool);
-    if kind == StageKind::Static {
-        for v in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            c.env(v, NO_NETWORK);
-        }
-        c.env("NO_PROXY", "").env("no_proxy", "");
+    c.env_remove("OPENSEAT_REGISTRY_URL")
+        .env_remove("OPENSEAT_WORKER_TOKEN_FILE");
+    for v in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        c.env(v, NO_NETWORK);
     }
+    let direct = match kind {
+        StageKind::Static => String::new(),
+        StageKind::Semantic => ["localhost", "127.0.0.1", "::1"]
+            .iter()
+            .map(|h| (*h).to_owned())
+            .chain(egress_hosts.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    c.env("NO_PROXY", &direct).env("no_proxy", &direct);
     c
 }
 
 /// The tool's version, run without network.
 pub async fn tool_version(tool: &Path) -> Result<String, Failure> {
-    let mut c = command(tool, StageKind::Static);
+    let mut c = command(tool, StageKind::Static, &[]);
     c.arg("--version");
     let r = run_tool(c, 64 * 1024).await?;
     match parse_version(&String::from_utf8_lossy(&r.stdout)) {
@@ -130,57 +150,112 @@ pub async fn tool_version(tool: &Path) -> Result<String, Failure> {
     }
 }
 
+/// Why an archive was not unpacked.
+#[derive(Debug)]
+pub enum Unpack {
+    /// The archive is refused (its format, a link, a path out of the
+    /// skill, a duplicate, the bounds): the stage cannot scan it.
+    Refused(String),
+    /// Reading or writing failed (disk full, permissions): a failed
+    /// attempt, retried.
+    Io(std::io::Error),
+    /// The job ended (timeout or cancel) while unpacking.
+    Cancelled,
+}
+
+impl From<std::io::Error> for Unpack {
+    fn from(e: std::io::Error) -> Self {
+        Unpack::Io(e)
+    }
+}
+
 /// Unpacks a `.tar.gz` skill archive into `dir`: regular files and
-/// directories only, relative paths without `..`, at most 10,000 entries
-/// and 256 MiB. Anything else refuses the archive (`Err(why)`).
-pub fn unpack(bytes: impl std::io::Read, dir: &Path) -> Result<(), String> {
+/// directories only, relative paths without `..`, each path once, at most
+/// 10,000 entries and 256 MiB actually written (PAX sizes included).
+/// Anything else refuses the archive. PAX global headers (`git archive`)
+/// carry no file and are skipped. `cancel` turning true stops it.
+pub fn unpack(
+    bytes: impl std::io::Read,
+    dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), Unpack> {
+    unpack_within(bytes, dir, cancel, MAX_UNPACKED)
+}
+
+fn unpack_within(
+    bytes: impl std::io::Read,
+    dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_bytes: u64,
+) -> Result<(), Unpack> {
+    use std::sync::atomic::Ordering;
+    let refuse = |m: String| Unpack::Refused(m);
     let mut a = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
     let mut total = 0u64;
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let entries = a
         .entries()
-        .map_err(|e| format!("not a tar.gz archive: {e}"))?;
+        .map_err(|e| refuse(format!("not a tar.gz archive: {e}")))?;
     for (n, e) in entries.enumerate() {
-        if n >= MAX_ENTRIES {
-            return Err("the archive has too many entries".to_owned());
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Unpack::Cancelled);
         }
-        let mut e = e.map_err(|e| format!("a broken archive entry: {e}"))?;
+        if n >= MAX_ENTRIES {
+            return Err(refuse("the archive has too many entries".to_owned()));
+        }
+        let mut e = e.map_err(|e| refuse(format!("a broken archive entry: {e}")))?;
+        let ty = e.header().entry_type();
+        if matches!(ty, tar::EntryType::XGlobalHeader | tar::EntryType::XHeader) {
+            continue;
+        }
         let path = e
             .path()
-            .map_err(|e| format!("a bad path: {e}"))?
+            .map_err(|e| refuse(format!("a bad path: {e}")))?
             .into_owned();
         if path
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
         {
-            return Err(format!(
+            return Err(refuse(format!(
                 "the archive path `{}` leaves the skill",
                 path.display()
-            ));
+            )));
         }
-        let to = dir.join(&path);
-        match e.header().entry_type() {
-            t if t.is_dir() => {
-                std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-            }
-            t if t.is_file() => {
-                total = total.saturating_add(e.header().size().unwrap_or(u64::MAX));
-                if total > MAX_UNPACKED {
-                    return Err("the archive unpacks to more than 256 MiB".to_owned());
-                }
-                if let Some(p) = to.parent() {
-                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                }
-                let mut f = std::fs::File::create(&to).map_err(|e| e.to_string())?;
-                std::io::copy(&mut std::io::Read::take(&mut e, MAX_UNPACKED), &mut f)
-                    .map_err(|e| e.to_string())?;
-            }
-            // Links, devices and the like: never followed, never written.
-            _ => {
-                return Err(format!(
-                    "the archive entry `{}` is not a file or directory",
+        let key: PathBuf = path
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .collect();
+        let to = dir.join(&key);
+        if ty.is_dir() {
+            std::fs::create_dir_all(&to)?;
+        } else if ty.is_file() || ty == tar::EntryType::Continuous {
+            // One file per path: a second entry would replace what was
+            // scanned with bytes another extractor may not pick.
+            if !seen.insert(key.clone()) || to.is_dir() {
+                return Err(refuse(format!(
+                    "the archive holds `{}` twice",
                     path.display()
+                )));
+            }
+            if let Some(p) = to.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let mut f = std::fs::File::create(&to)?;
+            // What is written counts, whatever the headers say.
+            let left = max_bytes - total;
+            let wrote = std::io::copy(&mut std::io::Read::take(&mut e, left + 1), &mut f)?;
+            total += wrote;
+            if total > max_bytes {
+                return Err(refuse(
+                    "the archive unpacks to more than 256 MiB".to_owned(),
                 ));
             }
+        } else {
+            // Links, devices and the like: never followed, never written.
+            return Err(refuse(format!(
+                "the archive entry `{}` is not a file or directory",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -216,16 +291,26 @@ fn severity(text: &str) -> Severity {
     }
 }
 
-/// Whether an issue names malware (a YARA malware rule, a malware
-/// category or tag); every other issue is an AI-risk.
-fn is_malware(issue: &Value) -> bool {
-    let mut texts = vec![issue["category"].as_str().unwrap_or_default()];
-    for t in issue["tags"].as_array().into_iter().flatten() {
-        texts.push(t.as_str().unwrap_or_default());
+/// The static stage's YARA malware rule (SkillSpector 2.13.7
+/// `static_yara` category `malware`).
+pub const MALWARE_RULE: &str = "YR1";
+
+/// Whether an issue names malware: only a static-stage match of the YARA
+/// malware rule, or an issue whose category or a tag is exactly
+/// `malware`. A model's verdict never quarantines by itself (arch-epic
+/// E03 AI and probabilistic boundaries): every semantic issue is an
+/// AI-risk.
+fn is_malware(issue: &Value, kind: StageKind) -> bool {
+    if kind != StageKind::Static {
+        return false;
     }
-    texts
-        .iter()
-        .any(|t| t.to_ascii_lowercase().contains("malware"))
+    let exact = |t: &Value| {
+        t.as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("malware"))
+    };
+    issue["id"] == MALWARE_RULE
+        || exact(&issue["category"])
+        || issue["tags"].as_array().into_iter().flatten().any(exact)
 }
 
 /// The findings of a SkillSpector JSON report for `kind`, or why the run
@@ -235,10 +320,12 @@ pub fn findings(report: &Value, kind: StageKind) -> Result<Vec<Finding>, Failure
     if !report.is_object() || !report["issues"].is_array() {
         return Err(bad("the report has no issues list"));
     }
-    if report["execution_successful"] == false {
+    // Only a run that says it succeeded is a verdict: a missing or null
+    // field is a partial or crashed run, never clean.
+    if report["execution_successful"] != true {
         return Err(Failure::new(
             "skillspector.tool_failed",
-            "SkillSpector reports an unsuccessful run",
+            "SkillSpector does not report a successful run",
         ));
     }
     if kind == StageKind::Semantic && report["metadata"]["llm_available"] != true {
@@ -257,7 +344,8 @@ pub fn findings(report: &Value, kind: StageKind) -> Result<Vec<Finding>, Failure
             Some(l) => format!("{file}:{l}"),
             None => file.to_owned(),
         };
-        let id = format!("skillspector:{rule}:{}", short_hash(&loc));
+        // The rule is cut, never the location hash that keeps ids apart.
+        let id = format!("skillspector:{}:{}", truncate(rule, 170), short_hash(&loc));
         if !seen.insert(id.clone()) {
             continue;
         }
@@ -266,9 +354,9 @@ pub fn findings(report: &Value, kind: StageKind) -> Result<Vec<Finding>, Failure
             .or_else(|| i["finding"].as_str())
             .unwrap_or(rule);
         out.push(Finding {
-            id: truncate(&id, 200),
+            id,
             aliases: Vec::new(),
-            kind: if is_malware(i) {
+            kind: if is_malware(i, kind) {
                 FindingKind::Malware
             } else {
                 FindingKind::AiRisk
@@ -293,7 +381,36 @@ impl SkillSpector {
             media_types: [DEFAULT_MEDIA_TYPE.to_owned()].into(),
             stages: BTreeMap::new(),
             model: None,
+            egress_hosts: Vec::new(),
         }
+    }
+
+    /// The scan command of `kind` for `target`, in the job's directory
+    /// `dir` (its temporary files too: `TMPDIR`, so what SkillSpector
+    /// extracts goes with the job's directory even after a kill).
+    pub fn scan_command(
+        &self,
+        kind: StageKind,
+        target: &Path,
+        dir: &Path,
+    ) -> tokio::process::Command {
+        let mut c = command(&self.tool, kind, &self.egress_hosts);
+        c.arg("scan").arg(target).args(["--format", "json"]);
+        match kind {
+            StageKind::Static => {
+                c.arg("--no-llm");
+            }
+            StageKind::Semantic => {
+                if let Some(m) = &self.model {
+                    c.env("SKILLSPECTOR_MODEL", m);
+                }
+            }
+        }
+        c.current_dir(dir)
+            .env("TMPDIR", dir)
+            .env("TEMP", dir)
+            .env("TMP", dir);
+        c
     }
 
     async fn run(
@@ -309,53 +426,68 @@ impl SkillSpector {
             .copied()
             .unwrap_or(StageKind::Static);
         let io = |e: std::io::Error| Failure::new("skillspector.io", e.to_string());
-        let dir = tempfile::tempdir().map_err(io)?;
-        let work = dir.path().to_owned();
-        // Unpack (tar.gz) or keep (zip, which SkillSpector reads itself).
+        // The directory is shared with the unpacking thread: it goes when
+        // both are done, so a job dropped at its timeout never leaves the
+        // thread writing into a removed (and recreated) path, and the
+        // thread stops at its next entry.
+        let dir = std::sync::Arc::new(tempfile::tempdir().map_err(io)?);
+        let cancel = Cancel::default();
+        let (work, flag) = (dir.clone(), cancel.0.clone());
+        // Unpack (tar.gz) or keep (zip, which SkillSpector reads itself,
+        // within its own bounds).
         let target = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek};
             let mut f = bytes;
             let mut head = [0u8; 4];
-            let n = f.read(&mut head).map_err(|e| e.to_string())?;
-            f.seek(std::io::SeekFrom::Start(0))
-                .map_err(|e| e.to_string())?;
+            let n = f.read(&mut head)?;
+            f.seek(std::io::SeekFrom::Start(0))?;
             match &head[..n] {
                 [0x1f, 0x8b, ..] => {
-                    let to = work.join("skill");
-                    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-                    unpack(f, &to)?;
-                    skill_root(&to).ok_or_else(|| "the archive holds no SKILL.md".to_owned())
+                    let to = work.path().join("skill");
+                    std::fs::create_dir(&to)?;
+                    unpack(f, &to, &flag)?;
+                    skill_root(&to)
+                        .ok_or_else(|| Unpack::Refused("the archive holds no SKILL.md".to_owned()))
                 }
                 [b'P', b'K', 3, 4, ..] => {
-                    let to = work.join("skill.zip");
-                    let mut out = std::fs::File::create(&to).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
+                    let to = work.path().join("skill.zip");
+                    let mut out = std::fs::File::create(&to)?;
+                    std::io::copy(&mut f, &mut out)?;
                     Ok(to)
                 }
-                _ => Err("not a skill archive SkillSpector reads (tar.gz or zip)".to_owned()),
+                _ => Err(Unpack::Refused(
+                    "not a skill archive SkillSpector reads (tar.gz or zip)".to_owned(),
+                )),
             }
         })
         .await
         .map_err(|e| Failure::new("skillspector.io", e.to_string()))?;
         let target = match target {
             Ok(t) => t,
-            Err(why) => return Ok(base.unsupported(&why)),
+            Err(Unpack::Refused(why)) => return Ok(base.unsupported(&why)),
+            Err(Unpack::Io(e)) => return Err(io(e)),
+            Err(Unpack::Cancelled) => {
+                return Err(Failure::new("skillspector.io", "cancelled while unpacking"));
+            }
         };
-        let mut c = command(&self.tool, kind);
-        c.arg("scan").arg(&target).args(["--format", "json"]);
-        match (kind, &self.model) {
-            (StageKind::Static, _) => {
-                c.arg("--no-llm");
-            }
-            (StageKind::Semantic, Some(m)) => {
-                c.env("SKILLSPECTOR_MODEL", m);
-            }
-            (StageKind::Semantic, None) => {}
-        }
-        c.current_dir(dir.path());
+        let c = self.scan_command(kind, &target, dir.path());
         // SkillSpector exits non-zero when it recommends against a skill;
-        // the report, not the exit code, is the answer.
+        // the report, not the exit code, is the answer. A run killed by a
+        // signal is no answer at all.
         let r = run_tool(c, MAX_OUTPUT).await?;
+        if r.status.code().is_none() {
+            return Err(Failure::new(
+                "skillspector.tool_failed",
+                truncate(
+                    &format!(
+                        "SkillSpector was killed ({}): {}",
+                        r.status,
+                        r.stderr_tail.trim()
+                    ),
+                    2000,
+                ),
+            ));
+        }
         let report: Value = serde_json::from_slice(&r.stdout).map_err(|e| {
             Failure::new(
                 "skillspector.tool_failed",
@@ -377,6 +509,17 @@ impl SkillSpector {
                 Some("the SkillSpector report is larger than 4 MiB and is not attached".into());
         }
         Ok(env)
+    }
+}
+
+/// Set when the job's future is dropped (timeout, cancel): the unpacking
+/// thread stops.
+#[derive(Default)]
+struct Cancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -494,6 +637,175 @@ mod tests {
         );
     }
 
+    /// Review F2 (I3): only the static stage's malware rule quarantines;
+    /// a model naming malware is an AI-risk, and so is a category that
+    /// only contains the word.
+    #[test]
+    fn a_model_never_names_malware() {
+        let mut sem = recorded("skillspector-semantic-net.json");
+        sem["issues"][2]["category"] = "Malware".into();
+        sem["issues"][2]["tags"] = serde_json::json!(["malware"]);
+        let v = envelope(&sem, StageKind::Semantic).unwrap();
+        assert_eq!(v.verdict, ScanVerdict::Findings);
+        assert!(v.findings.iter().all(|f| f.kind == FindingKind::AiRisk));
+        let mut st = recorded("skillspector-static-net.json");
+        st["issues"][0]["category"] = "Not-malware heuristics".into();
+        assert_eq!(
+            envelope(&st, StageKind::Static).unwrap().verdict,
+            ScanVerdict::Findings
+        );
+        st["issues"][0]["id"] = MALWARE_RULE.into();
+        assert_eq!(
+            envelope(&st, StageKind::Static).unwrap().verdict,
+            ScanVerdict::Malicious
+        );
+    }
+
+    /// Review F3: a report that does not say the run succeeded is no
+    /// verdict.
+    #[test]
+    fn only_a_successful_run_is_a_verdict() {
+        for v in [serde_json::Value::Null, serde_json::json!("yes")] {
+            let mut r = recorded("skillspector-static-clean.json");
+            r["execution_successful"] = v;
+            assert_eq!(
+                envelope(&r, StageKind::Static).unwrap_err().code,
+                "skillspector.tool_failed"
+            );
+        }
+        let mut r = recorded("skillspector-static-clean.json");
+        r.as_object_mut().unwrap().remove("execution_successful");
+        assert_eq!(
+            envelope(&r, StageKind::Static).unwrap_err().code,
+            "skillspector.tool_failed"
+        );
+    }
+
+    /// Review F50: long rule ids are cut before the location hash.
+    #[test]
+    fn long_rule_ids_stay_apart() {
+        let mut r = recorded("skillspector-static-net.json");
+        let long = "R".repeat(400);
+        r["issues"][0]["id"] = long.clone().into();
+        r["issues"][1]["id"] = long.into();
+        let v = envelope(&r, StageKind::Static).unwrap();
+        assert_eq!(v.findings.len(), 2);
+        assert_ne!(v.findings[0].id, v.findings[1].id);
+        v.check().unwrap();
+    }
+
+    fn envs(c: &tokio::process::Command) -> BTreeMap<String, Option<String>> {
+        c.as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    /// Review F1, G4, F13: both stages run with every proxy at a closed
+    /// port; the static stage reaches nothing, the semantic one loopback
+    /// and its registration's hosts only; temporary files stay in the
+    /// job's directory; the registry's variables are removed.
+    #[test]
+    fn each_stage_reaches_only_its_declared_hosts() {
+        let mut s = SkillSpector::new("skillspector".into());
+        s.model = Some("fixture/model".into());
+        let dir = Path::new("/tmp/job");
+        let st = envs(&s.scan_command(StageKind::Static, &dir.join("skill"), dir));
+        let sem = envs(&s.scan_command(StageKind::Semantic, &dir.join("skill"), dir));
+        for e in [&st, &sem] {
+            for v in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                assert_eq!(e[v].as_deref(), Some(NO_NETWORK), "{v}");
+            }
+            assert_eq!(e["TMPDIR"].as_deref(), Some("/tmp/job"));
+            assert_eq!(e["OPENSEAT_WORKER_TOKEN_FILE"], None);
+        }
+        assert_eq!(st["NO_PROXY"].as_deref(), Some(""));
+        // A local model (egress none): loopback only.
+        assert_eq!(sem["NO_PROXY"].as_deref(), Some("localhost,127.0.0.1,::1"));
+        assert_eq!(sem["SKILLSPECTOR_MODEL"].as_deref(), Some("fixture/model"));
+        s.egress_hosts = vec!["llm.example".into()];
+        let sem = envs(&s.scan_command(StageKind::Semantic, &dir.join("skill"), dir));
+        assert_eq!(
+            sem["no_proxy"].as_deref(),
+            Some("localhost,127.0.0.1,::1,llm.example")
+        );
+        let args: Vec<String> = s
+            .scan_command(StageKind::Static, &dir.join("skill"), dir)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["scan", "/tmp/job/skill", "--format", "json", "--no-llm"]
+        );
+    }
+
+    /// Review F3: a run killed by a signal is no verdict, whatever it
+    /// printed.
+    #[tokio::test]
+    async fn a_killed_run_is_no_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("skillspector");
+        let report = dir.path().join("report.json");
+        std::fs::write(
+            &report,
+            include_str!(
+                "../../../conformance/adapter/fixtures/recorded/skillspector-static-clean.json"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\ncat '{}'\nkill -9 $$\n", report.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = SkillSpector::new(tool);
+        s.stages
+            .insert("skillspector-static".into(), StageKind::Static);
+        let mut f = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            &tgz(&[("SKILL.md", tar::EntryType::Regular, b"# s")]),
+        )
+        .unwrap();
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
+        let mut job = LeasedJob {
+            id: "01890a5d-ac96-774b-bcce-b302099a8057".into(),
+            kind: "scan".into(),
+            pool: "scanners".into(),
+            fencing: 1,
+            attempt: 1,
+            lease_expires_at: String::new(),
+            lease_ttl_ms: 1000,
+            timeout_ms: 10_000,
+            idempotency_key: "k".into(),
+            payload: serde_json::json!({ "digest": format!("sha256:{}", "a".repeat(64)) }),
+        };
+        job.payload["media_type"] = DEFAULT_MEDIA_TYPE.into();
+        let stage = Stage {
+            name: "skillspector-static".into(),
+            version: VERSION.into(),
+            db_epoch: "skillspector:2.13.7".into(),
+        };
+        let e = s.scan(&stage, &job, f).await.unwrap_err();
+        assert_eq!(e.code, "skillspector.tool_failed");
+    }
+
     #[test]
     fn epochs_and_versions() {
         assert_eq!(
@@ -541,17 +853,117 @@ mod tests {
             ("s/SKILL.md", T::Regular, b"# s"),
             ("s/run.py", T::Regular, b"x"),
         ]);
-        unpack(&ok[..], d.path()).unwrap();
+        let go = std::sync::atomic::AtomicBool::new(false);
+        unpack(&ok[..], d.path(), &go).unwrap();
         assert_eq!(skill_root(d.path()).unwrap(), d.path().join("s"));
         for bad in [
             tgz(&[("../x", T::Regular, b"x")]),
             tgz(&[("link", T::Symlink, b"")]),
         ] {
             let d = tempfile::tempdir().unwrap();
-            assert!(unpack(&bad[..], d.path()).is_err());
+            assert!(matches!(
+                unpack(&bad[..], d.path(), &go),
+                Err(Unpack::Refused(_))
+            ));
         }
         let d = tempfile::tempdir().unwrap();
-        unpack(&tgz(&[("README", T::Regular, b"x")])[..], d.path()).unwrap();
+        unpack(&tgz(&[("README", T::Regular, b"x")])[..], d.path(), &go).unwrap();
         assert!(skill_root(d.path()).is_none(), "no SKILL.md");
+    }
+
+    /// Review F7: the bound counts the bytes written; a PAX `size` larger
+    /// than the header's cannot slip past it.
+    #[test]
+    fn pax_sizes_count_against_the_bound() {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        b.append_pax_extensions([("size", &b"64"[..])]).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_path("SKILL.md").unwrap();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append(&h, &[b'x'; 64][..]).unwrap();
+        let bytes = b.into_inner().unwrap().finish().unwrap();
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            unpack_within(&bytes[..], d.path(), &go, 32),
+            Err(Unpack::Refused(m)) if m.contains("256 MiB")
+        ));
+        let d = tempfile::tempdir().unwrap();
+        unpack_within(&bytes[..], d.path(), &go, 64).unwrap();
+        assert_eq!(std::fs::read(d.path().join("SKILL.md")).unwrap().len(), 64);
+    }
+
+    /// Review F24: a PAX global header (`git archive`) carries no file.
+    #[test]
+    fn git_archives_unpack() {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let comment = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+        let mut g = tar::Header::new_ustar();
+        g.set_path("pax_global_header").unwrap();
+        g.set_entry_type(tar::EntryType::XGlobalHeader);
+        g.set_size(comment.len() as u64);
+        g.set_cksum();
+        b.append(&g, &comment[..]).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_path("SKILL.md").unwrap();
+        h.set_size(3);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append(&h, &b"# s"[..]).unwrap();
+        let bytes = b.into_inner().unwrap().finish().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        unpack(
+            &bytes[..],
+            d.path(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(skill_root(d.path()).unwrap(), d.path());
+    }
+
+    /// Review F25: a path given twice is refused (the scanned SKILL.md
+    /// would not be the one every extractor takes).
+    #[test]
+    fn duplicate_paths_are_refused() {
+        use tar::EntryType as T;
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let dup = tgz(&[
+            ("SKILL.md", T::Regular, b"# benign"),
+            ("./SKILL.md", T::Regular, b"# evil"),
+        ]);
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            unpack(&dup[..], d.path(), &go),
+            Err(Unpack::Refused(_))
+        ));
+    }
+
+    /// Review F14, F26: a write failure is an I/O failure (retried), not a
+    /// refusal; a cancelled job stops unpacking.
+    #[test]
+    fn io_failures_and_cancels_are_no_refusal() {
+        use tar::EntryType as T;
+        let ok = tgz(&[("s/SKILL.md", T::Regular, b"# s")]);
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let go = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(unpack(&ok[..], &file, &go), Err(Unpack::Io(_))));
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            unpack(&ok[..], d.path(), &stop),
+            Err(Unpack::Cancelled)
+        ));
+        assert!(!d.path().join("s").exists());
     }
 }
