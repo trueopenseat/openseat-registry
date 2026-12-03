@@ -232,42 +232,27 @@ async fn feeds_refresh_from_configured_urls() {
     let (running, ep) = start_registry(&data, &cfg).await;
     let c = Client::new(&ep.base, &ep.admin_token);
     c.hosted("hosted", "stub", false).await;
-    // The refresh runs as the adapter starts; wait for its data.
-    let mut fetched = false;
-    for _ in 0..200 {
-        if db.join("feeds").join("feed-1").exists() {
-            fetched = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(fetched, "the feeds were fetched");
-    // The adapter reloads its data after the swap: wait until a scan
-    // reports the fetched data's epoch, not the empty one (review F31).
-    let mut loaded = false;
-    for i in 0..100 {
-        let (probe, _) = c
-            .upload(
-                "hosted",
-                &format!("probe-{i}"),
-                "1.0",
-                fixtures::stub_archive(&format!("probe-{i}"), "1.0", "clean"),
-            )
-            .await;
-        let d = c
-            .wait_state(&probe, "published", Duration::from_secs(20))
-            .await
-            .expect("a clean probe publishes");
-        if d["verdicts"][0]["db_epoch"]
-            .as_str()
-            .is_some_and(|e| e != "osv:empty")
-        {
-            loaded = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(loaded, "the adapter reloaded the fetched data");
+    // The first refresh ends before the adapter leases (review F1): the
+    // very first scan already reports the fetched data's epoch, never
+    // the empty one, without waiting for the fetch.
+    let (probe, _) = c
+        .upload(
+            "hosted",
+            "probe",
+            "1.0",
+            fixtures::stub_archive("probe", "1.0", "clean"),
+        )
+        .await;
+    let d = c
+        .wait_state(&probe, "published", WAIT)
+        .await
+        .expect("a clean probe publishes");
+    assert!(
+        db.join("feeds").join("feed-1").exists(),
+        "the feeds were fetched"
+    );
+    let epoch = d["verdicts"][0]["db_epoch"].as_str().unwrap();
+    assert!(epoch.starts_with("osv:") && epoch != "osv:empty", "{epoch}");
     let (evil, _) = c
         .upload(
             "hosted",
@@ -293,5 +278,33 @@ async fn feeds_refresh_from_configured_urls() {
         envelope(&vuln, "osv")["envelope"]["findings"][0]["id"],
         "GHSA-feed-0001"
     );
+    running.shutdown().await;
+}
+
+/// Review F1 (decided): an embedded adapter with no data (an empty
+/// `db_dir`, no feeds) leases nothing: an upload waits in `scanning` with
+/// no verdict instead of being published clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_data_never_answers_clean() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("osv-db");
+    std::fs::create_dir_all(&db).unwrap();
+    let data = root.path().join("data");
+    let cfg = format!("{OSV}embedded = true\n{}", osv_settings("osv", &db));
+    let (running, ep) = start_registry(&data, &cfg).await;
+    let c = Client::new(&ep.base, &ep.admin_token);
+    c.hosted("hosted", "stub", false).await;
+    let (d, _) = c
+        .upload(
+            "hosted",
+            "waits",
+            "1.0",
+            fixtures::stub_archive("waits", "1.0", "clean"),
+        )
+        .await;
+    let waited = c.wait_state(&d, "published", Duration::from_secs(2)).await;
+    let last = waited.expect_err("published from empty data");
+    assert_eq!(last["state"], "scanning", "{last}");
+    assert!(c.events("verdict.recorded").await.is_empty(), "no verdict");
     running.shutdown().await;
 }

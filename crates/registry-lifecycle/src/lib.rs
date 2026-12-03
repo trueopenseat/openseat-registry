@@ -211,6 +211,14 @@ pub mod cause {
     pub const UNSUPPORTED: &str = "unsupported";
 }
 
+/// Whether `adapter` has a completed verdict among `verdicts` (the
+/// verdicts the policy counts).
+fn answered(verdicts: &[Verdict], adapter: &str) -> bool {
+    verdicts
+        .iter()
+        .any(|v| v.adapter == adapter && v.status == "completed")
+}
+
 fn unavailable_detail(adapter: Option<&str>, cause: &str) -> Value {
     json!({ "adapter": adapter, "cause": cause })
 }
@@ -540,11 +548,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         let names: Vec<String> = required.iter().map(|s| s.name.clone()).collect();
         // A required adapter this repository may not send the file to
         // (egress `content`, private, no opt-in) can never answer: the
-        // decision fails closed (AD-60, INV-10).
-        let blocked = required
-            .iter()
-            .find(|s| !eligible(s, repo))
-            .map(|s| s.name.clone());
+        // decision fails closed (AD-60, INV-10), unless its verdict on
+        // these bytes is already in (scanned for a repository that could
+        // send them): no byte leaves again (review F20).
+        let mut blocked = None;
+        if required.iter().any(|s| !eligible(s, repo)) {
+            let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+            blocked = required
+                .iter()
+                .find(|s| !eligible(s, repo) && !answered(&verdicts, &s.name))
+                .map(|s| s.name.clone());
+        }
         let mut ob = Outbox::new();
         ob.event(
             ev_for(
@@ -717,10 +731,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 };
                 let required_regs = self.required_for(&artifact.media_type);
                 let required: Vec<String> = required_regs.iter().map(|s| s.name.clone()).collect();
-                if let Some(s) = required_regs.iter().find(|s| !eligible(s, &repo)) {
+                if let Some(s) = required_regs
+                    .iter()
+                    .find(|s| !eligible(s, &repo) && !answered(&verdicts, &s.name))
+                {
                     // The repository may no longer send the file to a
-                    // required content adapter (opt-in removed): fail
-                    // closed (AD-60).
+                    // required content adapter (opt-in removed) whose
+                    // verdict is still missing: fail closed (AD-60). With
+                    // the verdict in, the required set is satisfied and
+                    // the policy decides (review F20).
                     writes.push(self.plan(
                         &Principal::system(),
                         &repo,

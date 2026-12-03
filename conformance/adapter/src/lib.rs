@@ -22,7 +22,9 @@
 //!   publishes nothing stale.
 //!
 //! `heartbeat`, `epoch` and `blob_url` are reported `skip` until story 3.3
-//! (epochs and rescans). The report goes to `<out>/<label>.json`.
+//! (epochs and rescans): scanner-adapter.yaml `pass_rule` lists them as
+//! deferred ([`DEFERRED`]), and a skip of any other scenario fails the
+//! report. The report goes to `<out>/<label>.json`.
 //!
 //! The kit never links the registry: it speaks `/api/v1` and the stub
 //! routes, like any client (`xtask check-deps`).
@@ -126,6 +128,10 @@ fn skip(detail: impl Into<String>) -> Outcome {
     }
 }
 
+/// The scenarios scanner-adapter.yaml `pass_rule` defers to story 3.3:
+/// the only ones a passing report may skip (review F21).
+pub const DEFERRED: &[&str] = &["heartbeat", "blob_url", "epoch"];
+
 /// The report (scanner-adapter.yaml `conformance_kit.report`).
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
@@ -138,17 +144,24 @@ pub struct Report {
 }
 
 impl Report {
-    /// Every scenario passed or is skipped by design.
+    /// Every scenario passed, or is skipped and listed in [`DEFERRED`]
+    /// (scanner-adapter.yaml `pass_rule`). Any other skip, or any other
+    /// result, fails.
     pub fn passed(&self) -> bool {
-        self.scenarios.values().all(|o| o.result != "fail")
+        self.failures().is_empty()
     }
 
-    /// The failing scenarios, by name.
+    /// The scenarios that keep the report from passing, by name: those
+    /// that failed, and those skipped without being deferred.
     pub fn failures(&self) -> Vec<(&'static str, String)> {
         self.scenarios
             .iter()
-            .filter(|(_, o)| o.result == "fail")
-            .map(|(n, o)| (*n, o.detail.clone()))
+            .filter(|(n, o)| match o.result {
+                "pass" => false,
+                "skip" => !DEFERRED.contains(n),
+                _ => true,
+            })
+            .map(|(n, o)| (*n, format!("{}: {}", o.result, o.detail)))
             .collect()
     }
 }
@@ -576,6 +589,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     };
     scenarios.insert("outage", outage);
 
+    // Deferred to story 3.3 (scanner-adapter.yaml `pass_rule`, DEFERRED).
     for (name, why) in [
         (
             "heartbeat",
@@ -629,6 +643,39 @@ mod tests {
         let mut bad = good;
         bad.as_object_mut().unwrap().remove("scanner");
         assert!(validate_envelope(&bad).is_err());
+    }
+
+    fn report(scenarios: &[(&'static str, Outcome)]) -> Report {
+        Report {
+            adapter: "a".into(),
+            label: "a".into(),
+            version: "1".into(),
+            egress: "metadata".into(),
+            embedded: false,
+            scenarios: scenarios.iter().cloned().collect(),
+        }
+    }
+
+    /// Review F21 (decided): a report passes with skips only of the
+    /// deferred scenarios; any other skip, or a failure, fails it.
+    #[test]
+    fn only_deferred_scenarios_may_be_skipped() {
+        let deferred: Vec<_> = DEFERRED.iter().map(|n| (*n, skip("3.3"))).collect();
+        let mut all = vec![("envelope", pass("")), ("egress", pass(""))];
+        all.extend(deferred.iter().cloned());
+        assert!(report(&all).passed());
+        assert_eq!(DEFERRED, ["heartbeat", "blob_url", "epoch"]);
+
+        let mut skipped = all.clone();
+        skipped[1] = ("egress", skip("by class"));
+        let r = report(&skipped);
+        assert!(!r.passed());
+        assert_eq!(r.failures().len(), 1);
+        assert_eq!(r.failures()[0].0, "egress");
+
+        let mut failed = all;
+        failed[0] = ("envelope", fail("bad"));
+        assert!(!report(&failed).passed());
     }
 
     /// Review F15: the published schema and the registry's own check

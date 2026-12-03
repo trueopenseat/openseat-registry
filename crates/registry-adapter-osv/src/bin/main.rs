@@ -46,6 +46,10 @@ struct Cli {
     /// How often the feeds are fetched again.
     #[arg(long, default_value = "6h")]
     refresh: String,
+    /// Data older than this pauses leasing until a refresh brings newer
+    /// data (`feed.max_age`; at least 1m, like 72h). Default: no bound.
+    #[arg(long)]
+    feed_max_age: Option<String>,
     /// purl type = OSV ecosystem, over the defaults (repeat).
     #[arg(long = "ecosystem")]
     ecosystems: Vec<String>,
@@ -79,6 +83,12 @@ fn main() -> ExitCode {
         Some(d) if d.as_secs() >= 60 => d,
         _ => return fail("--refresh: a duration of at least 1m, like 30m or 6h".to_owned()),
     };
+    if let Some(m) = &cli.feed_max_age {
+        settings.max_age = match parse_duration(m) {
+            Some(d) if d.as_secs() >= 60 => Some(d),
+            _ => return fail("--feed-max-age: a duration of at least 1m, like 72h".to_owned()),
+        };
+    }
     for pair in &cli.ecosystems {
         let set = pair
             .split_once('=')

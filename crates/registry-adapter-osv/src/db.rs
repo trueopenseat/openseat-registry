@@ -10,6 +10,7 @@ use sha2::Digest as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 /// Files larger than this are not read (a feed is many small entries).
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
@@ -268,12 +269,14 @@ fn texts(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The data: advisories by (ecosystem, normalised name), and its epoch.
+/// The data: advisories by (ecosystem, normalised name), its epoch, and
+/// how recent it is.
 #[derive(Clone, Debug, Default)]
 pub struct OsvDb {
     by_package: HashMap<(String, String), Vec<Advisory>>,
     epoch: String,
     entries: usize,
+    as_of: Option<SystemTime>,
 }
 
 impl OsvDb {
@@ -283,7 +286,23 @@ impl OsvDb {
             by_package: HashMap::new(),
             epoch: "osv:empty".to_owned(),
             entries: 0,
+            as_of: None,
         }
+    }
+
+    /// When the data was last written: the newest modification time of
+    /// the files that held an entry (a feed refresh writes its files
+    /// anew, so after one this is the refresh's time). `None` with no
+    /// entries.
+    pub fn as_of(&self) -> Option<SystemTime> {
+        self.as_of
+    }
+
+    /// How old the data is at `now` ([`Self::as_of`]; zero for a time in
+    /// the future). `None` with no entries.
+    pub fn age_at(&self, now: SystemTime) -> Option<Duration> {
+        self.as_of
+            .map(|t| now.duration_since(t).unwrap_or(Duration::ZERO))
     }
 
     /// The data epoch (scanner-adapter.yaml `epochs`): equal strings mean
@@ -323,10 +342,16 @@ impl OsvDb {
                 Value::Array(a) => a,
                 one => vec![one],
             };
+            let before = db.entries;
             for e in list {
                 if db.add(e) {
                     db.entries += 1;
                 }
+            }
+            if db.entries > before
+                && let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified())
+            {
+                db.as_of = Some(db.as_of.map_or(t, |a| a.max(t)));
             }
         }
         db.epoch = if db.entries == 0 {
@@ -588,6 +613,36 @@ mod tests {
         assert_eq!(
             OsvDb::load(&dir.path().join("missing")).unwrap().epoch(),
             "osv:empty"
+        );
+    }
+
+    /// Review F14: the data's age is that of its newest entry file; files
+    /// holding no entry do not count, and no entries means no age.
+    #[test]
+    fn the_data_knows_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        assert_eq!(OsvDb::load(dir.path()).unwrap().age_at(now), None);
+        let entry = |id: &str| json!({ "id": id, "affected": [{ "package": { "ecosystem": "npm", "name": "x" }, "versions": ["1"] }] });
+        write(dir.path(), "old.json", &entry("MAL-old"));
+        write(dir.path(), "newer.json", &entry("MAL-newer"));
+        write(dir.path(), "junk.json", &json!({ "not": "osv" }));
+        let set = |name: &str, ago: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(name))
+                .unwrap()
+                .set_modified(now - Duration::from_secs(ago))
+                .unwrap();
+        };
+        set("old.json", 7200);
+        set("newer.json", 3600);
+        set("junk.json", 10);
+        let db = OsvDb::load(dir.path()).unwrap();
+        assert_eq!(db.age_at(now), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            db.age_at(now - Duration::from_secs(7200)),
+            Some(Duration::ZERO)
         );
     }
 }

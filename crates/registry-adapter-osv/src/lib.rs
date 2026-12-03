@@ -56,7 +56,52 @@ pub struct Settings {
     pub refresh: Duration,
     /// purl type → OSV ecosystem, over [`DEFAULT_ECOSYSTEMS`].
     pub ecosystems: BTreeMap<String, String>,
+    /// `feed.max_age`: data older than this pauses leasing, as empty data
+    /// does ([`DataState::Stale`]). `None` (the default): no bound.
+    pub max_age: Option<Duration>,
+    /// How often a paused adapter fetches or reloads its data again (not
+    /// a setting: tests shorten it).
+    pub retry: Duration,
 }
+
+/// Whether the adapter's data lets it answer scans (review F1, F14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataState {
+    /// Data is loaded and within `feed.max_age`: the adapter leases.
+    Ready,
+    /// No OSV entry is loaded (nothing fetched yet, a missing or empty
+    /// `db_dir`): the adapter leases nothing, so the gate waits.
+    Empty,
+    /// The data is older than `feed.max_age`: the adapter leases nothing
+    /// until a refresh brings newer data.
+    Stale,
+}
+
+impl DataState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DataState::Ready => "ready",
+            DataState::Empty => "empty",
+            DataState::Stale => "stale",
+        }
+    }
+}
+
+/// The adapter's data, as operators see it: its state, how many entries,
+/// its epoch and its age (time since its newest entry file was written).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataStatus {
+    pub state: DataState,
+    pub entries: usize,
+    pub epoch: String,
+    pub age: Option<Duration>,
+    pub max_age: Option<Duration>,
+}
+
+/// Called with the adapter's name and its data status on every turn of
+/// the lease loop (about once a second): the server records it as the
+/// `registry.scan.db_age` and `registry.scan.db_ready` gauges.
+pub type Observer = Arc<dyn Fn(&str, &DataStatus) + Send + Sync>;
 
 impl Settings {
     /// Defaults under `db_dir`: no feeds, refresh every 6 h, the default
@@ -70,12 +115,15 @@ impl Settings {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            max_age: None,
+            retry: Duration::from_secs(60),
         }
     }
 
     /// Reads `[scanners.<name>.settings]` strictly: `db_dir` (default
-    /// `default_dir`), `feeds`, `refresh` (`<int>(s|m|h)`), and
-    /// `ecosystems` (a table of purl type → ecosystem). `Err` is
+    /// `default_dir`), `feeds`, `refresh` (`<int>(s|m|h)`), `ecosystems`
+    /// (a table of purl type → ecosystem), and `feed.max_age`
+    /// (`<int>(s|m|h)`, at least 1m; unset: no bound). `Err` is
     /// `(key, problem)` with the key relative to the settings table.
     pub fn from_toml(
         table: Option<&toml::Table>,
@@ -120,7 +168,22 @@ impl Settings {
                         }
                     }
                 }
-                ("db_dir" | "feeds" | "refresh" | "ecosystems", _) => {
+                ("feed", toml::Value::Table(f)) => {
+                    for (fk, fv) in f {
+                        let key = format!("feed.{fk}");
+                        match (fk.as_str(), fv) {
+                            ("max_age", toml::Value::String(d)) => match parse_duration(d) {
+                                Some(d) if d >= Duration::from_secs(60) => s.max_age = Some(d),
+                                _ => {
+                                    return bad(&key, "a duration of at least 1m, like 72h");
+                                }
+                            },
+                            ("max_age", _) => return bad(&key, "not the right type"),
+                            _ => return bad(&key, "not a setting of the osv adapter"),
+                        }
+                    }
+                }
+                ("db_dir" | "feeds" | "refresh" | "ecosystems" | "feed", _) => {
                     return bad(k, "not the right type");
                 }
                 _ => return bad(k, "not a setting of the osv adapter"),
@@ -211,6 +274,7 @@ pub struct OsvAdapter {
     worker: String,
     settings: Settings,
     db: Arc<RwLock<Arc<OsvDb>>>,
+    observer: Option<Observer>,
 }
 
 impl OsvAdapter {
@@ -234,7 +298,64 @@ impl OsvAdapter {
             worker: worker.to_owned(),
             settings,
             db: Arc::new(RwLock::new(Arc::new(db))),
+            observer: None,
         })
+    }
+
+    /// Calls `observer` with the data status on every turn of the lease
+    /// loop.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Observer) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// The data's status now: [`DataState::Empty`] with no entries,
+    /// [`DataState::Stale`] when older than `feed.max_age`, else ready.
+    pub fn status(&self) -> DataStatus {
+        let db = self.db();
+        let age = db.age_at(std::time::SystemTime::now());
+        let state = if db.entries() == 0 {
+            DataState::Empty
+        } else if let (Some(max), Some(age)) = (self.settings.max_age, age)
+            && age > max
+        {
+            DataState::Stale
+        } else {
+            DataState::Ready
+        };
+        DataStatus {
+            state,
+            entries: db.entries(),
+            epoch: db.epoch().to_owned(),
+            age,
+            max_age: self.settings.max_age,
+        }
+    }
+
+    /// Logs a status that keeps the adapter from leasing, at warn level.
+    fn warn_paused(&self, st: &DataStatus) {
+        tracing::warn!(
+            adapter = %self.name,
+            state = st.state.as_str(),
+            entries = st.entries,
+            age_s = st.age.map(|a| a.as_secs()),
+            max_age_s = st.max_age.map(|a| a.as_secs()),
+            "OSV data is {}: no scan job is leased until it loads (the gate waits; it resumes by itself)",
+            st.state.as_str()
+        );
+    }
+
+    /// [`Self::refresh`] off the runtime, logging the outcome.
+    async fn refresh_logged(&self) {
+        let r = self.clone();
+        match tokio::task::spawn_blocking(move || r.refresh()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(adapter = %self.name, error = %e, "OSV feed refresh failed; the previous data stays");
+            }
+            Err(e) => tracing::warn!(error = %e, "OSV feed refresh panicked"),
+        }
     }
 
     /// The data in use.
@@ -398,30 +519,68 @@ impl OsvAdapter {
     }
 
     /// Leases and answers scan jobs until `stop` turns true, refreshing
-    /// the feeds every `refresh` when there are any. The jobs of one lease
-    /// are answered together, each under its own heartbeat.
+    /// the feeds every `refresh` when there are any. The first refresh
+    /// ends before the first lease. While the data is empty or older
+    /// than `feed.max_age` nothing is leased (jobs wait, the gate fails
+    /// closed), the state is logged at warn level, and the data is
+    /// fetched or reloaded every `retry` until it is ready (review F1,
+    /// F14). The jobs of one lease are answered together, each under its
+    /// own heartbeat.
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
         if !self.settings.feeds.is_empty() {
+            tokio::select! {
+                () = self.refresh_logged() => {}
+                _ = stop.changed() => return,
+            }
+        }
+        {
             let me = self.clone();
             let mut stop_refresh = stop.clone();
             tokio::spawn(async move {
+                let tick = me.settings.retry.min(me.settings.refresh);
+                let mut next = tokio::time::Instant::now() + me.settings.refresh;
                 loop {
-                    let r = me.clone();
-                    match tokio::task::spawn_blocking(move || r.refresh()).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            tracing::warn!(adapter = %me.name, error = %e, "OSV feed refresh failed; the previous data stays");
-                        }
-                        Err(e) => tracing::warn!(error = %e, "OSV feed refresh panicked"),
-                    }
                     tokio::select! {
-                        _ = tokio::time::sleep(me.settings.refresh) => {}
+                        () = tokio::time::sleep(tick) => {}
                         _ = stop_refresh.changed() => return,
+                    }
+                    let paused = me.status().state != DataState::Ready;
+                    let due = tokio::time::Instant::now() >= next;
+                    // Without feeds there is nothing to fetch: the data is
+                    // only read again while it keeps the adapter paused.
+                    if !(paused || (due && !me.settings.feeds.is_empty())) {
+                        continue;
+                    }
+                    me.refresh_logged().await;
+                    next = tokio::time::Instant::now() + me.settings.refresh;
+                    let st = me.status();
+                    if st.state != DataState::Ready {
+                        me.warn_paused(&st);
                     }
                 }
             });
         }
+        let mut paused = false;
         while !*stop.borrow() {
+            let st = self.status();
+            if let Some(o) = &self.observer {
+                o(&self.name, &st);
+            }
+            if st.state != DataState::Ready {
+                if !paused {
+                    self.warn_paused(&st);
+                    paused = true;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = stop.changed() => break,
+                }
+                continue;
+            }
+            if paused {
+                tracing::info!(adapter = %self.name, entries = st.entries, epoch = %st.epoch, "OSV data ready: leasing resumes");
+                paused = false;
+            }
             let req = LeaseRequest {
                 kinds: vec!["scan".to_owned()],
                 capabilities: vec![format!("adapter:{}", self.name)],
@@ -504,6 +663,28 @@ mod tests {
         );
         let d = Settings::from_toml(None, PathBuf::from("/x")).unwrap();
         assert!(d.feeds.is_empty(), "no feed unless an operator sets one");
+        assert_eq!(d.max_age, None, "feed.max_age is off by default");
+        // Review F14: `feed.max_age`, strictly.
+        let aged: toml::Table = toml::from_str("feed.max_age = \"72h\"\n").unwrap();
+        assert_eq!(
+            Settings::from_toml(Some(&aged), PathBuf::new())
+                .unwrap()
+                .max_age,
+            Some(Duration::from_secs(72 * 3600))
+        );
+        for (bad, key) in [
+            ("feed.max_age = \"5s\"\n", "feed.max_age"),
+            ("feed.max_age = 3\n", "feed.max_age"),
+            ("feed.colour = \"1h\"\n", "feed.colour"),
+            ("feed = \"1h\"\n", "feed"),
+        ] {
+            let t: toml::Table = toml::from_str(bad).unwrap();
+            assert_eq!(
+                Settings::from_toml(Some(&t), PathBuf::new()).unwrap_err().0,
+                key,
+                "{bad}"
+            );
+        }
         // Review F10, F32: purl types are matched lowercase; empty sides
         // and unreadable feed sources are refused.
         let upper: toml::Table =
@@ -609,6 +790,206 @@ mod tests {
             "timeout_ms": 5000, "idempotency_key": "k"
         }))
         .unwrap()
+    }
+
+    /// A lease client that counts leases and records, at each, whether
+    /// `probe` exists; it never hands out a job.
+    #[derive(Default)]
+    struct Leases {
+        count: std::sync::atomic::AtomicUsize,
+        probe: Option<PathBuf>,
+        saw: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl Leases {
+        fn count(&self) -> usize {
+            self.count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl LeaseClient for Leases {
+        fn lease(
+            &self,
+            _: LeaseRequest,
+        ) -> registry_worker_kit::BoxFuture<'_, registry_types::Result<Vec<LeasedJob>>> {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(p) = &self.probe {
+                self.saw.lock().unwrap().push(p.exists());
+            }
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(Vec::new())
+            })
+        }
+        fn heartbeat(
+            &self,
+            _: &str,
+            _: i64,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::Heartbeat>,
+        > {
+            unreachable!("no job is leased")
+        }
+        fn result(
+            &self,
+            _: &str,
+            _: JobResult,
+        ) -> registry_worker_kit::BoxFuture<
+            '_,
+            registry_types::Result<registry_worker_kit::ResultStatus>,
+        > {
+            unreachable!("no job is leased")
+        }
+        fn read_blob(
+            &self,
+            _: &str,
+            _: BlobLimits,
+        ) -> registry_worker_kit::BoxFuture<'_, registry_types::Result<std::fs::File>> {
+            unreachable!("no job is leased")
+        }
+    }
+
+    fn entry(dir: &std::path::Path, id: &str) -> PathBuf {
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "id": id,
+                "affected": [{ "package": { "ecosystem": "npm", "name": "evil" }, "versions": ["1"] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    async fn until(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Review F1 (decided): with no data the adapter leases nothing and
+    /// says so (status and observer); once entries appear it loads them
+    /// by itself and starts leasing.
+    #[tokio::test]
+    async fn empty_data_leases_nothing_until_it_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = Arc::new(Leases::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<DataStatus>::new()));
+        let mut settings = Settings::new(dir.path().into());
+        settings.retry = Duration::from_millis(100);
+        let s2 = seen.clone();
+        let a = OsvAdapter::new(leases.clone(), "osv", "w", settings)
+            .unwrap()
+            .with_observer(Arc::new(move |name, st| {
+                assert_eq!(name, "osv");
+                s2.lock().unwrap().push(st.clone());
+            }));
+        assert_eq!(a.status().state, DataState::Empty);
+        assert_eq!(a.status().age, None);
+        let (stop, rx) = watch::channel(false);
+        let run = tokio::spawn(a.clone().run(rx));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(leases.count(), 0, "nothing leased while empty");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.state == DataState::Empty)
+        );
+        entry(dir.path(), "MAL-1");
+        until("leasing", || leases.count() > 0).await;
+        let st = a.status();
+        assert_eq!((st.state, st.entries), (DataState::Ready, 1));
+        assert!(st.age.is_some());
+        until("a ready observation", || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.state == DataState::Ready)
+        })
+        .await;
+        stop.send(true).unwrap();
+        run.await.unwrap();
+    }
+
+    /// Review F1 (decided): the first feed refresh ends before the first
+    /// lease, so no job is answered from not-yet-fetched data.
+    #[tokio::test]
+    async fn the_first_refresh_ends_before_leasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let feed = entry(src.path(), "MAL-feed");
+        let db = dir.path().join("db");
+        let leases = Arc::new(Leases {
+            probe: Some(db.join(feed::FEEDS_DIR)),
+            ..Leases::default()
+        });
+        let mut settings = Settings::new(db.clone());
+        settings.feeds = vec![feed.display().to_string()];
+        let a = OsvAdapter::new(leases.clone(), "osv", "w", settings).unwrap();
+        assert_eq!(a.status().state, DataState::Empty);
+        let (stop, rx) = watch::channel(false);
+        let run = tokio::spawn(a.clone().run(rx));
+        until("leasing", || leases.count() > 0).await;
+        assert!(
+            leases.saw.lock().unwrap().iter().all(|s| *s),
+            "every lease came after the feed was in place"
+        );
+        assert_eq!(a.status().state, DataState::Ready);
+        stop.send(true).unwrap();
+        run.await.unwrap();
+    }
+
+    /// Review F14 (decided): data older than `feed.max_age` pauses leasing
+    /// like empty data (it never answers `failed`); newer data resumes it.
+    /// Without `feed.max_age` old data is used.
+    #[tokio::test]
+    async fn stale_data_pauses_leasing_until_newer_data_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = entry(dir.path(), "MAL-old");
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+
+        let unbounded = Arc::new(Leases::default());
+        let a = OsvAdapter::new(
+            unbounded.clone(),
+            "osv",
+            "w",
+            Settings::new(dir.path().into()),
+        )
+        .unwrap();
+        let st = a.status();
+        assert_eq!(st.state, DataState::Ready, "feed.max_age is off by default");
+        assert!(st.age.unwrap() >= Duration::from_secs(7200));
+
+        let leases = Arc::new(Leases::default());
+        let mut settings = Settings::new(dir.path().into());
+        settings.max_age = Some(Duration::from_secs(3600));
+        settings.retry = Duration::from_millis(100);
+        let a = OsvAdapter::new(leases.clone(), "osv", "w", settings).unwrap();
+        assert_eq!(a.status().state, DataState::Stale);
+        let (stop, rx) = watch::channel(false);
+        let run = tokio::spawn(a.clone().run(rx));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(leases.count(), 0, "nothing leased while stale");
+        entry(dir.path(), "MAL-new");
+        until("leasing", || leases.count() > 0).await;
+        let st = a.status();
+        assert_eq!((st.state, st.entries), (DataState::Ready, 2));
+        assert!(st.age.unwrap() < Duration::from_secs(3600));
+        stop.send(true).unwrap();
+        run.await.unwrap();
     }
 
     /// Review F11: a scan longer than its lease heartbeats meanwhile, and a

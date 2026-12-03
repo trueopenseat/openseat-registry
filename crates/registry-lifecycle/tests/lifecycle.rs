@@ -715,6 +715,119 @@ async fn an_opt_in_withdrawn_while_scanning_fails_closed() {
     );
 }
 
+/// Review F20 (decided): removing an opt-in fails closed only while the
+/// required content verdict is missing. A file whose `ct` verdict is
+/// already in is published when the other required verdict arrives.
+#[tokio::test]
+async fn an_opt_in_withdrawn_after_the_content_verdict_does_not_quarantine() {
+    let (_dir, base, blobs, repo) = setup().await;
+    let lc = lifecycle_with(
+        &base,
+        &blobs,
+        vec![reg("meta", Egress::Metadata), reg("ct", Egress::Content)],
+    );
+    let mut private = repo.clone();
+    private.visibility = Visibility::Private;
+    private.config = serde_json::json!({ "scanning": { "content_opt_in": ["ct"] } });
+    let private = lc
+        .store()
+        .update_repository(&private, Outbox::new(), 2)
+        .await
+        .unwrap();
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &private, "1.0", b"answered").await;
+    let d = lc.validated(&p, &private, &d, &a, 10).await.unwrap();
+    assert_eq!(d.state, DecisionState::Scanning);
+    let out = lc
+        .record_verdict(
+            None,
+            NewVerdict {
+                adapter: "ct".into(),
+                ..clean(a.digest)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out.is_empty(), "still waiting on meta: {out:?}");
+    let mut withdrawn = private.clone();
+    withdrawn.config = serde_json::json!({});
+    lc.store()
+        .update_repository(&withdrawn, Outbox::new(), 3)
+        .await
+        .unwrap();
+    let out = lc
+        .record_verdict(
+            None,
+            NewVerdict {
+                adapter: "meta".into(),
+                ..clean(a.digest)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].state,
+        DecisionState::Published,
+        "{:?}",
+        out[0].reason
+    );
+    let q = lc
+        .store()
+        .events_after(0, 100, None, Some("decision.quarantined"))
+        .await
+        .unwrap();
+    assert!(q.is_empty(), "never quarantined: {q:?}");
+}
+
+/// Review F20 (decided), staging: bytes a public repository already had
+/// scanned by a required content adapter, uploaded to a private
+/// repository without opt-in, are decided from the verdicts in; no job is
+/// offered to the content adapter. Bytes with no content verdict still
+/// fail closed.
+#[tokio::test]
+async fn staging_answered_bytes_in_a_private_repository_needs_no_opt_in() {
+    let (_dir, base, blobs, repo) = setup().await;
+    let lc = lifecycle_with(
+        &base,
+        &blobs,
+        vec![reg("meta", Egress::Metadata), reg("ct", Egress::Content)],
+    );
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"scanned in public").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    for adapter in ["ct", "meta"] {
+        lc.record_verdict(
+            None,
+            NewVerdict {
+                adapter: adapter.into(),
+                ..clean(a.digest)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut private = repo.clone();
+    private.id = RepoId::new();
+    private.name = "private".into();
+    private.visibility = Visibility::Private;
+    lc.store()
+        .insert_repository(&private, Outbox::new(), 2)
+        .await
+        .unwrap();
+    let (d2, a2) = staged(&lc, &blobs, &private, "1.0", b"scanned in public").await;
+    assert_eq!(a2.digest, a.digest);
+    let jobs_before = lc.store().queue_depth("scan").await.unwrap();
+    let d2 = lc.validated(&p, &private, &d2, &a2, 10).await.unwrap();
+    assert_eq!(d2.state, DecisionState::Published, "{:?}", d2.reason);
+    assert_eq!(lc.store().queue_depth("scan").await.unwrap(), jobs_before);
+
+    let (d3, a3) = staged(&lc, &blobs, &private, "2.0", b"never scanned").await;
+    let d3 = lc.validated(&p, &private, &d3, &a3, 10).await.unwrap();
+    assert_eq!(d3.state, DecisionState::Quarantined);
+    assert_eq!(d3.reason.as_deref(), Some("lifecycle.scanner_unavailable"));
+}
+
 /// Review F16: a first request lifts a content adapter's scan for a
 /// repository that may send it the file, and never creates one for a
 /// private repository without opt-in.

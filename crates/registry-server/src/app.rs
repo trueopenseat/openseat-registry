@@ -686,6 +686,11 @@ pub async fn start_with_clock(
                 Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {e}"))
                     .with_detail(serde_json::json!({ "key": key, "problem": e }))
             })?;
+            // Its data age and readiness as gauges (review F1, F14).
+            let metrics = state.lease.metrics.clone();
+            let adapter = adapter.with_observer(Arc::new(move |name, st| {
+                metrics.scan_data(name, st.age, st.state.as_str());
+            }));
             tasks.push(tokio::spawn(adapter.run(stop_rx.clone())));
         }
     }
