@@ -1217,9 +1217,14 @@ async fn the_upstream_index_mode_at_its_edges() {
         up.hide_digest("edge-2.0.tar.gz");
         reg.proxy("px", &up.url, json!({ "first_fetch": { "hold": "0s" } }))
             .await;
-        let doc = reg.get("/default/px/simple/edge/").await;
-        assert_eq!(doc.status, StatusCode::OK, "{:?}", doc.json());
-        let files = doc.json()["files"].as_array().unwrap().clone();
+        // Waited for, not read once: a busy store answers a read 503
+        // (`store.unavailable`) and the next one serves the document.
+        let doc = reg
+            .wait_json("/default/px/simple/edge/", |v| {
+                v["files"].as_array().is_some_and(|f| f.len() == 3)
+            })
+            .await;
+        let files = doc["files"].as_array().unwrap().clone();
         let versions: Vec<&str> = files
             .iter()
             .map(|f| f["version"].as_str().unwrap())
@@ -1232,15 +1237,22 @@ async fn the_upstream_index_mode_at_its_edges() {
         assert_eq!(files[0]["sha256"], sha256_hex(&one), "the announced digest");
         assert_eq!(files[1]["sha256"], Value::Null, "listed with no digest");
         // Listed, not served: its bytes wait for the gate like any other.
-        let r = reg.get(&file_path("px", "edge", "2.0")).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.json());
-        assert_eq!(r.json()["code"], "proxy.first_fetch_pending");
+        first_fetch_pending(&reg, &file_path("px", "edge", "2.0")).await;
 
         // 1.0 is fetched (no adapter: it stays scanning), then waits for
-        // review: still listed, no bytes.
-        let r = reg.get(&file_path("px", "edge", "1.0")).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        // review: still listed, no bytes. Only a `proxy.first_fetch_pending`
+        // answer queued its fetch: any other 503 (a busy store) did not,
+        // so the request is repeated until it did.
+        first_fetch_pending(&reg, &file_path("px", "edge", "1.0")).await;
         let d = reg.wait_file_state("px", "edge", "1.0", "scanning").await;
+        // The fetch commits the decision before its job is marked done:
+        // wait for the job, so no run of it is still in flight when the
+        // decision is moved below.
+        reg.wait_jobs("proxy.fetch", |jobs| {
+            jobs.iter()
+                .any(|j| j["payload"]["version"] == "1.0" && j["state"] == "done")
+        })
+        .await;
         let store = reg.state().store.clone();
         let mut ob = Outbox::new();
         let repo: registry_types::id::RepoId =
@@ -1270,20 +1282,39 @@ async fn the_upstream_index_mode_at_its_edges() {
         let r = reg.get(&file_path("px", "edge", "1.0")).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
         assert_eq!(r.json()["code"], "artifact.awaiting_review");
-        let listed = reg
-            .wait_json("/default/px/simple/edge/", |v| v["files"].is_array())
-            .await;
-        assert!(
-            listed["files"]
+        // The move queued a render: read the document once it ran.
+        reg.settle().await;
+        reg.wait_json("/default/px/simple/edge/", |v| {
+            v["files"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["version"] == "1.0"),
-            "{listed}"
-        );
+                .is_some_and(|f| f.iter().any(|f| f["version"] == "1.0"))
+        })
+        .await;
         reg.stop().await;
         up.stop();
     }
+}
+
+/// Requests `path` until it answers `503 proxy.first_fetch_pending`, the
+/// answer that queued the file's fetch; a busy store's `503
+/// store.unavailable` queued nothing.
+async fn first_fetch_pending(reg: &common::Reg, path: &str) {
+    for _ in 0..200 {
+        let r = reg.get(path).await;
+        if r.status == StatusCode::SERVICE_UNAVAILABLE
+            && r.json()["code"] == "proxy.first_fetch_pending"
+        {
+            return;
+        }
+        assert!(
+            r.status == StatusCode::SERVICE_UNAVAILABLE && r.json()["code"] == "store.unavailable",
+            "{path}: {} {:?}",
+            r.status,
+            r.json()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{path} never answered proxy.first_fetch_pending");
 }
 
 /// I5 (OQ-28): a proxy no required scanner covers is refused unless it

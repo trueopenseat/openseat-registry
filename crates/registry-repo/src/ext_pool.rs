@@ -97,6 +97,45 @@ impl ExtPool {
                 ),
             )
         })?;
+        self.run_with(permit, f).await
+    }
+
+    /// As [`ExtPool::run`], but waits up to `wait` for a thread to come
+    /// free before refusing with `request.busy`: for work that is queued
+    /// rather than requested (a policy re-evaluation of many decisions,
+    /// E04 story 4.4).
+    pub async fn run_waiting<T: Send + 'static>(
+        &self,
+        wait: std::time::Duration,
+        f: impl FnOnce() -> Result<T, TypeError> + Send + 'static,
+    ) -> Result<T, TypeError> {
+        let busy = || {
+            TypeError::fault(
+                RegistryCode::RequestBusy,
+                format!(
+                    "all {} extension threads stayed busy for {} ms",
+                    self.threads,
+                    wait.as_millis()
+                ),
+            )
+        };
+        // No thread started: nothing will ever free a place, so waiting
+        // only delays the refusal.
+        if self.threads == 0 {
+            return Err(busy());
+        }
+        let permit = tokio::time::timeout(wait, self.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        self.run_with(permit, f).await
+    }
+
+    async fn run_with<T: Send + 'static>(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        f: impl FnOnce() -> Result<T, TypeError> + Send + 'static,
+    ) -> Result<T, TypeError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move || {
             let out = f();
@@ -160,5 +199,67 @@ mod tests {
         }
         let ok = tokio::time::timeout(Duration::from_secs(5), pool.run(|| Ok(7))).await;
         assert_eq!(ok.expect("the pool still runs calls").unwrap(), 7);
+    }
+
+    /// `run_waiting` (story 4.4 review G6): waits for a place within its
+    /// bound, refuses busy after it, and releases its place either way.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_waiting_call_runs_once_a_place_frees_and_refuses_after_its_wait() {
+        let pool = ExtPool::new(1);
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let slow = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                pool.run(move || {
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(1)
+                })
+                .await
+            })
+        };
+        while pool.busy() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Full for longer than the wait: busy.
+        let e = pool
+            .run_waiting(Duration::from_millis(50), || Ok(2))
+            .await
+            .unwrap_err();
+        assert_eq!(e.fault, Some(RegistryCode::RequestBusy));
+        // A place frees within the wait: the call runs.
+        let waiting = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.run_waiting(Duration::from_secs(10), || Ok(3)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        go_tx.send(()).unwrap();
+        assert_eq!(slow.await.unwrap().unwrap(), 1);
+        assert_eq!(waiting.await.unwrap().unwrap(), 3);
+        assert_eq!(pool.busy(), 0, "every place was released");
+        assert_eq!(pool.run(|| Ok(4)).await.unwrap(), 4);
+    }
+
+    /// With no thread started, a waiting call is refused at once rather
+    /// than after its whole wait (story 4.4 review B18).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pool_without_threads_refuses_a_waiting_call_at_once() {
+        // As `new` leaves it when no thread could be spawned.
+        let (tx, _rx) = mpsc::channel::<Job>();
+        let pool = ExtPool {
+            tx,
+            permits: Arc::new(Semaphore::new(0)),
+            threads: 0,
+        };
+        let started = std::time::Instant::now();
+        let e = pool
+            .run_waiting(Duration::from_secs(5), || Ok(1))
+            .await
+            .unwrap_err();
+        assert_eq!(e.fault, Some(RegistryCode::RequestBusy));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

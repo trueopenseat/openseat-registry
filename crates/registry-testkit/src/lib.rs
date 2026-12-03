@@ -16,4 +16,7 @@ pub mod stub;
 
 pub use adapter::{Script, StubAdapter};
 pub use conformance::{SnapshotAdapter, StubSnapshotAdapter, UpstreamItem, snapshot_adapter};
-pub use stub::{STUB_MEDIA_TYPE, StubCodec, StubType, stub_archive, stub_archive_finding, tar_gz};
+pub use stub::{
+    STUB_MEDIA_TYPE, StubCodec, StubType, stub_archive, stub_archive_finding,
+    stub_archive_licensed, tar_gz,
+};

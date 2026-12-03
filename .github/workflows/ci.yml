@@ -95,7 +95,8 @@ jobs:
   # suite, the scheduler suite, the auth suite (with its route sweep), the
   # trust suite, the client harness's auth scenarios, the load suite's auth
   # lookup run, the sign-in suite, the audit and download-log suite, the
-  # download-log load run, the policies suite (story 3.2) and the trusted
+  # download-log load run, the policies suite (story 3.2), the decide()
+  # policies suite (story 4.4) and the trusted
   # publishing suite (story 2.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
@@ -154,6 +155,10 @@ jobs:
       # two-person rule, re-evaluation without rescans.
       - name: Declarative policies and review (story 3.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test policies --locked
+      # Story 4.4 crit 1-5 (E04 R7): a Starlark decide() script refines a
+      # policy set, fails closed and is part of the revision.
+      - name: Starlark decide() policies (story 4.4) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test policy_decide --locked
       # Story 2.1 crit 7: the harness's auth scenarios and the auth lookup
       # p95, on Postgres (the SQLite runs are in test-sqlite).
       - name: Client conformance auth scenarios on Postgres ${{ matrix.postgres }}

@@ -4,7 +4,7 @@
 //!
 //! A policy set is TOML saved per organisation (the default of its
 //! repositories) or per repository. Parsing is strict: an unknown key, a
-//! wrong type or the `[decide]` table (E04) is `policy.invalid`. Every key
+//! wrong type is `policy.invalid`. Every key
 //! has a default; a repository set may only narrow its organisation's
 //! effective value of a key it states (`policy.widens_default`), and an
 //! omitted key inherits. The effective set's revision is
@@ -13,6 +13,13 @@
 //! [`PolicySet::decide`] is pure: no I/O, no clock (`now` and the file's
 //! birth time are passed in), so a decision is reproducible from
 //! (revision, verdicts, facts).
+//!
+//! A set may attach a Starlark `decide(ctx)` script (`[decide]`, E04 story
+//! 4.4, policy-api-v1.md). Its digest and text are part of the effective
+//! set, so the revision changes with the script. It runs only after the
+//! declarative steps answered `Allow`, and [`refine`] lets it keep that or
+//! tighten it to `NeedsReview` or `Deny`, never anything looser; a script
+//! that fails is [`Outcome::Failed`], which `fail_mode` decides.
 
 use registry_store::Verdict;
 use registry_types::{Error, Millis, RegistryCode};
@@ -159,6 +166,63 @@ fn normal_value(key: &str, v: &toml::Value) -> Result<Value, Error> {
     }
 }
 
+/// The longest `decide` script a policy set holds.
+pub const MAX_SCRIPT: usize = 1 << 20;
+
+/// The normal form of a `[decide]` table (E04 story 4.4,
+/// policy-api-v1.md): `{digest, script}`, plus `api` when the table states
+/// it. The script's own `policy(api = …)` is checked when the set is
+/// saved, where the script is loaded (`DecideRunner::check`).
+fn decide_table(v: &toml::Value) -> Result<Value, Error> {
+    let t = v.as_table().ok_or_else(|| invalid("decide", "a table"))?;
+    let mut script = None;
+    let mut api = None;
+    for (k, v) in t {
+        match k.as_str() {
+            "script" => {
+                let text = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid("decide.script", "the Starlark text of decide()"))?;
+                if text.len() > MAX_SCRIPT {
+                    return Err(invalid(
+                        "decide.script",
+                        &format!("longer than {MAX_SCRIPT} bytes"),
+                    ));
+                }
+                script = Some(text.to_owned());
+            }
+            "api" => {
+                api = Some(
+                    v.as_integer()
+                        .ok_or_else(|| invalid("decide.api", "an integer"))?,
+                );
+            }
+            other => {
+                return Err(invalid(
+                    &format!("decide.{other}"),
+                    "not a key of policy set v1",
+                ));
+            }
+        }
+    }
+    let script = script.ok_or_else(|| invalid("decide.script", "required with [decide]"))?;
+    let mut out = json!({ "digest": script_digest(&script), "script": script });
+    if let Some(api) = api {
+        out["api"] = json!(api);
+    }
+    Ok(out)
+}
+
+/// `sha256:<hex>` of a script's text (as Host API v1 records a type's).
+pub fn script_digest(text: &str) -> String {
+    use sha2::Digest;
+    format!(
+        "sha256:{}",
+        hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    )
+}
+
 /// The keys a set states, with their normal values: a parsed TOML policy
 /// set (policy.schema.json), validated strictly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -176,10 +240,7 @@ impl Stated {
             match k.as_str() {
                 "api" => api = Some(v.clone()),
                 "decide" => {
-                    return Err(invalid(
-                        "decide",
-                        "a Starlark decide() refinement is not available yet (E04)",
-                    ));
+                    out.insert(k.clone(), decide_table(v)?);
                 }
                 "required_adapters" | "min_age" | "fail_mode" => {
                     out.insert(k.clone(), normal_value(k, v)?);
@@ -204,6 +265,11 @@ impl Stated {
             None => return Err(invalid("api", "required: api = 1")),
         }
         Ok(Stated(out))
+    }
+
+    /// The `[decide]` script this set states, if any.
+    pub fn decide(&self) -> Option<DecideScript> {
+        DecideScript::of(self.0.get("decide")?)
     }
 
     /// The registration names `required_adapters` states.
@@ -342,6 +408,15 @@ pub enum Outcome {
     },
     /// Allowed; `flags` set the `flagged` annotation (AD-68).
     Allow { flags: Vec<FindingRef> },
+    /// The policy could not reach an outcome: its `decide()` script failed
+    /// (E04 story 4.4). `fail_mode` decides a new decision; `transient`
+    /// (a wall clock passed, a full pool: the machine's fault, ADR-003
+    /// ruling 9) holds it for review whatever `fail_mode` says.
+    Failed {
+        code: String,
+        problem: String,
+        transient: bool,
+    },
 }
 
 impl Outcome {
@@ -353,6 +428,7 @@ impl Outcome {
             Outcome::Deny { .. } => "deny",
             Outcome::NeedsReview { .. } => "needs_review",
             Outcome::Allow { .. } => "allow",
+            Outcome::Failed { .. } => "failed",
         }
     }
 }
@@ -491,7 +567,24 @@ impl PolicySet {
                     repo_value: r.clone(),
                 })
             })
+            .chain(self.decide_widening(repo))
             .collect()
+    }
+
+    /// A repository's `[decide]` script narrows only when the organisation
+    /// has none or the same one: a script of its own would replace the
+    /// organisation's refinement (E04 story 4.4).
+    fn decide_widening(&self, repo: &Stated) -> Option<Widening> {
+        let r = repo.0.get("decide")?;
+        let o = self.values.get("decide")?;
+        let digest = |v: &Value| v["digest"].clone();
+        // The script is the same or not by its digest: a table that states
+        // `api` and one that leaves it out still name one script.
+        (digest(o) != digest(r)).then(|| Widening {
+            field: "decide".to_owned(),
+            org_value: digest(o),
+            repo_value: digest(r),
+        })
     }
 
     /// The repository's effective set: this (organisation) set overlaid
@@ -510,6 +603,13 @@ impl PolicySet {
                 values.insert((*k).to_owned(), r.clone());
             } else {
                 overridden.push((*k).to_owned());
+            }
+        }
+        if let Some(r) = repo.0.get("decide") {
+            if self.decide_widening(repo).is_some() {
+                overridden.push("decide".to_owned());
+            } else {
+                values.insert("decide".to_owned(), r.clone());
             }
         }
         (Self::from_values(values), overridden)
@@ -577,6 +677,19 @@ impl PolicySet {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect()
+    }
+
+    /// `fail_mode`: `review` or `reject`.
+    pub fn fail_mode(&self) -> &str {
+        match self.text("fail_mode") {
+            "reject" => "reject",
+            _ => "review",
+        }
+    }
+
+    /// The `[decide]` script that refines this set's `Allow`, if any.
+    pub fn decide_script(&self) -> Option<DecideScript> {
+        DecideScript::of(self.values.get("decide")?)
     }
 
     /// `required_adapters`.
@@ -812,6 +925,251 @@ impl PolicySet {
     }
 }
 
+/// A policy set's `[decide]` script (E04 story 4.4; policy-api-v1.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecideScript {
+    /// `sha256:<hex>` of the text.
+    pub digest: String,
+    pub script: std::sync::Arc<str>,
+    /// The `api` the table states, if it states one.
+    pub api: Option<i64>,
+}
+
+impl DecideScript {
+    fn of(v: &Value) -> Option<DecideScript> {
+        Some(DecideScript {
+            digest: v["digest"].as_str()?.to_owned(),
+            script: v["script"].as_str()?.into(),
+            api: v["api"].as_i64(),
+        })
+    }
+}
+
+/// What a `decide(ctx)` script answered (policy API v1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptAnswer {
+    Allow,
+    NeedsReview,
+    Deny,
+}
+
+/// Why a `decide(ctx)` script gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptFault {
+    /// `ext.limit_exceeded`, `ext.script_error`, `ext.bad_result` or
+    /// `request.busy`.
+    pub code: String,
+    pub message: String,
+    /// The machine's fault, not the script's: a wall clock passed or the
+    /// extension pool was full (ADR-003 ruling 9).
+    pub transient: bool,
+}
+
+/// Why a script could not be attached at save.
+#[derive(Clone, Debug)]
+pub enum CheckError {
+    /// The script declares a policy `api` the host does not run.
+    Unsupported { api: i64 },
+    /// It does not load: a Starlark error, no `decide`, no `policy(...)`.
+    Invalid(String),
+    /// It could not be loaded now (busy, wall clock): try again.
+    Fault(Error),
+}
+
+/// A boxed future the [`DecideRunner`] port returns.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// The port through which the lifecycle runs `decide()` scripts (the
+/// Starlark host lives in `registry-ext`, off the async runtime).
+pub trait DecideRunner: Send + Sync {
+    /// Loads `script` and returns the policy `api` it declares.
+    fn check<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<i64, CheckError>>;
+    /// Calls `decide(ctx)`.
+    fn decide<'a>(
+        &'a self,
+        script: &'a DecideScript,
+        ctx: Value,
+    ) -> BoxFuture<'a, Result<ScriptAnswer, ScriptFault>>;
+}
+
+/// The runner of a lifecycle given none: every script fails closed.
+pub struct NoScripts;
+
+impl DecideRunner for NoScripts {
+    fn check<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<i64, CheckError>> {
+        Box::pin(async {
+            Err(CheckError::Invalid(
+                "no Starlark host runs policy scripts here".into(),
+            ))
+        })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        _: &'a DecideScript,
+        _: Value,
+    ) -> BoxFuture<'a, Result<ScriptAnswer, ScriptFault>> {
+        Box::pin(async {
+            Err(ScriptFault {
+                code: RegistryCode::ExtScriptError.as_str().to_owned(),
+                message: "no Starlark host runs policy scripts here".to_owned(),
+                transient: false,
+            })
+        })
+    }
+}
+
+/// The rule name a script's refinement records.
+pub const DECIDE_RULE: &str = "decide";
+
+/// Whether a script fault may reject a new decision under
+/// `fail_mode = "reject"`: only a deterministic limit breach (ticks, heap,
+/// result) of the script on this input. A script error, a bad result or a
+/// script that no longer loads is the operator's fault, and a wall clock
+/// or a full pool the machine's: neither leaves a `rejected` decision
+/// (ADR-003 ruling 9).
+pub fn fault_rejects(code: &str, transient: bool) -> bool {
+    !transient && code == RegistryCode::ExtLimitExceeded.as_str()
+}
+
+/// How many times a new upload is evaluated again after a machine fault
+/// of its `decide()` script (a wall clock, a full extension pool) before
+/// it falls back to review (ADR-003 ruling 9: "retry"; story 4.4 review
+/// F6). With [`MACHINE_RETRY_BASE`] the retries come 30 s, 1, 2, 4 and 8
+/// minutes apart: about a quarter of an hour of a busy machine before a
+/// person is asked.
+pub const MACHINE_RETRIES: u32 = 5;
+
+/// The delay before the first retry after a machine fault; each next one
+/// doubles it.
+pub const MACHINE_RETRY_BASE: Millis = 30_000;
+
+/// The delay before retry `n` (1-based) after a machine fault:
+/// `MACHINE_RETRY_BASE * 2^(n-1)`.
+pub fn machine_retry_delay(n: u32) -> Millis {
+    MACHINE_RETRY_BASE.saturating_mul(1 << (n.clamp(1, 16) - 1))
+}
+
+/// The policy `api` a `[decide]` script declares (`policy(api = N)`),
+/// read from its text, for callers who may not see the script (story
+/// 4.4 review F8). Every stored script passed the host's load at save,
+/// which requires that call.
+pub fn declared_api(script: &str) -> Option<i64> {
+    script.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix("policy(")?;
+        let rest = rest.trim_start().strip_prefix("api")?;
+        let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    })
+}
+
+/// A normalised (or effective) set as a caller who is not an
+/// installation admin sees it: a `[decide]` table is only its digest and
+/// policy api, never the script text (story 4.4 review F8, owner
+/// decision; OQ-45: scripts are the operator's).
+pub fn without_script(normalised: &Value) -> Value {
+    let mut v = normalised.clone();
+    if let Some(d) = v.get_mut("decide").and_then(Value::as_object_mut) {
+        let api = d.get("api").and_then(Value::as_i64).or_else(|| {
+            d.get("script")
+                .and_then(Value::as_str)
+                .and_then(declared_api)
+        });
+        let digest = d.get("digest").cloned().unwrap_or(Value::Null);
+        d.clear();
+        d.insert("digest".into(), digest);
+        d.insert("api".into(), json!(api));
+    }
+    v
+}
+
+/// Applies a script's answer to the declarative outcome: only `Allow` is
+/// refined, and only to itself, `NeedsReview` or `Deny`; a fault is
+/// `Failed`. Every other outcome stands as it is (AD-10; arch-epic E03:
+/// the script "may only move Allow to NeedsReview or Deny").
+pub fn refine(declarative: Outcome, answer: Result<ScriptAnswer, ScriptFault>) -> Outcome {
+    let Outcome::Allow { flags } = declarative else {
+        return declarative;
+    };
+    match answer {
+        Ok(ScriptAnswer::Allow) => Outcome::Allow { flags },
+        Ok(ScriptAnswer::NeedsReview) => Outcome::NeedsReview {
+            rule: DECIDE_RULE.to_owned(),
+            findings: Vec::new(),
+            flags,
+        },
+        Ok(ScriptAnswer::Deny) => Outcome::Deny {
+            rule: DECIDE_RULE.to_owned(),
+            adapters: Vec::new(),
+            findings: Vec::new(),
+        },
+        Err(f) => Outcome::Failed {
+            code: f.code,
+            problem: f.message,
+            transient: f.transient,
+        },
+    }
+}
+
+/// The `ctx` of `decide(ctx)` (policy API v1): the artifact's verdicts
+/// (each required adapter's latest completed one, by adapter: the ones
+/// this repository's policy counts, AD-64), its facts and the exemptions
+/// that apply to it, and nothing else: no principal, package list, time
+/// or storage. A verdict of an adapter this repository does not require
+/// (advisory, or required by another repository's policy) is left out:
+/// whether it exists depends on other repositories' configuration.
+pub fn decide_ctx(
+    required: &[String],
+    verdicts: &[Verdict],
+    facts: &Value,
+    exemptions: &[Value],
+) -> Value {
+    let mut latest: BTreeMap<&str, &Verdict> = BTreeMap::new();
+    for v in verdicts
+        .iter()
+        .filter(|v| v.status == "completed" && required.contains(&v.adapter))
+    {
+        match latest.get(v.adapter.as_str()) {
+            Some(o) if (o.created_at, o.id) >= (v.created_at, v.id) => {}
+            _ => {
+                latest.insert(&v.adapter, v);
+            }
+        }
+    }
+    let verdicts: Vec<Value> = latest
+        .values()
+        .map(|v| {
+            let findings: Vec<Value> = v.envelope["findings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let text = |k: &str| f[k].as_str().unwrap_or_default().to_owned();
+                    json!({
+                        "id": text("id"),
+                        "aliases": f["aliases"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>(),
+                        "kind": text("kind"),
+                        "severity": text("severity").to_ascii_lowercase(),
+                    })
+                })
+                .collect();
+            json!({ "adapter": v.adapter, "verdict": v.verdict, "findings": findings })
+        })
+        .collect();
+    json!({
+        "api": 1,
+        "verdicts": verdicts,
+        "facts": if facts.is_object() { facts.clone() } else { json!({}) },
+        "exemptions": exemptions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,7 +1241,14 @@ mod tests {
                 "vulnerabilities.deny_at",
             ),
             ("api = 1\nmin_age = \"3w\"", "min_age"),
-            ("api = 1\n[decide]\nscript = \"x\"", "decide"),
+            ("api = 1\n[decide]\napi = 1", "decide.script"),
+            ("api = 1\n[decide]\nscript = \"  \"", "decide.script"),
+            ("api = 1\n[decide]\nscript = \"x\"\nnope = 1", "decide.nope"),
+            (
+                "api = 1\n[decide]\nscript = \"x\"\napi = \"1\"",
+                "decide.api",
+            ),
+            ("api = 1\ndecide = 1", "decide"),
             (
                 "api = 1\n[malicious]\naction = \"flag\"",
                 "malicious.action",
@@ -1276,5 +1641,240 @@ mod tests {
             deny.decide(&input(&req, &clean, "evil-pkg"), false),
             Outcome::Allow { .. }
         ));
+    }
+
+    const ALLOW: &str = "policy(api = 1)\ndef decide(ctx):\n    return allow\n";
+    const DENY: &str = "policy(api = 1)\ndef decide(ctx):\n    return deny\n";
+
+    fn with_script(extra: &str, script: &str) -> Stated {
+        Stated::parse(&format!(
+            "api = 1\n{extra}\n[decide]\nscript = '''{script}'''\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_decide_script_is_part_of_the_revision() {
+        let plain = PolicySet::org(Some(&Stated::parse("api = 1").unwrap()));
+        // A set without a script keeps the revision it had before E04.
+        assert_eq!(plain.revision(), PolicySet::builtin().revision());
+        assert!(plain.normalised().get("decide").is_none());
+        let a = PolicySet::org(Some(&with_script("", ALLOW)));
+        let b = PolicySet::org(Some(&with_script("", DENY)));
+        assert_ne!(a.revision(), plain.revision());
+        assert_ne!(a.revision(), b.revision());
+        let d = a.decide_script().unwrap();
+        assert_eq!(d.digest, script_digest(ALLOW));
+        assert_eq!(&*d.script, ALLOW);
+        assert_eq!(
+            a.normalised()["decide"]["digest"],
+            json!(script_digest(ALLOW))
+        );
+        assert_eq!(a.normalised()["decide"]["script"], json!(ALLOW));
+        // The same script gives the same revision.
+        assert_eq!(
+            a.revision(),
+            PolicySet::org(Some(&with_script("", ALLOW))).revision()
+        );
+    }
+
+    #[test]
+    fn a_repository_script_only_narrows() {
+        let none = PolicySet::org(Some(&Stated::parse("api = 1").unwrap()));
+        let org = PolicySet::org(Some(&with_script("", ALLOW)));
+        // The organisation has none: the repository's applies.
+        assert!(none.widenings(&with_script("", DENY)).is_empty());
+        let (eff, over) = none.overlay(Some(&with_script("", DENY)));
+        assert_eq!(eff.decide_script().unwrap().digest, script_digest(DENY));
+        assert!(over.is_empty());
+        // The same script as the organisation's narrows; another widens.
+        assert!(
+            org.widenings(&with_script("min_age = \"1h\"", ALLOW))
+                .is_empty()
+        );
+        let w = org.widenings(&with_script("", DENY));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].field, "decide");
+        assert_eq!(w[0].org_value, json!(script_digest(ALLOW)));
+        // An organisation change wins over a stale repository script.
+        let (eff, over) = org.overlay(Some(&with_script("", DENY)));
+        assert_eq!(eff.decide_script().unwrap().digest, script_digest(ALLOW));
+        assert_eq!(over, vec!["decide".to_owned()]);
+        // A repository set without a script inherits the organisation's.
+        let (eff, _) = org.overlay(Some(&Stated::parse("api = 1").unwrap()));
+        assert_eq!(eff.decide_script().unwrap().digest, script_digest(ALLOW));
+        // The same script, its table stating `api` or not, is the same
+        // script: no widening, not overridden (review B21).
+        let with_api = Stated::parse(&format!(
+            "api = 1\n[decide]\napi = 1\nscript = '''{ALLOW}'''\n"
+        ))
+        .unwrap();
+        assert!(org.widenings(&with_api).is_empty());
+        let (_, over) = org.overlay(Some(&with_api));
+        assert!(over.is_empty(), "{over:?}");
+        let org_api = PolicySet::org(Some(&with_api));
+        assert!(org_api.widenings(&with_script("", ALLOW)).is_empty());
+    }
+
+    /// Review F6: machine-fault retries back off 30 s, 1, 2, 4, 8 min.
+    #[test]
+    fn machine_retries_back_off_by_doubling() {
+        let d: Vec<Millis> = (1..=MACHINE_RETRIES).map(machine_retry_delay).collect();
+        assert_eq!(d, vec![30_000, 60_000, 120_000, 240_000, 480_000]);
+    }
+
+    /// Review F8 (owner decision): callers who are not installation
+    /// admins see a script's digest and api, never its text.
+    #[test]
+    fn without_the_script_only_digest_and_api_remain() {
+        let script = "policy(api = 1)\n\ndef decide(ctx):\n    return allow\n";
+        let text = format!("api = 1\nmin_age = \"1h\"\n[decide]\nscript = '''\n{script}'''\n");
+        let set = PolicySet::org(Some(&Stated::parse(&text).unwrap()));
+        let v = without_script(set.normalised());
+        assert_eq!(
+            v["decide"],
+            json!({ "digest": script_digest(script), "api": 1 })
+        );
+        assert_eq!(v["min_age"], set.normalised()["min_age"]);
+        assert!(!v.to_string().contains("return allow"));
+        assert_eq!(declared_api("  policy( api=2 )\n"), Some(2));
+        assert_eq!(declared_api("def decide(ctx):\n"), None);
+        let plain = PolicySet::org(None);
+        assert_eq!(without_script(plain.normalised()), *plain.normalised());
+    }
+
+    #[test]
+    fn only_a_deterministic_limit_breach_may_reject() {
+        // ADR-003 ruling 9: the operator's fault (a script error, a bad
+        // result, a script that no longer loads) and the machine's never
+        // leave a `rejected` decision; a ticks, heap or result breach may.
+        assert!(fault_rejects("ext.limit_exceeded", false));
+        assert!(!fault_rejects("ext.limit_exceeded", true));
+        for code in ["ext.script_error", "ext.bad_result", "request.busy"] {
+            assert!(!fault_rejects(code, false), "{code}");
+            assert!(!fault_rejects(code, true), "{code}");
+        }
+    }
+
+    fn outcomes() -> Vec<Outcome> {
+        let f = FindingRef {
+            adapter: "osv".into(),
+            id: "X".into(),
+            aliases: vec![],
+            kind: "vuln".into(),
+            severity: "low".into(),
+        };
+        vec![
+            Outcome::Pending,
+            Outcome::Wait { until: 5 },
+            Outcome::Quarantine {
+                adapters: vec!["osv".into()],
+                findings: vec![f.clone()],
+            },
+            Outcome::Deny {
+                rule: "deny.packages".into(),
+                adapters: vec![],
+                findings: vec![],
+            },
+            Outcome::NeedsReview {
+                rule: "review.packages".into(),
+                findings: vec![],
+                flags: vec![],
+            },
+            Outcome::Allow { flags: vec![f] },
+        ]
+    }
+
+    fn answers() -> Vec<Result<ScriptAnswer, ScriptFault>> {
+        let fault = |transient| ScriptFault {
+            code: "ext.script_error".into(),
+            message: "decide: boom".into(),
+            transient,
+        };
+        vec![
+            Ok(ScriptAnswer::Allow),
+            Ok(ScriptAnswer::NeedsReview),
+            Ok(ScriptAnswer::Deny),
+            Err(fault(false)),
+            Err(fault(true)),
+        ]
+    }
+
+    /// Every pair of declarative outcome and script answer: only `Allow`
+    /// moves, and only to itself, `NeedsReview`, `Deny` or `Failed`; the
+    /// flags survive a tightening to review (AD-10, never looser).
+    #[test]
+    fn a_script_only_tightens_an_allow() {
+        for o in outcomes() {
+            for a in answers() {
+                let out = refine(o.clone(), a.clone());
+                match (&o, &a) {
+                    (Outcome::Allow { flags }, Ok(ScriptAnswer::Allow)) => {
+                        assert_eq!(
+                            out,
+                            Outcome::Allow {
+                                flags: flags.clone()
+                            }
+                        );
+                    }
+                    (Outcome::Allow { flags }, Ok(ScriptAnswer::NeedsReview)) => {
+                        assert_eq!(
+                            out,
+                            Outcome::NeedsReview {
+                                rule: DECIDE_RULE.into(),
+                                findings: vec![],
+                                flags: flags.clone()
+                            }
+                        );
+                    }
+                    (Outcome::Allow { .. }, Ok(ScriptAnswer::Deny)) => {
+                        assert!(matches!(&out, Outcome::Deny { rule, .. } if rule == DECIDE_RULE));
+                    }
+                    (Outcome::Allow { .. }, Err(f)) => {
+                        assert_eq!(
+                            out,
+                            Outcome::Failed {
+                                code: f.code.clone(),
+                                problem: f.message.clone(),
+                                transient: f.transient
+                            }
+                        );
+                    }
+                    _ => assert_eq!(out, o, "{a:?} moved a non-allow outcome"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_context_holds_verdicts_facts_and_exemptions_only() {
+        let old = verdict("osv", "findings", json!([vuln("1", "high")]), 1);
+        let newer = verdict("osv", "clean", json!([]), 2);
+        let mut failed = verdict("stub", "clean", json!([]), 3);
+        failed.status = "failed".into();
+        let stub = verdict("stub", "findings", json!([vuln("2", "LOW")]), 1);
+        // `other` is not required here (advisory, or another
+        // repository's): its verdict is not this policy's to see.
+        let other = verdict("other", "findings", json!([vuln("3", "high")]), 4);
+        let ctx = decide_ctx(
+            &["osv".to_owned(), "stub".to_owned()],
+            &[old, stub, newer, failed, other],
+            &json!({ "purl": "pkg:generic/a@1", "licence": "MIT" }),
+            &[],
+        );
+        let keys: Vec<&String> = ctx.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["api", "exemptions", "facts", "verdicts"]);
+        assert_eq!(
+            ctx["verdicts"],
+            json!([
+                { "adapter": "osv", "verdict": "clean", "findings": [] },
+                { "adapter": "stub", "verdict": "findings", "findings": [
+                    { "id": "2", "aliases": ["CVE-2"], "kind": "vuln", "severity": "low" }
+                ] },
+            ])
+        );
+        assert_eq!(ctx["facts"]["licence"], "MIT");
+        assert_eq!(ctx["exemptions"], json!([]));
+        assert_eq!(decide_ctx(&[], &[], &Value::Null, &[])["facts"], json!({}));
     }
 }

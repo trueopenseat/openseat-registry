@@ -14,6 +14,7 @@ mod archive;
 mod host;
 pub mod kit;
 pub mod manifest;
+pub mod policy;
 mod text;
 mod versions;
 
