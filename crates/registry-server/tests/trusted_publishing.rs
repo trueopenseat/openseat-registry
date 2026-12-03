@@ -599,6 +599,17 @@ async fn a_ci_job_exchanges_its_id_token_and_publishes() {
         )
         .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        // A write it cannot route learns nothing of the repository's type.
+        let r = call(
+            &reg,
+            reqwest::Method::PUT,
+            "/acme/internal/nonsense",
+            Some(&t),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(r.header("x-openseat-error"), Some("auth.unauthorized"));
         // After 15 minutes it is the identical 401.
         clock.set(reg.state().clock.now() + 15 * 60_000 + 1_000);
         let r = upload_with(&reg, &t, "acmeutils", "1.1").await;

@@ -21,9 +21,14 @@ permissions:
 
 jobs:
   # ci.yml on the tagged commit: rules, the SQLite and Postgres suites, HA,
-  # the rolling upgrade and the packaging install tests.
+  # the rolling upgrade, the packaging install tests and the GitHub
+  # trusted-publishing exchange, whose job needs this run's id-token
+  # (story 2.3 crit 7): a called workflow gets no more than this grants.
   ci:
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      id-token: write
 
   artefacts:
     needs: [ci]

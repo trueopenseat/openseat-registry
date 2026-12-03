@@ -96,6 +96,18 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         Ok(t) => t.clone(),
         Err(e) => return envelope_response(&e, None),
     };
+    // A caller let in to write only (see `resolve`) learns nothing of the
+    // repository's type: every answer but an upload's is the identical
+    // 401 for it.
+    let readable = c.read_gate(&Target::Repo {
+        org,
+        repo,
+        public: r.visibility == Visibility::Public,
+    });
+    let refuse = |e: &Error| match &readable {
+        Ok(()) => shaped(t.as_ref(), e, None),
+        Err(denied) => envelope_response(denied, None),
+    };
     let method = match *req.method() {
         HttpMethod::GET | HttpMethod::HEAD => Method::Get,
         HttpMethod::PUT => Method::Put,
@@ -105,7 +117,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 RegistryCode::RequestMethodNotAllowed,
                 "the route does not take this method",
             );
-            return shaped(t.as_ref(), &e, None);
+            return refuse(&e);
         }
     };
     let matched = match match_route(t.routes(), method, &rest) {
@@ -115,22 +127,18 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 RegistryCode::RequestMethodNotAllowed,
                 "the route does not take this method",
             );
-            return shaped(t.as_ref(), &e, None);
+            return refuse(&e);
         }
-        Err(false) => return shaped(t.as_ref(), &no_route(), None),
+        Err(false) => return refuse(&no_route()),
     };
     if !matches!(matched.kind, RouteKind::Upload)
-        && let Err(e) = c.read_gate(&Target::Repo {
-            org,
-            repo,
-            public: r.visibility == Visibility::Public,
-        })
+        && let Err(e) = &readable
     {
-        return envelope_response(&e, None);
+        return envelope_response(e, None);
     }
     if date.is_some() && matches!(matched.kind, RouteKind::Upload) {
         // Dated paths are read-only: upload routes are not matched.
-        return shaped(t.as_ref(), &no_route(), None);
+        return refuse(&no_route());
     }
     let view = match &date {
         None => View::Live,
