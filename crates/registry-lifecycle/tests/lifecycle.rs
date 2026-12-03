@@ -1359,14 +1359,26 @@ async fn only_the_adapter_that_found_malware_withdraws_it() {
 }
 
 /// Review F2 and F5: a decision still `scanning` is rescanned when the
-/// epoch changes, and a run whose fan-out job went dead is re-armed.
+/// epoch changes (its waiting scan, keyed at the epoch announced before,
+/// may still be answered from that older data), and a run whose fan-out
+/// job went dead is re-armed.
 #[tokio::test]
 async fn rescans_cover_scanning_files_and_a_dead_fanout_is_rearmed() {
     use registry_store::{LeaseQuery, TrustRepo};
     let (_dir, lc, blobs, repo) = setup().await;
     let p = Principal::bootstrap_admin();
+    let (_, first_run) = lc.announce(&p, "stub", "1", "e1").await.unwrap();
+    lc.fanout(first_run.unwrap()).await.unwrap();
     let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"waiting").await;
     lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    assert!(
+        lc.store()
+            .job_by_key("scan", &format!("scan:{}:stub:1:e1", a.digest))
+            .await
+            .unwrap()
+            .is_some(),
+        "the waiting scan is keyed at e1"
+    );
     let (_, run) = lc.announce(&p, "stub", "1", "e2").await.unwrap();
     let run = run.unwrap();
     let fanout = registry_store::kinds::rescan_fanout_job("stub", "1", "e2", run);
@@ -1377,7 +1389,7 @@ async fn rescans_cover_scanning_files_and_a_dead_fanout_is_rearmed() {
             &LeaseQuery {
                 kinds: vec!["rescan.fanout".into()],
                 capabilities: vec![],
-                max: 1,
+                max: 10,
                 holder: "t".into(),
                 ttl: 60_000,
                 pools: None,
@@ -1386,7 +1398,9 @@ async fn rescans_cover_scanning_files_and_a_dead_fanout_is_rearmed() {
         )
         .await
         .unwrap()
-        .remove(0);
+        .into_iter()
+        .find(|j| j.idempotency_key == fanout.idempotency_key)
+        .expect("e2's fan-out job");
     lc.store()
         .kill_job(j.id, j.fencing, "boom", registry_types::time::now_ms())
         .await
@@ -1671,4 +1685,91 @@ async fn a_verdict_ahead_of_the_announcement_counts_once_announced() {
     // The rescan answers the same: the evaluation now counts it.
     lc.record_verdict(None, hit).await.unwrap();
     assert_eq!(state_of(&lc, &d).await.state, DecisionState::Quarantined);
+}
+
+/// A file uploaded before its adapter ever announced (it was still
+/// loading its data) has its scan keyed at epoch "0". When the adapter
+/// then announces, that scan, still to run, is answered only at the
+/// announced epoch: neither the announcement's rescan run nor another
+/// evaluation of the waiting decision enqueues a second scan of it (the
+/// race the adapter kit and trust crit 4 met on a slow CI runner). Once
+/// that scan answered, the next epoch's run rescans as before.
+#[tokio::test]
+async fn a_scan_enqueued_before_the_first_announcement_is_not_doubled() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"early").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let scans = || async {
+        lc.store()
+            .list_jobs(None, Some("scan"), None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.subject_digest == Some(a.digest))
+            .map(|j| j.idempotency_key)
+            .collect::<Vec<_>>()
+    };
+    let first = scans().await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(
+        first[0].ends_with(":0"),
+        "keyed before any epoch: {first:?}"
+    );
+
+    let (_, run) = lc.announce(&p, "stub", "1", "e1").await.unwrap();
+    lc.fanout(run.unwrap()).await.unwrap();
+    lc.reevaluate_artifact(a.id).await.unwrap();
+    assert_eq!(scans().await, first, "one scan, not a rescan as well");
+
+    // Answered at the announced epoch: it publishes, and the run is covered.
+    let now = registry_types::time::now_ms();
+    let j = lc
+        .store()
+        .lease_jobs(
+            &registry_store::LeaseQuery {
+                kinds: vec!["scan".into()],
+                capabilities: vec!["adapter:stub".into()],
+                max: 1,
+                holder: "t".into(),
+                ttl: 60_000,
+                pools: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(j.idempotency_key, first[0]);
+    let out = lc
+        .record_verdict(
+            Some(j.id),
+            at_epoch(a.digest, "stub", "e1", "clean", serde_json::json!([])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out[0].state, DecisionState::Published);
+    lc.store()
+        .complete_job(
+            j.id,
+            j.fencing,
+            &j.idempotency_key,
+            None,
+            Outbox::new(),
+            now,
+        )
+        .await
+        .unwrap();
+
+    // The next epoch rescans it.
+    let (_, run) = lc.announce(&p, "stub", "1", "e2").await.unwrap();
+    lc.fanout(run.unwrap()).await.unwrap();
+    assert!(
+        lc.store()
+            .job_by_key("scan", &format!("scan:{}:stub:1:e2", a.digest))
+            .await
+            .unwrap()
+            .is_some(),
+        "a later epoch rescans as before"
+    );
 }
