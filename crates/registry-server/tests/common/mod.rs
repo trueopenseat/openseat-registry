@@ -384,6 +384,19 @@ impl Reg {
         panic!("{path} never held: {}", self.get(path).await.json());
     }
 
+    /// Waits (up to 30 s) until `check` holds for the JSON an admin reads
+    /// at `path`.
+    pub async fn wait_json_admin(&self, path: &str, check: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..1200 {
+            let r = self.admin_get(path).await;
+            if r.status == StatusCode::OK && check(&r.json()) {
+                return r.json();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{path} never held: {}", self.admin_get(path).await.json());
+    }
+
     /// Uploads and waits until published; returns the decision id and
     /// digest.
     pub async fn publish(&self, repo: &str, name: &str, version: &str) -> (String, String) {

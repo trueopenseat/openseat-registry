@@ -42,6 +42,17 @@ pub mod names {
     pub const DOWNLOAD_LOG_COMMIT_DURATION: &str = "registry.download_log.commit.duration";
     /// Rows written per download-log transaction.
     pub const DOWNLOAD_LOG_BATCH_SIZE: &str = "registry.download_log.batch_size";
+    /// E03 (AD-72): a scan's execution, from its lease to its result, by
+    /// adapter and egress class.
+    pub const SCAN_EXEC_DURATION: &str = "registry.scan.exec.duration";
+    /// E03 (AD-68, R13): policy quarantines a newer verdict released.
+    pub const QUARANTINE_RELEASED_CLEAN: &str = "registry.quarantine.released_clean";
+    /// E03 (AD-68, R13): released clean over policy quarantines in the
+    /// last 30 days (the false-quarantine rate, target below 0.05).
+    pub const QUARANTINE_FALSE_RATE: &str = "registry.quarantine.false_rate";
+    /// E03 (AD-69, OKR-4): downloads served without a backing decision,
+    /// by reason (`fail_open` or `unbacked`).
+    pub const GATE_UNBACKED_DOWNLOADS: &str = "registry.gate.unbacked_downloads";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -57,6 +68,10 @@ pub mod names {
         SCAN_DB_READY,
         DOWNLOAD_LOG_COMMIT_DURATION,
         DOWNLOAD_LOG_BATCH_SIZE,
+        SCAN_EXEC_DURATION,
+        QUARANTINE_RELEASED_CLEAN,
+        QUARANTINE_FALSE_RATE,
+        GATE_UNBACKED_DOWNLOADS,
     ];
 }
 
@@ -109,6 +124,10 @@ pub struct Metrics {
     pub scan_db_ready: Gauge<i64>,
     pub download_log_commit_duration: Histogram<f64>,
     pub download_log_batch_size: Histogram<f64>,
+    pub scan_exec_duration: Histogram<f64>,
+    pub quarantine_released_clean: Counter<u64>,
+    pub quarantine_false_rate: Gauge<f64>,
+    pub gate_unbacked_downloads: Counter<u64>,
 }
 
 impl Metrics {
@@ -187,6 +206,28 @@ impl Metrics {
                 .f64_histogram(names::DOWNLOAD_LOG_BATCH_SIZE)
                 .with_description("Download-log rows per committed transaction.")
                 .with_boundaries(BATCH_ROWS.to_vec())
+                .build(),
+            scan_exec_duration: seconds(
+                names::SCAN_EXEC_DURATION,
+                "Time from a scan's lease to its verdict recorded (execution only).",
+            ),
+            quarantine_released_clean: meter
+                .u64_counter(names::QUARANTINE_RELEASED_CLEAN)
+                .with_description(
+                    "Policy quarantines released because a newer verdict withdrew the finding.",
+                )
+                .build(),
+            quarantine_false_rate: meter
+                .f64_gauge(names::QUARANTINE_FALSE_RATE)
+                .with_description(
+                    "Policy quarantines released clean over policy quarantines, last 30 days.",
+                )
+                .build(),
+            gate_unbacked_downloads: meter
+                .u64_counter(names::GATE_UNBACKED_DOWNLOADS)
+                .with_description(
+                    "Downloads served without a backing decision, by reason (fail_open, unbacked).",
+                )
                 .build(),
         }
     }
@@ -301,6 +342,33 @@ impl Metrics {
     /// One download-log transaction of `rows` rows.
     pub fn download_batch(&self, rows: usize) {
         self.download_log_batch_size.record(rows as f64, &[]);
+    }
+
+    /// One scan's execution (lease to result).
+    pub fn scan_executed(&self, duration: Duration, adapter: &str, egress: &str) {
+        self.scan_exec_duration.record(
+            duration.as_secs_f64(),
+            &[
+                KeyValue::new(attr::ADAPTER, adapter.to_owned()),
+                KeyValue::new(attr::EGRESS, egress.to_owned()),
+            ],
+        );
+    }
+
+    /// `n` policy quarantines released clean.
+    pub fn released_clean(&self, n: u64) {
+        self.quarantine_released_clean.add(n, &[]);
+    }
+
+    /// The false-quarantine rate now.
+    pub fn false_quarantine_rate(&self, rate: f64) {
+        self.quarantine_false_rate.record(rate, &[]);
+    }
+
+    /// One download served without a backing decision.
+    pub fn unbacked_download(&self, reason: &str) {
+        self.gate_unbacked_downloads
+            .add(1, &[KeyValue::new(attr::REASON, reason.to_owned())]);
     }
 
     pub fn queue_depth(&self, kind: &str, depth: i64) {

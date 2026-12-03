@@ -67,6 +67,18 @@ pub const DECISION_APPROVAL_RECORDED: &str = "decision.approval_recorded";
 /// E03 (AD-63): an organisation or repository policy set was saved or
 /// removed.
 pub const POLICY_UPDATED: &str = "policy.updated";
+/// E03 (AD-67): a repository admin exempted a digest's finding.
+pub const EXEMPTION_GRANTED: &str = "exemption.granted";
+/// E03 (AD-67): an exemption was revoked before its expiry.
+pub const EXEMPTION_REVOKED: &str = "exemption.revoked";
+/// E03 (AD-67): an exemption reached its expiry.
+pub const EXEMPTION_EXPIRED: &str = "exemption.expired";
+/// E03 (AD-62): an adapter announced a new version or data epoch.
+pub const SCANNER_EPOCH_CHANGED: &str = "scanner.epoch_changed";
+/// E03 (AD-62): a rescan run began fanning out.
+pub const RESCAN_STARTED: &str = "rescan.started";
+/// E03 (AD-62): a rescan run enqueued its last page, or was superseded.
+pub const RESCAN_FINISHED: &str = "rescan.finished";
 /// E04 (story 4.4, AD-65 `Failed`): a policy's `decide()` script could not
 /// judge a current decision that stays where it is: a `scanning` one
 /// retried after a machine fault (`retry`, `retry_at`), or a published
@@ -96,6 +108,10 @@ pub mod subject {
     pub const SCANNER: &str = "scanner";
     /// E03: an organisation or repository policy set (id = its row id).
     pub const POLICY_SET: &str = "policy_set";
+    /// E03: an exemption (id = its row id).
+    pub const EXEMPTION: &str = "exemption";
+    /// E03: a rescan run (id = its row id).
+    pub const RESCAN_RUN: &str = "rescan_run";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).
@@ -112,6 +128,8 @@ pub mod kind {
     pub const POLICY_REEVALUATE: &str = "policy.reevaluate";
     /// E07 (R4): re-reads a proxy's observed packages on its sync cadence.
     pub const PROXY_SYNC: &str = "proxy.sync";
+    /// E03 (AD-62): one page of a rescan run's scans, at rescan priority.
+    pub const RESCAN_FANOUT: &str = "rescan.fanout";
 }
 
 /// Job priority bands: lower runs first (AD-32).

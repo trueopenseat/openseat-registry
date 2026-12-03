@@ -362,7 +362,9 @@ async fn resource_ids(
     let (org, repo) = match r {
         Resource::Org(o) => (o, None),
         Resource::Repo(o, r) | Resource::Package(o, r, _) => (o, Some(r)),
-        Resource::Installation | Resource::Pool(_) => return Ok((None, None)),
+        Resource::Installation | Resource::Pool(_) | Resource::Scanner(_) => {
+            return Ok((None, None));
+        }
     };
     let Some(o) = state.store.org_by_name(org).await? else {
         return Ok((None, None));

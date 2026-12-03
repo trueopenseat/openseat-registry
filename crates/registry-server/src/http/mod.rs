@@ -9,11 +9,13 @@ mod audit;
 mod blobs;
 mod eco;
 mod federation;
+mod gate;
 mod identity;
 mod jobs;
 mod multipart;
 mod oauth;
 mod policy;
+mod trust;
 
 use crate::app::AppState;
 use axum::Router;

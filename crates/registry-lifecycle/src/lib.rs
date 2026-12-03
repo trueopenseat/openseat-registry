@@ -13,11 +13,13 @@ pub mod snapshot;
 
 use policy::{DecideRunner, FindingRef, Outcome, PolicyInput, PolicySet, Stated};
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
-use registry_store::kinds::{reevaluate_decision_job, render_job, scan_job};
+use registry_store::kinds::{
+    reevaluate_decision_job, render_job, rescan_fanout_job, scan_job, scan_key,
+};
 use registry_store::{
-    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Flag, MemberFile, MembershipOp,
-    NewEvent, Outbox, PublishHold, Repository, StageOutcome, StageWrite, Store, StoreError,
-    TransitionWrite, Verdict,
+    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, MemberFile,
+    MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState, StageOutcome,
+    StageWrite, Store, StoreError, TransitionWrite, TrustWrite, Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -70,6 +72,8 @@ pub struct ScannerReg {
     pub egress_hosts: Vec<String>,
     /// The job pool its scans are leased from (E02 AD-56).
     pub pool: String,
+    /// Fans out rescans when its announced epoch changes (AD-62).
+    pub rescan: bool,
 }
 
 impl Default for ScannerReg {
@@ -83,6 +87,7 @@ impl Default for ScannerReg {
             egress: Egress::Metadata,
             egress_hosts: Vec::new(),
             pool: registry_store::kinds::SCAN_POOL.to_owned(),
+            rescan: true,
         }
     }
 }
@@ -187,6 +192,8 @@ pub struct NewVerdict {
 pub struct Download {
     pub file: MemberFile,
     pub body: BlobBody,
+    /// The served decision's `publish_basis` (AD-69): what backs it.
+    pub basis: Option<String>,
 }
 
 /// The lifecycle service.
@@ -199,9 +206,48 @@ pub struct Lifecycle<S> {
     on_enqueue: Arc<dyn Fn() + Send + Sync>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     names: NameNormaliser,
+    on_released_clean: Arc<dyn Fn(u64) + Send + Sync>,
+    rescan: RescanCfg,
     /// Runs `[decide]` scripts (E04 story 4.4); none by default.
     scripts: Arc<dyn DecideRunner>,
 }
+
+/// The rescan throttle (config-schema.json `[rescan]`, AD-62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RescanCfg {
+    /// Rescan jobs started per minute, installation-wide.
+    pub max_rate: i64,
+    /// Digests per `rescan.fanout` page.
+    pub page_size: i64,
+}
+
+impl Default for RescanCfg {
+    fn default() -> Self {
+        Self {
+            max_rate: 600,
+            page_size: 1000,
+        }
+    }
+}
+
+/// Exemption changes and their events, committed with the re-evaluation
+/// they cause (AD-67).
+#[derive(Clone, Debug, Default)]
+struct Pre {
+    ob: Outbox,
+    /// Exemptions granted in this transaction.
+    add: Vec<Exemption>,
+    /// Exemptions ended in this transaction.
+    drop: Vec<RowId>,
+    /// The repository whose decision of the digest is written even when
+    /// it stays: an ended exemption bumps its revision, so an evaluation
+    /// that read the exemption as active loses its compare-and-set and
+    /// never publishes on it (story 3.3 review F6).
+    touch: Option<RepoId>,
+}
+
+/// Each adapter's announced `(version, db_epoch)`, by name (AD-62).
+pub type Epochs = HashMap<String, (String, String)>;
 
 /// A repository type's package-name normalisation, `(repo_type, text)`:
 /// `None` when the text is not a name of that type.
@@ -223,6 +269,10 @@ pub mod cause {
     pub const EGRESS_NOT_PERMITTED: &str = "egress_not_permitted";
     /// A required adapter answered `unsupported` (AD-61).
     pub const UNSUPPORTED: &str = "unsupported";
+    /// A required adapter answered, attempt after attempt, from data at an
+    /// epoch that was neither its job's nor the one it announced (story
+    /// 3.3 review F4).
+    pub const STALE_EPOCH: &str = "stale_epoch";
 }
 
 /// Whether `adapter` has a completed verdict among `verdicts` (the
@@ -231,6 +281,21 @@ fn answered(verdicts: &[Verdict], adapter: &str) -> bool {
     verdicts
         .iter()
         .any(|v| v.adapter == adapter && v.status == "completed")
+}
+
+/// Whether `adapter` has a completed verdict at its announced (version,
+/// epoch) among `verdicts`, or any completed one when it announced none
+/// (story 3.3 review F4).
+fn answered_now(verdicts: &[Verdict], adapter: &str, at: &Epochs) -> bool {
+    match at.get(adapter) {
+        None => answered(verdicts, adapter),
+        Some((version, epoch)) => verdicts.iter().any(|v| {
+            v.adapter == adapter
+                && v.status == "completed"
+                && v.adapter_version == *version
+                && v.db_epoch == *epoch
+        }),
+    }
 }
 
 fn unavailable_detail(adapter: Option<&str>, cause: &str) -> Value {
@@ -242,6 +307,17 @@ const UNSCANNED: &str = "published unscanned: the repository allows unscanned fi
 
 /// How often a lost compare-and-set is retried before giving up.
 const RETRIES: usize = 5;
+
+/// The epoch a scan is keyed at before its adapter announced one (AD-62).
+const UNANNOUNCED_EPOCH: &str = "0";
+
+/// Whether `job` ran to its end (`done` or `dead`).
+fn finished(job: &registry_store::Job) -> bool {
+    matches!(
+        job.state,
+        registry_types::JobState::Done | registry_types::JobState::Dead
+    )
+}
 
 fn conflict_or(e: StoreError) -> Error {
     Error::from(e)
@@ -263,8 +339,41 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             on_enqueue: Arc::new(|| {}),
             on_change: Arc::new(|| {}),
             names: Arc::new(|_, n| Some(n.to_ascii_lowercase())),
+            on_released_clean: Arc::new(|_| {}),
+            rescan: RescanCfg::default(),
             scripts: Arc::new(policy::NoScripts),
         }
+    }
+
+    /// Called with how many policy quarantines a newer verdict released
+    /// in one commit (`registry.quarantine.released_clean`, AD-68).
+    #[must_use]
+    pub fn on_released_clean(mut self, f: Arc<dyn Fn(u64) + Send + Sync>) -> Self {
+        self.on_released_clean = f;
+        self
+    }
+
+    /// The rescan throttle (AD-62).
+    #[must_use]
+    pub fn rescan_cfg(mut self, cfg: RescanCfg) -> Self {
+        self.rescan = cfg;
+        self
+    }
+
+    /// The exemptions of `repo` and `digest` active at `now`.
+    async fn active_exemptions(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+        now: Millis,
+    ) -> Result<Vec<Exemption>> {
+        Ok(self
+            .store
+            .exemptions(Some(repo), Some(digest), Some("active"))
+            .await?
+            .into_iter()
+            .filter(|e| e.active_at(now))
+            .collect())
     }
 
     /// Where `[decide]` scripts run (E04 story 4.4): the Starlark policy
@@ -299,8 +408,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         if !matches!(out, Outcome::Allow { .. }) {
             return out;
         }
-        // Exemptions arrive with story 3.3; until then none applies.
-        let ctx = policy::decide_ctx(input.required, input.verdicts, &artifact.facts, &[]);
+        let ctx = policy::decide_ctx(
+            input.required,
+            input.verdicts,
+            &artifact.facts,
+            input.exemptions,
+        );
         let answer = self.scripts.decide(&script, ctx).await;
         if let Err(f) = &answer {
             tracing::warn!(
@@ -351,12 +464,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         prio: i64,
     ) -> Result<()> {
         let mut ob = Outbox::new();
+        let at = self.epochs().await?;
         // Raising a job's priority enqueues it if it is missing, so a
         // content adapter's scan is lifted only for a repository that may
         // send it the file (AD-60).
         for s in self.covering(&artifact.media_type) {
             if eligible(s, repo) {
-                ob.job(self.scan_for(artifact, s, prio));
+                ob.job(self.scan_for(artifact, s, prio, &at));
             }
         }
         if ob.jobs.is_empty() {
@@ -367,15 +481,60 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         Ok(())
     }
 
-    fn scan_for(&self, artifact: &Artifact, s: &ScannerReg, prio: i64) -> registry_store::NewJob {
+    /// Every adapter's announced `(version, db_epoch)` (AD-62).
+    pub async fn epochs(&self) -> Result<Epochs> {
+        Ok(self
+            .store
+            .scanner_states()
+            .await?
+            .into_iter()
+            .map(|s| (s.name, (s.version, s.db_epoch)))
+            .collect())
+    }
+
+    /// The verdicts of `digest` that gate (story 3.3 review F1): an
+    /// adapter's completed verdicts at its announced (version, epoch)
+    /// outrank its others, so a late answer from older data never becomes
+    /// its latest verdict and releases what the current data denies.
+    async fn gating_verdicts(&self, digest: Digest) -> Result<Vec<Verdict>> {
+        let mut v = self.store.verdicts_for_digest(digest).await?;
+        current_epoch_first(&mut v, &self.epochs().await?);
+        Ok(v)
+    }
+
+    /// A scan of `artifact` by `s` at its announced (version, epoch), or
+    /// its registered version and [`UNANNOUNCED_EPOCH`] before any
+    /// announcement.
+    fn scan_for(
+        &self,
+        artifact: &Artifact,
+        s: &ScannerReg,
+        prio: i64,
+        at: &Epochs,
+    ) -> registry_store::NewJob {
+        let (version, epoch) = at
+            .get(&s.name)
+            .cloned()
+            .unwrap_or_else(|| (s.version.clone(), UNANNOUNCED_EPOCH.to_owned()));
+        self.scan_at(artifact, s, prio, &version, &epoch, priority_band(prio))
+    }
+
+    /// A scan of `artifact` by `s` keyed at (`version`, `epoch`), enqueued
+    /// for `cause` (job-lease.yaml E03 `ScanPayload`).
+    fn scan_at(
+        &self,
+        artifact: &Artifact,
+        s: &ScannerReg,
+        prio: i64,
+        version: &str,
+        epoch: &str,
+        cause: &str,
+    ) -> registry_store::NewJob {
         let mut job = scan_job(
             artifact.digest,
             &s.name,
-            &s.version,
-            // Epochs are announced from story 3.3 (AD-62); until then
-            // every key uses "0" and a verdict carries the adapter's own
-            // data epoch.
-            "0",
+            version,
+            epoch,
             prio,
             json!({
                 "digest": artifact.digest.to_string(),
@@ -385,8 +544,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 "facts": artifact.facts,
                 "adapter": s.name,
                 "egress": s.egress.as_str(),
-                "db_epoch": "0",
-                "cause": priority_band(prio),
+                "db_epoch": epoch,
+                "cause": cause,
                 // The signed URL is issued at lease time (its expiry runs
                 // from the grant), so the stored payload holds none.
                 "blob_url": Value::Null,
@@ -430,6 +589,37 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             Err(e) if e.code == RegistryCode::PolicyInvalid => Ok(Err(e)),
             Err(e) => Err(e),
         }
+    }
+
+    /// [`stamp_required`] for writes made outside an evaluation (an admin
+    /// clear, an approval, an unscanned publish): the required set is read
+    /// from each decision's repository policy now.
+    async fn stamp_required_of(&self, writes: &mut [TransitionWrite]) -> Result<()> {
+        for i in 0..writes.len() {
+            if !records_basis(&writes[i]) || writes[i].extra.published_required.is_some() {
+                continue;
+            }
+            let Some(d) = self.store.decision(writes[i].decision_id).await? else {
+                continue;
+            };
+            let (Some(repo), Some(a)) = (
+                self.store.repository(d.repo_id).await?,
+                self.store.artifact(d.artifact_id).await?,
+            ) else {
+                continue;
+            };
+            let set = self
+                .effective_or_failed(&repo)
+                .await?
+                .unwrap_or_else(|_| PolicySet::builtin());
+            let required: Vec<String> = self
+                .required_in(&set, &a.media_type)
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            stamp_required(&mut writes[i..=i], &required);
+        }
+        Ok(())
     }
 
     /// The adapters registered `required = true` covering `media_type`
@@ -513,6 +703,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             };
             after = Some(last.id);
             let mut ob = Outbox::new();
+            let at = self.epochs().await?;
             for d in &page {
                 let Some(a) = self.store.artifact(d.artifact_id).await? else {
                     continue;
@@ -523,6 +714,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             &a,
                             s,
                             registry_types::event::priority::HOSTED_UPLOAD,
+                            &at,
                         ));
                     }
                 }
@@ -608,6 +800,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 version: a.version.clone(),
                 filename: a.filename.clone(),
                 not_before: None,
+                publish_basis: None,
+                published_required: None,
+                derived_from: None,
             };
             let mut ob = Outbox::new();
             ob.event(
@@ -723,11 +918,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .digest(artifact.digest),
         );
         if blocked.is_none() {
+            let at = self.epochs().await?;
             // Required and advisory adapters alike, when the repository may
             // send them the file; an advisory one never gates (R1).
             for s in self.covering(&artifact.media_type) {
                 if eligible(s, repo) {
-                    ob.job(self.scan_for(artifact, s, scan_priority));
+                    ob.job(self.scan_for(artifact, s, scan_priority, &at));
                 }
             }
         }
@@ -858,6 +1054,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// changed moves to the new one (`decision.reevaluated`) before any
     /// transition.
     async fn evaluate_digest(&self, digest: Digest, new: Option<Verdict>) -> Result<Vec<Decision>> {
+        self.evaluate_digest_with(digest, new, None).await
+    }
+
+    /// [`Self::evaluate_digest`], with exemption changes (`pre`) written
+    /// in the same transaction and seen by the evaluation (AD-67).
+    async fn evaluate_digest_with(
+        &self,
+        digest: Digest,
+        new: Option<Verdict>,
+        pre: Option<&Pre>,
+    ) -> Result<Vec<Decision>> {
         for _ in 0..RETRIES {
             let mut verdicts = self.store.verdicts_for_digest(digest).await?;
             let new = new.clone().filter(|n| {
@@ -867,7 +1074,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         && v.db_epoch == n.db_epoch
                 })
             });
-            let mut ob = Outbox::new();
+            let mut ob = pre.map(|p| p.ob.clone()).unwrap_or_default();
             if let Some(n) = &new {
                 let mut e = NewEvent::new(
                     ev::VERDICT_RECORDED,
@@ -888,9 +1095,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ob.event(e);
                 verdicts.push(n.clone());
             }
+            let rescan = Rescan::of(new.as_ref(), &verdicts);
+            current_epoch_first(&mut verdicts, &self.epochs().await?);
             let now = self.clock.now();
             let mut writes = Vec::new();
             let mut effs: HashMap<RepoId, std::result::Result<PolicySet, Error>> = HashMap::new();
+            let first_event = ob.events.len();
             for (d, artifact) in self.store.current_for_digest(digest).await? {
                 if matches!(d.state, DecisionState::Staged | DecisionState::Rejected) {
                     continue;
@@ -915,23 +1125,52 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         continue;
                     }
                 };
-                writes.extend(
-                    self.evaluate_one(
+                let mut exemptions = self.active_exemptions(repo.id, digest, now).await?;
+                if let Some(p) = pre {
+                    exemptions.retain(|e| !p.drop.contains(&e.id));
+                    exemptions.extend(p.add.iter().filter(|e| e.repo_id == repo.id).cloned());
+                }
+                let mut ws = self
+                    .evaluate_one(
                         &repo,
                         set,
                         &d,
                         &artifact,
                         &verdicts,
-                        new.is_some(),
+                        &exemptions,
+                        rescan,
                         now,
                         &mut ob,
                     )
-                    .await?,
-                );
+                    .await?;
+                let required: Vec<String> = self
+                    .required_in(set, &artifact.media_type)
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                stamp_required(&mut ws, &required);
+                if ws.is_empty() && pre.and_then(|p| p.touch) == Some(repo.id) {
+                    ws.push(TransitionWrite {
+                        decision_id: d.id,
+                        from: d.state,
+                        to: d.state,
+                        reason: None,
+                        expected_revision: Some(d.revision),
+                        membership: MembershipOp::None,
+                        extra: DecisionExtra::default(),
+                    });
+                }
+                writes.extend(ws);
             }
-            if new.is_none() && writes.is_empty() && ob.jobs.is_empty() {
+            if new.is_none() && pre.is_none() && writes.is_empty() && ob.jobs.is_empty() {
                 return Ok(Vec::new());
             }
+            // Every decision event of this digest names it (the admin
+            // notification feed and the evidence export read it).
+            for e in ob.events.iter_mut().skip(first_event) {
+                e.digest.get_or_insert(digest);
+            }
+            let released = released_clean(&ob);
             let enqueued = !ob.jobs.is_empty();
             let result = match &new {
                 Some(n) => self.store.record_verdict(n, &writes, ob, now).await,
@@ -943,6 +1182,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     // yank) returns the decision once per write.
                     out.dedup_by_key(|d| d.id);
                     self.changed(enqueued);
+                    if released > 0 {
+                        (self.on_released_clean)(released);
+                    }
                     if new.is_some() {
                         // The reads above ran before this commit: a
                         // decision that entered `scanning`, or a verdict of
@@ -977,7 +1219,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 
     /// One cell of the outcome × state table (AD-65) for decision `d`:
     /// the write it leads to, if any, with its events and jobs in `ob`.
-    /// `fresh`: a new verdict is recorded in the same transaction.
+    /// `rescan`: what a verdict recorded in the same transaction answers.
     #[allow(clippy::too_many_arguments)]
     async fn evaluate_one(
         &self,
@@ -986,7 +1228,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         d: &Decision,
         artifact: &Artifact,
         verdicts: &[Verdict],
-        fresh: bool,
+        exemptions: &[Exemption],
+        rescan: Rescan,
         now: Millis,
         ob: &mut Outbox,
     ) -> Result<Vec<TransitionWrite>> {
@@ -1047,6 +1290,24 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             glob: &glob,
             born: born(artifact),
             now,
+            exemptions,
+        };
+        // What a publish now rests on (AD-69): an exemption only when it
+        // removed a finding the policy would otherwise act on; an
+        // exemption of a finding that only flags leaves it on its
+        // verdicts (story 3.3 review F17).
+        let basis_for = |published: bool| -> Option<String> {
+            if PolicySet::exempted(&input).is_empty() {
+                return None;
+            }
+            let bare = PolicyInput {
+                exemptions: &[],
+                ..input
+            };
+            match set.decide(&bare, published) {
+                Outcome::Allow { .. } => None,
+                _ => Some(BASIS_EXEMPTION.to_owned()),
+            }
         };
         match d.state {
             DecisionState::Scanning => {
@@ -1083,6 +1344,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     // A stage-only upload waits for `publish` (AD-57).
                     let w = if allows_unscanned(repo) {
                         let (t, reason) = self.allow_or_hold(d).await?;
+                        extra.publish_basis = Some(BASIS_UNSCANNED.to_owned());
                         self.plan(
                             &p,
                             repo,
@@ -1151,6 +1413,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
                         extra.not_before = d.not_before.map(|_| None);
+                        extra.publish_basis = basis_for(false);
                         // The policy allows it; a stage-only upload still
                         // waits for someone with `publish` (AD-57).
                         let (t, reason) = self.allow_or_hold(d).await?;
@@ -1309,10 +1572,23 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             DecisionState::Published | DecisionState::Yanked => {
                 match self.decide(set, &input, true, artifact).await {
                     Outcome::Allow { flags } => {
+                        // The basis follows what the decision now rests on:
+                        // a clean rescan or an ended exemption the policy no
+                        // longer needs moves it back to `verdicts`, a scan
+                        // of an unscanned file up to it (review F17).
+                        let now_on = basis_for(true).unwrap_or_else(|| "verdicts".to_owned());
+                        let rebased = d.state == DecisionState::Published
+                            && !required.is_empty()
+                            && d.publish_basis.as_deref().is_some_and(|b| b != "derived")
+                            && d.publish_basis.as_deref() != Some(now_on.as_str());
+                        if rebased {
+                            extra.publish_basis = Some(now_on);
+                        }
                         if self
                             .flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?
                             || moved
+                            || rebased
                         {
                             Ok(vec![stay(extra)])
                         } else {
@@ -1360,7 +1636,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         code,
                         problem,
                         transient,
-                    } if moved || fresh => {
+                    } if moved || rescan.fresh => {
                         tracing::warn!(
                             decision = %d.id,
                             code = %code,
@@ -1387,23 +1663,59 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
             }
             DecisionState::Quarantined
-                if d.reason
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("policy.")) =>
+                if d.reason.as_deref().is_some_and(|r| {
+                    r.starts_with("policy.")
+                        || r == RegistryCode::LifecycleScannerUnavailable.as_str()
+                }) =>
             {
-                // A policy quarantine the policy no longer holds clears
-                // (AD-65); admin and scanner quarantines stay (3.3).
+                // A policy or scanner_unavailable quarantine the policy no
+                // longer holds clears (AD-65); admin quarantines stay.
                 // A decision that was never published (a malicious first
                 // scan, OQ-31: no membership was ever opened) is decided
                 // as a new one: clearing it must not skip `deny_at`,
                 // `min_age` or review (review R1). Any outcome but Allow
                 // keeps it quarantined.
                 let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
-                // A malicious quarantine is released by an exemption or an
-                // admin, never because a requirement was dropped; story
-                // 3.3 crit 5 adds the one automatic release (review F5).
-                if d.reason.as_deref() == Some(RegistryCode::PolicyMalicious.as_str())
-                    && !malicious_withdrawn_by_rescan(d, was_published, verdicts)
+                let unavailable =
+                    d.reason.as_deref() == Some(RegistryCode::LifecycleScannerUnavailable.as_str());
+                // Fail-closed for want of a verdict: released only once
+                // every required adapter answered, and never by an empty
+                // requirement (no adapter covers the type: INV-6) or an
+                // adapter that may not receive the file (AD-60).
+                if unavailable
+                    && (required_regs.is_empty()
+                        || required_regs.iter().any(|s| !eligible(s, repo)))
+                {
+                    return Ok(moved.then(|| stay(extra)).into_iter().collect());
+                }
+                // An adapter that announced an epoch must have answered at
+                // it: an older verdict never releases what a stale answer
+                // failed closed (story 3.3 review F4).
+                if unavailable {
+                    let at = self.epochs().await?;
+                    if required.iter().any(|n| !answered_now(verdicts, n, &at)) {
+                        return Ok(moved.then(|| stay(extra)).into_iter().collect());
+                    }
+                }
+                let malicious = d.reason.as_deref() == Some(RegistryCode::PolicyMalicious.as_str());
+                let basis = basis_for(was_published);
+                // A rescan answered: a verdict recorded now by an adapter
+                // that withdrew its own earlier finding (its malware, for
+                // a malicious quarantine). A verdict of another adapter, a
+                // policy change or an older verdict never counts (story
+                // 3.3 review F3).
+                let rescanned = if malicious {
+                    rescan.withdrew_malware
+                } else {
+                    rescan.withdrew_finding
+                };
+                // A malicious quarantine is released by an exemption, an
+                // admin, or a rescan that withdrew the finding of a digest
+                // that was published (story 3.3 crit 5); never because a
+                // requirement was dropped (OQ-31; review F5).
+                if malicious
+                    && basis.is_none()
+                    && !malicious_withdrawn_by_rescan(was_published, rescanned)
                 {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
                 }
@@ -1418,7 +1730,24 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     Outcome::Allow { flags } => {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
-                        let ws = self.clear_writes(&p, repo, d, None, None, None, ob).await?;
+                        extra.publish_basis.clone_from(&basis);
+                        // Why a policy quarantine is released (AD-68): an
+                        // exemption, or a newer verdict that withdrew the
+                        // policy finding (`released_clean`, the
+                        // false-quarantine count). A scanner_unavailable
+                        // one is neither (story 3.3 review F19).
+                        let released = if unavailable {
+                            None
+                        } else if basis.is_some() {
+                            Some(json!({ "released": "exemption" }))
+                        } else if rescanned {
+                            Some(json!({ "released": RELEASED_CLEAN }))
+                        } else {
+                            None
+                        };
+                        let ws = self
+                            .clear_writes(&p, repo, d, None, None, released, ob)
+                            .await?;
                         Ok(with_all(ws, extra))
                     }
                     _ => Ok(moved.then(|| stay(extra)).into_iter().collect()),
@@ -1428,9 +1757,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             // instead), but a new verdict bumps its revision: an approval
             // read before that verdict loses its compare-and-set and
             // cannot publish what the verdict now denies (review R5).
-            DecisionState::AwaitingReview => {
-                Ok((moved || fresh).then(|| stay(extra)).into_iter().collect())
-            }
+            DecisionState::AwaitingReview => Ok((moved || rescan.fresh)
+                .then(|| stay(extra))
+                .into_iter()
+                .collect()),
             // Admin quarantines are never cleared by policy.
             _ => Ok(moved.then(|| stay(extra)).into_iter().collect()),
         }
@@ -1591,16 +1921,30 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         verdicts: &[Verdict],
         ob: &mut Outbox,
     ) -> Result<Option<(String, &'static str)>> {
+        let at = self.epochs().await?;
         for s in required {
             if answered(verdicts, &s.name) || !eligible(s, repo) {
                 continue;
             }
-            let job = self.scan_for(artifact, s, registry_types::event::priority::HOSTED_UPLOAD);
+            let job = self.scan_for(
+                artifact,
+                s,
+                registry_types::event::priority::HOSTED_UPLOAD,
+                &at,
+            );
             match self
                 .store
                 .job_by_key(&job.kind, &job.idempotency_key)
                 .await?
             {
+                // A scan enqueued before the adapter announced and still to
+                // run is answered only at the announced epoch (a result at
+                // any other is stale; story 3.3 review F4): it is this scan,
+                // not a reason for a second one.
+                None if self
+                    .unannounced_scan(artifact.digest, s)
+                    .await?
+                    .is_some_and(|j| !finished(&j)) => {}
                 None => {
                     ob.job(job);
                 }
@@ -1783,7 +2127,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// digest again.
     pub async fn reevaluate_artifact(&self, artifact: ArtifactId) -> Result<Vec<Decision>> {
         match self.store.artifact(artifact).await? {
-            Some(a) => self.evaluate_digest(a.digest, None).await,
+            Some(a) => {
+                // An exemption timer (AD-67): what expired ends first.
+                self.expire_exemptions(Some(a.digest), 100).await?;
+                self.evaluate_digest(a.digest, None).await
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -1794,6 +2142,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// required verdict is `lifecycle.invalid_transition`, a denying
     /// outcome `policy.approval_blocked`. Under `two_person` the decision
     /// publishes on the second distinct person's approval.
+    ///
+    /// `revoked`: the person keys of earlier approvers who no longer hold
+    /// `approve` on the package (or were disabled): their approvals no
+    /// longer count (story 3.2 review F19, re-checked here by story 3.3).
     pub async fn review(
         &self,
         p: &Principal,
@@ -1801,6 +2153,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         approve: bool,
         revision: i64,
         note: Option<&str>,
+        revoked: &[String],
     ) -> Result<Decision> {
         let t = if approve {
             Transition::Approve
@@ -1860,12 +2213,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or(StoreError::NotFound)?;
         let set = self.effective(&repo).await?.set;
         let now = self.clock.now();
-        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let verdicts = self.gating_verdicts(artifact.digest).await?;
         // What an approval approves: this policy revision and these
         // verdicts. An approval cast on another basis does not count
         // (review F19).
         let basis = approval_basis(set.revision(), &verdicts);
-        let prior: Vec<Approval> = prior.into_iter().filter(|a| a.basis == basis).collect();
+        let prior: Vec<Approval> = prior
+            .into_iter()
+            .filter(|a| a.basis == basis && !revoked.contains(&a.person_key))
+            .collect();
         // A repeat approval by the same person on the same basis is
         // idempotent: no write, no event, no revision bump (review R24).
         if approve
@@ -1939,6 +2295,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             let required_regs = self.required_in(&set, &artifact.media_type);
             let required: Vec<String> = required_regs.iter().map(|s| s.name.clone()).collect();
             let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+            let exemptions = self
+                .active_exemptions(repo.id, artifact.digest, now)
+                .await?;
             let input = PolicyInput {
                 required: &required,
                 verdicts: &verdicts,
@@ -1946,7 +2305,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 glob: &glob,
                 born: born(&artifact),
                 now,
+                exemptions: &exemptions,
             };
+            if !PolicySet::exempted(&input).is_empty() {
+                extra.publish_basis = Some(BASIS_EXEMPTION.to_owned());
+            }
             let flags = match self.decide(&set, &input, false, &artifact).await {
                 o @ Outcome::Failed { .. } => return Err(script_blocks(&o, "approved")),
                 Outcome::Pending => {
@@ -2048,9 +2411,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             w
         };
         let enqueued = !ob.jobs.is_empty();
+        let mut w = [w];
+        self.stamp_required_of(&mut w).await?;
         let out = self
             .store
-            .transition(&[w], ob, now)
+            .transition(&w, ob, now)
             .await
             .map_err(|e| match e {
                 StoreError::Conflict => Error::new(
@@ -2118,6 +2483,68 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .await
     }
 
+    /// `adapter`'s scan of `digest` went dead because every answer came
+    /// from data at an epoch neither its job's nor the announced one (a
+    /// replica whose feed lags; story 3.3 review F4): fail closed (INV-6).
+    /// Every decision waiting on `adapter`, and every published one whose
+    /// repository requires it, is quarantined with
+    /// `lifecycle.scanner_unavailable` (cause `stale_epoch`) unless the
+    /// adapter already answered at its announced epoch. Such a quarantine
+    /// is released only by a verdict at the announced epoch.
+    pub async fn scan_stale_for(&self, digest: Digest, adapter: &str) -> Result<Vec<Decision>> {
+        let mut out = self
+            .fail_waiting(digest, Some(adapter), cause::STALE_EPOCH)
+            .await?;
+        let at = self.epochs().await?;
+        let verdicts = self.store.verdicts_for_digest(digest).await?;
+        if !at.contains_key(adapter) || answered_now(&verdicts, adapter, &at) {
+            return Ok(out);
+        }
+        for (d, a) in self.store.current_for_digest(digest).await? {
+            if !matches!(d.state, DecisionState::Published | DecisionState::Yanked) {
+                continue;
+            }
+            let Some(repo) = self.store.repository(d.repo_id).await? else {
+                continue;
+            };
+            let set = self
+                .effective_or_failed(&repo)
+                .await?
+                .unwrap_or_else(|_| PolicySet::builtin());
+            if !self
+                .required_in(&set, &a.media_type)
+                .iter()
+                .any(|s| s.name == adapter)
+            {
+                continue;
+            }
+            let mut ob = Outbox::new();
+            let ws = self
+                .quarantine_published(
+                    &repo,
+                    &d,
+                    RegistryCode::LifecycleScannerUnavailable,
+                    unavailable_detail(Some(adapter), cause::STALE_EPOCH),
+                    &mut ob,
+                )
+                .await?;
+            for e in &mut ob.events {
+                e.digest.get_or_insert(digest);
+            }
+            let enqueued = !ob.jobs.is_empty();
+            match self.store.transition(&ws, ob, self.clock.now()).await {
+                Ok(q) => {
+                    self.changed(enqueued);
+                    out.extend(q.into_iter().last());
+                }
+                // Moved on meanwhile: the next evaluation judges it.
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(out)
+    }
+
     async fn fail_waiting(
         &self,
         digest: Digest,
@@ -2125,11 +2552,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         why: &str,
     ) -> Result<Vec<Decision>> {
         let verdicts = self.store.verdicts_for_digest(digest).await?;
-        let has_verdict = |name: &str| {
-            verdicts
-                .iter()
-                .any(|v| v.adapter == name && v.status == "completed")
+        // After stale answers only a verdict at the announced epoch counts
+        // (story 3.3 review F4).
+        let at = if why == cause::STALE_EPOCH {
+            self.epochs().await?
+        } else {
+            Epochs::new()
         };
+        let has_verdict = |name: &str| answered_now(&verdicts, name, &at);
         let mut out = Vec::new();
         for (d, a) in self.store.scanning_for_digest(digest).await? {
             let Some(repo) = self.store.repository(d.repo_id).await? else {
@@ -2181,7 +2611,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or(StoreError::NotFound)?;
         let (t, reason) = self.allow_or_hold(d).await?;
         let mut ob = Outbox::new();
-        let w = self.plan(
+        let mut w = self.plan(
             &Principal::system(),
             &repo,
             d,
@@ -2193,6 +2623,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             None,
             &mut ob,
         )?;
+        w.extra.publish_basis = Some(BASIS_UNSCANNED.to_owned());
+        w.extra.published_required = Some(Vec::new());
         let enqueued = !ob.jobs.is_empty();
         let out = self.store.transition(&[w], ob, self.clock.now()).await?;
         self.changed(enqueued);
@@ -2351,13 +2783,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or(StoreError::NotFound)?;
         let set = self.effective(&repo).await?.set;
         let now = self.clock.now();
-        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let verdicts = self.gating_verdicts(artifact.digest).await?;
         let required: Vec<String> = self
             .required_in(&set, &artifact.media_type)
             .iter()
             .map(|s| s.name.clone())
             .collect();
         let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+        let exemptions = self
+            .active_exemptions(repo.id, artifact.digest, now)
+            .await?;
         let input = PolicyInput {
             required: &required,
             verdicts: &verdicts,
@@ -2365,7 +2800,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             glob: &glob,
             born: born(&artifact),
             now,
+            exemptions: &exemptions,
         };
+        let exempted = !PolicySet::exempted(&input).is_empty();
         let flags = match self.decide(&set, &input, false, &artifact).await {
             o @ Outcome::Failed { .. } => return Err(script_blocks(&o, "published")),
             Outcome::Pending => {
@@ -2442,6 +2879,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         };
         let mut extra = DecisionExtra {
             policy_revision: moved.then(|| set.revision().to_owned()),
+            publish_basis: exempted.then(|| BASIS_EXEMPTION.to_owned()),
             ..DecisionExtra::default()
         };
         self.flag_events(&repo, &d, &artifact, &flags, &mut extra, &mut ob)
@@ -2534,18 +2972,23 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // caller has run the trusted-publishing gate (review F17, AD-57).
         let held = t == Transition::Clear && self.held(d.id).await?;
         let writes = if t == Transition::Clear {
-            self.clear_refusal(&repo, &d).await?;
+            let basis = self.clear_refusal(&repo, &d).await?;
             // A clear of a quarantine that unyanked the file yanks it again.
-            self.clear_writes(
-                p,
-                &repo,
-                &d,
-                Some(revision),
-                note,
-                held.then(|| json!({ "publish_hold": "released" })),
-                &mut ob,
-            )
-            .await?
+            let mut ws = self
+                .clear_writes(
+                    p,
+                    &repo,
+                    &d,
+                    Some(revision),
+                    note,
+                    held.then(|| json!({ "publish_hold": "released" })),
+                    &mut ob,
+                )
+                .await?;
+            if let Some(w) = ws.first_mut() {
+                w.extra.publish_basis = basis;
+            }
+            ws
         } else {
             vec![self.plan(
                 p,
@@ -2560,6 +3003,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 &mut ob,
             )?]
         };
+        // The admin's moves name the digest too (notification feed,
+        // evidence export).
+        if let Some(a) = self.store.artifact(d.artifact_id).await? {
+            for e in &mut ob.events {
+                e.digest.get_or_insert(a.digest);
+            }
+        }
+        let mut writes = writes;
+        self.stamp_required_of(&mut writes).await?;
         let enqueued = !ob.jobs.is_empty();
         let now = self.clock.now();
         let out = if held {
@@ -2584,9 +3036,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 
     /// An admin `clear` is refused while the policy still denies the file
     /// or finds it malicious (AD-65 `policy.exemption_required`, review
-    /// F24): the next evaluation would quarantine it again. The refusal
-    /// for a missing required verdict waits for story 3.3's rescan.
-    async fn clear_refusal(&self, repo: &Repository, d: &Decision) -> Result<()> {
+    /// F24): the next evaluation would quarantine it again; and while a
+    /// required verdict is missing (`reason: scanner_unavailable`: `POST
+    /// …/rescan` is the way out, story 3.3). Otherwise the basis the clear
+    /// publishes on (AD-69).
+    async fn clear_refusal(&self, repo: &Repository, d: &Decision) -> Result<Option<String>> {
         let artifact = self
             .store
             .artifact(d.artifact_id)
@@ -2598,16 +3052,21 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let verdicts = self.gating_verdicts(artifact.digest).await?;
         let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
         let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+        let now = self.clock.now();
+        let exemptions = self
+            .active_exemptions(repo.id, artifact.digest, now)
+            .await?;
         let input = PolicyInput {
             required: &required,
             verdicts: &verdicts,
             package: &d.package,
             glob: &glob,
             born: born(&artifact),
-            now: self.clock.now(),
+            now,
+            exemptions: &exemptions,
         };
         match self.decide(&set, &input, was_published, &artifact).await {
             Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
@@ -2618,7 +3077,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 .with_detail(json!({ "reason": "denied", "findings": ids(&findings) })))
             }
             o @ Outcome::Failed { .. } => Err(script_blocks(&o, "cleared")),
-            _ => Ok(()),
+            Outcome::Pending => {
+                let missing: Vec<&String> = required
+                    .iter()
+                    .filter(|a| !answered(&verdicts, a))
+                    .collect();
+                Err(Error::new(
+                    RegistryCode::PolicyExemptionRequired,
+                    "a required verdict is missing: rescan the file before clearing it",
+                )
+                .with_detail(json!({ "reason": "scanner_unavailable", "adapters": missing })))
+            }
+            _ => Ok((!PolicySet::exempted(&input).is_empty()).then(|| BASIS_EXEMPTION.to_owned())),
         }
     }
 
@@ -2939,7 +3409,784 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         });
         let grant = ReadGrant::membership(file.digest);
         let body = self.blobs.open(&grant, range).await?;
-        Ok(Download { file, body })
+        Ok(Download {
+            file,
+            body,
+            basis: d.publish_basis,
+        })
+    }
+}
+
+/// An exemption to grant (api-v1 `grantExemption`).
+#[derive(Clone, Debug)]
+pub struct NewExemption {
+    pub digest: Digest,
+    pub finding: String,
+    pub adapter: Option<String>,
+    pub reason: String,
+    /// From now, in milliseconds.
+    pub expires_in: Millis,
+}
+
+fn not_found(kind: &str) -> Error {
+    Error::new(RegistryCode::RequestNotFound, format!("no such {kind}"))
+        .with_detail(json!({ "kind": kind }))
+}
+
+/// The `(adapter, kind)` of every finding of the digest's completed
+/// verdicts (of `adapter`, when named) that `finding` names: its id or an
+/// alias, or the id policy gives a verdict that lists none.
+fn findings_named(
+    verdicts: &[Verdict],
+    finding: &str,
+    adapter: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for v in verdicts
+        .iter()
+        .filter(|v| v.status == "completed" && adapter.is_none_or(|a| a == v.adapter))
+    {
+        let listed: Vec<&Value> = v.envelope["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        // The ids policy gives a verdict that describes nothing it found
+        // (`PolicySet::findings_of`), and only then: never a clean
+        // verdict's `<adapter>:clean` (story 3.3 review F20).
+        let synthetic = match v.verdict.as_str() {
+            "findings" if listed.is_empty() => Some((format!("{}:findings", v.adapter), "policy")),
+            "malicious" if !listed.iter().any(|f| f["kind"] == "malware") => {
+                Some((format!("{}:malicious", v.adapter), "malware"))
+            }
+            _ => None,
+        };
+        if let Some((id, kind)) = synthetic
+            && id == finding
+        {
+            out.push((v.adapter.clone(), kind.to_owned()));
+        }
+        for f in listed {
+            let named = f["id"] == finding
+                || f["aliases"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == finding));
+            if named {
+                out.push((
+                    v.adapter.clone(),
+                    f["kind"].as_str().unwrap_or_default().to_owned(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The false-quarantine counts of a window (AD-68; api-v1
+/// `quarantineStats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuarantineStats {
+    /// Quarantines with a policy reason (not admin, not scanner_unavailable).
+    pub quarantined: u64,
+    /// Policy quarantines a newer verdict released.
+    pub released_clean: u64,
+    /// Policy quarantines an exemption released.
+    pub released_exempted: u64,
+}
+
+impl QuarantineStats {
+    /// released_clean ÷ quarantined (0 with none quarantined).
+    pub fn rate(&self) -> f64 {
+        if self.quarantined == 0 {
+            0.0
+        } else {
+            self.released_clean as f64 / self.quarantined as f64
+        }
+    }
+}
+
+/// Story 3.3 (AD-62, AD-67): announced epochs, rescans and exemptions.
+impl<S: Store + Send + Sync> Lifecycle<S> {
+    /// An adapter announces its version and data epoch (api-v1
+    /// `announceScannerState`): a change is recorded with
+    /// `scanner.epoch_changed` and, for a registration with `rescan`, a
+    /// rescan run and its `rescan.fanout` job, in one transaction. The same
+    /// values again write nothing. Returns whether it changed, and the run.
+    pub async fn announce(
+        &self,
+        p: &Principal,
+        name: &str,
+        version: &str,
+        epoch: &str,
+    ) -> Result<(bool, Option<RowId>)> {
+        let s = self
+            .scanner(name)
+            .cloned()
+            .ok_or_else(|| not_found("scanner"))?;
+        for _ in 0..RETRIES {
+            let now = self.clock.now();
+            let prev = self.store.scanner_state(name).await?;
+            if prev
+                .as_ref()
+                .is_some_and(|x| x.version == version && x.db_epoch == epoch)
+            {
+                return Ok((false, None));
+            }
+            let mut ob = Outbox::new();
+            ob.trust(TrustWrite::Scanner {
+                state: ScannerState {
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                    db_epoch: epoch.to_owned(),
+                    announced_at: now,
+                    announced_by_kind: p.kind.as_str().to_owned(),
+                    announced_by_id: p.id.clone(),
+                },
+                expected: prev
+                    .as_ref()
+                    .map(|x| (x.version.clone(), x.db_epoch.clone())),
+            });
+            let run = s.rescan.then(|| RescanRun {
+                id: RowId::new(),
+                created_at: now,
+                adapter: name.to_owned(),
+                adapter_version: version.to_owned(),
+                db_epoch: epoch.to_owned(),
+                cursor: None,
+                enqueued: 0,
+                state: "running".to_owned(),
+                finished_at: None,
+            });
+            ob.event(NewEvent::new(
+                ev::SCANNER_EPOCH_CHANGED,
+                p,
+                subject::SCANNER,
+                name,
+                json!({
+                    "name": name,
+                    "version": version,
+                    "db_epoch": epoch,
+                    "previous": prev.as_ref().map(|x| json!({ "version": x.version, "db_epoch": x.db_epoch })),
+                    "rescan_run": run.as_ref().map(|r| r.id.to_string()),
+                }),
+            ));
+            if let Some(r) = &run {
+                ob.trust(TrustWrite::RescanRun(r.clone()));
+                ob.job(rescan_fanout_job(name, version, epoch, r.id));
+                ob.event(NewEvent::new(
+                    ev::RESCAN_STARTED,
+                    p,
+                    subject::RESCAN_RUN,
+                    r.id,
+                    json!({
+                        "run_id": r.id.to_string(),
+                        "adapter": name,
+                        "version": version,
+                        "db_epoch": epoch,
+                    }),
+                ));
+            }
+            match self.store.write_outbox(ob, now).await {
+                Ok(_) => {
+                    if run.is_some() {
+                        (self.on_enqueue)();
+                    }
+                    return Ok((true, run.map(|r| r.id)));
+                }
+                Err(StoreError::Conflict) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Policy quarantines and their releases over the last `window_ms`,
+    /// counted from the event log (AD-68). A release counts only against
+    /// a policy quarantine of the same decision in the window, so the rate
+    /// stays within 0..=1 (story 3.3 review F19).
+    pub async fn quarantine_stats(&self, window_ms: Millis) -> Result<QuarantineStats> {
+        let from = self.clock.now().saturating_sub(window_ms);
+        let mut st = QuarantineStats::default();
+        // Policy quarantines in the window not yet paired with a release,
+        // by decision.
+        let mut open: HashMap<String, u64> = HashMap::new();
+        let filter = AuditFilter {
+            type_prefix: Some("decision.".to_owned()),
+            from: Some(from),
+            ..AuditFilter::default()
+        };
+        let mut after = 0;
+        loop {
+            let page = self.store.search_events(&filter, after, 1000).await?;
+            let Some(last) = page.last() else { break };
+            after = last.seq;
+            for e in &page {
+                if e.event_type == ev::DECISION_QUARANTINED {
+                    if e.reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("policy."))
+                    {
+                        st.quarantined += 1;
+                        *open.entry(e.subject_id.clone()).or_default() += 1;
+                    }
+                } else if e.event_type == ev::DECISION_PUBLISHED {
+                    let released = &e.payload["detail"]["released"];
+                    if released != RELEASED_CLEAN && released != BASIS_EXEMPTION {
+                        continue;
+                    }
+                    match open.get_mut(&e.subject_id) {
+                        Some(n) if *n > 0 => *n -= 1,
+                        _ => continue,
+                    }
+                    if released == RELEASED_CLEAN {
+                        st.released_clean += 1;
+                    } else {
+                        st.released_exempted += 1;
+                    }
+                }
+            }
+        }
+        Ok(st)
+    }
+
+    /// `digest`'s scan by `s` enqueued before the adapter ever announced
+    /// an epoch (keyed at its registered version and [`UNANNOUNCED_EPOCH`]).
+    async fn unannounced_scan(
+        &self,
+        digest: Digest,
+        s: &ScannerReg,
+    ) -> Result<Option<registry_store::Job>> {
+        let key = scan_key(digest, &s.name, &s.version, UNANNOUNCED_EPOCH);
+        Ok(self.store.job_by_key(ev::kind::SCAN, &key).await?)
+    }
+
+    /// Whether `digest`'s first scan by `s`, enqueued before the adapter
+    /// ever announced (keyed at [`UNANNOUNCED_EPOCH`]), answers run `r`.
+    /// Once an epoch is announced, a result to such a job is taken only
+    /// at the announced epoch (a result at any other is stale; story 3.3
+    /// review F4), so while it is still to answer it is the rescan: a
+    /// second job would scan the same file twice at the same epoch (a file
+    /// uploaded while the adapter still loaded its data). Once the adapter
+    /// answered, its verdict decides, as for any other file. The job is
+    /// read before the verdicts: a verdict is recorded before its job
+    /// completes.
+    async fn first_scan_covers(
+        &self,
+        digest: Digest,
+        s: &ScannerReg,
+        r: &RescanRun,
+    ) -> Result<bool> {
+        let Some(job) = self.unannounced_scan(digest, s).await? else {
+            return Ok(false);
+        };
+        let verdicts = self.store.verdicts_for_digest(digest).await?;
+        let mut mine = verdicts
+            .iter()
+            .filter(|v| v.adapter == r.adapter)
+            .peekable();
+        if !finished(&job) && mine.peek().is_none() {
+            return Ok(true);
+        }
+        Ok(mine.any(|v| {
+            v.adapter_version == r.adapter_version
+                && v.db_epoch == r.db_epoch
+                && v.created_at >= r.created_at
+        }))
+    }
+
+    /// One page of rescan run `run` (`rescan.fanout`, AD-62): scans at
+    /// rescan priority of the covered digests it has not rescanned, each
+    /// not before `run start + i / rescan.max_rate`. Returns whether the
+    /// run has more pages (its job is enqueued again).
+    pub async fn fanout(&self, run: RowId) -> Result<bool> {
+        let Some(r) = self.store.rescan_run(run).await? else {
+            return Ok(false);
+        };
+        if r.state != "running" {
+            return Ok(false);
+        }
+        let now = self.clock.now();
+        let media = self
+            .scanner(&r.adapter)
+            .map(|s| s.media_types.clone())
+            .unwrap_or_default();
+        let page = self
+            .store
+            .rescan_page(
+                &r.adapter,
+                &r.adapter_version,
+                &r.db_epoch,
+                r.created_at,
+                &media,
+                r.cursor.as_deref(),
+                self.rescan.page_size,
+            )
+            .await?;
+        let mut ob = Outbox::new();
+        let mut n = 0_i64;
+        // `rescan.max_rate` is installation-wide (config-schema.json): this
+        // page continues after the last rescan any run scheduled, and
+        // never before now (a late page is not released at once; story
+        // 3.3 review F13).
+        let rate = self.rescan.max_rate.max(1);
+        let start = match self.store.last_rescan_slot().await? {
+            Some(last) => last.saturating_add(60_000 / rate).max(now),
+            None => now,
+        };
+        if let Some(s) = self.scanner(&r.adapter) {
+            for digest in &page {
+                let Some((_, a)) = self
+                    .store
+                    .current_for_digest(*digest)
+                    .await?
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                // A content adapter only gets what some repository may send
+                // it (AD-60).
+                if !self.content_eligible(*digest, &s.name).await? {
+                    continue;
+                }
+                if self.first_scan_covers(*digest, s, &r).await? {
+                    continue;
+                }
+                let mut job = self.scan_at(
+                    &a,
+                    s,
+                    registry_types::event::priority::RESCAN,
+                    &r.adapter_version,
+                    &r.db_epoch,
+                    "rescan",
+                );
+                job.not_before = Some(start.saturating_add(n.saturating_mul(60_000) / rate));
+                ob.job(job);
+                n += 1;
+            }
+        }
+        let done = i64::try_from(page.len()).unwrap_or(i64::MAX) < self.rescan.page_size;
+        ob.trust(TrustWrite::AdvanceRun {
+            id: r.id,
+            cursor: page.last().map(ToString::to_string).or(r.cursor.clone()),
+            enqueued: n,
+            done,
+            at: now,
+        });
+        if done {
+            ob.event(NewEvent::new(
+                ev::RESCAN_FINISHED,
+                &Principal::system(),
+                subject::RESCAN_RUN,
+                r.id,
+                json!({
+                    "run_id": r.id.to_string(),
+                    "adapter": r.adapter,
+                    "version": r.adapter_version,
+                    "db_epoch": r.db_epoch,
+                    "enqueued": r.enqueued + n,
+                    "state": "done",
+                }),
+            ));
+        } else {
+            // The next page: re-armed after this run of the job.
+            ob.job(rescan_fanout_job(
+                &r.adapter,
+                &r.adapter_version,
+                &r.db_epoch,
+                r.id,
+            ));
+        }
+        match self.store.write_outbox(ob, now).await {
+            Ok(_) => {}
+            // Superseded meanwhile: a newer epoch's run takes over.
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        (self.on_enqueue)();
+        Ok(!done)
+    }
+
+    /// Re-arms the `rescan.fanout` job of every running run whose job went
+    /// dead (the scheduler's sweep): a run is never left `running` with
+    /// nothing to page it, its later digests never rescanned (story 3.3
+    /// review F5). Returns how many were re-armed.
+    pub async fn rearm_rescan_runs(&self) -> Result<usize> {
+        let mut n = 0;
+        for r in self.store.running_rescan_runs().await? {
+            let mut job = rescan_fanout_job(&r.adapter, &r.adapter_version, &r.db_epoch, r.id);
+            let dead = self
+                .store
+                .job_by_key(&job.kind, &job.idempotency_key)
+                .await?
+                .is_none_or(|j| j.state == registry_types::JobState::Dead);
+            if !dead {
+                continue;
+            }
+            job.dedupe = registry_store::Dedupe::RearmOnDead;
+            let mut ob = Outbox::new();
+            ob.job(job);
+            self.store.write_outbox(ob, self.clock.now()).await?;
+            tracing::warn!(run = %r.id, adapter = %r.adapter, "a rescan run's fan-out was dead; re-armed");
+            n += 1;
+        }
+        if n > 0 {
+            (self.on_enqueue)();
+        }
+        Ok(n)
+    }
+
+    /// `POST /decisions/{id}/rescan` (api-v1 `rescanDecision`): scans of
+    /// the digest by every required adapter at its announced epoch, at
+    /// upload priority; a dead one is armed again. The outcome comes by
+    /// the normal evaluation (the way out of `scanner_unavailable`).
+    pub async fn rescan(&self, id: DecisionId) -> Result<Vec<JobId>> {
+        let d = self
+            .store
+            .decision(id)
+            .await?
+            .ok_or_else(|| not_found("decision"))?;
+        if matches!(d.state, DecisionState::Staged | DecisionState::Rejected) {
+            return Err(Error::new(
+                RegistryCode::LifecycleInvalidTransition,
+                "a staged or rejected decision is never scanned again",
+            )
+            .with_detail(json!({ "from": d.state.as_str(), "transition": "rescan" })));
+        }
+        let repo = self
+            .store
+            .repository(d.repo_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let a = self
+            .store
+            .artifact(d.artifact_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let set = self
+            .effective_or_failed(&repo)
+            .await?
+            .unwrap_or_else(|_| PolicySet::builtin());
+        let at = self.epochs().await?;
+        let mut ob = Outbox::new();
+        let mut keys = Vec::new();
+        for s in self.required_in(&set, &a.media_type) {
+            if !eligible(s, &repo) {
+                continue;
+            }
+            let mut job = self.scan_for(&a, s, registry_types::event::priority::HOSTED_UPLOAD, &at);
+            job.payload["cause"] = json!("manual");
+            // A dead scan is armed again: the adapter may be back.
+            job.dedupe = registry_store::Dedupe::RearmOnDead;
+            keys.push((job.kind.clone(), job.idempotency_key.clone()));
+            ob.job(job);
+        }
+        if !ob.jobs.is_empty() {
+            self.store.write_outbox(ob, self.clock.now()).await?;
+            (self.on_enqueue)();
+        }
+        let mut ids = Vec::new();
+        for (k, key) in keys {
+            if let Some(j) = self.store.job_by_key(&k, &key).await? {
+                ids.push(j.id);
+            }
+        }
+        // A verdict already in (another repository's scan) decides now.
+        self.evaluate_digest(a.digest, None).await?;
+        Ok(ids)
+    }
+
+    /// Grants an exemption in `repo` (api-v1 `grantExemption`, AD-67):
+    /// recorded with `exemption.granted`, its expiry timer, and the
+    /// re-evaluation of the repository's decision of the digest, in one
+    /// transaction. The caller checked `admin` on the repository.
+    pub async fn grant_exemption(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        x: NewExemption,
+    ) -> Result<Exemption> {
+        let set = self.effective(repo).await?.set;
+        let (max_text, max_ms) = set.exemption_max_ttl();
+        if x.expires_in <= 0 || x.expires_in > max_ms {
+            return Err(Error::new(
+                RegistryCode::PolicyExemptionTooLong,
+                "the expiry is beyond the policy's exemptions.max_ttl",
+            )
+            .with_detail(json!({ "max_ttl": max_text })));
+        }
+        let Some((_, a)) = self
+            .store
+            .current_for_digest(x.digest)
+            .await?
+            .into_iter()
+            .find(|(d, _)| d.repo_id == repo.id)
+        else {
+            return Err(not_found("digest"));
+        };
+        let verdicts = self.store.verdicts_for_digest(x.digest).await?;
+        let named = findings_named(&verdicts, &x.finding, x.adapter.as_deref());
+        if named.is_empty() {
+            return Err(Error::new(
+                RegistryCode::PolicyFindingUnknown,
+                "no verdict of this digest holds that finding",
+            )
+            .with_detail(json!({ "finding": x.finding })));
+        }
+        // The exemption is of one adapter's finding: the one the grant
+        // names, else the one whose verdict holds it; when two hold it,
+        // the grant must say which (story 3.3 review F7).
+        let mut adapters: Vec<&str> = named.iter().map(|(a, _)| a.as_str()).collect();
+        adapters.sort_unstable();
+        adapters.dedup();
+        let adapter = match (x.adapter.as_deref(), adapters.as_slice()) {
+            (Some(a), _) => a.to_owned(),
+            (None, [one]) => (*one).to_owned(),
+            (None, many) => {
+                return Err(Error::new(
+                    RegistryCode::RequestInvalid,
+                    "more than one adapter reports that finding: name the adapter",
+                )
+                .with_detail(json!({ "field": "adapter", "problem": "name one of the adapters", "adapters": many })));
+            }
+        };
+        // Malware only when the grant named a malware finding: an
+        // exemption of anything else never clears malware (OQ-31).
+        let kind = if named.iter().any(|(a, k)| *a == adapter && k == "malware") {
+            "malware".to_owned()
+        } else {
+            named
+                .iter()
+                .find(|(a, _)| *a == adapter)
+                .map_or_else(String::new, |(_, k)| k.clone())
+        };
+        let now = self.clock.now();
+        let e = Exemption {
+            id: RowId::new(),
+            created_at: now,
+            repo_id: repo.id,
+            digest: x.digest,
+            finding_id: x.finding.clone(),
+            adapter: Some(adapter),
+            finding_kind: Some(kind),
+            reason: x.reason.clone(),
+            expires_at: now.saturating_add(x.expires_in),
+            approver_kind: p.kind.as_str().to_owned(),
+            approver_id: p.id.clone(),
+            state: "active".to_owned(),
+            ended_at: None,
+            ended_by_kind: None,
+            ended_by_id: None,
+        };
+        let mut pre = Pre::default();
+        pre.ob.trust(TrustWrite::Exemption(e.clone()));
+        pre.ob.event(
+            NewEvent::new(
+                ev::EXEMPTION_GRANTED,
+                p,
+                subject::EXEMPTION,
+                e.id,
+                json!({
+                    "exemption_id": e.id.to_string(),
+                    "finding": e.finding_id,
+                    "adapter": e.adapter,
+                    "finding_kind": e.finding_kind,
+                    "reason": e.reason,
+                    "expires_at": e.expires_at,
+                }),
+            )
+            .repo(repo.org_id, repo.id)
+            .digest(x.digest),
+        );
+        // The scheduler ends it at its expiry (AD-67).
+        pre.ob
+            .job(reevaluate_decision_job(repo.id, a.id, e.expires_at));
+        pre.add.push(e.clone());
+        self.evaluate_digest_with(x.digest, None, Some(&pre))
+            .await?;
+        Ok(e)
+    }
+
+    /// Revokes an active exemption of `repo` (api-v1 `revokeExemption`):
+    /// `exemption.revoked` and the re-evaluation, at once. An exemption
+    /// that already ended is left as it is.
+    pub async fn revoke_exemption(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        id: RowId,
+    ) -> Result<()> {
+        let e = self
+            .store
+            .exemption(id)
+            .await?
+            .filter(|e| e.repo_id == repo.id)
+            .ok_or_else(|| not_found("exemption"))?;
+        self.end_exemption(p, repo, &e, "revoked", ev::EXEMPTION_REVOKED)
+            .await
+    }
+
+    async fn end_exemption(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        e: &Exemption,
+        state: &str,
+        event: &str,
+    ) -> Result<()> {
+        if e.state != "active" {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let mut pre = Pre::default();
+        pre.ob.trust(TrustWrite::EndExemption {
+            id: e.id,
+            state: state.to_owned(),
+            by_kind: p.kind.as_str().to_owned(),
+            by_id: p.id.clone(),
+            at: now,
+        });
+        pre.ob.event(
+            NewEvent::new(
+                event,
+                p,
+                subject::EXEMPTION,
+                e.id,
+                json!({ "exemption_id": e.id.to_string(), "finding": e.finding_id }),
+            )
+            .repo(repo.org_id, repo.id)
+            .digest(e.digest),
+        );
+        pre.drop.push(e.id);
+        pre.touch = Some(repo.id);
+        match self.evaluate_digest_with(e.digest, None, Some(&pre)).await {
+            Ok(_) => Ok(()),
+            // Ended meanwhile (another replica's sweep or revocation).
+            Err(err) if err.code == RegistryCode::ConflictRevision => {
+                match self.store.exemption(e.id).await? {
+                    Some(x) if x.state == "active" => Err(err),
+                    _ => Ok(()),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Ends every exemption whose expiry passed (`exemption.expired`), each
+    /// with its re-evaluation; returns how many ended. The scheduler's
+    /// sweep and the expiry timer call it.
+    pub async fn expire_exemptions(&self, digest: Option<Digest>, limit: i64) -> Result<usize> {
+        let now = self.clock.now();
+        let due: Vec<Exemption> = match digest {
+            Some(d) => self
+                .store
+                .exemptions(None, Some(d), Some("active"))
+                .await?
+                .into_iter()
+                .filter(|e| e.expires_at <= now)
+                .collect(),
+            None => self.store.due_exemptions(now, limit).await?,
+        };
+        let mut ended = 0;
+        for e in &due {
+            let Some(repo) = self.store.repository(e.repo_id).await? else {
+                continue;
+            };
+            match self
+                .end_exemption(
+                    &Principal::system(),
+                    &repo,
+                    e,
+                    "expired",
+                    ev::EXEMPTION_EXPIRED,
+                )
+                .await
+            {
+                Ok(()) => ended += 1,
+                Err(err) => {
+                    tracing::warn!(exemption = %e.id, error = %err, "ending an expired exemption failed");
+                }
+            }
+        }
+        Ok(ended)
+    }
+}
+
+/// What a served file rested on at a moment (AD-69; the gate audit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Every required adapter had answered and the policy allowed it.
+    Verdicts,
+    /// The policy allowed it only because active exemptions dropped the
+    /// findings it would act on.
+    Exemption,
+    /// Neither: a verdict was missing, or the policy denied it.
+    None,
+}
+
+impl<S: Store + Send + Sync> Lifecycle<S> {
+    /// How decision `d` of `artifact` was backed at `at` (AD-69, api-v1
+    /// `gateAudit`): the latest completed verdict of each `required`
+    /// adapter recorded by then, judged by `set` (the decision's
+    /// revision) as a published file, with the exemptions of its
+    /// repository active at `at`. Never from the decision's current state
+    /// or basis, which later events change (story 3.3 review F8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn backing_at(
+        &self,
+        set: &PolicySet,
+        d: &Decision,
+        artifact: &Artifact,
+        required: &[String],
+        verdicts: &[Verdict],
+        exemptions: &[Exemption],
+        at: Millis,
+    ) -> Backing {
+        if required.is_empty() {
+            return Backing::None;
+        }
+        let then: Vec<Verdict> = verdicts
+            .iter()
+            .filter(|v| v.created_at <= at)
+            .cloned()
+            .collect();
+        let active: Vec<Exemption> = exemptions
+            .iter()
+            .filter(|e| e.repo_id == d.repo_id && e.digest == artifact.digest && e.active_at(at))
+            .cloned()
+            .collect();
+        let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+        let bare = PolicyInput {
+            required,
+            verdicts: &then,
+            package: &d.package,
+            glob: &glob,
+            born: born(artifact),
+            now: at,
+            exemptions: &[],
+        };
+        let allows = |o: &Outcome| {
+            !matches!(
+                o,
+                Outcome::Pending | Outcome::Deny { .. } | Outcome::Quarantine { .. }
+            )
+        };
+        let without = set.decide(&bare, true);
+        if allows(&without) {
+            return Backing::Verdicts;
+        }
+        if matches!(without, Outcome::Pending) {
+            return Backing::None;
+        }
+        let with = PolicyInput {
+            exemptions: &active,
+            ..bare
+        };
+        if allows(&set.decide(&with, true)) {
+            Backing::Exemption
+        } else {
+            Backing::None
+        }
     }
 }
 
@@ -3044,17 +4291,117 @@ fn approval_basis(revision: &str, verdicts: &[Verdict]) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
-/// Story 3.3 crit 5 hook: whether a rescan withdrew the malicious finding
-/// of a digest that was published (the one automatic release of a
-/// `policy.malicious` quarantine, counted as `released_clean`). Until
-/// then a malicious quarantine is released only by an exemption or an
-/// admin (OQ-31; review F5).
-fn malicious_withdrawn_by_rescan(
-    _d: &Decision,
-    _was_published: bool,
-    _verdicts: &[Verdict],
-) -> bool {
-    false
+/// Story 3.3 crit 5: whether a rescan withdrew the malicious finding of a
+/// digest that was published (the one automatic release of a
+/// `policy.malicious` quarantine, counted as `released_clean`); otherwise
+/// a malicious quarantine is released only by an exemption or an admin
+/// (OQ-31; review F5). The caller decides again: a release happens only
+/// when the policy now allows the file.
+fn malicious_withdrawn_by_rescan(was_published: bool, rescanned: bool) -> bool {
+    was_published && rescanned
+}
+
+/// What a verdict recorded in the evaluating transaction answers (story
+/// 3.3 review F3): only a rescan by the same adapter withdraws a finding.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rescan {
+    /// A verdict is recorded in the same transaction.
+    fresh: bool,
+    /// It is a completed verdict of an adapter whose earlier completed
+    /// verdict of the digest was not clean.
+    withdrew_finding: bool,
+    /// It holds no malware, and an earlier completed verdict of the same
+    /// adapter did.
+    withdrew_malware: bool,
+}
+
+impl Rescan {
+    fn of(new: Option<&Verdict>, all: &[Verdict]) -> Self {
+        let Some(n) = new else {
+            return Self::default();
+        };
+        let earlier = |f: fn(&Verdict) -> bool| {
+            all.iter()
+                .any(|o| o.adapter == n.adapter && o.id != n.id && o.status == "completed" && f(o))
+        };
+        let done = n.status == "completed";
+        Self {
+            fresh: true,
+            withdrew_finding: done && earlier(|o| o.verdict != "clean"),
+            withdrew_malware: done && !has_malware(n) && earlier(has_malware),
+        }
+    }
+}
+
+/// Whether a verdict says the file is malware: a malicious verdict, or a
+/// malware finding.
+fn has_malware(v: &Verdict) -> bool {
+    v.verdict == "malicious"
+        || v.envelope["findings"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f["kind"] == "malware"))
+}
+
+/// Whether write `w` records a publish basis (the store writes the basis
+/// on exactly these: an entry into `published` other than an unyank, or
+/// a published stay naming a new basis).
+fn records_basis(w: &TransitionWrite) -> bool {
+    w.to == DecisionState::Published
+        && (w.extra.publish_basis.is_some()
+            || !matches!(w.from, DecisionState::Published | DecisionState::Yanked))
+}
+
+/// Stamps the required adapters in force on every write that records a
+/// publish basis, so the gate audit judges a download by the set the
+/// decision was published under, not by today's config (story 3.3 review
+/// F9).
+fn stamp_required(writes: &mut [TransitionWrite], required: &[String]) {
+    for w in writes.iter_mut().filter(|w| records_basis(w)) {
+        if w.extra.published_required.is_none() {
+            let mut r = required.to_vec();
+            r.sort();
+            w.extra.published_required = Some(r);
+        }
+    }
+}
+
+/// Keeps, for each adapter with a completed verdict at its announced
+/// (version, epoch), only those of its completed verdicts (story 3.3
+/// review F1): the latest verdict then is one of the current data,
+/// whatever arrived after it from older data (a slow scan, or a replica
+/// whose feed lags).
+fn current_epoch_first(verdicts: &mut Vec<Verdict>, at: &Epochs) {
+    let current = |v: &Verdict| {
+        at.get(&v.adapter)
+            .is_some_and(|(ver, ep)| *ver == v.adapter_version && *ep == v.db_epoch)
+    };
+    let answered: Vec<String> = verdicts
+        .iter()
+        .filter(|v| v.status == "completed" && current(v))
+        .map(|v| v.adapter.clone())
+        .collect();
+    verdicts.retain(|v| v.status != "completed" || !answered.contains(&v.adapter) || current(v));
+}
+
+/// The basis of a decision published because an exemption removed a
+/// denying finding (AD-69).
+pub const BASIS_EXEMPTION: &str = "exemption";
+/// The basis of a decision published without a scan (`allow_unscanned`).
+pub const BASIS_UNSCANNED: &str = "unscanned";
+/// The `released` detail of a policy quarantine a newer verdict cleared.
+pub const RELEASED_CLEAN: &str = "clean";
+
+/// How many decisions `ob` publishes as released clean (AD-68).
+fn released_clean(ob: &Outbox) -> u64 {
+    let n = ob
+        .events
+        .iter()
+        .filter(|e| {
+            e.event_type == ev::DECISION_PUBLISHED
+                && e.payload["detail"]["released"] == RELEASED_CLEAN
+        })
+        .count();
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// When a file came to be, for `min_age`: the upstream publication time

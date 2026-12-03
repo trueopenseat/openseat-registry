@@ -1,6 +1,8 @@
 //! `/api/v1/jobs/*` (job-lease.yaml): long-poll lease, heartbeat, result,
 //! for external workers (E03 adapters, E06 runners). A worker token
-//! granted `(jobs:lease, pool/<name>)` sees only its pools' jobs; the
+//! granted `(jobs:lease, pool/<name>)` sees only its pools' jobs, and
+//! posts a scan job's result only with `(jobs:lease, scanner/<adapter>)`
+//! for its adapter (story 3.3 review F11); the
 //! bootstrap admin and `admin` on `*` see every job (E02 AD-56). Any other
 //! caller is refused: `401` without a valid credential, else `403`.
 
@@ -32,7 +34,10 @@ fn body<T: serde::de::DeserializeOwned>(raw: &Bytes) -> Result<T, Error> {
 
 /// The pools the caller may lease from, or why it may not lease.
 async fn pools(state: &State, headers: &HeaderMap) -> Result<Pools, Error> {
-    let c = caller(state, headers).await?;
+    pools_of(&caller(state, headers).await?)
+}
+
+fn pools_of(c: &registry_auth::Caller) -> Result<Pools, Error> {
     if c.is_anonymous() {
         return Err(super::unauthorized());
     }
@@ -73,8 +78,12 @@ pub(super) async fn result(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let pools = pools(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
+    let pools = pools_of(&c)?;
     let r: JobResult = body(&raw)?;
-    let status = state.lease.result_in(&id, r, &pools).await?;
+    let status = state
+        .lease
+        .result_in(&id, r, &pools, &c.lease_scanners())
+        .await?;
     Ok((StatusCode::OK, axum::Json(json!({ "status": status }))).into_response())
 }

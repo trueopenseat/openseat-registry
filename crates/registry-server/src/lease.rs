@@ -35,6 +35,48 @@ pub struct LeaseBackend {
     /// Where scan reports are written (AD-61).
     pub blobs: BlobStore,
     pub metrics: Metrics,
+    /// When this process handed out each scan job it still waits on, for
+    /// `registry.scan.exec.duration` (a result posted to another replica
+    /// records no sample).
+    pub leased_at: std::sync::Mutex<std::collections::HashMap<JobId, i64>>,
+    /// Test fixtures (the adapter kit's harness hooks, story 3.3): every
+    /// signed blob read waits this long first (a slow-scan fixture for the
+    /// `heartbeat` scenario)…
+    #[cfg(feature = "test-fixtures")]
+    pub test_blob_delay_ms: std::sync::atomic::AtomicU64,
+    /// …and this many next scan leases get an already expired blob URL
+    /// (the `blob_url` scenario).
+    #[cfg(feature = "test-fixtures")]
+    pub test_expired_urls: std::sync::atomic::AtomicU64,
+}
+
+impl LeaseBackend {
+    /// The test fixtures' blob read delay (none in a release build).
+    pub async fn test_blob_delay(&self) {
+        #[cfg(feature = "test-fixtures")]
+        {
+            let ms = self
+                .test_blob_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
+    }
+
+    /// Whether the test fixtures ask for this URL to be expired already.
+    fn test_expired_url(&self) -> bool {
+        #[cfg(feature = "test-fixtures")]
+        {
+            use std::sync::atomic::Ordering;
+            return self
+                .test_expired_urls
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+        }
+        #[allow(unreachable_code)]
+        false
+    }
 }
 
 /// After a job went `dead`: a dead scan by a required adapter quarantines
@@ -48,6 +90,12 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
         return;
     };
     let quarantined = match job.payload["adapter"].as_str() {
+        // Every attempt answered from data at another epoch (story 3.3
+        // review F4): what waits on it, and what it re-judged, fails
+        // closed.
+        Some(adapter) if job.last_error.as_deref() == Some(STALE_EPOCH) => {
+            lifecycle.scan_stale_for(digest, adapter).await
+        }
         Some(adapter) => lifecycle.scan_dead_for(digest, adapter).await,
         None => lifecycle.scan_dead_digest(digest).await,
     };
@@ -61,6 +109,10 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
         }
     }
 }
+
+/// The job error of a scan result refused for its data epoch (story 3.3
+/// review F4).
+pub const STALE_EPOCH: &str = "scan.stale_epoch";
 
 fn job_id(text: &str) -> Result<JobId> {
     text.parse()
@@ -177,6 +229,16 @@ impl LeaseBackend {
                 self.lifecycle.scan_unsupported(digest, &adapter).await?;
                 complete(stored).await
             }
+            ScanStatus::Completed if self.stale(job, &adapter, &env.scanner.db_version).await? => {
+                // Answered from data at an epoch that is neither the job's
+                // nor the announced one (a replica whose feed lags): not
+                // recorded, retried; once the attempts run out the job is
+                // dead and fails closed (story 3.3 review F4, INV-6).
+                tracing::warn!(job = %job.id, %adapter, db_version = %env.scanner.db_version, "a scan answered from data at another epoch; retried");
+                let after = self.jobs.fail(job, r.fencing, STALE_EPOCH).await?;
+                after_dead(&self.lifecycle, &after).await;
+                Ok(ResultStatus::Recorded)
+            }
             ScanStatus::Completed => {
                 let stored = self.store_reports(&env, &result).await?;
                 // The verdict first: a crash before the completion leaves a
@@ -204,6 +266,19 @@ impl LeaseBackend {
                         .lifecycle
                         .scanner(&adapter)
                         .map_or("unknown", |s| s.egress.as_str());
+                    let leased = self
+                        .leased_at
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| m.remove(&job.id));
+                    if let Some(at) = leased {
+                        let ran = self.clock.now().saturating_sub(at);
+                        self.metrics.scan_executed(
+                            Duration::from_millis(u64::try_from(ran).unwrap_or(0)),
+                            &adapter,
+                            egress,
+                        );
+                    }
                     self.metrics.scan_finished(
                         Duration::from_millis(u64::try_from(waited).unwrap_or(0)),
                         &adapter,
@@ -214,6 +289,22 @@ impl LeaseBackend {
                 Ok(status)
             }
         }
+    }
+
+    /// Whether a completed scan answered at `db_version` is stale: the
+    /// adapter announced an epoch, and `db_version` is neither it nor the
+    /// epoch the job was keyed at (story 3.3 review F4). Epochs are opaque,
+    /// so an answer at the job's own older epoch is taken (F1 ranks it
+    /// below the announced epoch's).
+    async fn stale(&self, job: &Job, adapter: &str, db_version: &str) -> Result<bool> {
+        if job.payload["db_epoch"].as_str() == Some(db_version) {
+            return Ok(false);
+        }
+        Ok(
+            registry_store::TrustRepo::scanner_state(&self.store, adapter)
+                .await?
+                .is_some_and(|s| s.db_epoch != db_version),
+        )
     }
 
     /// Writes each report as a blob and returns the envelope to store,
@@ -292,11 +383,14 @@ impl LeaseBackend {
             && j.kind == kind::SCAN
         {
             let margin = i64::try_from(self.url_margin.as_millis()).unwrap_or(0);
-            let exp = self
-                .clock
-                .now()
-                .saturating_add(j.timeout_ms)
-                .saturating_add(margin);
+            let exp = if self.test_expired_url() {
+                self.clock.now().saturating_sub(1000)
+            } else {
+                self.clock
+                    .now()
+                    .saturating_add(j.timeout_ms)
+                    .saturating_add(margin)
+            };
             payload["blob_url"] = serde_json::Value::from(signer.url(
                 self.repos.public_url(),
                 digest,
@@ -349,10 +443,43 @@ impl LeaseBackend {
         Ok(true)
     }
 
+    /// A rescan of an epoch the adapter has moved past (AD-62: a newer
+    /// epoch supersedes a run; its unstarted jobs are skipped at lease):
+    /// completed `skipped` instead of handed out. Returns whether it was.
+    async fn superseded(&self, j: &Job) -> Result<bool> {
+        if j.kind != kind::SCAN || j.payload["cause"] != "rescan" {
+            return Ok(false);
+        }
+        let Some(adapter) = j.payload["adapter"].as_str() else {
+            return Ok(false);
+        };
+        let Some(now) = registry_store::TrustRepo::scanner_state(&self.store, adapter).await?
+        else {
+            return Ok(false);
+        };
+        if j.payload["db_epoch"] == now.db_epoch.as_str() {
+            return Ok(false);
+        }
+        self.jobs
+            .complete(
+                j,
+                j.fencing,
+                &j.idempotency_key,
+                Some(serde_json::json!({ "skipped": "superseded", "db_epoch": now.db_epoch })),
+                Outbox::new(),
+            )
+            .await?;
+        Ok(true)
+    }
+
     /// Whether the work of a leased job is no longer needed: a scan whose
-    /// digest no decision waits on any more.
+    /// digest no decision waits on any more. A rescan (or a manual one) is
+    /// never called off: it re-judges what is already decided (AD-62).
     async fn cancelled(&self, j: &Job) -> Result<bool> {
         if j.kind != kind::SCAN {
+            return Ok(false);
+        }
+        if matches!(j.payload["cause"].as_str(), Some("rescan" | "manual")) {
             return Ok(false);
         }
         // An advisory verdict is recorded whenever it arrives (R1), so an
@@ -411,6 +538,13 @@ impl LeaseBackend {
         let ttl = i64::try_from(self.jobs.config().lease_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut granted = Vec::with_capacity(jobs.len());
         for j in jobs {
+            match self.superseded(&j).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(job = %j.id, code = %e.code, error = %e.message, "the epoch check failed; the job is leased");
+                }
+            }
             match self.egress_refused(&j).await {
                 Ok(true) => {}
                 Ok(false) => granted.push(j),
@@ -420,6 +554,16 @@ impl LeaseBackend {
                 Err(e) => {
                     tracing::warn!(job = %j.id, code = %e.code, error = %e.message, "the egress check failed; the job is held back");
                 }
+            }
+        }
+        if let Ok(mut at) = self.leased_at.lock() {
+            let now = self.clock.now();
+            // A bounded map: entries of results posted elsewhere go.
+            if at.len() > 10_000 {
+                at.clear();
+            }
+            for j in granted.iter().filter(|j| j.kind == kind::SCAN) {
+                at.insert(j.id, now);
             }
         }
         Ok(granted
@@ -450,9 +594,29 @@ impl LeaseBackend {
         })
     }
 
-    /// A result posted by a caller limited to `pools`.
-    pub async fn result_in(&self, job: &str, r: JobResult, pools: &Pools) -> Result<ResultStatus> {
-        self.visible_job(job_id(job)?, pools).await?;
+    /// A result posted by a caller limited to `pools`, and, for a scan
+    /// job, to the adapters `scanners` names (`None`: any; story 3.3
+    /// review F11): a worker records verdicts only for the adapter its
+    /// token answers for.
+    pub async fn result_in(
+        &self,
+        job: &str,
+        r: JobResult,
+        pools: &Pools,
+        scanners: &Option<Vec<String>>,
+    ) -> Result<ResultStatus> {
+        let j = self.visible_job(job_id(job)?, pools).await?;
+        if j.kind == kind::SCAN
+            && let Some(s) = scanners
+        {
+            let adapter = j.payload["adapter"].as_str().unwrap_or_default();
+            if !s.iter().any(|n| n == adapter) {
+                return Err(registry_auth::caller::forbidden(
+                    registry_auth::Action::JobsLease,
+                    &registry_auth::Target::Scanner(adapter),
+                ));
+            }
+        }
         self.post_result(job, r).await
     }
 }
@@ -480,6 +644,7 @@ impl LeaseClient for LeaseBackend {
                 Some((h, q)) => (h, Some(q)),
                 None => (after, None),
             };
+            self.test_blob_delay().await;
             let mut body = self.repos.open_signed(hex, query, None).await?;
             if body.total > limits.max_bytes {
                 return Err(Error::new(
@@ -514,5 +679,30 @@ impl LeaseClient for LeaseBackend {
     fn result(&self, job: &str, result: JobResult) -> BoxFuture<'_, Result<ResultStatus>> {
         let job = job.to_owned();
         Box::pin(async move { self.post_result(&job, result).await })
+    }
+
+    /// An embedded adapter's announcement (AD-62), as itself.
+    fn announce(
+        &self,
+        name: &str,
+        version: &str,
+        db_epoch: &str,
+    ) -> BoxFuture<'_, Result<registry_worker_kit::Announced>> {
+        let (name, version, db_epoch) = (name.to_owned(), version.to_owned(), db_epoch.to_owned());
+        Box::pin(async move {
+            let (changed, run) = self
+                .lifecycle
+                .announce(
+                    &registry_types::Principal::worker(&name),
+                    &name,
+                    &version,
+                    &db_epoch,
+                )
+                .await?;
+            Ok(registry_worker_kit::Announced {
+                changed,
+                rescan_run: run.map(|r| r.to_string()),
+            })
+        })
     }
 }

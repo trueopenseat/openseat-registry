@@ -93,6 +93,9 @@ openseat_error::codes! {
         PolicyDeniedFinding => "policy.denied_finding", None, Publisher;
         PolicyExemptionRequired => "policy.exemption_required", Some(409), Caller;
         PolicyEvaluationFailed => "policy.evaluation_failed", None, Registry;
+        // E03 story 3.3 (AD-67): exemptions.
+        PolicyExemptionTooLong => "policy.exemption_too_long", Some(400), Caller;
+        PolicyFindingUnknown => "policy.finding_unknown", Some(400), Caller;
         JobsEgressRefused => "jobs.egress_refused", None, Registry;
     }
 }
@@ -104,7 +107,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(83));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(85));
     }
 
     #[test]

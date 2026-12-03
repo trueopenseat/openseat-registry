@@ -578,3 +578,262 @@ async fn a_heartbeat_tells_a_scan_nobody_waits_for_to_cancel() {
         reg.stop().await;
     }
 }
+
+// ---- Story 3.3 code review (G3, G6, G7): rescans at the lease ----
+
+/// TIMINGS with a rescan rate high enough that every rescan is due at
+/// once, and a job lease that never runs out between a lease and its
+/// result. These tests never let a lease expire; with TIMINGS' 600ms
+/// (meant for crit 6's expiry) a slow runner took longer than that
+/// between `next_scan` and its result post, and the result was refused
+/// `jobs.lease_lost` at the job's own fencing number.
+fn rescan_timings(max_rate: u32) -> String {
+    let timings = TIMINGS.replace("lease_ttl = \"600ms\"", "lease_ttl = \"60s\"");
+    assert_ne!(timings, TIMINGS, "TIMINGS sets jobs.lease_ttl");
+    format!("{timings}[rescan]\nmax_rate = {max_rate}\npage_size = 100\n")
+}
+
+/// Uploads `name` 1.0 to `stubs` and publishes it on a clean verdict
+/// posted by this test (the stub is an external worker nobody runs).
+async fn published(reg: &Reg, name: &str) -> String {
+    let up = reg
+        .upload(
+            "stubs",
+            name,
+            "1.0",
+            registry_testkit::stub_archive(name, "1.0", None, None),
+        )
+        .await;
+    let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+    let job = next_scan(reg).await;
+    let r = reg
+        .post(
+            &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+            clean_result(&job, &job["fencing"]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    reg.wait_state(&decision, "published").await;
+    decision
+}
+
+/// Announces `epoch` for the stub as the admin.
+async fn announce(reg: &Reg, epoch: &str) {
+    let r = reg
+        .send(
+            reg.http
+                .put(format!("{}/api/v1/scanners/stub/state", reg.base))
+                .bearer_auth(&reg.token)
+                .json(&json!({ "version": "1", "db_epoch": epoch })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+}
+
+/// The rescan scan jobs at `epoch`, once `n` exist.
+async fn rescans_at(reg: &Reg, epoch: &str, n: usize) -> Vec<Value> {
+    for _ in 0..400 {
+        let jobs: Vec<Value> = reg
+            .jobs("scan")
+            .await
+            .into_iter()
+            .filter(|j| j["payload"]["cause"] == "rescan" && j["payload"]["db_epoch"] == epoch)
+            .collect();
+        if jobs.len() >= n {
+            return jobs;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the {epoch} rescans were never enqueued");
+}
+
+/// G3 (crit 3, OKR-6): with every rescan due, an upload's scan arriving
+/// after them is leased first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_scan_is_leased_before_due_rescans() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        for n in ["r1", "r2", "r3"] {
+            published(&reg, n).await;
+        }
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 3).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reg.upload(
+            "stubs",
+            "urgent",
+            "1.0",
+            registry_testkit::stub_archive("urgent", "1.0", None, None),
+        )
+        .await;
+        let first = next_scan(&reg).await;
+        assert_eq!(first["payload"]["cause"], "upload", "{first}");
+        let second = next_scan(&reg).await;
+        assert_eq!(second["payload"]["cause"], "rescan", "{second}");
+        reg.stop().await;
+    }
+}
+
+/// G6: a rescan of an epoch a newer announcement superseded is completed
+/// `skipped` at the lease, never handed out; the newer run's is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_rescan_is_skipped_at_the_lease() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        published(&reg, "old").await;
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 1).await;
+        announce(&reg, "e2").await;
+        rescans_at(&reg, "e2", 1).await;
+        let job = next_scan(&reg).await;
+        assert_eq!(job["payload"]["db_epoch"], "e2", "{job}");
+        let stale = rescans_at(&reg, "e1", 1).await.remove(0);
+        assert_eq!(stale["state"], "done", "{stale}");
+        assert_eq!(stale["result"]["skipped"], "superseded", "{stale}");
+        reg.stop().await;
+    }
+}
+
+/// G7: a rescan of a published file (no decision waits on it) is never
+/// told to cancel by its heartbeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescan_is_never_called_off_by_its_heartbeat() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        published(&reg, "kept").await;
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 1).await;
+        let job = next_scan(&reg).await;
+        assert_eq!(job["payload"]["cause"], "rescan", "{job}");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/heartbeat", job["id"].as_str().unwrap()),
+                json!({ "fencing": job["fencing"] }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            r.json()["cancel"],
+            false,
+            "a rescan re-judges what is published"
+        );
+        reg.stop().await;
+    }
+}
+
+/// A completed stub result for `job` answered from data at `epoch`.
+fn clean_at(job: &Value, epoch: &str) -> Value {
+    let mut env = envelope(job, "completed", "clean");
+    env["scanner"]["db_version"] = json!(epoch);
+    json!({
+        "fencing": job["fencing"],
+        "idempotency_key": job["idempotency_key"],
+        "outcome": "done",
+        "result": env,
+    })
+}
+
+/// Answers the next `attempts` leases of a scan from data at `epoch`.
+async fn answer_at(reg: &Reg, epoch: &str, attempts: i64) {
+    for attempt in 1..=attempts {
+        let job = next_scan(reg).await;
+        assert_eq!(job["attempt"], attempt, "{job}");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                clean_at(&job, epoch),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    }
+}
+
+/// Story 3.3 review F4: a result answered from data at an epoch that is
+/// neither its job's nor the announced one (a replica whose feed lags) is
+/// never recorded; it is retried, and once the attempts run out the scan
+/// is dead and fails closed: a waiting upload and a published file it
+/// re-judged both end `lifecycle.scanner_unavailable`, and only a verdict
+/// at the announced epoch releases the published one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_epoch_answer_is_retried_then_fails_closed() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        let kept = published(&reg, "kept").await;
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 1).await;
+        // The rescan of the published file, answered at e0 every time.
+        answer_at(&reg, "e0", 5).await;
+        let d = reg.wait_state(&kept, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
+        let rescan = rescans_at(&reg, "e1", 1).await.remove(0);
+        assert_eq!(rescan["state"], "dead", "{rescan}");
+        // A re-evaluation (a policy change) finds only the verdict from
+        // before e1: it releases nothing.
+        let r = reg
+            .send(
+                reg.http
+                    .put(format!(
+                        "{}/api/v1/orgs/default/repos/stubs/policy",
+                        reg.base
+                    ))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/toml")
+                    .body("api = 1\n[exemptions]\nmax_ttl = \"7d\"\n"),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.json());
+        let before = d["policy_revision"].clone();
+        let moved = reg
+            .wait_json_admin(&format!("/api/v1/decisions/{kept}"), |v| {
+                v["policy_revision"] != before
+            })
+            .await;
+        assert_eq!(moved["state"], "quarantined", "{moved}");
+        let digest = rescan["payload"]["digest"].as_str().unwrap().to_owned();
+        let v = reg.admin_get(&format!("/api/v1/digests/{digest}")).await;
+        assert!(
+            v.json()["verdicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["db_epoch"] != "e0"),
+            "no stale verdict was recorded: {}",
+            v.json()
+        );
+
+        // An upload whose scan is keyed at e1, answered at e0.
+        let up = reg
+            .upload(
+                "stubs",
+                "lagging",
+                "1.0",
+                registry_testkit::stub_archive("lagging", "1.0", None, None),
+            )
+            .await;
+        let waiting = up.json()["decision_id"].as_str().unwrap().to_owned();
+        answer_at(&reg, "e0", 5).await;
+        let d = reg.wait_state(&waiting, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
+
+        // A manual rescan answered at the announced epoch releases it.
+        let r = reg
+            .post(&format!("/api/v1/decisions/{kept}/rescan"), json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+        let job = next_scan(&reg).await;
+        assert_eq!(job["payload"]["db_epoch"], "e1", "{job}");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                clean_at(&job, "e1"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&kept, "published").await;
+        reg.stop().await;
+    }
+}

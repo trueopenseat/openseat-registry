@@ -79,7 +79,7 @@ pub(crate) fn artifact_prefixed(r: &AnyRow, p: &str) -> StoreResult<Artifact> {
 
 pub(crate) const DECISION_COLS: &str = "id, created_at, updated_at, revision, repo_id, \
     artifact_id, policy_revision, current, state, reason, flagged, package, version, filename, \
-    not_before";
+    not_before, publish_basis, published_required, derived_from_decision_id";
 
 pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
     Ok(Decision {
@@ -98,6 +98,11 @@ pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
         version: get(r, "version")?,
         filename: get(r, "filename")?,
         not_before: get(r, "not_before")?,
+        publish_basis: get(r, "publish_basis")?,
+        published_required: get::<Option<String>>(r, "published_required")?
+            .and_then(|t| serde_json::from_str(&t).ok()),
+        derived_from: get::<Option<String>>(r, "derived_from_decision_id")?
+            .and_then(|t| t.parse().ok()),
     })
 }
 
