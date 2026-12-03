@@ -3,7 +3,6 @@
 
 use bytes::Bytes;
 use registry_blob::{BlobStore, bytes_stream};
-use registry_lifecycle::policy::RequiredClean;
 use registry_lifecycle::{Egress, Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source, Staged};
 use registry_store::kinds::render_job;
 use registry_store::{
@@ -68,7 +67,6 @@ async fn setup() -> (
     let lc = Lifecycle::new(
         store,
         blobs.clone(),
-        Arc::new(RequiredClean),
         vec![ScannerReg {
             name: "stub".into(),
             required: true,
@@ -427,7 +425,6 @@ fn lifecycle_without_scanners(lc: &Lifecycle<SqlStore>, blobs: &BlobStore) -> Li
     Lifecycle::new(
         lc.store().clone(),
         blobs.clone(),
-        Arc::new(RequiredClean),
         vec![],
         Arc::new(SystemClock),
     )
@@ -633,7 +630,6 @@ fn lifecycle_with(
     Lifecycle::new(
         lc.store().clone(),
         blobs.clone(),
-        Arc::new(RequiredClean),
         scanners,
         Arc::new(SystemClock),
     )

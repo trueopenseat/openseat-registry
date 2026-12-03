@@ -565,6 +565,7 @@ async fn a_heartbeat_tells_a_scan_nobody_waits_for_to_cancel() {
                     reason: None,
                     expected_revision: None,
                     membership: MembershipOp::None,
+                    extra: Default::default(),
                 }],
                 Outbox::new(),
                 registry_types::time::now_ms(),

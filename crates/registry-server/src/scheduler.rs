@@ -64,6 +64,34 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
+/// `policy.reevaluate` (AD-65): a repository after a policy change, or
+/// one file at its min_age timer. No scans.
+struct ReevaluateHandler(Arc<AppState>);
+
+impl InternalHandler for ReevaluateHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(async move {
+            let lc = self.0.lifecycle();
+            let text = |k: &str| job.payload[k].as_str().unwrap_or_default().to_owned();
+            let artifact: Option<registry_types::id::ArtifactId> = text("artifact_id").parse().ok();
+            let repo: Option<registry_types::id::RepoId> = text("repo_id").parse().ok();
+            match (artifact, repo) {
+                (Some(a), _) => {
+                    lc.reevaluate_artifact(a).await?;
+                }
+                (None, Some(r)) => {
+                    lc.reevaluate_repo(r).await?;
+                }
+                _ => tracing::warn!(job = %job.id, "policy.reevaluate without a repository"),
+            }
+            Ok(Outbox::new())
+        })
+    }
+}
+
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -182,7 +210,7 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
 }
 
 /// The tick's housekeeping: view-cache eviction every tick and, when
-/// `sweeps`, the dead-scan, staging and sign-in sweeps. Each is idempotent (a CAS
+/// `sweeps`, the dead-scan, min_age release, staging and sign-in sweeps. Each is idempotent (a CAS
 /// on the decision revision, TTL and idle cutoffs), so its writes carry no
 /// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
 /// before any of it, and a scheduler that no longer holds it does none of
@@ -203,6 +231,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
     evict_view_cache(state, state.config.scheduler.view_cache_idle.0).await;
     if sweeps {
         sweep_dead_scans(state).await;
+        release_due_holds(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
     }
@@ -228,6 +257,16 @@ async fn sweep_dead_scans(state: &AppState) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "listing dead scans failed"),
+    }
+}
+
+/// Releases the min_age holds that are due (OQ-39) even when their timer
+/// job went dead or fired early (story 3.2 review F11).
+async fn release_due_holds(state: &AppState) {
+    match state.lifecycle().release_due_holds(100).await {
+        Ok(n) if n > 0 => tracing::info!(moved = n, "released due min_age holds"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "the min_age release sweep failed"),
     }
 }
 
@@ -304,12 +343,14 @@ fn start_workers(
     let fetch: Arc<dyn InternalHandler> = Arc::new(FetchHandler(state.repos.clone()));
     let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
     let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
+    let reevaluate: Arc<dyn InternalHandler> = Arc::new(ReevaluateHandler(state.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
         (kind::PROXY_FETCH, "fetch", fetch),
         (kind::PROXY_SEED, "seed", seed),
         (kind::PROXY_SEED_PACKAGE, "seed-package", seed_package),
+        (kind::POLICY_REEVALUATE, "reevaluate", reevaluate),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

@@ -78,6 +78,9 @@ pub struct Decision {
     pub package: String,
     pub version: String,
     pub filename: String,
+    /// E03 (AD-64, OQ-39): a `scanning` decision younger than its
+    /// policy's `min_age` is released at this time.
+    pub not_before: Option<Millis>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +280,8 @@ pub struct NewJob {
     pub timeout_ms: i64,
     /// The worker pool of an external kind (E02 AD-56).
     pub pool: Option<String>,
+    /// E03: not leased before this time (a timer, AD-65); `None`: now.
+    pub not_before: Option<Millis>,
 }
 
 /// What a lease request asks for.
@@ -405,6 +410,80 @@ pub struct TransitionWrite {
     pub reason: Option<String>,
     pub expected_revision: Option<i64>,
     pub membership: MembershipOp,
+    /// E03: what else the write sets on the decision (story 3.2).
+    pub extra: DecisionExtra,
+}
+
+/// What a transition sets beside the state (E03 story 3.2). A write may
+/// keep the state (`from == to`): a policy-revision move, a flag change, a
+/// min_age timer or an approval that does not complete a review.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecisionExtra {
+    /// The policy revision the decision is now under (AD-65).
+    pub policy_revision: Option<String>,
+    /// The full flag set (AD-68): replaces the `decision_flags` rows of
+    /// the decision's (repository, artifact) and sets `flagged`.
+    pub flags: Option<Vec<Flag>>,
+    /// `Some(x)`: sets `not_before` to `x`.
+    pub not_before: Option<Option<Millis>>,
+    /// An approval row to insert (AD-66); a repeat by the same person and
+    /// action is not inserted again.
+    pub approval: Option<Approval>,
+}
+
+/// A finding behind the `flagged` annotation (AD-68).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Flag {
+    pub adapter: String,
+    pub finding_id: String,
+    pub kind: String,
+    pub severity: String,
+}
+
+/// One reviewer action on an `awaiting_review` decision (AD-66).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub repo_id: RepoId,
+    pub artifact_id: ArtifactId,
+    pub decision_id: DecisionId,
+    /// `approve` or `reject`.
+    pub action: String,
+    pub principal_kind: String,
+    pub principal_id: String,
+    /// Who the person is, across their tokens: `<kind>:<id>`.
+    pub person_key: String,
+    pub note: Option<String>,
+    /// What was approved: `sha256:` of the policy revision and the
+    /// digest's completed verdicts. Only approvals on the decision's
+    /// current basis count (review F19).
+    pub basis: String,
+}
+
+/// An organisation default (`repo_id = None`) or repository policy set
+/// (AD-63; policy.schema.json).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySetRow {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    /// Compare-and-set counter (`If-Match`).
+    pub revision: i64,
+    pub org_id: OrgId,
+    pub repo_id: Option<RepoId>,
+    /// The TOML as saved.
+    pub source: String,
+    /// Canonical JSON of the set with defaults applied.
+    pub normalised: String,
+}
+
+/// An effective policy set by its revision hash (immutable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyRevisionRow {
+    pub hash: String,
+    pub created_at: Millis,
+    pub normalised: String,
 }
 
 /// A file of a proxy repository's upstream, as last observed (AD-38).

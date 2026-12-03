@@ -69,7 +69,9 @@ async fn crit1_a_fast_scan_streams_the_bytes_within_the_hold() {
             .unwrap();
         assert_eq!(staged["payload"]["source"], "proxy_fetch");
         // The scan ran at first-fetch priority, over the HTTP lease API.
-        let scans = reg.jobs("scan").await;
+        let scans = reg
+            .wait_jobs("scan", |j| j.first().is_some_and(|s| s["state"] == "done"))
+            .await;
         assert_eq!(scans[0]["priority"], 0);
         assert_eq!(scans[0]["state"], "done");
         // Decided now: the next request is no first fetch.
@@ -1251,6 +1253,7 @@ async fn the_upstream_index_mode_at_its_edges() {
                     reason: None,
                     expected_revision: None,
                     membership: MembershipOp::None,
+                    extra: Default::default(),
                 }],
                 ob,
                 registry_types::time::now_ms(),
