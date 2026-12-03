@@ -201,8 +201,9 @@ jobs:
   # sample and the decide() sample; N and N−1 side by side; the API-surface
   # check; the SDK run from directories outside the checkout, as an author
   # runs it; and the timing mode on this reference runner. release.yml runs
-  # this workflow on each release candidate, so the reports below are
-  # recorded with its kit results.
+  # this workflow on each release candidate, so each candidate's run keeps
+  # the reports below as workflow artefacts (default retention; not a
+  # release-notes record, deferred-work story 4.3).
   extension-kit:
     runs-on: ubuntu-24.04
     steps:
@@ -221,13 +222,26 @@ jobs:
             cp -r "conformance/extension-kit/$kit" "$RUNNER_TEMP/$kit"
             (cd "$RUNNER_TEMP/$kit" && "$bin" ext check . --report "$reports/$kit.json")
           done
+          # The template against its committed golden files (not against
+          # golden files it just wrote), then the author's golden step.
           mkdir "$RUNNER_TEMP/new-type"
+          template="$PWD/conformance/extension-kit/template/golden"
           cd "$RUNNER_TEMP/new-type"
           "$bin" ext new . --name mytype
-          "$bin" ext golden .
+          mkdir golden
+          for f in "$template"/*.json; do sed 's/__TYPE__/mytype/g' "$f" >"golden/$(basename "$f")"; done
           "$bin" ext check . --report "$reports/template.json"
+          "$bin" ext golden .
+          "$bin" ext check .
       - name: Timing mode (Starlark versus native render p99)
-        run: cargo test -p registry-ext --release --locked --test measure -- --ignored --nocapture
+        run: |
+          cargo test -p registry-ext --release --locked --test measure -- --ignored --nocapture
+          # The record is complete: a ratio per render and scale, and the
+          # runner it was measured on.
+          jq -e '(.render_p99 | length) >= 6
+            and all(.render_p99[]; (.ratio | type) == "number" and .ratio > 0 and .runs > 0)
+            and (.runner.commit | type) == "string" and (.runner.rustc | type) == "string"' \
+            target/tmp/conformance/ext-measure.json
       - name: Extension kit reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -236,7 +250,7 @@ jobs:
           path: |
             target/conformance/extension-kit/
             target/tmp/conformance/ext-measure.json
-          if-no-files-found: warn
+          if-no-files-found: error
 
   # Story 2.3 crit 7 (E02 R6): the real GitHub path. The job starts
   # openseat-registry, saves a ci rule for GitHub's issuer, exchanges its
@@ -406,6 +420,11 @@ jobs:
           for i in $(seq 1 50); do curl -fsS http://127.0.0.1:18470/readyz && break; sleep 0.2; done
           curl -fsS http://127.0.0.1:18470/readyz
           kill %1
+          # The SDK in the archive: the guide beside the binary, and the
+          # binary's own `ext check` on the third-party sample.
+          test -s "$(dirname "$bin")/AUTHORING-EXTENSIONS.md"
+          cp -r conformance/extension-kit/sample "$RUNNER_TEMP/static-sample"
+          (cd "$RUNNER_TEMP/static-sample" && "$bin" ext check .)
       - name: .deb on Ubuntu 22.04 and 24.04 (non-root)
         run: |
           for v in 22.04 24.04; do

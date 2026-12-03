@@ -443,6 +443,16 @@ mod tests {
         }
     }
 
+    /// The api is checked before the rest of the declaration: a newer
+    /// api's script with a key this api lacks is refused for its api.
+    #[test]
+    fn the_api_is_checked_before_the_other_keys() {
+        match parse(&declared(json!({"api": 2, "newkey": 1})), &Apis::HOST) {
+            Err(Refused::Api(2, m)) => assert!(m.starts_with("ext.api_unsupported"), "{m}"),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+
     #[test]
     fn a_plain_declaration_loads() {
         let d = parse(&declared(json!({})), &Apis::HOST).unwrap();

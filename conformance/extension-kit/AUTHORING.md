@@ -18,7 +18,8 @@ mkdir my-type && cd my-type
 openseat-registry ext new . --name mytype
 ```
 
-`ext new` writes three files into an empty directory:
+`ext new` writes three files into an empty directory (dot-files such as
+`.git` from `git init` may be there already):
 
 | File | What it is |
 |---|---|
@@ -113,6 +114,8 @@ Parsers return `None` rather than failing, so you choose the refusal code.
 
 `cases.json` is a list of `{name, function, input}`. A case name is
 letters, digits, `-`, `_` and `.`; its golden file is `golden/<name>.json`.
+Two names may not differ only in letter case (some filesystems would give
+them one golden file).
 
 | `function` | `input` |
 |---|---|
@@ -129,6 +132,8 @@ An `archive` is built by the kit:
 - `{"zip": [[path, text], …]}`: a deflated `.zip`;
 - `{"raw": text}`: bytes as given (not an archive).
 
+`hex` must decode; the kit refuses a case file that does not, by case name.
+
 Write a case for each refusal code your type has, for each document it
 renders, and for the edges of its format (a missing manifest, an unknown
 field, a wrong name or version, an empty package list).
@@ -140,8 +145,13 @@ openseat-registry ext golden .
 ```
 
 This runs every case and writes `golden/<case>.json`: `{"ok": …}` for a
-result (a render's docs with `key`, `variant`, `media_type` and `body`) or
+result (a render's docs with `key`, `variant`, `media_type` and `body`;
+`body_hex` instead of `body` for bytes that are not UTF-8) or
 `{"err": "<code>"}` for a refusal. Messages are not compared, only codes.
+A fault of the machine rather than the script (a wall clock passed on a
+slow or busy machine) is never recorded: `ext golden` stops naming the
+case, and you run it again. `ext golden` writes only into a real `golden/`
+directory, never through a symbolic link.
 **Read every file before you commit it**: the golden files are your type's
 contract. Run `ext golden` again only when you mean to change it.
 
@@ -151,12 +161,15 @@ contract. Run `ext golden` again only when you mean to change it.
 openseat-registry ext check .
 ```
 
-The kit loads the script exactly as the registry does (same limits, same
-api check), runs every case and compares with `golden/`. It exits 0 when
-all pass. A difference names the case and, for a render, the document:
+The kit loads the script as the registry does, with the default limits
+(host-api-v1 Limits) and the same api check, runs every case and compares
+with `golden/`. An operator may set lower limits for your type; a case
+that passes the kit can then hit `ext.limit_exceeded` in that registry.
+It exits 0 when all pass. A difference names the case and, for a render,
+the document and the first line that differs:
 
 ```
-case `render-package-two-files`: doc `index/demo/` (variant default): body differs at byte 61: expected …, got …
+case `render-package-two-files`: doc `index/demo/` (variant default): body differs at line 3 (byte 61): expected line "…", got "…"
 ```
 
 `--report <file>` also writes the result as JSON, for CI. Run `ext check`
@@ -183,6 +196,13 @@ Then create a repository of the type (`"repo_type": "mytype"`) and upload
 to its `upload` route. Uploads are validated, scanned, gated and published
 like a native type's; every artifact and document records the script's
 digest. Replacing the script re-renders the type's documents.
+
+Publishing is fail-closed: an upload is published only once every
+required scanner has a verdict for it. Your type's media types (the
+`media_types` of `repo_type(...)`) are new to the registry, so the operator
+must also configure a required scanner whose `media_types` include them
+(`[scanners.<name>]`, `required = true`); until then an upload of your type
+stays unpublished.
 
 A script declaring an `api` the registry does not run is refused at load
 with `ext.api_unsupported`, naming the versions it runs.

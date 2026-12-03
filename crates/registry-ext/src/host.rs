@@ -186,6 +186,15 @@ impl Host for RegistryHost {
                         "repo_type() takes keyword arguments only".to_owned(),
                     ));
                 }
+                // From here on the script's own api decides what it lacks
+                // (until now the newest's did): N−1 keeps what N removed.
+                if let Some(api) = kwargs
+                    .get("api")
+                    .and_then(Json::as_u64)
+                    .filter(|a| self.apis.runs(*a))
+                {
+                    self.api = api;
+                }
                 if self.declared.replace(kwargs).is_some() {
                     return Err(HostFault::Error(
                         "repo_type() is called twice; a script defines one type".to_owned(),

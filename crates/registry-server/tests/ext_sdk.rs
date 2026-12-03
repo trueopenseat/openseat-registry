@@ -144,6 +144,66 @@ fn the_sdk_proves_a_type_outside_the_repository() {
     );
 }
 
+/// `ext check --report`: the report names the script by file name, not
+/// the author's local path; a report that cannot be written still prints
+/// the result first.
+#[test]
+fn the_report_holds_no_local_path_and_never_hides_the_result() {
+    let outside = tempfile::tempdir().unwrap();
+    let sample = outside.path().join("datapack");
+    copy_dir(&kit_root().join("sample"), &sample);
+    let report = outside.path().join("report.json");
+    let o = ext(
+        &[
+            "check",
+            sample.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+        ],
+        outside.path(),
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(r["script"], "datapack.star");
+    let raw = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        !raw.contains(outside.path().to_str().unwrap()),
+        "the local path is in the report: {raw}"
+    );
+
+    // A failing check with a report in a missing directory: the FAIL
+    // lines come first, then the write error.
+    let golden = sample.join("golden/validate-ok.json");
+    std::fs::write(&golden, "{\"ok\": 1}\n").unwrap();
+    let missing = outside.path().join("no/such/dir/report.json");
+    let o = ext(
+        &["check", ".", "--report", missing.to_str().unwrap()],
+        &sample,
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("FAIL case `validate-ok`"), "{}", text(&o));
+    assert!(err.contains("cannot write"), "{}", text(&o));
+}
+
+/// The template checked against its committed golden files, as an author
+/// gets it from `ext new` (CI runs the same from outside the checkout).
+#[test]
+fn a_new_project_passes_the_template_golden_files_through_the_cli() {
+    let outside = tempfile::tempdir().unwrap();
+    let o = ext(&["new", ".", "--name", "mytype"], outside.path());
+    assert!(o.status.success(), "{}", text(&o));
+    let golden = outside.path().join("golden");
+    std::fs::create_dir(&golden).unwrap();
+    for e in std::fs::read_dir(kit_root().join("template/golden")).unwrap() {
+        let e = e.unwrap();
+        let t = std::fs::read_to_string(e.path()).unwrap();
+        std::fs::write(golden.join(e.file_name()), t.replace("__TYPE__", "mytype")).unwrap();
+    }
+    let o = ext(&["check", "."], outside.path());
+    assert!(o.status.success(), "{}", text(&o));
+}
+
 /// The embedded stub scanner, and the operator's required scanner for the
 /// new type's media type (a type needs one to publish fail-closed), run
 /// below as a scripted stub adapter answering `clean`.

@@ -1,9 +1,10 @@
 //! The golden-file kit (ADR-003, epic R6; story 4.3): runs a case through
 //! the [`RepoType`] trait, so the same case checks a Starlark type and,
 //! through this adapter, a native one; `decide` cases run a policy script.
-//! A case's output is canonical JSON: docs carry their body as text;
-//! refusals compare by code (messages are free text and differ between
-//! implementations). The SDK (`openseat-registry ext new|golden|check`,
+//! A case's output is canonical JSON: docs carry their body as text (as
+//! `body_hex` when the bytes are not UTF-8); refusals compare by code
+//! (messages are free text and differ between implementations), and a
+//! machine fault is marked so it is never recorded. The SDK (`openseat-registry ext new|golden|check`,
 //! conformance/extension-kit/AUTHORING.md) is a thin shell over
 //! [`load_dir`], [`outputs`], [`write_golden`], [`check`] and
 //! [`new_project`].
@@ -26,6 +27,7 @@ use crate::{Apis, ExtLimits, Pool, StarlarkType};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use registry_repo::types::*;
+use registry_types::RegistryCode;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -216,18 +218,41 @@ pub fn archive(spec: &Value) -> Vec<u8> {
         .to_vec()
 }
 
+/// A refusal compares by code. A fault of the machine rather than the
+/// script (a wall clock passed, a full pool) also carries
+/// `machine_fault`: it depends on where the kit ran, so `ext golden`
+/// refuses to record it and `ext check` fails on it.
 fn refusal(e: TypeError) -> Value {
-    json!({ "err": e.code })
+    match e.fault {
+        Some(RegistryCode::ExtLimitExceeded | RegistryCode::RequestBusy) => {
+            json!({ "err": e.code, "machine_fault": e.message })
+        }
+        _ => json!({ "err": e.code }),
+    }
+}
+
+/// A doc as a golden file holds it: its body as text, or, when the bytes
+/// are not UTF-8, as `body_hex` (so every byte is compared).
+fn doc_json(d: &Doc) -> Value {
+    match std::str::from_utf8(&d.bytes) {
+        Ok(text) => json!({
+            "key": d.key,
+            "variant": d.variant,
+            "media_type": d.media_type,
+            "body": text,
+        }),
+        Err(_) => json!({
+            "key": d.key,
+            "variant": d.variant,
+            "media_type": d.media_type,
+            "body_hex": hex::encode(&d.bytes),
+        }),
+    }
 }
 
 fn docs(r: Result<Vec<Doc>, TypeError>) -> Value {
     match r {
-        Ok(docs) => json!({ "ok": docs.iter().map(|d| json!({
-            "key": d.key,
-            "variant": d.variant,
-            "media_type": d.media_type,
-            "body": String::from_utf8_lossy(&d.bytes),
-        })).collect::<Vec<_>>() }),
+        Ok(docs) => json!({ "ok": docs.iter().map(doc_json).collect::<Vec<_>>() }),
         Err(e) => refusal(e),
     }
 }
@@ -336,6 +361,7 @@ pub fn run_policy(p: &PolicyScript, case: &Value) -> Value {
             Ok(Answer::Allow) => json!({ "ok": "allow" }),
             Ok(Answer::Deny) => json!({ "ok": "deny" }),
             Ok(Answer::NeedsReview) => json!({ "ok": "needs_review" }),
+            Err(f) if f.transient => json!({ "err": f.code.as_str(), "machine_fault": f.message }),
             Err(f) => json!({ "err": f.code.as_str() }),
         },
         other => json!({ "err": format!("kit: a policy script has no function {other}") }),
@@ -377,7 +403,7 @@ pub fn load_dir(dir: &Path, script: Option<&Path>) -> Result<KitDir, String> {
             let mut stars: Vec<PathBuf> = std::fs::read_dir(dir)
                 .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "star"))
+                .filter(|p| p.extension().is_some_and(|x| x == "star") && p.is_file())
                 .collect();
             stars.sort();
             match stars.as_slice() {
@@ -438,15 +464,59 @@ pub fn load_dir(dir: &Path, script: Option<&Path>) -> Result<KitDir, String> {
                 "case `{name}`: a case name is letters, digits, `-`, `_` and `.`"
             ));
         }
-        if !seen.insert(name) {
-            return Err(format!("case `{name}` is named twice"));
+        // Golden files are named after cases, and some filesystems
+        // (macOS, Windows) fold case: `A` and `a` would share one file.
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!(
+                "case `{name}` is named twice (case names differ by more than letter case)"
+            ));
         }
+        archive_input(&c["input"]["archive"]).map_err(|e| format!("case `{name}`: {e}"))?;
     }
     Ok(KitDir {
         script,
         cases,
         golden: dir.join("golden"),
     })
+}
+
+/// Checks a case's `archive` input before [`archive`] builds it: hex that
+/// decodes, and sizes that stay within what the host's own bounds need
+/// to be passed (so a case cannot make the kit allocate without bound).
+fn archive_input(spec: &Value) -> Result<(), String> {
+    const MAX_PADDING: u64 = 2 * crate::MAX_ENTRIES as u64;
+    const MAX_BYTES: u64 = crate::MAX_UNPACKED + crate::MAX_READ;
+    if let Some(s) = spec.get("stub") {
+        for (key, max) in [
+            ("padding", MAX_PADDING),
+            ("padding_bytes", MAX_BYTES),
+            ("manifest_bytes", MAX_BYTES),
+        ] {
+            if let Some(v) = s.get(key)
+                && !v.as_u64().is_some_and(|n| n <= max)
+            {
+                return Err(format!(
+                    "archive stub `{key}` must be a whole number up to {max}"
+                ));
+            }
+        }
+    }
+    for e in spec
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if e.get(2).and_then(Value::as_str) == Some("hex")
+            && hex::decode(e[1].as_str().unwrap_or_default()).is_err()
+        {
+            return Err(format!(
+                "archive entry `{}` is not hex",
+                e[0].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Loads `script` as the subject of `cases`: a policy script when every
@@ -503,24 +573,56 @@ fn golden_text(v: &Value) -> String {
     text
 }
 
+/// Whether `path` is a symbolic link (false when it does not exist).
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 /// Writes each output as `golden/<case>.json` and removes golden files no
 /// case names. Review the diff before committing it: the golden files are
-/// the type's contract.
+/// the type's contract. A project may come from anyone, so nothing is
+/// written or removed through a symbolic link (`golden/` itself or a file
+/// in it), and an output that is a machine fault is not recorded.
 pub fn write_golden(golden: &Path, outputs: &[(String, Value)]) -> Result<(), String> {
+    for (name, out) in outputs {
+        if let Some(m) = out.get("machine_fault") {
+            return Err(format!(
+                "case `{name}`: the machine failed, not the script ({}: {}); nothing written, run again",
+                out["err"].as_str().unwrap_or_default(),
+                m.as_str().unwrap_or_default()
+            ));
+        }
+    }
+    if is_symlink(golden) {
+        return Err(format!(
+            "{} is a symbolic link; golden files are written only into a real directory",
+            golden.display()
+        ));
+    }
     std::fs::create_dir_all(golden)
         .map_err(|e| format!("cannot create {}: {e}", golden.display()))?;
-    for (name, out) in outputs {
-        let path = golden.join(format!("{name}.json"));
-        std::fs::write(&path, golden_text(out))
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    }
-    for orphan in golden_files(golden)?
+    let targets: Vec<(PathBuf, String)> = outputs
+        .iter()
+        .map(|(name, out)| (golden.join(format!("{name}.json")), golden_text(out)))
+        .collect();
+    let orphans: Vec<PathBuf> = golden_files(golden)?
         .into_iter()
         .filter(|f| !outputs.iter().any(|(n, _)| format!("{n}.json") == *f))
-    {
-        let path = golden.join(orphan);
-        std::fs::remove_file(&path)
-            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        .map(|f| golden.join(f))
+        .collect();
+    for path in targets.iter().map(|(p, _)| p).chain(&orphans) {
+        if is_symlink(path) {
+            return Err(format!(
+                "{} is a symbolic link; nothing written",
+                path.display()
+            ));
+        }
+    }
+    for (path, text) in &targets {
+        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    for path in orphans.iter().filter(|p| p.is_file()) {
+        std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -586,9 +688,15 @@ pub fn check(golden: &Path, outputs: &[(String, Value)]) -> Report {
                     continue;
                 }
             },
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 report.failures.push(format!(
                     "case `{name}`: golden/{name}.json is missing; run `openseat-registry ext golden`"
+                ));
+                continue;
+            }
+            Err(e) => {
+                report.failures.push(format!(
+                    "case `{name}`: cannot read golden/{name}.json: {e}"
                 ));
                 continue;
             }
@@ -615,8 +723,22 @@ fn first_difference(a: &str, b: &str) -> String {
         let s = s.get(start..).unwrap_or_default();
         s.chars().take(80).collect()
     };
+    let line = a[..at].matches('\n').count() + 1;
+    let line_of = |s: &str| -> String {
+        let from = s[..at.min(s.len())].rfind('\n').map_or(0, |i| i + 1);
+        s.get(from..)
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(120)
+            .collect()
+    };
     format!(
-        "at byte {at}: expected …{:?}…, got …{:?}…",
+        "at line {line} (byte {at}): expected line {:?}, got {:?} (…{:?}… / …{:?}…)",
+        line_of(a),
+        line_of(b),
         tail(a),
         tail(b)
     )
@@ -660,6 +782,11 @@ pub fn diff(name: &str, expected: &Value, got: &Value) -> Vec<String> {
             out.push(format!(
                 "case `{name}`: doc `{key}` (variant {variant}): media type expected {}, got {}",
                 w["media_type"], h["media_type"]
+            ));
+        }
+        if w["body_hex"] != h["body_hex"] {
+            out.push(format!(
+                "case `{name}`: doc `{key}` (variant {variant}): bytes differ (body_hex)"
             ));
         }
         let (wb, hb) = (
@@ -711,12 +838,17 @@ pub fn new_project(dir: &Path, type_name: &str) -> Result<Vec<PathBuf>, String> 
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // A fresh repository (`.git`, `.gitignore`) counts as empty: the
+    // project's own files are none of these.
     if std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
-        .next()
-        .is_some()
+        .filter_map(Result::ok)
+        .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
     {
-        return Err(format!("{} is not empty", dir.display()));
+        return Err(format!(
+            "{} is not empty (files other than dot-files)",
+            dir.display()
+        ));
     }
     let files = [
         (

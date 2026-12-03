@@ -167,3 +167,109 @@ fn policy_scripts_run_at_n_and_n_minus_1() {
         assert!(m.contains(&format!("{:?}", apis.supported())), "{m}");
     }
 }
+
+/// At load, once `repo_type(api = 1)` is declared, an N−1 script is gated
+/// at its own api: a function N removed is not refused for being removed
+/// (here `archive.list` then fails only because no archive is open).
+#[test]
+fn n_minus_1_is_gated_at_its_own_api_while_loading() {
+    let stub = text("stub/stub.star");
+    let script = format!("{stub}\n_listing = archive.list()\n");
+    let e = load(&script, Apis::TEST_PAIR).unwrap_err();
+    assert!(
+        !e.message.contains("is not in api 2"),
+        "an api-1 script is refused for api 2's removal: {}",
+        e.message
+    );
+    assert!(
+        e.message
+            .contains("archive.list() is available only in validate and facts"),
+        "{}",
+        e.message
+    );
+    // An api-2 script is refused for the removal itself.
+    let e = load(&script.replace("api = 1,", "api = 2,"), Apis::TEST_PAIR).unwrap_err();
+    assert!(
+        e.message.contains("archive.list() is not in api 2"),
+        "{}",
+        e.message
+    );
+}
+
+/// A newer decide() script with an argument this api lacks is refused for
+/// its api, as a type is (the api is checked first).
+#[test]
+fn a_newer_policy_with_a_new_argument_is_refused_for_its_api() {
+    let e = PolicyScript::load_at(
+        &Pool::shared(),
+        "policy(api = 3, newkey = 1)\n\ndef decide(ctx):\n    return allow\n",
+        PolicyLimits::default(),
+        Apis::TEST_PAIR,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e,
+        PolicyLoadError::Unsupported {
+            api: 3,
+            supported: vec![1, 2]
+        }
+    );
+}
+
+/// The kit itself runs a case at the script's api: a project whose
+/// `validate` calls `archive.list` passes its api-1 golden files at N−1,
+/// its api-2 ones at N (a script error naming the removal), and each
+/// fails the other's, so a kit that ran every case at one api would fail.
+#[test]
+fn the_kit_runs_each_case_at_the_scripts_api() {
+    let script = |api: u32| {
+        format!(
+            r#"
+repo_type(name = "lister", api = {api}, media_types = ["application/x-l"], purl_type = "generic",
+          routes = [{{"method": "PUT", "pattern": "upload/{{package}}/{{version}}/{{filename}}", "kind": "upload"}}])
+
+def validate(u):
+    if len(archive.list()) != 2:
+        fail("lister.count", "two members")
+    return artifact(package = u["package"], version = u["version"], filename = u["filename"],
+                    media_type = "application/x-l", purl = "pkg:generic/%s@%s" % (u["package"], u["version"]))
+
+def facts(a):
+    return {{"purl": a["purl"]}}
+
+def render_package(ctx, package, files):
+    return []
+
+def render_root(ctx, names):
+    return []
+"#
+        )
+    };
+    let cases = r#"[{"name": "lists", "function": "validate", "input": {
+        "upload": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0},
+        "archive": {"entries": [["README", "x"], ["LICENSE", "y"]]}}}]"#;
+    let golden_v1 = r#"{"ok": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "media_type": "application/x-l", "purl": "pkg:generic/demo@1.0"}}"#;
+    let golden_v2 = r#"{"err": "ext.script_error"}"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut projects = Vec::new();
+    for (api, golden) in [(1, golden_v1), (2, golden_v2)] {
+        let dir = tmp.path().join(format!("api{api}"));
+        std::fs::create_dir_all(dir.join("golden")).unwrap();
+        std::fs::write(dir.join("t.star"), script(api)).unwrap();
+        std::fs::write(dir.join("cases.json"), cases).unwrap();
+        std::fs::write(dir.join("golden/lists.json"), golden).unwrap();
+        projects.push(kit::load_dir(&dir, None).unwrap());
+    }
+    for (i, k) in projects.iter().enumerate() {
+        let s = kit::load_subject(&k.script, &k.cases, Apis::TEST_PAIR).unwrap();
+        let out = kit::outputs(&s, &k.cases);
+        let r = kit::check(&k.golden, &out);
+        assert!(r.ok(), "api {}: {:#?}", i + 1, r.failures);
+        let other = &projects[1 - i].golden;
+        assert!(
+            !kit::check(other, &out).ok(),
+            "api {} passes the other api's golden files",
+            i + 1
+        );
+    }
+}

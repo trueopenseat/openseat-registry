@@ -171,9 +171,34 @@ fn ext(cmd: ExtCommand) -> ExitCode {
                     None,
                 ),
             };
+            // The result first: a report that cannot be written does not
+            // hide it.
+            for f in &r.failures {
+                eprintln!("FAIL {f}");
+            }
+            if r.ok() {
+                println!(
+                    "ok: {} cases pass ({})",
+                    r.passed.len(),
+                    digest.as_deref().unwrap_or_default()
+                );
+            } else {
+                eprintln!(
+                    "{} of {} cases pass; {} problems",
+                    r.passed.len(),
+                    k.cases.as_array().map_or(0, Vec::len),
+                    r.failures.len()
+                );
+            }
             if let Some(path) = report {
                 let mut v = r.to_json();
-                v["script"] = serde_json::json!(k.script.display().to_string());
+                // The file name only: a report is shared (a CI artefact),
+                // the author's local path is not part of it.
+                v["script"] = serde_json::json!(
+                    k.script
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                );
                 v["script_digest"] = serde_json::json!(digest);
                 v["api_supported"] = serde_json::json!(Apis::HOST.supported());
                 if let Err(e) =
@@ -182,23 +207,9 @@ fn ext(cmd: ExtCommand) -> ExitCode {
                     return failed(format!("cannot write {}: {e}", path.display()));
                 }
             }
-            for f in &r.failures {
-                eprintln!("FAIL {f}");
-            }
             if r.ok() {
-                println!(
-                    "ok: {} cases pass ({})",
-                    r.passed.len(),
-                    digest.unwrap_or_default()
-                );
                 ExitCode::SUCCESS
             } else {
-                eprintln!(
-                    "{} of {} cases pass; {} problems",
-                    r.passed.len(),
-                    k.cases.as_array().map_or(0, Vec::len),
-                    r.failures.len()
-                );
                 ExitCode::FAILURE
             }
         }

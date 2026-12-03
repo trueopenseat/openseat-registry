@@ -5,7 +5,9 @@
 //! native and their ratio per render and scale) against the trigger
 //! "within 2× native at p99". It reports and asserts no time: results
 //! depend on the runner. CI's `extension-kit` job runs it on the reference
-//! runner and keeps the report with each release candidate's kit results.
+//! runner, checks the summary is complete and uploads the report as a
+//! workflow artefact of that run (release.yml runs the workflow on each
+//! release candidate); the report names the commit, toolchain and CPU.
 //! Ignored by default (it is a measurement, not a check); run it in
 //! release:
 //!
@@ -218,6 +220,8 @@ fn starlark_against_native() {
                 "function": r["function"], "scale": r["scale"],
                 "starlark_ms": r["starlark_ms"]["p99"], "native_ms": r["native_ms"]["p99"],
                 "ratio": r["p99_ratio"],
+                // p99 of this many samples (with few, it is the slowest).
+                "runs": r["runs"],
             })
         })
         .collect();
@@ -238,16 +242,54 @@ fn starlark_against_native() {
             "load_mean_ms": load_ms,
             "render_p99": render_p99,
             "trigger": "PyPI moves to Starlark when Starlark render p99 is within 2x native (spine, Explicitly deferred)",
-            "runner": {
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()),
-                "release": !cfg!(debug_assertions),
-            },
+            "runner": runner(),
         }))
         .unwrap(),
     )
     .unwrap();
+}
+
+/// What a ratio was measured on, so two release candidates' reports can
+/// be compared: the commit, the toolchain, the CPU and the build.
+fn runner() -> Value {
+    let out = |cmd: &str, args: &[&str]| -> Option<String> {
+        std::process::Command::new(cmd)
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let cpu_model = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|c| {
+        c.lines()
+            .find(|l| l.starts_with("model name"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, m)| m.trim().to_owned())
+    });
+    json!({
+        "commit": std::env::var("GITHUB_SHA").ok().or_else(|| out("git", &["rev-parse", "HEAD"])),
+        "rustc": out(&std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()), &["--version"]),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "cpu_model": cpu_model,
+        "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()),
+        "release": !cfg!(debug_assertions),
+    })
+}
+
+/// The report names what it was measured on (story 4.3 crit 5: comparable
+/// between release candidates).
+#[test]
+fn the_report_names_its_runner() {
+    let r = runner();
+    for key in ["commit", "rustc", "os", "arch", "cpus", "release"] {
+        assert!(
+            r.get(key).is_some_and(|v| !v.is_null()),
+            "{key} missing: {r}"
+        );
+    }
+    assert!(r.get("cpu_model").is_some(), "{r}");
 }
 
 fn ctx_json(ctx: &RenderCtx) -> Value {

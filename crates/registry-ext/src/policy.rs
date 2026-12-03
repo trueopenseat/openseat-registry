@@ -245,11 +245,8 @@ impl PolicyScript {
         let declared = host.declared.ok_or_else(|| {
             PolicyLoadError::Invalid("the script does not call policy(api = ...)".to_owned())
         })?;
-        if let Some(k) = declared.keys().find(|k| !POLICY_KEYS.contains(&k.as_str())) {
-            return Err(PolicyLoadError::Invalid(format!(
-                "policy() has no argument `{k}`"
-            )));
-        }
+        // The api first, as for a type: the rest of a newer api's
+        // declaration may follow that api's rules.
         let api = declared.get("api").and_then(Json::as_i64).ok_or_else(|| {
             PolicyLoadError::Invalid("policy(api = N) needs an integer api".into())
         })?;
@@ -258,6 +255,11 @@ impl PolicyScript {
                 api,
                 supported: apis.supported(),
             });
+        }
+        if let Some(k) = declared.keys().find(|k| !POLICY_KEYS.contains(&k.as_str())) {
+            return Err(PolicyLoadError::Invalid(format!(
+                "policy() has no argument `{k}`"
+            )));
         }
         Ok(Self {
             digest: format!("sha256:{}", script.digest()),
