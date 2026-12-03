@@ -61,6 +61,7 @@ openseat_error::codes! {
         AuthForbidden => "auth.forbidden", Some(403), Caller;
         AuthInvalidGrant => "auth.invalid_grant", Some(400), Caller;
         AuthGrantExceedsRights => "auth.grant_exceeds_rights", Some(403), Caller;
+        AuthIssuerUnreachable => "auth.issuer_unreachable", Some(400), Upstream;
         ExtLimitExceeded => "ext.limit_exceeded", None, Publisher;
     }
 }
@@ -72,7 +73,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(57));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(58));
     }
 
     #[test]

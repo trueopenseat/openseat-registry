@@ -69,7 +69,7 @@ fn ms(d: Duration) -> i64 {
 }
 
 /// Housekeeping that need not run every tick (staging sweep, dead-scan
-/// sweep) runs every this many ticks: once a minute at the default tick.
+/// sweep, sign-in sweep) runs every this many ticks: once a minute at the default tick.
 const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
@@ -103,7 +103,13 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let mut ticks: u64 = 0;
     let mut workers: Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)> = None;
     loop {
+        // Biased: the stop first, then the election, then the tick. Both
+        // intervals' first ticks are ready at once; the election must come
+        // first so that a starting scheduler ticks (reap, housekeeping)
+        // right after it wins, instead of at random half the time and a
+        // whole tick later the other half.
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
             _ = renew.tick() => {
                 let held = state
@@ -130,6 +136,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
                         // process acquires the lease again.
                         stand_down(&state, &mut workers, "fenced out by a newer scheduler").await;
                     }
+                    state.scheduler_ticks.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -175,7 +182,7 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
 }
 
 /// The tick's housekeeping: view-cache eviction every tick and, when
-/// `sweeps`, the dead-scan and staging sweeps. Each is idempotent (a CAS
+/// `sweeps`, the dead-scan, staging and sign-in sweeps. Each is idempotent (a CAS
 /// on the decision revision, TTL and idle cutoffs), so its writes carry no
 /// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
 /// before any of it, and a scheduler that no longer holds it does none of
@@ -197,6 +204,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
     if sweeps {
         sweep_dead_scans(state).await;
         sweep_staging(state).await;
+        sweep_sign_ins(state).await;
     }
     Ok(())
 }
@@ -220,6 +228,14 @@ async fn sweep_dead_scans(state: &AppState) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "listing dead scans failed"),
+    }
+}
+
+/// Deletes expired pending sign-ins and long-ended sessions (story 2.2
+/// review F10: moved here from `/oauth/login`, which ran it per request).
+async fn sweep_sign_ins(state: &AppState) {
+    if let Err(e) = registry_auth::signin::sweep(&state.store, state.clock.now()).await {
+        tracing::warn!(error = %e, "sweeping old sign-ins failed");
     }
 }
 

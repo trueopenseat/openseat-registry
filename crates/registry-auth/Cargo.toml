@@ -1,6 +1,6 @@
 [package]
 name = "registry-auth"
-description = "Identity and access (E02): the osr_ credential resolver, the grant grammar, roles and effective rights evaluated per request (arch-epic-e02 AD-46..AD-50, AD-56)."
+description = "Identity and access (E02): the osr_ and session credential resolver, the grant grammar, roles and effective rights evaluated per request, console sign-in and the download log writer (arch-epic-e02 AD-46..AD-53, AD-56)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+openseat-oidc.workspace = true
 openseat-token.workspace = true
 openseat-telemetry.workspace = true
 registry-store.workspace = true
@@ -17,9 +18,9 @@ base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 tempfile.workspace = true
 
 [lints]

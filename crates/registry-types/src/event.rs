@@ -23,6 +23,12 @@ pub const SNAPSHOT_CLOSED: &str = "snapshot.closed";
 pub const SEED_STARTED: &str = "seed.started";
 /// E02: a local user record was created (story 2.1) or signed in (2.2).
 pub const USER_CREATED: &str = "user.created";
+/// E02: a first sign-in attached an IdP subject to a local user (AD-51).
+pub const USER_LINKED: &str = "user.linked";
+/// E02: a console session was created by a sign-in (AD-51).
+pub const SESSION_CREATED: &str = "session.created";
+/// E02: a console session ended (sign-out).
+pub const SESSION_ENDED: &str = "session.ended";
 /// E02: a role was bound to a user on a resource.
 pub const ROLE_GRANTED: &str = "role.granted";
 /// E02: a role binding was removed.
@@ -46,6 +52,7 @@ pub mod subject {
     pub const USER: &str = "user";
     pub const ROLE_BINDING: &str = "role_binding";
     pub const TOKEN: &str = "token";
+    pub const SESSION: &str = "session";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

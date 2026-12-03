@@ -17,6 +17,7 @@ openseat-error = { path = "crates/openseat-error" }
 openseat-telemetry = { path = "crates/openseat-telemetry" }
 openseat-starlark-host = { path = "crates/openseat-starlark-host" }
 openseat-token = { path = "crates/openseat-token" }
+openseat-oidc = { path = "crates/openseat-oidc" }
 registry-auth = { path = "crates/registry-auth" }
 registry-types = { path = "crates/registry-types" }
 registry-store = { path = "crates/registry-store" }
@@ -56,6 +57,7 @@ base64 = "0.22"
 getrandom = "0.3"
 futures-channel = "0.3"
 hex = "0.4"
+ring = "0.17"
 tempfile = "3"
 serde_path_to_error = "=0.1.20"
 # Exact: no stability promise across 0.x; imported only by

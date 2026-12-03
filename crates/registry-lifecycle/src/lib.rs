@@ -463,7 +463,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             job_id: job,
             envelope: v.envelope.clone(),
         };
-        self.evaluate_digest(v.digest, Some(verdict)).await
+        let mut out = self.evaluate_digest(v.digest, Some(verdict)).await?;
+        // The decisions evaluated above were read before this verdict
+        // committed. One that entered `scanning` in between, and whose own
+        // evaluation (`validated`) read the verdicts before this commit,
+        // was seen by neither and would wait for good. Read them again
+        // now that the verdict is visible.
+        out.extend(self.evaluate_digest(v.digest, None).await?);
+        Ok(out)
     }
 
     /// Evaluates the scanning decisions of `digest` with the policy,
