@@ -11,6 +11,7 @@
 
 mod common;
 
+use common::cran_upstream::CranUpstream;
 use common::upstream::StubUpstream;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
@@ -141,26 +142,73 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         if types.get(&file.repo_type).is_none() {
             continue;
         }
+        let cran = file.repo_type == "cran";
         let up = StubUpstream::start().await;
-        let reg = Arc::new(
-            common::start_external(
+        let cran_up = CranUpstream::start().await;
+        let reg = if cran {
+            // Story 5.1: a required adapter for R source packages, run
+            // per run below with the run's scan delay.
+            let dir = tempfile::tempdir().unwrap();
+            let text = common::config_text_timed(
                 common::Backend::Sqlite,
-                "[first_fetch]\nretry_after = \"1s\"\n",
-            )
-            .await,
-        );
-        let _adapter = reg.spawn_adapter();
-        for (i, run) in file.runs.iter().enumerate() {
-            let repo = format!("load-{i}");
-            reg.proxy(
-                &repo,
-                &up.url,
-                json!({ "first_fetch": { "hold": run.hold } }),
+                dir.path(),
+                "[scanners.stub]\nrequired = true\nmedia_types = [\"application/vnd.openseat.cran.source\"]\negress = \"none\"\n",
+                &format!("{}\n[first_fetch]\nretry_after = \"1s\"\n", common::TIMINGS),
             )
             .await;
+            Arc::new(common::start_text(common::Backend::Sqlite, dir, &text).await)
+        } else {
+            Arc::new(
+                common::start_external(
+                    common::Backend::Sqlite,
+                    "[first_fetch]\nretry_after = \"1s\"\n",
+                )
+                .await,
+            )
+        };
+        let _adapter = (!cran).then(|| reg.spawn_adapter());
+        for (i, run) in file.runs.iter().enumerate() {
+            let repo = format!("load-{i}");
             let delay = u64::try_from(dur(&run.scan_delay).as_millis()).unwrap();
-            for f in 0..run.files {
-                up.add_stub(&format!("l{i}f{f}"), "1.0", None, delay);
+            let mut stop_adapter = None;
+            if cran {
+                let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+                assert!(r.status.is_success() || r.status.as_u16() == 409);
+                let r = reg
+                    .post(
+                        "/api/v1/orgs/default/repos",
+                        json!({ "name": repo, "kind": "proxy", "repo_type": "cran",
+                                "config": { "upstream": { "url": cran_up.url },
+                                            "first_fetch": { "hold": run.hold } } }),
+                    )
+                    .await;
+                assert_eq!(r.status.as_u16(), 201, "{}", r.json());
+                for f in 0..run.files {
+                    cran_up.add_package(&format!("l{i}f{f}"), "1.0", "");
+                }
+                let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
+                    &reg.base, &reg.token,
+                ));
+                let adapter =
+                    registry_testkit::StubAdapter::new(client, "stub", "1", &format!("load-{i}"))
+                        .scripted(registry_testkit::Script {
+                            verdict: Some("clean".into()),
+                            delay: Some(Duration::from_millis(delay)),
+                            fail: false,
+                        });
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(adapter.run(rx));
+                stop_adapter = Some(tx);
+            } else {
+                reg.proxy(
+                    &repo,
+                    &up.url,
+                    json!({ "first_fetch": { "hold": run.hold } }),
+                )
+                .await;
+                for f in 0..run.files {
+                    up.add_stub(&format!("l{i}f{f}"), "1.0", None, delay);
+                }
             }
             let sem = Arc::new(tokio::sync::Semaphore::new(run.concurrency.max(1)));
             let started = Instant::now();
@@ -170,16 +218,19 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     tokio::spawn(async move {
                         let _p = sem.acquire_owned().await.unwrap();
                         let name = format!("l{i}f{f}");
+                        let path = if cran {
+                            format!("/default/{repo}/src/contrib/{name}_1.0.tar.gz")
+                        } else {
+                            format!("/default/{repo}/files/{name}/1.0/{name}-1.0.tar.gz")
+                        };
                         let t0 = Instant::now();
-                        let r = reg
-                            .get(&format!(
-                                "/default/{repo}/files/{name}/1.0/{name}-1.0.tar.gz"
-                            ))
-                            .await;
+                        let r = reg.get(&path).await;
                         let outcome = match r.status.as_u16() {
                             200 => "served",
                             503 => "pending_503",
-                            other => panic!("unexpected {other}: {:?}", r.json()),
+                            other => {
+                                panic!("unexpected {other}: {}", String::from_utf8_lossy(&r.body))
+                            }
                         };
                         (outcome, u64::try_from(t0.elapsed().as_millis()).unwrap())
                     })
@@ -193,6 +244,9 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     .entry((file.repo_type.clone(), outcome.to_owned()))
                     .or_default()
                     .push(ms);
+            }
+            if let Some(tx) = stop_adapter {
+                let _ = tx.send(true);
             }
             runs.push(json!({
                 "repo_type": file.repo_type,
@@ -208,6 +262,7 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         let reg = Arc::try_unwrap(reg).ok().unwrap();
         reg.stop().await;
         up.stop();
+        cran_up.stop();
     }
     provider.force_flush().unwrap();
     let server = server_hists(&exporter);
@@ -236,12 +291,20 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         serde_json::to_string_pretty(&doc["first_fetch_p95"]).unwrap()
     );
 
-    // Both outcomes measured, by the client and by the server.
+    for t in ["stub", "cran"] {
+        check_type(&p95s, t);
+    }
+}
+
+/// Both outcomes measured for `t`, by the client and by the server; a
+/// first fetch served within its hold took less than the 30 s hold (story
+/// 5.1 crit 7: `cran` installs succeed at or under 30 s).
+fn check_type(p95s: &[Value], t: &str) {
     let row = |outcome: &str| -> Value {
         p95s.iter()
-            .find(|r| r["repo_type"] == "stub" && r["outcome"] == outcome)
+            .find(|r| r["repo_type"] == t && r["outcome"] == outcome)
             .cloned()
-            .unwrap_or_else(|| panic!("no {outcome} samples: {p95s:?}"))
+            .unwrap_or_else(|| panic!("no {t} {outcome} samples: {p95s:?}"))
     };
     let served = row("served");
     let pending = row("pending_503");

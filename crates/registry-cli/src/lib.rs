@@ -136,7 +136,7 @@ pub fn parse_renv_lock(text: &str) -> Result<Vec<Value>> {
 pub fn parse_any_lockfile(path: &std::path::Path, text: &str) -> Result<Vec<Value>> {
     let renv = path
         .file_name()
-        .is_some_and(|n| n.to_string_lossy().ends_with(".lock"))
+        .is_some_and(|n| n.to_string_lossy().ends_with("renv.lock"))
         || text.trim_start().starts_with('{');
     if renv {
         parse_renv_lock(text)
@@ -386,7 +386,7 @@ mod tests {
         assert!(parse_renv_lock(r#"{"Packages": {"a": {"Source": "Repository"}}}"#).is_err());
         let p = std::path::Path::new("renv.lock");
         assert_eq!(parse_any_lockfile(p, text).unwrap().len(), 2);
-        let stub = std::path::Path::new("requirements.txt");
+        let stub = std::path::Path::new("pins.lock");
         assert_eq!(parse_any_lockfile(stub, "alpha==1.0\n").unwrap().len(), 1);
     }
 

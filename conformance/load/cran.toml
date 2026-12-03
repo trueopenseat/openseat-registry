@@ -1,0 +1,22 @@
+# Load suite for the cran repository type (E05 story 5.1 crit 7, R9;
+# OKR-6): first fetches of never-seen source packages through a CRAN proxy
+# over a local CRAN-like upstream, the required adapter answering after
+# `scan_delay`. The suite reports `registry.first_fetch.duration`
+# {repo_type="cran"} p95 and checks installs succeed at or under the 30 s
+# default hold. Load suite v2 (load_ha.rs) runs the stub files only.
+
+repo_type = "cran"
+
+[[runs]]
+name = "first-fetch-within-hold"
+files = 24
+concurrency = 6
+hold = "30s"
+scan_delay = "200ms"
+
+[[runs]]
+name = "first-fetch-past-hold"
+files = 12
+concurrency = 6
+hold = "300ms"
+scan_delay = "2s"

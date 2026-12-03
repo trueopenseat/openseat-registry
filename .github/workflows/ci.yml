@@ -179,6 +179,9 @@ jobs:
       # enforce switch and revocation.
       - name: Trusted publishing on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test trusted_publishing --locked
+      # Story 5.1 crit 1-6 (E05 R1-R4): the cran repository type.
+      - name: CRAN repositories (story 5.1) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test cran --locked
       - name: Auth reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -188,6 +191,50 @@ jobs:
             target/tmp/conformance/auth-report.json
             target/tmp/conformance/load-auth-report.json
             target/tmp/conformance/load-download-log-report.json
+          if-no-files-found: warn
+
+  # Story 5.1 crit 7 (E05 R9, OKR-1): the R client scenarios with real
+  # clients, R from Ubuntu 24.04 (4.3.x) and pak (the r-lib stable build,
+  # at least 0.9; the report records both versions): install, auth, dated
+  # snapshot, yank by exact pin, hold against the client's timeout, on
+  # SQLite and Postgres. REGISTRY_TEST_REQUIRE_R makes a missing client a
+  # failure rather than a run not made.
+  r-clients:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      REGISTRY_TEST_REQUIRE_R: "1"
+      REGISTRY_TEST_R_LIBS: ${{ github.workspace }}/../r-libs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: R and pak
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
+          mkdir -p "$REGISTRY_TEST_R_LIBS"
+          Rscript -e 'install.packages("pak", lib = Sys.getenv("REGISTRY_TEST_R_LIBS"), repos = sprintf("https://r-lib.github.io/p/pak/stable/%s/%s/%s", .Platform$pkgType, R.Version()$os, R.Version()$arch))'
+      - name: R client scenarios on SQLite and Postgres 18
+        run: cargo test -p registry-server --features test-fixtures --test r_clients --locked -- --nocapture
+      - name: R client report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r-client-report
+          path: target/tmp/conformance/r-client-report.json
           if-no-files-found: warn
 
   # Story 2.3 crit 7 (E02 R6): the real GitHub path. The job starts
