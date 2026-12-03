@@ -286,7 +286,16 @@ async fn private_skills_reach_a_model_only_with_consent() {
         .await
         .expect("both stages answer a local model's job");
     assert_eq!(verdict_of(&d, SEMANTIC).unwrap()["verdict"], "clean", "{d}");
-    let jobs = c.scans_of(&digest2, SEMANTIC).await;
+    // The verdict is recorded before its job completes: wait for the job.
+    let end = tokio::time::Instant::now() + registry_adapter_kit::WAIT;
+    let jobs = loop {
+        let jobs = c.scans_of(&digest2, SEMANTIC).await;
+        if jobs.first().is_some_and(|j| j["state"] == "done") || tokio::time::Instant::now() >= end
+        {
+            break jobs;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0]["state"], "done");
 
