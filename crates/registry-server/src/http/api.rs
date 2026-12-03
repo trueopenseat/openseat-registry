@@ -53,6 +53,7 @@ pub fn router() -> Router<State> {
         .route("/jobs/{id}/heartbeat", post(super::jobs::heartbeat))
         .route("/jobs/{id}/result", post(super::jobs::result))
         .route("/meta", get(meta))
+        .route("/repo-types/{name}", axum::routing::put(load_repo_type))
         .merge(super::identity::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
@@ -140,9 +141,9 @@ fn org_json(o: &Organisation) -> Value {
 }
 
 fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
-    let t = state.repos.types().get(&r.repo_type).map(|t| t.as_ref());
+    let t = state.repos.types().get(&r.repo_type);
     let mut effective = RepoSettings::parse(r.kind, &r.config)
-        .map(|s| s.effective(r.kind, t))
+        .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
     effective["observed_from"] = json!(r.observed_from);
     effective["base_url"] = json!(format!(
@@ -189,6 +190,8 @@ async fn decision_json(state: &State, d: &Decision, with_verdicts: bool) -> Resu
             "filename": a.filename,
             "size": a.size,
             "purl": a.purl,
+            // E04: the script of the scripted type that validated it.
+            "script_digest": a.script_digest,
         },
         "created_at": rfc3339(d.created_at),
         "updated_at": rfc3339(d.updated_at),
@@ -1140,9 +1143,14 @@ async fn meta(St(state): St<State>, headers: HeaderMap) -> ApiResult {
         .repos
         .types()
         .all()
+        .iter()
         .map(|t| {
             let m = t.manifest();
-            json!({ "name": m.name, "default_hold": format_duration(m.default_hold) })
+            json!({
+                "name": m.name,
+                "default_hold": format_duration(m.default_hold),
+                "script_digest": t.script_digest(),
+            })
         })
         .collect();
     let roles: Vec<&str> = state
@@ -1165,6 +1173,57 @@ async fn meta(St(state): St<State>, headers: HeaderMap) -> ApiResult {
             "roles": roles,
             "scheduler_active": state.scheduler_active.load(std::sync::atomic::Ordering::SeqCst),
             "repo_types": types,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoTypeLoad {
+    /// The Starlark script, as text (host-api-v1).
+    script: String,
+}
+
+/// `PUT /api/v1/repo-types/{name}` (E04 story 4.2): loads or replaces a
+/// Starlark repository type without a release. Installation admins only:
+/// scripts are operator-installed (PRD OQ-45). `201` for a new type,
+/// `200` for a replaced one; a changed script is an audited
+/// `repo_type.loaded` event and re-renders the type's repositories.
+async fn load_repo_type(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let req: RepoTypeLoad = body(&raw)?;
+    let (t, previous, queued) = state
+        .extensions
+        .load_api(
+            &state.repos,
+            &state.store,
+            &state.clock,
+            &c.principal,
+            &name,
+            &req.script,
+        )
+        .await?;
+    let m = registry_repo::types::RepoType::manifest(t.as_ref());
+    let status = if previous.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok(json_response(
+        status,
+        json!({
+            "name": m.name,
+            "api": m.api,
+            "source": "api",
+            "script_digest": t.digest(),
+            "previous_digest": previous,
+            "default_hold": format_duration(m.default_hold),
+            "rerender_repositories": queued,
         }),
     ))
 }

@@ -204,17 +204,129 @@ pub struct UploadInput {
     pub size: u64,
 }
 
-/// Host-provided read access to an archive's bytes.
-pub trait ArchiveReader {
-    fn bytes(&self) -> &[u8];
+/// Where an archive's bytes come from: ranged reads (E04 R2; deferred
+/// from story 1.1), so validating an archive never needs all of it in
+/// memory. Implementations block; the host calls types that read through
+/// one off the async runtime.
+pub trait RangeSource: Send + Sync + 'static {
+    /// The archive's size in bytes.
+    fn size(&self) -> u64;
+    /// Reads up to `buf.len()` bytes at `offset`; 0 at the end.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>;
 }
 
-/// An archive in memory.
-pub struct BytesArchive<'a>(pub &'a [u8]);
+impl RangeSource for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
 
-impl ArchiveReader for BytesArchive<'_> {
-    fn bytes(&self) -> &[u8] {
-        self.0
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(self.len());
+        let n = buf.len().min(self.len() - start);
+        buf[..n].copy_from_slice(&self[start..start + n]);
+        Ok(n)
+    }
+}
+
+impl RangeSource for bytes::Bytes {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(self.len());
+        let n = buf.len().min(self.len() - start);
+        buf[..n].copy_from_slice(&self[start..start + n]);
+        Ok(n)
+    }
+}
+
+/// Host-provided read access to an archive (AD-36): ranged reads over a
+/// [`RangeSource`], shareable with a thread that outlives the call.
+#[derive(Clone)]
+pub struct ArchiveReader {
+    source: std::sync::Arc<dyn RangeSource>,
+}
+
+impl ArchiveReader {
+    pub fn new(source: std::sync::Arc<dyn RangeSource>) -> Self {
+        Self { source }
+    }
+
+    /// An archive held in memory (tests, small documents).
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::new(std::sync::Arc::new(bytes.into()))
+    }
+
+    pub fn size(&self) -> u64 {
+        self.source.size()
+    }
+
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.source.read_at(offset, buf)
+    }
+
+    /// The source, for a reader that outlives this borrow.
+    pub fn source(&self) -> std::sync::Arc<dyn RangeSource> {
+        std::sync::Arc::clone(&self.source)
+    }
+
+    /// The bytes from `offset` on, read sequentially in chunks.
+    pub fn stream_from(&self, offset: u64) -> ArchiveStream {
+        ArchiveStream {
+            source: self.source(),
+            pos: offset,
+            buf: Vec::new(),
+            at: 0,
+        }
+    }
+
+    /// The whole archive, read sequentially in chunks.
+    pub fn stream(&self) -> ArchiveStream {
+        self.stream_from(0)
+    }
+}
+
+impl std::fmt::Debug for ArchiveReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveReader")
+            .field("size", &self.size())
+            .finish()
+    }
+}
+
+/// How many bytes one ranged read asks for.
+pub const RANGE_CHUNK: usize = 256 << 10;
+
+/// A sequential view of an [`ArchiveReader`]: one ranged read per
+/// [`RANGE_CHUNK`], never more held.
+pub struct ArchiveStream {
+    source: std::sync::Arc<dyn RangeSource>,
+    pos: u64,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for ArchiveStream {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.at >= self.buf.len() {
+            self.buf.resize(RANGE_CHUNK, 0);
+            let n = self.source.read_at(self.pos, &mut self.buf)?;
+            self.buf.truncate(n);
+            self.pos += n as u64;
+            self.at = 0;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
     }
 }
 
@@ -229,11 +341,16 @@ pub struct ValidatedArtifact {
 }
 
 /// A type's refusal: its own code and message, carried in
-/// `artifact.invalid` (`detail.type_code`, `detail.type_message`).
+/// `artifact.invalid` (`detail.type_code`, `detail.type_message`). Or,
+/// when `fault` is set, no refusal at all: the type could not answer (an
+/// operator's script failed, a wall clock ran out, no evaluation place was
+/// free), so the upload is not judged and nothing is staged (ADR-003
+/// ruling 9; AD-36 amended).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeError {
     pub code: String,
     pub message: String,
+    pub fault: Option<RegistryCode>,
 }
 
 impl TypeError {
@@ -241,18 +358,58 @@ impl TypeError {
         Self {
             code: code.to_owned(),
             message: message.into(),
+            fault: None,
         }
     }
 
-    pub fn into_error(self) -> Error {
-        Error::new(
-            RegistryCode::ArtifactInvalid,
-            "the repository type refused the upload",
-        )
-        .with_detail(serde_json::json!({
+    /// A failure that is not the upload's: surfaced as `code` itself.
+    pub fn fault(code: RegistryCode, message: impl Into<String>) -> Self {
+        Self {
+            code: code.as_str().to_owned(),
+            message: message.into(),
+            fault: Some(code),
+        }
+    }
+
+    /// Whether this judges the upload (a refusal), rather than reporting
+    /// that it could not be judged.
+    pub fn is_refusal(&self) -> bool {
+        self.fault.is_none()
+    }
+
+    /// A failed render as an error: renders judge no upload, so even a
+    /// deterministic breach or a type's own code is reported as the
+    /// render's failure (`ext.limit_exceeded`, else `ext.script_error`),
+    /// with the type's code in `detail.type_code`; the job retries, then
+    /// ends dead, and the earlier docs stay live (host-api-v1 Error codes).
+    pub fn into_render_error(self) -> Error {
+        if self.fault.is_some() {
+            return self.into_error();
+        }
+        let code = if self.code == RegistryCode::ExtLimitExceeded.as_str() {
+            RegistryCode::ExtLimitExceeded
+        } else {
+            RegistryCode::ExtScriptError
+        };
+        Error::new(code, self.message.clone()).with_detail(serde_json::json!({
             "type_code": self.code,
             "type_message": self.message,
         }))
+    }
+
+    pub fn into_error(self) -> Error {
+        match self.fault {
+            Some(code) => Error::new(code, self.message.clone())
+                .with_detail(serde_json::json!({ "type_message": self.message })),
+            None => Error::new(
+                RegistryCode::ArtifactInvalid,
+                "the repository type refused the upload",
+            )
+            .with_detail(serde_json::json!({
+                "type_code": self.code,
+                "type_message": self.message,
+            })),
+        }
     }
 }
 
@@ -269,7 +426,9 @@ pub struct RenderCtx {
 pub struct MemberFileView {
     pub version: String,
     pub filename: String,
-    pub digest: registry_types::Digest,
+    /// `None` for a proxy file whose upstream announced no digest and that
+    /// is not fetched yet (`index_mode = upstream`): listed, still gated.
+    pub digest: Option<registry_types::Digest>,
     pub size: i64,
     pub yanked: bool,
     pub facts: Value,
@@ -299,10 +458,12 @@ pub trait RepoType: Send + Sync + 'static {
     fn validate(
         &self,
         up: &UploadInput,
-        archive: &dyn ArchiveReader,
+        archive: &ArchiveReader,
     ) -> Result<ValidatedArtifact, TypeError>;
     /// ADR-003 facts of a validated artifact (fixed schema plus `extra`).
-    fn facts(&self, a: &ValidatedArtifact, archive: &dyn ArchiveReader) -> Value;
+    /// A failure is fatal for the upload, like a failed `validate` (AD-36
+    /// amended).
+    fn facts(&self, a: &ValidatedArtifact, archive: &ArchiveReader) -> Result<Value, TypeError>;
     fn render_package(
         &self,
         ctx: &RenderCtx,
@@ -317,11 +478,45 @@ pub trait RepoType: Send + Sync + 'static {
     fn upstream(&self) -> Option<&dyn UpstreamCodec> {
         None
     }
+    /// `sha256:<hex>` of the script behind a scripted type; `None` for a
+    /// native one (AD-36 amended). The host records it with every artifact
+    /// and index doc the type produces, and calls a type that has one off
+    /// the async runtime, on the extension pool.
+    fn script_digest(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_reads_in_ranged_chunks() {
+        use std::io::Read;
+        let bytes: Vec<u8> = (0..(RANGE_CHUNK * 2 + 7)).map(|i| i as u8).collect();
+        let a = ArchiveReader::from_bytes(bytes.clone());
+        let mut out = Vec::new();
+        a.stream().read_to_end(&mut out).unwrap();
+        assert_eq!(out, bytes);
+        let mut tail = Vec::new();
+        a.stream_from(RANGE_CHUNK as u64 * 2)
+            .read_to_end(&mut tail)
+            .unwrap();
+        assert_eq!(tail, bytes[RANGE_CHUNK * 2..]);
+        assert_eq!(a.size(), bytes.len() as u64);
+    }
+
+    #[test]
+    fn a_fault_is_not_a_refusal() {
+        let f = TypeError::fault(RegistryCode::ExtScriptError, "the script broke");
+        assert!(!f.is_refusal());
+        let e = f.into_error();
+        assert_eq!(e.code, RegistryCode::ExtScriptError);
+        let r = TypeError::new("t.bad", "no").into_error();
+        assert_eq!(r.code, RegistryCode::ArtifactInvalid);
+        assert_eq!(r.detail.unwrap()["type_code"], "t.bad");
+    }
 
     fn routes() -> Vec<Route> {
         vec![

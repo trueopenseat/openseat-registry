@@ -23,6 +23,10 @@ pub mod names {
     pub const AUTH_LOOKUP_DURATION: &str = "registry.auth.lookup.duration";
     /// Refused credentials, by reason.
     pub const AUTH_FAILURES: &str = "registry.auth.failures";
+    /// E04 R8: one Starlark function call, by function.
+    pub const EXT_CALL_DURATION: &str = "registry.ext.call.duration";
+    /// E04 R8: Starlark calls stopped by a limit, by function and limit.
+    pub const EXT_LIMIT_EXCEEDED: &str = "registry.ext.limit_exceeded";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -31,6 +35,8 @@ pub mod names {
         JOBS_LEASE_AGE,
         AUTH_LOOKUP_DURATION,
         AUTH_FAILURES,
+        EXT_CALL_DURATION,
+        EXT_LIMIT_EXCEEDED,
     ];
 }
 
@@ -42,6 +48,8 @@ pub mod attr {
     pub const STATUS: &str = "status";
     pub const RESULT: &str = "result";
     pub const REASON: &str = "reason";
+    pub const FUNCTION: &str = "function";
+    pub const LIMIT: &str = "limit";
 }
 
 const SECONDS: &[f64] = &[
@@ -63,6 +71,8 @@ pub struct Metrics {
     pub jobs_lease_age: Histogram<f64>,
     pub auth_lookup_duration: Histogram<f64>,
     pub auth_failures: Counter<u64>,
+    pub ext_call_duration: Histogram<f64>,
+    pub ext_limit_exceeded: Counter<u64>,
 }
 
 impl Metrics {
@@ -103,6 +113,14 @@ impl Metrics {
             auth_failures: meter
                 .u64_counter(names::AUTH_FAILURES)
                 .with_description("Refused credentials, by reason.")
+                .build(),
+            ext_call_duration: seconds(
+                names::EXT_CALL_DURATION,
+                "Time of one Starlark function call of an extension, by function.",
+            ),
+            ext_limit_exceeded: meter
+                .u64_counter(names::EXT_LIMIT_EXCEEDED)
+                .with_description("Starlark calls stopped by a limit, by function and limit.")
                 .build(),
         }
     }
@@ -156,6 +174,26 @@ impl Metrics {
     pub fn auth_failed(&self, reason: &str) {
         self.auth_failures
             .add(1, &[KeyValue::new(attr::REASON, reason.to_owned())]);
+    }
+
+    /// One Starlark call of an extension (`validate`, `facts`, …).
+    pub fn ext_call(&self, duration: Duration, function: &str) {
+        self.ext_call_duration.record(
+            duration.as_secs_f64(),
+            &[KeyValue::new(attr::FUNCTION, function.to_owned())],
+        );
+    }
+
+    /// One Starlark call stopped by `limit` (`ticks`, `heap`,
+    /// `wall_clock`, `result`, `read`).
+    pub fn ext_limit_exceeded(&self, function: &str, limit: &str) {
+        self.ext_limit_exceeded.add(
+            1,
+            &[
+                KeyValue::new(attr::FUNCTION, function.to_owned()),
+                KeyValue::new(attr::LIMIT, limit.to_owned()),
+            ],
+        );
     }
 
     pub fn queue_depth(&self, kind: &str, depth: i64) {

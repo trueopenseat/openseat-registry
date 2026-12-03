@@ -402,6 +402,19 @@ impl BlobStore {
             .map_err(store_error)
     }
 
+    /// Reads `len` bytes of a promoted blob from `offset` (fewer at its
+    /// end), for a repository type's ranged archive reads (E04 R2).
+    pub async fn read_range(&self, blob: &PromotedBlob, offset: u64, len: u64) -> Result<Bytes> {
+        let end = offset.saturating_add(len).min(blob.size);
+        if offset >= end {
+            return Ok(Bytes::new());
+        }
+        self.inner
+            .get_range(&content_key(&blob.digest), offset..end)
+            .await
+            .map_err(store_error)
+    }
+
     /// Opens a granted blob, whole or a range of it.
     pub async fn open(&self, grant: &ReadGrant, range: Option<ByteRange>) -> Result<BlobBody> {
         let key = content_key(&grant.digest);

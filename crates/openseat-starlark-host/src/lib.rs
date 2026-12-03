@@ -32,7 +32,7 @@ use starlark::values::tuple::UnpackTuple;
 use starlark::values::{Heap, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,78 @@ pub struct Limits {
     pub result_nodes: usize,
     /// Bytes of text in the returned value.
     pub result_text: usize,
+    /// Bytes the host reads on the script's behalf ([`Meter::charge_read`]):
+    /// archive bytes inflated or copied for it, in this evaluation.
+    pub read: u64,
+}
+
+/// A bound on live evaluation threads, shared by everything that evaluates
+/// through it. A thread counts from its start until it ends, so one
+/// abandoned at its wall clock keeps its place until it stops: worst-case
+/// memory is the pool's size times the largest heap limit. A full pool
+/// refuses the evaluation with [`Failure::Busy`] at once.
+#[derive(Clone, Debug)]
+pub struct Pool {
+    inner: Arc<PoolInner>,
+}
+
+#[derive(Debug)]
+struct PoolInner {
+    live: AtomicUsize,
+    max: usize,
+}
+
+impl Pool {
+    /// A pool of at most `max` live evaluation threads (at least one).
+    pub fn new(max: usize) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                live: AtomicUsize::new(0),
+                max: max.max(1),
+            }),
+        }
+    }
+
+    /// The process's default pool (64 threads), for callers that set none.
+    pub fn shared() -> Pool {
+        static P: OnceLock<Pool> = OnceLock::new();
+        P.get_or_init(|| Pool::new(64)).clone()
+    }
+
+    /// Evaluation threads alive now, abandoned ones included.
+    pub fn live(&self) -> usize {
+        self.inner.live.load(Ordering::SeqCst)
+    }
+
+    pub fn max(&self) -> usize {
+        self.inner.max
+    }
+
+    fn try_enter(&self) -> Option<Slot> {
+        let inner = &self.inner;
+        let mut live = inner.live.load(Ordering::SeqCst);
+        loop {
+            if live >= inner.max {
+                return None;
+            }
+            match inner
+                .live
+                .compare_exchange(live, live + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(Slot(Arc::clone(inner))),
+                Err(now) => live = now,
+            }
+        }
+    }
+}
+
+/// One place in a [`Pool`], given back when the thread holding it ends.
+struct Slot(Arc<PoolInner>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Which limit was reached.
@@ -77,6 +149,8 @@ pub enum LimitKind {
     WallClock,
     /// The returned value is larger than `result_nodes` / `result_text`.
     Result,
+    /// The host read more than `read` bytes for the script.
+    Read,
 }
 
 impl LimitKind {
@@ -86,6 +160,7 @@ impl LimitKind {
             LimitKind::Heap => "heap",
             LimitKind::WallClock => "wall_clock",
             LimitKind::Result => "result",
+            LimitKind::Read => "read",
         }
     }
 }
@@ -97,6 +172,12 @@ pub enum Failure {
     Limit { kind: LimitKind, message: String },
     /// A host function refused on the script's behalf (`fail(code, msg)`).
     Fail { code: String, message: String },
+    /// The function returned a value that is not JSON: a float, a
+    /// function, a non-string dict key, an integer beyond 64 bits, or one
+    /// nested too deep.
+    BadResult(String),
+    /// The pool had no free place: nothing ran.
+    Busy(String),
     /// Anything else: the script is wrong. First line says what.
     Script(String),
 }
@@ -109,6 +190,8 @@ pub struct Usage {
     pub peak_heap: u64,
     /// Bytes charged by host functions.
     pub charged: u64,
+    /// Bytes the host read for the script ([`Meter::charge_read`]).
+    pub read: u64,
     pub elapsed: Duration,
 }
 
@@ -143,6 +226,27 @@ impl Meter<'_> {
         }
         Ok(())
     }
+
+    /// Counts `bytes` the host read on the script's behalf against the
+    /// read limit; an error ends the evaluation with [`LimitKind::Read`].
+    pub fn charge_read(&self, bytes: u64) -> Result<(), HostFault> {
+        let total = self.0.read.get().saturating_add(bytes);
+        self.0.read.set(total);
+        if total > self.0.limits.read {
+            let message = format!(
+                "the host read more than {} bytes for the script",
+                self.0.limits.read
+            );
+            self.0.hit(LimitKind::Read, &message);
+            return Err(HostFault::Limit(message));
+        }
+        Ok(())
+    }
+
+    /// Bytes read so far ([`Meter::charge_read`]).
+    pub fn read(&self) -> u64 {
+        self.0.read.get()
+    }
 }
 
 /// Answers the calls the prelude makes through `_host(name, *args, **kw)`.
@@ -162,6 +266,7 @@ pub trait Host: Send + 'static {
 pub struct Script {
     module: FrozenModule,
     digest: String,
+    pool: Pool,
 }
 
 /// The result of an evaluation and what it used.
@@ -183,14 +288,40 @@ impl Script {
         limits: &Limits,
         host: H,
     ) -> Outcome<(Script, H)> {
+        Self::load_in(
+            &Pool::shared(),
+            file_name,
+            text,
+            prelude,
+            functions,
+            limits,
+            host,
+        )
+    }
+
+    /// As [`Script::load`], evaluating in `pool`; the script's calls run
+    /// in the same pool.
+    pub fn load_in<H: Host>(
+        pool: &Pool,
+        file_name: &str,
+        text: &str,
+        prelude: &str,
+        functions: &[&str],
+        limits: &Limits,
+        host: H,
+    ) -> Outcome<(Script, H)> {
         let file_name = file_name.to_owned();
         let text = text.to_owned();
         let prelude = prelude.to_owned();
         let functions: Vec<String> = functions.iter().map(|f| (*f).to_owned()).collect();
         let digest = sha256_hex(text.as_bytes());
-        on_thread(limits, host, move |state| {
-            load_on_thread(&file_name, text, &prelude, &functions, state)
-                .map(|module| Script { module, digest })
+        let script_pool = pool.clone();
+        on_thread(pool, limits, host, move |state| {
+            load_on_thread(&file_name, text, &prelude, &functions, state).map(|module| Script {
+                module,
+                digest,
+                pool: script_pool,
+            })
         })
     }
 
@@ -210,7 +341,7 @@ impl Script {
     ) -> Outcome<Json> {
         let module = self.module.clone();
         let function = function.to_owned();
-        let out = on_thread(limits, host, move |state| {
+        let out = on_thread(&self.pool, limits, host, move |state| {
             call_on_thread(&module, &function, &args, state)
         });
         Outcome {
@@ -232,6 +363,7 @@ struct State {
     deadline: Instant,
     abandoned: Arc<AtomicBool>,
     charged: Cell<u64>,
+    read: Cell<u64>,
     limit_hit: RefCell<Option<(LimitKind, String)>>,
     failure: RefCell<Option<(String, String)>>,
     host: Rc<RefCell<dyn Host>>,
@@ -463,12 +595,13 @@ fn usage_of(eval: &Evaluator<'_, '_, '_>, heap: Heap<'_>, state: &State, start: 
         ticks: eval.get_total_tick_count(),
         peak_heap: heap.peak_allocated_bytes() as u64,
         charged: state.charged.get(),
+        read: state.read.get(),
         elapsed: start.elapsed(),
     }
 }
 
 thread_local! {
-    static USAGE: Cell<Usage> = const { Cell::new(Usage { ticks: 0, peak_heap: 0, charged: 0, elapsed: Duration::ZERO }) };
+    static USAGE: Cell<Usage> = const { Cell::new(Usage { ticks: 0, peak_heap: 0, charged: 0, read: 0, elapsed: Duration::ZERO }) };
 }
 
 fn record_usage(u: Usage) {
@@ -570,9 +703,14 @@ fn call_on_thread(
             return Err(Failure::Limit { kind, message });
         }
         let mut budget = convert::Budget::new(state.limits.result_nodes, state.limits.result_text);
-        convert::to_json(returned, 0, &mut budget).map_err(|e| Failure::Limit {
-            kind: LimitKind::Result,
-            message: format!("`{function}` returned a value that {e}"),
+        convert::to_json(returned, 0, &mut budget).map_err(|e| match e {
+            convert::Refused::Size(e) => Failure::Limit {
+                kind: LimitKind::Result,
+                message: format!("`{function}` returned a value that {e}"),
+            },
+            convert::Refused::Shape(e) => {
+                Failure::BadResult(format!("`{function}` returned a value that {e}"))
+            }
         })
     })
 }
@@ -580,10 +718,20 @@ fn call_on_thread(
 /// Runs `job` on a new thread with a fresh [`State`] holding `host`, and
 /// waits for it at most the wall-clock limit plus [`GRACE`].
 fn on_thread<H: Host, T: Send + 'static>(
+    pool: &Pool,
     limits: &Limits,
     host: H,
     job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
 ) -> Outcome<(T, H)> {
+    let Some(slot) = pool.try_enter() else {
+        return Outcome {
+            result: Err(Failure::Busy(format!(
+                "all {} evaluation threads are in use",
+                pool.max()
+            ))),
+            usage: Usage::default(),
+        };
+    };
     let (tx, rx) = mpsc::channel::<(Result<(T, H), Failure>, Usage)>();
     let abandoned = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
@@ -597,12 +745,15 @@ fn on_thread<H: Host, T: Send + 'static>(
         .name("openseat-starlark".to_owned())
         .stack_size(THREAD_STACK)
         .spawn(move || {
+            // Held until this thread is done, abandoned or not.
+            let slot = slot;
             let host = Rc::new(RefCell::new(host));
             let state = Rc::new(State {
                 limits: thread_limits,
                 deadline,
                 abandoned: thread_abandoned,
                 charged: Cell::new(0),
+                read: Cell::new(0),
                 limit_hit: RefCell::new(None),
                 failure: RefCell::new(None),
                 host: host.clone(),
@@ -618,6 +769,9 @@ fn on_thread<H: Host, T: Send + 'static>(
                 (Err(f), _) => Err(f),
                 (Ok(_), Err(_)) => Err(Failure::Script("the host is still in use".to_owned())),
             };
+            // Given back before the result, so a caller that goes on to
+            // the next evaluation finds the place free.
+            drop(slot);
             let _ = tx.send((result, usage));
         });
     if let Err(e) = spawned {

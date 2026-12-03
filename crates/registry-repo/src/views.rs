@@ -85,7 +85,7 @@ impl Input {
         let v = match self {
             Input::Package(p, files) => json!({
                 "package": p,
-                "files": files.iter().map(|f| json!([f.version, f.filename, f.digest.to_string(), f.size, f.yanked, f.facts])).collect::<Vec<Value>>(),
+                "files": files.iter().map(|f| json!([f.version, f.filename, f.digest.map(|d| d.to_string()), f.size, f.yanked, f.facts])).collect::<Vec<Value>>(),
             }),
             Input::Root(names) => json!({ "root": names }),
         };
@@ -147,7 +147,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         m: &Matched,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let doc_key = self.index_doc_key(repo, m)?;
         let package = match m.params.get("package") {
             Some(raw) => Some(t.normalise_name(raw).map_err(|_| no_doc())?),
@@ -218,7 +218,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         let key = match fixed_key {
             Some(k) => k,
             None => {
-                let key = format!("v:{}", input.fingerprint(&ctx));
+                // A replaced script renders live views afresh.
+                let key = match t.script_digest() {
+                    Some(d) => format!("v:{}:{d}", input.fingerprint(&ctx)),
+                    None => format!("v:{}", input.fingerprint(&ctx)),
+                };
                 if let Some(hit) = self
                     .store
                     .view_doc(repo.id, &key, &doc_key, DEFAULT_VARIANT)
@@ -247,11 +251,14 @@ impl<S: Store + Send + Sync> Repos<S> {
         doc_key: &str,
         input: Input,
     ) -> Result<ViewDoc> {
-        let docs = match &input {
-            Input::Package(p, files) => t.render_package(ctx, p, files),
-            Input::Root(names) => t.render_root(ctx, names),
-        }
-        .map_err(crate::types::TypeError::into_error)?;
+        let call_ctx = ctx.clone();
+        let docs = self
+            .with_type(t, move |t| match &input {
+                Input::Package(p, files) => t.render_package(&call_ctx, p, files),
+                Input::Root(names) => t.render_root(&call_ctx, names),
+            })
+            .await
+            .map_err(crate::types::TypeError::into_render_error)?;
         self.view_renders.fetch_add(1, Ordering::Relaxed);
         let mut wanted = None;
         for doc in docs {
@@ -352,7 +359,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .download(repo, package, version, filename, range, head)
                 .await;
         }
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let package = t.normalise_name(package).map_err(|_| no_file())?;
         let file = (package.as_str(), version, filename);
         match (view, repo.kind) {
@@ -633,7 +640,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .map(|f| MemberFileView {
                     version: f.membership.version,
                     filename: f.membership.filename,
-                    digest: f.digest,
+                    digest: Some(f.digest),
                     size: f.size,
                     yanked: f.membership.yanked,
                     facts: f.facts,

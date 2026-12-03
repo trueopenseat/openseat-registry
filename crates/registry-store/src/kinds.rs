@@ -112,6 +112,16 @@ pub fn render_job(repo: RepoId, package: Option<&str>) -> NewJob {
     }
 }
 
+/// Re-renders every package doc and the root of `repo`: after the script
+/// of its repository type changed (E04 R4). Coalesces with itself only.
+pub fn render_all_job(repo: RepoId) -> NewJob {
+    NewJob {
+        idempotency_key: format!("render:{repo}:*"),
+        payload: serde_json::json!({ "repo_id": repo.to_string(), "package": null, "all": true }),
+        ..render_job(repo, None)
+    }
+}
+
 /// One part of an idempotency key: `%` and `:` percent-encoded, so a `:`
 /// inside a part can never make two keys of different parts equal.
 pub fn key_part(text: &str) -> String {

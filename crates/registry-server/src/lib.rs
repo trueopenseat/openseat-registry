@@ -5,6 +5,7 @@
 pub mod app;
 pub mod bootstrap;
 pub mod config;
+pub mod extensions;
 pub mod http;
 pub mod lease;
 pub mod scheduler;

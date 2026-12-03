@@ -453,11 +453,15 @@ pub struct Config {
     pub extensions: ExtensionsCfg,
 }
 
-/// `[extensions]` (E04): Starlark extensions loaded at start, without a
-/// release (AD-11). Spike 4.1 has repository types only.
+/// `[extensions]` (E04): Starlark extensions, loaded at start or through
+/// the admin API, without a release (AD-11). Scripts are operator-installed
+/// only (PRD OQ-45).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ExtensionsCfg {
+    /// `[extensions.pool]`: where scripts run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<ExtPoolCfg>,
     /// `[extensions.repo_types.<name>]`: the type the script at `script`
     /// declares; `<name>` must match its `repo_type(name = …)`.
     pub repo_types: BTreeMap<String, ExtRepoTypeCfg>,
@@ -465,14 +469,82 @@ pub struct ExtensionsCfg {
 
 impl ExtensionsCfg {
     fn is_empty(&self) -> bool {
-        self.repo_types.is_empty()
+        self.repo_types.is_empty() && self.pool.is_none()
     }
+
+    /// Evaluation threads per process (`extensions.pool.threads`, default
+    /// 4): worst-case Starlark memory is this times the largest heap limit.
+    pub fn threads(&self) -> usize {
+        self.pool
+            .as_ref()
+            .map_or(4, |p| usize::try_from(p.threads).unwrap_or(usize::MAX))
+    }
+}
+
+/// `[extensions.pool]` (E04 story 4.2, ADR-003 ruling 14).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtPoolCfg {
+    /// Scripted-type calls at once per process, abandoned ones included.
+    pub threads: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtRepoTypeCfg {
     pub script: PathBuf,
+    /// `[extensions.repo_types.<name>.limits.<function>]`: per-type limits
+    /// below the host caps (host-api-v1 Limits, ruling 6); `<function>` is
+    /// `load`, `validate`, `facts`, `render_package` or `render_root`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, ExtLimitCfg>,
+}
+
+/// One function's limits; each absent keeps the host default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExtLimitCfg {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heap: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall: Option<Dur>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_values: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_text: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<Size>,
+}
+
+impl ExtRepoTypeCfg {
+    /// The type's limits: the defaults with these overrides, below the
+    /// host caps.
+    pub fn ext_limits(&self) -> Result<registry_ext::ExtLimits, String> {
+        let overrides: Vec<(String, registry_ext::LimitOverrides)> = self
+            .limits
+            .iter()
+            .map(|(f, l)| {
+                (
+                    f.clone(),
+                    registry_ext::LimitOverrides {
+                        ticks: l.ticks,
+                        heap: l.heap.map(|s| s.0),
+                        wall: l.wall.map(|d| d.0),
+                        result_nodes: l
+                            .result_values
+                            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                        result_text: l
+                            .result_text
+                            .map(|s| usize::try_from(s.0).unwrap_or(usize::MAX)),
+                        read: l.read.map(|s| s.0),
+                    },
+                )
+            })
+            .collect();
+        registry_ext::ExtLimits::with_overrides(&overrides)
+    }
 }
 
 /// `[auth]`: tokens in story 2.1; `oidc`, `federation` and `metrics` are
@@ -596,6 +668,19 @@ impl Config {
         }
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
+        }
+        if self
+            .extensions
+            .pool
+            .as_ref()
+            .is_some_and(|p| p.threads == 0)
+        {
+            return Err(invalid("extensions.pool.threads", "at least 1"));
+        }
+        for (name, t) in &self.extensions.repo_types {
+            t.ext_limits().map_err(|problem| {
+                invalid(&format!("extensions.repo_types.{name}.limits"), &problem)
+            })?;
         }
         if self.scheduler.view_cache_idle.0 < Duration::from_secs(2 * 3600) {
             return Err(invalid(

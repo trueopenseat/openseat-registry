@@ -1391,6 +1391,12 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
             (M::GET, "/api/v1/events".into(), Rights, json!(null)),
             (M::GET, "/api/v1/snapshots".into(), Public, json!(null)),
             (M::GET, "/api/v1/meta".into(), Public, json!(null)),
+            (
+                M::PUT,
+                "/api/v1/repo-types/probe".into(),
+                Rights,
+                json!({ "script": "x" }),
+            ),
             (M::GET, "/api/v1/users".into(), Rights, json!(null)),
             (
                 M::POST,

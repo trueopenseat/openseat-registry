@@ -1,9 +1,11 @@
-//! The host functions of Host API v1 (ADR-003), as this spike has them.
+//! The host functions of Host API v1 (ADR-003; host-api-v1.md Host
+//! functions).
 
-use crate::archive;
+use crate::archive::{self, Archive, Charge};
 use crate::manifest::NameRule;
+use crate::{text, versions};
 use openseat_starlark_host::{Host, HostFault, Json, Meter};
-use std::sync::Arc;
+use sha2::Digest as _;
 
 /// Parsed values take more room than their text; charge this many times
 /// the text (the Hub's factor).
@@ -23,10 +25,11 @@ pub enum Phase {
 }
 
 /// One evaluation's host. The archive is only the current upload's, and
-/// only in `validate` and `facts`: no cross-package reads.
+/// only in `validate` and `facts`: no cross-package reads. Its index is
+/// built at most once per call.
 pub struct RegistryHost {
     pub phase: Phase,
-    pub archive: Option<Arc<[u8]>>,
+    pub archive: Option<Archive>,
     pub names: Option<NameRule>,
     /// What `repo_type(...)` declared (load only).
     pub declared: Option<serde_json::Map<String, Json>>,
@@ -48,6 +51,57 @@ fn text_arg(name: &str, args: &[Json]) -> Result<String, HostFault> {
         [Json::String(s)] => Ok(s.clone()),
         _ => Err(HostFault::Error(format!("{name}() takes one string"))),
     }
+}
+
+fn two_texts(name: &str, args: &[Json]) -> Result<(String, String), HostFault> {
+    match args {
+        [Json::String(a), Json::String(b)] => Ok((a.clone(), b.clone())),
+        _ => Err(HostFault::Error(format!("{name}() takes two strings"))),
+    }
+}
+
+/// An optional non-negative integer keyword argument.
+fn opt_int(
+    name: &str,
+    kwargs: &serde_json::Map<String, Json>,
+    key: &str,
+) -> Result<Option<u64>, HostFault> {
+    match kwargs.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            HostFault::Error(format!("{name}(): `{key}` must be a non-negative integer"))
+        }),
+    }
+}
+
+/// Refuses keyword arguments outside `keys`.
+fn known_kwargs(
+    name: &str,
+    kwargs: &serde_json::Map<String, Json>,
+    keys: &[&str],
+) -> Result<(), HostFault> {
+    match kwargs.keys().find(|k| !keys.contains(&k.as_str())) {
+        Some(k) => Err(HostFault::Error(format!("{name}() has no argument `{k}`"))),
+        None => Ok(()),
+    }
+}
+
+/// Charges archive bytes to the call's read limit.
+struct ReadMeter<'m, 'a>(&'m Meter<'a>);
+
+impl Charge for ReadMeter<'_, '_> {
+    fn read(&mut self, bytes: u64) -> Result<(), HostFault> {
+        self.0.charge_read(bytes)
+    }
+}
+
+/// A parser's or helper's answer, charged to the heap as text.
+fn charged(meter: &Meter<'_>, text_len: usize, v: Option<Json>) -> Result<Json, HostFault> {
+    meter.charge(text_len as u64 * PARSED_COST)?;
+    Ok(match v {
+        Some(v) if !nests_too_deep(&v, 0) => v,
+        _ => Json::Null,
+    })
 }
 
 /// Whether `value`, a list or dict at nesting `level` (1 for the
@@ -137,33 +191,130 @@ impl Host for RegistryHost {
                     "fail(code, message) takes two strings, in a function".to_owned(),
                 )),
             },
-            "archive.list" | "archive.read" => {
-                let Some(bytes) = self.archive.as_deref() else {
+            n if n.starts_with("archive.") => {
+                let Some(a) = self.archive.as_mut() else {
                     return Err(HostFault::Error(format!(
                         "{name}() is available only in validate and facts"
                     )));
                 };
-                if name == "archive.list" {
-                    if !args.is_empty() {
-                        return Err(HostFault::Error("archive.list() takes no argument".into()));
-                    }
-                    let Some(entries) = archive::list(bytes) else {
-                        return Ok(Json::Null);
-                    };
-                    meter.charge(entries.iter().map(|e| e.path.len() as u64 + 64).sum())?;
-                    Ok(Json::Array(
-                        entries.iter().map(archive::Entry::to_json).collect(),
-                    ))
-                } else {
-                    let path = text_arg(name, &args)?;
-                    match archive::read(bytes, &path) {
-                        Some(text) => {
-                            meter.charge(text.len() as u64)?;
-                            Ok(Json::String(text))
+                let mut charge = ReadMeter(meter);
+                match n {
+                    "archive.list" => {
+                        known_kwargs(n, &kwargs, &[])?;
+                        if !args.is_empty() {
+                            return Err(HostFault::Error(
+                                "archive.list() takes no argument".into(),
+                            ));
                         }
-                        None => Ok(Json::Null),
+                        let Some(entries) = a.list(&mut charge)? else {
+                            return Ok(Json::Null);
+                        };
+                        meter.charge(entries.iter().map(|e| e.path.len() as u64 + 64).sum())?;
+                        Ok(Json::Array(
+                            entries.iter().map(archive::Entry::to_json).collect(),
+                        ))
                     }
+                    "archive.entries" => {
+                        known_kwargs(n, &kwargs, &["limit", "until", "inflate"])?;
+                        if !args.is_empty() {
+                            return Err(HostFault::Error(
+                                "archive.entries() takes keyword arguments only".into(),
+                            ));
+                        }
+                        let limit = opt_int(n, &kwargs, "limit")?
+                            .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+                        let until = match kwargs.get("until") {
+                            None | Some(Json::Null) => None,
+                            Some(Json::String(u)) => Some(u.clone()),
+                            Some(_) => {
+                                return Err(HostFault::Error(
+                                    "archive.entries(): `until` must be a string".into(),
+                                ));
+                            }
+                        };
+                        let inflate =
+                            opt_int(n, &kwargs, "inflate")?.unwrap_or(archive::MAX_UNPACKED);
+                        let (entries, end) =
+                            a.entries(limit, until.as_deref(), inflate, &mut charge)?;
+                        meter.charge(entries.iter().map(|e| e.path.len() as u64 + 64).sum())?;
+                        Ok(serde_json::json!({
+                            "entries": entries.iter().map(archive::Entry::to_json).collect::<Vec<_>>(),
+                            "end": end,
+                        }))
+                    }
+                    "archive.read" => {
+                        known_kwargs(n, &kwargs, &["max", "inflate"])?;
+                        let path = text_arg(n, &args)?;
+                        let max = opt_int(n, &kwargs, "max")?;
+                        let inflate =
+                            opt_int(n, &kwargs, "inflate")?.unwrap_or(archive::MAX_UNPACKED);
+                        match a.read_text(&path, max, inflate, &mut charge)? {
+                            Some(text) => {
+                                meter.charge(text.len() as u64)?;
+                                Ok(Json::String(text))
+                            }
+                            None => Ok(Json::Null),
+                        }
+                    }
+                    "archive.format" => {
+                        known_kwargs(n, &kwargs, &[])?;
+                        Ok(a.format_name()
+                            .map_or(Json::Null, |f| Json::String(f.to_owned())))
+                    }
+                    "archive.sha256" => {
+                        known_kwargs(n, &kwargs, &[])?;
+                        let path = text_arg(n, &args)?;
+                        Ok(a.sha256(&path, &mut charge)?
+                            .map_or(Json::Null, Json::String))
+                    }
+                    "archive.git_tree_hash" => {
+                        known_kwargs(n, &kwargs, &[])?;
+                        let prefix = match args.as_slice() {
+                            [] => String::new(),
+                            [Json::String(p)] => p.clone(),
+                            _ => {
+                                return Err(HostFault::Error(
+                                    "archive.git_tree_hash() takes one string".into(),
+                                ));
+                            }
+                        };
+                        Ok(a.git_tree_hash(&prefix, &mut charge)?
+                            .map_or(Json::Null, Json::String))
+                    }
+                    other => Err(HostFault::Error(format!(
+                        "there is no host function `{other}`"
+                    ))),
                 }
+            }
+            "parse.dcf" => {
+                let t = text_arg(name, &args)?;
+                charged(meter, t.len(), text::dcf(&t))
+            }
+            "parse.yaml_frontmatter" => {
+                let t = text_arg(name, &args)?;
+                charged(meter, t.len(), text::yaml_frontmatter(&t))
+            }
+            "semver.parse" => {
+                let v = text_arg(name, &args)?;
+                charged(meter, v.len(), versions::semver_parse(&v))
+            }
+            "semver.compare" => {
+                let (a, b) = two_texts(name, &args)?;
+                charged(meter, 0, versions::semver_compare(&a, &b))
+            }
+            "pep440.normalise" => {
+                let v = text_arg(name, &args)?;
+                charged(meter, v.len(), versions::pep440_normalise(&v))
+            }
+            "pep440.compare" => {
+                let (a, b) = two_texts(name, &args)?;
+                charged(meter, 0, versions::pep440_compare(&a, &b))
+            }
+            "sha256" => {
+                let t = text_arg(name, &args)?;
+                Ok(Json::String(hex::encode(sha2::Sha256::digest(
+                    t.as_bytes(),
+                ))))
             }
             "parse.toml" | "parse.json" => {
                 let text = text_arg(name, &args)?;

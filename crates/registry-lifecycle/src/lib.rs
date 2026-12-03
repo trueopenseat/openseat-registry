@@ -45,6 +45,9 @@ pub struct NewArtifact {
     pub filename: String,
     pub media_type: String,
     pub purl: String,
+    /// `sha256:<hex>` of the script of a scripted type that validated it
+    /// (AD-36 amended); `None` for a native type.
+    pub script_digest: Option<String>,
 }
 
 /// Where staged bytes came from (`artifact.staged` payload `source`).
@@ -279,7 +282,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     size,
                     purl: a.purl.clone(),
                     facts: facts.clone(),
-                    script_digest: None,
+                    script_digest: a.script_digest.clone(),
                 },
             };
             let decision = Decision {

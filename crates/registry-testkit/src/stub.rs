@@ -110,8 +110,8 @@ fn is_version(s: &str) -> bool {
 }
 
 /// Reads `STUB.toml` out of a `.tar.gz` without extracting anything.
-fn read_manifest(bytes: &[u8]) -> Result<String, TypeError> {
-    let gz = GzDecoder::new(bytes).take(MAX_UNPACKED);
+fn read_manifest(archive: &ArchiveReader) -> Result<String, TypeError> {
+    let gz = GzDecoder::new(archive.stream()).take(MAX_UNPACKED);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
         .entries()
@@ -175,7 +175,7 @@ impl RepoType for StubType {
     fn validate(
         &self,
         up: &UploadInput,
-        archive: &dyn ArchiveReader,
+        archive: &ArchiveReader,
     ) -> Result<ValidatedArtifact, TypeError> {
         if !is_version(&up.version) {
             return Err(TypeError::new(
@@ -190,7 +190,7 @@ impl RepoType for StubType {
                 format!("the file must be named {expected}"),
             ));
         }
-        let text = read_manifest(archive.bytes())?;
+        let text = read_manifest(archive)?;
         let m: StubToml = toml::from_str(&text)
             .map_err(|e| TypeError::new("stub.bad_manifest", e.message().to_owned()))?;
         if self.normalise_name(&m.name)? != up.package || m.version != up.version {
@@ -215,8 +215,12 @@ impl RepoType for StubType {
         })
     }
 
-    fn facts(&self, a: &ValidatedArtifact, archive: &dyn ArchiveReader) -> serde_json::Value {
-        let m = read_manifest(archive.bytes())
+    fn facts(
+        &self,
+        a: &ValidatedArtifact,
+        archive: &ArchiveReader,
+    ) -> Result<serde_json::Value, TypeError> {
+        let m = read_manifest(archive)
             .ok()
             .and_then(|t| toml::from_str::<StubToml>(&t).ok());
         let verdict = m
@@ -224,12 +228,12 @@ impl RepoType for StubType {
             .and_then(|m| m.verdict.clone())
             .unwrap_or_else(|| "clean".to_owned());
         let delay = m.and_then(|m| m.scan_delay_ms).unwrap_or(0);
-        json!({
+        Ok(json!({
             "purl": a.purl,
             "name": a.package,
             "version": a.version,
             "extra": { "verdict": verdict, "scan_delay_ms": delay },
-        })
+        }))
     }
 
     fn render_package(
@@ -244,7 +248,7 @@ impl RepoType for StubType {
                 json!({
                     "version": f.version,
                     "filename": f.filename,
-                    "sha256": f.digest.hex(),
+                    "sha256": f.digest.map(|d| d.hex()),
                     "url": format!("{}/files/{}/{}/{}", ctx.base_path, package, f.version, f.filename),
                     "yanked": f.yanked,
                 })
@@ -403,10 +407,13 @@ mod tests {
         let t = StubType::new();
         let bytes = stub_archive("demo", "1.0", Some("findings"), Some(5));
         let v = t
-            .validate(&up("demo", "1.0"), &BytesArchive(&bytes))
+            .validate(
+                &up("demo", "1.0"),
+                &ArchiveReader::from_bytes(bytes.clone()),
+            )
             .unwrap();
         assert_eq!(v.purl, "pkg:generic/demo@1.0");
-        let facts = t.facts(&v, &BytesArchive(&bytes));
+        let facts = t.facts(&v, &ArchiveReader::from_bytes(bytes)).unwrap();
         assert_eq!(facts["extra"]["verdict"], "findings");
         assert_eq!(facts["extra"]["scan_delay_ms"], 5);
     }
@@ -414,8 +421,11 @@ mod tests {
     #[test]
     fn refuses_bad_archives() {
         let t = StubType::new();
-        let code =
-            |bytes: &[u8], u: UploadInput| t.validate(&u, &BytesArchive(bytes)).unwrap_err().code;
+        let code = |bytes: &[u8], u: UploadInput| {
+            t.validate(&u, &ArchiveReader::from_bytes(bytes.to_vec()))
+                .unwrap_err()
+                .code
+        };
         assert_eq!(code(b"not gzip", up("demo", "1.0")), "stub.not_an_archive");
         assert_eq!(
             code(&tar_gz(&[("README", b"x")]), up("demo", "1.0")),
@@ -480,7 +490,7 @@ mod tests {
         let f = MemberFileView {
             version: "1.0".into(),
             filename: "demo-1.0.tar.gz".into(),
-            digest: registry_types::Digest::from_bytes([1; 32]),
+            digest: Some(registry_types::Digest::from_bytes([1; 32])),
             size: 3,
             yanked: false,
             facts: json!({}),

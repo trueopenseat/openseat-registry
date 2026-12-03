@@ -11,7 +11,6 @@ use registry_jobs::{JobConfig, Jobs};
 use registry_lifecycle::policy::RequiredClean;
 use registry_lifecycle::{Lifecycle, ScannerReg};
 use registry_repo::proxy::ProxyConfig;
-use registry_repo::types::RepoType;
 use registry_repo::{Repos, TypeRegistry};
 use registry_store::{SqlStore, StoreMeta, StoreTarget};
 use registry_types::time::{SharedClock, SystemClock};
@@ -43,37 +42,10 @@ pub fn type_registry() -> TypeRegistry {
 }
 
 /// Adds the Starlark repository types of `[extensions.repo_types]` to
-/// `types` (E04; spike 4.1): each script is read and loaded now, so a
-/// type is added or replaced by config and a restart, never a release.
+/// `types` (E04): each script is read and loaded now, so a type is added or
+/// replaced by config and a restart, never a release.
 pub fn load_extension_types(config: &Config, types: &mut TypeRegistry) -> Result<(), Error> {
-    for (name, ext) in &config.extensions.repo_types {
-        let key = format!("extensions.repo_types.{name}.script");
-        let bad = |problem: String| {
-            Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {problem}"))
-                .with_detail(serde_json::json!({ "key": key, "problem": problem }))
-        };
-        let text = std::fs::read_to_string(&ext.script)
-            .map_err(|e| bad(format!("cannot read {}: {e}", ext.script.display())))?;
-        let file_name = ext
-            .script
-            .file_name()
-            .map_or_else(|| name.clone(), |f| f.to_string_lossy().into_owned());
-        let t =
-            registry_ext::StarlarkType::load(&file_name, &text, registry_ext::ExtLimits::default())
-                .map_err(bad)?;
-        if t.manifest().name != *name {
-            return Err(bad(format!(
-                "the script declares type `{}`, not `{name}`",
-                t.manifest().name
-            )));
-        }
-        if types.get(name).is_some() {
-            return Err(bad(format!("`{name}` is already a type of this binary")));
-        }
-        tracing::info!(repo_type = %name, script_digest = %t.digest(), "loaded a Starlark repository type");
-        types.register(Arc::new(t));
-    }
-    Ok(())
+    crate::extensions::load_config_types(config, types)
 }
 
 /// Everything a request handler can reach.
@@ -95,6 +67,8 @@ pub struct AppState {
     pub lease: Arc<crate::lease::LeaseBackend>,
     /// The credential resolver (E02 AD-46).
     pub auth: registry_auth::Authn<SqlStore>,
+    /// Starlark repository types loaded without a release (E04).
+    pub extensions: Arc<crate::extensions::Extensions>,
 }
 
 impl AppState {
@@ -317,11 +291,12 @@ pub async fn start_with_types(config: Config, types: TypeRegistry) -> Result<Run
 /// move time across midnight with it).
 pub async fn start_with_clock(
     config: Config,
-    mut types: TypeRegistry,
+    types: TypeRegistry,
     clock: SharedClock,
 ) -> Result<Running, Error> {
     config.check(embeddable_adapters())?;
-    load_extension_types(&config, &mut types)?;
+    let extensions = Arc::new(crate::extensions::Extensions::new(&config, &types));
+    extensions.load_config(&config, &types)?;
     registry_blob::install_crypto_provider();
     let fresh = !config.data.dir.exists();
     std::fs::create_dir_all(&config.data.dir).map_err(|e| {
@@ -442,7 +417,11 @@ pub async fn start_with_clock(
             Arc::new(move || jobs.notify_enqueued())
         },
     )
-    .with_signer(signer);
+    .with_signer(signer)
+    .with_ext_pool(registry_repo::ext_pool::ExtPool::new(
+        config.extensions.threads(),
+    ));
+    extensions.start(&repos, &store, &clock).await?;
     let lease = Arc::new(crate::lease::LeaseBackend {
         store: store.clone(),
         jobs: jobs.clone(),
@@ -466,6 +445,7 @@ pub async fn start_with_clock(
         auth,
         token_file: token_file.clone(),
         lease,
+        extensions,
     });
 
     let (stop, stop_rx) = watch::channel(false);
@@ -488,6 +468,29 @@ pub async fn start_with_clock(
             tracing::error!(error = %e, "the HTTP server stopped");
         }
     }));
+
+    // Types the admin API loaded on another process reach this one by
+    // following their events.
+    {
+        let s = state.clone();
+        let mut rx = stop_rx.clone();
+        let every = config
+            .events
+            .follow_interval
+            .0
+            .max(std::time::Duration::from_millis(250));
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.wait_for(|s| *s) => return,
+                    () = tokio::time::sleep(every) => {}
+                }
+                if let Err(e) = s.extensions.follow(&s.repos, &s.store).await {
+                    tracing::warn!(code = %e.code, error = %e.message, "following repository type loads failed");
+                }
+            }
+        }));
+    }
 
     if state.has_role(Role::Scheduler) {
         let s = state.clone();

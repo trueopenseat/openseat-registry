@@ -42,7 +42,7 @@ fn files(n: usize) -> Vec<MemberFileView> {
         .map(|i| MemberFileView {
             version: format!("1.{i}"),
             filename: format!("demo-1.{i}.tar.gz"),
-            digest: registry_types::Digest::from_bytes([(i % 251) as u8; 32]),
+            digest: Some(registry_types::Digest::from_bytes([(i % 251) as u8; 32])),
             size: 1000,
             yanked: i % 7 == 0,
             facts: json!({ "extra": { "verdict": "clean" } }),
@@ -110,15 +110,15 @@ fn starlark_against_native() {
             .iter()
             .map(|(p, b)| (p.as_str(), b.as_slice()))
             .collect();
-        let bytes = kit::tar_gz(&refs);
+        let bytes = ArchiveReader::from_bytes(kit::tar_gz(&refs));
         let runs = 300;
         let n = time(runs, || {
-            let a = native.validate(&up, &BytesArchive(&bytes)).unwrap();
-            native.facts(&a, &BytesArchive(&bytes));
+            let a = native.validate(&up, &bytes).unwrap();
+            native.facts(&a, &bytes).unwrap();
         });
         let s = time(runs, || {
-            let a = star.validate(&up, &BytesArchive(&bytes)).unwrap();
-            star.facts(&a, &BytesArchive(&bytes));
+            let a = star.validate(&up, &bytes).unwrap();
+            star.facts(&a, &bytes).unwrap();
         });
         let uv = star.call("validate", vec![json!({"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0})], Some(&bytes)).usage;
         let a = json!({"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "media_type": "application/vnd.openseat.stub.archive", "purl": "pkg:generic/demo@1.0"});
@@ -148,7 +148,7 @@ fn starlark_against_native() {
         let s = time(runs, || {
             star.render_package(&ctx, "demo", &fs).unwrap();
         });
-        let fj: Vec<Value> = fs.iter().map(|f| json!({"version": f.version, "filename": f.filename, "sha256": f.digest.hex(), "size": f.size, "yanked": f.yanked, "facts": f.facts})).collect();
+        let fj: Vec<Value> = fs.iter().map(|f| json!({"version": f.version, "filename": f.filename, "sha256": f.digest.map(|d| d.hex()), "size": f.size, "yanked": f.yanked, "facts": f.facts})).collect();
         let u = star
             .call(
                 "render_package",

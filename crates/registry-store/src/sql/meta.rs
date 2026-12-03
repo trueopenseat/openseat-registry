@@ -91,6 +91,18 @@ impl IndexDocRepo for SqlStore {
         row.as_ref().map(index_doc_from).transpose()
     }
 
+    async fn index_doc_variants(&self, repo: RepoId, doc_key: &str) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT variant FROM index_docs WHERE repo_id = $1 AND doc_key = $2 ORDER BY variant",
+        )
+        .bind(repo.to_string())
+        .bind(doc_key.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(|r| get::<String>(r, "variant")).collect()
+    }
+
     async fn list_index_docs(&self, repo: RepoId) -> StoreResult<Vec<IndexDoc>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_DOC_COLS} FROM index_docs WHERE repo_id = $1 ORDER BY doc_key, variant"

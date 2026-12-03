@@ -14,15 +14,20 @@ mod archive;
 mod host;
 pub mod kit;
 pub mod manifest;
+mod text;
+mod versions;
 
+pub use archive::{MAX_ENTRIES, MAX_READ, MAX_UNPACKED};
 use host::{Phase, RegistryHost};
 use manifest::NameRule;
-use openseat_starlark_host::{Failure, Json, Limits, Outcome, Script};
+pub use openseat_starlark_host::Pool;
+use openseat_starlark_host::{Failure, Json, LimitKind, Limits, Outcome, Script};
+use openseat_telemetry::Metrics;
 use registry_repo::types::*;
-use registry_types::Error;
+use registry_types::{Error, RegistryCode};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The type code of a call that reached a limit.
 pub const LIMIT_EXCEEDED: &str = "ext.limit_exceeded";
@@ -34,7 +39,9 @@ pub const BAD_RESULT: &str = "ext.bad_result";
 const PRELUDE: &str = include_str!("prelude.star");
 const FUNCTIONS: &[&str] = &["validate", "facts", "render_package", "render_root"];
 
-/// Per-function limits (spike 4.1 proposal; see the findings note).
+/// Per-function limits (host-api-v1 Limits). Defaults may be raised within
+/// api 1, never lowered; an operator sets them per type, below
+/// [`ExtLimits::caps`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtLimits {
     pub load: Limits,
@@ -44,89 +51,287 @@ pub struct ExtLimits {
     pub render_root: Limits,
 }
 
+const MIB: u64 = 1 << 20;
+
+fn limits(ticks: u64, heap: u64, wall: Duration, nodes: usize, text: usize, read: u64) -> Limits {
+    Limits {
+        ticks,
+        heap,
+        wall,
+        result_nodes: nodes,
+        result_text: text,
+        read,
+    }
+}
+
 impl Default for ExtLimits {
     fn default() -> Self {
-        let mib = 1u64 << 20;
+        let ms = Duration::from_millis;
         Self {
-            load: Limits {
-                ticks: 100_000,
-                heap: 16 * mib,
-                wall: Duration::from_millis(500),
-                result_nodes: 1,
-                result_text: 0,
-            },
-            validate: Limits {
-                ticks: 1_000_000,
-                heap: 64 * mib,
-                wall: Duration::from_secs(2),
-                result_nodes: 100,
-                result_text: 64 << 10,
-            },
-            facts: Limits {
-                ticks: 1_000_000,
-                heap: 64 * mib,
-                wall: Duration::from_secs(2),
-                result_nodes: 10_000,
-                result_text: mib as usize,
-            },
-            render_package: Limits {
-                ticks: 2_000_000,
-                heap: 64 * mib,
-                wall: Duration::from_secs(1),
-                result_nodes: 200_000,
-                result_text: 16 * mib as usize,
-            },
-            render_root: Limits {
-                ticks: 5_000_000,
-                heap: 256 * mib,
-                wall: Duration::from_secs(5),
-                result_nodes: 1_000_000,
-                result_text: 64 * mib as usize,
-            },
+            load: limits(100_000, 16 * MIB, ms(500), 1, 0, 0),
+            validate: limits(1_000_000, 64 * MIB, ms(2000), 100, 64 << 10, 512 * MIB),
+            facts: limits(
+                1_000_000,
+                64 * MIB,
+                ms(2000),
+                10_000,
+                MIB as usize,
+                512 * MIB,
+            ),
+            render_package: limits(2_000_000, 64 * MIB, ms(1000), 200_000, 16 * MIB as usize, 0),
+            render_root: limits(
+                5_000_000,
+                256 * MIB,
+                ms(5000),
+                1_000_000,
+                64 * MIB as usize,
+                0,
+            ),
         }
     }
+}
+
+/// One function's limits as configuration gives them: each one absent
+/// keeps the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LimitOverrides {
+    pub ticks: Option<u64>,
+    pub heap: Option<u64>,
+    pub wall: Option<Duration>,
+    pub result_nodes: Option<usize>,
+    pub result_text: Option<usize>,
+    pub read: Option<u64>,
+}
+
+impl ExtLimits {
+    /// The most an operator may set (host caps): four times each default,
+    /// and at most 1 GiB of heap and 30 s of wall clock per call.
+    pub fn caps() -> Self {
+        let d = Self::default();
+        let cap = |l: &Limits| Limits {
+            ticks: l.ticks * 4,
+            heap: (l.heap * 4).min(1024 * MIB),
+            wall: (l.wall * 4).min(Duration::from_secs(30)),
+            result_nodes: l.result_nodes * 4,
+            result_text: l.result_text * 4,
+            read: (l.read * 4).min(2048 * MIB),
+        };
+        Self {
+            load: cap(&d.load),
+            validate: cap(&d.validate),
+            facts: cap(&d.facts),
+            render_package: cap(&d.render_package),
+            render_root: cap(&d.render_root),
+        }
+    }
+
+    fn slot(&mut self, function: &str) -> Option<&mut Limits> {
+        Some(match function {
+            "load" => &mut self.load,
+            "validate" => &mut self.validate,
+            "facts" => &mut self.facts,
+            "render_package" => &mut self.render_package,
+            "render_root" => &mut self.render_root,
+            _ => return None,
+        })
+    }
+
+    /// The defaults with `overrides` (function name → its overrides),
+    /// refused above [`ExtLimits::caps`] (ruling 6). Lower than a default
+    /// is allowed: the operator trusts a type less than the host does.
+    pub fn with_overrides(overrides: &[(String, LimitOverrides)]) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut caps = Self::caps();
+        for (function, o) in overrides {
+            let cap = caps
+                .slot(function)
+                .ok_or_else(|| {
+                    format!("`{function}` is not one of load, {}", FUNCTIONS.join(", "))
+                })?
+                .clone();
+            let l = out.slot(function).expect("same names");
+            let over = |what: &str| format!("`{function}.{what}` is above the host cap");
+            if let Some(v) = o.ticks {
+                if v > cap.ticks || v == 0 {
+                    return Err(over("ticks"));
+                }
+                l.ticks = v;
+            }
+            if let Some(v) = o.heap {
+                if v > cap.heap || v == 0 {
+                    return Err(over("heap"));
+                }
+                l.heap = v;
+            }
+            if let Some(v) = o.wall {
+                if v > cap.wall || v.is_zero() {
+                    return Err(over("wall"));
+                }
+                l.wall = v;
+            }
+            if let Some(v) = o.result_nodes {
+                if v > cap.result_nodes {
+                    return Err(over("result_nodes"));
+                }
+                l.result_nodes = v;
+            }
+            if let Some(v) = o.result_text {
+                if v > cap.result_text {
+                    return Err(over("result_text"));
+                }
+                l.result_text = v;
+            }
+            if let Some(v) = o.read {
+                if v > cap.read {
+                    return Err(over("read"));
+                }
+                l.read = v;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The largest heap any call may hold: the pool's worst case per
+    /// thread.
+    pub fn max_heap(&self) -> u64 {
+        [
+            &self.load,
+            &self.validate,
+            &self.facts,
+            &self.render_package,
+            &self.render_root,
+        ]
+        .iter()
+        .map(|l| l.heap)
+        .max()
+        .unwrap_or(0)
+    }
+}
+
+/// Starlark calls made by this process, by every type (a cheap counter
+/// for checks that no call runs on a path, besides the metrics).
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Starlark function calls made by this process so far.
+pub fn calls() -> u64 {
+    CALLS.load(Ordering::SeqCst)
 }
 
 /// A Starlark repository type.
 pub struct StarlarkType {
     script: Script,
+    /// `sha256:<hex>` of the script (AD-36 amended).
+    digest: String,
     manifest: Manifest,
     routes: Vec<Route>,
     names: NameRule,
     limits: ExtLimits,
-    /// Facts computed by `validate` (the trait's `facts` cannot fail, so a
-    /// breach must surface in `validate`), by upload, a few at a time.
-    facts_cache: Mutex<Vec<(String, Json)>>,
+    metrics: Metrics,
 }
 
 impl std::fmt::Debug for StarlarkType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StarlarkType")
             .field("name", &self.manifest.name)
-            .field("digest", &self.script.digest())
+            .field("digest", &self.digest)
             .finish()
     }
 }
 
+/// How a failed call surfaces (host-api-v1 Error codes; ADR-003 ruling 9):
+/// a type's own refusal and a deterministic breach (ticks, heap, result,
+/// read) judge the upload; a wall-clock breach, a script error, a result of
+/// the wrong shape and a full pool do not.
 fn failure_to_type_error(function: &str, f: Failure) -> TypeError {
     match f {
+        Failure::Limit {
+            kind: LimitKind::WallClock,
+            message,
+        } => TypeError::fault(
+            RegistryCode::ExtLimitExceeded,
+            format!("{function}: wall_clock limit: {message}"),
+        ),
         Failure::Limit { kind, message } => TypeError::new(
             LIMIT_EXCEEDED,
             format!("{function}: {} limit: {message}", kind.as_str()),
         ),
         Failure::Fail { code, message } => TypeError::new(&code, message),
-        Failure::Script(message) => TypeError::new(SCRIPT_ERROR, format!("{function}: {message}")),
+        Failure::Script(message) => TypeError::fault(
+            RegistryCode::ExtScriptError,
+            format!("{function}: {message}"),
+        ),
+        Failure::BadResult(message) => {
+            TypeError::fault(RegistryCode::ExtBadResult, format!("{function}: {message}"))
+        }
+        Failure::Busy(message) => {
+            TypeError::fault(RegistryCode::RequestBusy, format!("{function}: {message}"))
+        }
     }
+}
+
+fn bad(function: &str, m: impl std::fmt::Display) -> TypeError {
+    TypeError::fault(RegistryCode::ExtBadResult, format!("{function}: {m}"))
 }
 
 fn string_field(o: &Json, key: &str) -> Option<String> {
     o.get(key).and_then(Json::as_str).map(str::to_owned)
 }
 
+/// The facts schema (host-api-v1 Facts; fixed by story 4.2): `purl`
+/// required; `name`, `version`, `licence`, `publisher` strings;
+/// `dependencies` a list of dicts each with a string `name` and string
+/// values; `entry_points` and `declared_permissions` lists of strings;
+/// `extra` a dict. Any other key is refused.
+fn check_facts(facts: &Json, purl: &str) -> Result<(), String> {
+    let o = facts.as_object().ok_or("must return a dict")?;
+    for (k, v) in o {
+        let ok = match k.as_str() {
+            "purl" => v.as_str() == Some(purl),
+            "name" | "version" | "licence" | "publisher" => v.is_string(),
+            "dependencies" => v.as_array().is_some_and(|deps| {
+                deps.iter().all(|d| {
+                    d.as_object().is_some_and(|d| {
+                        d.get("name").is_some_and(Json::is_string)
+                            && d.values().all(|x| x.is_string() || x.is_null())
+                    })
+                })
+            }),
+            "entry_points" | "declared_permissions" => v
+                .as_array()
+                .is_some_and(|items| items.iter().all(Json::is_string)),
+            "extra" => v.is_object(),
+            other => return Err(format!("facts have no key `{other}`")),
+        };
+        if !ok {
+            return Err(if k == "purl" {
+                "`purl` must be the artifact's purl".to_owned()
+            } else {
+                format!("`{k}` does not follow the facts schema")
+            });
+        }
+    }
+    if !o.contains_key("purl") {
+        return Err("facts need `purl`".to_owned());
+    }
+    Ok(())
+}
+
 impl StarlarkType {
-    /// Loads a script. `file_name` names it in messages.
+    /// Loads a script under the default limits, in the shared pool.
     pub fn load(file_name: &str, text: &str, limits: ExtLimits) -> Result<Self, String> {
-        let out = Script::load(
+        Self::load_in(&Pool::shared(), file_name, text, limits)
+    }
+
+    /// Loads a script whose evaluations run in `pool`. `file_name` names
+    /// it in messages.
+    pub fn load_in(
+        pool: &Pool,
+        file_name: &str,
+        text: &str,
+        limits: ExtLimits,
+    ) -> Result<Self, String> {
+        let out = Script::load_in(
+            pool,
             file_name,
             text,
             PRELUDE,
@@ -139,35 +344,36 @@ impl StarlarkType {
                 format!("{LIMIT_EXCEEDED}: {} limit: {message}", kind.as_str())
             }
             Failure::Fail { code, message } => format!("{code}: {message}"),
-            Failure::Script(m) => m,
+            Failure::Script(m) | Failure::BadResult(m) | Failure::Busy(m) => m,
         })?;
         let declared = host
             .declared
             .ok_or("the script does not call repo_type(...)")?;
         let d = manifest::parse(&declared)?;
         Ok(Self {
+            digest: format!("sha256:{}", script.digest()),
             script,
             manifest: d.manifest,
             routes: d.routes,
             names: d.names,
             limits,
-            facts_cache: Mutex::new(Vec::new()),
+            metrics: Metrics::global(),
         })
     }
 
-    /// Lowercase hex sha256 of the script.
+    /// `sha256:<hex>` of the script.
     pub fn digest(&self) -> &str {
-        self.script.digest()
+        &self.digest
     }
 
     pub fn limits(&self) -> &ExtLimits {
         &self.limits
     }
 
-    fn host(&self, phase: Phase, archive: Option<Arc<[u8]>>) -> RegistryHost {
+    fn host(&self, phase: Phase, archive: Option<&ArchiveReader>) -> RegistryHost {
         RegistryHost {
             phase,
-            archive,
+            archive: archive.map(|a| archive::Archive::new(a.clone())),
             names: Some(self.names.clone()),
             declared: None,
         }
@@ -175,7 +381,12 @@ impl StarlarkType {
 
     /// Calls `function`, one of the four Host API functions, directly (the
     /// kit and the timing run use it). Any other name is a script error.
-    pub fn call(&self, function: &str, args: Vec<Json>, archive: Option<&[u8]>) -> Outcome<Json> {
+    pub fn call(
+        &self,
+        function: &str,
+        args: Vec<Json>,
+        archive: Option<&ArchiveReader>,
+    ) -> Outcome<Json> {
         let (phase, limits) = match function {
             "validate" => (Phase::Validate, &self.limits.validate),
             "facts" => (Phase::Facts, &self.limits.facts),
@@ -191,74 +402,94 @@ impl StarlarkType {
                 };
             }
         };
-        let host = self.host(phase, archive.map(Arc::from));
-        self.script.call(function, args, limits, host)
+        let host = self.host(phase, archive);
+        let started = Instant::now();
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let out = self.script.call(function, args, limits, host);
+        self.metrics.ext_call(started.elapsed(), function);
+        if let Err(Failure::Limit { kind, .. }) = &out.result {
+            self.metrics.ext_limit_exceeded(function, kind.as_str());
+        }
+        out
     }
 
     fn run(
         &self,
         function: &str,
         args: Vec<Json>,
-        archive: Option<&[u8]>,
+        archive: Option<&ArchiveReader>,
     ) -> Result<Json, TypeError> {
         self.call(function, args, archive)
             .result
             .map_err(|f| failure_to_type_error(function, f))
     }
 
-    fn facts_of(&self, a: &ValidatedArtifact, archive: &[u8]) -> Result<Json, TypeError> {
-        let arg = json!({
-            "package": a.package, "version": a.version, "filename": a.filename,
-            "media_type": a.media_type, "purl": a.purl,
-        });
-        let facts = self.run("facts", vec![arg], Some(archive))?;
-        if !facts.is_object() {
-            return Err(TypeError::new(BAD_RESULT, "facts: must return a dict"));
-        }
-        Ok(facts)
-    }
-
     fn render_ctx(ctx: &RenderCtx) -> Json {
         json!({ "base_path": ctx.base_path, "public_url": ctx.public_url })
     }
 
-    fn docs(&self, function: &str, out: Json) -> Result<Vec<Doc>, TypeError> {
-        let bad = |m: &str| TypeError::new(BAD_RESULT, format!("{function}: {m}"));
+    /// The doc keys a render may write: the package's own, or the root's
+    /// (ruling 3: one package's render cannot overwrite another's docs).
+    fn allowed_keys(&self, package: Option<&str>) -> Vec<String> {
+        self.routes
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RouteKind::IndexDoc { key } => match (package, key.contains("{package}")) {
+                    (Some(p), true) => Some(key.replace("{package}", p)),
+                    (None, false) => Some(key.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn docs(
+        &self,
+        function: &str,
+        package: Option<&str>,
+        out: Json,
+    ) -> Result<Vec<Doc>, TypeError> {
+        let allowed = self.allowed_keys(package);
         let list = out
             .as_array()
-            .ok_or_else(|| bad("must return a list of doc(...)"))?;
+            .ok_or_else(|| bad(function, "must return a list of doc(...)"))?;
         list.iter()
             .map(|d| {
-                let key = string_field(d, "key").ok_or_else(|| bad("a doc needs a key"))?;
+                let key =
+                    string_field(d, "key").ok_or_else(|| bad(function, "a doc needs a key"))?;
+                if !allowed.contains(&key) {
+                    return Err(bad(
+                        function,
+                        format!("the route table declares no doc `{key}` for this render"),
+                    ));
+                }
                 let bytes = match (d.get("json"), d.get("text")) {
                     (Some(j), None | Some(Json::Null)) if !j.is_null() => {
-                        serde_json::to_vec(j).map_err(|e| bad(&e.to_string()))?
+                        serde_json::to_vec(j).map_err(|e| bad(function, e))?
                     }
                     (None | Some(Json::Null), Some(Json::String(t))) => t.clone().into_bytes(),
-                    _ => return Err(bad("a doc has exactly one of json and text")),
+                    _ => return Err(bad(function, "a doc has exactly one of json and text")),
                 };
+                let variant = match d.get("variant") {
+                    None | Some(Json::Null) => "default".to_owned(),
+                    Some(Json::String(v)) if !v.is_empty() => v.clone(),
+                    Some(_) => {
+                        return Err(bad(function, "a doc's variant must be a non-empty string"));
+                    }
+                };
+                let media_type = string_field(d, "media_type")
+                    .filter(|m| !m.is_empty())
+                    .ok_or_else(|| bad(function, "a doc needs a media_type"))?;
                 Ok(Doc {
                     key,
-                    variant: string_field(d, "variant").unwrap_or_else(|| "default".to_owned()),
-                    media_type: string_field(d, "media_type")
-                        .ok_or_else(|| bad("a doc needs a media_type"))?,
+                    variant,
+                    media_type,
                     bytes,
                 })
             })
             .collect()
     }
-}
-
-/// The facts cache key: the archive's content, not just its name, so two
-/// uploads of one file name with different bytes never share facts.
-fn cache_key(a: &ValidatedArtifact, archive: &[u8]) -> String {
-    use sha2::Digest;
-    format!(
-        "{}\0{}\0{}",
-        a.purl,
-        a.filename,
-        hex::encode(sha2::Sha256::digest(archive))
-    )
 }
 
 impl RepoType for StarlarkType {
@@ -279,55 +510,52 @@ impl RepoType for StarlarkType {
     fn validate(
         &self,
         up: &UploadInput,
-        archive: &dyn ArchiveReader,
+        archive: &ArchiveReader,
     ) -> Result<ValidatedArtifact, TypeError> {
-        let bytes = archive.bytes();
         let arg = json!({
             "package": up.package, "version": up.version,
             "filename": up.filename, "size": up.size,
         });
-        let out = self.run("validate", vec![arg], Some(bytes))?;
-        let bad = || TypeError::new(BAD_RESULT, "validate: must return artifact(...)");
+        let out = self.run("validate", vec![arg], Some(archive))?;
+        let shape = || bad("validate", "must return artifact(...)");
         let a = ValidatedArtifact {
-            package: string_field(&out, "package").ok_or_else(bad)?,
-            version: string_field(&out, "version").ok_or_else(bad)?,
-            filename: string_field(&out, "filename").ok_or_else(bad)?,
-            media_type: string_field(&out, "media_type").ok_or_else(bad)?,
-            purl: string_field(&out, "purl").ok_or_else(bad)?,
+            package: string_field(&out, "package").ok_or_else(shape)?,
+            version: string_field(&out, "version").ok_or_else(shape)?,
+            filename: string_field(&out, "filename").ok_or_else(shape)?,
+            media_type: string_field(&out, "media_type").ok_or_else(shape)?,
+            purl: string_field(&out, "purl").ok_or_else(shape)?,
         };
         // The host owns identity: a script cannot move an upload elsewhere.
         if a.package != up.package || a.version != up.version || a.filename != up.filename {
-            return Err(TypeError::new(
-                BAD_RESULT,
-                "validate: the artifact names another package, version or file than the upload",
+            return Err(bad(
+                "validate",
+                "the artifact names another package, version or file than the upload",
             ));
         }
         if !self.manifest.media_types.contains(&a.media_type) {
-            return Err(TypeError::new(
-                BAD_RESULT,
-                "validate: the media type is not one the manifest declares",
+            return Err(bad(
+                "validate",
+                "the media type is not one the manifest declares",
             ));
         }
-        let facts = self.facts_of(&a, bytes)?;
-        let mut cache = self.facts_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.len() >= 16 {
-            cache.remove(0);
+        let prefix = format!("pkg:{}/", self.manifest.purl_type);
+        if !a.purl.starts_with(&prefix) || a.purl.len() == prefix.len() {
+            return Err(bad(
+                "validate",
+                format!("the purl must start with `{prefix}`"),
+            ));
         }
-        cache.push((cache_key(&a, bytes), facts));
         Ok(a)
     }
 
-    fn facts(&self, a: &ValidatedArtifact, archive: &dyn ArchiveReader) -> Json {
-        let key = cache_key(a, archive.bytes());
-        {
-            let mut cache = self.facts_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
-                return cache.remove(i).1;
-            }
-        }
-        self.facts_of(a, archive.bytes()).unwrap_or_else(
-            |e| json!({ "extra": { "ext_error": { "code": e.code, "message": e.message } } }),
-        )
+    fn facts(&self, a: &ValidatedArtifact, archive: &ArchiveReader) -> Result<Json, TypeError> {
+        let arg = json!({
+            "package": a.package, "version": a.version, "filename": a.filename,
+            "media_type": a.media_type, "purl": a.purl,
+        });
+        let facts = self.run("facts", vec![arg], Some(archive))?;
+        check_facts(&facts, &a.purl).map_err(|m| bad("facts", m))?;
+        Ok(facts)
     }
 
     fn render_package(
@@ -340,7 +568,8 @@ impl RepoType for StarlarkType {
             .iter()
             .map(|f| {
                 json!({
-                    "version": f.version, "filename": f.filename, "sha256": f.digest.hex(),
+                    "version": f.version, "filename": f.filename,
+                    "sha256": f.digest.map(|d| d.hex()),
                     "size": f.size, "yanked": f.yanked, "facts": f.facts,
                 })
             })
@@ -350,7 +579,7 @@ impl RepoType for StarlarkType {
             vec![Self::render_ctx(ctx), json!(package), Json::Array(files)],
             None,
         )?;
-        self.docs("render_package", out)
+        self.docs("render_package", Some(package), out)
     }
 
     fn render_root(&self, ctx: &RenderCtx, packages: &[String]) -> Result<Vec<Doc>, TypeError> {
@@ -359,18 +588,13 @@ impl RepoType for StarlarkType {
             vec![Self::render_ctx(ctx), json!(packages)],
             None,
         )?;
-        self.docs("render_root", out)
+        self.docs("render_root", None, out)
     }
 
     fn package_doc_keys(&self, package: &str) -> Vec<(String, String)> {
-        self.routes
-            .iter()
-            .filter_map(|r| match &r.kind {
-                RouteKind::IndexDoc { key } if key.contains("{package}") => {
-                    Some((key.replace("{package}", package), "default".to_owned()))
-                }
-                _ => None,
-            })
+        self.allowed_keys(Some(package))
+            .into_iter()
+            .map(|k| (k, "default".to_owned()))
             .collect()
     }
 
@@ -379,6 +603,86 @@ impl RepoType for StarlarkType {
         ShapedError {
             content_type: "application/json".to_owned(),
             body: serde_json::to_vec(e).unwrap_or_default(),
+        }
+    }
+
+    fn script_digest(&self) -> Option<&str> {
+        Some(&self.digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_stay_below_the_caps() {
+        let l = ExtLimits::with_overrides(&[(
+            "validate".into(),
+            LimitOverrides {
+                ticks: Some(2_000_000),
+                wall: Some(Duration::from_secs(4)),
+                ..Default::default()
+            },
+        )])
+        .unwrap();
+        assert_eq!(l.validate.ticks, 2_000_000);
+        assert_eq!(l.validate.wall, Duration::from_secs(4));
+        assert_eq!(l.facts, ExtLimits::default().facts);
+        for (f, o) in [
+            (
+                "validate",
+                LimitOverrides {
+                    ticks: Some(u64::MAX),
+                    ..Default::default()
+                },
+            ),
+            (
+                "render_root",
+                LimitOverrides {
+                    heap: Some(2 << 30),
+                    ..Default::default()
+                },
+            ),
+            (
+                "facts",
+                LimitOverrides {
+                    wall: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                },
+            ),
+            ("decide", LimitOverrides::default()),
+        ] {
+            assert!(ExtLimits::with_overrides(&[(f.into(), o)]).is_err(), "{f}");
+        }
+    }
+
+    #[test]
+    fn the_facts_schema_is_checked() {
+        let purl = "pkg:generic/a@1";
+        assert!(check_facts(&json!({"purl": purl}), purl).is_ok());
+        assert!(
+            check_facts(
+                &json!({
+                    "purl": purl, "name": "a", "version": "1", "licence": "MIT",
+                    "publisher": "p", "dependencies": [{"name": "b", "requirement": ">=1"}],
+                    "entry_points": ["x"], "declared_permissions": ["net"], "extra": {"k": 1},
+                }),
+                purl
+            )
+            .is_ok()
+        );
+        for bad in [
+            json!({}),
+            json!({"purl": "pkg:generic/other@1"}),
+            json!({"purl": purl, "name": 1}),
+            json!({"purl": purl, "dependencies": [{"version": "1"}]}),
+            json!({"purl": purl, "entry_points": [1]}),
+            json!({"purl": purl, "extra": []}),
+            json!({"purl": purl, "colour": "red"}),
+            json!([]),
+        ] {
+            assert!(check_facts(&bad, purl).is_err(), "{bad}");
         }
     }
 }

@@ -175,7 +175,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// such package, or lists no file of it.
     pub async fn refresh_package(&self, repo: &Repository, package: &str) -> Result<bool> {
         let s = self.settings(repo)?;
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let codec = codec(&t)?;
         let base = s
             .upstream_url
@@ -305,7 +305,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// so the first read finds it. Unknown upstream → `request.not_found`
     /// (no document).
     pub async fn prepare_proxy_index(&self, repo: &Repository, package: &str) -> Result<()> {
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let package = t
             .normalise_name(package)
             .map_err(|_| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
@@ -321,7 +321,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// decided (AD-38; spine OQ-19 depth). A file whose fetch is dead is
     /// left to a first request to try again.
     pub async fn prescan(&self, repo: &Repository, package: &str) -> Result<u64> {
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let Ok(package) = t.normalise_name(package) else {
             return Ok(0);
         };
@@ -420,7 +420,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         if let Some(n) = top {
             let s = self.settings(repo)?;
-            let t = self.repo_type(repo)?.clone();
+            let t = self.repo_type(repo)?;
             let base = s
                 .upstream_url
                 .as_deref()
@@ -491,7 +491,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         if let Some(n) = seed.request.get("top").and_then(Value::as_u64) {
             let n = u32::try_from(n).unwrap_or(u32::MAX);
             let s = self.settings(&repo)?;
-            let t = self.repo_type(&repo)?.clone();
+            let t = self.repo_type(&repo)?;
             let codec = codec(&t)?;
             let base = s
                 .upstream_url
@@ -605,7 +605,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             unknown: true,
             ..SeedOutcome::default()
         };
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let Ok(name) = t.normalise_name(&item.package) else {
             return Ok((unknown, Outbox::new()));
         };
@@ -713,7 +713,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .upstream_file(repo.id, &package, &version, &filename)
             .await?
             .ok_or_else(not_found)?;
-        let t = self.repo_type(&repo)?.clone();
+        let t = self.repo_type(&repo)?;
         let (body, _) = self.upstream.get_stream(&file.url).await?;
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let expect = file.upstream_sha256.as_deref().and_then(Digest::from_hex);

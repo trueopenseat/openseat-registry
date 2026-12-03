@@ -1,20 +1,26 @@
-//! Spike 4.1 crit 1 and 2, end to end: the Starlark stub type, loaded from
-//! `[extensions]` config with no rebuild, serves E01 story 1's upload →
-//! validate → scan → publish → index → download path with the same
-//! documents as the native stub; a script that breaches a limit leaves its
-//! upload rejected with `ext.limit_exceeded`, never served.
+//! Story 4.2 (and spike 4.1), end to end on SQLite and Postgres: a
+//! Starlark repository type loaded without a release — from `[extensions]`
+//! config, or through `/api/v1` at runtime — serves E01 story 1's upload →
+//! validate → scan → publish → index → download path with the native
+//! stub's events and documents; every artifact and doc records the script
+//! digest; replacing a script re-renders and is audited; a deterministic
+//! breach rejects the upload, while a wall-clock breach, an operator's
+//! script fault or a full pool stage nothing; a render breach leaves the
+//! earlier docs live.
 
 #![cfg(feature = "test-fixtures")]
 
 mod common;
 
-use common::{backends, config_text, start_text};
+use common::{backends, config_text, config_text_timed, start_text};
 use registry_server::app::{load_extension_types, type_registry};
 use registry_server::config;
+use registry_store::IndexDocRepo;
 use registry_testkit::{stub_archive, tar_gz};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn stub_star() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -23,43 +29,68 @@ fn stub_star() -> PathBuf {
         .unwrap()
 }
 
-/// A type whose `validate` never ends: only the tick limit stops it.
-const SPINNER: &str = r#"
+fn stub_text() -> String {
+    std::fs::read_to_string(stub_star()).unwrap()
+}
+
+fn sha256(text: &str) -> String {
+    format!("sha256:{}", common::sha256_hex(text.as_bytes()))
+}
+
+/// A type named `name` whose `validate` runs `body` first (the stub's
+/// route table; everything else trivial).
+fn probe(name: &str, validate: &str, render_package: &str) -> String {
+    format!(
+        r#"
 repo_type(
-    name = "spinner",
+    name = "{name}",
     api = 1,
     media_types = ["application/vnd.openseat.stub.archive"],
     purl_type = "generic",
     routes = [
-        {"method": "GET", "pattern": "simple/", "kind": "index_doc", "key": "simple/"},
-        {"method": "GET", "pattern": "files/{package}/{version}/{filename}", "kind": "blob"},
-        {"method": "PUT", "pattern": "upload/{package}/{version}/{filename}", "kind": "upload"},
+        {{"method": "GET", "pattern": "simple/", "kind": "index_doc", "key": "simple/"}},
+        {{"method": "GET", "pattern": "simple/{{package}}/", "kind": "index_doc", "key": "simple/{{package}}/"}},
+        {{"method": "GET", "pattern": "files/{{package}}/{{version}}/{{filename}}", "kind": "blob"}},
+        {{"method": "PUT", "pattern": "upload/{{package}}/{{version}}/{{filename}}", "kind": "upload"}},
     ],
 )
 
 def validate(u):
-    n = 0
-    for i in range(1000000000):
-        n += 1
-    return None
+    {validate}
+    return artifact(package = u["package"], version = u["version"], filename = u["filename"],
+                    media_type = "application/vnd.openseat.stub.archive",
+                    purl = "pkg:generic/%s@%s" % (u["package"], u["version"]))
 
 def facts(a):
-    return {}
+    return {{"purl": a["purl"], "extra": {{"verdict": "clean"}}}}
 
 def render_package(ctx, package, files):
-    return []
+    {render_package}
+    return [doc(key = "simple/%s/" % package, media_type = "application/json",
+                json = {{"files": [f["version"] for f in files]}})]
 
 def render_root(ctx, names):
-    return [doc(key = "simple/", media_type = "application/json", json = {"packages": names})]
-"#;
+    return [doc(key = "simple/", media_type = "application/json", json = {{"packages": names}})]
+"#
+    )
+}
+
+/// A type whose `validate` never ends: only the tick limit stops it.
+fn spinner() -> String {
+    probe(
+        "spinner",
+        "n = 0\n    for i in range(1000000000):\n        n += 1",
+        "pass",
+    )
+}
 
 fn extensions(dir: &Path) -> String {
-    let spinner = dir.join("spinner.star");
-    std::fs::write(&spinner, SPINNER).unwrap();
+    let spinner_path = dir.join("spinner.star");
+    std::fs::write(&spinner_path, spinner()).unwrap();
     format!(
         "[extensions.repo_types.stubstar]\nscript = \"{}\"\n[extensions.repo_types.spinner]\nscript = \"{}\"\n",
         stub_star().display(),
-        spinner.display()
+        spinner_path.display()
     )
 }
 
@@ -70,6 +101,50 @@ async fn doc(reg: &common::Reg, repo: &str, path: &str) -> String {
     String::from_utf8(r.body)
         .unwrap()
         .replace(&format!("/default/{repo}/"), "/default/{repo}/")
+}
+
+async fn create(reg: &common::Reg, name: &str, repo_type: &str) {
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": "hosted", "repo_type": repo_type }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+}
+
+async fn load_type(reg: &common::Reg, name: &str, script: &str) -> common::Resp {
+    reg.send(
+        reg.http
+            .put(format!("{}/api/v1/repo-types/{name}", reg.base))
+            .bearer_auth(&reg.token)
+            .json(&json!({ "script": script })),
+    )
+    .await
+}
+
+/// The event types of a decision's history, in order.
+async fn decision_events(reg: &common::Reg, decision: &str) -> Vec<String> {
+    reg.events(0)
+        .await
+        .into_iter()
+        .filter(|e| {
+            e["subject"]["id"] == decision
+                || e["payload"]["decision_id"] == decision
+                || e["payload"]["decision"] == decision
+        })
+        .map(|e| e["type"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn repo_id(reg: &common::Reg, repo: &str) -> registry_types::id::RepoId {
+    reg.admin_get(&format!("/api/v1/orgs/default/repos/{repo}"))
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -83,15 +158,8 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
         );
         let reg = start_text(b, dir, &text).await;
         reg.repo("stubs").await;
-        for (name, t) in [("stars", "stubstar"), ("spins", "spinner")] {
-            let r = reg
-                .post(
-                    "/api/v1/orgs/default/repos",
-                    json!({ "name": name, "kind": "hosted", "repo_type": t }),
-                )
-                .await;
-            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        }
+        create(&reg, "stars", "stubstar").await;
+        create(&reg, "spins", "spinner").await;
 
         // The same upload through both types: published, indexed and
         // downloadable, with byte-equal documents.
@@ -132,6 +200,13 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
         let star_facts = reg.decision(&ids[1]).await;
         assert_eq!(stub_facts["verdicts"][0]["verdict"], "clean");
         assert_eq!(star_facts["verdicts"][0]["verdict"], "clean");
+        // The digest of the script that validated it: none for a native
+        // type, the stub's for the Starlark one.
+        assert_eq!(stub_facts["artifact"]["script_digest"], Value::Null);
+        assert_eq!(
+            star_facts["artifact"]["script_digest"],
+            sha256(&stub_text())
+        );
 
         // A refusal carries the script's own code, as the native one does.
         let bad = tar_gz(&[("README", b"no manifest here")]);
@@ -158,7 +233,8 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
             assert_eq!(r.status, StatusCode::NOT_FOUND, "{repo}");
         }
 
-        // A breach is fatal: rejected, never listed, never served.
+        // A deterministic breach is fatal: rejected, never listed, never
+        // served.
         let r = reg.upload("spins", "demo", "1.0", archive.clone()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
         let e = r.json();
@@ -182,6 +258,491 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         let root: Value = reg.get("/default/spins/simple/").await.json();
         assert_eq!(root["packages"], json!([]));
+
+        // Loaded from config: audited at start with the system principal.
+        let loads: Vec<Value> = reg
+            .events(0)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "repo_type.loaded")
+            .collect();
+        assert_eq!(loads.len(), 2, "{loads:?}");
+        let star = loads
+            .iter()
+            .find(|e| e["subject"]["id"] == "stubstar")
+            .unwrap();
+        assert_eq!(star["principal"]["kind"], "system");
+        assert_eq!(star["payload"]["source"], "config");
+        assert_eq!(star["payload"]["script_digest"], sha256(&stub_text()));
+
+        // A restart with the same scripts records nothing new.
+        let reg = reg.restart(&text).await;
+        let again = reg
+            .events(0)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "repo_type.loaded")
+            .count();
+        assert_eq!(again, 2);
+        reg.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_loads_a_type_at_runtime_and_it_serves_the_gated_path() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let meta = reg.get("/api/v1/meta").await.json();
+        assert!(
+            !meta["repo_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "stubstar"),
+            "a registry built without the type: {meta}"
+        );
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "stars", "kind": "hosted", "repo_type": "stubstar" }),
+            )
+            .await;
+        assert_eq!(r.json()["code"], "repo.type_unknown");
+
+        // Only an installation admin loads a script.
+        let anon = reg
+            .send(
+                reg.http
+                    .put(format!("{}/api/v1/repo-types/stubstar", reg.base))
+                    .json(&json!({ "script": stub_text() })),
+            )
+            .await;
+        assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+        let before = reg.last_seq().await;
+        let r = load_type(&reg, "stubstar", &stub_text()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let loaded = r.json();
+        assert_eq!(loaded["script_digest"], sha256(&stub_text()));
+        assert_eq!(loaded["default_hold"], "30s");
+        assert_eq!(loaded["previous_digest"], Value::Null);
+        let meta = reg.get("/api/v1/meta").await.json();
+        let t = meta["repo_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "stubstar")
+            .cloned()
+            .unwrap();
+        assert_eq!(t["default_hold"], "30s");
+        assert_eq!(t["script_digest"], sha256(&stub_text()));
+        // The load is audited: principal, time, digest.
+        let ev = reg
+            .events(before)
+            .await
+            .into_iter()
+            .find(|e| e["type"] == "repo_type.loaded")
+            .unwrap();
+        assert_eq!(ev["principal"]["kind"], "bootstrap_admin", "{ev}");
+        assert!(ev["at"].as_str().is_some_and(|a| a.ends_with('Z')), "{ev}");
+        assert_eq!(
+            ev["subject"],
+            json!({ "kind": "repo_type", "id": "stubstar" })
+        );
+        assert_eq!(ev["payload"]["script_digest"], sha256(&stub_text()));
+        assert_eq!(ev["payload"]["source"], "api");
+
+        // The full gated path, with the native stub's lifecycle events.
+        create(&reg, "stars", "stubstar").await;
+        let archive = stub_archive("demo", "1.0", Some("clean"), None);
+        let mut ids = Vec::new();
+        for repo in ["stubs", "stars"] {
+            let r = reg.upload(repo, "demo", "1.0", archive.clone()).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{repo}: {}", r.json());
+            ids.push(r.json()["decision_id"].as_str().unwrap().to_owned());
+        }
+        for id in &ids {
+            reg.wait_state(id, "published").await;
+        }
+        let native = decision_events(&reg, &ids[0]).await;
+        let star = decision_events(&reg, &ids[1]).await;
+        assert!(native.len() >= 3, "{native:?}");
+        assert_eq!(native, star, "the same lifecycle events");
+        let listed = reg
+            .wait_json("/default/stars/simple/demo/", |v| {
+                v["files"].as_array().is_some_and(|f| f.len() == 1)
+            })
+            .await;
+        assert_eq!(listed["files"][0]["version"], "1.0");
+        let r = reg.get("/default/stars/simple/demo/").await;
+        let etag = r.header("etag").unwrap().to_owned();
+        assert!(etag.starts_with("\"sha256:"), "a strong ETag: {etag}");
+        let r = reg
+            .get_with("/default/stars/simple/demo/", &[("if-none-match", &etag)])
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+        let r = reg
+            .get("/default/stars/files/demo/1.0/demo-1.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, archive);
+        // Every doc records the script that rendered it.
+        let docs = reg
+            .state()
+            .store
+            .list_index_docs(repo_id(&reg, "stars").await)
+            .await
+            .unwrap();
+        assert!(!docs.is_empty());
+        for d in &docs {
+            assert_eq!(
+                d.script_digest.as_deref(),
+                Some(sha256(&stub_text()).as_str())
+            );
+        }
+
+        // A type of the binary, a name the script does not declare and a
+        // script that does not load are refused.
+        let r = load_type(&reg, "stub", &stub_text()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert!(
+            r.json()["detail"]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("already a type")
+        );
+        let r = load_type(&reg, "other", &stub_text()).await;
+        assert!(
+            r.json()["detail"]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("declares type `stubstar`")
+        );
+        let r = load_type(&reg, "stubstar", "def validate(u):\n    pass\n").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["detail"]["field"], "script");
+
+        // A restart replays the load: the type still serves.
+        let reg = reg.restart(&text).await;
+        let r = reg
+            .get("/default/stars/files/demo/1.0/demo-1.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+        let r = reg
+            .upload(
+                "stars",
+                "demo",
+                "2.0",
+                stub_archive("demo", "2.0", None, None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_a_script_re_renders_and_is_traceable() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let a = stub_text();
+        let r = load_type(&reg, "stubstar", &a).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg, "stars", "stubstar").await;
+        let r = reg
+            .upload(
+                "stars",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", None, None),
+            )
+            .await;
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&id, "published").await;
+        reg.wait_json("/default/stars/simple/demo/", |v| v["files"].is_array())
+            .await;
+
+        // Script B renders one more field.
+        let b_text = a.replace(
+            "json = {\"name\": package, \"files\": out},",
+            "json = {\"name\": package, \"files\": out, \"renderer\": \"b\"},",
+        );
+        assert_ne!(a, b_text);
+        let before = reg.last_seq().await;
+        let r = load_type(&reg, "stubstar", &b_text).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["previous_digest"], sha256(&a));
+        assert_eq!(r.json()["script_digest"], sha256(&b_text));
+        assert_eq!(r.json()["rerender_repositories"], 1);
+        let ev = reg
+            .events(before)
+            .await
+            .into_iter()
+            .find(|e| e["type"] == "repo_type.loaded")
+            .unwrap();
+        assert_eq!(ev["payload"]["previous_digest"], sha256(&a));
+        assert_eq!(ev["payload"]["script_digest"], sha256(&b_text));
+        assert_eq!(ev["principal"]["kind"], "bootstrap_admin");
+
+        // The repositories re-render with B; the artifact keeps A.
+        reg.wait_json("/default/stars/simple/demo/", |v| v["renderer"] == "b")
+            .await;
+        let rid = repo_id(&reg, "stars").await;
+        let store = reg.state().store.clone();
+        for _ in 0..100 {
+            let docs = store.list_index_docs(rid).await.unwrap();
+            if docs
+                .iter()
+                .all(|d| d.script_digest.as_deref() == Some(sha256(&b_text).as_str()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for d in store.list_index_docs(rid).await.unwrap() {
+            assert_eq!(
+                d.script_digest.as_deref(),
+                Some(sha256(&b_text).as_str()),
+                "{}",
+                d.doc_key
+            );
+        }
+        let d = reg.decision(&id).await;
+        assert_eq!(d["artifact"]["script_digest"], sha256(&a), "validated by A");
+        // A new upload is validated by B.
+        let r = reg
+            .upload(
+                "stars",
+                "demo",
+                "2.0",
+                stub_archive("demo", "2.0", None, None),
+            )
+            .await;
+        let id2 = r.json()["decision_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reg.decision(&id2).await["artifact"]["script_digest"],
+            sha256(&b_text)
+        );
+        // Loading the same script again changes nothing and records nothing.
+        let seq = reg.last_seq().await;
+        let r = load_type(&reg, "stubstar", &b_text).await;
+        assert_eq!(r.json()["rerender_repositories"], 0);
+        assert!(
+            !reg.events(seq)
+                .await
+                .iter()
+                .any(|e| e["type"] == "repo_type.loaded")
+        );
+        reg.stop().await;
+    }
+}
+
+/// Waits until no evaluation thread is alive (an abandoned one runs on
+/// until its next limit check).
+async fn pool_free(reg: &common::Reg) {
+    for _ in 0..600 {
+        if reg.state().extensions.pool().live() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the abandoned evaluation did not stop");
+}
+
+const QUICK_JOBS: &str = r#"
+[jobs]
+poll_interval = "50ms"
+lease_ttl = "2s"
+backoff_base = "20ms"
+backoff_max = "50ms"
+[scheduler]
+renew_every = "200ms"
+tick = "500ms"
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = config_text_timed(b, dir.path(), common::STUB_SCANNER, QUICK_JOBS).await;
+        let types = [
+            // Machine-dependent: a wall-clock breach.
+            (
+                "sleeper",
+                probe(
+                    "sleeper",
+                    "if u['version'] != '9.0':\n        s = 'x' * 400000\n        for i in range(100000000):\n            s.find('y')",
+                    "pass",
+                ),
+            ),
+            // The operator's fault: a script error.
+            ("broken", probe("broken", "x = {}['missing']", "pass")),
+            // The operator's fault: a result of the wrong shape.
+            (
+                "shapeless",
+                probe(
+                    "shapeless",
+                    "return dict(artifact(u['package'], u['version'], u['filename'], 'application/vnd.openseat.stub.archive', 'pkg:generic/x'), package = 1.5)",
+                    "pass",
+                ),
+            ),
+            // A render that breaches its tick limit from the second file on.
+            (
+                "renderbomb",
+                probe(
+                    "renderbomb",
+                    "pass",
+                    "if len(files) > 1:\n        for i in range(1000000000):\n            pass",
+                ),
+            ),
+        ];
+        for (name, script) in &types {
+            let path = dir.path().join(format!("{name}.star"));
+            std::fs::write(&path, script).unwrap();
+            text.push_str(&format!(
+                "[extensions.repo_types.{name}]\nscript = \"{}\"\n",
+                path.display()
+            ));
+        }
+        text.push_str(
+            "[extensions.pool]\nthreads = 1\n\
+             [extensions.repo_types.sleeper.limits.validate]\nwall = \"1s\"\nticks = 4000000\n\
+             [extensions.repo_types.renderbomb.limits.render_package]\nticks = 100000\n",
+        );
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        for (name, _) in &types {
+            create(&reg, name, name).await;
+        }
+        let archive = stub_archive("demo", "1.0", None, None);
+        let staged = |repo: &'static str| {
+            let reg = &reg;
+            async move {
+                reg.admin_get(&format!(
+                    "/api/v1/orgs/default/repos/{repo}/files?package=demo"
+                ))
+                .await
+                .json()["items"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+            }
+        };
+
+        // A wall-clock breach: 503, nothing staged, no verdict.
+        let r = reg.upload("sleeper", "demo", "1.0", archive.clone()).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.json());
+        assert_eq!(r.json()["code"], "ext.limit_exceeded");
+        assert!(
+            r.json()["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("validate: wall_clock limit"),
+            "{}",
+            r.json()
+        );
+        assert_eq!(staged("sleeper").await, 0, "no decision staged");
+        // The abandoned evaluation holds the pool's one place until it
+        // stops.
+        pool_free(&reg).await;
+
+        // While the only evaluation thread is held, another upload is
+        // refused at once, and stages nothing.
+        let slow = {
+            let base = reg.base.clone();
+            let token = reg.token.clone();
+            let http = reg.http.clone();
+            let body = archive.clone();
+            tokio::spawn(async move {
+                http.put(format!(
+                    "{base}/default/sleeper/upload/demo/2.0/demo-2.0.tar.gz"
+                ))
+                .bearer_auth(token)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let r = reg.upload("broken", "demo", "1.0", archive.clone()).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.json());
+        assert_eq!(r.json()["code"], "request.busy");
+        assert_eq!(slow.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(staged("broken").await, 0);
+        // The pool's place comes back once the abandoned evaluation stops.
+        pool_free(&reg).await;
+
+        // Script errors and wrong shapes are the operator's: 500, nothing
+        // staged.
+        for (repo, code) in [
+            ("broken", "ext.script_error"),
+            ("shapeless", "ext.bad_result"),
+        ] {
+            let r = reg.upload(repo, "demo", "1.0", archive.clone()).await;
+            assert_eq!(
+                r.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{repo}: {}",
+                r.json()
+            );
+            assert_eq!(r.json()["code"], code, "{repo}");
+            assert_eq!(staged(repo).await, 0, "{repo}: no decision staged");
+        }
+        // Nothing was decided against the upload: the same bytes publish
+        // once the type can judge them (sleeper skips its loop for 9.0).
+        let fine = stub_archive("demo", "9.0", None, None);
+        let r = reg.upload("sleeper", "demo", "9.0", fine).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+
+        // A render breach: the job fails, retries, ends dead; the docs of
+        // the first file stay live.
+        let r = reg
+            .upload("renderbomb", "demo", "1.0", archive.clone())
+            .await;
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        reg.wait_json("/default/renderbomb/simple/demo/", |v| {
+            v["files"] == json!(["1.0"])
+        })
+        .await;
+        let r = reg
+            .upload(
+                "renderbomb",
+                "demo",
+                "2.0",
+                stub_archive("demo", "2.0", None, None),
+            )
+            .await;
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        let mut dead = None;
+        for _ in 0..200 {
+            dead = reg
+                .jobs("index.render")
+                .await
+                .into_iter()
+                .find(|j| j["state"] == "dead" && j["last_error"] == "ext.limit_exceeded");
+            if dead.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let dead = dead.expect("the render job ends dead");
+        assert_eq!(dead["attempts"], dead["max_attempts"], "{dead}");
+        let live: Value = reg.get("/default/renderbomb/simple/demo/").await.json();
+        assert_eq!(live["files"], json!(["1.0"]), "the earlier doc stays live");
+        assert!(
+            reg.events(0).await.iter().any(|e| e["type"] == "job.dead"),
+            "job.dead is recorded"
+        );
         reg.stop().await;
     }
 }
@@ -190,23 +751,15 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
 fn a_bad_extension_config_is_refused_at_start() {
     let dir = tempfile::tempdir().unwrap();
     let wrong_name = dir.path().join("x.star");
-    std::fs::write(&wrong_name, std::fs::read_to_string(stub_star()).unwrap()).unwrap();
+    std::fs::write(&wrong_name, stub_text()).unwrap();
     let clash = dir.path().join("clash.star");
     std::fs::write(
         &clash,
-        std::fs::read_to_string(stub_star())
-            .unwrap()
-            .replace("name = \"stubstar\"", "name = \"stub\""),
+        stub_text().replace("name = \"stubstar\"", "name = \"stub\""),
     )
     .unwrap();
     let api2 = dir.path().join("api2.star");
-    std::fs::write(
-        &api2,
-        std::fs::read_to_string(stub_star())
-            .unwrap()
-            .replace("api = 1", "api = 2"),
-    )
-    .unwrap();
+    std::fs::write(&api2, stub_text().replace("api = 1", "api = 2")).unwrap();
     for (name, path, problem) in [
         ("other", wrong_name.clone(), "declares type `stubstar`"),
         ("stubstar", dir.path().join("missing.star"), "cannot read"),
@@ -227,4 +780,15 @@ fn a_bad_extension_config_is_refused_at_start() {
     let e =
         config::parse("[extensions.repo_types.x]\nscript = \"a\"\nreload = true\n").unwrap_err();
     assert_eq!(e.code.as_str(), "config.unknown_key");
+    // Limits above the host caps, and an empty pool, are refused.
+    let c = config::parse(&format!(
+        "[extensions.repo_types.stubstar]\nscript = \"{}\"\n[extensions.repo_types.stubstar.limits.validate]\nwall = \"10m\"\n",
+        stub_star().display()
+    ))
+    .unwrap();
+    let e = c.check(&[]).unwrap_err();
+    assert_eq!(e.code.as_str(), "config.invalid");
+    assert!(e.message.contains("host cap"), "{}", e.message);
+    let c = config::parse("[extensions.pool]\nthreads = 0\n").unwrap();
+    assert_eq!(c.check(&[]).unwrap_err().code.as_str(), "config.invalid");
 }

@@ -100,6 +100,7 @@ async fn staged(
         filename: format!("pkg-{version}.tar.gz"),
         media_type: MEDIA.into(),
         purl: format!("pkg:generic/pkg@{version}"),
+        script_digest: None,
     };
     match lc
         .stage(

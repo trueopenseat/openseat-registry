@@ -31,6 +31,9 @@ pub const ROLE_REVOKED: &str = "role.revoked";
 pub const TOKEN_ISSUED: &str = "token.issued";
 /// E02: a token was revoked.
 pub const TOKEN_REVOKED: &str = "token.revoked";
+/// E04: a Starlark repository type's script was loaded or replaced (from
+/// config at start, or through the admin API).
+pub const REPO_TYPE_LOADED: &str = "repo_type.loaded";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
@@ -46,6 +49,8 @@ pub mod subject {
     pub const USER: &str = "user";
     pub const ROLE_BINDING: &str = "role_binding";
     pub const TOKEN: &str = "token";
+    /// E04: a repository type, by name.
+    pub const REPO_TYPE: &str = "repo_type";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).
