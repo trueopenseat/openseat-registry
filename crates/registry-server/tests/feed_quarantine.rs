@@ -1364,7 +1364,7 @@ async fn the_gate_audit_reports_unbacked_downloads() {
         ]
         .into();
         assert_eq!(listed, want, "{audit}");
-        // An empty or inverted window is refused (review F23).
+        // An empty or inverted window is refused (review F38).
         let at = registry_types::time::rfc3339(t0);
         refused(
             &reg.admin_get(&format!("/api/v1/gate-audit?from={at}&to={at}"))

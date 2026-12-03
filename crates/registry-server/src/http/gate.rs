@@ -564,7 +564,7 @@ pub(super) async fn gate_audit(
     let from = time_param(&q, "from")?.ok_or_else(|| invalid("from", "required"))?;
     let to = time_param(&q, "to")?.ok_or_else(|| invalid("to", "required"))?;
     // An empty or inverted window is a mistake, not a 100% backed share
-    // (story 3.3 review F23).
+    // (story 3.3 review F38).
     if from >= to {
         return Err(invalid("to", "after from").into());
     }
@@ -713,7 +713,7 @@ pub(super) async fn quarantine_stats(
         .quarantine_stats(days.saturating_mul(86_400_000))
         .await?;
     // The gauge is the 30-day rate the housekeeping sweep sets: a request
-    // for another window never overwrites it (story 3.3 review F22).
+    // for another window never overwrites it (story 3.3 review F37).
     Ok(json_response(
         StatusCode::OK,
         json!({

@@ -411,7 +411,7 @@ async fn rescans_follow_the_epoch_within_the_rate_and_never_slow_first_fetches()
     let stats = reg.admin_get("/api/v1/stats/quarantine").await.json();
     assert_eq!(stats["released_clean"], 1, "{stats}");
     // The 30-day gauge is the housekeeping sweep's: a request (for any
-    // window) never sets it (story 3.3 review F22).
+    // window) never sets it (story 3.3 review F37).
     let _ = reg.admin_get("/api/v1/stats/quarantine?window=1d").await;
     provider.force_flush().unwrap();
     let (_, by_request) = total(&exporter, openseat_telemetry::names::QUARANTINE_FALSE_RATE);
