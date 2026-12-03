@@ -150,6 +150,18 @@ fn random_policy(r: &mut Rng) -> String {
 
 fn random_verdict(r: &mut Rng, digest: registry_types::Digest, epoch: u64) -> NewVerdict {
     let adapter = (*r.pick(&["a", "a", "b"])).to_owned();
+    // A failed or unsupported scan is no answer (review R69, G10).
+    if r.below(8) == 0 {
+        return NewVerdict {
+            digest,
+            adapter,
+            adapter_version: "1".into(),
+            db_epoch: epoch.to_string(),
+            status: (*r.pick(&["failed", "unsupported"])).to_owned(),
+            verdict: "error".into(),
+            envelope: json!({ "findings": [] }),
+        };
+    }
     let (word, findings) = match r.below(6) {
         0 | 1 => ("clean", json!([])),
         2 => (
@@ -225,6 +237,10 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
         Principal::bootstrap_admin(),
     ];
     let mut set_revision = 0;
+    // The oracle of what the policy requires, independent of
+    // `required_in` (review R69, G10): `a` always, `b` when the last
+    // saved set names it.
+    let mut requires_b = false;
     let mut epoch = 0;
     let mut published_seen = 0;
     let mut moves_seen = BTreeSet::new();
@@ -280,6 +296,7 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
                 5 => {
                     let text = random_policy(&mut r);
                     log.push(format!("policy {text:?}"));
+                    requires_b = text.contains("required_adapters = [\"b\"]");
                     save_policy(&w, &text, &mut set_revision).await;
                 }
                 6 | 7 => {
@@ -293,6 +310,9 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
                             [
                                 RegistryCode::LifecycleInvalidTransition,
                                 RegistryCode::PolicyApprovalBlocked,
+                                // The bootstrap admin uploaded every file:
+                                // it never approves its own (review R6).
+                                RegistryCode::AuthForbidden,
                             ]
                             .contains(&e.code),
                             "seed {seed} step {step}: {e:?}\n{log:#?}"
@@ -332,16 +352,16 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
                 moves_seen.insert((from, to));
                 if to == DecisionState::Published {
                     published_seen += 1;
-                    // Every adapter the policy requires had answered.
-                    let set = w.lc.effective(&w.repo).await.unwrap().set;
+                    // Every adapter the policy requires had answered with
+                    // a completed verdict.
                     let verdicts = w.lc.store().verdicts_for_digest(a.digest).await.unwrap();
-                    for req in w.lc.required_in(&set, MEDIA) {
+                    let required: &[&str] = if requires_b { &["a", "b"] } else { &["a"] };
+                    for req in required {
                         assert!(
                             verdicts
                                 .iter()
-                                .any(|v| v.adapter == req.name && v.status == "completed"),
-                            "seed {seed} step {step}: published without {}\n{log:#?}",
-                            req.name
+                                .any(|v| v.adapter == *req && v.status == "completed"),
+                            "seed {seed} step {step}: published without {req}\n{log:#?}",
                         );
                     }
                 }
@@ -363,4 +383,368 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
         moves_seen.len() >= 7,
         "the generator walks most of the diagram: {moves_seen:?}"
     );
+}
+
+// Deterministic checks of review findings (story 3.2 code review), on the
+// same world as the property above.
+
+/// Stages `name` (bytes of its own) by `who` into `repo` and validates it.
+async fn stage_as(
+    w: &World,
+    repo: &Repository,
+    who: &Principal,
+    name: &str,
+) -> (registry_store::Decision, registry_store::Artifact) {
+    let body: &'static [u8] = Box::leak(format!("bytes-{name}").into_bytes().into_boxed_slice());
+    let st = w
+        .blobs
+        .stage(bytes_stream(Bytes::from_static(body)), 1 << 20)
+        .await
+        .unwrap();
+    let blob = w.blobs.promote(st, None).await.unwrap();
+    stage_blob(w, repo, who, name, &blob).await
+}
+
+async fn stage_blob(
+    w: &World,
+    repo: &Repository,
+    who: &Principal,
+    name: &str,
+    blob: &registry_blob::PromotedBlob,
+) -> (registry_store::Decision, registry_store::Artifact) {
+    let staged =
+        w.lc.stage(
+            who,
+            repo,
+            NewArtifact {
+                repo_type: "stub".into(),
+                package: name.into(),
+                version: "1.0".into(),
+                filename: format!("{name}-1.0.tar.gz"),
+                media_type: MEDIA.into(),
+                purl: format!("pkg:generic/{name}@1.0"),
+            },
+            blob,
+            json!({}),
+            Source::Upload,
+        )
+        .await
+        .unwrap();
+    let Staged::New(d, a) = staged else {
+        panic!("a new file");
+    };
+    w.lc.validated(who, repo, &d, &a, 10).await.unwrap();
+    (d, *a)
+}
+
+fn verdict_of(
+    digest: registry_types::Digest,
+    word: &str,
+    findings: serde_json::Value,
+    epoch: &str,
+) -> NewVerdict {
+    NewVerdict {
+        digest,
+        adapter: "a".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        status: "completed".into(),
+        verdict: word.into(),
+        envelope: json!({ "findings": findings }),
+    }
+}
+
+/// Saves `text` as `repo`'s set without re-evaluating anything.
+async fn put_set(w: &World, repo: &Repository, text: &str) {
+    let current =
+        w.lc.store()
+            .policy_set(repo.org_id, Some(repo.id))
+            .await
+            .unwrap()
+            .map_or(0, |s| s.revision);
+    let row = PolicySetRow {
+        id: RowId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 0,
+        org_id: repo.org_id,
+        repo_id: Some(repo.id),
+        source: text.to_owned(),
+        normalised: "{}".to_owned(),
+    };
+    w.lc.store()
+        .put_policy_set(&row, Some(current), &[], Outbox::new(), w.clock.now())
+        .await
+        .unwrap();
+}
+
+async fn state_of(w: &World, id: DecisionId) -> registry_store::Decision {
+    w.lc.store().decision(id).await.unwrap().unwrap()
+}
+
+async fn second_repo(w: &World, name: &str) -> Repository {
+    let repo = Repository {
+        id: RepoId::new(),
+        name: name.into(),
+        ..w.repo.clone()
+    };
+    w.lc.store()
+        .insert_repository(&repo, Outbox::new(), 1)
+        .await
+        .unwrap();
+    repo
+}
+
+fn malware() -> serde_json::Value {
+    json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }])
+}
+
+/// Review R1: a policy quarantine of a file that was never published
+/// (a malicious first scan) is cleared only by what a new decision would
+/// pass: review, `deny_at` and `min_age` still hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_never_published_quarantine_clears_only_past_the_new_decision_rules() {
+    let w = world().await;
+    let repo = second_repo(&w, "never").await;
+    put_set(
+        &w,
+        &repo,
+        "api = 1\n[vulnerabilities]\ndeny_at = \"high\"\n[review]\npackages = [\"held*\"]\n",
+    )
+    .await;
+    let admin = Principal::bootstrap_admin();
+    let (held, ha) = stage_as(&w, &repo, &admin, "heldpkg").await;
+    let (vuln, va) = stage_as(&w, &repo, &admin, "vulnpkg").await;
+    for (d, a, later) in [
+        (&held, &ha, json!([])),
+        (
+            &vuln,
+            &va,
+            json!([{ "id": "V-9", "kind": "vuln", "severity": "high" }]),
+        ),
+    ] {
+        w.lc.record_verdict(None, verdict_of(a.digest, "malicious", malware(), "1"))
+            .await
+            .unwrap();
+        let q = state_of(&w, d.id).await;
+        assert_eq!(q.state, DecisionState::Quarantined);
+        assert_eq!(q.reason.as_deref(), Some("policy.malicious"));
+        // The adapter's next verdict withdraws the malware.
+        w.clock.set(w.clock.now() + 1_000);
+        let word = if later.as_array().unwrap().is_empty() {
+            "clean"
+        } else {
+            "findings"
+        };
+        w.lc.record_verdict(None, verdict_of(a.digest, word, later, "2"))
+            .await
+            .unwrap();
+        let now = state_of(&w, d.id).await;
+        assert_eq!(
+            now.state,
+            DecisionState::Quarantined,
+            "{}: never published past review or deny_at",
+            d.package
+        );
+        assert!(
+            w.lc.store()
+                .memberships_of_decision(d.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// Review R5: a new verdict on a decision awaiting review bumps its
+/// revision, so an approval read before it cannot publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verdict_during_review_invalidates_an_approval_read_before_it() {
+    let w = world().await;
+    let repo = second_repo(&w, "race").await;
+    put_set(&w, &repo, "api = 1\n[review]\npackages = [\"rev*\"]\n").await;
+    let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), "revpkg").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let read = state_of(&w, d.id).await;
+    assert_eq!(read.state, DecisionState::AwaitingReview);
+    // A malicious verdict arrives after the reviewer read the decision.
+    w.clock.set(w.clock.now() + 1_000);
+    w.lc.record_verdict(None, verdict_of(a.digest, "malicious", malware(), "2"))
+        .await
+        .unwrap();
+    let after = state_of(&w, d.id).await;
+    assert_eq!(after.state, DecisionState::AwaitingReview);
+    assert!(
+        after.revision > read.revision,
+        "the verdict moved the revision"
+    );
+    let u1 = Principal::user("u1", None);
+    let e =
+        w.lc.review(&u1, d.id, true, read.revision, None)
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, RegistryCode::ConflictRevision);
+    let e =
+        w.lc.review(&u1, d.id, true, after.revision, None)
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, RegistryCode::PolicyApprovalBlocked);
+    assert_eq!(
+        state_of(&w, d.id).await.state,
+        DecisionState::AwaitingReview
+    );
+}
+
+/// Review R6, R7, R21, R24, R51 and G8: who may approve, and what an
+/// approval writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approvals_are_by_other_people_once_each() {
+    let w = world().await;
+    let repo = second_repo(&w, "people").await;
+    put_set(
+        &w,
+        &repo,
+        "api = 1\n[review]\npackages = [\"p*\"]\ntwo_person = true\n",
+    )
+    .await;
+    let (u1, u2, u3) = (
+        Principal::user("u1", None),
+        Principal::user("u2", None),
+        Principal::user("u3", None),
+    );
+    let (d, a) = stage_as(&w, &repo, &u1, "pkg-one").await;
+    w.lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+        .await
+        .unwrap();
+    let cur = state_of(&w, d.id).await;
+    assert_eq!(cur.state, DecisionState::AwaitingReview);
+    // R6: the uploader cannot approve its own upload.
+    let e =
+        w.lc.review(&u1, d.id, true, cur.revision, None)
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, RegistryCode::AuthForbidden);
+    // G8: a worker (no person) cannot approve.
+    let e =
+        w.lc.review(&Principal::worker("a"), d.id, true, cur.revision, None)
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, RegistryCode::AuthForbidden);
+    assert!(w.lc.store().approvals(d.id).await.unwrap().is_empty());
+    assert_eq!(state_of(&w, d.id).await.revision, cur.revision);
+    // R7: the shared bootstrap credential is not one of the two people.
+    let seq = w.lc.store().last_seq().await.unwrap();
+    let after_admin =
+        w.lc.review(
+            &Principal::bootstrap_admin(),
+            d.id,
+            true,
+            cur.revision,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_admin.state, DecisionState::AwaitingReview);
+    let after_u2 =
+        w.lc.review(&u2, d.id, true, after_admin.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        after_u2.state,
+        DecisionState::AwaitingReview,
+        "the bootstrap admin and one user are not two people"
+    );
+    // R24: a repeat approval writes nothing.
+    let again =
+        w.lc.review(&u2, d.id, true, after_u2.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(again.revision, after_u2.revision);
+    let recorded =
+        w.lc.store()
+            .events_after(seq, 100, Some(repo.id), Some("decision.approval_recorded"))
+            .await
+            .unwrap();
+    assert_eq!(recorded.len(), 2, "one per approval, none for the repeat");
+    // R51 and R21: the policy changes during review (min_age raised, no
+    // re-evaluation yet): the approval is refused, naming the age.
+    put_set(
+        &w,
+        &repo,
+        "api = 1\nmin_age = \"3h\"\n[review]\npackages = [\"p*\"]\ntwo_person = true\n",
+    )
+    .await;
+    let e =
+        w.lc.review(&u3, d.id, true, again.revision, None)
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
+    assert!(e.message.contains("minimum age"), "{}", e.message);
+    // Old enough: the second user publishes, and the revision move is an
+    // event before the publication.
+    w.clock.set(w.clock.now() + 4 * HOUR);
+    let seq = w.lc.store().last_seq().await.unwrap();
+    let done =
+        w.lc.review(&u3, d.id, true, again.revision, None)
+            .await
+            .unwrap();
+    assert_eq!(done.state, DecisionState::Published);
+    let events =
+        w.lc.store()
+            .events_after(seq, 100, Some(repo.id), None)
+            .await
+            .unwrap();
+    let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    let moved = types
+        .iter()
+        .position(|t| *t == "decision.reevaluated")
+        .expect("decision.reevaluated");
+    let published = types
+        .iter()
+        .position(|t| *t == "decision.published")
+        .unwrap();
+    assert!(moved < published, "{types:?}");
+    assert_eq!(
+        events[moved].payload["policy_revision"].as_str(),
+        Some(done.policy_revision.as_str())
+    );
+}
+
+/// Review R18: one digest that cannot be evaluated does not stop the
+/// re-evaluation of a repository's other files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_failing_digest_does_not_stop_a_repository_reevaluation() {
+    let w = world().await;
+    let repo = second_repo(&w, "mixed").await;
+    let other = second_repo(&w, "broken").await;
+    let admin = Principal::bootstrap_admin();
+    // `shared` is in both repositories and comes first.
+    let st = w
+        .blobs
+        .stage(bytes_stream(Bytes::from_static(b"shared")), 1 << 20)
+        .await
+        .unwrap();
+    let blob = w.blobs.promote(st, None).await.unwrap();
+    let (shared, _) = stage_blob(&w, &repo, &admin, "shared", &blob).await;
+    let (_, _) = stage_blob(&w, &other, &admin, "shared", &blob).await;
+    let (alone, _) = stage_as(&w, &repo, &admin, "alone").await;
+    // The other repository's stored set no longer parses (as after a
+    // parser change), so the shared digest cannot be evaluated.
+    put_set(&w, &other, "this is not a policy").await;
+    put_set(&w, &repo, "api = 1\nmin_age = \"1h\"\n").await;
+    let want =
+        w.lc.effective(&repo)
+            .await
+            .unwrap()
+            .set
+            .revision()
+            .to_owned();
+    assert!(
+        w.lc.reevaluate_repo(repo.id).await.is_err(),
+        "the job retries"
+    );
+    assert_eq!(state_of(&w, alone.id).await.policy_revision, want);
+    assert_ne!(state_of(&w, shared.id).await.policy_revision, want);
 }

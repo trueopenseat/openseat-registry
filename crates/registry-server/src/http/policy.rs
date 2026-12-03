@@ -21,7 +21,7 @@ use registry_store::{
     PolicySetRow, Repository, RepositoryRepo, StoreError,
 };
 use registry_types::event::{self as ev, subject};
-use registry_types::id::RowId;
+use registry_types::id::{DecisionId, RepoId, RowId};
 use registry_types::time::rfc3339;
 use registry_types::{DecisionState, Error, RegistryCode, Visibility};
 use serde_json::{Value, json};
@@ -176,8 +176,12 @@ async fn put_org_policy(
         if before.set.revision() != after.set.revision() {
             revisions.push(revision_row(&after.set, now));
             changed.push(json!({ "repo_id": r.id.to_string(), "revision": after.set.revision() }));
-            ob.job(reevaluate_repo_job(r.id));
         }
+        // Every repository is re-evaluated, changed or not: the sets above
+        // were read before the write, so a repository set saved or
+        // deleted meanwhile can make `changed` stale. The job reads the
+        // sets as they are when it runs, after this commit (review R17).
+        ob.job(reevaluate_repo_job(r.id));
     }
     let id = existing.as_ref().map_or_else(RowId::new, |e| e.id);
     let set_revision = existing.as_ref().map_or(1, |e| e.revision + 1);
@@ -295,8 +299,11 @@ async fn save_repo_policy(
     if before.set.revision() != after.set.revision() {
         revisions.push(revision_row(&after.set, now));
         changed.push(json!({ "repo_id": r.id.to_string(), "revision": after.set.revision() }));
-        ob.job(reevaluate_repo_job(r.id));
     }
+    // Always: the organisation's set was read before the write and may
+    // have changed meanwhile (review R17); the job reads the sets as
+    // they are after this commit.
+    ob.job(reevaluate_repo_job(r.id));
     let id = existing.as_ref().map_or_else(RowId::new, |e| e.id);
     let set_revision = existing.as_ref().map_or(1, |e| e.revision + 1);
     ob.event(
@@ -339,7 +346,7 @@ async fn save_repo_policy(
             }
             state
                 .store
-                .delete_policy_set(o.id, r.id, &revisions, ob, now)
+                .delete_policy_set(o.id, r.id, expected, &revisions, ob, now)
                 .await
                 .map_err(conflict)?;
         }
@@ -415,54 +422,59 @@ async fn review_queue(
             .filter(|n| (1..=1000).contains(n))
             .ok_or_else(|| invalid("limit", "an integer from 1 to 1000"))?,
     };
+    let only_org = q.get("org").cloned();
     let only_repo = q.get("repo").cloned();
-    let orgs = match q.get("org") {
-        Some(name) => state.store.org_by_name(name).await?.into_iter().collect(),
-        None => {
-            let mut all = Vec::new();
-            let mut after: Option<String> = None;
-            loop {
-                let page = state.store.list_orgs(after.as_deref(), 200).await?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.name.clone());
-                all.extend(page);
-            }
-            all
-        }
+    let mut after: Option<DecisionId> = match q.get("cursor").filter(|c| !c.is_empty()) {
+        None => None,
+        Some(c) => Some(
+            c.parse()
+                .map_err(|_| invalid("cursor", "a next_cursor from this queue"))?,
+        ),
     };
+    // Pages of the installation's awaiting_review decisions, by id (the
+    // queue alone, never every repository; review R20), kept where the
+    // caller may approve.
+    let mut repos: HashMap<RepoId, Option<(Organisation, Repository)>> = HashMap::new();
     let mut found = Vec::new();
-    for o in &orgs {
-        for r in repos_of(&state, o).await? {
-            if only_repo.as_ref().is_some_and(|n| *n != r.name) {
+    'pages: loop {
+        let page = state
+            .store
+            .decisions_in_state(DecisionState::AwaitingReview, after, 200)
+            .await?;
+        let Some(last) = page.last() else { break };
+        after = Some(last.id);
+        for d in page {
+            let pair = match repos.entry(d.repo_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let pair = match state.store.repository(d.repo_id).await? {
+                        Some(r) => state.store.org(r.org_id).await?.map(|o| (o, r)),
+                        None => None,
+                    };
+                    e.insert(pair)
+                }
+            };
+            let Some((o, r)) = pair.as_ref() else {
+                continue;
+            };
+            if only_org.as_ref().is_some_and(|n| *n != o.name)
+                || only_repo.as_ref().is_some_and(|n| *n != r.name)
+            {
                 continue;
             }
-            let mut after = None;
-            loop {
-                let page = state
-                    .store
-                    .list_decisions(r.id, None, Some(DecisionState::AwaitingReview), after, 200)
-                    .await?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.id);
-                for d in page {
-                    let t = Target::Package {
-                        org: &o.name,
-                        repo: &r.name,
-                        public: r.visibility == Visibility::Public,
-                        package: &d.package,
-                    };
-                    if c.kind != CallerKind::Worker && c.can(Action::Approve, &t) {
-                        found.push(d);
-                    }
+            let t = Target::Package {
+                org: &o.name,
+                repo: &r.name,
+                public: r.visibility == Visibility::Public,
+                package: &d.package,
+            };
+            if c.kind != CallerKind::Worker && c.can(Action::Approve, &t) {
+                found.push(d);
+                if found.len() > limit {
+                    break 'pages;
                 }
             }
         }
-    }
-    // Decision ids are time-ordered (UUIDv7): oldest first.
-    found.sort_by_key(|d| d.id.to_string());
-    let after = q.get("cursor").filter(|c| !c.is_empty()).cloned();
-    if let Some(cur) = &after {
-        found.retain(|d| d.id.to_string() > *cur);
     }
     let more = found.len() > limit;
     found.truncate(limit);

@@ -205,12 +205,27 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
         s.policy_set(o.id, None).await.unwrap().unwrap().source,
         "api = 1\n# two"
     );
-    s.delete_policy_set(o.id, r.id, &[], Outbox::new(), T0)
+    // A delete with a stale expected revision changes nothing (review
+    // R45, If-Match).
+    assert_eq!(
+        s.delete_policy_set(
+            o.id,
+            r.id,
+            Some(repo_set.revision + 1),
+            &[],
+            Outbox::new(),
+            T0
+        )
+        .await,
+        Err(StoreError::Conflict)
+    );
+    assert!(s.policy_set(o.id, Some(r.id)).await.unwrap().is_some());
+    s.delete_policy_set(o.id, r.id, Some(repo_set.revision), &[], Outbox::new(), T0)
         .await
         .unwrap();
     assert_eq!(s.policy_set(o.id, Some(r.id)).await.unwrap(), None);
     assert_eq!(
-        s.delete_policy_set(o.id, r.id, &[], Outbox::new(), T0)
+        s.delete_policy_set(o.id, r.id, None, &[], Outbox::new(), T0)
             .await,
         Err(StoreError::NotFound)
     );
@@ -291,4 +306,57 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
     let a = s.approvals(d.id).await.unwrap();
     assert_eq!(a.len(), 1, "the same person approves once");
     assert_eq!(a[0].person_key, "user:u1");
+
+    // Every repository's current decisions in one state, by id (the
+    // review queue; review R20).
+    let d2 = publish(s, &r, "pkg", "2.0", digest(96)).await;
+    let all = s
+        .decisions_in_state(DecisionState::Published, None, 100)
+        .await
+        .unwrap();
+    assert!(
+        all.iter()
+            .all(|x| x.state == DecisionState::Published && x.current)
+    );
+    assert!(all.iter().any(|x| x.id == d.id) && all.iter().any(|x| x.id == d2.id));
+    let (first, second) = if d.id.to_string() < d2.id.to_string() {
+        (d.id, d2.id)
+    } else {
+        (d2.id, d.id)
+    };
+    let page = s
+        .decisions_in_state(DecisionState::Published, Some(first), 100)
+        .await
+        .unwrap();
+    assert!(page.iter().any(|x| x.id == second));
+    assert!(!page.iter().any(|x| x.id == first));
+    assert!(
+        s.decisions_in_state(DecisionState::AwaitingReview, None, 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|x| x.state == DecisionState::AwaitingReview && x.repo_id != r.id)
+    );
+
+    // The AD-65 rollout finds repositories holding current decisions under
+    // a `builtin:` revision (review R63, G4): d2 is one, d is not.
+    let builtin = s.repos_with_builtin_decisions().await.unwrap();
+    assert!(builtin.contains(&r.id), "{builtin:?}");
+    let mut w = step(
+        &d2,
+        DecisionState::Published,
+        DecisionState::Published,
+        MembershipOp::None,
+    );
+    w.extra.policy_revision = Some("sha256:bb".to_owned());
+    s.transition(&[w], Outbox::new(), T0 + 5).await.unwrap();
+    // A staged decision under a builtin revision does not count.
+    let staged = stage_write(&r, "pkg", "3.0", digest(97));
+    s.stage(&staged, Outbox::new(), T0).await.unwrap();
+    assert!(
+        !s.repos_with_builtin_decisions()
+            .await
+            .unwrap()
+            .contains(&r.id)
+    );
 }

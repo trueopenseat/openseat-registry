@@ -45,10 +45,10 @@ fn findings_for(verdict: &str, extra: &serde_json::Value) -> Vec<Finding> {
         "findings" => vec![Finding {
             id: text("finding_id", "STUB-VULN-1"),
             aliases: Vec::new(),
-            kind: serde_json::from_value(serde_json::json!(text("finding_kind", "policy")))
-                .unwrap_or(FindingKind::Policy),
-            severity: serde_json::from_value(serde_json::json!(text("severity", "high")))
-                .unwrap_or(Severity::High),
+            // A fixture typo is the fixture's bug: never silently a
+            // (denied) `policy` finding (review R73).
+            kind: parsed::<FindingKind>("finding_kind", &text("finding_kind", "policy")),
+            severity: parsed::<Severity>("severity", &text("severity", "high")),
             cvss: None,
             location: None,
             message: "the stub archive declares a finding".to_owned(),
@@ -59,6 +59,12 @@ fn findings_for(verdict: &str, extra: &serde_json::Value) -> Vec<Finding> {
         }],
         _ => Vec::new(),
     }
+}
+
+/// A STUB.toml enum value, or a panic naming the bad one.
+fn parsed<T: serde::de::DeserializeOwned>(key: &str, value: &str) -> T {
+    serde_json::from_value(serde_json::json!(value))
+        .unwrap_or_else(|_| panic!("STUB.toml {key} = {value:?} is not a valid value"))
 }
 
 /// How waiting out a scan ended.
@@ -325,5 +331,35 @@ mod tests {
             "the lease was renewed while scanning"
         );
         assert_eq!(client.results.load(Ordering::SeqCst), 0, "no result posted");
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    #[test]
+    fn stub_findings_follow_the_facts() {
+        let f = findings_for(
+            "findings",
+            &serde_json::json!({ "finding_kind": "vuln", "severity": "critical", "finding_id": "CVE-1" }),
+        );
+        assert_eq!(f[0].kind, FindingKind::Vuln);
+        assert_eq!(f[0].severity, Severity::Critical);
+        assert_eq!(f[0].id, "CVE-1");
+        assert_eq!(
+            findings_for("findings", &serde_json::json!({}))[0].kind,
+            FindingKind::Policy
+        );
+    }
+
+    /// Review R73: a typo in a fixture is not a silent `policy` finding.
+    #[test]
+    #[should_panic(expected = "finding_kind")]
+    fn a_fixture_typo_is_refused() {
+        findings_for(
+            "findings",
+            &serde_json::json!({ "finding_kind": "vulnerability" }),
+        );
     }
 }

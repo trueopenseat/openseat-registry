@@ -3,7 +3,9 @@
 -- AD-63..AD-66, AD-68): declarative policy sets per organisation and
 -- repository (TOML source and normalised form), the immutable effective
 -- sets by revision hash, review approvals, the findings behind the
--- `flagged` annotation, and the min_age release time of a decision.
+-- `flagged` annotation, the min_age release time of a decision, its
+-- OQ-21 `derived_from` link (written by E06) and the index of current
+-- decisions by state (review queue, rescan fan-out).
 -- The effective revision of a repository is computed from its two sets on
 -- read (no repo_policy table). Additive: a binary of schema 1 to 8 still
 -- runs on it. Forward-only: never edit after a release contains it. The
@@ -53,3 +55,5 @@ CREATE TABLE decision_flags (
 );
 
 ALTER TABLE decisions ADD COLUMN not_before BIGINT;
+ALTER TABLE decisions ADD COLUMN derived_from_decision_id TEXT;
+CREATE INDEX decisions_state_current ON decisions (state) WHERE current = 1;

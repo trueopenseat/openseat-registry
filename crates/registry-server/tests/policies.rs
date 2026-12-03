@@ -425,6 +425,44 @@ async fn crit3_crit4_a_cve_flags_and_malicious_never_publishes() {
             reg.get("/api/v1/notifications").await.status,
             StatusCode::UNAUTHORIZED
         );
+        // A newer verdict withdraws the CVE: the flag goes, with
+        // `decision.unflagged` in the feed (review R62, G3).
+        let seq_flag = reg.last_seq().await;
+        reg.state()
+            .lifecycle()
+            .record_verdict(
+                None,
+                NewVerdict {
+                    digest: digest.parse().unwrap(),
+                    adapter: "stub".into(),
+                    adapter_version: "1".into(),
+                    db_epoch: "rescan-3".into(),
+                    status: "completed".into(),
+                    verdict: "clean".into(),
+                    envelope: json!({ "findings": [] }),
+                },
+            )
+            .await
+            .unwrap();
+        let d = reg.decision(&id).await;
+        assert_eq!(d["state"], "published");
+        assert_eq!(d["flagged"], false);
+        assert_eq!(d["flags"], json!([]));
+        let unflagged = events_of(&reg, seq_flag, "decision.unflagged").await;
+        assert_eq!(unflagged.len(), 1, "{unflagged:?}");
+        assert_eq!(unflagged[0]["payload"]["decision_id"], id.as_str());
+        let feed = reg
+            .admin_get(&format!("/api/v1/notifications?after={seq_flag}"))
+            .await;
+        assert!(
+            feed.json()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["type"] == "decision.unflagged"),
+            "{}",
+            feed.json()
+        );
 
         // Crit 4: a malicious upload is never published.
         let seq = reg.last_seq().await;
@@ -581,6 +619,19 @@ async fn crit5_crit6_crit7_reviewers_in_scope_approve_what_policy_holds() {
         );
         let approvals = reg.decision(&id).await["approvals"].clone();
         assert_eq!(approvals[0]["principal"]["id"], maint_id);
+        // The rejection names its approver too (review R70, G11).
+        assert_eq!(recorded[1]["principal"]["id"], maint_id);
+        let rejected = events_of(&reg, seq, "decision.rejected").await;
+        let rejected: Vec<&Value> = rejected
+            .iter()
+            .filter(|e| e["subject"]["id"] == other.as_str())
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["principal"]["kind"], "user");
+        assert_eq!(rejected[0]["principal"]["id"], maint_id);
+        let rejections = reg.decision(&other).await["approvals"].clone();
+        assert_eq!(rejections[0]["action"], "reject");
+        assert_eq!(rejections[0]["principal"]["id"], maint_id);
 
         // Crit 6: approval never replaces scanning.
         let slow = upload(
@@ -843,6 +894,382 @@ async fn crit8_a_policy_change_reevaluates_without_rescanning() {
                 .await
                 .json()["code"],
             "artifact.quarantined"
+        );
+
+        // Review R61 (G2): revision C drops the denial. The policy
+        // quarantine clears (membership reopened); an admin quarantine of
+        // a clean file and the malicious one stay.
+        let r = reg.transition(&clean, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["reason"], "lifecycle.admin_quarantine");
+        let c_rev = put_policy(
+            &reg,
+            "/api/v1/orgs/default/repos/evolve/policy",
+            "api = 1\n[review]\npackages = [\"rev*\"]\n[vulnerabilities]\nflag_at = \"low\"\n",
+        )
+        .await;
+        assert_eq!(c_rev.status, StatusCode::OK, "{}", c_rev.json());
+        let rev_c = c_rev.json()["effective_revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cleared = wait_for(&reg, &vuln, "cleared", |d| d["state"] == "published").await;
+        assert_eq!(cleared["policy_revision"], rev_c.as_str());
+        assert_eq!(cleared["flagged"], true, "still flagged");
+        assert_eq!(
+            reg.get("/default/evolve/files/vulnpkg/1.0/vulnpkg-1.0.tar.gz")
+                .await
+                .status,
+            StatusCode::OK
+        );
+        for (id, reason) in [
+            (&clean, "lifecycle.admin_quarantine"),
+            (&bad, "policy.malicious"),
+        ] {
+            let d = wait_for(&reg, id, "on revision C", |d| {
+                d["policy_revision"] == rev_c.as_str()
+            })
+            .await;
+            assert_eq!(d["state"], "quarantined", "{d}");
+            assert_eq!(d["reason"], reason, "{d}");
+        }
+        reg.stop().await;
+    }
+}
+
+/// Review R60 (G1): an approval while the policy now denies the file is
+/// `policy.approval_blocked`, and nothing changes. Review R47: the queue's
+/// cursor is a decision id.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_is_blocked_while_the_policy_denies() {
+    for b in backends() {
+        let (reg, _clock) = start(b).await;
+        org_repo(&reg, "acme", "internal", "private").await;
+        let held = "api = 1\n[review]\npackages = [\"acme*\"]\n";
+        let r = put_policy(&reg, "/api/v1/orgs/acme/repos/internal/policy", held).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let maint = person(
+            &reg,
+            "maint",
+            "package_maintainer",
+            "acme/internal/acme*",
+            &[
+                ("read", "acme/internal"),
+                ("approve", "acme/internal/acme*"),
+            ],
+        )
+        .await;
+        let id = upload(
+            &reg,
+            "acme",
+            "internal",
+            "acmesec",
+            "1.0",
+            stub_archive_finding("acmesec", "1.0", "secret", "high", "SECRET-1"),
+        )
+        .await;
+        wait_for(&reg, &id, "awaiting review", |d| {
+            d["state"] == "awaiting_review"
+        })
+        .await;
+        let r = put_policy(
+            &reg,
+            "/api/v1/orgs/acme/repos/internal/policy",
+            &format!("{held}[deny]\nfindings = [\"SECRET-1\"]\n"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let rev = r.json()["effective_revision"].clone();
+        let before = wait_for(&reg, &id, "re-evaluated", |d| d["policy_revision"] == rev).await;
+        assert_eq!(
+            before["state"], "awaiting_review",
+            "review never moves by itself"
+        );
+        let r = review(&reg, &maint, &id, "approve").await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["code"], "policy.approval_blocked");
+        assert_eq!(r.json()["detail"]["outcome"], "deny");
+        assert_eq!(r.json()["detail"]["findings"], json!(["SECRET-1"]));
+        let after = reg.decision(&id).await;
+        assert_eq!(after["state"], "awaiting_review");
+        assert_eq!(after["revision"], before["revision"], "nothing changes");
+        assert_eq!(after["approvals"], json!([]));
+        // The review queue pages by decision id; anything else is refused.
+        let q = send(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/review-queue?cursor=not-an-id",
+            &maint,
+            None,
+        )
+        .await;
+        assert_eq!(q.status, StatusCode::BAD_REQUEST, "{}", q.json());
+        assert_eq!(q.json()["code"], "request.invalid");
+        let q = send(
+            &reg,
+            reqwest::Method::GET,
+            &format!("/api/v1/review-queue?org=acme&repo=internal&cursor={id}"),
+            &maint,
+            None,
+        )
+        .await;
+        assert_eq!(q.status, StatusCode::OK, "{}", q.json());
+        assert_eq!(q.json()["items"], json!([]), "after the only item");
+        let q = send(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/review-queue?org=acme&repo=internal",
+            &maint,
+            None,
+        )
+        .await;
+        assert_eq!(q.json()["items"][0]["id"], id.as_str());
+        reg.stop().await;
+    }
+}
+
+async fn policy_request(
+    reg: &Reg,
+    method: reqwest::Method,
+    path: &str,
+    if_match: Option<&str>,
+    toml: Option<&str>,
+) -> Resp {
+    let mut rb = reg
+        .http
+        .request(method, format!("{}{path}", reg.base))
+        .bearer_auth(&reg.token);
+    if let Some(m) = if_match {
+        rb = rb.header("if-match", m);
+    }
+    if let Some(t) = toml {
+        rb = rb
+            .header("content-type", "application/toml")
+            .body(t.to_owned());
+    }
+    reg.send(rb).await
+}
+
+/// Review R65, R66 and R45 (G6, G7, O2): policy saves and deletes are
+/// compare-and-set on `If-Match`; a delete restores the organisation's
+/// effective policy and re-evaluates.
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_saves_and_deletes_are_compare_and_set() {
+    for b in backends() {
+        let (reg, _clock) = start(b).await;
+        org_repo(&reg, "default", "cas", "public").await;
+        let path = "/api/v1/orgs/default/repos/cas/policy";
+        let put = reqwest::Method::PUT;
+        let del = reqwest::Method::DELETE;
+        let r = policy_request(
+            &reg,
+            put.clone(),
+            path,
+            None,
+            Some("api = 1\nmin_age = \"1h\"\n"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["repo_set"]["revision"], 1);
+        // A stale revision loses; a malformed one is refused.
+        let r = policy_request(
+            &reg,
+            put.clone(),
+            path,
+            Some("0"),
+            Some("api = 1\nmin_age = \"2h\"\n"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["code"], "conflict.revision");
+        let r = policy_request(
+            &reg,
+            put.clone(),
+            path,
+            Some("abc"),
+            Some("api = 1\nmin_age = \"2h\"\n"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "request.invalid");
+        assert_eq!(r.json()["detail"]["field"], "If-Match");
+        let now = reg.admin_get(path).await.json();
+        assert_eq!(now["repo_set"]["revision"], 1, "nothing saved");
+        assert_eq!(now["effective"]["min_age"], "1h");
+        // The current one, quoted as an ETag, wins.
+        let r = policy_request(
+            &reg,
+            put.clone(),
+            path,
+            Some("\"1\""),
+            Some("api = 1\nmin_age = \"2h\"\n"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["repo_set"]["revision"], 2);
+        // A stale delete loses (O2) and removes nothing.
+        let r = policy_request(&reg, del.clone(), path, Some("1"), None).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["code"], "conflict.revision");
+        assert_eq!(reg.admin_get(path).await.json()["repo_set"]["revision"], 2);
+        // A current delete: 204, audited, the built-in default again, and
+        // the repository re-evaluated.
+        let seq = reg.last_seq().await;
+        let r = policy_request(&reg, del.clone(), path, Some("2"), None).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json());
+        let saved = events_of(&reg, seq, "policy.updated").await;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["payload"]["deleted"], true);
+        assert_eq!(saved[0]["payload"]["scope"], "repo");
+        let now = reg.admin_get(path).await.json();
+        assert_eq!(now["repo_set"], Value::Null);
+        assert_eq!(now["effective_revision"], PolicySet::builtin().revision());
+        assert!(!reg.jobs("policy.reevaluate").await.is_empty());
+        let r = policy_request(&reg, del, path, None, None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
+        reg.stop().await;
+    }
+}
+
+/// Review R64 (G5) and R17: an organisation default save re-evaluates its
+/// repositories, every one of them (a set read before the write may be
+/// stale), and denies a published file's finding there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_default_change_reevaluates_its_repositories() {
+    for b in backends() {
+        let (reg, _clock) = start(b).await;
+        org_repo(&reg, "default", "apps", "public").await;
+        org_repo(&reg, "default", "quiet", "public").await;
+        let quiet_id = reg
+            .admin_get("/api/v1/orgs/default/repos/quiet")
+            .await
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let vuln = upload(
+            &reg,
+            "default",
+            "apps",
+            "vulnpkg",
+            "1.0",
+            stub_archive_finding("vulnpkg", "1.0", "vuln", "high", "CVE-2026-3333"),
+        )
+        .await;
+        let d = wait_for(&reg, &vuln, "published", |d| d["state"] == "published").await;
+        assert_eq!(d["flagged"], true);
+        // Stating only defaults changes no effective revision; the
+        // repositories are re-evaluated all the same.
+        let r = put_policy(
+            &reg,
+            "/api/v1/orgs/default/policy",
+            "api = 1\n[vulnerabilities]\ndeny_at = \"never\"\n",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            r.json()["effective_revision"],
+            PolicySet::builtin().revision()
+        );
+        let jobs = reg.jobs("policy.reevaluate").await;
+        assert!(
+            jobs.iter()
+                .any(|j| j["payload"]["repo_id"] == quiet_id.as_str()),
+            "{jobs:?}"
+        );
+        // A denial in the default quarantines the published file.
+        let seq = reg.last_seq().await;
+        let r = put_policy(
+            &reg,
+            "/api/v1/orgs/default/policy",
+            "api = 1\n[deny]\nfindings = [\"CVE-2026-3333\"]\n",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let rev = r.json()["effective_revision"].as_str().unwrap().to_owned();
+        let saved = events_of(&reg, seq, "policy.updated").await;
+        assert_eq!(saved[0]["payload"]["scope"], "org");
+        assert_eq!(
+            saved[0]["payload"]["effective_revisions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "both repositories' revisions changed"
+        );
+        let q = wait_for(&reg, &vuln, "quarantined", |d| d["state"] == "quarantined").await;
+        assert_eq!(q["reason"], "policy.denied_finding");
+        assert_eq!(q["policy_revision"], rev.as_str());
+        reg.stop().await;
+    }
+}
+
+/// Review R63 (G4): the first start of a story 3.2 binary moves decisions
+/// made under a built-in revision to their repository's effective policy
+/// (AD-65 rollout), once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_start_moves_builtin_decisions_to_the_declarative_policy() {
+    use registry_store::{
+        DecisionExtra, LifecycleRepo, MembershipOp, Outbox, PolicyRepo, TransitionWrite,
+    };
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), SCANNERS).await;
+        let reg = common::start_text(b, dir, &text).await;
+        org_repo(&reg, "default", "apps", "public").await;
+        let (id, _) = reg.publish("apps", "oldpkg", "1.0").await;
+        // As an E02 binary left it: published under the built-in policy.
+        let store = reg.state().store.clone();
+        let d = store.decision(id.parse().unwrap()).await.unwrap().unwrap();
+        let old = "builtin:required-clean@2";
+        store
+            .transition(
+                &[TransitionWrite {
+                    decision_id: d.id,
+                    from: d.state,
+                    to: d.state,
+                    reason: None,
+                    expected_revision: Some(d.revision),
+                    membership: MembershipOp::None,
+                    extra: DecisionExtra {
+                        policy_revision: Some(old.to_owned()),
+                        ..DecisionExtra::default()
+                    },
+                }],
+                Outbox::new(),
+                d.updated_at,
+            )
+            .await
+            .unwrap();
+        // The registry must be the only one holding the database.
+        drop(store);
+        assert_eq!(reg.decision(&id).await["policy_revision"], old);
+        let seq = reg.last_seq().await;
+        let reg = reg.restart(&text).await;
+        let builtin = PolicySet::builtin().revision().to_owned();
+        let moved = wait_for(&reg, &id, "re-evaluated", |d| {
+            d["policy_revision"] == builtin.as_str()
+        })
+        .await;
+        assert_eq!(moved["state"], "published");
+        let reeval = events_of(&reg, seq, "decision.reevaluated").await;
+        assert_eq!(reeval.len(), 1, "{reeval:?}");
+        assert_eq!(reeval[0]["payload"]["previous_revision"], old);
+        // Nothing is left under a built-in revision: a later start has
+        // nothing to move.
+        let left = reg
+            .state()
+            .store
+            .repos_with_builtin_decisions()
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        let reg = reg.restart(&text).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            events_of(&reg, seq, "decision.reevaluated").await.len(),
+            1,
+            "moved once"
         );
         reg.stop().await;
     }

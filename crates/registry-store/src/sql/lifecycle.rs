@@ -453,6 +453,26 @@ impl LifecycleRepo for SqlStore {
         rows.iter().map(decision_from).collect()
     }
 
+    async fn decisions_in_state(
+        &self,
+        state: DecisionState,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> StoreResult<Vec<Decision>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS} FROM decisions
+             WHERE state = $1 AND current = 1 AND id > $2
+             ORDER BY id LIMIT $3"
+        )))
+        .bind(state.as_str())
+        .bind(after.map(|a| a.to_string()).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(decision_from).collect()
+    }
+
     async fn scanning_for_digest(&self, digest: Digest) -> StoreResult<Vec<(Decision, Artifact)>> {
         let rows = sqlx::query(
             "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,

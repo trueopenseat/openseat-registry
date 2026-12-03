@@ -78,17 +78,18 @@ fn default_of(key: &str) -> Value {
 
 /// `<n>h` or `<n>d` in milliseconds.
 pub fn duration_ms(text: &str) -> Option<i64> {
-    let (n, unit) = text.split_at(text.len().checked_sub(1)?);
+    // `strip_suffix`, never a byte split: a multibyte last character
+    // (`"3日"`) is simply not a duration (review R10).
+    let (n, per_hour) = match (text.strip_suffix('h'), text.strip_suffix('d')) {
+        (Some(n), _) => (n, 1),
+        (None, Some(n)) => (n, 24),
+        (None, None) => return None,
+    };
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n: i64 = n.parse().ok()?;
-    let hours = match unit {
-        "h" => n,
-        "d" => n.checked_mul(24)?,
-        _ => return None,
-    };
-    hours.checked_mul(HOUR_MS)
+    n.checked_mul(per_hour)?.checked_mul(HOUR_MS)
 }
 
 /// A duration in its normal form, whole hours (`3d` → `72h`).
@@ -711,7 +712,9 @@ impl PolicySet {
                 return deny("vulnerabilities.deny_at", hits);
             }
         }
-        for kind in OTHER_KINDS {
+        // `other_findings = deny` denies a new decision only (AD-64 step
+        // 5): on a published one only `on_published` applies (review R53).
+        for kind in OTHER_KINDS.iter().filter(|_| !published) {
             if self.action_for(kind) == "deny" {
                 let hits: Vec<FindingRef> = findings
                     .iter()
@@ -1110,6 +1113,104 @@ mod tests {
         assert!(matches!(
             strict.decide(&input(&req, &high, "p"), false),
             Outcome::Allow { .. }
+        ));
+    }
+
+    /// Review R10: a duration whose last character is multibyte is
+    /// `policy.invalid`, never a panic.
+    #[test]
+    fn a_multibyte_duration_is_invalid_not_a_panic() {
+        for text in ["3日", "1ч", "é", "3hé"] {
+            assert_eq!(duration_ms(text), None, "{text}");
+            let e = Stated::parse(&format!("api = 1\nmin_age = \"{text}\"")).unwrap_err();
+            assert_eq!(e.code, RegistryCode::PolicyInvalid, "{text}");
+            assert_eq!(e.detail.unwrap()["field"], "min_age");
+            let e =
+                Stated::parse(&format!("api = 1\n[exemptions]\nmax_ttl = \"{text}\"")).unwrap_err();
+            assert_eq!(e.detail.unwrap()["field"], "exemptions.max_ttl");
+        }
+        assert_eq!(duration_ms("2d"), Some(48 * HOUR_MS));
+        assert_eq!(duration_ms("5h"), Some(5 * HOUR_MS));
+        assert_eq!(duration_ms("h"), None);
+    }
+
+    /// Review R53 (AD-64 step 5): `other_findings = deny` denies a new
+    /// decision; on a published one only `on_published` applies.
+    #[test]
+    fn other_findings_deny_only_new_decisions() {
+        let req = vec!["osv".to_owned()];
+        let deny = set("api = 1\n[other_findings]\nsecret = \"deny\"");
+        let sec = [verdict(
+            "osv",
+            "findings",
+            json!([{ "id": "S", "kind": "secret", "severity": "high" }]),
+            1,
+        )];
+        assert!(matches!(
+            deny.decide(&input(&req, &sec, "p"), false),
+            Outcome::Deny { rule, .. } if rule == "other_findings.secret"
+        ));
+        assert!(matches!(
+            deny.decide(&input(&req, &sec, "p"), true),
+            Outcome::Allow { flags } if flags.is_empty()
+        ));
+        // The default `policy = deny` on a published file: allowed too.
+        let pol = [verdict(
+            "osv",
+            "findings",
+            json!([{ "id": "P", "kind": "policy", "severity": "high" }]),
+            1,
+        )];
+        assert!(matches!(
+            PolicySet::builtin().decide(&input(&req, &pol, "p"), true),
+            Outcome::Allow { .. }
+        ));
+    }
+
+    /// Review R68 (G9): the set-valued deny/review keys narrow as
+    /// supersets, and `malicious.action` is fixed.
+    #[test]
+    fn set_valued_keys_narrow_as_supersets() {
+        let org = set(
+            "api = 1\n[deny]\nfindings = [\"CVE-1\"]\npackages = [\"evil*\"]\n[review]\npackages = [\"acme*\"]\n",
+        );
+        for (t, field) in [
+            ("[deny]\nfindings = []", "deny.findings"),
+            ("[deny]\nfindings = [\"CVE-2\"]", "deny.findings"),
+            ("[deny]\npackages = []", "deny.packages"),
+            ("[review]\npackages = []", "review.packages"),
+            ("[review]\npackages = [\"beta*\"]", "review.packages"),
+        ] {
+            let s = Stated::parse(&format!("api = 1\n{t}")).unwrap();
+            let w = org.widenings(&s);
+            assert_eq!(w.len(), 1, "{t}");
+            assert_eq!(w[0].field, field, "{t}");
+        }
+        for t in [
+            "[deny]\nfindings = [\"CVE-1\", \"CVE-2\"]",
+            "[deny]\npackages = [\"evil*\", \"bad*\"]",
+            "[review]\npackages = [\"acme*\", \"beta*\"]",
+            "[malicious]\naction = \"quarantine\"",
+        ] {
+            let s = Stated::parse(&format!("api = 1\n{t}")).unwrap();
+            assert!(org.widenings(&s).is_empty(), "{t}");
+        }
+        // The overlay keeps the repository's superset.
+        let repo = Stated::parse("api = 1\n[deny]\nfindings = [\"CVE-1\", \"CVE-2\"]").unwrap();
+        let (eff, over) = org.overlay(Some(&repo));
+        assert!(over.is_empty());
+        assert_eq!(eff.list("deny.findings"), ["CVE-1", "CVE-2"]);
+        // `malicious.action` is fixed: nothing else parses, and the
+        // narrowing check compares it for equality.
+        assert!(at_least_as_strict(
+            "malicious.action",
+            &json!("quarantine"),
+            &json!("quarantine")
+        ));
+        assert!(!at_least_as_strict(
+            "malicious.action",
+            &json!("quarantine"),
+            &json!("flag")
         ));
     }
 }

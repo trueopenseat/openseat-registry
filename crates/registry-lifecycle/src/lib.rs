@@ -15,8 +15,9 @@ use policy::{FindingRef, Outcome, PolicyInput, PolicySet, Stated};
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_store::kinds::{reevaluate_decision_job, render_job, scan_job};
 use registry_store::{
-    Approval, Artifact, Blob, Decision, DecisionExtra, Flag, MemberFile, MembershipOp, NewEvent,
-    Outbox, Repository, StageOutcome, StageWrite, Store, StoreError, TransitionWrite, Verdict,
+    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Flag, MemberFile, MembershipOp,
+    NewEvent, Outbox, Repository, StageOutcome, StageWrite, Store, StoreError, TransitionWrite,
+    Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -771,7 +772,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 };
                 let set = &*set;
                 if let Some(w) = self
-                    .evaluate_one(&repo, set, &d, &artifact, &verdicts, now, &mut ob)
+                    .evaluate_one(
+                        &repo,
+                        set,
+                        &d,
+                        &artifact,
+                        &verdicts,
+                        new.is_some(),
+                        now,
+                        &mut ob,
+                    )
                     .await?
                 {
                     writes.push(w);
@@ -822,6 +832,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 
     /// One cell of the outcome × state table (AD-65) for decision `d`:
     /// the write it leads to, if any, with its events and jobs in `ob`.
+    /// `fresh`: a new verdict is recorded in the same transaction.
     #[allow(clippy::too_many_arguments)]
     async fn evaluate_one(
         &self,
@@ -830,6 +841,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         d: &Decision,
         artifact: &Artifact,
         verdicts: &[Verdict],
+        fresh: bool,
         now: Millis,
         ob: &mut Outbox,
     ) -> Result<Option<TransitionWrite>> {
@@ -1086,7 +1098,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             {
                 // A policy quarantine the policy no longer holds clears
                 // (AD-65); admin and scanner quarantines stay (3.3).
-                match set.decide(&input, true) {
+                // A decision that was never published (a malicious first
+                // scan, OQ-31: no membership was ever opened) is decided
+                // as a new one: clearing it must not skip `deny_at`,
+                // `min_age` or review (review R1). Any outcome but Allow
+                // keeps it quarantined.
+                let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
+                match set.decide(&input, was_published) {
                     Outcome::Allow { flags } => {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
@@ -1108,7 +1126,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
             }
             // awaiting_review never moves by itself (approval is blocked
-            // instead); admin quarantines are never cleared by policy.
+            // instead), but a new verdict bumps its revision: an approval
+            // read before that verdict loses its compare-and-set and
+            // cannot publish what the verdict now denies (review R5).
+            DecisionState::AwaitingReview => Ok((moved || fresh).then(|| stay(extra))),
+            // Admin quarantines are never cleared by policy.
             _ => Ok(moved.then(|| stay(extra))),
         }
     }
@@ -1213,16 +1235,23 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// Re-evaluates every current decision of a repository under its
     /// effective policy (`policy.reevaluate`, AD-65): no scans, only the
     /// outcome × state table. Returns how many digests were evaluated.
+    /// One digest that fails (a lost compare-and-set, a store error) does
+    /// not stop the others: the run goes on, and fails at the end so the
+    /// job is retried for what is left (review R18).
     pub async fn reevaluate_repo(&self, repo: RepoId) -> Result<usize> {
         let mut after = None;
         let mut seen = std::collections::HashSet::new();
+        let mut failed: Option<Error> = None;
         loop {
             let page = self
                 .store
                 .list_decisions(repo, None, None, after, 200)
                 .await?;
             let Some(last) = page.last() else {
-                return Ok(seen.len());
+                return match failed {
+                    Some(e) => Err(e),
+                    None => Ok(seen.len()),
+                };
             };
             after = Some(last.id);
             for d in &page {
@@ -1232,8 +1261,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let Some(a) = self.store.artifact(d.artifact_id).await? else {
                     continue;
                 };
-                if seen.insert(a.digest) {
-                    self.evaluate_digest(a.digest, None).await?;
+                if seen.insert(a.digest)
+                    && let Err(e) = self.evaluate_digest(a.digest, None).await
+                {
+                    tracing::warn!(%repo, digest = %a.digest, error = %e, "re-evaluating a digest failed");
+                    failed.get_or_insert(e);
                 }
             }
         }
@@ -1297,6 +1329,25 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 .with_detail(json!({ "action": "approve" })));
             }
         };
+        let prior = self.store.approvals(d.id).await?;
+        if approve {
+            // Nobody approves their own upload (review R6).
+            if self.uploaded_by(d.id, p).await? {
+                return Err(Error::new(
+                    RegistryCode::AuthForbidden,
+                    "the uploader of a file cannot approve its review",
+                )
+                .with_detail(json!({ "action": "approve" })));
+            }
+            // A repeat approval by the same person is idempotent: no
+            // write, no event, no revision bump (review R24).
+            if prior
+                .iter()
+                .any(|a| a.action == "approve" && a.person_key == person_key)
+            {
+                return Ok(d);
+            }
+        }
         let repo = self
             .store
             .repository(d.repo_id)
@@ -1309,6 +1360,30 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or(StoreError::NotFound)?;
         let set = self.effective(&repo).await?.set;
         let now = self.clock.now();
+        // A revision move is an event wherever it happens (INV-9; review
+        // R51): the decision as the new revision sees it.
+        let moved = d.policy_revision != set.revision();
+        let mut ob = Outbox::new();
+        let d = if moved {
+            let mut next = d.clone();
+            next.policy_revision = set.revision().to_owned();
+            ob.event(ev_for(
+                ev::DECISION_REEVALUATED,
+                &Principal::system(),
+                &repo,
+                &next,
+                json!({
+                    "decision_id": next.id.to_string(),
+                    "previous_decision_id": next.id.to_string(),
+                    "policy_revision": next.policy_revision,
+                    "previous_revision": d.policy_revision,
+                    "state": next.state.as_str(),
+                }),
+            ));
+            next
+        } else {
+            d
+        };
         let approval = Approval {
             id: RowId::new(),
             created_at: now,
@@ -1323,11 +1398,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         };
         let mut extra = DecisionExtra {
             approval: Some(approval),
-            policy_revision: (d.policy_revision != set.revision())
-                .then(|| set.revision().to_owned()),
+            policy_revision: moved.then(|| set.revision().to_owned()),
             ..DecisionExtra::default()
         };
-        let mut ob = Outbox::new();
         let recorded = |ob: &mut Outbox, action: &str, approvals: usize, required: usize| {
             let mut payload = json!({
                 "decision_id": d.id.to_string(),
@@ -1358,11 +1431,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 now,
             };
             let flags = match set.decide(&input, false) {
-                Outcome::Pending | Outcome::Wait { .. } => {
+                Outcome::Pending => {
                     return Err(invalid_transition(
                         d.state,
                         t,
                         "a required verdict is missing: approval never stands in for scanning",
+                    ));
+                }
+                // The minimum age was raised during review (review R21).
+                Outcome::Wait { .. } => {
+                    return Err(invalid_transition(
+                        d.state,
+                        t,
+                        "the file is younger than the policy's minimum age: approval never stands in for it",
                     ));
                 }
                 o @ (Outcome::Deny { .. } | Outcome::Quarantine { .. }) => {
@@ -1380,15 +1461,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
                 Outcome::NeedsReview { flags, .. } | Outcome::Allow { flags } => flags,
             };
-            let mut people: Vec<String> = self
-                .store
-                .approvals(d.id)
-                .await?
+            let mut people: Vec<String> = prior
                 .into_iter()
                 .filter(|a| a.action == "approve")
                 .map(|a| a.person_key)
                 .collect();
             people.push(person_key);
+            // Two people are two user ids (AD-66, policy.schema.json): the
+            // shared bootstrap credential is nobody in particular, so it
+            // never counts as one of them (review R7).
+            if set.two_person() {
+                people.retain(|k| k.starts_with("user:"));
+            }
             people.sort();
             people.dedup();
             let needed = if set.two_person() { 2 } else { 1 };
@@ -1454,6 +1538,24 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         out.into_iter()
             .next()
             .ok_or_else(|| StoreError::NotFound.into())
+    }
+
+    /// Whether `p` is the person whose upload staged decision `d` (its
+    /// `artifact.staged` event, source `upload`).
+    async fn uploaded_by(&self, d: DecisionId, p: &Principal) -> Result<bool> {
+        let filter = AuditFilter {
+            subject_kind: Some(subject::DECISION.to_owned()),
+            subject_id: Some(d.to_string()),
+            event_type: Some(ev::ARTIFACT_STAGED.to_owned()),
+            ..AuditFilter::default()
+        };
+        let staged = self.store.search_events(&filter, 0, 10).await?;
+        Ok(staged.iter().any(|e| {
+            e.payload["source"] == Source::Upload.as_str()
+                && e.principal.kind == p.kind
+                && e.principal.id.is_some()
+                && e.principal.id == p.id
+        }))
     }
 
     /// A required scan went dead: `scanning → quarantined`
@@ -2083,6 +2185,9 @@ fn born(a: &Artifact) -> Millis {
 /// Finding ids, for reason details (error-codes.md `findings: [string]`).
 fn ids(findings: &[FindingRef]) -> Vec<String> {
     let mut out: Vec<String> = findings.iter().map(|f| f.id.clone()).collect();
+    // Sorted first: findings are ordered by adapter, so one id reported
+    // by two adapters is not adjacent (review R23).
+    out.sort();
     out.dedup();
     out
 }
@@ -2101,4 +2206,24 @@ fn quarantined(digest: Digest, d: &Decision) -> Error {
 fn invalid_transition(from: DecisionState, t: Transition, message: &str) -> Error {
     Error::new(RegistryCode::LifecycleInvalidTransition, message)
         .with_detail(json!({ "from": from.as_str(), "transition": t.as_str() }))
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// Review R23: one finding id reported by two adapters appears once.
+    #[test]
+    fn finding_ids_are_listed_once() {
+        let f = |adapter: &str, id: &str| FindingRef {
+            adapter: adapter.into(),
+            id: id.into(),
+            aliases: Vec::new(),
+            kind: "vuln".into(),
+            severity: "high".into(),
+        };
+        // Sorted by adapter first, as decide() orders them.
+        let found = [f("a", "CVE-1"), f("a", "CVE-2"), f("b", "CVE-1")];
+        assert_eq!(ids(&found), ["CVE-1", "CVE-2"]);
+    }
 }

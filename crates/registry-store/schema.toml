@@ -99,6 +99,7 @@ package = "text"
 version = "text"
 filename = "text"
 not_before = "int?"
+derived_from_decision_id = "text?"
 
 [tables.verdicts]
 id = "text"

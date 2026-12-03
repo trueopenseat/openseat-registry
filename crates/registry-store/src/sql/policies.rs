@@ -232,11 +232,19 @@ impl PolicyRepo for SqlStore {
         &self,
         org: OrgId,
         repo: RepoId,
+        expected: Option<i64>,
         revisions: &[PolicyRevisionRow],
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        let existing = set_in(&mut tx, org, Some(repo)).await?;
+        if let (Some(want), Some(e)) = (expected, &existing)
+            && want != e.revision
+        {
+            tx.rollback().await.map_err(map_error)?;
+            return Err(StoreError::Conflict);
+        }
         let gone = sqlx::query("DELETE FROM policy_sets WHERE org_id = $1 AND repo_id = $2")
             .bind(org.to_string())
             .bind(repo.to_string())

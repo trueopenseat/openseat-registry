@@ -242,6 +242,14 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<DecisionId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// Current decisions in `state` in every repository, ordered by id,
+    /// ids after `after` (the review queue, AD-66).
+    fn decisions_in_state(
+        &self,
+        state: DecisionState,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
     /// Current decisions in state `scanning` whose artifact has `digest`,
     /// in any repository.
     fn scanning_for_digest(
@@ -743,11 +751,13 @@ pub trait PolicyRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<PolicySetRow>> + Send;
     /// Removes a repository's set; [`StoreError::NotFound`] when it has
-    /// none.
+    /// none, [`StoreError::Conflict`] when `expected` is given and is not
+    /// its revision (compare-and-set, `If-Match`).
     fn delete_policy_set(
         &self,
         org: OrgId,
         repo: RepoId,
+        expected: Option<i64>,
         revisions: &[PolicyRevisionRow],
         outbox: Outbox,
         now: Millis,
