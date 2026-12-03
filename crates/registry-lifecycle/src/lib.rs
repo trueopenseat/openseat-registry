@@ -13,7 +13,9 @@ pub mod snapshot;
 
 use policy::{DecideRunner, FindingRef, Outcome, PolicyInput, PolicySet, Stated};
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
-use registry_store::kinds::{reevaluate_decision_job, render_job, rescan_fanout_job, scan_job};
+use registry_store::kinds::{
+    reevaluate_decision_job, render_job, rescan_fanout_job, scan_job, scan_key,
+};
 use registry_store::{
     Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, MemberFile,
     MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState, StageOutcome,
@@ -306,6 +308,17 @@ const UNSCANNED: &str = "published unscanned: the repository allows unscanned fi
 /// How often a lost compare-and-set is retried before giving up.
 const RETRIES: usize = 5;
 
+/// The epoch a scan is keyed at before its adapter announced one (AD-62).
+const UNANNOUNCED_EPOCH: &str = "0";
+
+/// Whether `job` ran to its end (`done` or `dead`).
+fn finished(job: &registry_store::Job) -> bool {
+    matches!(
+        job.state,
+        registry_types::JobState::Done | registry_types::JobState::Dead
+    )
+}
+
 fn conflict_or(e: StoreError) -> Error {
     Error::from(e)
 }
@@ -490,7 +503,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     }
 
     /// A scan of `artifact` by `s` at its announced (version, epoch), or
-    /// its registered version and epoch `"0"` before any announcement.
+    /// its registered version and [`UNANNOUNCED_EPOCH`] before any
+    /// announcement.
     fn scan_for(
         &self,
         artifact: &Artifact,
@@ -501,7 +515,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         let (version, epoch) = at
             .get(&s.name)
             .cloned()
-            .unwrap_or_else(|| (s.version.clone(), "0".to_owned()));
+            .unwrap_or_else(|| (s.version.clone(), UNANNOUNCED_EPOCH.to_owned()));
         self.scan_at(artifact, s, prio, &version, &epoch, priority_band(prio))
     }
 
@@ -1923,6 +1937,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 .job_by_key(&job.kind, &job.idempotency_key)
                 .await?
             {
+                // A scan enqueued before the adapter announced and still to
+                // run is answered only at the announced epoch (a result at
+                // any other is stale; story 3.3 review F4): it is this scan,
+                // not a reason for a second one.
+                None if self
+                    .unannounced_scan(artifact.digest, s)
+                    .await?
+                    .is_some_and(|j| !finished(&j)) => {}
                 None => {
                     ob.job(job);
                 }
@@ -3627,6 +3649,51 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         Ok(st)
     }
 
+    /// `digest`'s scan by `s` enqueued before the adapter ever announced
+    /// an epoch (keyed at its registered version and [`UNANNOUNCED_EPOCH`]).
+    async fn unannounced_scan(
+        &self,
+        digest: Digest,
+        s: &ScannerReg,
+    ) -> Result<Option<registry_store::Job>> {
+        let key = scan_key(digest, &s.name, &s.version, UNANNOUNCED_EPOCH);
+        Ok(self.store.job_by_key(ev::kind::SCAN, &key).await?)
+    }
+
+    /// Whether `digest`'s first scan by `s`, enqueued before the adapter
+    /// ever announced (keyed at [`UNANNOUNCED_EPOCH`]), answers run `r`.
+    /// Once an epoch is announced, a result to such a job is taken only
+    /// at the announced epoch (a result at any other is stale; story 3.3
+    /// review F4), so while it is still to answer it is the rescan: a
+    /// second job would scan the same file twice at the same epoch (a file
+    /// uploaded while the adapter still loaded its data). Once the adapter
+    /// answered, its verdict decides, as for any other file. The job is
+    /// read before the verdicts: a verdict is recorded before its job
+    /// completes.
+    async fn first_scan_covers(
+        &self,
+        digest: Digest,
+        s: &ScannerReg,
+        r: &RescanRun,
+    ) -> Result<bool> {
+        let Some(job) = self.unannounced_scan(digest, s).await? else {
+            return Ok(false);
+        };
+        let verdicts = self.store.verdicts_for_digest(digest).await?;
+        let mut mine = verdicts
+            .iter()
+            .filter(|v| v.adapter == r.adapter)
+            .peekable();
+        if !finished(&job) && mine.peek().is_none() {
+            return Ok(true);
+        }
+        Ok(mine.any(|v| {
+            v.adapter_version == r.adapter_version
+                && v.db_epoch == r.db_epoch
+                && v.created_at >= r.created_at
+        }))
+    }
+
     /// One page of rescan run `run` (`rescan.fanout`, AD-62): scans at
     /// rescan priority of the covered digests it has not rescanned, each
     /// not before `run start + i / rescan.max_rate`. Returns whether the
@@ -3680,6 +3747,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 // A content adapter only gets what some repository may send
                 // it (AD-60).
                 if !self.content_eligible(*digest, &s.name).await? {
+                    continue;
+                }
+                if self.first_scan_covers(*digest, s, &r).await? {
                     continue;
                 }
                 let mut job = self.scan_at(
