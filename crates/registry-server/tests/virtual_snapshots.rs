@@ -86,6 +86,7 @@ async fn crit1_the_first_member_holding_a_name_wins() {
             r.json()["effective"]["members"],
             json!(["internal", "upstream"])
         );
+        reg.settle().await;
 
         let docs = up.doc_hits();
         let doc = reg.get("/default/all/simple/pkg/").await;
@@ -129,6 +130,7 @@ async fn crit1_the_first_member_holding_a_name_wins() {
         let r = reg.get(&file("all", "other", "1.0")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.body, other);
+        reg.settle().await;
         let root = reg.get("/default/all/simple/").await.json();
         assert_eq!(root["packages"], json!(["other", "pkg"]));
         let listed = reg
@@ -323,6 +325,7 @@ async fn crit3_allowlists_intersect() {
             .create_virtual("v", &["internal"], json!({ "allowlist": ["pkg*", "x?z"] }))
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.settle().await;
         let root = reg.get("/default/v/simple/").await.json();
         assert_eq!(root["packages"], json!(["pkg"]));
         let doc = reg.get("/default/v/simple/blocked/").await;
@@ -365,6 +368,7 @@ async fn crit3_allowlists_intersect() {
             .create_virtual("w", &["narrow", "internal"], json!({}))
             .await;
         assert_eq!(r.status, StatusCode::CREATED);
+        reg.settle().await;
         assert_eq!(
             versions(&reg.get("/default/w/simple/blocked/").await.json()),
             ["2.0"],
@@ -823,6 +827,7 @@ async fn dated_virtuals_resolve_members_in_order_inside_allowlists() {
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.settle().await;
         let live = reg.get("/default/w/simple/pkg/").await;
         assert_eq!(versions(&live.json()), ["2.0"], "live: second first now");
         let live = reg.get("/default/w/simple/").await;
@@ -859,6 +864,7 @@ async fn a_yank_shows_through_a_live_virtual() {
         let (id, _) = reg.publish("h", "pkg", "1.0").await;
         let r = reg.create_virtual("v", &["h"], json!({})).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.settle().await;
         let doc = reg.get("/default/v/simple/pkg/").await.json();
         assert_eq!(doc["files"][0]["yanked"], false);
         for (t, yanked) in [("yank", true), ("unyank", false)] {
@@ -1055,9 +1061,18 @@ async fn dated_docs_are_cached_per_render_context() {
         let mut reg = start_text_clocked(b, dir, &text, types(), clock.clone()).await;
         history(&reg, &clock).await;
         let path = format!("/default/h@{DAY}/simple/pkg/");
+        // Rendered when the day closed, not by the read.
+        let rendered = reg.state().repos.view_renders();
+        assert!(rendered > 0);
         let first = reg.get(&path).await;
         assert_eq!(first.status, StatusCode::OK, "{}", first.json());
-        assert_eq!(reg.state().repos.view_renders(), 1);
+        assert!(
+            first.json()["files"][0]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("/default/h@")
+        );
+        assert_eq!(reg.state().repos.view_renders(), rendered);
 
         // Same context after a restart: the cached doc.
         let dir = std::mem::replace(&mut reg.dir, tempfile::tempdir().unwrap());
@@ -1066,17 +1081,26 @@ async fn dated_docs_are_cached_per_render_context() {
         assert_eq!(reg.get(&path).await.body, first.body);
         assert_eq!(reg.state().repos.view_renders(), 0, "a cache hit");
 
-        // Another public_url: rendered again for it.
+        // Another public_url: the old context's doc is not served; the
+        // read queues the render for the new one (never rendering itself)
+        // and answers as an unrendered document does until it is done.
         let moved = at("https://b.registry.test", &base);
         let dir = std::mem::replace(&mut reg.dir, tempfile::tempdir().unwrap());
         reg.stop().await;
         let reg = start_text_clocked(b, dir, &moved, types(), clock.clone()).await;
-        assert_eq!(reg.get(&path).await.status, StatusCode::OK);
+        refused(
+            &reg.get(&path).await,
+            StatusCode::NOT_FOUND,
+            "request.not_found",
+        );
+        reg.settle().await;
         assert_eq!(
             reg.state().repos.view_renders(),
             1,
-            "rendered for the new context"
+            "rendered for the new context, once, by a job"
         );
+        assert_eq!(reg.get(&path).await.status, StatusCode::OK);
+        assert_eq!(reg.state().repos.view_renders(), 1);
         reg.stop().await;
     }
 }
@@ -1145,13 +1169,16 @@ async fn a_quarantined_name_never_falls_through_to_a_later_member() {
     }
 }
 
-/// Review F5 (resolved (a)): a hit refreshes a cached view doc's
-/// `last_used_at`, so a live virtual doc in use survives the scheduler's
-/// eviction; one unused for `scheduler.view_cache_idle` is evicted on the
-/// tick (and rendered again on its next read); dated docs stay.
+/// Review F5 (resolved (a)), as amended by story 4.2 review decision 4
+/// (pre-render on change): a live virtual's documents are rendered ahead
+/// of their reads beside a hosted repository's, so none is in the view
+/// cache to evict, and reading them renders nothing; a `v:` row left by an
+/// on-demand render before that is evicted on the tick once unused for
+/// `scheduler.view_cache_idle`; a closed day's documents, rendered once
+/// when it closed, stay, and a hit refreshes their `last_used_at`.
 #[tokio::test(flavor = "multi_thread")]
 async fn unused_live_view_docs_are_evicted_and_hits_keep_them() {
-    use registry_store::{IndexDocRepo, OrgRepo, RepositoryRepo};
+    use registry_store::{Blob, IndexDocRepo, OrgRepo, RepositoryRepo, ViewDoc};
     for b in backends() {
         let clock = Arc::new(OffsetClock::at(midnight() + 22 * HOUR));
         let dir = tempfile::tempdir().unwrap();
@@ -1181,8 +1208,9 @@ async fn unused_live_view_docs_are_evicted_and_hits_keep_them() {
             .await
             .unwrap()
             .unwrap();
+        // (view key kind, doc key, last used in whole hours since t0)
         let rows = || async {
-            let mut out: Vec<(String, i64)> = state
+            let mut out: Vec<(String, String, i64)> = state
                 .store
                 .list_view_docs(v.id)
                 .await
@@ -1191,6 +1219,7 @@ async fn unused_live_view_docs_are_evicted_and_hits_keep_them() {
                 .map(|d| {
                     (
                         d.view_key[..2].to_owned(),
+                        d.doc_key,
                         (d.last_used_at - t0).div_euclid(HOUR),
                     )
                 })
@@ -1198,39 +1227,71 @@ async fn unused_live_view_docs_are_evicted_and_hits_keep_them() {
             out.sort();
             out
         };
+        // The day's documents were rendered when it closed; the live ones
+        // are not in the view cache.
         let live = "/default/v/simple/pkg/";
-        assert_eq!(reg.get(live).await.status, StatusCode::OK);
-        let dated = reg.get(&format!("/default/v@{DAY}/simple/pkg/")).await;
-        assert_eq!(dated.status, StatusCode::OK, "{}", dated.json());
+        let dated = format!("/default/v@{DAY}/simple/pkg/");
         let renders = state.repos.view_renders();
-        // Last used, in whole hours since t0 (the clock runs on).
-        assert_eq!(rows().await, [("d:".to_owned(), 0), ("v:".to_owned(), 0)]);
+        assert_eq!(reg.get(live).await.status, StatusCode::OK);
+        let r = reg.get(&dated).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(state.repos.view_renders(), renders, "reads render nothing");
+        let before = rows().await;
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert!(before.iter().all(|(k, _, _)| k == "d:"), "{before:?}");
 
-        // A hit two hours on refreshes the live doc's use; two hours later
-        // (past the idle time since its render, not since its hit) it is
-        // still there.
+        // A dated hit two hours on refreshes its use.
         clock.set(t0 + 2 * HOUR);
-        assert_eq!(reg.get(live).await.status, StatusCode::OK);
-        assert_eq!(state.repos.view_renders(), renders, "a cache hit");
-        assert_eq!(rows().await, [("d:".to_owned(), 0), ("v:".to_owned(), 2)]);
-        clock.set(t0 + 4 * HOUR);
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(reg.get(live).await.status, StatusCode::OK);
-        assert_eq!(state.repos.view_renders(), renders, "kept by its hit");
+        assert_eq!(reg.get(&dated).await.status, StatusCode::OK);
+        let hit = rows().await;
+        assert_eq!(hit[1].2, 2, "{hit:?}");
+        assert_eq!(hit[0], before[0], "the root was not read");
 
-        // Unused past the idle time: evicted on a tick; the dated doc stays.
+        // A row an on-demand render left before views were pre-rendered.
+        let digest = state
+            .store
+            .index_doc(v.id, "simple/pkg/", "default")
+            .await
+            .unwrap()
+            .expect("the live virtual doc is pre-rendered")
+            .digest;
+        state
+            .store
+            .put_view_doc(
+                &ViewDoc {
+                    id: registry_types::id::RowId::new(),
+                    repo_id: v.id,
+                    view_key: "v:legacy".to_owned(),
+                    doc_key: "simple/pkg/".to_owned(),
+                    variant: "default".to_owned(),
+                    digest,
+                    media_type: "application/json".to_owned(),
+                    created_at: t0,
+                    last_used_at: t0,
+                },
+                &Blob {
+                    digest,
+                    size: 1,
+                    created_at: t0,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Unused past the idle time: the legacy row is evicted on a tick;
+        // the dated docs stay, and the live view still serves, unrendered.
         clock.set(t0 + 10 * HOUR);
         let mut left = rows().await;
         for _ in 0..100 {
-            if left.iter().all(|(k, _)| k != "v:") {
+            if left.iter().all(|(k, _, _)| k != "v:") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             left = rows().await;
         }
-        assert_eq!(left, [("d:".to_owned(), 0)]);
+        assert_eq!(left, hit);
         assert_eq!(reg.get(live).await.status, StatusCode::OK);
-        assert_eq!(state.repos.view_renders(), renders + 1, "rendered again");
+        assert_eq!(state.repos.view_renders(), renders, "no render on a read");
         reg.stop().await;
     }
 }

@@ -1,7 +1,17 @@
 //! Virtual and dated views (spine AD-12, AD-17; arch-epic AD-37, AD-39,
-//! AD-45): the documents a virtual repository or a closed day shows,
-//! rendered on demand through the repository type into `view_cache`, and
+//! AD-45): the documents a virtual repository or a closed day shows, and
 //! downloads through them, which always end at a member's live gate.
+//!
+//! Views are rendered ahead of their reads (story 4.2 review decision 4,
+//! decided by the project owner: pre-render on change), so serving a view
+//! never runs the repository type, nor a script. A live virtual keeps its
+//! documents beside a hosted repository's, in `index_docs`, rendered by
+//! `index.render` jobs when a member's content changes (a member's own
+//! render job queues the virtual's), when the virtual or a member is
+//! saved, and when the type's script is replaced. A closed day's documents
+//! are rendered once into `view_cache` by jobs queued when the day closes.
+//! A read finds the latest rendered document; before the first render it
+//! answers as a hosted repository does before its first render.
 //!
 //! A member *holds* a package when its own allowlist lets the name through
 //! and it has an open membership of it (live) or one open at the day's
@@ -22,52 +32,20 @@
 //! editing a virtual never changes what its past days show.
 
 use crate::settings::{IndexMode, RepoSettings};
-use crate::types::{Matched, MemberFileView, RenderCtx, RepoType};
-use crate::{DEFAULT_VARIANT, IndexResponse, Repos, Served, etag, if_none_match_hits};
+use crate::types::{MemberFileView, RenderCtx, RepoType, RouteKind};
+use crate::{DEFAULT_VARIANT, IndexResponse, Repos, Served};
 use bytes::Bytes;
-use registry_blob::{ByteRange, ReadGrant};
+use registry_blob::ByteRange;
 use registry_lifecycle::snapshot;
-use registry_store::{Blob, Repository, SnapshotDay, Store, StoreError, ViewDoc};
-use registry_types::id::{RepoId, RowId};
+use registry_store::kinds;
+use registry_store::{Blob, NewJob, Outbox, Repository, SnapshotDay, Store, StoreError, ViewDoc};
+use registry_types::id::RowId;
 use registry_types::{Error, RegistryCode, RepoKind, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-
-/// View renders in progress, by repository and view key.
-pub(crate) type Flights =
-    Arc<std::sync::Mutex<std::collections::HashMap<(RepoId, String), Arc<tokio::sync::Mutex<()>>>>>;
-
-/// A reader's place in a view key's flight; the last one out removes it.
-struct Flight<'a> {
-    flights: &'a Flights,
-    key: (RepoId, String),
-    turn: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl<'a> Flight<'a> {
-    fn join(flights: &'a Flights, key: (RepoId, String)) -> Self {
-        let turn = flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(key.clone())
-            .or_default()
-            .clone();
-        Self { flights, key, turn }
-    }
-}
-
-impl Drop for Flight<'_> {
-    fn drop(&mut self) {
-        let mut f = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        // The map's handle and this one: nobody else waits on the key.
-        if Arc::strong_count(&self.turn) == 2 {
-            f.remove(&self.key);
-        }
-    }
-}
 
 /// How often a hit on a cached view doc refreshes its `last_used_at`
 /// (review F5): eviction idle times must be well above it.
@@ -112,26 +90,20 @@ enum Input {
     Root(Vec<String>),
 }
 
-impl Input {
-    /// A stable text of everything the render reads, for live view keys.
-    fn fingerprint(&self, ctx: &RenderCtx) -> String {
-        let v = match self {
-            Input::Package(p, files) => json!({
-                "package": p,
-                "files": files.iter().map(|f| json!([f.version, f.filename, f.digest.map(|d| d.to_string()), f.size, f.yanked, f.facts])).collect::<Vec<Value>>(),
-            }),
-            Input::Root(names) => json!({ "root": names }),
-        };
-        let text = json!([ctx.base_path, ctx.public_url, v]).to_string();
-        registry_blob::digest_of(text.as_bytes()).hex()
-    }
-}
-
 /// A short hash of the render context, for dated view keys: a document
 /// rendered for one `public_url` is not served for another.
 fn ctx_tag(ctx: &RenderCtx) -> String {
     let text = json!([ctx.base_path, ctx.public_url]).to_string();
     registry_blob::digest_of(text.as_bytes()).hex()[..16].to_owned()
+}
+
+/// Whether a live read may contact a proxy member's upstream: a read does
+/// (as a proxy's own read does, AD-38), a render job does not, so a job
+/// renders from what is recorded and never waits on an upstream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upstream {
+    Refresh,
+    Recorded,
 }
 
 impl<S: Store + Send + Sync> Repos<S> {
@@ -142,8 +114,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         snapshot::dated_day(&self.store, repo, date, self.clock.now()).await
     }
 
-    /// How many virtual or dated documents this process has rendered (a
-    /// repeat request served from `view_cache` renders none).
+    /// How many virtual or dated documents this process has rendered (all
+    /// in render jobs: a read renders none).
     pub fn view_renders(&self) -> u64 {
         self.view_renders.load(Ordering::Relaxed)
     }
@@ -154,7 +126,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         &self,
         repo: &Repository,
         view: &View,
-        m: &Matched,
+        m: &crate::types::Matched,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
         if *view == View::Live && repo.kind != RepoKind::Virtual {
@@ -173,11 +145,14 @@ impl<S: Store + Send + Sync> Repos<S> {
         out
     }
 
+    /// A view's document as last rendered. Never renders: a document not
+    /// rendered yet answers `request.not_found`, as a hosted repository's
+    /// does before its first render.
     async fn view_index(
         &self,
         repo: &Repository,
         view: &View,
-        m: &Matched,
+        m: &crate::types::Matched,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
         let t = self.repo_type(repo)?;
@@ -186,131 +161,216 @@ impl<S: Store + Send + Sync> Repos<S> {
             Some(raw) => Some(t.normalise_name(raw).map_err(|_| no_doc())?),
             None => None,
         };
+        let d = match view {
+            View::Live => {
+                if let Some(p) = &package {
+                    self.prepare_virtual_index(repo, &t, p).await?;
+                }
+                let doc = self
+                    .store
+                    .index_doc(repo.id, &doc_key, DEFAULT_VARIANT)
+                    .await?;
+                return match doc {
+                    Some(doc) => {
+                        self.serve_stored(doc.digest, doc.media_type, if_none_match)
+                            .await
+                    }
+                    None => {
+                        if package.is_none() {
+                            // A virtual whose documents were never rendered
+                            // (saved before views were pre-rendered, or its
+                            // render job lost): render them, not here.
+                            self.enqueue(vec![kinds::render_all_job(repo.id)]).await?;
+                        }
+                        Err(no_doc())
+                    }
+                };
+            }
+            View::Dated(d) => d,
+        };
+        let ctx = self.view_ctx(repo, view).await?;
+        let key = self.dated_key(repo, d, &ctx).await?;
+        if let Some(hit) = self
+            .store
+            .view_doc(repo.id, &key, &doc_key, DEFAULT_VARIANT)
+            .await?
+        {
+            self.touch(&hit).await;
+            return self
+                .serve_stored(hit.digest, hit.media_type, if_none_match)
+                .await;
+        }
+        // Not rendered yet (its day closed moments ago, or its render was
+        // lost): queue it, unless the package had no file that day.
+        if let Some(p) = &package
+            && self.dated_files(repo, p, d.last_seq).await?.is_empty()
+        {
+            return Err(no_doc());
+        }
+        self.enqueue(vec![kinds::dated_render_job(
+            repo.id,
+            &d.date,
+            package.as_deref(),
+        )])
+        .await?;
+        Err(no_doc())
+    }
+
+    /// Before a live virtual package's document is served: resolve the
+    /// package as a download would, reading a proxy member's upstream when
+    /// its observation is stale, as the proxy's own read does
+    /// ([`Self::prepare_proxy_index`]); an undecidable member answers its
+    /// error. A member read again queues the virtual's render through the
+    /// proxy's own render job; so that this first read finds the document,
+    /// it is rendered here as the proxy's is, which runs a native type only
+    /// (ADR-003 ruling 11 keeps scripted types off proxies, and a virtual
+    /// shares its members' type): a scripted type is never run on a read.
+    async fn prepare_virtual_index(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        package: &str,
+    ) -> Result<()> {
+        let mut refreshed = false;
+        let (_, winner) = self
+            .virtual_live_files(repo, package, Upstream::Refresh, &mut refreshed)
+            .await?;
+        if let Some(w) = winner.filter(|w| w.kind == RepoKind::Proxy) {
+            // As on the proxy's own path: asking for a package's index
+            // pre-scans its newest version (AD-38).
+            let repos = self.clone();
+            let p = package.to_owned();
+            tokio::spawn(async move {
+                if let Err(e) = repos.prescan(&w, &p).await {
+                    tracing::warn!(repo = %w.id, package = p, error = %e, "pre-scan failed");
+                }
+            });
+        }
+        if refreshed && t.script_digest().is_none() {
+            self.render_docs(repo, Some(package)).await?;
+        }
+        Ok(())
+    }
+
+    /// Queues `jobs` and wakes this process's workers.
+    pub(crate) async fn enqueue(&self, jobs: Vec<NewJob>) -> Result<()> {
+        let mut ob = Outbox::new();
+        for j in jobs {
+            ob.job(j);
+        }
+        self.store.write_outbox(ob, self.clock.now()).await?;
+        (self.notify_jobs)();
+        Ok(())
+    }
+
+    /// The render context of a view: documents embed their base path.
+    async fn view_ctx(&self, repo: &Repository, view: &View) -> Result<RenderCtx> {
         let org = self
             .store
             .org(repo.org_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let ctx = RenderCtx {
+        Ok(RenderCtx {
             base_path: match view {
                 View::Live => format!("/{}/{}", org.name, repo.name),
                 View::Dated(d) => format!("/{}/{}@{}", org.name, repo.name, d.date),
             },
             public_url: self.public_url.clone(),
-        };
-        // A dated view never changes once its day is closed (memberships
-        // only gain a close), so its key is known before any read: the day
-        // and the render context (documents embed it); a virtual's also
-        // names its members' configuration.
-        let fixed_key = match (view, repo.kind) {
-            (View::Live, _) => None,
-            (View::Dated(d), RepoKind::Virtual) => Some(format!(
-                "d:{}:{}:{}",
-                d.date,
-                ctx_tag(&ctx),
-                self.virtual_at(repo, d.last_seq).await?.tag
-            )),
-            (View::Dated(d), _) => Some(format!("d:{}:{}", d.date, ctx_tag(&ctx))),
-        };
-        if let Some(key) = &fixed_key
-            && let Some(hit) = self
-                .store
-                .view_doc(repo.id, key, &doc_key, DEFAULT_VARIANT)
-                .await?
-        {
-            self.touch(&hit).await;
-            return self.serve_view_doc(&hit, if_none_match).await;
-        }
-        let input = match (view, &package) {
-            (View::Live, Some(p)) => {
-                let (files, winner) = self.virtual_live_files(repo, p).await?;
-                if let Some(w) = winner.filter(|w| w.kind == RepoKind::Proxy) {
-                    // As on the proxy's own path: asking for a package's
-                    // index pre-scans its newest version (AD-38).
-                    let repos = self.clone();
-                    let p = p.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = repos.prescan(&w, &p).await {
-                            tracing::warn!(repo = %w.id, package = p, error = %e, "pre-scan failed");
-                        }
-                    });
-                }
-                Input::Package(p.clone(), files)
-            }
-            (View::Live, None) => Input::Root(self.virtual_live_names(repo).await?),
-            (View::Dated(d), Some(p)) => {
-                Input::Package(p.clone(), self.dated_files(repo, p, d.last_seq).await?)
-            }
-            (View::Dated(d), None) => Input::Root(self.dated_names(repo, d.last_seq).await?),
-        };
-        if let Input::Package(_, files) = &input
-            && files.is_empty()
-        {
-            return Err(no_doc());
-        }
-        let key = match fixed_key {
-            Some(k) => k,
-            None => {
-                // A replaced script renders live views afresh.
-                let key = match t.script_digest() {
-                    Some(d) => format!("v:{}:{d}", input.fingerprint(&ctx)),
-                    None => format!("v:{}", input.fingerprint(&ctx)),
-                };
-                if let Some(hit) = self
-                    .store
-                    .view_doc(repo.id, &key, &doc_key, DEFAULT_VARIANT)
-                    .await?
-                {
-                    self.touch(&hit).await;
-                    return self.serve_view_doc(&hit, if_none_match).await;
-                }
-                key
-            }
-        };
-        let doc = self
-            .render_view_once(repo, &t, &ctx, &key, &doc_key, input)
-            .await?;
-        self.serve_view_doc(&doc, if_none_match).await
+        })
     }
 
-    /// [`Self::render_view`], once per view key at a time: readers that
-    /// miss the cache together wait for the first one's render and read
-    /// what it stored, so a cold view runs its type once, not once per
-    /// reader. A reader whose turn comes after a failed render renders
-    /// itself.
-    async fn render_view_once(
+    /// A dated view's key. Its documents never change once the day is
+    /// closed (memberships only gain a close), so the key names the day
+    /// and the render context (documents embed it); a virtual's also names
+    /// its members' configuration then.
+    async fn dated_key(
         &self,
         repo: &Repository,
-        t: &Arc<dyn RepoType>,
+        d: &SnapshotDay,
         ctx: &RenderCtx,
-        key: &str,
-        doc_key: &str,
-        input: Input,
-    ) -> Result<ViewDoc> {
-        let flight = Flight::join(&self.view_flights, (repo.id, key.to_owned()));
-        let _turn = flight.turn.lock().await;
-        if let Some(hit) = self
-            .store
-            .view_doc(repo.id, key, doc_key, DEFAULT_VARIANT)
-            .await?
-        {
-            self.touch(&hit).await;
-            return Ok(hit);
-        }
-        self.render_view(repo, t, ctx, key, doc_key, input).await
+    ) -> Result<String> {
+        Ok(match repo.kind {
+            RepoKind::Virtual => format!(
+                "d:{}:{}:{}",
+                d.date,
+                ctx_tag(ctx),
+                self.virtual_at(repo, d.last_seq).await?.tag
+            ),
+            _ => format!("d:{}:{}", d.date, ctx_tag(ctx)),
+        })
     }
 
-    /// Renders a view's documents through the type, stores them under
-    /// `key`, and returns the one asked for.
+    /// The `index.render` handler's dated part (payload `date`): with no
+    /// repository, every repository's view of a day that just closed (one
+    /// job each); with `all`, one job per package the repository's view
+    /// lists that day and one for its root; otherwise that one document,
+    /// unless it is stored already. A repository that had observed nothing
+    /// that day has no view of it.
+    pub(crate) async fn render_dated(
+        &self,
+        repo: Option<&Repository>,
+        date: &str,
+        package: Option<&str>,
+        all: bool,
+    ) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        let Some(repo) = repo else {
+            for r in self.all_repositories(|_| true).await? {
+                ob.job(kinds::dated_render_all_job(r.id, date));
+            }
+            return Ok(ob);
+        };
+        let Ok(day) = self.dated_day(repo, date).await else {
+            return Ok(ob);
+        };
+        if all {
+            for p in self.dated_names(repo, day.last_seq).await? {
+                ob.job(kinds::dated_render_job(repo.id, date, Some(&p)));
+            }
+            ob.job(kinds::dated_render_job(repo.id, date, None));
+            return Ok(ob);
+        }
+        let t = self.repo_type(repo)?;
+        let view = View::Dated(day.clone());
+        let ctx = self.view_ctx(repo, &view).await?;
+        let key = self.dated_key(repo, &day, &ctx).await?;
+        let probe = match package {
+            Some(p) => t.package_doc_keys(p).into_iter().next(),
+            None => root_doc_key(t.as_ref()).map(|k| (k, DEFAULT_VARIANT.to_owned())),
+        };
+        if let Some((doc_key, variant)) = probe
+            && self
+                .store
+                .view_doc(repo.id, &key, &doc_key, &variant)
+                .await?
+                .is_some()
+        {
+            return Ok(ob);
+        }
+        let input = match package {
+            Some(p) => {
+                let files = self.dated_files(repo, p, day.last_seq).await?;
+                if files.is_empty() {
+                    return Ok(ob);
+                }
+                Input::Package(p.to_owned(), files)
+            }
+            None => Input::Root(self.dated_names(repo, day.last_seq).await?),
+        };
+        self.render_view(repo, &t, &ctx, &key, input).await?;
+        Ok(ob)
+    }
+
+    /// Renders a dated view's documents through the type and stores them
+    /// under `key` (a document already stored there is kept).
     async fn render_view(
         &self,
         repo: &Repository,
         t: &Arc<dyn RepoType>,
         ctx: &RenderCtx,
         key: &str,
-        doc_key: &str,
         input: Input,
-    ) -> Result<ViewDoc> {
+    ) -> Result<()> {
         let call_ctx = ctx.clone();
         let docs = self
             .with_type(t, move |t| match &input {
@@ -320,7 +380,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await
             .map_err(crate::types::TypeError::into_render_error)?;
         self.view_renders.fetch_add(1, Ordering::Relaxed);
-        let mut wanted = None;
         for doc in docs {
             let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
             let now = self.clock.now();
@@ -345,22 +404,13 @@ impl<S: Store + Send + Sync> Repos<S> {
                     },
                 )
                 .await?;
-            if row.doc_key == doc_key && row.variant == DEFAULT_VARIANT {
-                // What is stored wins over this render (a concurrent one
-                // may have stored the key first).
-                wanted = self
-                    .store
-                    .view_doc(repo.id, key, doc_key, DEFAULT_VARIANT)
-                    .await?;
-            }
         }
-        wanted.ok_or_else(no_doc)
+        Ok(())
     }
 
     /// Records a hit on a cached view doc, at most once per
-    /// [`VIEW_TOUCH_EVERY_MS`], so the scheduler's eviction of unused live
-    /// docs keeps the ones in use (review F5). A failed write is logged and
-    /// the doc served all the same.
+    /// [`VIEW_TOUCH_EVERY_MS`]. A failed write is logged and the doc
+    /// served all the same.
     async fn touch(&self, doc: &ViewDoc) {
         let now = self.clock.now();
         if now.saturating_sub(doc.last_used_at) < VIEW_TOUCH_EVERY_MS {
@@ -371,33 +421,45 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
-    /// Evicts live virtual view docs unused for `idle` (review F5): the
-    /// scheduler's tick step, at most `limit` rows per call. Returns how
-    /// many were removed; their blobs are left to blob garbage collection.
+    /// Evicts live virtual view docs (`v:` keys) unused for `idle`: the
+    /// scheduler's tick step, at most `limit` rows per call. Live virtual
+    /// documents are pre-rendered into `index_docs` now, so only rows
+    /// rendered on demand before that are left to go. Returns how many
+    /// were removed; their blobs are left to blob garbage collection.
     pub async fn evict_view_docs(&self, idle: std::time::Duration, limit: i64) -> Result<u64> {
         let idle = i64::try_from(idle.as_millis()).unwrap_or(i64::MAX);
         let before = self.clock.now().saturating_sub(idle);
         Ok(self.store.evict_view_docs(before, limit).await?)
     }
 
-    async fn serve_view_doc(
+    /// The packages whose documents `repo` stores now, read back from
+    /// their doc keys through the type's index routes: a package a render
+    /// no longer lists still has its documents until they are rendered
+    /// away.
+    pub(crate) async fn stored_packages(
         &self,
-        doc: &ViewDoc,
-        if_none_match: Option<&str>,
-    ) -> Result<IndexResponse> {
-        let tag = etag(&doc.digest);
-        if if_none_match.is_some_and(|h| if_none_match_hits(h, &tag)) {
-            return Ok(IndexResponse::NotModified { etag: tag });
+        repo: &Repository,
+        t: &dyn RepoType,
+    ) -> Result<BTreeSet<String>> {
+        let templates: Vec<&str> = t
+            .routes()
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RouteKind::IndexDoc { key } if key.contains("{package}") => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut out = BTreeSet::new();
+        for doc in self.store.list_index_docs(repo.id).await? {
+            for tpl in &templates {
+                if let Some(p) = crate::types::match_pattern(tpl, &doc.doc_key)
+                    .and_then(|mut params| params.remove("package"))
+                {
+                    out.insert(p);
+                }
+            }
         }
-        let body = self
-            .blobs
-            .open(&ReadGrant::index_doc(doc.digest), None)
-            .await?;
-        Ok(IndexResponse::Body {
-            etag: tag,
-            media_type: doc.media_type.clone(),
-            body,
-        })
+        Ok(out)
     }
 
     /// Downloads a file through a view: a dated path reads the membership
@@ -454,7 +516,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                     // member must not win a name an earlier one may hold.
                     // A quarantined file keeps its name held (F2), so the
                     // member's own gate answers it by name (INV-5).
-                    if self.live_holds(m, &package).await? {
+                    if self
+                        .live_holds(m, &package, Upstream::Refresh, &mut false)
+                        .await?
+                    {
                         return self
                             .download(&m.repo, &package, version, filename, range, head)
                             .await;
@@ -587,9 +652,16 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
-    /// Whether a member holds `package` now; a proxy reads its upstream
-    /// first when its observation of the package is stale (AD-38 TTL).
-    async fn live_holds(&self, m: &Member, package: &str) -> Result<bool> {
+    /// Whether a member holds `package` now; with [`Upstream::Refresh`] a
+    /// proxy reads its upstream first when its observation of the package
+    /// is stale (AD-38 TTL), and sets `refreshed` when it did.
+    async fn live_holds(
+        &self,
+        m: &Member,
+        package: &str,
+        upstream: Upstream,
+        refreshed: &mut bool,
+    ) -> Result<bool> {
         if !m.settings.allows(package) {
             return Ok(false);
         }
@@ -608,7 +680,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Ok(true);
         }
         if m.repo.kind == RepoKind::Proxy {
-            let (files, _) = self.observed(&m.repo, package).await?;
+            let files = match upstream {
+                Upstream::Refresh => {
+                    let (files, fresh) = self.observed(&m.repo, package).await?;
+                    *refreshed |= fresh;
+                    files
+                }
+                Upstream::Recorded => self.store.upstream_files(m.repo.id, package).await?,
+            };
             return Ok(!files.is_empty());
         }
         Ok(false)
@@ -616,10 +695,12 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// A live virtual package: the winning member's files as its own
     /// document would list them, and the winner.
-    async fn virtual_live_files(
+    pub(crate) async fn virtual_live_files(
         &self,
         repo: &Repository,
         package: &str,
+        upstream: Upstream,
+        refreshed: &mut bool,
     ) -> Result<(Vec<MemberFileView>, Option<Repository>)> {
         let v = RepoSettings::parse(repo.kind, &repo.config)?;
         if !v.allows(package) {
@@ -627,7 +708,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         for m in self.members(repo).await? {
             // As for downloads: an undecidable member ends the search.
-            if self.live_holds(&m, package).await? {
+            if self.live_holds(&m, package, upstream, refreshed).await? {
                 let files = if m.repo.kind == RepoKind::Proxy
                     && m.settings.index_mode == IndexMode::Upstream
                 {
@@ -677,7 +758,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(names.into_iter().collect())
     }
 
-    async fn virtual_live_names(&self, repo: &Repository) -> Result<Vec<String>> {
+    pub(crate) async fn virtual_live_names(&self, repo: &Repository) -> Result<Vec<String>> {
         Ok(self
             .virtual_packages(repo)
             .await?
@@ -688,7 +769,7 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// The files of a package at `seq`: a hosted or proxy repository's own
     /// memberships, or for a virtual the first member holding it then.
-    async fn dated_files(
+    pub(crate) async fn dated_files(
         &self,
         repo: &Repository,
         package: &str,
@@ -779,4 +860,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             .filter_map(|(n, listed)| listed.then_some(n))
             .collect())
     }
+}
+
+/// The key of a type's root document: its first index route without a
+/// parameter.
+fn root_doc_key(t: &dyn RepoType) -> Option<String> {
+    t.routes().iter().find_map(|r| match &r.kind {
+        RouteKind::IndexDoc { key } if !key.contains('{') => Some(key.clone()),
+        _ => None,
+    })
 }

@@ -593,6 +593,7 @@ async fn replacing_a_script_re_renders_and_is_traceable() {
             )
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.settle().await;
         let v: Value = reg.get("/default/vstars/simple/demo/").await.json();
         assert_eq!(v["renderer"], Value::Null, "{v}");
 
@@ -607,7 +608,8 @@ async fn replacing_a_script_re_renders_and_is_traceable() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.json()["previous_digest"], sha256(&a));
         assert_eq!(r.json()["script_digest"], sha256(&b_text));
-        assert_eq!(r.json()["rerender_repositories"], 1);
+        // `stars`, and `vstars`: a virtual's documents are pre-rendered too.
+        assert_eq!(r.json()["rerender_repositories"], 2);
         let ev = reg
             .events(before)
             .await
@@ -999,54 +1001,179 @@ async fn a_load_on_one_process_reaches_another() {
     }
 }
 
-/// Readers that ask for a virtual view nobody has rendered yet share one
-/// render (story 4.2 review decision 4): the type runs once, not once per
-/// reader, and no reader is turned away by a full extension pool.
+/// The day the dated-view tests close (any past day works).
+const DAY: &str = "2030-03-10";
+const HOUR: i64 = 3_600_000;
+
+fn midnight() -> i64 {
+    registry_types::time::parse_utc_date(DAY).unwrap()
+}
+
+fn versions(doc: &Value) -> Vec<String> {
+    doc["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["version"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A registry whose clock reads `DAY` 22:00 UTC, with the Starlark stub
+/// loaded, a hosted `stars` of its type holding `demo` 1.0, and a virtual
+/// `vstars` over it.
+async fn starlark_views(
+    b: common::Backend,
+) -> (
+    common::Reg,
+    std::sync::Arc<registry_types::time::OffsetClock>,
+) {
+    let clock = std::sync::Arc::new(registry_types::time::OffsetClock::at(
+        midnight() + 22 * HOUR,
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text(b, dir.path()).await;
+    let reg = common::start_text_clocked(b, dir, &text, type_registry(), clock.clone()).await;
+    reg.repo("stubs").await;
+    let r = load_type(&reg, "stubstar", &stub_text()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    create(&reg, "stars", "stubstar").await;
+    publish_star(&reg, "demo", "1.0").await;
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": "vstars", "kind": "virtual", "repo_type": "stubstar",
+                    "config": { "members": ["stars"] } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    reg.settle().await;
+    (reg, clock)
+}
+
+async fn publish_star(reg: &common::Reg, name: &str, version: &str) {
+    let r = reg
+        .upload(
+            "stars",
+            name,
+            version,
+            stub_archive(name, version, None, None),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+        .await;
+}
+
+/// Story 4.2 criterion 5 with review decision 4 (decided by the project
+/// owner: pre-render on change): a Starlark-typed repository's virtual
+/// and dated views are rendered by jobs, ahead of their reads, so reading
+/// them renders nothing and never runs the script, however many readers
+/// come at once (`ext_load` counts the script calls themselves).
 #[tokio::test(flavor = "multi_thread")]
-async fn readers_of_a_cold_virtual_view_share_one_render() {
+async fn reading_virtual_and_dated_views_renders_nothing() {
     for b in backends() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = config_text(b, dir.path()).await;
-        let reg = start_text(b, dir, &text).await;
-        reg.repo("stubs").await;
-        // A render slow enough that the readers overlap it.
-        let script = probe(
-            "slowview",
-            "pass",
-            "n = 0\n    for i in range(300000):\n        n += 1",
-        );
-        let r = load_type(&reg, "slowview", &script).await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        create(&reg, "slows", "slowview").await;
-        let r = reg
-            .upload(
-                "slows",
-                "demo",
-                "1.0",
-                stub_archive("demo", "1.0", None, None),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
-            .await;
-        let r = reg
-            .post(
-                "/api/v1/orgs/default/repos",
-                json!({ "name": "vslow", "kind": "virtual", "repo_type": "slowview",
-                        "config": { "members": ["slows"] } }),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        let before = reg.state().repos.view_renders();
-        let readers: Vec<_> = (0..12)
-            .map(|_| reg.get("/default/vslow/simple/demo/"))
+        let (reg, clock) = starlark_views(b).await;
+        clock.set(midnight() + 24 * HOUR + HOUR);
+        reg.wait_closed(DAY).await;
+        let renders = reg.state().repos.view_renders();
+        assert!(renders > 0, "the views were rendered by jobs");
+        let paths = [
+            "/default/vstars/simple/".to_owned(),
+            "/default/vstars/simple/demo/".to_owned(),
+            format!("/default/vstars@{DAY}/simple/"),
+            format!("/default/vstars@{DAY}/simple/demo/"),
+            format!("/default/stars@{DAY}/simple/"),
+            format!("/default/stars@{DAY}/simple/demo/"),
+        ];
+        let readers: Vec<_> = (0..4)
+            .flat_map(|_| paths.iter().map(|p| reg.get(p)))
             .collect();
-        let answers = futures_util::future::join_all(readers).await;
-        for a in &answers {
-            assert_eq!(a.status, StatusCode::OK, "{}", a.json());
-            assert_eq!(a.body, answers[0].body);
+        for (n, a) in futures_util::future::join_all(readers)
+            .await
+            .iter()
+            .enumerate()
+        {
+            let path = &paths[n % paths.len()];
+            assert_eq!(a.status, StatusCode::OK, "{path}: {}", a.json());
+            if path.ends_with("demo/") {
+                assert_eq!(versions(&a.json()), ["1.0"], "{path}");
+            }
         }
-        assert_eq!(reg.state().repos.view_renders() - before, 1, "one render");
+        assert_eq!(
+            reg.state().repos.view_renders(),
+            renders,
+            "reads rendered nothing"
+        );
+        // A package the day did not hold has no document, and its read
+        // queues nothing.
+        let r = reg
+            .get(&format!("/default/vstars@{DAY}/simple/ghost/"))
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        reg.settle().await;
+        assert_eq!(reg.state().repos.view_renders(), renders);
+        reg.stop().await;
+    }
+}
+
+/// Story 4.2 review decision 4: a change to a virtual view's content
+/// renders it again, by a job, and the next read serves the new document
+/// without rendering: a member's new version, the virtual's own save (an
+/// allowlist that leaves a package out removes its document) and a
+/// replaced script. A closed day's view keeps what it showed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_re_renders_the_view() {
+    for b in backends() {
+        let (reg, clock) = starlark_views(b).await;
+        publish_star(&reg, "other", "1.0").await;
+        clock.set(midnight() + 24 * HOUR + HOUR);
+        reg.wait_closed(DAY).await;
+        let dated = format!("/default/vstars@{DAY}/simple/demo/");
+        let day = reg.get(&dated).await;
+        assert_eq!(versions(&day.json()), ["1.0"]);
+
+        // A member's new version.
+        let renders = reg.state().repos.view_renders();
+        publish_star(&reg, "demo", "2.0").await;
+        reg.settle().await;
+        assert!(reg.state().repos.view_renders() > renders, "rendered again");
+        let renders = reg.state().repos.view_renders();
+        let live = reg.get("/default/vstars/simple/demo/").await;
+        assert_eq!(versions(&live.json()), ["1.0", "2.0"]);
+        assert_eq!(
+            reg.state().repos.view_renders(),
+            renders,
+            "the read did not"
+        );
+
+        // The virtual's save: an allowlist without `other`.
+        let v = reg.get("/api/v1/orgs/default/repos/vstars").await.json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/vstars",
+                json!({ "revision": v["revision"],
+                        "config": { "members": ["stars"], "allowlist": ["demo"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.settle().await;
+        let root = reg.get("/default/vstars/simple/").await.json();
+        assert_eq!(root["packages"], json!(["demo"]));
+        let r = reg.get("/default/vstars/simple/other/").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "its document is gone");
+
+        // A replaced script.
+        let r = load_type(&reg, "stubstar", &stub_b(&stub_text())).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.settle().await;
+        let renders = reg.state().repos.view_renders();
+        let live = reg.get("/default/vstars/simple/demo/").await.json();
+        assert_eq!(live["renderer"], "b", "{live}");
+        assert_eq!(reg.state().repos.view_renders(), renders);
+
+        // The day still shows what it held, as it was rendered.
+        let again = reg.get(&dated).await;
+        assert_eq!(again.body, day.body);
         reg.stop().await;
     }
 }

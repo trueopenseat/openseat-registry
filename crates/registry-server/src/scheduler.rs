@@ -260,8 +260,27 @@ async fn close_days(state: &AppState) -> bool {
     .await
     {
         Ok(days) => {
-            for d in days {
+            let mut ob = registry_store::Outbox::new();
+            for d in &days {
                 tracing::info!(date = %d.date, last_seq = d.last_seq, "snapshot day closed");
+                // The day's views are rendered once, now, by jobs: a dated
+                // read never renders (story 4.2 review decision 4). One
+                // lost here is queued by its first read.
+                ob.job(registry_store::kinds::snapshot_render_job(&d.date));
+            }
+            if !days.is_empty() {
+                match registry_store::LifecycleRepo::write_outbox(
+                    &state.store,
+                    ob,
+                    state.clock.now(),
+                )
+                .await
+                {
+                    Ok(_) => state.jobs.notify_enqueued(),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "queueing the closed days' view renders failed")
+                    }
+                }
             }
             false
         }
@@ -274,8 +293,10 @@ async fn close_days(state: &AppState) -> bool {
 }
 
 /// Live virtual view docs unused for `idle` are evicted, a bounded batch
-/// per tick (story 1.3 review F5); dated docs stay, and blobs are left to
-/// blob garbage collection.
+/// per tick (story 1.3 review F5): only rows rendered on demand before
+/// live virtual documents were pre-rendered into `index_docs` (story 4.2
+/// review decision 4) are left to go; dated docs stay, and blobs are left
+/// to blob garbage collection.
 async fn evict_view_cache(state: &AppState, idle: Duration) {
     match state.repos.evict_view_docs(idle, 500).await {
         Ok(0) => {}

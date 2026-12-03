@@ -500,6 +500,56 @@ impl Reg {
             .unwrap_or_default()
     }
 
+    /// Waits until no `index.render` job is queued, running or waiting to
+    /// retry: index documents, virtual and dated views included, are
+    /// rendered ahead of their reads (story 4.2 review decision 4), so a
+    /// test reads a view once its renders are done.
+    pub async fn settle(&self) {
+        // One pass over every render job, in id order: a job's run that
+        // queues others gives them later ids, so a pass that finds none
+        // waiting saw them all; two quiet passes in a row, for good measure.
+        let mut quiet = 0;
+        for _ in 0..1200 {
+            if self.renders_waiting().await {
+                quiet = 0;
+            } else {
+                quiet += 1;
+                if quiet == 2 {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "render jobs did not settle: {:?}",
+            self.jobs("index.render").await
+        );
+    }
+
+    /// Whether any `index.render` job is queued, running or waiting to
+    /// retry.
+    async fn renders_waiting(&self) -> bool {
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut path = "/api/v1/jobs?kind=index.render&limit=500".to_owned();
+            if let Some(c) = &cursor {
+                path.push_str(&format!("&cursor={c}"));
+            }
+            let page = self.admin_get(&path).await.json();
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            if items
+                .iter()
+                .any(|j| matches!(j["state"].as_str(), Some("queued" | "leased" | "failed")))
+            {
+                return true;
+            }
+            match page["next_cursor"].as_str() {
+                Some(c) => cursor = Some(c.to_owned()),
+                None => return false,
+            }
+        }
+    }
+
     /// The current decisions of a repository's package.
     pub async fn files(&self, repo: &str, package: &str) -> Vec<Value> {
         self.admin_get(&format!(
@@ -596,7 +646,34 @@ impl Reg {
         .await
     }
 
-    /// Waits until `/api/v1/snapshots` lists `date`.
+    /// Waits until the closed day's views are rendered: its render job,
+    /// queued once the day closed, and every render it led to are done
+    /// (story 4.2 review decision 4). In-process registries only.
+    pub async fn wait_day_rendered(&self, date: &str) {
+        use registry_store::JobRepo;
+        if self.running.is_none() {
+            return;
+        }
+        let state = self.state();
+        let key = format!("render:@{date}");
+        for _ in 0..400 {
+            if state
+                .store
+                .job_by_key("index.render", &key)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                self.settle().await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{date}'s views were never queued for rendering");
+    }
+
+    /// Waits until `/api/v1/snapshots` lists `date`, then until its views
+    /// are rendered.
     pub async fn wait_closed(&self, date: &str) -> Value {
         for _ in 0..400 {
             let r = self.get("/api/v1/snapshots").await.json();
@@ -604,6 +681,7 @@ impl Reg {
                 .as_array()
                 .and_then(|i| i.iter().find(|d| d["date"] == date))
             {
+                self.wait_day_rendered(date).await;
                 return d.clone();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

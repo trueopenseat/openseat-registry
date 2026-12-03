@@ -1,6 +1,7 @@
 //! Story 4.2 crit 5 (R4, R8; the cached-index counter-metric): with a
 //! Starlark-typed repository, serving cached index documents never runs a
-//! script, cached-index p95 stays at most 100 ms while uploads to that
+//! script, its virtual and dated views included (review decision 4,
+//! decided by the project owner: they are pre-rendered on change), cached-index p95 stays at most 100 ms while uploads to that
 //! repository validate and render, and `registry.ext.call.duration
 //! {function}` and `registry.ext.limit_exceeded{function, limit}` are
 //! exported. Reports to `<CARGO_TARGET_TMPDIR>/conformance/
@@ -11,7 +12,7 @@
 
 mod common;
 
-use common::{Backend, config_text, start_text};
+use common::{Backend, config_text, start_text_clocked};
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
@@ -22,6 +23,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// The day whose views are read (any past day works).
+const DAY: &str = "2030-03-10";
+const HOUR: i64 = 3_600_000;
 
 /// Packages published before the run, whose docs are served.
 const PACKAGES: usize = 20;
@@ -69,7 +74,7 @@ async fn idle_jobs(reg: &common::Reg) {
             .await
             .into_iter()
             .chain(reg.jobs("scan").await)
-            .any(|j| j["state"] == "pending" || j["state"] == "leased");
+            .any(|j| matches!(j["state"].as_str(), Some("queued" | "leased" | "failed")));
         if !busy {
             return;
         }
@@ -97,7 +102,18 @@ async fn cached_index_serving_runs_no_script_and_holds_its_p95_during_uploads() 
         star.display(),
         spinner.display()
     );
-    let reg = Arc::new(start_text(Backend::Sqlite, dir, &text).await);
+    let midnight = registry_types::time::parse_utc_date(DAY).unwrap();
+    let clock = Arc::new(registry_types::time::OffsetClock::at(midnight + 22 * HOUR));
+    let reg = Arc::new(
+        start_text_clocked(
+            Backend::Sqlite,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await,
+    );
     reg.repo("stubs").await;
     for (name, t) in [("stars", "stubstar"), ("spins", "spinner")] {
         let r = reg
@@ -133,6 +149,18 @@ async fn cached_index_serving_runs_no_script_and_holds_its_p95_during_uploads() 
         .upload("spins", "x", "1.0", stub_archive("x", "1.0", None, None))
         .await;
     assert_eq!(r.json()["detail"]["type_code"], "ext.limit_exceeded");
+    // A virtual over the Starlark repository, and a closed day: their
+    // views are rendered by jobs now, not by the reads below.
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": "vstars", "kind": "virtual", "repo_type": "stubstar",
+                    "config": { "members": ["stars"] } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    clock.set(midnight + 25 * HOUR);
+    reg.wait_closed(DAY).await;
     idle_jobs(&reg).await;
 
     // Serving only: not one Starlark call, however many docs are served.
@@ -159,6 +187,49 @@ async fn cached_index_serving_runs_no_script_and_holds_its_p95_during_uploads() 
         registry_ext::calls(),
         calls,
         "{served} cached index reads ran no Starlark call"
+    );
+
+    // Virtual and dated views: not one Starlark call either.
+    let mut views = 0;
+    for round in 0..4 {
+        for i in 0..PACKAGES {
+            let pkg = format!("pkg{i}");
+            for path in [
+                format!("/default/vstars/simple/{pkg}/"),
+                format!("/default/vstars@{DAY}/simple/{pkg}/"),
+                format!("/default/stars@{DAY}/simple/{pkg}/"),
+            ] {
+                let r = reg.get(&path).await;
+                assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.json());
+                assert_eq!(r.json()["files"][0]["version"], "1.0", "{path}");
+                if round == 0 {
+                    let etag = r.header("etag").unwrap().to_owned();
+                    let r = reg.get_with(&path, &[("if-none-match", &etag)]).await;
+                    assert_eq!(r.status, StatusCode::NOT_MODIFIED, "{path}");
+                    views += 1;
+                }
+                views += 1;
+            }
+        }
+        for path in [
+            "/default/vstars/simple/".to_owned(),
+            format!("/default/vstars@{DAY}/simple/"),
+            format!("/default/stars@{DAY}/simple/"),
+        ] {
+            let r = reg.get(&path).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+            assert_eq!(
+                r.json()["packages"].as_array().map(Vec::len),
+                Some(PACKAGES),
+                "{path}"
+            );
+            views += 1;
+        }
+    }
+    assert_eq!(
+        registry_ext::calls(),
+        calls,
+        "{views} virtual and dated view reads ran no Starlark call"
     );
 
     // Uploads to the Starlark repository while readers hammer its cached
@@ -276,6 +347,8 @@ async fn cached_index_serving_runs_no_script_and_holds_its_p95_during_uploads() 
         "cached_docs": PACKAGES,
         "serve_only_reads": served,
         "serve_only_starlark_calls": 0,
+        "view_reads": views,
+        "view_starlark_calls": 0,
         "uploads": ids.len(),
         "reads_during_uploads": reads,
         "p95_ms": p95_ms,

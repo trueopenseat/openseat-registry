@@ -122,6 +122,47 @@ pub fn render_all_job(repo: RepoId) -> NewJob {
     }
 }
 
+/// Renders a closed day's view of `repo`: one package's documents, or the
+/// root's (`package = None`). The view never changes, so its documents are
+/// rendered once (story 4.2 review decision 4); a render finding them
+/// stored does nothing.
+pub fn dated_render_job(repo: RepoId, date: &str, package: Option<&str>) -> NewJob {
+    let target = package.unwrap_or("/");
+    NewJob {
+        idempotency_key: format!("render:{repo}@{date}:{target}"),
+        payload: serde_json::json!({ "repo_id": repo.to_string(), "date": date, "package": package }),
+        ..render_job(repo, package)
+    }
+}
+
+/// Plans the renders of `repo`'s view of a closed day: one
+/// [`dated_render_job`] per package it lists then, and its root.
+pub fn dated_render_all_job(repo: RepoId, date: &str) -> NewJob {
+    NewJob {
+        idempotency_key: format!("render:{repo}@{date}:*"),
+        payload: serde_json::json!({ "repo_id": repo.to_string(), "date": date, "package": null, "all": true }),
+        ..render_job(repo, None)
+    }
+}
+
+/// Plans the renders of every repository's view of a day just closed:
+/// one [`dated_render_all_job`] each.
+pub fn snapshot_render_job(date: &str) -> NewJob {
+    NewJob {
+        kind: kind::INDEX_RENDER.to_owned(),
+        idempotency_key: format!("render:@{date}"),
+        priority: priority::RENDER,
+        max_attempts: spec(kind::INDEX_RENDER).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "date": date, "package": null }),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 60_000,
+        pool: None,
+    }
+}
+
 /// One part of an idempotency key: `%` and `:` percent-encoded, so a `:`
 /// inside a part can never make two keys of different parts equal.
 pub fn key_part(text: &str) -> String {

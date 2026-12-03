@@ -186,9 +186,6 @@ pub struct Repos<S> {
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
-    /// View renders in progress, one per view key: readers of a view that
-    /// is not cached yet share one render (single-flight).
-    view_flights: views::Flights,
 }
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
@@ -228,7 +225,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            view_flights: views::Flights::default(),
         }
     }
 
@@ -574,9 +570,17 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
-    /// Every hosted and proxy repository of `repo_type`, across
-    /// organisations (virtual ones render on demand).
+    /// Every repository of `repo_type`, across organisations, virtual ones
+    /// included (their documents are pre-rendered too).
     pub async fn repositories_of_type(&self, repo_type: &str) -> Result<Vec<Repository>> {
+        self.all_repositories(|r| r.repo_type == repo_type).await
+    }
+
+    /// Every repository `keep` selects, across organisations.
+    pub(crate) async fn all_repositories(
+        &self,
+        keep: impl Fn(&Repository) -> bool,
+    ) -> Result<Vec<Repository>> {
         let mut out = Vec::new();
         let mut after_org: Option<String> = None;
         loop {
@@ -594,10 +598,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     let Some(l) = page.last().map(|r| r.name.clone()) else {
                         break;
                     };
-                    out.extend(
-                        page.into_iter()
-                            .filter(|r| r.repo_type == repo_type && r.kind != RepoKind::Virtual),
-                    );
+                    out.extend(page.into_iter().filter(|r| keep(r)));
                     after = Some(l);
                 }
             }
@@ -652,17 +653,26 @@ impl<S: Store + Send + Sync> Repos<S> {
             .index_doc(repo.id, doc_key, DEFAULT_VARIANT)
             .await?
             .ok_or_else(|| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
-        let tag = etag(&doc.digest);
+        self.serve_stored(doc.digest, doc.media_type, if_none_match)
+            .await
+    }
+
+    /// A stored document's answer: `304` when `If-None-Match` names its
+    /// strong ETag (its digest), else its bytes.
+    pub(crate) async fn serve_stored(
+        &self,
+        digest: Digest,
+        media_type: String,
+        if_none_match: Option<&str>,
+    ) -> Result<IndexResponse> {
+        let tag = etag(&digest);
         if if_none_match.is_some_and(|h| if_none_match_hits(h, &tag)) {
             return Ok(IndexResponse::NotModified { etag: tag });
         }
-        let body = self
-            .blobs
-            .open(&ReadGrant::index_doc(doc.digest), None)
-            .await?;
+        let body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
         Ok(IndexResponse::Body {
             etag: tag,
-            media_type: doc.media_type,
+            media_type,
             body,
         })
     }
@@ -726,28 +736,46 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// The `index.render` handler: re-renders one package's docs, or the
     /// root, from current open membership (and, for a proxy in `upstream`
-    /// index mode, its upstream observations; with `all`, every package
-    /// and the root).
+    /// index mode, its upstream observations; for a virtual, its members';
+    /// with `all`, every package and the root). A member's render queues
+    /// the same render of every virtual listing it, so a virtual's
+    /// documents follow its members' (story 4.2 review decision 4). With
+    /// `date`, a closed day's view ([`Self::render_dated`]).
     pub async fn render(&self, job: &Job) -> Result<Outbox> {
-        let repo_id: RepoId = job
+        let repo_id: Option<RepoId> = job
             .payload
             .get("repo_id")
             .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| {
-                Error::new(RegistryCode::RequestInvalid, "render job without repo_id")
-            })?;
+            .and_then(|s| s.parse().ok());
         let package = job.payload.get("package").and_then(|v| v.as_str());
-        let repo = self
-            .store
-            .repository(repo_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        if job.payload.get("all").and_then(serde_json::Value::as_bool) == Some(true) {
+        let all = job.payload.get("all").and_then(serde_json::Value::as_bool) == Some(true);
+        let date = job.payload.get("date").and_then(|v| v.as_str());
+        let repo = match repo_id {
+            Some(id) => Some(
+                self.store
+                    .repository(id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?,
+            ),
+            None => None,
+        };
+        if let Some(date) = date {
+            return self.render_dated(repo.as_ref(), date, package, all).await;
+        }
+        let repo = repo.ok_or_else(|| {
+            Error::new(RegistryCode::RequestInvalid, "render job without repo_id")
+        })?;
+        if all {
             return self.render_all(&repo).await;
         }
         self.render_docs(&repo, package).await?;
-        Ok(Outbox::new())
+        let mut ob = Outbox::new();
+        if repo.kind != RepoKind::Virtual {
+            for v in self.store.virtuals_with_member(repo.id).await? {
+                ob.job(registry_store::kinds::render_job(v, package));
+            }
+        }
+        Ok(ob)
     }
 
     /// After a type's script changed (E04 R4): one `index.render` job per
@@ -757,7 +785,12 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// artifacts are not validated again.
     pub async fn render_all(&self, repo: &Repository) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        for pkg in self.package_names(repo).await? {
+        let t = self.repo_type(repo)?;
+        // A package with documents that is no longer listed renders away.
+        let mut names: std::collections::BTreeSet<String> =
+            self.package_names(repo).await?.into_iter().collect();
+        names.extend(self.stored_packages(repo, t.as_ref()).await?);
+        for pkg in names {
             ob.job(registry_store::kinds::render_job(repo.id, Some(&pkg)));
         }
         ob.job(registry_store::kinds::render_job(repo.id, None));
@@ -765,8 +798,12 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// The names a repository's root lists: its open packages and, for a
-    /// proxy in `upstream` index mode, the packages observed upstream.
+    /// proxy in `upstream` index mode, the packages observed upstream; a
+    /// virtual's, those its members resolve.
     async fn package_names(&self, repo: &Repository) -> Result<Vec<String>> {
+        if repo.kind == RepoKind::Virtual {
+            return self.virtual_live_names(repo).await;
+        }
         let mode = if repo.kind == RepoKind::Proxy {
             settings::RepoSettings::parse(repo.kind, &repo.config)
                 .map(|s| s.index_mode)
@@ -829,9 +866,16 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let docs = match package {
             Some(pkg) => {
-                let files = match mode {
-                    settings::IndexMode::ScannedOnly => self.member_views(repo, pkg).await?,
-                    settings::IndexMode::Upstream => self.upstream_views(repo, pkg).await?,
+                let files = match (repo.kind, mode) {
+                    (RepoKind::Virtual, _) => {
+                        // From what members record: a job never waits on
+                        // an upstream.
+                        self.virtual_live_files(repo, pkg, views::Upstream::Recorded, &mut false)
+                            .await?
+                            .0
+                    }
+                    (_, settings::IndexMode::ScannedOnly) => self.member_views(repo, pkg).await?,
+                    (_, settings::IndexMode::Upstream) => self.upstream_views(repo, pkg).await?,
                 };
                 if files.is_empty() {
                     // Every variant stored under the package's keys goes
@@ -856,6 +900,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         .map_err(types::TypeError::into_render_error)?;
+        if repo.kind == RepoKind::Virtual {
+            self.view_renders
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let script_digest = t.script_digest().map(str::to_owned);
         for doc in docs {
             let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;

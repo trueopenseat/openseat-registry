@@ -175,7 +175,7 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
     Err(path_matched)
 }
 
-fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, String>> {
+pub(crate) fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, String>> {
     let p: Vec<&str> = pattern.split('/').collect();
     let s: Vec<&str> = path.split('/').collect();
     if p.len() != s.len() {

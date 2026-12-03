@@ -686,8 +686,13 @@ async fn create_repo(
         .repo(o.id, r.id),
     );
     let inserted = match &members {
-        // A virtual renders its documents on demand from its members.
-        Some(ids) => state.store.insert_virtual(&r, ids, ob, now).await,
+        Some(ids) => {
+            // A virtual's documents are rendered ahead of their reads
+            // (story 4.2 review decision 4): every package its members
+            // resolve, and its root, also rendered below.
+            ob.job(registry_store::kinds::render_all_job(r.id));
+            state.store.insert_virtual(&r, ids, ob, now).await
+        }
         None => {
             // The root index answers from the start: rendered with no
             // packages, below, before the creation is acknowledged. The
@@ -703,9 +708,7 @@ async fn create_repo(
             // workers can be arbitrarily late (no leader yet, a busy or
             // stalled queue, a failed attempt's backoff), and until they
             // ran the new repository's root answered 404.
-            if members.is_none()
-                && let Err(e) = state.repos.render_root(&r).await
-            {
+            if let Err(e) = state.repos.render_root(&r).await {
                 tracing::warn!(
                     repo = %r.id,
                     code = %e.code,
@@ -799,6 +802,16 @@ async fn update_repo(
     }
     let view = |x: &Repository| json!({ "visibility": x.visibility.as_str(), "state": x.state.as_str(), "config": x.config });
     let mut ob = Outbox::new();
+    // A virtual resolves through its own settings and its members': a save
+    // of either renders the virtual's documents again.
+    let mut rerender = match r.kind {
+        RepoKind::Virtual => vec![r.id],
+        _ => Vec::new(),
+    };
+    rerender.extend(state.store.virtuals_with_member(r.id).await?);
+    for v in rerender {
+        ob.job(registry_store::kinds::render_all_job(v));
+    }
     ob.event(
         NewEvent::new(
             ev::REPOSITORY_UPDATED,
@@ -827,6 +840,7 @@ async fn update_repo(
         StoreError::Conflict => revision_conflict(r.revision),
         e => e.into(),
     })?;
+    state.jobs.notify_enqueued();
     let upstream = |x: &Repository| {
         RepoSettings::parse(x.kind, &x.config)
             .ok()
