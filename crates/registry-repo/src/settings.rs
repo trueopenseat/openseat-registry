@@ -61,6 +61,15 @@ struct Scanning {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TrustedPublishing {
+    #[serde(default)]
+    enforce: Option<bool>,
+    #[serde(default)]
+    admins_exempt: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Raw {
     #[serde(default)]
     upstream: Option<Upstream>,
@@ -76,6 +85,8 @@ struct Raw {
     members: Option<Vec<String>>,
     #[serde(default)]
     scanning: Option<Scanning>,
+    #[serde(default)]
+    trusted_publishing: Option<TrustedPublishing>,
 }
 
 /// A repository's settings, checked.
@@ -97,6 +108,12 @@ pub struct RepoSettings {
     /// E03 (AD-60, INV-10): the `content` adapters a private repository
     /// lets receive its files.
     pub content_opt_in: Vec<String>,
+    /// E02 (AD-57, owner ruling OQ-36): stage and publish only with
+    /// trusted-publishing tokens.
+    pub enforce_trusted_publishing: bool,
+    /// With enforcement on, a caller holding `admin` on the repository may
+    /// still stage and publish with any token (OQ-36; default off).
+    pub trusted_publishing_admins_exempt: bool,
 }
 
 fn invalid(field: &str, problem: &str) -> Error {
@@ -238,6 +255,16 @@ impl RepoSettings {
                 .scanning
                 .and_then(|s| s.content_opt_in)
                 .unwrap_or_default(),
+            enforce_trusted_publishing: raw
+                .trusted_publishing
+                .as_ref()
+                .and_then(|t| t.enforce)
+                .unwrap_or(false),
+            trusted_publishing_admins_exempt: raw
+                .trusted_publishing
+                .as_ref()
+                .and_then(|t| t.admins_exempt)
+                .unwrap_or(false),
         })
     }
 
@@ -426,6 +453,30 @@ mod tests {
         assert_eq!(e.detail.unwrap()["field"], "config.members");
         let e = RepoSettings::parse(RepoKind::Hosted, &json!({ "allowlist": [""] })).unwrap_err();
         assert_eq!(e.detail.unwrap()["field"], "config.allowlist");
+    }
+
+    #[test]
+    fn trusted_publishing_is_off_unless_enforced() {
+        let off = RepoSettings::parse(RepoKind::Hosted, &json!({})).unwrap();
+        assert!(!off.enforce_trusted_publishing && !off.trusted_publishing_admins_exempt);
+        let on = RepoSettings::parse(
+            RepoKind::Hosted,
+            &json!({ "trusted_publishing": { "enforce": true } }),
+        )
+        .unwrap();
+        assert!(on.enforce_trusted_publishing && !on.trusted_publishing_admins_exempt);
+        let exempt = RepoSettings::parse(
+            RepoKind::Hosted,
+            &json!({ "trusted_publishing": { "enforce": true, "admins_exempt": true } }),
+        )
+        .unwrap();
+        assert!(exempt.trusted_publishing_admins_exempt);
+        let (code, f) = field(
+            RepoKind::Hosted,
+            json!({ "trusted_publishing": { "enforced": true } }),
+        );
+        assert_eq!(code, RegistryCode::RequestInvalid);
+        assert!(f.starts_with("config.trusted_publishing"), "{f}");
     }
 
     fn field(kind: RepoKind, config: Value) -> (RegistryCode, String) {

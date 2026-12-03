@@ -33,9 +33,9 @@ pub async fn migrations_are_recorded<S: Store>(s: &S) {
     assert!(!applied.is_empty());
     let numbers: Vec<i64> = applied.iter().map(|m| m.number).collect();
     // Applied in order from 1 up to the newest the binary embeds. A
-    // number may be missing while the story that owns it is on another
-    // branch (0009, story 2.3, while 0010 is story 3.2's): numbers are
-    // reserved per story and renumbered at merge, never reused.
+    // number may be missing (0009 was reserved for story 2.3, which merged
+    // after 0010 and took 0011): numbers are renumbered at merge, never
+    // reused.
     assert_eq!(numbers.first(), Some(&1));
     assert_eq!(numbers.last(), Some(&s.schema_version()));
     assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");

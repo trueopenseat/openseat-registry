@@ -527,9 +527,8 @@ pub struct ExtRepoTypeCfg {
     pub script: PathBuf,
 }
 
-/// `[auth]`: tokens (story 2.1) and console sign-in (story 2.2);
-/// `federation` and `metrics` are read by later stories and only
-/// reserved here.
+/// `[auth]`: tokens (story 2.1), console sign-in (story 2.2) and
+/// federation (story 2.3); `metrics` is reserved.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthCfg {
@@ -537,8 +536,8 @@ pub struct AuthCfg {
     /// Console sign-in (AD-51); absent = off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcCfg>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub federation: Option<toml::Table>,
+    /// Trusted publishing and the token exchange (AD-54, AD-55).
+    pub federation: FederationCfg,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<toml::Table>,
 }
@@ -554,6 +553,59 @@ pub struct SigninCfg {
     /// Linking by verified email does not depend on it.
     pub link_by_username: bool,
 }
+
+/// `[auth.federation]` (config-schema.json E02; AD-54, AD-55).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FederationCfg {
+    /// Cap and default lifetime of a `ci` rule's tokens (PRD: 15 min).
+    pub ci_max_ttl: Dur,
+    /// Cap for `hub` rules until E11 profiles them.
+    pub hub_max_ttl: Dur,
+    /// Issuer discovery and JWKS fetches.
+    pub fetch_timeout: Dur,
+    /// An unknown `kid` refetches an issuer's JWKS at most this often.
+    pub jwks_min_refresh: Dur,
+    /// Subject token algorithms accepted.
+    pub algorithms: Vec<String>,
+    /// `/oauth/token` requests per minute per source IP.
+    pub exchange_rate: u32,
+    /// The issuers federation rules may name, each with the claims a rule
+    /// must pin (review F2, F6). Default: GitHub Actions only; a list
+    /// given here replaces it.
+    pub issuers: Vec<TrustedIssuerCfg>,
+}
+
+/// One `[[auth.federation.issuers]]` entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerCfg {
+    pub issuer: String,
+    pub subject_claims: Vec<String>,
+}
+
+impl Default for FederationCfg {
+    fn default() -> Self {
+        Self {
+            ci_max_ttl: Dur::secs(15 * 60),
+            hub_max_ttl: Dur::secs(3600),
+            fetch_timeout: Dur::secs(5),
+            jwks_min_refresh: Dur::secs(60),
+            algorithms: vec!["RS256".to_owned(), "ES256".to_owned()],
+            exchange_rate: 60,
+            issuers: vec![TrustedIssuerCfg {
+                issuer: registry_auth::federation::GITHUB_ISSUER.to_owned(),
+                subject_claims: registry_auth::federation::GITHUB_SUBJECT_CLAIMS
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect(),
+            }],
+        }
+    }
+}
+
+/// The subject token algorithms `auth.federation.algorithms` may name.
+pub const FEDERATION_ALGORITHMS: &[&str] = &["RS256", "RS384", "RS512", "ES256", "ES384", "PS256"];
 
 /// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry
 /// unless one is asked for; an installation maximum applies when set).
@@ -897,6 +949,64 @@ impl Config {
                 "auth.tokens.personal_max_ttl",
                 "at least 1m (or absent for no maximum)",
             ));
+        }
+        let f = &self.auth.federation;
+        if f.ci_max_ttl.0 < Duration::from_secs(60) || f.ci_max_ttl.0 > Duration::from_secs(15 * 60)
+        {
+            // The PRD bounds trusted-publishing tokens at 15 minutes.
+            return Err(invalid("auth.federation.ci_max_ttl", "from 1m to 15m"));
+        }
+        if f.hub_max_ttl.0 < Duration::from_secs(60) {
+            return Err(invalid("auth.federation.hub_max_ttl", "at least 1m"));
+        }
+        if f.fetch_timeout.0.is_zero() || f.fetch_timeout.0 > Duration::from_secs(60) {
+            return Err(invalid(
+                "auth.federation.fetch_timeout",
+                "longer than 0, at most 60s",
+            ));
+        }
+        if f.algorithms.is_empty() {
+            return Err(invalid(
+                "auth.federation.algorithms",
+                "at least one algorithm",
+            ));
+        }
+        if let Some(a) = f
+            .algorithms
+            .iter()
+            .find(|a| !FEDERATION_ALGORITHMS.contains(&a.as_str()))
+        {
+            return Err(invalid(
+                "auth.federation.algorithms",
+                format!("`{a}` is not one of {}", FEDERATION_ALGORITHMS.join(", ")),
+            ));
+        }
+        if f.exchange_rate == 0 {
+            return Err(invalid("auth.federation.exchange_rate", "at least 1"));
+        }
+        for (i, t) in f.issuers.iter().enumerate() {
+            let key = format!("auth.federation.issuers[{i}]");
+            if !openseat_oidc::acceptable_url(&t.issuer) || t.issuer.len() > 512 {
+                return Err(invalid(
+                    &format!("{key}.issuer"),
+                    "an https:// URL (http:// only on a loopback host)",
+                ));
+            }
+            if f.issuers[..i].iter().any(|o| o.issuer == t.issuer) {
+                return Err(invalid(&format!("{key}.issuer"), "listed twice"));
+            }
+            let claim_ok = |c: &String| {
+                !c.is_empty()
+                    && c.len() <= 64
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+            };
+            if t.subject_claims.is_empty() || !t.subject_claims.iter().all(claim_ok) {
+                return Err(invalid(
+                    &format!("{key}.subject_claims"),
+                    "one or more claim names",
+                ));
+            }
         }
         if let Some(o) = &self.auth.oidc {
             if !openseat_oidc::acceptable_url(&o.issuer) {
@@ -1304,6 +1414,101 @@ mod tests {
         }
         let ok = parse("[auth.tokens]\npersonal_max_ttl = \"1m\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
+    }
+
+    /// Gap G3 (story 2.3): `[auth.federation]` keeps CI tokens within 15
+    /// minutes and subject tokens off `none` and HMAC algorithms.
+    #[test]
+    fn federation_settings_are_bounded() {
+        let d = parse("").unwrap().auth.federation;
+        assert_eq!(d, FederationCfg::default());
+        assert_eq!(
+            (
+                d.ci_max_ttl.0,
+                d.hub_max_ttl.0,
+                d.fetch_timeout.0,
+                d.jwks_min_refresh.0
+            ),
+            (
+                Duration::from_secs(900),
+                Duration::from_secs(3600),
+                Duration::from_secs(5),
+                Duration::from_secs(60)
+            )
+        );
+        assert_eq!(
+            (d.algorithms.as_slice(), d.exchange_rate),
+            (&["RS256".to_owned(), "ES256".to_owned()][..], 60)
+        );
+        assert!(
+            parse("[auth.federation]\n")
+                .unwrap()
+                .check(&["stub"])
+                .is_ok()
+        );
+        for (line, key) in [
+            ("ci_max_ttl = \"16m\"", "auth.federation.ci_max_ttl"),
+            ("ci_max_ttl = \"59s\"", "auth.federation.ci_max_ttl"),
+            ("hub_max_ttl = \"30s\"", "auth.federation.hub_max_ttl"),
+            ("fetch_timeout = \"0s\"", "auth.federation.fetch_timeout"),
+            ("fetch_timeout = \"61s\"", "auth.federation.fetch_timeout"),
+            ("algorithms = []", "auth.federation.algorithms"),
+            ("algorithms = [\"HS256\"]", "auth.federation.algorithms"),
+            ("algorithms = [\"none\"]", "auth.federation.algorithms"),
+            (
+                "algorithms = [\"ES256\", \"HS512\"]",
+                "auth.federation.algorithms",
+            ),
+            ("exchange_rate = 0", "auth.federation.exchange_rate"),
+        ] {
+            assert_eq!(
+                refused_key(&format!("[auth.federation]\n{line}\n")),
+                key,
+                "{line}"
+            );
+        }
+        // Review F6: GitHub Actions is trusted by default; a list replaces it.
+        assert_eq!(d.issuers.len(), 1);
+        assert_eq!(
+            d.issuers[0].issuer,
+            "https://token.actions.githubusercontent.com"
+        );
+        assert!(
+            d.issuers[0]
+                .subject_claims
+                .contains(&"repository".to_owned())
+        );
+        for (entry, key) in [
+            (
+                "issuer = \"ftp://x\"\nsubject_claims = [\"sub\"]",
+                "auth.federation.issuers[0].issuer",
+            ),
+            (
+                "issuer = \"https://ci.example\"\nsubject_claims = []",
+                "auth.federation.issuers[0].subject_claims",
+            ),
+            (
+                "issuer = \"https://ci.example\"\nsubject_claims = [\"a b\"]",
+                "auth.federation.issuers[0].subject_claims",
+            ),
+        ] {
+            assert_eq!(
+                refused_key(&format!("[[auth.federation.issuers]]\n{entry}\n")),
+                key,
+                "{entry}"
+            );
+        }
+        let twice = "[[auth.federation.issuers]]\nissuer = \"https://ci.example\"\nsubject_claims = [\"sub\"]\n";
+        assert_eq!(
+            refused_key(&format!("{twice}{twice}")),
+            "auth.federation.issuers[1].issuer"
+        );
+        let own = parse(twice).unwrap();
+        assert!(own.check(&["stub"]).is_ok());
+        assert_eq!(own.auth.federation.issuers.len(), 1, "replaces the default");
+        let ok =
+            parse("[auth.federation]\nci_max_ttl = \"15m\"\nalgorithms = [\"PS256\"]\n").unwrap();
+        assert!(ok.check(&["stub"]).is_ok());
     }
 
     /// Story 1.4: S3 blobs are configured by `[blobs.s3]`; the bucket is

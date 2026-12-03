@@ -375,6 +375,9 @@ pub struct StageWrite {
     /// existing id must equal this one (else [`crate::StoreError::Conflict`]).
     pub artifact: Artifact,
     pub decision: Decision,
+    /// Written with a new decision when the uploader may stage but not
+    /// publish (AD-57); ignored when the decision exists already.
+    pub hold: Option<PublishHold>,
 }
 
 /// A membership change made with a decision transition (AD-29).
@@ -676,6 +679,73 @@ pub struct TokenRow {
     pub revoked_by_id: Option<String>,
     pub created_by_kind: String,
     pub created_by_id: Option<String>,
+    /// Federated tokens (`trusted_publishing`, `hub_job`): the subject
+    /// token's issuer, subject and `jti`, and the claims the rule matched.
+    pub fed_issuer: Option<String>,
+    pub fed_subject: Option<String>,
+    pub fed_jti: Option<String>,
+    pub fed_claims: Option<Value>,
+}
+
+/// A federation rule (tokens-federation.yaml `x-federation`; AD-54).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FederationRule {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub name: String,
+    /// `ci` or `hub`.
+    pub kind: String,
+    pub issuer: String,
+    pub audience: String,
+    /// JSON `[{claim, equals | glob}]`.
+    pub matchers: Value,
+    /// JSON `[{action, resource}]`.
+    pub grants: Value,
+    pub max_ttl_ms: i64,
+    /// `None`: installation-scoped.
+    pub scope_org_id: Option<OrgId>,
+    pub priority: i64,
+    pub enabled: bool,
+    pub created_by_kind: String,
+    pub created_by_id: Option<String>,
+    /// When the issuer's discovery document and JWKS were last read.
+    pub jwks_checked_at: Millis,
+}
+
+/// The discovery document and JWKS an issuer last served (cached so any
+/// replica verifies without refetching at once).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IssuerJwks {
+    pub issuer: String,
+    pub discovery: Value,
+    pub jwks: Value,
+    pub fetched_at: Millis,
+}
+
+/// An exchanged subject token's `jti` (AD-54): a second exchange of the
+/// same `(issuer, jti)` is a replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FederationJti {
+    pub issuer: String,
+    pub jti: String,
+    /// The subject token's `exp`, in ms.
+    pub expires_at: Millis,
+}
+
+/// A stage-only upload waiting for someone with `publish` (AD-57).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishHold {
+    pub decision_id: DecisionId,
+    pub repo_id: RepoId,
+    pub artifact_id: ArtifactId,
+    pub created_at: Millis,
+    pub staged_by_kind: String,
+    pub staged_by_id: Option<String>,
+    pub released_at: Option<Millis>,
+    pub released_by_kind: Option<String>,
+    pub released_by_id: Option<String>,
 }
 
 /// Which tokens a listing returns.

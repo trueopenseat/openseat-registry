@@ -270,6 +270,7 @@ async fn random_sequences_stay_on_the_diagram_and_never_publish_unscanned() {
                 &blob,
                 json!({}),
                 Source::Upload,
+                false,
             )
             .await
             .unwrap()
@@ -427,6 +428,7 @@ async fn stage_blob(
             blob,
             json!({}),
             Source::Upload,
+            false,
         )
         .await
         .unwrap();

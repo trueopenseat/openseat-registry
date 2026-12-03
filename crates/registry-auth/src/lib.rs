@@ -14,6 +14,9 @@
 //!   (authorization code + PKCE, hashed sessions, group-mapped roles).
 //! * [`download_log`]: the group-commit download log writer and the
 //!   anonymous download counts (AD-53).
+//! * [`federation`]: federation rules checked at save, and the RFC 8693
+//!   exchange of a CI job's OIDC token for a short-lived `osr_` token
+//!   (AD-54, AD-55).
 //!
 //! Nothing here reads HTTP types or caches rights: the server hands over
 //! the `Authorization` header's bytes (or the session cookie's value) and
@@ -22,6 +25,7 @@
 pub mod authn;
 pub mod caller;
 pub mod download_log;
+pub mod federation;
 pub mod grant;
 pub mod role;
 pub mod signin;

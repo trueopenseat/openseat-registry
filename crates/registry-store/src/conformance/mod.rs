@@ -7,6 +7,7 @@
 
 pub mod concurrency;
 pub mod crud;
+pub mod federation;
 pub mod identity;
 pub mod jobs;
 pub mod signin_logs;
@@ -56,6 +57,8 @@ where
     trust::policy_sets_flags_and_approvals(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
+    federation::rules_tokens_and_replays(&open().await).await;
+    federation::publish_holds_are_written_with_the_decision(&open().await).await;
     signin_logs::sign_in_writes_user_bindings_and_session_together(&open().await).await;
     signin_logs::pending_sign_ins_are_single_use_and_expire(&open().await).await;
     signin_logs::download_rows_and_aggregates(&open().await).await;
@@ -192,6 +195,7 @@ pub(crate) fn stage_write(
             not_before: None,
         },
         artifact,
+        hold: None,
     }
 }
 

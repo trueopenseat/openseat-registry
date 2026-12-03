@@ -724,6 +724,7 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
                     },
                     artifact,
                     decision: staged.clone(),
+                    hold: None,
                 },
                 Outbox::new(),
                 now,

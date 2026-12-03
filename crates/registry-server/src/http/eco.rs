@@ -84,13 +84,29 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         Ok(c) => c,
         Err(e) => return envelope_response(&e, None),
     };
-    let (o, r) = match resolve(&state, &c, org, repo).await {
+    // A write may come from a caller holding only write actions in the
+    // repository (a stage-only CI token): it passes the repository's
+    // existence gate, and every other route keeps the read gate below.
+    let writing = matches!(*req.method(), HttpMethod::PUT | HttpMethod::POST);
+    let (o, r) = match resolve(&state, &c, org, repo, writing).await {
         Ok(found) => found,
         Err(e) => return envelope_response(&e, None),
     };
     let t = match state.repos.repo_type(&r) {
         Ok(t) => t.clone(),
         Err(e) => return envelope_response(&e, None),
+    };
+    // A caller let in to write only (see `resolve`) learns nothing of the
+    // repository's type: every answer but an upload's is the identical
+    // 401 for it.
+    let readable = c.read_gate(&Target::Repo {
+        org,
+        repo,
+        public: r.visibility == Visibility::Public,
+    });
+    let refuse = |e: &Error| match &readable {
+        Ok(()) => shaped(t.as_ref(), e, None),
+        Err(denied) => envelope_response(denied, None),
     };
     let method = match *req.method() {
         HttpMethod::GET | HttpMethod::HEAD => Method::Get,
@@ -101,7 +117,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 RegistryCode::RequestMethodNotAllowed,
                 "the route does not take this method",
             );
-            return shaped(t.as_ref(), &e, None);
+            return refuse(&e);
         }
     };
     let matched = match match_route(t.routes(), method, &rest) {
@@ -111,13 +127,18 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 RegistryCode::RequestMethodNotAllowed,
                 "the route does not take this method",
             );
-            return shaped(t.as_ref(), &e, None);
+            return refuse(&e);
         }
-        Err(false) => return shaped(t.as_ref(), &no_route(), None),
+        Err(false) => return refuse(&no_route()),
     };
+    if !matches!(matched.kind, RouteKind::Upload)
+        && let Err(e) = &readable
+    {
+        return envelope_response(e, None);
+    }
     if date.is_some() && matches!(matched.kind, RouteKind::Upload) {
         // Dated paths are read-only: upload routes are not matched.
-        return shaped(t.as_ref(), &no_route(), None);
+        return refuse(&no_route());
     }
     let view = match &date {
         None => View::Live,
@@ -155,6 +176,7 @@ async fn resolve(
     c: &Caller,
     org: &str,
     repo: &str,
+    writing: bool,
 ) -> Result<(Organisation, Repository), Error> {
     let o = state.store.org_by_name(org).await?;
     let r = match &o {
@@ -163,11 +185,16 @@ async fn resolve(
     };
     match (o, r) {
         (Some(o), Some(r)) => {
-            c.read_gate(&Target::Repo {
+            let t = Target::Repo {
                 org,
                 repo,
                 public: r.visibility == Visibility::Public,
-            })?;
+            };
+            if writing {
+                c.write_gate(&t)?;
+            } else {
+                c.read_gate(&t)?;
+            }
             Ok((o, r))
         }
         _ if c.kind != CallerKind::Worker && c.can(Action::Read, &Target::Org(org)) => {
@@ -267,7 +294,7 @@ struct Downloader<'a> {
 /// `X-Forwarded-For` list is walked from its right end, since proxies
 /// append and only the left part is the client's to write. An unreadable
 /// hop stops the walk at the last trusted address.
-fn source_ip(state: &State, req: &Request) -> String {
+pub(super) fn source_ip(state: &State, req: &Request) -> String {
     let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -481,6 +508,34 @@ async fn download(
     Ok(builder.body(body).unwrap_or_default())
 }
 
+/// AD-57 with owner ruling OQ-36: on a repository with
+/// `trusted_publishing.enforce`, staging and publishing take a
+/// trusted-publishing token; `admins_exempt` lets a caller holding `admin`
+/// on the repository through with any credential.
+pub(super) fn trusted_publishing_gate(
+    c: &Caller,
+    o: &Organisation,
+    r: &Repository,
+) -> Result<(), Error> {
+    let settings = registry_repo::settings::RepoSettings::parse(r.kind, &r.config)?;
+    if !settings.enforce_trusted_publishing || c.kind == CallerKind::Federated {
+        return Ok(());
+    }
+    let repo_target = Target::Repo {
+        org: &o.name,
+        repo: &r.name,
+        public: r.visibility == Visibility::Public,
+    };
+    if settings.trusted_publishing_admins_exempt && c.can(Action::Admin, &repo_target) {
+        return Ok(());
+    }
+    Err(Error::new(
+        RegistryCode::AuthTrustedPublishingRequired,
+        "this repository takes uploads from trusted-publishing tokens only",
+    )
+    .with_detail(serde_json::json!({ "repo": format!("{}/{}", o.name, r.name) })))
+}
+
 fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
     let Some(v) = headers.get("x-content-sha256") else {
         return Ok(None);
@@ -498,9 +553,11 @@ fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
     })
 }
 
-/// An upload needs `stage` on the package, and in story 2.1 `publish` as
-/// well: the stage-only publish hold (AD-57) arrives with story 2.3, so a
-/// stage-only caller is refused until then (fail closed).
+/// An upload needs `stage` on the package. Without `publish` as well the
+/// file is held for someone with `publish` (AD-57). On a repository that
+/// enforces trusted publishing only a trusted-publishing token may upload
+/// (or, with `admins_exempt`, a caller holding `admin` on the repository;
+/// owner ruling OQ-36).
 async fn upload(
     state: &State,
     c: &Caller,
@@ -525,7 +582,8 @@ async fn upload(
         package: &package,
     };
     c.require(Action::Stage, &target)?;
-    c.require(Action::Publish, &target)?;
+    trusted_publishing_gate(c, o, r)?;
+    let publish_allowed = c.can(Action::Publish, &target);
     // Only a caller who may write learns the organisation is disabled.
     if o.state == OrgState::Disabled {
         return Err(Error::new(
@@ -548,6 +606,7 @@ async fn upload(
             (m.param("package"), m.param("version"), m.param("filename")),
             stream,
             declared,
+            publish_allowed,
         )
         .await?;
     let d = &up.decision;

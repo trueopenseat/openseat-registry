@@ -1458,6 +1458,39 @@ async fn route_sweep_no_route_serves_an_unauthorised_caller() {
                 Rights,
                 json!(null),
             ),
+            // story 2.3: federation rules (rights are checked before the
+            // issuer is fetched, so no issuer is needed here)
+            (M::GET, "/api/v1/federation-rules".into(), Own, json!(null)),
+            (
+                M::POST,
+                "/api/v1/federation-rules".into(),
+                Rights,
+                json!({
+                    "name": "ci", "kind": "ci", "org": "acme",
+                    "issuer": "https://token.actions.githubusercontent.com",
+                    "audience": "openseat-registry",
+                    "matchers": [{ "claim": "repository", "equals": "acme/acmeutils" }],
+                    "grants": grants(&[("stage", "acme/internal/acmeutils")]),
+                }),
+            ),
+            (
+                M::GET,
+                format!("/api/v1/federation-rules/{seed}"),
+                Rights,
+                json!(null),
+            ),
+            (
+                M::PATCH,
+                format!("/api/v1/federation-rules/{seed}"),
+                Rights,
+                json!({ "revision": 1 }),
+            ),
+            (
+                M::DELETE,
+                format!("/api/v1/federation-rules/{seed}"),
+                Rights,
+                json!(null),
+            ),
             // job-lease
             (M::GET, "/api/v1/jobs".into(), Rights, json!(null)),
             (M::POST, "/api/v1/jobs/lease".into(), Rights, lease),
@@ -1719,7 +1752,8 @@ async fn users_issue_list_and_revoke_only_their_own_tokens() {
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
 
-        // Stage without publish is refused (fail closed until story 2.3).
+        // Stage without publish stages, held for someone with publish
+        // (story 2.3, AD-57: the hold replaced 2.1's fail-closed refusal).
         let (stager, _) = token(
             &reg,
             issue(
@@ -1738,18 +1772,16 @@ async fn users_issue_list_and_revoke_only_their_own_tokens() {
             Auth::Bearer(&stager),
         )
         .await;
-        assert_eq!(up.status, StatusCode::FORBIDDEN, "{}", up.json());
-        assert_eq!(up.header("x-openseat-error"), Some("auth.forbidden"));
-        assert_eq!(
-            up.json()["detail"],
-            json!({ "action": "publish", "resource": "acme/internal/acmeutils" })
-        );
+        assert_eq!(up.status, StatusCode::CREATED, "{}", up.json());
+        let held = up.json()["decision_id"].as_str().unwrap().to_owned();
+        let d = reg.wait_state(&held, "awaiting_review").await;
+        assert_eq!(d["reason"], "auth.publish_required");
         assert!(
             reg.events(seq)
                 .await
                 .iter()
-                .all(|e| e["type"] != "artifact.staged"),
-            "nothing was staged"
+                .all(|e| e["type"] != "decision.published"),
+            "nothing was published"
         );
         // A name the type refuses: the type's refusal, whatever the glob.
         let up = upload(
