@@ -373,6 +373,10 @@ async fn rescans_follow_the_epoch_within_the_rate_and_never_slow_first_fetches()
         verdict: verdict.into(),
         envelope: json!({ "findings": findings }),
     };
+    // Verdicts count at the epoch announced (story 3.3 review F1): the
+    // adapter announces each before it answers at it.
+    let admin = registry_types::Principal::bootstrap_admin();
+    lc.announce(&admin, "osv", "x", "fq-1").await.unwrap();
     lc.record_verdict(
         None,
         v(
@@ -383,11 +387,21 @@ async fn rescans_follow_the_epoch_within_the_rate_and_never_slow_first_fetches()
     )
     .await
     .unwrap();
+    lc.announce(&admin, "osv", "x", "fq-2").await.unwrap();
     lc.record_verdict(None, v("fq-2", "clean", json!([])))
         .await
         .unwrap();
     let stats = reg.admin_get("/api/v1/stats/quarantine").await.json();
     assert_eq!(stats["released_clean"], 1, "{stats}");
+    // The 30-day gauge is the housekeeping sweep's: a request (for any
+    // window) never sets it (story 3.3 review F22).
+    let _ = reg.admin_get("/api/v1/stats/quarantine?window=1d").await;
+    provider.force_flush().unwrap();
+    let (_, by_request) = total(&exporter, openseat_telemetry::names::QUARANTINE_FALSE_RATE);
+    assert_ne!(by_request, Some(1.0), "set by a request");
+    registry_server::scheduler::housekeeping(&state, true)
+        .await
+        .unwrap();
     provider.force_flush().unwrap();
     let (released, _) = total(
         &exporter,

@@ -65,10 +65,12 @@ impl SqlStore {
             .bind(i64::from(x.flags.is_some()))
             .bind(i64::from(x.flags.as_ref().is_some_and(|f| !f.is_empty())))
             // AD-69: entering `published` (an unyank keeps its basis)
-            // records why it may be served.
+            // records why it may be served; a published decision whose
+            // basis changed names its new one (story 3.3 review F17).
             .bind(i64::from(
                 w.to == DecisionState::Published
-                    && !matches!(w.from, DecisionState::Published | DecisionState::Yanked),
+                    && (x.publish_basis.is_some()
+                        || !matches!(w.from, DecisionState::Published | DecisionState::Yanked)),
             ))
             .bind(
                 x.publish_basis

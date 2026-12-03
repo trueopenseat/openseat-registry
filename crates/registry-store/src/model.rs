@@ -541,7 +541,8 @@ pub struct DecisionExtra {
     /// action is not inserted again.
     pub approval: Option<Approval>,
     /// E03 (AD-69): the basis of an entry into `published` (from any state
-    /// but `yanked`); `None` there means `verdicts`. Ignored otherwise.
+    /// but `yanked`); `None` there means `verdicts`. On a `published` stay,
+    /// `Some` replaces the basis. Ignored otherwise.
     pub publish_basis: Option<String>,
 }
 

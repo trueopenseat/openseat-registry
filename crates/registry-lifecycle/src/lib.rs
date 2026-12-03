@@ -235,6 +235,11 @@ struct Pre {
     add: Vec<Exemption>,
     /// Exemptions ended in this transaction.
     drop: Vec<RowId>,
+    /// The repository whose decision of the digest is written even when
+    /// it stays: an ended exemption bumps its revision, so an evaluation
+    /// that read the exemption as active loses its compare-and-set and
+    /// never publishes on it (story 3.3 review F6).
+    touch: Option<RepoId>,
 }
 
 /// Each adapter's announced `(version, db_epoch)`, by name (AD-62).
@@ -399,6 +404,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .into_iter()
             .map(|s| (s.name, (s.version, s.db_epoch)))
             .collect())
+    }
+
+    /// The verdicts of `digest` that gate (story 3.3 review F1): an
+    /// adapter's completed verdicts at its announced (version, epoch)
+    /// outrank its others, so a late answer from older data never becomes
+    /// its latest verdict and releases what the current data denies.
+    async fn gating_verdicts(&self, digest: Digest) -> Result<Vec<Verdict>> {
+        let mut v = self.store.verdicts_for_digest(digest).await?;
+        current_epoch_first(&mut v, &self.epochs().await?);
+        Ok(v)
     }
 
     /// A scan of `artifact` by `s` at its announced (version, epoch), or
@@ -961,6 +976,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ob.event(e);
                 verdicts.push(n.clone());
             }
+            let rescan = Rescan::of(new.as_ref(), &verdicts);
+            current_epoch_first(&mut verdicts, &self.epochs().await?);
             let now = self.clock.now();
             let mut writes = Vec::new();
             let mut effs: HashMap<RepoId, std::result::Result<PolicySet, Error>> = HashMap::new();
@@ -994,20 +1011,31 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     exemptions.retain(|e| !p.drop.contains(&e.id));
                     exemptions.extend(p.add.iter().filter(|e| e.repo_id == repo.id).cloned());
                 }
-                writes.extend(
-                    self.evaluate_one(
+                let mut ws = self
+                    .evaluate_one(
                         &repo,
                         set,
                         &d,
                         &artifact,
                         &verdicts,
                         &exemptions,
-                        new.is_some(),
+                        rescan,
                         now,
                         &mut ob,
                     )
-                    .await?,
-                );
+                    .await?;
+                if ws.is_empty() && pre.and_then(|p| p.touch) == Some(repo.id) {
+                    ws.push(TransitionWrite {
+                        decision_id: d.id,
+                        from: d.state,
+                        to: d.state,
+                        reason: None,
+                        expected_revision: Some(d.revision),
+                        membership: MembershipOp::None,
+                        extra: DecisionExtra::default(),
+                    });
+                }
+                writes.extend(ws);
             }
             if new.is_none() && pre.is_none() && writes.is_empty() && ob.jobs.is_empty() {
                 return Ok(Vec::new());
@@ -1066,7 +1094,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 
     /// One cell of the outcome × state table (AD-65) for decision `d`:
     /// the write it leads to, if any, with its events and jobs in `ob`.
-    /// `fresh`: a new verdict is recorded in the same transaction.
+    /// `rescan`: what a verdict recorded in the same transaction answers.
     #[allow(clippy::too_many_arguments)]
     async fn evaluate_one(
         &self,
@@ -1076,7 +1104,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         artifact: &Artifact,
         verdicts: &[Verdict],
         exemptions: &[Exemption],
-        fresh: bool,
+        rescan: Rescan,
         now: Millis,
         ob: &mut Outbox,
     ) -> Result<Vec<TransitionWrite>> {
@@ -1139,11 +1167,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             now,
             exemptions,
         };
-        // What a publish now rests on (AD-69).
-        let basis = if PolicySet::exempted(&input).is_empty() {
-            None
-        } else {
-            Some(BASIS_EXEMPTION.to_owned())
+        // What a publish now rests on (AD-69): an exemption only when it
+        // removed a finding the policy would otherwise act on; an
+        // exemption of a finding that only flags leaves it on its
+        // verdicts (story 3.3 review F17).
+        let basis_for = |published: bool| -> Option<String> {
+            if PolicySet::exempted(&input).is_empty() {
+                return None;
+            }
+            let bare = PolicyInput {
+                exemptions: &[],
+                ..input
+            };
+            match set.decide(&bare, published) {
+                Outcome::Allow { .. } => None,
+                _ => Some(BASIS_EXEMPTION.to_owned()),
+            }
         };
         match d.state {
             DecisionState::Scanning => {
@@ -1249,7 +1288,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
                         extra.not_before = d.not_before.map(|_| None);
-                        extra.publish_basis.clone_from(&basis);
+                        extra.publish_basis = basis_for(false);
                         // The policy allows it; a stage-only upload still
                         // waits for someone with `publish` (AD-57).
                         let (t, reason) = self.allow_or_hold(d).await?;
@@ -1318,10 +1357,23 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             DecisionState::Published | DecisionState::Yanked => {
                 match set.decide(&input, true) {
                     Outcome::Allow { flags } => {
+                        // The basis follows what the decision now rests on:
+                        // a clean rescan or an ended exemption the policy no
+                        // longer needs moves it back to `verdicts`, a scan
+                        // of an unscanned file up to it (review F17).
+                        let now_on = basis_for(true).unwrap_or_else(|| "verdicts".to_owned());
+                        let rebased = d.state == DecisionState::Published
+                            && !required.is_empty()
+                            && d.publish_basis.as_deref().is_some_and(|b| b != "derived")
+                            && d.publish_basis.as_deref() != Some(now_on.as_str());
+                        if rebased {
+                            extra.publish_basis = Some(now_on);
+                        }
                         if self
                             .flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?
                             || moved
+                            || rebased
                         {
                             Ok(vec![stay(extra)])
                         } else {
@@ -1388,13 +1440,23 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
                 }
-                // A newer verdict than the quarantine: a rescan answered.
-                let rescanned = fresh || verdicts.iter().any(|v| v.created_at > d.updated_at);
+                let malicious = d.reason.as_deref() == Some(RegistryCode::PolicyMalicious.as_str());
+                let basis = basis_for(was_published);
+                // A rescan answered: a verdict recorded now by an adapter
+                // that withdrew its own earlier finding (its malware, for
+                // a malicious quarantine). A verdict of another adapter, a
+                // policy change or an older verdict never counts (story
+                // 3.3 review F3).
+                let rescanned = if malicious {
+                    rescan.withdrew_malware
+                } else {
+                    rescan.withdrew_finding
+                };
                 // A malicious quarantine is released by an exemption, an
                 // admin, or a rescan that withdrew the finding of a digest
                 // that was published (story 3.3 crit 5); never because a
                 // requirement was dropped (OQ-31; review F5).
-                if d.reason.as_deref() == Some(RegistryCode::PolicyMalicious.as_str())
+                if malicious
                     && basis.is_none()
                     && !malicious_withdrawn_by_rescan(was_published, rescanned)
                 {
@@ -1412,12 +1474,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
                         extra.publish_basis.clone_from(&basis);
-                        // Why it is released (AD-68): an exemption, or a
-                        // newer verdict that withdrew the policy finding
-                        // (`released_clean`, the false-quarantine count).
-                        let released = if basis.is_some() {
+                        // Why a policy quarantine is released (AD-68): an
+                        // exemption, or a newer verdict that withdrew the
+                        // policy finding (`released_clean`, the
+                        // false-quarantine count). A scanner_unavailable
+                        // one is neither (story 3.3 review F19).
+                        let released = if unavailable {
+                            None
+                        } else if basis.is_some() {
                             Some(json!({ "released": "exemption" }))
-                        } else if !unavailable && rescanned {
+                        } else if rescanned {
                             Some(json!({ "released": RELEASED_CLEAN }))
                         } else {
                             None
@@ -1434,9 +1500,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             // instead), but a new verdict bumps its revision: an approval
             // read before that verdict loses its compare-and-set and
             // cannot publish what the verdict now denies (review R5).
-            DecisionState::AwaitingReview => {
-                Ok((moved || fresh).then(|| stay(extra)).into_iter().collect())
-            }
+            DecisionState::AwaitingReview => Ok((moved || rescan.fresh)
+                .then(|| stay(extra))
+                .into_iter()
+                .collect()),
             // Admin quarantines are never cleared by policy.
             _ => Ok(moved.then(|| stay(extra)).into_iter().collect()),
         }
@@ -1866,7 +1933,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or(StoreError::NotFound)?;
         let set = self.effective(&repo).await?.set;
         let now = self.clock.now();
-        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let verdicts = self.gating_verdicts(artifact.digest).await?;
         // What an approval approves: this policy revision and these
         // verdicts. An approval cast on another basis does not count
         // (review F19).
@@ -2367,7 +2434,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or(StoreError::NotFound)?;
         let set = self.effective(&repo).await?.set;
         let now = self.clock.now();
-        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let verdicts = self.gating_verdicts(artifact.digest).await?;
         let required: Vec<String> = self
             .required_in(&set, &artifact.media_type)
             .iter()
@@ -2633,7 +2700,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+        let verdicts = self.gating_verdicts(artifact.digest).await?;
         let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
         let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
         let now = self.clock.now();
@@ -3021,17 +3088,28 @@ fn finding_known(verdicts: &[Verdict], finding: &str, adapter: Option<&str>) -> 
         .iter()
         .filter(|v| v.status == "completed" && adapter.is_none_or(|a| a == v.adapter))
         .any(|v| {
-            finding == format!("{}:{}", v.adapter, v.verdict)
-                || v.envelope["findings"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|f| {
-                        f["id"] == finding
-                            || f["aliases"]
-                                .as_array()
-                                .is_some_and(|a| a.iter().any(|x| x == finding))
-                    })
+            let listed: Vec<&Value> = v.envelope["findings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .collect();
+            // The ids policy gives a verdict that describes nothing it
+            // found (`PolicySet::findings_of`), and only then: never a
+            // clean verdict's `<adapter>:clean` (story 3.3 review F20).
+            let synthetic = match v.verdict.as_str() {
+                "findings" if listed.is_empty() => Some(format!("{}:findings", v.adapter)),
+                "malicious" if !listed.iter().any(|f| f["kind"] == "malware") => {
+                    Some(format!("{}:malicious", v.adapter))
+                }
+                _ => None,
+            };
+            synthetic.as_deref() == Some(finding)
+                || listed.iter().any(|f| {
+                    f["id"] == finding
+                        || f["aliases"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x == finding))
+                })
         })
 }
 
@@ -3154,32 +3232,46 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     }
 
     /// Policy quarantines and their releases over the last `window_ms`,
-    /// counted from the event log (AD-68).
+    /// counted from the event log (AD-68). A release counts only against
+    /// a policy quarantine of the same decision in the window, so the rate
+    /// stays within 0..=1 (story 3.3 review F19).
     pub async fn quarantine_stats(&self, window_ms: Millis) -> Result<QuarantineStats> {
         let from = self.clock.now().saturating_sub(window_ms);
         let mut st = QuarantineStats::default();
-        for t in [ev::DECISION_QUARANTINED, ev::DECISION_PUBLISHED] {
-            let filter = AuditFilter {
-                event_type: Some(t.to_owned()),
-                from: Some(from),
-                ..AuditFilter::default()
-            };
-            let mut after = 0;
-            loop {
-                let page = self.store.search_events(&filter, after, 1000).await?;
-                let Some(last) = page.last() else { break };
-                after = last.seq;
-                for e in &page {
-                    if t == ev::DECISION_QUARANTINED {
-                        if e.reason
-                            .as_deref()
-                            .is_some_and(|r| r.starts_with("policy."))
-                        {
-                            st.quarantined += 1;
-                        }
-                    } else if e.payload["detail"]["released"] == RELEASED_CLEAN {
+        // Policy quarantines in the window not yet paired with a release,
+        // by decision.
+        let mut open: HashMap<String, u64> = HashMap::new();
+        let filter = AuditFilter {
+            type_prefix: Some("decision.".to_owned()),
+            from: Some(from),
+            ..AuditFilter::default()
+        };
+        let mut after = 0;
+        loop {
+            let page = self.store.search_events(&filter, after, 1000).await?;
+            let Some(last) = page.last() else { break };
+            after = last.seq;
+            for e in &page {
+                if e.event_type == ev::DECISION_QUARANTINED {
+                    if e.reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("policy."))
+                    {
+                        st.quarantined += 1;
+                        *open.entry(e.subject_id.clone()).or_default() += 1;
+                    }
+                } else if e.event_type == ev::DECISION_PUBLISHED {
+                    let released = &e.payload["detail"]["released"];
+                    if released != RELEASED_CLEAN && released != BASIS_EXEMPTION {
+                        continue;
+                    }
+                    match open.get_mut(&e.subject_id) {
+                        Some(n) if *n > 0 => *n -= 1,
+                        _ => continue,
+                    }
+                    if released == RELEASED_CLEAN {
                         st.released_clean += 1;
-                    } else if e.payload["detail"]["released"] == BASIS_EXEMPTION {
+                    } else {
                         st.released_exempted += 1;
                     }
                 }
@@ -3210,6 +3302,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 &r.adapter,
                 &r.adapter_version,
                 &r.db_epoch,
+                r.created_at,
                 &media,
                 r.cursor.as_deref(),
                 self.rescan.page_size,
@@ -3217,6 +3310,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .await?;
         let mut ob = Outbox::new();
         let mut n = 0_i64;
+        // `rescan.max_rate` is installation-wide (config-schema.json): this
+        // page continues after the last rescan any run scheduled, and
+        // never before now (a late page is not released at once; story
+        // 3.3 review F13).
+        let rate = self.rescan.max_rate.max(1);
+        let start = match self.store.last_rescan_slot().await? {
+            Some(last) => last.saturating_add(60_000 / rate).max(now),
+            None => now,
+        };
         if let Some(s) = self.scanner(&r.adapter) {
             for digest in &page {
                 let Some((_, a)) = self
@@ -3241,9 +3343,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     &r.db_epoch,
                     "rescan",
                 );
-                job.not_before = Some(r.created_at.saturating_add(
-                    (r.enqueued + n).saturating_mul(60_000) / self.rescan.max_rate.max(1),
-                ));
+                job.not_before = Some(start.saturating_add(n.saturating_mul(60_000) / rate));
                 ob.job(job);
                 n += 1;
             }
@@ -3288,6 +3388,35 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         }
         (self.on_enqueue)();
         Ok(!done)
+    }
+
+    /// Re-arms the `rescan.fanout` job of every running run whose job went
+    /// dead (the scheduler's sweep): a run is never left `running` with
+    /// nothing to page it, its later digests never rescanned (story 3.3
+    /// review F5). Returns how many were re-armed.
+    pub async fn rearm_rescan_runs(&self) -> Result<usize> {
+        let mut n = 0;
+        for r in self.store.running_rescan_runs().await? {
+            let mut job = rescan_fanout_job(&r.adapter, &r.adapter_version, &r.db_epoch, r.id);
+            let dead = self
+                .store
+                .job_by_key(&job.kind, &job.idempotency_key)
+                .await?
+                .is_none_or(|j| j.state == registry_types::JobState::Dead);
+            if !dead {
+                continue;
+            }
+            job.dedupe = registry_store::Dedupe::RearmOnDead;
+            let mut ob = Outbox::new();
+            ob.job(job);
+            self.store.write_outbox(ob, self.clock.now()).await?;
+            tracing::warn!(run = %r.id, adapter = %r.adapter, "a rescan run's fan-out was dead; re-armed");
+            n += 1;
+        }
+        if n > 0 {
+            (self.on_enqueue)();
+        }
+        Ok(n)
     }
 
     /// `POST /decisions/{id}/rescan` (api-v1 `rescanDecision`): scans of
@@ -3482,6 +3611,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .digest(e.digest),
         );
         pre.drop.push(e.id);
+        pre.touch = Some(repo.id);
         match self.evaluate_digest_with(e.digest, None, Some(&pre)).await {
             Ok(_) => Ok(()),
             // Ended meanwhile (another replica's sweep or revocation).
@@ -3532,6 +3662,84 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             }
         }
         Ok(ended)
+    }
+}
+
+/// What a served file rested on at a moment (AD-69; the gate audit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Every required adapter had answered and the policy allowed it.
+    Verdicts,
+    /// The policy allowed it only because active exemptions dropped the
+    /// findings it would act on.
+    Exemption,
+    /// Neither: a verdict was missing, or the policy denied it.
+    None,
+}
+
+impl<S: Store + Send + Sync> Lifecycle<S> {
+    /// How decision `d` of `artifact` was backed at `at` (AD-69, api-v1
+    /// `gateAudit`): the latest completed verdict of each `required`
+    /// adapter recorded by then, judged by `set` (the decision's
+    /// revision) as a published file, with the exemptions of its
+    /// repository active at `at`. Never from the decision's current state
+    /// or basis, which later events change (story 3.3 review F8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn backing_at(
+        &self,
+        set: &PolicySet,
+        d: &Decision,
+        artifact: &Artifact,
+        required: &[String],
+        verdicts: &[Verdict],
+        exemptions: &[Exemption],
+        at: Millis,
+    ) -> Backing {
+        if required.is_empty() {
+            return Backing::None;
+        }
+        let then: Vec<Verdict> = verdicts
+            .iter()
+            .filter(|v| v.created_at <= at)
+            .cloned()
+            .collect();
+        let active: Vec<Exemption> = exemptions
+            .iter()
+            .filter(|e| e.repo_id == d.repo_id && e.digest == artifact.digest && e.active_at(at))
+            .cloned()
+            .collect();
+        let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+        let bare = PolicyInput {
+            required,
+            verdicts: &then,
+            package: &d.package,
+            glob: &glob,
+            born: born(artifact),
+            now: at,
+            exemptions: &[],
+        };
+        let allows = |o: &Outcome| {
+            !matches!(
+                o,
+                Outcome::Pending | Outcome::Deny { .. } | Outcome::Quarantine { .. }
+            )
+        };
+        let without = set.decide(&bare, true);
+        if allows(&without) {
+            return Backing::Verdicts;
+        }
+        if matches!(without, Outcome::Pending) {
+            return Backing::None;
+        }
+        let with = PolicyInput {
+            exemptions: &active,
+            ..bare
+        };
+        if allows(&set.decide(&with, true)) {
+            Backing::Exemption
+        } else {
+            Backing::None
+        }
     }
 }
 
@@ -3611,6 +3819,65 @@ fn approval_basis(revision: &str, verdicts: &[Verdict]) -> String {
 /// when the policy now allows the file.
 fn malicious_withdrawn_by_rescan(was_published: bool, rescanned: bool) -> bool {
     was_published && rescanned
+}
+
+/// What a verdict recorded in the evaluating transaction answers (story
+/// 3.3 review F3): only a rescan by the same adapter withdraws a finding.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rescan {
+    /// A verdict is recorded in the same transaction.
+    fresh: bool,
+    /// It is a completed verdict of an adapter whose earlier completed
+    /// verdict of the digest was not clean.
+    withdrew_finding: bool,
+    /// It holds no malware, and an earlier completed verdict of the same
+    /// adapter did.
+    withdrew_malware: bool,
+}
+
+impl Rescan {
+    fn of(new: Option<&Verdict>, all: &[Verdict]) -> Self {
+        let Some(n) = new else {
+            return Self::default();
+        };
+        let earlier = |f: fn(&Verdict) -> bool| {
+            all.iter()
+                .any(|o| o.adapter == n.adapter && o.id != n.id && o.status == "completed" && f(o))
+        };
+        let done = n.status == "completed";
+        Self {
+            fresh: true,
+            withdrew_finding: done && earlier(|o| o.verdict != "clean"),
+            withdrew_malware: done && !has_malware(n) && earlier(has_malware),
+        }
+    }
+}
+
+/// Whether a verdict says the file is malware: a malicious verdict, or a
+/// malware finding.
+fn has_malware(v: &Verdict) -> bool {
+    v.verdict == "malicious"
+        || v.envelope["findings"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f["kind"] == "malware"))
+}
+
+/// Keeps, for each adapter with a completed verdict at its announced
+/// (version, epoch), only those of its completed verdicts (story 3.3
+/// review F1): the latest verdict then is one of the current data,
+/// whatever arrived after it from older data (a slow scan, or a replica
+/// whose feed lags).
+fn current_epoch_first(verdicts: &mut Vec<Verdict>, at: &Epochs) {
+    let current = |v: &Verdict| {
+        at.get(&v.adapter)
+            .is_some_and(|(ver, ep)| *ver == v.adapter_version && *ep == v.db_epoch)
+    };
+    let answered: Vec<String> = verdicts
+        .iter()
+        .filter(|v| v.status == "completed" && current(v))
+        .map(|v| v.adapter.clone())
+        .collect();
+    verdicts.retain(|v| v.status != "completed" || !answered.contains(&v.adapter) || current(v));
 }
 
 /// The basis of a decision published because an exemption removed a

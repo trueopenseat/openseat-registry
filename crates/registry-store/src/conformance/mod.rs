@@ -56,6 +56,7 @@ where
     trust::a_leased_job_can_be_killed(&open().await).await;
     trust::policy_sets_flags_and_approvals(&open().await).await;
     trust::announcements_runs_and_exemptions(&open().await).await;
+    trust::announced_runs_keep_their_history(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     federation::rules_tokens_and_replays(&open().await).await;

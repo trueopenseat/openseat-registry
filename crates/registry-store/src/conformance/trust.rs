@@ -486,7 +486,7 @@ pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
     // the run's epoch leaves the page.
     let media = vec!["application/vnd.openseat.stub.archive".to_owned()];
     let all = s
-        .rescan_page("osv", "1", "e2", &media, None, 10)
+        .rescan_page("osv", "1", "e2", T0, &media, None, 10)
         .await
         .unwrap();
     let mut want = vec![a_digest(s, &a).await, a_digest(s, &b).await];
@@ -496,12 +496,12 @@ pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
     assert_eq!(got, want);
     let first = all[0].to_string();
     let rest = s
-        .rescan_page("osv", "1", "e2", &media, Some(&first), 10)
+        .rescan_page("osv", "1", "e2", T0, &media, Some(&first), 10)
         .await
         .unwrap();
     assert_eq!(rest, vec![all[1]]);
     assert!(
-        s.rescan_page("osv", "1", "e2", &[], None, 10)
+        s.rescan_page("osv", "1", "e2", T0, &[], None, 10)
             .await
             .unwrap()
             .is_empty()
@@ -579,4 +579,84 @@ pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
 
 async fn a_digest<S: Store>(s: &S, d: &Decision) -> Digest {
     s.artifact(d.artifact_id).await.unwrap().unwrap().digest
+}
+
+/// Story 3.3 review F2, F12: an epoch announced again starts a new run
+/// and the earlier run keeps its row; a `scanning` decision is in a run's
+/// page.
+pub async fn announced_runs_keep_their_history<S: Store>(s: &S) {
+    let state = |epoch: &str| ScannerState {
+        name: "osv".into(),
+        version: "1".into(),
+        db_epoch: epoch.into(),
+        announced_at: T0,
+        announced_by_kind: "worker".into(),
+        announced_by_id: None,
+    };
+    let run = |epoch: &str| RescanRun {
+        id: RowId::new(),
+        created_at: T0,
+        adapter: "osv".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        cursor: None,
+        enqueued: 0,
+        state: "running".into(),
+        finished_at: None,
+    };
+    let announce = |epoch: &str, expected: Option<(String, String)>, rr: RescanRun| {
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Scanner {
+            state: state(epoch),
+            expected,
+        });
+        ob.trust(TrustWrite::RescanRun(rr));
+        ob
+    };
+    let mut prev: Option<(String, String)> = None;
+    // F12: e1, e2, then e1 again: three runs, the first keeps its row.
+    let (r1, r2, r3) = (run("e1"), run("e2"), run("e1"));
+    for (epoch, r) in [("e1", &r1), ("e2", &r2), ("e1", &r3)] {
+        s.write_outbox(announce(epoch, prev.clone(), r.clone()), T0 + 1)
+            .await
+            .unwrap();
+        prev = Some(("1".into(), epoch.into()));
+    }
+    let first = s
+        .rescan_run(r1.id)
+        .await
+        .unwrap()
+        .expect("the first run is kept");
+    assert_eq!(first.state, "superseded");
+    assert_eq!(
+        s.rescan_run(r2.id).await.unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(s.rescan_run(r3.id).await.unwrap().unwrap().state, "running");
+    let open = s.running_rescan_runs().await.unwrap();
+    assert_eq!(open.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r3.id]);
+    // F2: a decision still `scanning` is rescanned too.
+    let (_, repo) = org_and_repo(s, "held").await;
+    let w = stage_write(&repo, "held", "1.0", digest(41));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("expected a new decision");
+    };
+    s.transition(
+        &[step(
+            &d,
+            DecisionState::Staged,
+            DecisionState::Scanning,
+            MembershipOp::None,
+        )],
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    let media = vec!["application/vnd.openseat.stub.archive".to_owned()];
+    let page = s
+        .rescan_page("osv", "1", "e1", T0, &media, None, 10)
+        .await
+        .unwrap();
+    assert!(page.contains(&digest(41)), "{page:?}");
 }

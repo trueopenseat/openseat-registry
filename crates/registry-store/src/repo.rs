@@ -825,16 +825,28 @@ pub trait TrustRepo: Send + Sync {
     fn rescan_run(&self, id: RowId) -> impl Future<Output = StoreResult<Option<RescanRun>>> + Send;
     /// The newest runs first, at most `limit`.
     fn rescan_runs(&self, limit: i64) -> impl Future<Output = StoreResult<Vec<RescanRun>>> + Send;
+    /// The runs still `running`, oldest first (the sweep that re-arms a
+    /// dead fan-out; story 3.3 review F5).
+    fn running_rescan_runs(&self) -> impl Future<Output = StoreResult<Vec<RescanRun>>> + Send;
+    /// The latest `not_before` of a rescan (priority `RESCAN`) scan job
+    /// still waiting to run: where the installation-wide rescan schedule
+    /// continues (story 3.3 review F13).
+    fn last_rescan_slot(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
     /// One page of a run (AD-62): digests after `after`, in digest order,
-    /// with a current decision in `published`, `yanked`, `awaiting_review`
-    /// or `quarantined` for any reason but `lifecycle.admin_quarantine`,
+    /// with a current decision in `scanning` (a held or still-scanned file
+    /// would otherwise publish on older data; story 3.3 review F2),
+    /// `published`, `yanked`, `awaiting_review` or `quarantined` for any
+    /// reason but `lifecycle.admin_quarantine`,
     /// of one of `media_types`, and no verdict by `adapter` at
-    /// (`version`, `epoch`) yet.
+    /// (`version`, `epoch`) recorded since `since` (the run's start): a
+    /// verdict an adapter gave at that epoch before announcing it is
+    /// judged again now that the epoch is current (story 3.3 review F1).
     fn rescan_page(
         &self,
         adapter: &str,
         version: &str,
         epoch: &str,
+        since: Millis,
         media_types: &[String],
         after: Option<&str>,
         limit: i64,

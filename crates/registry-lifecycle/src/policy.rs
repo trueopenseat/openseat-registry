@@ -473,6 +473,23 @@ impl PolicySet {
         )
     }
 
+    /// The set a stored revision holds, from its normalised JSON (a key it
+    /// lacks takes its default): the gate audit judges a download under
+    /// the revision its decision was made under (story 3.3 review F8).
+    pub fn from_normalised(normalised: &Value) -> PolicySet {
+        Self::from_values(
+            KEYS.iter()
+                .map(|k| {
+                    let v = match k.split_once('.') {
+                        Some((table, sub)) => normalised.get(table).and_then(|t| t.get(sub)),
+                        None => normalised.get(*k),
+                    };
+                    ((*k).to_owned(), v.cloned().unwrap_or_else(|| default_of(k)))
+                })
+                .collect(),
+        )
+    }
+
     /// The organisation's effective set: the defaults overlaid by what it
     /// states.
     pub fn org(stated: Option<&Stated>) -> PolicySet {
@@ -1133,6 +1150,18 @@ mod tests {
             ..input(&req, &bare, "p")
         };
         assert!(matches!(base.decide(&i, true), Outcome::Allow { .. }));
+    }
+
+    /// Story 3.3 review F8: a stored revision's set is rebuilt as it was.
+    #[test]
+    fn a_normalised_set_round_trips() {
+        let s = set("api = 1\nmin_age = \"3d\"\n[vulnerabilities]\ndeny_at = \"high\"\n");
+        let back = PolicySet::from_normalised(s.normalised());
+        assert_eq!(back.revision(), s.revision());
+        assert_eq!(
+            PolicySet::from_normalised(&json!({})).revision(),
+            PolicySet::builtin().revision()
+        );
     }
 
     #[test]

@@ -156,8 +156,10 @@ async fn announce(
         Some(_) => return Err(forbidden(Action::JobsLease, &Target::Pool(&reg.pool)).into()),
     }
     let a: Announce = body(&raw)?;
-    if a.version.is_empty() {
-        return Err(invalid("version", "at least one character").into());
+    // Bounded like the epoch: both go into scanner_state, rescan runs,
+    // job keys and events (story 3.3 review F15).
+    if a.version.is_empty() || a.version.chars().count() > 200 {
+        return Err(invalid("version", "1 to 200 characters").into());
     }
     if a.db_epoch.is_empty() || a.db_epoch.chars().count() > 200 {
         return Err(invalid("db_epoch", "1 to 200 characters").into());
@@ -237,18 +239,19 @@ struct Grant {
     expires_in: String,
 }
 
-/// `<int>(h|d)` in milliseconds.
+/// `<int>(h|d)` in milliseconds. Split on the suffix, not a byte
+/// index: a multibyte last character is refused, never a panic (story
+/// 3.3 review F16).
 fn expires_in(text: &str) -> Option<i64> {
-    let (n, unit) = text.split_at(text.len().checked_sub(1)?);
+    let (n, per) = if let Some(n) = text.strip_suffix('h') {
+        (n, 3_600_000)
+    } else {
+        (text.strip_suffix('d')?, 86_400_000)
+    };
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n: i64 = n.parse().ok()?;
-    let per = match unit {
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => return None,
-    };
     n.checked_mul(per)
 }
 
@@ -328,7 +331,7 @@ mod tests {
     fn expiries_parse() {
         assert_eq!(expires_in("7d"), Some(7 * 86_400_000));
         assert_eq!(expires_in("12h"), Some(12 * 3_600_000));
-        for bad in ["", "d", "7", "7m", "-1d", "1.5d", "x7d"] {
+        for bad in ["", "d", "7", "7m", "-1d", "1.5d", "x7d", "7é", "7日", "é"] {
             assert_eq!(expires_in(bad), None, "{bad}");
         }
     }

@@ -265,6 +265,8 @@ struct Audit<'s> {
     verdicts: HashMap<Digest, Vec<Verdict>>,
     exemptions: HashMap<Digest, Vec<Exemption>>,
     revisions: HashMap<String, Vec<String>>,
+    sets: HashMap<String, registry_lifecycle::policy::PolicySet>,
+    repos: HashMap<RepoId, Option<Repository>>,
 }
 
 impl<'s> Audit<'s> {
@@ -276,7 +278,103 @@ impl<'s> Audit<'s> {
             verdicts: HashMap::new(),
             exemptions: HashMap::new(),
             revisions: HashMap::new(),
+            sets: HashMap::new(),
+            repos: HashMap::new(),
         }
+    }
+
+    /// The effective set a decision's revision holds: as stored, or the
+    /// built-in default (never stored).
+    async fn set(
+        &mut self,
+        revision: &str,
+    ) -> Result<registry_lifecycle::policy::PolicySet, Error> {
+        use registry_lifecycle::policy::PolicySet;
+        if let Some(s) = self.sets.get(revision) {
+            return Ok(s.clone());
+        }
+        let set = match self.state.store.policy_revision(revision).await? {
+            Some(row) => serde_json::from_str::<Value>(&row.normalised)
+                .map_or_else(|_| PolicySet::builtin(), |v| PolicySet::from_normalised(&v)),
+            None => PolicySet::builtin(),
+        };
+        self.sets.insert(revision.to_owned(), set.clone());
+        Ok(set)
+    }
+
+    /// Whether `repo` declares `allow_unscanned`.
+    async fn allows_unscanned(&mut self, repo: RepoId) -> Result<bool, Error> {
+        if !self.repos.contains_key(&repo) {
+            let r = self.state.store.repository(repo).await?;
+            self.repos.insert(repo, r);
+        }
+        Ok(self.repos[&repo].as_ref().is_some_and(|r| {
+            registry_repo::settings::RepoSettings::parse(r.kind, &r.config)
+                .is_ok_and(|s| s.allow_unscanned)
+        }))
+    }
+
+    /// The moments of a day `[start, end]` at which a decision's backing
+    /// may change (its digest's verdicts and exemptions), and the day's
+    /// end: an anonymous aggregate carries a day, not a time.
+    async fn moments(
+        &mut self,
+        id: Option<DecisionId>,
+        start: Millis,
+        end: Millis,
+    ) -> Result<Vec<Millis>, Error> {
+        let mut out = vec![end];
+        let Some(did) = id else { return Ok(out) };
+        let Some(d) = self.decision(did).await? else {
+            return Ok(out);
+        };
+        let Some(a) = self.artifact(&d).await? else {
+            return Ok(out);
+        };
+        let within = |t: Millis| (start..=end).contains(&t);
+        for v in self.verdicts(a.digest).await? {
+            out.extend(
+                [v.created_at, v.created_at - 1]
+                    .into_iter()
+                    .filter(|t| within(*t)),
+            );
+        }
+        for e in self.exemptions(a.digest).await? {
+            let ended = e.ended_at.unwrap_or(e.expires_at).min(e.expires_at);
+            out.extend([e.created_at, ended - 1].into_iter().filter(|t| within(*t)));
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The class of an aggregate of `day`: its class at the day's end
+    /// when that is backed, else (lenient) the most favourable class the
+    /// decision had at any moment of the day.
+    async fn classify_day(
+        &mut self,
+        id: Option<DecisionId>,
+        start: Millis,
+        end: Millis,
+    ) -> Result<(&'static str, Option<&'static str>), Error> {
+        let at_end = self.classify(id, end).await?;
+        if matches!(at_end.0, BACKED | EXEMPTED | DERIVED_BACKED | FAIL_OPEN) {
+            return Ok(at_end);
+        }
+        let rank = |c: &str| {
+            [BACKED, EXEMPTED, DERIVED_BACKED, FAIL_OPEN, UNBACKED]
+                .iter()
+                .position(|x| *x == c)
+                .unwrap_or(usize::MAX)
+        };
+        let mut best: Option<(&'static str, Option<&'static str>)> = None;
+        for t in self.moments(id, start, end).await? {
+            let c = self.classify(id, t).await?;
+            if best.is_none_or(|b| rank(c.0) < rank(b.0)) {
+                best = Some(c);
+            }
+        }
+        Ok(best.unwrap_or((UNBACKED, None)))
     }
 
     async fn decision(&mut self, id: DecisionId) -> Result<Option<Decision>, Error> {
@@ -399,21 +497,30 @@ impl<'s> Audit<'s> {
                 required.push(n);
             }
         }
-        let answered = required.iter().all(|r| {
-            verdicts
-                .iter()
-                .any(|v| &v.adapter == r && v.status == "completed" && v.created_at <= at)
-        });
-        let exempted = self
-            .exemptions(a.digest)
-            .await?
-            .iter()
-            .any(|e| e.repo_id == d.repo_id && e.active_at(at));
-        let by_exemption = d.publish_basis.as_deref() == Some(registry_lifecycle::BASIS_EXEMPTION);
-        Ok(match (answered, by_exemption, exempted) {
-            (true, false, _) => (BACKED, None),
-            (true, true, true) => (EXEMPTED, None),
-            _ => (UNBACKED, None),
+        // No adapter covers the type: no verdict backs it. A repository
+        // that declares allow_unscanned served it fail-open (an E01
+        // publish without a recorded basis included); otherwise nothing
+        // backs it (INV-6; story 3.3 review F8).
+        if required.is_empty() {
+            return Ok(if self.allows_unscanned(d.repo_id).await? {
+                (FAIL_OPEN, Some("allow_unscanned"))
+            } else {
+                (UNBACKED, None)
+            });
+        }
+        // Judged as it stood at `at`: the verdicts recorded by then under
+        // the decision's revision, with the exemptions then active, never
+        // the decision's current state or basis (story 3.3 review F8).
+        let set = self.set(&d.policy_revision).await?;
+        let exemptions = self.exemptions(a.digest).await?;
+        let backing =
+            self.state
+                .lifecycle()
+                .backing_at(&set, &d, &a, &required, &verdicts, &exemptions, at);
+        Ok(match backing {
+            registry_lifecycle::Backing::Verdicts => (BACKED, None),
+            registry_lifecycle::Backing::Exemption => (EXEMPTED, None),
+            registry_lifecycle::Backing::None => (UNBACKED, None),
         })
     }
 }
@@ -456,6 +563,11 @@ pub(super) async fn gate_audit(
     c.require(Action::Admin, &Target::Installation)?;
     let from = time_param(&q, "from")?.ok_or_else(|| invalid("from", "required"))?;
     let to = time_param(&q, "to")?.ok_or_else(|| invalid("to", "required"))?;
+    // An empty or inverted window is a mistake, not a 100% backed share
+    // (story 3.3 review F23).
+    if from >= to {
+        return Err(invalid("to", "after from").into());
+    }
     let detail = match q.get("detail").map(String::as_str) {
         None | Some("false") => false,
         Some("true") => true,
@@ -503,10 +615,12 @@ pub(super) async fn gate_audit(
         }
     }
     for a in state.store.search_download_counts(&f).await? {
-        // A day's aggregate is judged at the day's end (lenient: a file
-        // published that day counts as backed all day).
-        let end = parse_utc_date(&a.day).map_or(to, |day| day + 86_400_000 - 1);
-        let (class, why) = audit.classify(a.decision_id, end).await?;
+        // A day's aggregate is judged at each moment of the day its
+        // backing may have changed, the most favourable class counting
+        // (lenient: an aggregate carries a day, not a time).
+        let (start, end) =
+            parse_utc_date(&a.day).map_or((from, to), |day| (day, day + 86_400_000 - 1));
+        let (class, why) = audit.classify_day(a.decision_id, start, end).await?;
         total += a.count;
         *by.entry(class).or_default() += a.count;
         *per_repo.entry(a.repo_id).or_default() += a.count;
@@ -598,7 +712,8 @@ pub(super) async fn quarantine_stats(
         .lifecycle()
         .quarantine_stats(days.saturating_mul(86_400_000))
         .await?;
-    state.lease.metrics.false_quarantine_rate(st.rate());
+    // The gauge is the 30-day rate the housekeeping sweep sets: a request
+    // for another window never overwrites it (story 3.3 review F22).
     Ok(json_response(
         StatusCode::OK,
         json!({

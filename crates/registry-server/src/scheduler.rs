@@ -264,6 +264,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_dead_scans(state).await;
         release_due_holds(state).await;
         expire_exemptions(state).await;
+        rearm_rescan_runs(state).await;
         report_false_quarantine_rate(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
@@ -319,6 +320,13 @@ async fn expire_exemptions(state: &AppState) {
         Ok(n) if n > 0 => tracing::info!(ended = n, "ended expired exemptions"),
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "the exemption expiry sweep failed"),
+    }
+}
+
+/// Re-arms the dead fan-out of a running rescan run (story 3.3 review F5).
+async fn rearm_rescan_runs(state: &AppState) {
+    if let Err(e) = state.lifecycle().rearm_rescan_runs().await {
+        tracing::warn!(error = %e, "the rescan run sweep failed");
     }
 }
 

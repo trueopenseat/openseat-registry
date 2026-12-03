@@ -159,11 +159,11 @@ pub(crate) async fn apply(
                 .execute(&mut **tx)
                 .await
                 .map_err(map_error)?;
+                // A new row per run, even for an epoch announced before:
+                // an earlier run and its events keep their id (story 3.3
+                // review F12).
                 sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "INSERT INTO rescan_runs ({RUN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                     ON CONFLICT (adapter, adapter_version, db_epoch) DO UPDATE
-                        SET id = $1, created_at = $2, cursor = NULL, enqueued = 0,
-                            state = 'running', finished_at = NULL"
+                    "INSERT INTO rescan_runs ({RUN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
                 )))
                 .bind(r.id.to_string())
                 .bind(r.created_at)
@@ -257,11 +257,34 @@ impl TrustRepo for SqlStore {
         rows.iter().map(run_from).collect()
     }
 
+    async fn running_rescan_runs(&self) -> StoreResult<Vec<RescanRun>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_COLS} FROM rescan_runs WHERE state = 'running' ORDER BY created_at"
+        )))
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(run_from).collect()
+    }
+
+    async fn last_rescan_slot(&self) -> StoreResult<Option<Millis>> {
+        let row = sqlx::query(
+            "SELECT MAX(not_before) AS slot FROM jobs
+             WHERE kind = 'scan' AND priority = $1 AND state IN ('queued', 'failed')",
+        )
+        .bind(registry_types::event::priority::RESCAN)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)?;
+        get(&row, "slot")
+    }
+
     async fn rescan_page(
         &self,
         adapter: &str,
         version: &str,
         epoch: &str,
+        since: Millis,
         media_types: &[String],
         after: Option<&str>,
         limit: i64,
@@ -270,17 +293,18 @@ impl TrustRepo for SqlStore {
             return Ok(Vec::new());
         }
         let types: Vec<String> = (0..media_types.len())
-            .map(|i| format!("${}", i + 6))
+            .map(|i| format!("${}", i + 7))
             .collect();
         let sql = format!(
             "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
              WHERE d.current = 1
-               AND (d.state IN ('published', 'yanked', 'awaiting_review')
+               AND (d.state IN ('scanning', 'published', 'yanked', 'awaiting_review')
                     OR (d.state = 'quarantined'
                         AND (d.reason IS NULL OR d.reason <> 'lifecycle.admin_quarantine')))
                AND a.digest > $1
                AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.digest = a.digest
-                    AND v.adapter = $2 AND v.adapter_version = $3 AND v.db_epoch = $4)
+                    AND v.adapter = $2 AND v.adapter_version = $3 AND v.db_epoch = $4
+                    AND v.created_at >= $6)
                AND a.media_type IN ({})
              ORDER BY a.digest LIMIT $5",
             types.join(", ")
@@ -290,7 +314,8 @@ impl TrustRepo for SqlStore {
             .bind(adapter.to_owned())
             .bind(version.to_owned())
             .bind(epoch.to_owned())
-            .bind(limit);
+            .bind(limit)
+            .bind(since);
         for m in media_types {
             q = q.bind(m.clone());
         }

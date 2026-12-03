@@ -175,8 +175,10 @@ pub fn reevaluate_decision_job(repo: RepoId, artifact: ArtifactId, at: Millis) -
 pub fn rescan_fanout_job(adapter: &str, version: &str, epoch: &str, run: RowId) -> NewJob {
     NewJob {
         kind: kind::RESCAN_FANOUT.to_owned(),
+        // One job per run: an epoch announced again is a new run, never
+        // the earlier run's job re-armed (story 3.3 review F12).
         idempotency_key: format!(
-            "rescan:{}:{}:{}",
+            "rescan:{}:{}:{}:{run}",
             key_part(adapter),
             key_part(version),
             key_part(epoch)

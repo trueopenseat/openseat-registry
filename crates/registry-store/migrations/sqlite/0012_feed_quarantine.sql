@@ -26,9 +26,11 @@ CREATE TABLE rescan_runs (
     cursor TEXT,
     enqueued INTEGER NOT NULL,
     state TEXT NOT NULL,
-    finished_at INTEGER,
-    UNIQUE (adapter, adapter_version, db_epoch)
+    finished_at INTEGER
 ) STRICT;
+-- One row per run: an epoch announced again starts a new run, and the
+-- earlier run keeps its history (story 3.3 review F12).
+CREATE INDEX rescan_runs_adapter ON rescan_runs (adapter, state);
 
 CREATE TABLE exemptions (
     id TEXT PRIMARY KEY NOT NULL,
