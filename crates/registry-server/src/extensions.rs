@@ -10,6 +10,14 @@
 //! digest and replayed from the events at start; other processes pick it
 //! up by following the events. Scripts are operator-installed only (PRD
 //! OQ-45): config is the operator's, the API takes an installation admin.
+//!
+//! `[extensions.repo_types]` must be identical on every process of one
+//! installation (the same names, the same scripts): a config-managed type
+//! is owned per process, and each process records its own config script
+//! at start. A process that follows a load of a config-managed type with
+//! another digest than the one it holds, or a config load of a type it
+//! does not configure, logs a warning and keeps what it has; which process
+//! alone records config loads is left to the HA work (deferred-work).
 
 use crate::config::Config;
 use registry_ext::{ExtLimits, LoadError, Pool, StarlarkType};
@@ -59,6 +67,9 @@ pub struct Extensions {
     /// keeps failing for a passing reason is given up after
     /// [`MAX_APPLY_ATTEMPTS`] polls instead of being retried forever.
     attempts: std::sync::Mutex<HashMap<String, u32>>,
+    /// Config-managed types another process recorded differently, by
+    /// name: the digest it recorded (warned once per digest).
+    mismatched: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 /// Polls a recorded load is retried for before it is given up (logged).
@@ -118,6 +129,32 @@ impl Extensions {
             seen: AtomicI64::new(0),
             loading: tokio::sync::Mutex::new(()),
             attempts: Default::default(),
+            mismatched: Default::default(),
+        }
+    }
+
+    /// The config-managed types whose recorded script differs from this
+    /// process's configuration (name → the digest recorded elsewhere).
+    /// Each was logged as a warning when it was seen.
+    pub fn config_mismatches(&self) -> BTreeMap<String, String> {
+        self.mismatched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Warns, once per digest, that another process recorded `digest` for
+    /// `name` against this process's configuration.
+    fn mismatch(&self, name: &str, digest: &str, held: Option<&str>) {
+        let mut m = self.mismatched.lock().unwrap_or_else(|p| p.into_inner());
+        if m.get(name).map(String::as_str) == Some(digest) {
+            return;
+        }
+        m.insert(name.to_owned(), digest.to_owned());
+        if self.config_types.contains(name) {
+            tracing::warn!(repo_type = %name, recorded_digest = %digest, held_digest = ?held, "another process recorded another script for a type this process's [extensions.repo_types] manages; the config must be identical on every process; keeping this process's script");
+        } else {
+            tracing::warn!(repo_type = %name, recorded_digest = %digest, "another process's [extensions.repo_types] manages a type this process does not configure; the config must be identical on every process; the type is not loaded here");
         }
     }
 
@@ -207,7 +244,11 @@ impl Extensions {
                 .await?;
             }
         }
-        if self.apply(repos, &latest).await {
+        // This process's config wins at its own start (recorded above): an
+        // earlier record of a type it configures is no mismatch.
+        let mut others = latest;
+        others.retain(|name, _| !self.config_types.contains(name));
+        if self.apply(repos, &others).await {
             self.seen.fetch_max(seq, Ordering::SeqCst);
         }
         Ok(())
@@ -219,14 +260,26 @@ impl Extensions {
     async fn apply(&self, repos: &Repos<SqlStore>, latest: &BTreeMap<String, Value>) -> bool {
         let mut done = true;
         for (name, p) in latest {
-            if p.get("source").and_then(Value::as_str) != Some(Source::Api.as_str())
-                || self.config_types.contains(name)
-            {
-                continue;
-            }
             let Some(digest) = p.get("script_digest").and_then(Value::as_str) else {
                 continue;
             };
+            let source = p.get("source").and_then(Value::as_str);
+            if self.config_types.contains(name) {
+                // Owned by this process's config: kept, but a process
+                // configured otherwise is the operator's to fix.
+                let held = repos.types().get(name);
+                let held = held.as_ref().and_then(|t| t.script_digest());
+                if held != Some(digest) {
+                    self.mismatch(name, digest, held);
+                }
+                continue;
+            }
+            if source != Some(Source::Api.as_str()) {
+                if source == Some(Source::Config.as_str()) {
+                    self.mismatch(name, digest, None);
+                }
+                continue;
+            }
             let held = repos.types().get(name);
             if held.as_ref().and_then(|t| t.script_digest()) == Some(digest) {
                 continue;

@@ -340,6 +340,49 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
             sha256(&stub_text()),
             "validated by the first script"
         );
+
+        // This process's own earlier record is no mismatch.
+        let state = reg.state();
+        assert!(
+            state.extensions.config_mismatches().is_empty(),
+            "{:?}",
+            state.extensions.config_mismatches()
+        );
+        // Another process, configured with the old script, records it: this
+        // process keeps its own script and warns about the difference; a
+        // config load of a type it does not configure is warned about too.
+        let mut ob = registry_store::Outbox::new();
+        for (name, digest) in [
+            ("stubstar", sha256(&stub_text())),
+            ("elsewhere", sha256("x")),
+        ] {
+            ob.event(registry_store::NewEvent::new(
+                registry_types::event::REPO_TYPE_LOADED,
+                &registry_types::Principal::system(),
+                registry_types::event::subject::REPO_TYPE,
+                name,
+                json!({
+                    "name": name, "script_digest": digest, "previous_digest": null,
+                    "source": "config", "api": 1, "repositories": 0,
+                }),
+            ));
+        }
+        registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+            .await
+            .unwrap();
+        state
+            .extensions
+            .follow(&state.repos, &state.store)
+            .await
+            .unwrap();
+        let m = state.extensions.config_mismatches();
+        assert_eq!(m.get("stubstar"), Some(&sha256(&stub_text())), "{m:?}");
+        assert_eq!(m.get("elsewhere"), Some(&sha256("x")), "{m:?}");
+        assert_eq!(
+            state.repos.types().get("stubstar").unwrap().script_digest(),
+            Some(sha256(&b_text).as_str()),
+            "the config of this process still serves"
+        );
         reg.stop().await;
     }
 }
@@ -663,6 +706,23 @@ async fn pool_free(reg: &common::Reg) {
     panic!("the abandoned evaluation did not stop");
 }
 
+/// Waits until every render job queued so far has ended and no
+/// evaluation thread is alive.
+async fn settled(reg: &common::Reg) {
+    for _ in 0..600 {
+        let open = reg
+            .jobs("index.render")
+            .await
+            .iter()
+            .any(|j| j["state"] != "done" && j["state"] != "dead");
+        if !open && reg.state().extensions.pool().live() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the render jobs did not end");
+}
+
 const QUICK_JOBS: &str = r#"
 [jobs]
 poll_interval = "50ms"
@@ -741,6 +801,10 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
                     .map_or(0, Vec::len)
             }
         };
+
+        // The pool's one place is free of the start's render jobs (their
+        // root docs), so what follows meets only the evaluations it makes.
+        settled(&reg).await;
 
         // A wall-clock breach: 503, nothing staged, no verdict.
         let r = reg.upload("sleeper", "demo", "1.0", archive.clone()).await;
@@ -932,6 +996,58 @@ async fn a_load_on_one_process_reaches_another() {
         assert_eq!(r.json()["previous_digest"], sha256(&b_text));
         reg_a.stop().await;
         reg_b.stop().await;
+    }
+}
+
+/// Readers that ask for a virtual view nobody has rendered yet share one
+/// render (story 4.2 review decision 4): the type runs once, not once per
+/// reader, and no reader is turned away by a full extension pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_of_a_cold_virtual_view_share_one_render() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        // A render slow enough that the readers overlap it.
+        let script = probe(
+            "slowview",
+            "pass",
+            "n = 0\n    for i in range(300000):\n        n += 1",
+        );
+        let r = load_type(&reg, "slowview", &script).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg, "slows", "slowview").await;
+        let r = reg
+            .upload(
+                "slows",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", None, None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "vslow", "kind": "virtual", "repo_type": "slowview",
+                        "config": { "members": ["slows"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let before = reg.state().repos.view_renders();
+        let readers: Vec<_> = (0..12)
+            .map(|_| reg.get("/default/vslow/simple/demo/"))
+            .collect();
+        let answers = futures_util::future::join_all(readers).await;
+        for a in &answers {
+            assert_eq!(a.status, StatusCode::OK, "{}", a.json());
+            assert_eq!(a.body, answers[0].body);
+        }
+        assert_eq!(reg.state().repos.view_renders() - before, 1, "one render");
+        reg.stop().await;
     }
 }
 

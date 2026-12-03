@@ -11,7 +11,13 @@
 //! archive never reads the rest. `.tar.gz` is a stream and is walked from
 //! the front; zip is read through its central directory, member by member.
 //! Every byte the host inflates or copies for the script is charged to the
-//! call's `read` limit.
+//! call's `read` limit, once per call: a second walk over bytes an earlier
+//! walk of the same call inflated is not charged again.
+//!
+//! A path that repeats in an archive, compared after normalisation (`./`,
+//! empty segments and a trailing `/` dropped), fails closed: extractors
+//! disagree on which copy wins, so a walk that meets a repeat ends in
+//! error, and a zip whose central directory repeats a path is unreadable.
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use openseat_starlark_host::HostFault;
@@ -19,7 +25,7 @@ use registry_repo::types::ArchiveReader;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -115,6 +121,39 @@ pub struct Archive {
     zip: Option<Option<Arc<Vec<ZipMember>>>>,
     /// The whole member list, once a call asked for it.
     index: Option<Option<Arc<Vec<Entry>>>>,
+    /// Bytes of the `.tar.gz` stream this call has charged: a walk is
+    /// charged only past them.
+    tar_charged: u64,
+    /// The same per zip member (central-directory order).
+    zip_charged: Vec<u64>,
+    /// A walk of this call met a repeated path: every later walk fails.
+    repeated: bool,
+}
+
+/// A member path as extractors resolve it: `./`, empty segments and a
+/// trailing `/` dropped. Two members with one normalised path are one
+/// file on disk, whichever copy an extractor keeps.
+fn normalised(path: &str) -> String {
+    path.split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Charges only the bytes past `charged`, the high-water mark of the
+/// stream it counts, so a re-walk of one call is not charged again.
+fn charge_past(
+    charge: &mut dyn Charge,
+    charged: &mut u64,
+    pos: u64,
+    n: u64,
+) -> Result<(), HostFault> {
+    let end = pos + n;
+    if end > *charged {
+        charge.read(end - *charged)?;
+        *charged = end;
+    }
+    Ok(())
 }
 
 /// Bytes counted as they are inflated; a refused charge stops the reader.
@@ -122,17 +161,21 @@ struct Counted<'c, R> {
     inner: R,
     charge: &'c mut dyn Charge,
     fault: Rc<RefCell<Option<HostFault>>>,
+    /// Bytes given so far, and the call's high-water mark of the stream.
+    pos: u64,
+    charged: &'c mut u64,
 }
 
 impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0
-            && let Err(f) = self.charge.read(n as u64)
+            && let Err(f) = charge_past(self.charge, self.charged, self.pos, n as u64)
         {
             *self.fault.borrow_mut() = Some(f);
             return Err(std::io::Error::other("read limit"));
         }
+        self.pos += n as u64;
         Ok(n)
     }
 }
@@ -205,6 +248,9 @@ impl Archive {
             format: None,
             zip: None,
             index: None,
+            tar_charged: 0,
+            zip_charged: Vec::new(),
+            repeated: false,
         }
     }
 
@@ -239,6 +285,9 @@ impl Archive {
         charge: &mut dyn Charge,
         visit: &mut dyn FnMut(&Entry, &mut dyn Read) -> Step,
     ) -> Result<End, HostFault> {
+        if self.repeated {
+            return Ok(End::Error);
+        }
         match self.format() {
             None => Ok(End::Error),
             Some(Format::TarGz) => self.walk_tar(inflate, charge, visit),
@@ -265,12 +314,16 @@ impl Archive {
             inner: gz,
             charge,
             fault: Rc::clone(&fault),
+            pos: 0,
+            charged: &mut self.tar_charged,
         };
         let mut archive = tar::Archive::new(counted);
+        let mut repeated = false;
         let end = (|| {
             let Ok(entries) = archive.entries() else {
                 return End::Error;
             };
+            let mut seen = HashSet::new();
             for (i, entry) in entries.enumerate() {
                 if i >= MAX_ENTRIES {
                     return End::Error;
@@ -295,6 +348,12 @@ impl Archive {
                 } else {
                     None
                 };
+                // A repeated path fails closed: the visitor never sees
+                // a second copy.
+                if !seen.insert(normalised(&path)) {
+                    repeated = true;
+                    return End::Error;
+                }
                 let e = Entry {
                     path,
                     size,
@@ -316,6 +375,7 @@ impl Archive {
             }
         })();
         drop(archive);
+        self.repeated |= repeated;
         let fault = fault.borrow_mut().take();
         match fault {
             Some(f) => Err(f),
@@ -436,6 +496,11 @@ impl Archive {
             });
             at = name_at + n + x + c;
         }
+        // A repeated path fails closed, as in a `.tar.gz` walk.
+        let mut seen = HashSet::new();
+        if !out.iter().all(|m| seen.insert(normalised(&m.entry.path))) {
+            return Ok(None);
+        }
         // Members never share or overlap their bytes, and all sit before
         // the central directory: a reader that walks the local headers
         // then sees the same members as this one.
@@ -460,11 +525,11 @@ impl Archive {
     /// that does not repeat the central directory's name and method, or
     /// data past the archive's end). The CRC and size are checked as the
     /// bytes go by ([`LazyZip`]).
-    fn open_member(&self, m: &ZipMember) -> Option<Box<dyn Read>> {
+    fn open_member(reader: &ArchiveReader, m: &ZipMember) -> Option<Box<dyn Read>> {
         if m.encrypted || !(m.method == 0 || m.method == 8) {
             return None;
         }
-        let h = read_exact_at(&self.reader, m.local_offset, 30)?;
+        let h = read_exact_at(reader, m.local_offset, 30)?;
         if le32(&h, 0) != 0x0403_4b50 || le16(&h, 8) != m.method {
             return None;
         }
@@ -472,15 +537,15 @@ impl Archive {
         if n != m.name.len() as u64 {
             return None;
         }
-        let name = read_exact_at(&self.reader, m.local_offset + 30, m.name.len())?;
+        let name = read_exact_at(reader, m.local_offset + 30, m.name.len())?;
         if name != m.name {
             return None;
         }
         let data_at = m.local_offset + 30 + n + x;
-        if data_at.saturating_add(m.compressed) > self.reader.size() {
+        if data_at.saturating_add(m.compressed) > reader.size() {
             return None;
         }
-        let raw = self.reader.stream_from(data_at).take(m.compressed);
+        let raw = reader.stream_from(data_at).take(m.compressed);
         Some(if m.method == 8 {
             Box::new(DeflateDecoder::new(raw))
         } else {
@@ -499,13 +564,17 @@ impl Archive {
         };
         let budget = inflate.min(MAX_UNPACKED);
         let mut unpacked = 0u64;
-        for m in members.iter() {
+        if self.zip_charged.len() != members.len() {
+            self.zip_charged = vec![0; members.len()];
+        }
+        for (m, charged) in members.iter().zip(self.zip_charged.iter_mut()) {
             // A visitor that reads a member gets its bytes; one that only
             // looks at the entry costs nothing more.
             let mut lazy = LazyZip {
-                archive: self,
+                reader: &self.reader,
                 member: m,
                 charge: &mut *charge,
+                charged,
                 open: None,
                 fault: None,
                 unpacked: &mut unpacked,
@@ -791,9 +860,11 @@ impl Archive {
 /// a chunk at a time, and checked against the central directory's size
 /// and CRC as they go (an error at the end when they differ).
 struct LazyZip<'a> {
-    archive: &'a Archive,
+    reader: &'a ArchiveReader,
     member: &'a ZipMember,
     charge: &'a mut dyn Charge,
+    /// This member's bytes already charged in this call.
+    charged: &'a mut u64,
     /// `None` until the first read; then the open member, or `None` when
     /// it cannot be read.
     open: Option<Option<ZipStream>>,
@@ -816,13 +887,11 @@ impl Read for LazyZip<'_> {
             self.open = Some(if *self.unpacked > self.budget {
                 None
             } else {
-                self.archive
-                    .open_member(self.member)
-                    .map(|inner| ZipStream {
-                        inner,
-                        crc: flate2::Crc::new(),
-                        total: 0,
-                    })
+                Archive::open_member(self.reader, self.member).map(|inner| ZipStream {
+                    inner,
+                    crc: flate2::Crc::new(),
+                    total: 0,
+                })
             });
         }
         let Some(Some(s)) = &mut self.open else {
@@ -840,7 +909,7 @@ impl Read for LazyZip<'_> {
             }
             return Ok(0);
         }
-        if let Err(f) = self.charge.read(n as u64) {
+        if let Err(f) = charge_past(self.charge, self.charged, s.total, n as u64) {
             self.fault = Some(f);
             return Err(std::io::Error::other("read limit"));
         }
@@ -1273,6 +1342,93 @@ mod tests {
                 .map(|t| t.len()),
             Some(1024)
         );
+    }
+
+    #[test]
+    fn a_path_that_repeats_once_normalised_fails_closed() {
+        use tar::EntryType as T;
+        // Every spelling of one path: an extractor writes one file, and
+        // which copy wins differs between them.
+        for second in ["a", "./a", "a/", ".//a"] {
+            let tar = raw_tar(
+                &[
+                    (b"a", b"first", T::Regular, None),
+                    (second.as_bytes(), b"second", T::Regular, None),
+                ],
+                true,
+            );
+            let zip = crate::kit::zip(&[("a", b"first"), (second, b"second")]);
+            for (format, bytes) in [("tar.gz", tar), ("zip", zip)] {
+                let read =
+                    |a: &mut Archive| a.read_text("a", None, MAX_UNPACKED, &mut Free).unwrap();
+                // A `.tar.gz` lookup stops at the first copy and never
+                // sees a repeat past it (host-api-v1); a zip's central
+                // directory shows every repeat.
+                let first = (format == "tar.gz").then(|| "first".to_owned());
+                assert_eq!(read(&mut open(bytes.clone())), first, "{format} {second}");
+                let mut a = open(bytes.clone());
+                assert_eq!(a.list(&mut Free).unwrap(), None, "{format} {second}");
+                // Once a walk of the call has met the repeat, nothing is
+                // read from the archive.
+                assert_eq!(read(&mut a), None, "{format} {second}");
+                assert_eq!(a.sha256("a", &mut Free).unwrap(), None, "{format} {second}");
+                let (_, why) = open(bytes.clone())
+                    .entries(None, None, MAX_UNPACKED, &mut Free)
+                    .unwrap();
+                assert_eq!(why, "error", "{format} {second}");
+                assert_eq!(tree(bytes, ""), None, "{format} {second}");
+            }
+        }
+        // A walk that reaches the repeat before the member it looks for
+        // refuses too.
+        let tar = raw_tar(
+            &[
+                (b"a", b"1", T::Regular, None),
+                (b"./a", b"2", T::Regular, None),
+                (b"b", b"3", T::Regular, None),
+            ],
+            true,
+        );
+        assert_eq!(
+            open(tar)
+                .read_text("b", None, MAX_UNPACKED, &mut Free)
+                .unwrap(),
+            None
+        );
+        // Distinct paths stay readable.
+        let zip = crate::kit::zip(&[("a", b"1"), ("a/b", b"2"), ("./c", b"3")]);
+        assert!(open(zip).list(&mut Free).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_call_charges_each_inflated_byte_once() {
+        let big = vec![b'x'; 1 << 20];
+        let files: &[(&str, &[u8])] = &[("pkg/a", b"small"), ("pkg/big", &big)];
+        for (format, bytes) in [
+            ("tar.gz", crate::kit::tar_gz(files)),
+            ("zip", crate::kit::zip(files)),
+        ] {
+            let mut a = open(bytes);
+            let mut c = Count::default();
+            assert!(a.git_tree_hash("pkg", &mut c).unwrap().is_some());
+            let once = c.0;
+            assert!(once >= 1 << 20, "{format}: {once}");
+            // Every later walk goes over bytes this call has inflated.
+            assert!(a.sha256("pkg/big", &mut c).unwrap().is_some());
+            assert!(
+                a.read_text("pkg/big", Some(MAX_READ), MAX_UNPACKED, &mut c)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(a.list(&mut c).unwrap().is_some());
+            a.entries(None, None, MAX_UNPACKED, &mut c).unwrap();
+            assert_eq!(c.0, once, "{format}: a re-walk was charged again");
+            // A new call is charged afresh.
+            let mut fresh = Count::default();
+            let mut b = Archive::new(a.reader.clone());
+            assert!(b.sha256("pkg/big", &mut fresh).unwrap().is_some());
+            assert!(fresh.0 >= 1 << 20, "{format}");
+        }
     }
 
     #[test]

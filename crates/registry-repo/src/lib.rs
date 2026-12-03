@@ -186,6 +186,9 @@ pub struct Repos<S> {
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
+    /// View renders in progress, one per view key: readers of a view that
+    /// is not cached yet share one render (single-flight).
+    view_flights: views::Flights,
 }
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
@@ -225,6 +228,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            view_flights: views::Flights::default(),
         }
     }
 

@@ -642,7 +642,17 @@ fn load_on_thread(
         {
             let mut eval = evaluator(&module, state);
             eval.eval_module(prelude_ast, prelude_globals())
-                .map_err(|e| Failure::Script(format!("the prelude: {}", describe(&e))))?;
+                .map_err(|e| {
+                    // A limit reached while the prelude runs (a wall clock
+                    // passed on a busy machine) is the limit, not a fault
+                    // of the prelude.
+                    match state.classify(&e, &eval, module.heap()) {
+                        Failure::Script(_) => {
+                            Failure::Script(format!("the prelude: {}", describe(&e)))
+                        }
+                        limit => limit,
+                    }
+                })?;
         }
         module
             .freeze()

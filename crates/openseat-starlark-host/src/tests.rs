@@ -98,6 +98,34 @@ fn fail_carries_code_and_message() {
 }
 
 #[test]
+fn a_wall_clock_passed_while_the_prelude_runs_is_the_limit() {
+    let l = Limits {
+        wall: Duration::ZERO,
+        ..limits()
+    };
+    let r = Script::load(
+        "t.star",
+        "def f():\n    pass\n",
+        PRELUDE,
+        &["f"],
+        &l,
+        TestHost,
+    )
+    .result
+    .map(|_| ());
+    assert!(
+        matches!(
+            r,
+            Err(Failure::Limit {
+                kind: LimitKind::WallClock,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+}
+
+#[test]
 fn each_limit_is_named() {
     let spin =
         "def f():\n    n = 0\n    for i in range(100000000):\n        n += i\n    return n\n";

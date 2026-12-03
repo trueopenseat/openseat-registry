@@ -28,13 +28,46 @@ use bytes::Bytes;
 use registry_blob::{ByteRange, ReadGrant};
 use registry_lifecycle::snapshot;
 use registry_store::{Blob, Repository, SnapshotDay, Store, StoreError, ViewDoc};
-use registry_types::id::RowId;
+use registry_types::id::{RepoId, RowId};
 use registry_types::{Error, RegistryCode, RepoKind, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+/// View renders in progress, by repository and view key.
+pub(crate) type Flights =
+    Arc<std::sync::Mutex<std::collections::HashMap<(RepoId, String), Arc<tokio::sync::Mutex<()>>>>>;
+
+/// A reader's place in a view key's flight; the last one out removes it.
+struct Flight<'a> {
+    flights: &'a Flights,
+    key: (RepoId, String),
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<'a> Flight<'a> {
+    fn join(flights: &'a Flights, key: (RepoId, String)) -> Self {
+        let turn = flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        Self { flights, key, turn }
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut f = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        // The map's handle and this one: nobody else waits on the key.
+        if Arc::strong_count(&self.turn) == 2 {
+            f.remove(&self.key);
+        }
+    }
+}
 
 /// How often a hit on a cached view doc refreshes its `last_used_at`
 /// (review F5): eviction idle times must be well above it.
@@ -235,9 +268,36 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         };
         let doc = self
-            .render_view(repo, &t, &ctx, &key, &doc_key, input)
+            .render_view_once(repo, &t, &ctx, &key, &doc_key, input)
             .await?;
         self.serve_view_doc(&doc, if_none_match).await
+    }
+
+    /// [`Self::render_view`], once per view key at a time: readers that
+    /// miss the cache together wait for the first one's render and read
+    /// what it stored, so a cold view runs its type once, not once per
+    /// reader. A reader whose turn comes after a failed render renders
+    /// itself.
+    async fn render_view_once(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        ctx: &RenderCtx,
+        key: &str,
+        doc_key: &str,
+        input: Input,
+    ) -> Result<ViewDoc> {
+        let flight = Flight::join(&self.view_flights, (repo.id, key.to_owned()));
+        let _turn = flight.turn.lock().await;
+        if let Some(hit) = self
+            .store
+            .view_doc(repo.id, key, doc_key, DEFAULT_VARIANT)
+            .await?
+        {
+            self.touch(&hit).await;
+            return Ok(hit);
+        }
+        self.render_view(repo, t, ctx, key, doc_key, input).await
     }
 
     /// Renders a view's documents through the type, stores them under

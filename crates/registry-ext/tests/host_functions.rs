@@ -346,11 +346,12 @@ fn malformed_archives_end_in_none_or_a_limit_never_a_panic() {
             );
         }
         if name == "gzip-bomb" {
-            // Listing stops at the unpack bound; walking it again goes
-            // past the call's read limit.
-            assert_eq!(e.code, LIMIT_EXCEEDED, "{name}: {e:?}");
+            // Each walk stops at the unpack bound. Walking the same bytes
+            // again is not charged again (once per byte per call), so the
+            // read limit is never reached: the walks end, or the wall
+            // clock ends them.
             assert!(
-                e.message.starts_with("validate: read limit"),
+                !e.message.starts_with("validate: read limit"),
                 "{}",
                 e.message
             );

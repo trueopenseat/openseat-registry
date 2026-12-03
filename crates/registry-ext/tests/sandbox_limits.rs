@@ -5,7 +5,9 @@
 
 use openseat_starlark_host::Failure;
 use openseat_starlark_host::Limits;
-use registry_ext::{BAD_RESULT, ExtLimits, LIMIT_EXCEEDED, SCRIPT_ERROR, StarlarkType, kit};
+use registry_ext::{
+    BAD_RESULT, ExtLimits, LIMIT_EXCEEDED, PURL_MISMATCH, SCRIPT_ERROR, StarlarkType, kit,
+};
 use registry_repo::types::*;
 use serde_json::json;
 use std::time::Duration;
@@ -39,7 +41,8 @@ def _burn(kind):
 
 def _art(u):
     return artifact(package = u["package"], version = u["version"], filename = u["filename"],
-                    media_type = "application/x-probe", purl = "pkg:generic/" + u["package"])
+                    media_type = "application/x-probe",
+                    purl = "pkg:generic/%s@%s" % (u["package"], u["version"]))
 
 def _facts(a):
     return {"purl": a["purl"]}
@@ -530,6 +533,42 @@ fn purl_facts_and_result_shapes_are_checked() {
 }
 
 #[test]
+fn a_purl_must_name_the_uploads_package_and_version() {
+    for (purl, ok) in [
+        ("pkg:generic/demo@1.0", true),
+        ("pkg:generic/ns/demo@1%2E0?arch=x", true),
+        ("pkg:generic/other@1.0", false),
+        ("pkg:generic/demo@2.0", false),
+        ("pkg:generic/demo/x@1.0", false),
+        ("pkg:generic/demo", false),
+    ] {
+        let t = probe(
+            1,
+            &script(
+                &format!("return dict(_art(u), purl = '{purl}')"),
+                "pass",
+                "pass",
+                "pass",
+            ),
+            ExtLimits::default(),
+        )
+        .unwrap();
+        let a = ArchiveReader::from_bytes(archive());
+        let out = t.validate(&upload(), &a);
+        if ok {
+            assert!(out.is_ok(), "{purl}: {out:?}");
+            continue;
+        }
+        let e = out.expect_err(purl);
+        assert_eq!(e.code, PURL_MISMATCH, "{purl}: {e:?}");
+        assert!(e.is_refusal(), "the upload is refused: {purl}");
+        let e = e.into_error();
+        assert_eq!(e.code.as_str(), "artifact.invalid");
+        assert_eq!(e.detail.as_ref().unwrap()["type_code"], PURL_MISMATCH);
+    }
+}
+
+#[test]
 fn a_script_error_is_the_operators_fault() {
     let t = probe(
         1,
@@ -602,7 +641,13 @@ fn one_operation_can_allocate_past_the_heap_limit_before_it_is_stopped() {
             "pass",
             "pass",
         ),
-        small(),
+        // A wall clock no busy machine reaches: the heap is what stops it
+        // (an abandoned call reports no usage).
+        {
+            let mut l = small();
+            l.validate.wall = Duration::from_secs(10);
+            l
+        },
     )
     .unwrap();
     let out = t.call(

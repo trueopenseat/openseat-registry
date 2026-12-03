@@ -35,6 +35,9 @@ pub const LIMIT_EXCEEDED: &str = "ext.limit_exceeded";
 pub const SCRIPT_ERROR: &str = "ext.script_error";
 /// The type code of a returned value of the wrong shape.
 pub const BAD_RESULT: &str = "ext.bad_result";
+/// The type code of a refusal whose purl names another package or
+/// version than the upload (host-api-v1 What the host checks).
+pub const PURL_MISMATCH: &str = "ext.purl_mismatch";
 
 const PRELUDE: &str = include_str!("prelude.star");
 const FUNCTIONS: &[&str] = &["validate", "facts", "render_package", "render_root"];
@@ -320,6 +323,36 @@ fn failure_to_type_error(function: &str, f: Failure) -> TypeError {
 
 fn bad(function: &str, m: impl std::fmt::Display) -> TypeError {
     TypeError::fault(RegistryCode::ExtBadResult, format!("{function}: {m}"))
+}
+
+/// The name and version of a purl that starts with `prefix`
+/// (`pkg:<type>/`), percent-decoded: the last path segment before the
+/// version, and the version before any qualifiers or subpath. `None` when
+/// it has no version, or an escape is malformed or not UTF-8.
+fn purl_name_version(purl: &str, prefix: &str) -> Option<(String, String)> {
+    let rest = purl.strip_prefix(prefix)?;
+    let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+    let rest = rest.split_once('?').map_or(rest, |(r, _)| r);
+    let (path, version) = rest.rsplit_once('@')?;
+    let name = path.trim_matches('/').rsplit('/').next()?;
+    Some((percent_decode(name)?, percent_decode(version)?))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn string_field(o: &Json, key: &str) -> Option<String> {
@@ -614,6 +647,22 @@ impl RepoType for StarlarkType {
                 format!("the purl must start with `{prefix}`"),
             ));
         }
+        // The purl names the upload, as the host does: a script that takes
+        // the name or version from the archive cannot record another
+        // package's identity. Deterministic for one script and one
+        // archive, so a refusal.
+        match purl_name_version(&a.purl, &prefix) {
+            Some((name, version)) if name == up.package && version == up.version => {}
+            _ => {
+                return Err(TypeError::new(
+                    PURL_MISMATCH,
+                    format!(
+                        "the purl `{}` does not name the upload `{}` version `{}`",
+                        a.purl, up.package, up.version
+                    ),
+                ));
+            }
+        }
         Ok(a)
     }
 
@@ -773,6 +822,25 @@ mod tests {
         let e = StarlarkType::try_load_in(&Pool::new(4), "bad.star", "x = (", ExtLimits::default())
             .unwrap_err();
         assert_eq!(e.fault, None, "{e}");
+    }
+
+    #[test]
+    fn a_purls_name_and_version_are_read_percent_decoded() {
+        let p = "pkg:generic/";
+        let nv = |purl: &str| purl_name_version(purl, p);
+        let pair = |n: &str, v: &str| Some((n.to_owned(), v.to_owned()));
+        assert_eq!(nv("pkg:generic/demo@1.0"), pair("demo", "1.0"));
+        assert_eq!(
+            nv("pkg:generic/ns/demo@1.0%2Blocal"),
+            pair("demo", "1.0+local")
+        );
+        assert_eq!(
+            nv("pkg:generic/%40ns/d%C3%A9mo@1?arch=x#sub/p"),
+            pair("démo", "1")
+        );
+        assert_eq!(nv("pkg:generic/demo"), None, "no version");
+        assert_eq!(nv("pkg:generic/demo@1%2"), None, "a cut escape");
+        assert_eq!(nv("pkg:generic/demo@%FF"), None, "not UTF-8");
     }
 
     #[test]

@@ -53,7 +53,7 @@ def validate(u):
     if m["name"] != u["package"]:
         fail("big.mismatch", m["name"])
     return artifact(package = u["package"], version = u["version"], filename = u["filename"],
-                    media_type = "application/x-big", purl = "pkg:generic/" + u["package"])
+                    media_type = "application/x-big", purl = "pkg:generic/%s@%s" % (u["package"], u["version"]))
 
 def facts(a):
     return {"purl": a["purl"], "name": _manifest()["name"]}
@@ -124,8 +124,8 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
 
     // A script that walks into the 1 GiB member, as far as one walk may
     // unpack (`MAX_UNPACKED`): listing past it and hashing it stream
-    // through it, never holding it. The read limit is raised to its cap
-    // so both walks run to their bound.
+    // through it, never holding it. The read limit and wall clock are
+    // raised to their caps so both walks run to their bound.
     let walker = SCRIPT
         .replace(
             "def validate(u):\n    m = _manifest()",
@@ -146,9 +146,12 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
     );
     let grew = peak_rss().saturating_sub(before);
     assert!(out.result.is_ok(), "{:?}", out.result);
-    assert!(
-        out.usage.read >= 2 * registry_ext::MAX_UNPACKED,
-        "both walks went through the large member: {:?}",
+    // Both walks went through the large member to the bound; the second
+    // went over bytes the first had inflated, so they are charged once.
+    assert_eq!(
+        out.usage.read,
+        registry_ext::MAX_UNPACKED,
+        "charged once per byte: {:?}",
         out.usage
     );
     assert!(
