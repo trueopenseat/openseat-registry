@@ -94,6 +94,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-worker-kit",
             "registry-cli",
             "registry-ext",
+            "registry-eco-pypi",
             "registry-testkit",
             "registry-auth",
             "openseat-token",
@@ -111,6 +112,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "registry-adapter-kit",
         &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    // E07 (spine capability map): a native repository type reaches the
+    // host only through the RepoType contract.
+    (
+        "registry-eco-pypi",
+        &["registry-repo", "registry-types", "openseat-error"],
     ),
     ("openseat-starlark-host", &[]),
     (

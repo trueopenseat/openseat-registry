@@ -5,6 +5,7 @@
 
 pub mod ci_issuer;
 pub mod idp;
+pub mod pypi;
 pub mod replica;
 pub mod upstream;
 

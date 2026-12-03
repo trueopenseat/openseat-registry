@@ -86,16 +86,24 @@ impl Upstream {
         Self { agent }
     }
 
-    /// GETs a document of at most `max` bytes. `None` when the upstream
+    /// GETs a document of at most `max` bytes, with `accept` as its
+    /// `Accept` header when given. `None` when the upstream
     /// says it has none (404 or 410).
-    pub async fn get_doc(&self, url: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    pub async fn get_doc(
+        &self,
+        url: &str,
+        max: u64,
+        accept: Option<&str>,
+    ) -> Result<Option<Vec<u8>>> {
         let agent = self.agent.clone();
         let target = url.to_owned();
+        let accept = accept.map(str::to_owned);
         tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
-            let mut resp = agent
-                .get(&target)
-                .call()
-                .map_err(|e| unreachable(&target, e))?;
+            let mut req = agent.get(&target);
+            if let Some(a) = &accept {
+                req = req.header("accept", a);
+            }
+            let mut resp = req.call().map_err(|e| unreachable(&target, e))?;
             let status = resp.status().as_u16();
             if status == 404 || status == 410 {
                 return Ok(None);

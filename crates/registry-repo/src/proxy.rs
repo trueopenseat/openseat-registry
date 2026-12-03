@@ -64,6 +64,18 @@ impl Default for ProxyConfig {
     }
 }
 
+/// A repository type's proxy timings in this installation (config
+/// `[<type>.proxy]`, E07 R4): each proxy repository of the type may set
+/// its own (`proxy.metadata_refresh`, `proxy.sync`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeProxyTimings {
+    /// Upstream package metadata older than this is read again when its
+    /// document or a file of it is requested.
+    pub metadata_refresh: Duration,
+    /// Every observed package is read again this often without a request.
+    pub sync: Duration,
+}
+
 /// The shortest gap between two upstream reads of one package caused by
 /// requests for files it does not list (found upstream or not).
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
@@ -168,6 +180,88 @@ impl<S: Store + Send + Sync> Repos<S> {
         RepoSettings::parse(repo.kind, &repo.config)
     }
 
+    /// A proxy's metadata refresh interval and, when it has one, its sync
+    /// cadence: the repository's own, else its type's installation
+    /// default, else (refresh only) [`ProxyConfig::metadata_ttl`].
+    pub fn proxy_timings(&self, repo: &Repository) -> (Duration, Option<Duration>) {
+        let s = self.settings(repo).unwrap_or_default();
+        let t = self.type_proxy.get(&repo.repo_type);
+        (
+            s.metadata_refresh
+                .or(t.map(|t| t.metadata_refresh))
+                .unwrap_or(self.proxy.metadata_ttl),
+            s.sync.or(t.map(|t| t.sync)),
+        )
+    }
+
+    /// The `proxy.sync` jobs due now, one per proxy repository whose sync
+    /// cadence passed since this process last queued one (the scheduler's
+    /// housekeeping; a new scheduler queues each once at its start, which
+    /// re-reads only packages whose metadata is older than the cadence).
+    pub async fn due_syncs(&self) -> Result<Vec<registry_store::NewJob>> {
+        let now = std::time::Instant::now();
+        let mut out = Vec::new();
+        for repo in self.all_repositories(|r| r.kind == RepoKind::Proxy).await? {
+            let (_, Some(sync)) = self.proxy_timings(&repo) else {
+                continue;
+            };
+            let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+            if last
+                .get(&repo.id)
+                .is_some_and(|at| now.duration_since(*at) < sync)
+            {
+                continue;
+            }
+            last.insert(repo.id, now);
+            out.push(registry_store::kinds::proxy_sync_job(repo.id));
+        }
+        Ok(out)
+    }
+
+    /// The `proxy.sync` handler: every package the proxy observed upstream
+    /// whose metadata is older than its sync cadence is read again (the
+    /// read re-renders it). A package that fails is logged and left to the
+    /// next sync; the job fails only when the store does.
+    pub async fn sync_repo(&self, job: &Job) -> Result<Outbox> {
+        let repo_id: Option<RepoId> = job
+            .payload
+            .get("repo_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok());
+        let Some(repo) = (match repo_id {
+            Some(id) => self.store.repository(id).await?,
+            None => None,
+        }) else {
+            return Ok(Outbox::new());
+        };
+        let (_, Some(sync)) = self.proxy_timings(&repo) else {
+            return Ok(Outbox::new());
+        };
+        if repo.kind != RepoKind::Proxy {
+            return Ok(Outbox::new());
+        }
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .upstream_packages(repo.id, after.as_deref(), 500)
+                .await?;
+            let Some(last) = page.last().cloned() else {
+                break;
+            };
+            for package in page {
+                if self.checked_within(&repo, &package, sync).await? {
+                    continue;
+                }
+                if let Err(e) = self.refresh_package(&repo, &package).await {
+                    tracing::warn!(repo = %repo.id, package, error = %e, "upstream sync of a package failed");
+                }
+            }
+            after = Some(last);
+        }
+        Ok(Outbox::new())
+    }
+
     /// Fetches one package's upstream document and records what it lists
     /// (nothing, when the upstream has no such package), with a re-render
     /// of the package and the root in the same commit. Either way the
@@ -182,7 +276,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             .as_deref()
             .ok_or_else(|| kind_mismatch(repo))?;
         let url = codec.package_url(base, package);
-        let files: Vec<ObservedFile> = match self.upstream.get_doc(&url, self.proxy.max_doc).await?
+        let files: Vec<ObservedFile> = match self
+            .upstream
+            .get_doc(&url, self.proxy.max_doc, codec.accept())
+            .await?
         {
             None => Vec::new(),
             Some(body) => codec
@@ -283,10 +380,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         package: &str,
     ) -> Result<(Vec<UpstreamFile>, bool)> {
         let known = self.store.upstream_files(repo.id, package).await?;
-        if self
-            .checked_within(repo, package, self.proxy.metadata_ttl)
-            .await?
-        {
+        let (ttl, _) = self.proxy_timings(repo);
+        if self.checked_within(repo, package, ttl).await? {
             return Ok((known, false));
         }
         match Self::await_refresh(self.refresh_shared(repo, package), None).await {
@@ -505,7 +600,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             })?;
             let body = self
                 .upstream
-                .get_doc(&url, self.proxy.max_doc)
+                .get_doc(&url, self.proxy.max_doc, codec.accept())
                 .await?
                 .ok_or_else(|| unreachable(&url, "no top list"))?;
             let names = codec

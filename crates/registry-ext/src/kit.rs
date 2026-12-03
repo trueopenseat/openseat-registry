@@ -290,6 +290,8 @@ pub fn run(t: &dyn RepoType, case: &Value) -> Value {
                     size: f["size"].as_i64().unwrap_or(0),
                     yanked: f["yanked"].as_bool().unwrap_or(false),
                     facts: f.get("facts").cloned().unwrap_or(json!({})),
+                    uploaded_at: None,
+                    yank_reason: None,
                 })
                 .collect();
             docs(t.render_package(

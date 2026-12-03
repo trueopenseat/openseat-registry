@@ -71,6 +71,18 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
+/// `proxy.sync` (E07 R4): a proxy's observed packages, read again.
+struct SyncHandler(Repos<SqlStore>);
+
+impl InternalHandler for SyncHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.sync_repo(job))
+    }
+}
+
 /// `policy.reevaluate` (AD-65): a repository after a policy change, or
 /// one file at its min_age timer. No scans.
 struct ReevaluateHandler(Arc<AppState>);
@@ -242,8 +254,32 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
         sweep_federation_jti(state).await;
+        queue_proxy_syncs(state).await;
     }
     Ok(())
+}
+
+/// Queues a `proxy.sync` for each proxy whose sync cadence came round
+/// (E07 R4).
+async fn queue_proxy_syncs(state: &AppState) {
+    let due = match state.repos.due_syncs().await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "listing due proxy syncs failed");
+            return;
+        }
+    };
+    if due.is_empty() {
+        return;
+    }
+    let mut ob = Outbox::new();
+    for j in due {
+        ob.job(j);
+    }
+    match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now()).await {
+        Ok(_) => state.jobs.notify_enqueued(),
+        Err(e) => tracing::warn!(error = %e, "queueing proxy syncs failed"),
+    }
 }
 
 /// Quarantines what still waits on a scan that went dead when the
@@ -381,6 +417,7 @@ fn start_workers(
     let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
     let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
     let reevaluate: Arc<dyn InternalHandler> = Arc::new(ReevaluateHandler(state.clone()));
+    let sync: Arc<dyn InternalHandler> = Arc::new(SyncHandler(state.repos.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
@@ -388,6 +425,7 @@ fn start_workers(
         (kind::PROXY_SEED, "seed", seed),
         (kind::PROXY_SEED_PACKAGE, "seed-package", seed_package),
         (kind::POLICY_REEVALUATE, "reevaluate", reevaluate),
+        (kind::PROXY_SYNC, "sync", sync),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

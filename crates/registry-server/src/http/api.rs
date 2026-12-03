@@ -149,6 +149,12 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
     let mut effective = RepoSettings::parse(r.kind, &r.config)
         .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
+    if r.kind == RepoKind::Proxy {
+        // E07 R4: the repository's own timings, else its type's defaults.
+        let (refresh, sync) = state.repos.proxy_timings(r);
+        effective["metadata_refresh"] = json!(format_duration(refresh));
+        effective["sync"] = json!(sync.map(format_duration));
+    }
     effective["observed_from"] = json!(r.observed_from);
     effective["base_url"] = json!(format!(
         "{}/{}/{}",

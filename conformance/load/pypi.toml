@@ -1,0 +1,22 @@
+# Load suite for the `pypi` repository type (E07 story 7.1 crit 7, R8;
+# OKR-6): first fetches of never-seen files through a PyPI proxy at the
+# type's 12 s default hold, measured per outcome; the suite asserts the
+# served p95 is at most 12 s by the client's clock and the server's
+# `registry.first_fetch.duration{repo_type="pypi"}` histogram. Each run
+# gets a registry of its own whose scanner answers after `scan_delay`.
+
+repo_type = "pypi"
+
+[[runs]]
+name = "first-fetch-within-hold"
+files = 24
+concurrency = 6
+hold = "12s"
+scan_delay = "200ms"
+
+[[runs]]
+name = "first-fetch-past-hold"
+files = 12
+concurrency = 6
+hold = "300ms"
+scan_delay = "2s"

@@ -65,6 +65,12 @@ pub const KINDS: &[KindSpec] = &[
         max_attempts: 3,
     },
     KindSpec {
+        name: kind::PROXY_SYNC,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 3,
+    },
+    KindSpec {
         name: kind::POLICY_REEVALUATE,
         executor: Executor::Internal,
         dedupe: Dedupe::Rearm,
@@ -284,6 +290,25 @@ pub fn seed_job(repo: RepoId, seed: RowId) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// Re-reads a proxy's observed packages whose metadata is older than its
+/// sync cadence (key `sync:<repo>`; E07 R4).
+pub fn proxy_sync_job(repo: RepoId) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_SYNC.to_owned(),
+        idempotency_key: format!("sync:{repo}"),
+        priority: priority::HOUSEKEEPING,
+        max_attempts: spec(kind::PROXY_SYNC).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string() }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 3_600_000,
         pool: None,
         not_before: None,
     }

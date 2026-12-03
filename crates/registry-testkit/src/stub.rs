@@ -551,6 +551,8 @@ mod tests {
             size: 3,
             yanked: false,
             facts: json!({}),
+            uploaded_at: None,
+            yank_reason: None,
         };
         let a = t
             .render_package(&ctx, "demo", std::slice::from_ref(&f))

@@ -79,8 +79,8 @@ pub fn check_config(config: &Config) -> Result<(), Error> {
 
 /// Repository types compiled into this binary.
 pub fn type_registry() -> TypeRegistry {
-    #[allow(unused_mut)]
     let mut types = TypeRegistry::new();
+    types.register(Arc::new(registry_eco_pypi::PypiType::new()));
     #[cfg(feature = "test-fixtures")]
     types.register(Arc::new(registry_testkit::StubType::new()));
     types
@@ -763,6 +763,16 @@ pub async fn start_with_clock(
             let jobs = jobs.clone();
             Arc::new(move || jobs.notify_enqueued())
         },
+    )
+    .with_type_proxy_timings(
+        [(
+            "pypi".to_owned(),
+            registry_repo::proxy::TypeProxyTimings {
+                metadata_refresh: config.pypi.proxy.metadata_refresh.0,
+                sync: config.pypi.proxy.sync.0,
+            },
+        )]
+        .into(),
     )
     .with_signer(signer)
     .with_ext_pool(ext_pool);

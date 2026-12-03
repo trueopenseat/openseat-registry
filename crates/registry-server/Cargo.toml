@@ -37,6 +37,7 @@ registry-repo.workspace = true
 registry-worker-kit.workspace = true
 registry-cli.workspace = true
 registry-ext.workspace = true
+registry-eco-pypi.workspace = true
 registry-testkit = { workspace = true, optional = true }
 registry-adapter-osv = { workspace = true, optional = true }
 axum.workspace = true
@@ -63,6 +64,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true
 sqlx.workspace = true
 registry-testkit.workspace = true
+registry-eco-pypi = { workspace = true, features = ["fixtures"] }
 
 [lints]
 workspace = true

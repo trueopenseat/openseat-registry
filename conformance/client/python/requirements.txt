@@ -1,0 +1,8 @@
+# The pinned Python clients of the client conformance run (E07 story 7.1
+# crit 7; spine Pre-ship verification gates). The test
+# `crates/registry-server/tests/python_clients.rs` installs exactly these
+# into a virtual environment of its own and drives them against a running
+# registry; CI caches nothing, so every run uses these versions.
+pip==26.3
+uv==0.13.9
+twine==7.0.0

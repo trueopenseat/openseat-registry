@@ -50,6 +50,10 @@ struct FirstFetch {
 struct Proxy {
     #[serde(default)]
     index_mode: Option<IndexMode>,
+    #[serde(default)]
+    metadata_refresh: Option<String>,
+    #[serde(default)]
+    sync: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +104,13 @@ pub struct RepoSettings {
     /// fail-open).
     pub serve_then_scan: bool,
     pub index_mode: IndexMode,
+    /// Proxy: how old upstream package metadata may be before a read
+    /// fetches it again, when the repository sets it (else the type's
+    /// installation default).
+    pub metadata_refresh: Option<Duration>,
+    /// Proxy: how often every observed package is read again upstream
+    /// without a request, when the repository sets it.
+    pub sync: Option<Duration>,
     /// Publish without a scan when no required adapter covers a file
     /// (OQ-28; audited fail-open).
     pub allow_unscanned: bool,
@@ -229,6 +240,21 @@ impl RepoSettings {
                 (hold, f.serve_then_scan.unwrap_or(false))
             }
         };
+        let timing = |field: &str, v: Option<&String>| -> Result<Option<Duration>, Error> {
+            v.map(|t| match parse_duration(t) {
+                Some(d) if !d.is_zero() => Ok(d),
+                _ => Err(invalid(
+                    &format!("config.proxy.{field}"),
+                    "a duration longer than 0, like 10m or 24h",
+                )),
+            })
+            .transpose()
+        };
+        let metadata_refresh = timing(
+            "metadata_refresh",
+            raw.proxy.as_ref().and_then(|p| p.metadata_refresh.as_ref()),
+        )?;
+        let sync = timing("sync", raw.proxy.as_ref().and_then(|p| p.sync.as_ref()))?;
         if let Some(list) = &raw.allowlist
             && list.iter().any(|p| p.is_empty())
         {
@@ -248,6 +274,8 @@ impl RepoSettings {
             hold,
             serve_then_scan,
             index_mode: raw.proxy.and_then(|p| p.index_mode).unwrap_or_default(),
+            metadata_refresh,
+            sync,
             allow_unscanned: raw.allow_unscanned.unwrap_or(false),
             allowlist: raw.allowlist,
             members: raw.members,

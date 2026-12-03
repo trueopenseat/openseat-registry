@@ -104,6 +104,137 @@ pub fn parse_lockfile(text: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// Parses a lockfile by its name: `uv.lock` as a uv lockfile, `*.txt` as
+/// pip requirements, anything else as the stub format (E07 adds the
+/// Python ones; one parser per type).
+pub fn parse_lockfile_named(file_name: &str, text: &str) -> Result<Vec<Value>> {
+    if file_name == "uv.lock" {
+        parse_uv_lock(text)
+    } else if file_name.ends_with(".txt") {
+        parse_requirements(text)
+    } else {
+        parse_lockfile(text)
+    }
+}
+
+fn lock_error(line: usize, problem: &str) -> Error {
+    Error::new(
+        RegistryCode::RequestInvalid,
+        format!("lockfile line {line}: {problem}"),
+    )
+}
+
+/// Parses pip requirements (`pip freeze`, `uv pip compile`): one
+/// requirement per logical line (`\` continues a line), `#` comments,
+/// option lines (`-r`, `--index-url`, `-e`, …) skipped, environment
+/// markers and `--hash` options ignored. `name==version` (or `===`) seeds
+/// that version; any other requirement seeds the name, whose newest
+/// versions the registry picks.
+pub fn parse_requirements(text: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut logical = String::new();
+    let mut first_line = 0;
+    let lines: Vec<&str> = text.lines().collect();
+    for (n, raw) in lines.iter().enumerate() {
+        if logical.is_empty() {
+            first_line = n + 1;
+        }
+        // A comment starts at `#` at the line's start or after whitespace.
+        let mut line = *raw;
+        if let Some(i) = line
+            .char_indices()
+            .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)))
+            .map(|(i, _)| i)
+        {
+            line = &line[..i];
+        }
+        if let Some(cont) = line.trim_end().strip_suffix('\\') {
+            logical.push_str(cont);
+            logical.push(' ');
+            continue;
+        }
+        logical.push_str(line);
+        let req = std::mem::take(&mut logical);
+        let req = req.trim();
+        if req.is_empty() || req.starts_with('-') {
+            continue;
+        }
+        // Markers and per-requirement options do not change what is seeded.
+        let req = req.split(';').next().unwrap_or("");
+        let req = req.split(" --").next().unwrap_or("").trim();
+        let name_end = req
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            .unwrap_or(req.len());
+        let name = &req[..name_end];
+        if name.is_empty()
+            || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name.ends_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            return Err(lock_error(
+                first_line,
+                "expected a requirement such as name==1.0",
+            ));
+        }
+        let mut rest = req[name_end..].trim_start();
+        if let Some(r) = rest.strip_prefix('[') {
+            let Some(close) = r.find(']') else {
+                return Err(lock_error(first_line, "an extras list is not closed"));
+            };
+            rest = r[close + 1..].trim_start();
+        }
+        let pinned = rest
+            .strip_prefix("===")
+            .or_else(|| rest.strip_prefix("=="))
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.contains([',', '*', ' ']));
+        out.push(match pinned {
+            Some(v) => json!({ "name": name, "version": v }),
+            None => json!({ "name": name }),
+        });
+    }
+    Ok(out)
+}
+
+/// Parses a `uv.lock`: every `[[package]]` from a registry, at its locked
+/// version. The project itself and editable, path, git or URL sources are
+/// not on an index and are left out.
+pub fn parse_uv_lock(text: &str) -> Result<Vec<Value>> {
+    let doc: toml::Table = toml::from_str(text).map_err(|e| {
+        Error::new(
+            RegistryCode::RequestInvalid,
+            format!("the uv.lock is not TOML: {}", e.message()),
+        )
+    })?;
+    let mut out = Vec::new();
+    for (i, p) in doc
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let name = p.get("name").and_then(toml::Value::as_str);
+        let version = p.get("version").and_then(toml::Value::as_str);
+        let from_registry = p
+            .get("source")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|s| s.contains_key("registry"));
+        match (name, version) {
+            (Some(n), Some(v)) if from_registry => {
+                out.push(json!({ "name": n, "version": v }));
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                return Err(Error::new(
+                    RegistryCode::RequestInvalid,
+                    format!("uv.lock package {} has no name", i + 1),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Runs `seed`; returns what to print.
 pub fn run_seed(client: &Client, cmd: &SeedCommand) -> Result<Value> {
     let body = if cmd.from == "lockfile" {
@@ -116,7 +247,11 @@ pub fn run_seed(client: &Client, cmd: &SeedCommand) -> Result<Value> {
                 format!("cannot read {}: {e}", path.display()),
             )
         })?;
-        json!({ "packages": parse_lockfile(&text)? })
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        json!({ "packages": parse_lockfile_named(&file_name, &text)? })
     } else if let Some(n) = cmd
         .from
         .strip_prefix("top-")
@@ -321,6 +456,70 @@ pub fn run_repo(client: &Client, cmd: &RepoCommand) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requirements_parse() {
+        let text = "# pip freeze\n--index-url https://example/simple\n-r base.txt\nnumpy==2.1.3 \\\n    --hash=sha256:aa \\\n    --hash=sha256:bb\n\npandas[performance]==2.2.3 ; python_version >= \"3.9\"  # via x\nrequests>=2,<3\nscipy===1.14.1\nflask\nurllib3==2.*\nmy-lib @ https://example/my_lib-1.0.whl\n";
+        let got = parse_requirements(text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                json!({ "name": "numpy", "version": "2.1.3" }),
+                json!({ "name": "pandas", "version": "2.2.3" }),
+                json!({ "name": "requests" }),
+                json!({ "name": "scipy", "version": "1.14.1" }),
+                json!({ "name": "flask" }),
+                json!({ "name": "urllib3" }),
+                json!({ "name": "my-lib" }),
+            ]
+        );
+        let e = parse_requirements("ok==1\n==2\n").unwrap_err();
+        assert!(e.message.contains("line 2"), "{}", e.message);
+        assert!(parse_requirements("a[x==1\n").is_err());
+        assert_eq!(
+            parse_lockfile_named("requirements-dev.txt", "a==1\n").unwrap(),
+            vec![json!({ "name": "a", "version": "1" })]
+        );
+    }
+
+    #[test]
+    fn uv_locks_parse() {
+        let text = r#"version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "me"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "numpy"
+version = "2.1.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://x/numpy-2.1.3.tar.gz", hash = "sha256:aa" }
+
+[[package]]
+name = "pandas"
+version = "2.2.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "numpy" }]
+
+[[package]]
+name = "vendored"
+version = "1.0"
+source = { git = "https://example/v.git" }
+"#;
+        let got = parse_lockfile_named("uv.lock", text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                json!({ "name": "numpy", "version": "2.1.3" }),
+                json!({ "name": "pandas", "version": "2.2.3" }),
+            ]
+        );
+        assert!(parse_uv_lock("[[package]\n").is_err());
+        assert!(parse_uv_lock("[[package]]\nversion = \"1\"\n").is_err());
+    }
 
     #[test]
     fn stub_lockfiles_parse() {

@@ -141,6 +141,10 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         if types.get(&file.repo_type).is_none() {
             continue;
         }
+        if file.repo_type == "pypi" {
+            runs.extend(pypi_runs(&file, &mut samples).await);
+            continue;
+        }
         let up = StubUpstream::start().await;
         let reg = Arc::new(
             common::start_external(
@@ -253,6 +257,112 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
     let server_p95 = served["server_p95_ms"].as_u64().expect("a bounded bucket");
     assert!(server_p95 <= 30_000, "{served}");
     assert!(pending["server_p95_ms"].as_u64().is_some(), "{pending}");
+    // E07 story 7.1 crit 7 (OKR-6): PyPI first fetches served within the
+    // 12 s hold, p95 at most 12 s by either clock.
+    let pypi = p95s
+        .iter()
+        .find(|r| r["repo_type"] == "pypi" && r["outcome"] == "served")
+        .cloned()
+        .unwrap_or_else(|| panic!("no pypi served samples: {p95s:?}"));
+    assert!(pypi["p95_ms"].as_u64().unwrap() <= 12_000, "{pypi}");
+    assert!(pypi["server_samples"].as_u64().unwrap() >= pypi["samples"].as_u64().unwrap());
+    assert!(
+        pypi["server_p95_ms"].as_u64().expect("a bounded bucket") <= 12_000,
+        "{pypi}"
+    );
+    assert!(
+        p95s.iter()
+            .any(|r| r["repo_type"] == "pypi" && r["outcome"] == "pending_503"),
+        "{p95s:?}"
+    );
+}
+
+/// The runs of the `pypi` file: each on a registry of its own over a
+/// PyPI-shaped upstream, its scanner answering after the run's delay.
+async fn pypi_runs(
+    file: &LoadFile,
+    samples: &mut BTreeMap<(String, String), Vec<u64>>,
+) -> Vec<Value> {
+    use common::pypi::{self, FakePypi};
+    let mut out = Vec::new();
+    for (i, run) in file.runs.iter().enumerate() {
+        let up = FakePypi::start().await;
+        let (reg, _) = pypi::start(
+            common::Backend::Sqlite,
+            false,
+            "[first_fetch]\nretry_after = \"1s\"\n",
+        )
+        .await;
+        let reg = Arc::new(reg);
+        let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
+            &reg.base, &reg.token,
+        ));
+        let adapter = registry_testkit::StubAdapter::new(client, "stub", "1", "load-pypi")
+            .scripted(registry_testkit::Script {
+                delay: Some(dur(&run.scan_delay)),
+                ..Default::default()
+            });
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(adapter.run(rx));
+        pypi::repo(
+            &reg,
+            "load",
+            "proxy",
+            "public",
+            json!({ "upstream": { "url": up.url }, "first_fetch": { "hold": run.hold } }),
+        )
+        .await;
+        let dists: Vec<_> = (0..run.files)
+            .map(|f| registry_eco_pypi::fixture::Dist::new(&format!("l{i}f{f}"), "1.0"))
+            .collect();
+        for d in &dists {
+            up.add(d);
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(run.concurrency.max(1)));
+        let started = Instant::now();
+        let tasks: Vec<_> = dists
+            .iter()
+            .map(|d| {
+                let (reg, sem) = (reg.clone(), sem.clone());
+                let path = format!("/default/load/files/{}/1.0/{}", d.name, d.wheel_name());
+                tokio::spawn(async move {
+                    let _p = sem.acquire_owned().await.unwrap();
+                    let t0 = Instant::now();
+                    let r = reg.get(&path).await;
+                    let outcome = match r.status.as_u16() {
+                        200 => "served",
+                        503 => "pending_503",
+                        other => panic!("unexpected {other}: {}", String::from_utf8_lossy(&r.body)),
+                    };
+                    (outcome, u64::try_from(t0.elapsed().as_millis()).unwrap())
+                })
+            })
+            .collect();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in tasks {
+            let (outcome, ms) = t.await.unwrap();
+            *counts.entry(outcome).or_default() += 1;
+            samples
+                .entry((file.repo_type.clone(), outcome.to_owned()))
+                .or_default()
+                .push(ms);
+        }
+        out.push(json!({
+            "repo_type": file.repo_type,
+            "run": run.name,
+            "files": run.files,
+            "concurrency": run.concurrency,
+            "hold": run.hold,
+            "scan_delay": run.scan_delay,
+            "outcomes": counts,
+            "wall_ms": u64::try_from(started.elapsed().as_millis()).unwrap(),
+        }));
+        let _ = stop.send(true);
+        let reg = Arc::try_unwrap(reg).ok().unwrap();
+        reg.stop().await;
+        up.stop();
+    }
+    out
 }
 
 #[test]

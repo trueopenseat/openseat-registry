@@ -186,6 +186,10 @@ pub struct Repos<S> {
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
+    /// Per-type proxy timings (`[<type>.proxy]`).
+    type_proxy: Arc<BTreeMap<String, proxy::TypeProxyTimings>>,
+    /// When this process last queued each proxy's `proxy.sync`.
+    last_sync: Arc<std::sync::Mutex<std::collections::HashMap<RepoId, Instant>>>,
 }
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
@@ -225,7 +229,19 @@ impl<S: Store + Send + Sync> Repos<S> {
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            type_proxy: Arc::new(BTreeMap::new()),
+            last_sync: Arc::default(),
         }
+    }
+
+    /// The installation's per-type proxy timings (`[<type>.proxy]`).
+    #[must_use]
+    pub fn with_type_proxy_timings(
+        mut self,
+        timings: BTreeMap<String, proxy::TypeProxyTimings>,
+    ) -> Self {
+        self.type_proxy = Arc::new(timings);
+        self
     }
 
     /// Proxy behaviour: first-fetch limits, the wake-up shared with the
@@ -423,7 +439,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             .with_type(t, move |t| {
                 let v = t.validate(&call_input, &archive)?;
                 let facts = t.facts(&v, &archive)?;
-                Ok((v, facts))
+                let sidecars = t.sidecars(&v, &archive)?;
+                Ok((v, (facts, sidecars)))
             })
             .await;
         // A failure that is not the upload's (an operator's script, a wall
@@ -435,6 +452,32 @@ impl<S: Store + Send + Sync> Repos<S> {
         {
             return Err(e.clone().into_error());
         }
+        // Sidecars are stored before the decision, content-addressed, and
+        // named in the facts (`sidecars.<suffix>`): a download of
+        // `<file><suffix>` finds them through the file's own gate.
+        let judged = match judged {
+            Ok((v, (mut facts, sidecars))) => {
+                if !sidecars.is_empty() {
+                    let mut named = serde_json::Map::new();
+                    for sc in sidecars {
+                        let blob = self.blobs.put_doc(Bytes::from(sc.bytes)).await?;
+                        named.insert(
+                            sc.suffix,
+                            serde_json::json!({
+                                "digest": blob.digest().to_string(),
+                                "media_type": sc.media_type,
+                                "size": blob.size(),
+                            }),
+                        );
+                    }
+                    if let Some(obj) = facts.as_object_mut() {
+                        obj.insert("sidecars".to_owned(), serde_json::Value::Object(named));
+                    }
+                }
+                Ok((v, facts))
+            }
+            Err(e) => Err(e),
+        };
         let checked = judged
             .as_ref()
             .map(|(v, _)| v.clone())
@@ -633,10 +676,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         &self,
         repo: &Repository,
         doc_key: &str,
+        variant: &str,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
         let started = Instant::now();
-        let out = self.serve_index_inner(repo, doc_key, if_none_match).await;
+        let out = self
+            .serve_index_inner(repo, doc_key, variant, if_none_match)
+            .await;
         let status = match &out {
             Ok(IndexResponse::NotModified { .. }) => 304,
             Ok(IndexResponse::Body { .. }) => 200,
@@ -651,11 +697,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         &self,
         repo: &Repository,
         doc_key: &str,
+        variant: &str,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
         let doc = self
             .store
-            .index_doc(repo.id, doc_key, DEFAULT_VARIANT)
+            .index_doc(repo.id, doc_key, variant)
             .await?
             .ok_or_else(|| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
         self.serve_stored(doc.digest, doc.media_type, if_none_match)
@@ -942,20 +989,76 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         pkg: &str,
     ) -> Result<Vec<MemberFileView>> {
-        Ok(self
-            .store
-            .open_member_files(repo.id, pkg)
-            .await?
-            .into_iter()
-            .map(|f| MemberFileView {
+        let files = self.store.open_member_files(repo.id, pkg).await?;
+        self.file_views(files, None).await
+    }
+
+    /// What a render sees of member files: their upload time (the
+    /// artifact's) and, for a yanked file, the note of the yank in force
+    /// (as of `upto`, a dated view's `last_seq`).
+    pub(crate) async fn file_views(
+        &self,
+        files: Vec<registry_store::MemberFile>,
+        upto: Option<i64>,
+    ) -> Result<Vec<MemberFileView>> {
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            let uploaded_at = self
+                .store
+                .artifact(f.membership.artifact_id)
+                .await?
+                .map(|a| a.created_at);
+            let yank_reason = if f.membership.yanked {
+                self.yank_reason(f.membership.decision_id, upto).await?
+            } else {
+                None
+            };
+            out.push(MemberFileView {
                 version: f.membership.version,
                 filename: f.membership.filename,
                 digest: Some(f.digest),
                 size: f.size,
                 yanked: f.membership.yanked,
                 facts: f.facts,
-            })
-            .collect())
+                uploaded_at,
+                yank_reason,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The note given with the last `decision.yanked` of `d` (at or
+    /// before `upto`), if it gave one.
+    async fn yank_reason(
+        &self,
+        d: registry_types::id::DecisionId,
+        upto: Option<i64>,
+    ) -> Result<Option<String>> {
+        let filter = registry_store::AuditFilter {
+            subject_kind: Some(registry_types::event::subject::DECISION.to_owned()),
+            subject_id: Some(d.to_string()),
+            event_type: Some(registry_types::event::DECISION_YANKED.to_owned()),
+            ..registry_store::AuditFilter::default()
+        };
+        let mut after = 0;
+        let mut note = None;
+        loop {
+            let page = self.store.search_events(&filter, after, 100).await?;
+            let Some(last) = page.last() else { break };
+            after = last.seq;
+            for e in page {
+                if upto.is_some_and(|u| e.seq > u) {
+                    return Ok(note);
+                }
+                note = e
+                    .payload
+                    .get("note")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        Ok(note)
     }
 
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
@@ -1003,6 +1106,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                     size: 0,
                     yanked: false,
                     facts: serde_json::json!({}),
+                    uploaded_at: None,
+                    yank_reason: None,
                 },
             );
         }

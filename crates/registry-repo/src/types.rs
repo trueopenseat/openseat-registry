@@ -74,6 +74,10 @@ pub trait UpstreamCodec: Send + Sync {
     /// The URL listing the upstream's most popular packages, if it has one.
     fn top_url(&self, base: &str, n: u32) -> Option<String>;
     fn parse_top(&self, body: &[u8]) -> Result<Vec<String>, TypeError>;
+    /// The `Accept` header sent with upstream metadata reads, if any.
+    fn accept(&self) -> Option<&str> {
+        None
+    }
     /// Version order, oldest first.
     fn version_order(&self, a: &str, b: &str) -> std::cmp::Ordering {
         compare_versions(a, b)
@@ -114,6 +118,10 @@ pub enum RouteKind {
     Upload,
     /// A type-specific JSON endpoint.
     JsonApi { name: String },
+    /// A multipart form upload whose fields name the package, version and
+    /// file (PyPI's legacy upload API, used by twine and uv). Native types
+    /// only (E01 AD-36 native-only hooks); the host parses the form.
+    FormUpload,
 }
 
 /// One route, relative to `/{org}/{repo}/`.
@@ -462,6 +470,27 @@ pub struct MemberFileView {
     pub size: i64,
     pub yanked: bool,
     pub facts: Value,
+    /// When the file was first stored (ms since the epoch), if known.
+    pub uploaded_at: Option<registry_types::Millis>,
+    /// The note given with the yank that is in force, if any.
+    pub yank_reason: Option<String>,
+}
+
+/// One extra file a type derives from an upload and the host serves at
+/// the file's URL plus `suffix` (PEP 658 `.metadata`), through the file's
+/// own live gate. Native types only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sidecar {
+    pub suffix: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Why a type picked no variant of a document for a request's `Accept`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotAcceptable {
+    /// The media types the document has.
+    pub available: Vec<String>,
 }
 
 /// A rendered document.
@@ -514,6 +543,32 @@ pub trait RepoType: Send + Sync + 'static {
     /// the async runtime, on the extension pool.
     fn script_digest(&self) -> Option<&str> {
         None
+    }
+    /// The variant of an index document a request's `Accept` header (the
+    /// header's text, `None` without one) selects: content negotiation
+    /// between pre-rendered variants (AD-13). The default has one variant.
+    fn negotiate(&self, _doc_key: &str, _accept: Option<&str>) -> Result<String, NotAcceptable> {
+        Ok(crate::DEFAULT_VARIANT.to_owned())
+    }
+    /// Whether an index request naming a package in a form other than its
+    /// normalised one is redirected to the normalised path (PEP 503),
+    /// rather than served the same document.
+    fn redirects_unnormalised(&self) -> bool {
+        false
+    }
+    /// For a filename that names a sidecar (`x.whl.metadata`): the file it
+    /// belongs to and the sidecar's suffix.
+    fn sidecar_of(&self, _filename: &str) -> Option<(String, String)> {
+        None
+    }
+    /// The sidecars of a validated artifact, stored with it. A failure is
+    /// fatal for the upload, as a failed `facts` is.
+    fn sidecars(
+        &self,
+        _a: &ValidatedArtifact,
+        _archive: &ArchiveReader,
+    ) -> Result<Vec<Sidecar>, TypeError> {
+        Ok(Vec::new())
     }
 }
 

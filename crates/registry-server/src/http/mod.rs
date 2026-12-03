@@ -11,6 +11,7 @@ mod eco;
 mod federation;
 mod identity;
 mod jobs;
+mod multipart;
 mod oauth;
 mod policy;
 

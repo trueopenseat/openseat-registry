@@ -110,6 +110,8 @@ pub mod kind {
     /// E03 (AD-65): re-evaluates a repository's current decisions after a
     /// policy change, or one decision at a timer (min_age), without scans.
     pub const POLICY_REEVALUATE: &str = "policy.reevaluate";
+    /// E07 (R4): re-reads a proxy's observed packages on its sync cadence.
+    pub const PROXY_SYNC: &str = "proxy.sync";
 }
 
 /// Job priority bands: lower runs first (AD-32).

@@ -347,6 +347,35 @@ impl Default for FirstFetchCfg {
     }
 }
 
+/// `[pypi]` (E07): the `pypi` repository type's installation settings.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PypiCfg {
+    /// `[pypi.proxy]`: defaults of every `pypi` proxy, each overridable by
+    /// the repository's `proxy.metadata_refresh` and `proxy.sync`.
+    pub proxy: ProxyTimingCfg,
+}
+
+/// A type's proxy timings (E07 R4; epic assumption: 10 min and daily).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProxyTimingCfg {
+    /// Upstream project metadata older than this is read again when a
+    /// client asks for the project.
+    pub metadata_refresh: Dur,
+    /// Every observed project is read again this often without a request.
+    pub sync: Dur,
+}
+
+impl Default for ProxyTimingCfg {
+    fn default() -> Self {
+        Self {
+            metadata_refresh: Dur::secs(600),
+            sync: Dur::secs(24 * 3600),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsCfg {
@@ -484,6 +513,8 @@ pub struct Config {
     pub scheduler: SchedulerCfg,
     pub events: EventsCfg,
     pub first_fetch: FirstFetchCfg,
+    /// `[pypi]` (E07).
+    pub pypi: PypiCfg,
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
@@ -935,6 +966,11 @@ impl Config {
             ("scheduler.tick", self.scheduler.tick),
             ("events.follow_interval", self.events.follow_interval),
             ("first_fetch.retry_after", self.first_fetch.retry_after),
+            (
+                "pypi.proxy.metadata_refresh",
+                self.pypi.proxy.metadata_refresh,
+            ),
+            ("pypi.proxy.sync", self.pypi.proxy.sync),
         ] {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));
@@ -1259,6 +1295,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E07 story 7.1 crit 6: without proxy timing keys, `check` prints
+    /// the PyPI proxy's metadata refresh interval and sync cadence at their
+    /// defaults; both are settable, never zero.
+    #[test]
+    fn pypi_proxy_timings_default_and_print() {
+        let c = parse("").unwrap();
+        assert_eq!(c.pypi.proxy.metadata_refresh, Dur::secs(600));
+        assert_eq!(c.pypi.proxy.sync, Dur::secs(24 * 3600));
+        let printed = c.effective_toml();
+        assert!(
+            printed.contains("[pypi.proxy]\nmetadata_refresh = \"10m\"\nsync = \"24h\""),
+            "{printed}"
+        );
+        let set = parse("[pypi.proxy]\nmetadata_refresh = \"5m\"\nsync = \"6h\"\n").unwrap();
+        assert_eq!(set.pypi.proxy.metadata_refresh, Dur::secs(300));
+        assert_eq!(set.pypi.proxy.sync, Dur::secs(6 * 3600));
+        assert!(set.check(&[]).is_ok());
+        let zero = parse("[pypi.proxy]\nsync = \"0s\"\n").unwrap();
+        assert_eq!(
+            zero.check(&[]).unwrap_err().detail.unwrap()["key"],
+            "pypi.proxy.sync"
+        );
+        assert_eq!(
+            parse("[pypi.proxy]\nrefresh = \"5m\"\n").unwrap_err().code,
+            RegistryCode::ConfigUnknownKey
+        );
+    }
 
     #[test]
     fn an_empty_file_is_every_default() {
