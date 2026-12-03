@@ -1080,3 +1080,73 @@ async fn missing_scans_are_enqueued_and_unsupported_fails_closed() {
     assert_eq!(e.payload["detail"]["cause"], "unsupported");
     assert_eq!(e.payload["detail"]["adapter"], "b");
 }
+
+/// A `decide()` runner that answers `fault` for every call (story 4.4).
+struct Faulty(registry_lifecycle::policy::ScriptFault);
+
+impl registry_lifecycle::policy::DecideRunner for Faulty {
+    fn check<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> registry_lifecycle::policy::BoxFuture<
+        'a,
+        Result<i64, registry_lifecycle::policy::CheckError>,
+    > {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        _: &'a registry_lifecycle::policy::DecideScript,
+        _: serde_json::Value,
+    ) -> registry_lifecycle::policy::BoxFuture<
+        'a,
+        Result<registry_lifecycle::policy::ScriptAnswer, registry_lifecycle::policy::ScriptFault>,
+    > {
+        let f = self.0.clone();
+        Box::pin(async move { Err(f) })
+    }
+}
+
+/// Story 4.4 crit 3: a script's own fault goes by `fail_mode` (here
+/// `reject`); a machine fault (wall clock, a full pool) holds for review
+/// whatever `fail_mode` says, never `rejected` (ADR-003 ruling 9). Either
+/// way the verdict is recorded and nothing is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_decide_script_follows_fail_mode_unless_the_machine_failed() {
+    let w = world().await;
+    for (name, transient, state) in [
+        ("script", false, DecisionState::Rejected),
+        ("machine", true, DecisionState::AwaitingReview),
+    ] {
+        let repo = second_repo(&w, name).await;
+        put_set(
+            &w,
+            &repo,
+            "api = 1\nfail_mode = \"reject\"\n[decide]\nscript = \"policy(api = 1)\"\n",
+        )
+        .await;
+        let lc =
+            w.lc.clone()
+                .decide_runner(Arc::new(Faulty(registry_lifecycle::policy::ScriptFault {
+                    code: "ext.limit_exceeded".into(),
+                    message: "decide: limit".into(),
+                    transient,
+                })));
+        let (d, a) = stage_as(&w, &repo, &Principal::bootstrap_admin(), name).await;
+        lc.record_verdict(None, verdict_of(a.digest, "clean", json!([]), "1"))
+            .await
+            .unwrap();
+        let now = state_of(&w, d.id).await;
+        assert_eq!(now.state, state, "{name}");
+        assert_eq!(now.reason.as_deref(), Some("policy.evaluation_failed"));
+        assert_eq!(
+            lc.store()
+                .verdicts_for_digest(a.digest)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

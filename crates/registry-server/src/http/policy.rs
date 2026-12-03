@@ -13,8 +13,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use registry_auth::{Action, CallerKind, Target};
+use registry_ext::policy::SUPPORTED_APIS;
 use registry_lifecycle::Effective;
-use registry_lifecycle::policy::{PolicySet, Stated};
+use registry_lifecycle::policy::{CheckError, PolicySet, Stated};
 use registry_store::kinds::reevaluate_repo_job;
 use registry_store::{
     LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox, PolicyRepo, PolicyRevisionRow,
@@ -73,6 +74,45 @@ fn parse_body(state: &State, raw: &Bytes) -> Result<(String, Stated), Error> {
         }
     }
     Ok((text, stated))
+}
+
+/// A change to a set's `[decide]` script (E04 story 4.4): attaching,
+/// replacing or removing one is the operator's (PRD OQ-45: extensions are
+/// operator-installed), so it needs `admin` on the installation; a new
+/// script must load and declare a policy api this host runs.
+async fn check_decide(
+    state: &State,
+    c: &registry_auth::Caller,
+    before: Option<&Stated>,
+    after: Option<&Stated>,
+) -> Result<(), Error> {
+    let b = before.and_then(Stated::decide);
+    let a = after.and_then(Stated::decide);
+    if b == a {
+        return Ok(());
+    }
+    c.require(Action::Admin, &Target::Installation)?;
+    let Some(a) = a else { return Ok(()) };
+    let invalid = |field: &str, problem: String| {
+        Error::new(RegistryCode::PolicyInvalid, "the policy set is not valid")
+            .with_detail(json!({ "field": field, "problem": problem }))
+    };
+    match state.lifecycle().scripts().check(&a.script).await {
+        Ok(api) => match a.api {
+            Some(stated) if stated != api => Err(invalid(
+                "decide.api",
+                format!("the table states api {stated}; the script declares policy(api = {api})"),
+            )),
+            _ => Ok(()),
+        },
+        Err(CheckError::Unsupported { api }) => Err(Error::new(
+            RegistryCode::ExtApiUnsupported,
+            format!("the decide() script declares policy api {api}, which this host does not run"),
+        )
+        .with_detail(json!({ "api": api, "supported": SUPPORTED_APIS }))),
+        Err(CheckError::Invalid(m)) => Err(invalid("decide.script", m)),
+        Err(CheckError::Fault(e)) => Err(e),
+    }
 }
 
 /// `If-Match`: the set revision read last (compare-and-set).
@@ -160,6 +200,7 @@ async fn put_org_policy(
     let now = state.clock.now();
     let existing = state.store.policy_set(o.id, None).await?;
     let old_org = stated_of(existing.as_ref())?;
+    check_decide(&state, &c, old_org.as_ref(), Some(&stated)).await?;
     let org_set = PolicySet::org(Some(&stated));
     let mut revisions = vec![revision_row(&org_set, now)];
     let mut changed = Vec::new();
@@ -291,7 +332,9 @@ async fn save_repo_policy(
     let expected = if_match(headers)?;
     let now = state.clock.now();
     let existing = state.store.policy_set(o.id, Some(r.id)).await?;
-    let before = Effective::of(org_stated.clone(), stated_of(existing.as_ref())?);
+    let old_own = stated_of(existing.as_ref())?;
+    check_decide(state, &c, old_own.as_ref(), parsed.as_ref().map(|(_, s)| s)).await?;
+    let before = Effective::of(org_stated.clone(), old_own);
     let after = Effective::of(org_stated, parsed.as_ref().map(|(_, s)| s.clone()));
     let mut ob = Outbox::new();
     let mut changed = Vec::new();

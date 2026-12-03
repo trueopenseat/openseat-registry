@@ -20,7 +20,11 @@
 //! alone records config loads is left to the HA work (deferred-work).
 
 use crate::config::Config;
+use registry_ext::policy::{Answer, PolicyFault, PolicyLimits, PolicyLoadError, PolicyScript};
 use registry_ext::{ExtLimits, LoadError, Pool, StarlarkType};
+use registry_lifecycle::policy::{
+    BoxFuture, CheckError, DecideRunner, DecideScript, ScriptAnswer, ScriptFault,
+};
 use registry_repo::types::RepoType;
 use registry_repo::{Repos, TypeRegistry};
 use registry_store::{EventRepo, LifecycleRepo, NewEvent, Outbox, SqlStore, kinds};
@@ -514,4 +518,136 @@ impl Extensions {
 /// (`registry-server check` uses it too).
 pub fn load_config_types(config: &Config, types: &TypeRegistry) -> Result<(), Error> {
     Extensions::new(config, types).load_config(config, types)
+}
+
+/// How long a `decide()` call waits for an extension thread before it is
+/// a machine fault (`request.busy`): a re-evaluation runs one call per
+/// decision, back to back.
+pub const POLICY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Loaded policy scripts kept per process, by digest.
+const POLICY_CACHE: usize = 64;
+
+/// Runs policy `decide()` scripts (E04 story 4.4; policy-api-v1.md) for
+/// the lifecycle: loaded once per digest, every load and call on the
+/// extension pool, off the async runtime.
+pub struct PolicyRunner {
+    pool: Pool,
+    ext_pool: registry_repo::ext_pool::ExtPool,
+    cache: std::sync::Mutex<HashMap<String, Arc<PolicyScript>>>,
+}
+
+fn script_fault(f: PolicyFault) -> ScriptFault {
+    ScriptFault {
+        code: f.code.as_str().to_owned(),
+        message: f.message,
+        transient: f.transient,
+    }
+}
+
+/// A pool refusal (busy, stopped) as a machine fault.
+fn pool_fault(e: registry_repo::types::TypeError) -> ScriptFault {
+    ScriptFault {
+        transient: e.fault == Some(RegistryCode::RequestBusy),
+        code: e.code,
+        message: e.message,
+    }
+}
+
+impl PolicyRunner {
+    pub fn new(pool: Pool, ext_pool: registry_repo::ext_pool::ExtPool) -> Self {
+        Self {
+            pool,
+            ext_pool,
+            cache: Default::default(),
+        }
+    }
+
+    async fn load(&self, text: Arc<str>) -> Result<PolicyScript, PolicyLoadError> {
+        let pool = self.pool.clone();
+        self.ext_pool
+            .run_waiting(POLICY_WAIT, move || {
+                Ok(PolicyScript::load_in(&pool, &text, PolicyLimits::default()))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                let f = pool_fault(e);
+                Err(PolicyLoadError::Fault(PolicyFault {
+                    code: if f.transient {
+                        RegistryCode::RequestBusy
+                    } else {
+                        RegistryCode::ExtScriptError
+                    },
+                    message: f.message,
+                    transient: f.transient,
+                }))
+            })
+    }
+
+    async fn script(&self, s: &DecideScript) -> Result<Arc<PolicyScript>, ScriptFault> {
+        if let Some(p) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&s.digest)
+        {
+            return Ok(Arc::clone(p));
+        }
+        let loaded = self
+            .load(Arc::clone(&s.script))
+            .await
+            .map_err(|e| match e {
+                PolicyLoadError::Fault(f) => script_fault(f),
+                // A stored script that no longer loads (a host that dropped
+                // its api) is the script's fault: fail_mode decides.
+                other => ScriptFault {
+                    code: RegistryCode::ExtScriptError.as_str().to_owned(),
+                    message: format!("load: {other}"),
+                    transient: false,
+                },
+            })?;
+        let loaded = Arc::new(loaded);
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= POLICY_CACHE {
+            cache.clear();
+        }
+        cache.insert(s.digest.clone(), Arc::clone(&loaded));
+        Ok(loaded)
+    }
+}
+
+impl DecideRunner for PolicyRunner {
+    fn check<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<i64, CheckError>> {
+        Box::pin(async move {
+            match self.load(script.into()).await {
+                Ok(p) => Ok(p.api()),
+                Err(PolicyLoadError::Unsupported { api }) => Err(CheckError::Unsupported { api }),
+                Err(PolicyLoadError::Invalid(m)) => Err(CheckError::Invalid(m)),
+                Err(PolicyLoadError::Fault(f)) => {
+                    Err(CheckError::Fault(Error::new(f.code, f.message)))
+                }
+            }
+        })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        script: &'a DecideScript,
+        ctx: Value,
+    ) -> BoxFuture<'a, Result<ScriptAnswer, ScriptFault>> {
+        Box::pin(async move {
+            let p = self.script(script).await?;
+            let answer = self
+                .ext_pool
+                .run_waiting(POLICY_WAIT, move || Ok(p.decide(ctx)))
+                .await
+                .map_err(pool_fault)?
+                .map_err(script_fault)?;
+            Ok(match answer {
+                Answer::Allow => ScriptAnswer::Allow,
+                Answer::Deny => ScriptAnswer::Deny,
+                Answer::NeedsReview => ScriptAnswer::NeedsReview,
+            })
+        })
+    }
 }

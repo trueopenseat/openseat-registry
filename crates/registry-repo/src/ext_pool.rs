@@ -97,6 +97,40 @@ impl ExtPool {
                 ),
             )
         })?;
+        self.run_with(permit, f).await
+    }
+
+    /// As [`ExtPool::run`], but waits up to `wait` for a thread to come
+    /// free before refusing with `request.busy`: for work that is queued
+    /// rather than requested (a policy re-evaluation of many decisions,
+    /// E04 story 4.4).
+    pub async fn run_waiting<T: Send + 'static>(
+        &self,
+        wait: std::time::Duration,
+        f: impl FnOnce() -> Result<T, TypeError> + Send + 'static,
+    ) -> Result<T, TypeError> {
+        let busy = || {
+            TypeError::fault(
+                RegistryCode::RequestBusy,
+                format!(
+                    "all {} extension threads stayed busy for {} ms",
+                    self.threads,
+                    wait.as_millis()
+                ),
+            )
+        };
+        let permit = tokio::time::timeout(wait, self.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        self.run_with(permit, f).await
+    }
+
+    async fn run_with<T: Send + 'static>(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        f: impl FnOnce() -> Result<T, TypeError> + Send + 'static,
+    ) -> Result<T, TypeError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move || {
             let out = f();

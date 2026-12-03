@@ -11,7 +11,7 @@ pub mod edges;
 pub mod policy;
 pub mod snapshot;
 
-use policy::{FindingRef, Outcome, PolicyInput, PolicySet, Stated};
+use policy::{DecideRunner, FindingRef, Outcome, PolicyInput, PolicySet, Stated};
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_store::kinds::{reevaluate_decision_job, render_job, scan_job};
 use registry_store::{
@@ -199,6 +199,8 @@ pub struct Lifecycle<S> {
     on_enqueue: Arc<dyn Fn() + Send + Sync>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     names: NameNormaliser,
+    /// Runs `[decide]` scripts (E04 story 4.4); none by default.
+    scripts: Arc<dyn DecideRunner>,
 }
 
 /// A repository type's package-name normalisation, `(repo_type, text)`:
@@ -261,7 +263,55 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             on_enqueue: Arc::new(|| {}),
             on_change: Arc::new(|| {}),
             names: Arc::new(|_, n| Some(n.to_ascii_lowercase())),
+            scripts: Arc::new(policy::NoScripts),
         }
+    }
+
+    /// Where `[decide]` scripts run (E04 story 4.4): the Starlark policy
+    /// host, on the extension pool.
+    #[must_use]
+    pub fn decide_runner(mut self, r: Arc<dyn DecideRunner>) -> Self {
+        self.scripts = r;
+        self
+    }
+
+    /// The runner of `[decide]` scripts (policy saves check a script with
+    /// it).
+    pub fn scripts(&self) -> &Arc<dyn DecideRunner> {
+        &self.scripts
+    }
+
+    /// The policy's outcome for one decision: the declarative steps of
+    /// AD-64, then the set's `decide()` script when they answered `Allow`
+    /// (E04 story 4.4). The script sees only the artifact's verdicts,
+    /// facts and exemptions.
+    async fn decide(
+        &self,
+        set: &PolicySet,
+        input: &PolicyInput<'_>,
+        published: bool,
+        artifact: &Artifact,
+    ) -> Outcome {
+        let out = set.decide(input, published);
+        let Some(script) = set.decide_script() else {
+            return out;
+        };
+        if !matches!(out, Outcome::Allow { .. }) {
+            return out;
+        }
+        // Exemptions arrive with story 3.3; until then none applies.
+        let ctx = policy::decide_ctx(input.verdicts, &artifact.facts, &[]);
+        let answer = self.scripts.decide(&script, ctx).await;
+        if let Err(f) = &answer {
+            tracing::warn!(
+                digest = %artifact.digest,
+                script = %script.digest,
+                code = %f.code,
+                error = %f.message,
+                "a policy decide() script failed: the decision fails closed"
+            );
+        }
+        policy::refine(out, answer)
     }
 
     /// How each repository type normalises a package name: policy globs
@@ -1061,7 +1111,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     };
                     return Ok(with(w, extra));
                 }
-                match set.decide(&input, false) {
+                match self.decide(set, &input, false, artifact).await {
                     Outcome::Pending => {
                         // A required verdict is missing: its scan is
                         // enqueued if it never was, and an adapter that
@@ -1145,6 +1195,39 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         )?;
                         Ok(with(w, extra))
                     }
+                    // The decide() script failed (E04 story 4.4): never
+                    // published. `fail_mode` decides between review and
+                    // rejection; a machine fault (wall clock, full pool)
+                    // holds for review whatever it says (ADR-003 ruling 9).
+                    Outcome::Failed {
+                        code,
+                        problem,
+                        transient,
+                    } => {
+                        let reject = !transient && set.fail_mode() == "reject";
+                        let w = self.plan(
+                            &p,
+                            repo,
+                            d,
+                            if reject {
+                                Transition::Deny
+                            } else {
+                                Transition::NeedsReview
+                            },
+                            None,
+                            Some(RegistryCode::PolicyEvaluationFailed.as_str()),
+                            None,
+                            Some(json!({
+                                "rule": policy::DECIDE_RULE,
+                                "code": code,
+                                "problem": problem,
+                                "fail_mode": if transient { "review" } else { set.fail_mode() },
+                            })),
+                            None,
+                            ob,
+                        )?;
+                        Ok(with(w, extra))
+                    }
                     // OQ-31: a malicious first scan ends quarantined.
                     Outcome::Quarantine { adapters, findings } => {
                         let w = self.plan(
@@ -1167,7 +1250,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
             }
             DecisionState::Published | DecisionState::Yanked => {
-                match set.decide(&input, true) {
+                match self.decide(set, &input, true, artifact).await {
                     Outcome::Allow { flags } => {
                         if self
                             .flag_events(repo, d, artifact, &flags, &mut extra, ob)
@@ -1241,7 +1324,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 if self.held(d.id).await? {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
                 }
-                match set.decide(&input, was_published) {
+                match self.decide(set, &input, was_published, artifact).await {
                     Outcome::Allow { flags } => {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
@@ -1759,7 +1842,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 born: born(&artifact),
                 now,
             };
-            let flags = match set.decide(&input, false) {
+            let flags = match self.decide(&set, &input, false, &artifact).await {
+                o @ Outcome::Failed { .. } => return Err(script_blocks(&o, "approved")),
                 Outcome::Pending => {
                     return Err(invalid_transition(
                         d.state,
@@ -2177,7 +2261,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             born: born(&artifact),
             now,
         };
-        let flags = match set.decide(&input, false) {
+        let flags = match self.decide(&set, &input, false, &artifact).await {
+            o @ Outcome::Failed { .. } => return Err(script_blocks(&o, "published")),
             Outcome::Pending => {
                 return Err(invalid_transition(
                     d.state,
@@ -2419,7 +2504,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             born: born(&artifact),
             now: self.clock.now(),
         };
-        match set.decide(&input, was_published) {
+        match self.decide(&set, &input, was_published, &artifact).await {
             Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
                 Err(Error::new(
                     RegistryCode::PolicyExemptionRequired,
@@ -2427,6 +2512,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 )
                 .with_detail(json!({ "reason": "denied", "findings": ids(&findings) })))
             }
+            o @ Outcome::Failed { .. } => Err(script_blocks(&o, "cleared")),
             _ => Ok(()),
         }
     }
@@ -2763,6 +2849,26 @@ pub fn priority_band(prio: i64) -> &'static str {
         p if p <= priority::PRESCAN => "prescan",
         _ => "rescan",
     }
+}
+
+/// `policy.approval_blocked` while the policy's `decide()` script fails:
+/// a person never stands in for a script that cannot answer (E04 story
+/// 4.4); fixing the script is the way out.
+fn script_blocks(o: &Outcome, verb: &str) -> Error {
+    let (code, problem) = match o {
+        Outcome::Failed { code, problem, .. } => (code.as_str(), problem.as_str()),
+        _ => ("", ""),
+    };
+    Error::new(
+        RegistryCode::PolicyApprovalBlocked,
+        format!("the policy's decide() script fails: the file cannot be {verb}"),
+    )
+    .with_detail(json!({
+        "outcome": o.name(),
+        "findings": Vec::<String>::new(),
+        "code": code,
+        "problem": problem,
+    }))
 }
 
 /// The effective policy of a repository, with the keys of its own set

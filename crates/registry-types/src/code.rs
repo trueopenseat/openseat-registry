@@ -81,6 +81,9 @@ openseat_error::codes! {
         ExtLimitExceeded => "ext.limit_exceeded", Some(503), Registry;
         ExtScriptError => "ext.script_error", Some(500), Operator;
         ExtBadResult => "ext.bad_result", Some(500), Operator;
+        // E04 story 4.4: a policy script declaring an api the host does
+        // not run, refused at save (policy-api-v1.md).
+        ExtApiUnsupported => "ext.api_unsupported", Some(400), Caller;
         PolicyMalicious => "policy.malicious", None, Publisher;
         PolicyInvalid => "policy.invalid", Some(400), Caller;
         PolicyWidensDefault => "policy.widens_default", Some(400), Caller;
@@ -100,7 +103,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(81));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(82));
     }
 
     #[test]
@@ -122,6 +125,8 @@ mod tests {
         assert_eq!(ExtScriptError.http_status(), Some(500));
         assert_eq!(ExtScriptError.fault(), Fault::Operator);
         assert_eq!(ExtBadResult.http_status(), Some(500));
+        assert_eq!(ExtApiUnsupported.http_status(), Some(400));
+        assert_eq!(ExtApiUnsupported.fault(), Fault::Caller);
         assert_eq!(LifecycleAdminQuarantine.http_status(), None);
         assert_eq!(RequestRangeNotSatisfiable.http_status(), Some(416));
     }
