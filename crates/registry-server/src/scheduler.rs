@@ -260,7 +260,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
 }
 
 /// Queues `proxy.sync` for each proxy whose upstream index was last read
-/// longer ago than its `upstream_sync` cadence (story 5.1).
+/// longer ago than its `proxy.sync` cadence (story 5.1).
 async fn queue_upstream_syncs(state: &AppState) {
     match state.repos.due_syncs().await {
         Ok(ob) if ob.jobs.is_empty() => {}

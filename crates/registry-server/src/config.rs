@@ -347,33 +347,32 @@ impl Default for FirstFetchCfg {
     }
 }
 
-/// `[proxy]` (E05 story 5.1; config-schema.json `proxy`): the proxy
-/// timings of each repository type that has its own; a repository may set
-/// its own (`config.proxy.metadata_refresh`, `config.proxy.upstream_sync`).
+/// `[cran]` (E05 story 5.1; config-schema.json `cran`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct ProxyCfg {
-    /// `[proxy.cran]`.
-    pub cran: ProxyTypeCfg,
+pub struct CranCfg {
+    /// `[cran.proxy]`: defaults of every `cran` proxy, each overridable by
+    /// the repository's `proxy.metadata_refresh` and `proxy.sync`.
+    pub proxy: CranProxyCfg,
 }
 
-/// One type's proxy timings.
+/// The `cran` proxies' timings (epic assumption: 1 h and daily).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct ProxyTypeCfg {
+pub struct CranProxyCfg {
     /// Upstream metadata (`PACKAGES`, a package's archive listing) older
     /// than this is read again when a request needs it.
     pub metadata_refresh: Dur,
     /// How often the scheduler reads the whole upstream index with nobody
     /// asking, so dated views record what the upstream had each day.
-    pub upstream_sync: Dur,
+    pub sync: Dur,
 }
 
-impl Default for ProxyTypeCfg {
+impl Default for CranProxyCfg {
     fn default() -> Self {
         Self {
             metadata_refresh: Dur::secs(3600),
-            upstream_sync: Dur::secs(86_400),
+            sync: Dur::secs(86_400),
         }
     }
 }
@@ -515,8 +514,8 @@ pub struct Config {
     pub scheduler: SchedulerCfg,
     pub events: EventsCfg,
     pub first_fetch: FirstFetchCfg,
-    /// `[proxy]` (E05 story 5.1): per repository type proxy timings.
-    pub proxy: ProxyCfg,
+    /// `[cran]` (E05 story 5.1): the `cran` type's installation settings.
+    pub cran: CranCfg,
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
@@ -969,10 +968,10 @@ impl Config {
             ("events.follow_interval", self.events.follow_interval),
             ("first_fetch.retry_after", self.first_fetch.retry_after),
             (
-                "proxy.cran.metadata_refresh",
-                self.proxy.cran.metadata_refresh,
+                "cran.proxy.metadata_refresh",
+                self.cran.proxy.metadata_refresh,
             ),
-            ("proxy.cran.upstream_sync", self.proxy.cran.upstream_sync),
+            ("cran.proxy.sync", self.cran.proxy.sync),
         ] {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));

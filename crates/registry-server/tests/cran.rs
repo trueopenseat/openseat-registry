@@ -780,7 +780,7 @@ async fn crit6_proxy_refresh_and_sync_are_configured() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        stdout.contains("[proxy.cran]\nmetadata_refresh = \"1h\"\nupstream_sync = \"24h\"\n"),
+        stdout.contains("[cran.proxy]\nmetadata_refresh = \"1h\"\nsync = \"24h\"\n"),
         "{stdout}"
     );
     assert!(stdout.contains("#   cran 1h 24h"), "{stdout}");
@@ -794,23 +794,23 @@ async fn crit6_proxy_refresh_and_sync_are_configured() {
             &reg,
             "tuned",
             &up.url,
-            json!({ "proxy": { "metadata_refresh": "30m", "upstream_sync": "1s" } }),
+            json!({ "proxy": { "metadata_refresh": "30m", "sync": "1s" } }),
         )
         .await;
         assert_eq!(c["effective"]["metadata_refresh"], "30m", "{c}");
-        assert_eq!(c["effective"]["upstream_sync"], "1s", "{c}");
+        assert_eq!(c["effective"]["sync"], "1s", "{c}");
         let d = proxy(&reg, "plain", &up.url, json!({})).await;
         assert_eq!(d["effective"]["metadata_refresh"], "1h", "{d}");
-        assert_eq!(d["effective"]["upstream_sync"], "24h", "{d}");
+        assert_eq!(d["effective"]["sync"], "24h", "{d}");
         let bad = create(
             &reg,
             "bad",
             "proxy",
-            json!({ "upstream": { "url": up.url }, "proxy": { "upstream_sync": "0s" } }),
+            json!({ "upstream": { "url": up.url }, "proxy": { "sync": "0s" } }),
         )
         .await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST);
-        assert_eq!(bad.json()["detail"]["field"], "config.proxy.upstream_sync");
+        assert_eq!(bad.json()["detail"]["field"], "config.proxy.sync");
 
         // Read once (a sync), then a package appears upstream: reads do
         // not sync again within 30 minutes, the scheduler's 1 s cadence

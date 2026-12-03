@@ -318,7 +318,7 @@ pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
 }
 
 /// Reads a proxy's whole upstream index (key `sync:<repo>`; story 5.1).
-pub fn sync_job(repo: RepoId) -> NewJob {
+pub fn proxy_sync_job(repo: RepoId) -> NewJob {
     NewJob {
         kind: kind::PROXY_SYNC.to_owned(),
         idempotency_key: format!("sync:{repo}"),

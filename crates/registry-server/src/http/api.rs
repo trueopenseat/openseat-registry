@@ -782,7 +782,7 @@ async fn create_repo(
             // A proxy whose upstream has one index reads it now, so its
             // first client finds it listed (story 5.1).
             if state.repos.upstream_sync(&r).is_some() {
-                ob.job(registry_store::kinds::sync_job(r.id));
+                ob.job(registry_store::kinds::proxy_sync_job(r.id));
             }
             state.store.insert_repository(&r, ob, now).await
         }

@@ -32,8 +32,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// A repository type's proxy timings (story 5.1; config-schema.json
-/// `[proxy.<type>]`), which its repositories may override
-/// (`config.proxy.metadata_refresh`, `config.proxy.upstream_sync`).
+/// `[<type>.proxy]`), which its repositories may override
+/// (`config.proxy.metadata_refresh`, `config.proxy.sync`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeTimings {
     /// Upstream metadata older than this is read again when a request
@@ -41,7 +41,7 @@ pub struct TypeTimings {
     pub metadata_refresh: Duration,
     /// How often the scheduler reads the upstream's index with nobody
     /// asking (types whose upstream has one).
-    pub upstream_sync: Duration,
+    pub sync: Duration,
 }
 
 /// Proxy limits and timings (config-schema.json `[first_fetch]`,
@@ -261,7 +261,7 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// How old a proxy's upstream metadata may be before a read asks
     /// again: the repository's `proxy.metadata_refresh`, else its type's
-    /// `[proxy.<type>]` default, else `metadata_ttl`.
+    /// `[<type>.proxy]` default, else `metadata_ttl`.
     pub fn metadata_refresh(&self, repo: &Repository) -> Duration {
         let s = self.settings(repo).unwrap_or_default();
         s.metadata_refresh.unwrap_or_else(|| {
@@ -282,12 +282,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         let t = self.repo_type(repo).ok()?;
         let s = self.settings(repo).ok()?;
         t.upstream()?.index_url(s.upstream_url.as_deref()?)?;
-        s.upstream_sync.or_else(|| {
-            self.proxy
-                .type_timings
-                .get(&repo.repo_type)
-                .map(|t| t.upstream_sync)
-        })
+        s.sync
+            .or_else(|| self.proxy.type_timings.get(&repo.repo_type).map(|t| t.sync))
     }
 
     /// The proxy timings the API reports as `effective` (story 5.1).
@@ -298,7 +294,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let f = registry_types::time::format_duration;
         json!({
             "metadata_refresh": f(self.metadata_refresh(repo)),
-            "upstream_sync": self.upstream_sync(repo).map(f),
+            "sync": self.upstream_sync(repo).map(f),
         })
     }
 
@@ -414,7 +410,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 continue;
             };
             if !self.checked_within(&repo, SYNC_KEY, every).await? {
-                ob.job(registry_store::kinds::sync_job(repo.id));
+                ob.job(registry_store::kinds::proxy_sync_job(repo.id));
             }
         }
         Ok(ob)

@@ -760,8 +760,8 @@ pub async fn start_with_clock(
             type_timings: [(
                 "cran".to_owned(),
                 registry_repo::proxy::TypeTimings {
-                    metadata_refresh: config.proxy.cran.metadata_refresh.0,
-                    upstream_sync: config.proxy.cran.upstream_sync.0,
+                    metadata_refresh: config.cran.proxy.metadata_refresh.0,
+                    sync: config.cran.proxy.sync.0,
                 },
             )]
             .into_iter()

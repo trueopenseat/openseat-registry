@@ -55,9 +55,9 @@ struct Proxy {
     #[serde(default)]
     metadata_refresh: Option<String>,
     /// Story 5.1: how often the scheduler reads an index upstream (CRAN
-    /// `PACKAGES`) with nobody asking.
+    /// `PACKAGES`) with nobody asking (the key story 7.1 names `sync`).
     #[serde(default)]
-    upstream_sync: Option<String>,
+    sync: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -111,8 +111,8 @@ pub struct RepoSettings {
     /// Proxy: `proxy.metadata_refresh`, when the repository sets one
     /// (story 5.1; else the type's default in `[proxy.<type>]`).
     pub metadata_refresh: Option<Duration>,
-    /// Proxy: `proxy.upstream_sync`, when the repository sets one.
-    pub upstream_sync: Option<Duration>,
+    /// Proxy: `proxy.sync`, when the repository sets one.
+    pub sync: Option<Duration>,
     /// Publish without a scan when no required adapter covers a file
     /// (OQ-28; audited fail-open).
     pub allow_unscanned: bool,
@@ -142,7 +142,7 @@ fn upstream_invalid(url: &str) -> Error {
     .with_detail(json!({ "url": url }))
 }
 
-/// The shortest `proxy.metadata_refresh` or `proxy.upstream_sync` a
+/// The shortest `proxy.metadata_refresh` or `proxy.sync` a
 /// repository may set.
 pub const MIN_PROXY_TIMING: Duration = Duration::from_secs(1);
 
@@ -262,10 +262,7 @@ impl RepoSettings {
                 .as_ref()
                 .and_then(|p| p.metadata_refresh.as_deref()),
         )?;
-        let upstream_sync = timing(
-            "upstream_sync",
-            raw.proxy.as_ref().and_then(|p| p.upstream_sync.as_deref()),
-        )?;
+        let sync = timing("sync", raw.proxy.as_ref().and_then(|p| p.sync.as_deref()))?;
         if let Some(list) = &raw.allowlist
             && list.iter().any(|p| p.is_empty())
         {
@@ -286,7 +283,7 @@ impl RepoSettings {
             serve_then_scan,
             index_mode: raw.proxy.and_then(|p| p.index_mode).unwrap_or_default(),
             metadata_refresh,
-            upstream_sync,
+            sync,
             allow_unscanned: raw.allow_unscanned.unwrap_or(false),
             allowlist: raw.allowlist,
             members: raw.members,
