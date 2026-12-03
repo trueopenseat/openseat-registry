@@ -117,6 +117,9 @@ pub struct NewArtifact {
     pub filename: String,
     pub media_type: String,
     pub purl: String,
+    /// `sha256:<hex>` of the script of a scripted type that validated it
+    /// (AD-36 amended); `None` for a native type.
+    pub script_digest: Option<String>,
 }
 
 /// Where staged bytes came from (`artifact.staged` payload `source`).
@@ -499,6 +502,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         hold: bool,
     ) -> Result<Staged> {
         let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
+        // The staged file claims its name in every virtual listing the
+        // repository (story 1.3 F2): their pre-rendered views follow.
+        let virtuals = self.store.virtuals_with_member(repo.id).await?;
         // An unreadable policy is decided later (fail_mode review, F12);
         // the decision starts under the built-in revision.
         let revision = self
@@ -533,7 +539,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     size,
                     purl: a.purl.clone(),
                     facts: facts.clone(),
-                    script_digest: None,
+                    script_digest: a.script_digest.clone(),
                 },
             };
             let decision = Decision {
@@ -571,6 +577,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 )
                 .digest(blob.digest()),
             );
+            for v in &virtuals {
+                ob.job(render_job(*v, Some(&a.package)));
+                ob.job(render_job(*v, None));
+            }
             let write = StageWrite {
                 blob: Blob {
                     digest: blob.digest(),
@@ -594,7 +604,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 decision,
             };
             match self.store.stage(&write, ob, now).await {
-                Ok(StageOutcome::Created(d)) => return Ok(Staged::New(d, Box::new(artifact))),
+                Ok(StageOutcome::Created(d)) => {
+                    if !virtuals.is_empty() {
+                        // Only the workers: staging moves no decision a
+                        // held request waits on.
+                        (self.on_enqueue)();
+                    }
+                    return Ok(Staged::New(d, Box::new(artifact)));
+                }
                 Ok(StageOutcome::Existing(d)) => return Ok(Staged::Existing(d)),
                 Ok(StageOutcome::Claimed { digest, .. }) => {
                     return Err(Error::new(
@@ -737,6 +754,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             )
             .reason(why.code.as_str()),
         );
+        // The rejected file no longer claims its name in the virtuals
+        // listing the repository (story 1.3 F2).
+        let virtuals = self.store.virtuals_with_member(repo.id).await?;
+        for v in &virtuals {
+            ob.job(render_job(*v, Some(&d.package)));
+            ob.job(render_job(*v, None));
+        }
         let write = TransitionWrite {
             decision_id: d.id,
             from: DecisionState::Staged,
@@ -750,7 +774,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .store
             .transition(&[write], ob, self.clock.now())
             .await?;
-        self.changed(false);
+        self.changed(!virtuals.is_empty());
         out.into_iter()
             .next()
             .ok_or_else(|| StoreError::NotFound.into())
@@ -2547,10 +2571,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             }
         };
         // A proxy in `upstream` index mode lists observed files minus the
-        // rejected and quarantined ones, so those moves re-render too.
+        // rejected and quarantined ones, so those moves re-render too. A
+        // rejected file no longer claims its name, which virtuals listing
+        // the repository resolve by: its render queues theirs.
         let proxy_listing_changed = repo.kind == registry_types::RepoKind::Proxy
             && matches!(to, DecisionState::Rejected | DecisionState::Quarantined);
-        if membership != MembershipOp::None || proxy_listing_changed {
+        if membership != MembershipOp::None
+            || proxy_listing_changed
+            || to == DecisionState::Rejected
+        {
             // Membership changed: re-render that package's docs and the root
             // (AD-13), in the same transaction.
             ob.job(render_job(repo.id, Some(&d.package)));

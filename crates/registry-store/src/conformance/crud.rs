@@ -556,6 +556,30 @@ pub async fn index_docs<S: Store>(s: &S) {
         s.index_doc(r.id, "simple/pkg/", "json").await.unwrap(),
         None
     );
+    // Every variant of one key, in order; other keys are not listed.
+    for (key, variant, n) in [
+        ("simple/pkg/", "html", 20),
+        ("simple/pkg/", "default", 21),
+        ("simple/pkg2/", "default", 22),
+        ("simple/pkg/x", "default", 23),
+    ] {
+        let d = IndexDoc {
+            doc_key: key.to_owned(),
+            variant: variant.to_owned(),
+            ..doc(8, digest(n))
+        };
+        s.put_index_doc(&d, &blob(digest(n))).await.unwrap();
+    }
+    assert_eq!(
+        s.index_doc_variants(r.id, "simple/pkg/").await.unwrap(),
+        ["default", "html"]
+    );
+    assert!(
+        s.index_doc_variants(r.id, "simple/none/")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 pub async fn bootstrap_admin<S: Store>(s: &S) {

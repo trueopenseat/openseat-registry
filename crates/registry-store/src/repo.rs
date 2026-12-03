@@ -504,6 +504,12 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// The variants stored under one doc key, by name.
+    fn index_doc_variants(
+        &self,
+        repo: RepoId,
+        doc_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// Records a virtual or dated doc and its blob. A doc already stored
     /// under the same `(repo, view_key, doc_key, variant)` is kept: a view
     /// key names fixed content.

@@ -37,6 +37,9 @@ pub const ROLE_REVOKED: &str = "role.revoked";
 pub const TOKEN_ISSUED: &str = "token.issued";
 /// E02: a token was revoked.
 pub const TOKEN_REVOKED: &str = "token.revoked";
+/// E04: a Starlark repository type's script was loaded or replaced (from
+/// config at start, or through the admin API).
+pub const REPO_TYPE_LOADED: &str = "repo_type.loaded";
 /// E02: a federation rule (trusted publishing or Hub) was saved.
 pub const FEDERATION_RULE_CREATED: &str = "federation_rule.created";
 /// E02: a federation rule changed.
@@ -79,6 +82,8 @@ pub mod subject {
     pub const USER: &str = "user";
     pub const ROLE_BINDING: &str = "role_binding";
     pub const TOKEN: &str = "token";
+    /// E04: a repository type, by name.
+    pub const REPO_TYPE: &str = "repo_type";
     pub const SESSION: &str = "session";
     pub const FEDERATION_RULE: &str = "federation_rule";
     /// E03: an adapter registration (id = its name).

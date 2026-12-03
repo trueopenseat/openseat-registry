@@ -22,6 +22,15 @@ impl Host for TestHost {
                 meter.charge(args[0].as_u64().unwrap_or(0))?;
                 Ok(Json::Null)
             }
+            "read" => {
+                meter.charge_read(args[0].as_u64().unwrap_or(0))?;
+                Ok(Json::from(meter.read()))
+            }
+            // A host function that blocks (a slow store), checking nothing.
+            "sleep" => {
+                std::thread::sleep(Duration::from_millis(args[0].as_u64().unwrap_or(0)));
+                Ok(Json::Null)
+            }
             other => Err(HostFault::Error(format!("no host function `{other}`"))),
         }
     }
@@ -31,6 +40,8 @@ const PRELUDE: &str = r#"
 echo = lambda *a: _host("echo", *a)
 fail = lambda code, message: _host("fail", code, message)
 charge = lambda n: _host("charge", n)
+read = lambda n: _host("read", n)
+sleep = lambda n: _host("sleep", n)
 "#;
 
 fn limits() -> Limits {
@@ -40,6 +51,7 @@ fn limits() -> Limits {
         wall: Duration::from_millis(500),
         result_nodes: 1000,
         result_text: 64 << 10,
+        read: 1 << 20,
     }
 }
 
@@ -82,6 +94,34 @@ fn fail_carries_code_and_message() {
             code: "t.bad".into(),
             message: "no".into()
         })
+    );
+}
+
+#[test]
+fn a_wall_clock_passed_while_the_prelude_runs_is_the_limit() {
+    let l = Limits {
+        wall: Duration::ZERO,
+        ..limits()
+    };
+    let r = Script::load(
+        "t.star",
+        "def f():\n    pass\n",
+        PRELUDE,
+        &["f"],
+        &l,
+        TestHost,
+    )
+    .result
+    .map(|_| ());
+    assert!(
+        matches!(
+            r,
+            Err(Failure::Limit {
+                kind: LimitKind::WallClock,
+                ..
+            })
+        ),
+        "{r:?}"
     );
 }
 
@@ -197,4 +237,83 @@ fn a_wall_clock_limit_too_large_for_the_clock_does_not_panic() {
         ..limits()
     };
     assert_eq!(s.call("f", vec![], &huge, TestHost).result, Ok(json!(1)));
+}
+
+#[test]
+fn bytes_read_for_the_script_are_charged_against_the_read_limit() {
+    let r = run("def f():\n    read(1000)\n    return read(24)\n", vec![]);
+    assert_eq!(r, Ok(json!(1024)));
+    let r = run(
+        "def f():\n    for i in range(2000):\n        read(1024)\n",
+        vec![],
+    );
+    assert_eq!(limit_kind(r), LimitKind::Read);
+}
+
+#[test]
+fn a_result_of_the_wrong_shape_is_a_bad_result_not_a_limit() {
+    for src in [
+        "def f():\n    return 1.5\n",
+        "def f():\n    return {1: 2}\n",
+        "def f():\n    return f\n",
+        "def f():\n    return 1 << 70\n",
+    ] {
+        let r = run(src, vec![]);
+        assert!(matches!(r, Err(Failure::BadResult(_))), "{src}: {r:?}");
+    }
+    let mut deep = String::from("def f():\n    x = 1\n");
+    for _ in 0..40 {
+        deep.push_str("    x = [x]\n");
+    }
+    deep.push_str("    return x\n");
+    assert!(matches!(run(&deep, vec![]), Err(Failure::BadResult(_))));
+}
+
+#[test]
+fn a_full_pool_refuses_at_once_and_abandoned_threads_keep_their_place() {
+    let pool = Pool::new(1);
+    let (s, _) = Script::load_in(
+        &pool,
+        "t.star",
+        "def f(n):\n    s = 'x' * 1000000\n    for i in range(n):\n        s.replace('y', 'z')\n    return 1\ndef g(ms):\n    sleep(ms)\n    return 1\n",
+        PRELUDE,
+        &["f", "g"],
+        &limits(),
+        TestHost,
+    )
+    .result
+    .unwrap();
+    assert_eq!(pool.live(), 0, "the load thread ended");
+    let short = Limits {
+        ticks: u64::MAX / 2,
+        heap: u64::MAX / 2,
+        wall: Duration::from_millis(50),
+        ..limits()
+    };
+    // Abandoned at its wall clock inside a host call that does not stop:
+    // while the thread runs on, the pool has no place.
+    let out = s.call("g", vec![json!(1500)], &short, TestHost);
+    assert_eq!(limit_kind(out.result), LimitKind::WallClock);
+    assert_eq!(pool.live(), 1, "the abandoned thread keeps its place");
+    let mut seen_busy = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pool.live() > 0 && Instant::now() < deadline {
+        if let Err(Failure::Busy(_)) = s.call("f", vec![json!(1)], &limits(), TestHost).result {
+            seen_busy = true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(seen_busy, "refused while the abandoned thread ran");
+    assert_eq!(
+        pool.live(),
+        0,
+        "the abandoned thread stopped and gave its place back"
+    );
+
+    // A held place makes the next call busy without running it.
+    let _held = pool.try_enter().unwrap();
+    assert!(matches!(
+        s.call("f", vec![json!(1)], &limits(), TestHost).result,
+        Err(Failure::Busy(_))
+    ));
 }

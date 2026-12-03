@@ -21,6 +21,8 @@ repo_type(
 
 _ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _MAX_ENTRIES = 1000
+_MAX_UNPACKED = 16 * 1024 * 1024
+_MAX_MANIFEST = 64 * 1024
 _FIELDS = ["name", "version", "verdict", "scan_delay_ms"]
 _VERDICTS = ["clean", "findings", "malicious"]
 
@@ -33,22 +35,24 @@ def _is_version(s):
     return True
 
 def _manifest():
-    """STUB.toml as a dict, or (code, message) of why not."""
-    entries = archive.list()
-    if entries == None:
+    """STUB.toml as a dict, or (code, message) of why not. Reads no
+    further than the native stub does: up to STUB.toml, at most 1000
+    members and 16 MiB unpacked, and the first 64 KiB of STUB.toml."""
+    if archive.format() != "tar.gz":
         return ("stub.not_an_archive", "the archive cannot be read")
-    found = None
-    for i, e in enumerate(entries):
-        if i >= _MAX_ENTRIES:
+    r = archive.entries(limit = _MAX_ENTRIES + 1, until = "STUB.toml", inflate = _MAX_UNPACKED)
+    entries = r["entries"]
+    if r["end"] == "limit" or (r["end"] == "until" and len(entries) > _MAX_ENTRIES):
+        return ("stub.too_many_entries", "the archive has too many entries")
+    if r["end"] == "error":
+        if len(entries) >= _MAX_ENTRIES:
             return ("stub.too_many_entries", "the archive has too many entries")
-        if e["path"] == "STUB.toml":
-            found = e
-            break
-    if found == None:
+        return ("stub.not_an_archive", "the archive cannot be read")
+    if r["end"] == "complete":
         return ("stub.missing_manifest", "the archive has no STUB.toml")
-    if found["type"] != "file":
+    if entries[-1]["type"] != "file":
         return ("stub.bad_manifest", "STUB.toml is not a regular file")
-    text = archive.read("STUB.toml")
+    text = archive.read("STUB.toml", max = _MAX_MANIFEST, inflate = _MAX_UNPACKED)
     if text == None:
         return ("stub.bad_manifest", "STUB.toml is not text")
     m = parse.toml(text)

@@ -4,6 +4,7 @@
 //! documents on membership events, and serving them by digest-addressed
 //! ETag.
 
+pub mod ext_pool;
 pub mod proxy;
 pub mod settings;
 pub mod types;
@@ -26,12 +27,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{Notify, Semaphore};
-use types::{BytesArchive, MemberFileView, RenderCtx, RepoType, UploadInput};
+use types::{ArchiveReader, MemberFileView, RenderCtx, RepoType, TypeError, UploadInput};
 
-/// The repository types compiled into this binary.
+/// The repository types of this process: those compiled into the binary
+/// and the scripted ones loaded since start (E04 R4: a script is loaded or
+/// replaced without a release). Clones share one registry.
 #[derive(Clone, Default)]
 pub struct TypeRegistry {
-    types: BTreeMap<String, Arc<dyn RepoType>>,
+    types: Arc<std::sync::RwLock<BTreeMap<String, Arc<dyn RepoType>>>>,
 }
 
 impl TypeRegistry {
@@ -39,16 +42,78 @@ impl TypeRegistry {
         Self::default()
     }
 
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, Arc<dyn RepoType>>> {
+        self.types.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Adds `t` while the registry is being built.
     pub fn register(&mut self, t: Arc<dyn RepoType>) {
-        self.types.insert(t.manifest().name.clone(), t);
+        self.replace(t);
     }
 
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn RepoType>> {
-        self.types.get(name)
+    /// Adds `t`, or replaces the type of its name, in every clone of this
+    /// registry at once (a script loaded or replaced at runtime); returns
+    /// the one replaced.
+    pub fn replace(&self, t: Arc<dyn RepoType>) -> Option<Arc<dyn RepoType>> {
+        self.types
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(t.manifest().name.clone(), t)
     }
 
-    pub fn all(&self) -> impl Iterator<Item = &Arc<dyn RepoType>> {
-        self.types.values()
+    pub fn get(&self, name: &str) -> Option<Arc<dyn RepoType>> {
+        self.read().get(name).cloned()
+    }
+
+    /// Every type, by name.
+    pub fn all(&self) -> Vec<Arc<dyn RepoType>> {
+        self.read().values().cloned().collect()
+    }
+}
+
+/// A promoted blob read by ranges, for a scripted type's archive (E04 R2:
+/// no whole-archive buffer). Reads block on the runtime from the
+/// extension pool's threads, never from a runtime thread.
+struct BlobRange {
+    blobs: BlobStore,
+    blob: PromotedBlob,
+    rt: tokio::runtime::Handle,
+}
+
+impl types::RangeSource for BlobRange {
+    fn size(&self) -> u64 {
+        self.blob.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let size = self.blob.size();
+        if offset >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let len = (buf.len() as u64).min(size - offset);
+        let got = self
+            .rt
+            .block_on(self.blobs.read_range(&self.blob, offset, len))
+            .map_err(|e| std::io::Error::other(e.message))?;
+        let n = got.len().min(buf.len());
+        buf[..n].copy_from_slice(&got[..n]);
+        Ok(n)
+    }
+}
+
+/// A judgement made while the archive's store failed a read is no
+/// judgement of the upload: the type saw an unreadable archive, whatever it
+/// concluded, so the call fails `blob.unavailable` and stages nothing.
+fn unless_unreadable<T>(
+    judged: std::result::Result<T, types::TypeError>,
+    archive: &ArchiveReader,
+) -> Result<std::result::Result<T, types::TypeError>> {
+    match archive.source_error() {
+        Some(e) => Err(Error::new(
+            RegistryCode::BlobUnavailable,
+            format!("the archive could not be read: {e}"),
+        )),
+        None => Ok(judged),
     }
 }
 
@@ -110,6 +175,8 @@ pub struct Repos<S> {
     held: Arc<Semaphore>,
     /// Woken after every decision move in this process (AD-38).
     wake: Arc<Notify>,
+    /// Where scripted types run, off the async runtime (AD-36 amended).
+    ext_pool: ext_pool::ExtPool,
     upstream: upstream::Upstream,
     /// Upstream metadata reads in progress, shared by the requests that
     /// wait on them.
@@ -152,6 +219,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             proxy: proxy::ProxyConfig::default(),
             held: Arc::new(Semaphore::new(proxy::ProxyConfig::default().max_held)),
             wake: Arc::new(Notify::new()),
+            ext_pool: ext_pool::ExtPool::new(ext_pool::DEFAULT_THREADS),
             upstream: upstream::Upstream::new(),
             refreshes: proxy::Refreshes::default(),
             signer: None,
@@ -174,6 +242,31 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.wake = wake;
         self.notify_jobs = notify_jobs;
         self
+    }
+
+    /// The pool scripted types run on (`extensions.pool.threads`).
+    #[must_use]
+    pub fn with_ext_pool(mut self, pool: ext_pool::ExtPool) -> Self {
+        self.ext_pool = pool;
+        self
+    }
+
+    pub fn ext_pool(&self) -> &ext_pool::ExtPool {
+        &self.ext_pool
+    }
+
+    /// Runs `f` with `t`: on the extension pool when `t` is scripted (a
+    /// call can block for its wall limit), here when it is native.
+    pub(crate) async fn with_type<T: Send + 'static>(
+        &self,
+        t: &Arc<dyn RepoType>,
+        f: impl FnOnce(&dyn RepoType) -> std::result::Result<T, TypeError> + Send + 'static,
+    ) -> std::result::Result<T, TypeError> {
+        if t.script_digest().is_none() {
+            return f(t.as_ref());
+        }
+        let t = Arc::clone(t);
+        self.ext_pool.run(move || f(t.as_ref())).await
     }
 
     /// The signer of blob URLs for leased jobs (signed-blob-url.md).
@@ -212,7 +305,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         &self.lifecycle
     }
 
-    pub fn repo_type(&self, repo: &Repository) -> Result<&Arc<dyn RepoType>> {
+    pub fn repo_type(&self, repo: &Repository) -> Result<Arc<dyn RepoType>> {
         self.types.get(&repo.repo_type).ok_or_else(|| {
             Error::new(
                 RegistryCode::RepoTypeUnknown,
@@ -250,7 +343,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .with_detail(serde_json::json!({ "state": repo.state.as_str() })),
             );
         }
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let package = t
             .normalise_name(up.0)
             .map_err(types::TypeError::into_error)?;
@@ -304,11 +397,52 @@ impl<S: Store + Send + Sync> Repos<S> {
             filename: filename.to_owned(),
             size: blob.size(),
         };
-        let bytes = self.blobs.read_promoted(blob, self.max_upload).await?;
-        let checked = t.validate(&input, &BytesArchive(&bytes));
+        // A scripted type reads the archive by ranges, off the runtime; a
+        // native one still gets it whole (deferred: native ranged reads).
+        let archive = if t.script_digest().is_some() {
+            if blob.size() > self.max_upload {
+                return Err(Error::new(
+                    RegistryCode::RequestTooLarge,
+                    "the archive is too large to validate",
+                )
+                .with_detail(serde_json::json!({ "limit_bytes": self.max_upload })));
+            }
+            ArchiveReader::new(Arc::new(BlobRange {
+                blobs: self.blobs.clone(),
+                blob: blob.clone(),
+                rt: tokio::runtime::Handle::current(),
+            }))
+        } else {
+            ArchiveReader::new(Arc::new(
+                self.blobs.read_promoted(blob, self.max_upload).await?,
+            ))
+        };
+        let call_input = input.clone();
+        let probe = archive.clone();
+        let judged = self
+            .with_type(t, move |t| {
+                let v = t.validate(&call_input, &archive)?;
+                let facts = t.facts(&v, &archive)?;
+                Ok((v, facts))
+            })
+            .await;
+        // A failure that is not the upload's (an operator's script, a wall
+        // clock, a full pool, a blob store that failed a read) stages
+        // nothing: no verdict against the publisher (ADR-003 ruling 9).
+        let judged = unless_unreadable(judged, &probe)?;
+        if let Err(e) = &judged
+            && !e.is_refusal()
+        {
+            return Err(e.clone().into_error());
+        }
+        let checked = judged
+            .as_ref()
+            .map(|(v, _)| v.clone())
+            .map_err(Clone::clone);
         let manifest = t.manifest();
-        let (artifact, facts) = match &checked {
-            Ok(v) => (
+        let script_digest = t.script_digest().map(str::to_owned);
+        let (artifact, facts) = match &judged {
+            Ok((v, facts)) => (
                 NewArtifact {
                     repo_type: manifest.name.clone(),
                     package: v.package.clone(),
@@ -316,8 +450,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                     filename: v.filename.clone(),
                     media_type: v.media_type.clone(),
                     purl: v.purl.clone(),
+                    script_digest: script_digest.clone(),
                 },
-                t.facts(v, &BytesArchive(&bytes)),
+                facts.clone(),
             ),
             Err(_) => (
                 NewArtifact {
@@ -327,6 +462,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     filename: input.filename.clone(),
                     media_type: manifest.media_types.first().cloned().unwrap_or_default(),
                     purl: format!("pkg:{}/{}@{}", manifest.purl_type, package, input.version),
+                    script_digest,
                 },
                 serde_json::json!({}),
             ),
@@ -402,6 +538,80 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
+    /// The blob store's read counts ([`BlobStore::read_counts`]).
+    pub fn blob_read_counts(&self) -> (u64, u64) {
+        self.blobs.read_counts()
+    }
+
+    /// Stores an extension script's text as a blob addressed by its sha256
+    /// (the type's digest), so the admin API's loads survive a restart.
+    pub async fn put_script(&self, text: &str) -> Result<Digest> {
+        Ok(self
+            .blobs
+            .put_doc(Bytes::from(text.to_owned()))
+            .await?
+            .digest())
+    }
+
+    /// The text of a script [`Repos::put_script`] stored.
+    pub async fn read_script(&self, digest: Digest) -> Result<String> {
+        use futures_util::StreamExt;
+        let mut body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.stream.next().await {
+            let chunk = chunk.map_err(|e| {
+                Error::new(
+                    RegistryCode::BlobUnavailable,
+                    format!("reading a script: {e}"),
+                )
+            })?;
+            bytes.extend_from_slice(&chunk);
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            Error::new(
+                RegistryCode::BlobUnavailable,
+                "a stored script is not UTF-8",
+            )
+        })
+    }
+
+    /// Every repository of `repo_type`, across organisations, virtual ones
+    /// included (their documents are pre-rendered too).
+    pub async fn repositories_of_type(&self, repo_type: &str) -> Result<Vec<Repository>> {
+        self.all_repositories(|r| r.repo_type == repo_type).await
+    }
+
+    /// Every repository `keep` selects, across organisations.
+    pub(crate) async fn all_repositories(
+        &self,
+        keep: impl Fn(&Repository) -> bool,
+    ) -> Result<Vec<Repository>> {
+        let mut out = Vec::new();
+        let mut after_org: Option<String> = None;
+        loop {
+            let orgs = self.store.list_orgs(after_org.as_deref(), 500).await?;
+            let Some(last) = orgs.last().map(|o| o.name.clone()) else {
+                break;
+            };
+            for o in orgs {
+                let mut after: Option<String> = None;
+                loop {
+                    let page = self
+                        .store
+                        .list_repositories(o.id, after.as_deref(), 500)
+                        .await?;
+                    let Some(l) = page.last().map(|r| r.name.clone()) else {
+                        break;
+                    };
+                    out.extend(page.into_iter().filter(|r| keep(r)));
+                    after = Some(l);
+                }
+            }
+            after_org = Some(last);
+        }
+        Ok(out)
+    }
+
     /// The doc key of a matched index route, its `{package}` normalised
     /// as downloads normalise it, so `simple/Foo/` and `simple/foo/` are
     /// the same document. A name the type refuses has no document.
@@ -448,17 +658,26 @@ impl<S: Store + Send + Sync> Repos<S> {
             .index_doc(repo.id, doc_key, DEFAULT_VARIANT)
             .await?
             .ok_or_else(|| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
-        let tag = etag(&doc.digest);
+        self.serve_stored(doc.digest, doc.media_type, if_none_match)
+            .await
+    }
+
+    /// A stored document's answer: `304` when `If-None-Match` names its
+    /// strong ETag (its digest), else its bytes.
+    pub(crate) async fn serve_stored(
+        &self,
+        digest: Digest,
+        media_type: String,
+        if_none_match: Option<&str>,
+    ) -> Result<IndexResponse> {
+        let tag = etag(&digest);
         if if_none_match.is_some_and(|h| if_none_match_hits(h, &tag)) {
             return Ok(IndexResponse::NotModified { etag: tag });
         }
-        let body = self
-            .blobs
-            .open(&ReadGrant::index_doc(doc.digest), None)
-            .await?;
+        let body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
         Ok(IndexResponse::Body {
             etag: tag,
-            media_type: doc.media_type,
+            media_type,
             body,
         })
     }
@@ -492,7 +711,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         range: Option<ByteRange>,
         head: bool,
     ) -> Result<Served> {
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let package = t.normalise_name(package).map_err(|_| {
             Error::new(
                 RegistryCode::ArtifactNotFound,
@@ -522,24 +741,111 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// The `index.render` handler: re-renders one package's docs, or the
     /// root, from current open membership (and, for a proxy in `upstream`
-    /// index mode, its upstream observations).
+    /// index mode, its upstream observations; for a virtual, its members';
+    /// with `all`, every package and the root). A member's render queues
+    /// the same render of every virtual listing it, so a virtual's
+    /// documents follow its members' (story 4.2 review decision 4). With
+    /// `date`, a closed day's view ([`Self::render_dated`]).
     pub async fn render(&self, job: &Job) -> Result<Outbox> {
-        let repo_id: RepoId = job
+        let repo_id: Option<RepoId> = job
             .payload
             .get("repo_id")
             .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| {
-                Error::new(RegistryCode::RequestInvalid, "render job without repo_id")
-            })?;
+            .and_then(|s| s.parse().ok());
         let package = job.payload.get("package").and_then(|v| v.as_str());
-        let repo = self
-            .store
-            .repository(repo_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
+        let all = job.payload.get("all").and_then(serde_json::Value::as_bool) == Some(true);
+        let date = job.payload.get("date").and_then(|v| v.as_str());
+        let repo = match repo_id {
+            Some(id) => Some(
+                self.store
+                    .repository(id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?,
+            ),
+            None => None,
+        };
+        if let Some(date) = date {
+            return self.render_dated(repo.as_ref(), date, package, all).await;
+        }
+        let repo = repo.ok_or_else(|| {
+            Error::new(RegistryCode::RequestInvalid, "render job without repo_id")
+        })?;
+        if all {
+            return self.render_all(&repo).await;
+        }
         self.render_docs(&repo, package).await?;
-        Ok(Outbox::new())
+        let mut ob = Outbox::new();
+        if repo.kind != RepoKind::Virtual {
+            for v in self.store.virtuals_with_member(repo.id).await? {
+                ob.job(registry_store::kinds::render_job(v, package));
+            }
+        }
+        Ok(ob)
+    }
+
+    /// After a type's script changed (E04 R4): one `index.render` job per
+    /// package and one for the root, so each renders, retries and fails on
+    /// its own (a repository of any size, within each job's timeout; one
+    /// bad package holds no other back and keeps its earlier docs). Stored
+    /// artifacts are not validated again.
+    pub async fn render_all(&self, repo: &Repository) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        let t = self.repo_type(repo)?;
+        // A package with documents that is no longer listed renders away.
+        let mut names: std::collections::BTreeSet<String> =
+            self.package_names(repo).await?.into_iter().collect();
+        names.extend(self.stored_packages(repo, t.as_ref()).await?);
+        for pkg in names {
+            ob.job(registry_store::kinds::render_job(repo.id, Some(&pkg)));
+        }
+        ob.job(registry_store::kinds::render_job(repo.id, None));
+        Ok(ob)
+    }
+
+    /// The names a repository's root lists: its open packages and, for a
+    /// proxy in `upstream` index mode, the packages observed upstream; a
+    /// virtual's, those its members resolve.
+    async fn package_names(&self, repo: &Repository) -> Result<Vec<String>> {
+        if repo.kind == RepoKind::Virtual {
+            return self.virtual_live_names(repo).await;
+        }
+        let mode = if repo.kind == RepoKind::Proxy {
+            settings::RepoSettings::parse(repo.kind, &repo.config)
+                .map(|s| s.index_mode)
+                .unwrap_or_default()
+        } else {
+            settings::IndexMode::ScannedOnly
+        };
+        let mut names = std::collections::BTreeSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .open_packages(repo.id, after.as_deref(), 1000)
+                .await?;
+            let last = page.last().map(|(n, _)| n.clone());
+            names.extend(page.into_iter().map(|(n, _)| n));
+            match last {
+                Some(l) => after = Some(l),
+                None => break,
+            }
+        }
+        if mode == settings::IndexMode::Upstream {
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .store
+                    .upstream_packages(repo.id, after.as_deref(), 1000)
+                    .await?;
+                let last = page.last().cloned();
+                names.extend(page);
+                match last {
+                    Some(l) => after = Some(l),
+                    None => break,
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// Renders and stores one package's docs, or the root's.
@@ -549,7 +855,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .org(repo.org_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let t = self.repo_type(repo)?.clone();
+        let t = self.repo_type(repo)?;
         let mode = if repo.kind == RepoKind::Proxy {
             settings::RepoSettings::parse(repo.kind, &repo.config)
                 .map(|s| s.index_mode)
@@ -565,55 +871,45 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let docs = match package {
             Some(pkg) => {
-                let files = match mode {
-                    settings::IndexMode::ScannedOnly => self.member_views(repo, pkg).await?,
-                    settings::IndexMode::Upstream => self.upstream_views(repo, pkg).await?,
+                let files = match (repo.kind, mode) {
+                    (RepoKind::Virtual, _) => {
+                        // From what members record: a job never waits on
+                        // an upstream.
+                        self.virtual_live_files(repo, pkg, views::Upstream::Recorded, &mut false)
+                            .await?
+                            .0
+                    }
+                    (_, settings::IndexMode::ScannedOnly) => self.member_views(repo, pkg).await?,
+                    (_, settings::IndexMode::Upstream) => self.upstream_views(repo, pkg).await?,
                 };
                 if files.is_empty() {
-                    for (key, variant) in t.package_doc_keys(pkg) {
-                        self.store
-                            .delete_index_doc(repo.id, &key, &variant, seq)
-                            .await?;
+                    // Every variant stored under the package's keys goes
+                    // (host-api-v1 Route table).
+                    for (key, _) in t.package_doc_keys(pkg) {
+                        for variant in self.store.index_doc_variants(repo.id, &key).await? {
+                            self.store
+                                .delete_index_doc(repo.id, &key, &variant, seq)
+                                .await?;
+                        }
                     }
                     return Ok(());
                 }
-                t.render_package(&ctx, pkg, &files)
+                let pkg = pkg.to_owned();
+                self.with_type(&t, move |t| t.render_package(&ctx, &pkg, &files))
+                    .await
             }
             None => {
-                let mut names = std::collections::BTreeSet::new();
-                let mut after: Option<String> = None;
-                loop {
-                    let page = self
-                        .store
-                        .open_packages(repo.id, after.as_deref(), 1000)
-                        .await?;
-                    let last = page.last().map(|(n, _)| n.clone());
-                    names.extend(page.into_iter().map(|(n, _)| n));
-                    match last {
-                        Some(l) => after = Some(l),
-                        None => break,
-                    }
-                }
-                if mode == settings::IndexMode::Upstream {
-                    let mut after: Option<String> = None;
-                    loop {
-                        let page = self
-                            .store
-                            .upstream_packages(repo.id, after.as_deref(), 1000)
-                            .await?;
-                        let last = page.last().cloned();
-                        names.extend(page);
-                        match last {
-                            Some(l) => after = Some(l),
-                            None => break,
-                        }
-                    }
-                }
-                let names: Vec<String> = names.into_iter().collect();
-                t.render_root(&ctx, &names)
+                let names = self.package_names(repo).await?;
+                self.with_type(&t, move |t| t.render_root(&ctx, &names))
+                    .await
             }
         }
-        .map_err(types::TypeError::into_error)?;
+        .map_err(types::TypeError::into_render_error)?;
+        if repo.kind == RepoKind::Virtual {
+            self.view_renders
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let script_digest = t.script_digest().map(str::to_owned);
         for doc in docs {
             let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
             let now = self.clock.now();
@@ -627,7 +923,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         digest: blob.digest(),
                         media_type: doc.media_type,
                         rendered_seq: seq,
-                        script_digest: None,
+                        script_digest: script_digest.clone(),
                         updated_at: now,
                     },
                     &Blob {
@@ -654,7 +950,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .map(|f| MemberFileView {
                 version: f.membership.version,
                 filename: f.membership.filename,
-                digest: f.digest,
+                digest: Some(f.digest),
                 size: f.size,
                 yanked: f.membership.yanked,
                 facts: f.facts,
@@ -665,8 +961,9 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
     /// observed upstream or held, minus those whose current decision is
     /// rejected or quarantined. An observed file not yet fetched is listed
-    /// with the digest its upstream announced (size 0: unknown until
-    /// fetched); one without an announced digest is left out until fetched.
+    /// with the digest its upstream announced, or with none when it
+    /// announced none (size 0: unknown until fetched); its bytes stay gated
+    /// either way.
     pub(crate) async fn upstream_views(
         &self,
         repo: &Repository,
@@ -693,9 +990,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         DecisionState::Rejected | DecisionState::Quarantined
                     )
                 });
-            let Some(digest) = u.upstream_sha256.as_deref().and_then(Digest::from_hex) else {
-                continue;
-            };
+            let digest = u.upstream_sha256.as_deref().and_then(Digest::from_hex);
             if refused {
                 continue;
             }
@@ -735,6 +1030,44 @@ pub enum Served {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that fails every read past the first `ok` bytes.
+    struct Failing(Vec<u8>, u64);
+
+    impl types::RangeSource for Failing {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= self.1 {
+                return Err(std::io::Error::other("the store is down"));
+            }
+            self.0.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn a_store_failure_during_judgement_is_no_refusal() {
+        use std::io::Read as _;
+        let reader = ArchiveReader::new(Arc::new(Failing(vec![7; 1 << 20], 0)));
+        // A type that maps an unreadable archive to its own refusal.
+        let judged: std::result::Result<(), types::TypeError> = {
+            let r = reader.clone();
+            let mut buf = Vec::new();
+            match r.stream().read_to_end(&mut buf) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(types::TypeError::new("x.not_an_archive", "unreadable")),
+            }
+        };
+        let e = unless_unreadable(judged, &reader).unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable);
+        // A refusal of readable bytes stands.
+        let fine = ArchiveReader::from_bytes(vec![1, 2, 3]);
+        let refused: std::result::Result<(), types::TypeError> =
+            Err(types::TypeError::new("x.bad", "no"));
+        assert!(unless_unreadable(refused, &fine).unwrap().is_err());
+    }
 
     #[test]
     fn if_none_match_compares_strong_tags() {

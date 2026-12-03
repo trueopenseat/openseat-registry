@@ -54,6 +54,7 @@ pub fn router() -> Router<State> {
         .route("/jobs/{id}/heartbeat", post(super::jobs::heartbeat))
         .route("/jobs/{id}/result", post(super::jobs::result))
         .route("/meta", get(meta))
+        .route("/repo-types/{name}", axum::routing::put(load_repo_type))
         .merge(super::identity::router())
         .merge(super::federation::router())
         .merge(super::audit::router())
@@ -144,9 +145,9 @@ fn org_json(o: &Organisation) -> Value {
 }
 
 fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
-    let t = state.repos.types().get(&r.repo_type).map(|t| t.as_ref());
+    let t = state.repos.types().get(&r.repo_type);
     let mut effective = RepoSettings::parse(r.kind, &r.config)
-        .map(|s| s.effective(r.kind, t))
+        .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
     effective["observed_from"] = json!(r.observed_from);
     effective["base_url"] = json!(format!(
@@ -197,6 +198,8 @@ pub(super) async fn decision_json(
             "filename": a.filename,
             "size": a.size,
             "purl": a.purl,
+            // E04: the script of the scripted type that validated it.
+            "script_digest": a.script_digest,
         },
         "created_at": rfc3339(d.created_at),
         "updated_at": rfc3339(d.updated_at),
@@ -758,8 +761,13 @@ async fn create_repo(
         .repo(o.id, r.id),
     );
     let inserted = match &members {
-        // A virtual renders its documents on demand from its members.
-        Some(ids) => state.store.insert_virtual(&r, ids, ob, now).await,
+        Some(ids) => {
+            // A virtual's documents are rendered ahead of their reads
+            // (story 4.2 review decision 4): every package its members
+            // resolve, and its root, also rendered below.
+            ob.job(registry_store::kinds::render_all_job(r.id));
+            state.store.insert_virtual(&r, ids, ob, now).await
+        }
         None => {
             // The root index answers from the start: rendered with no
             // packages, below, before the creation is acknowledged. The
@@ -775,9 +783,7 @@ async fn create_repo(
             // workers can be arbitrarily late (no leader yet, a busy or
             // stalled queue, a failed attempt's backoff), and until they
             // ran the new repository's root answered 404.
-            if members.is_none()
-                && let Err(e) = state.repos.render_root(&r).await
-            {
+            if let Err(e) = state.repos.render_root(&r).await {
                 tracing::warn!(
                     repo = %r.id,
                     code = %e.code,
@@ -871,6 +877,16 @@ async fn update_repo(
     }
     let view = |x: &Repository| json!({ "visibility": x.visibility.as_str(), "state": x.state.as_str(), "config": x.config });
     let mut ob = Outbox::new();
+    // A virtual resolves through its own settings and its members': a save
+    // of either renders the virtual's documents again.
+    let mut rerender = match r.kind {
+        RepoKind::Virtual => vec![r.id],
+        _ => Vec::new(),
+    };
+    rerender.extend(state.store.virtuals_with_member(r.id).await?);
+    for v in rerender {
+        ob.job(registry_store::kinds::render_all_job(v));
+    }
     ob.event(
         NewEvent::new(
             ev::REPOSITORY_UPDATED,
@@ -899,6 +915,7 @@ async fn update_repo(
         StoreError::Conflict => revision_conflict(r.revision),
         e => e.into(),
     })?;
+    state.jobs.notify_enqueued();
     let upstream = |x: &Repository| {
         RepoSettings::parse(x.kind, &x.config)
             .ok()
@@ -1308,9 +1325,14 @@ async fn meta(St(state): St<State>, headers: HeaderMap) -> ApiResult {
         .repos
         .types()
         .all()
+        .iter()
         .map(|t| {
             let m = t.manifest();
-            json!({ "name": m.name, "default_hold": format_duration(m.default_hold) })
+            json!({
+                "name": m.name,
+                "default_hold": format_duration(m.default_hold),
+                "script_digest": t.script_digest(),
+            })
         })
         .collect();
     let roles: Vec<&str> = state
@@ -1333,6 +1355,57 @@ async fn meta(St(state): St<State>, headers: HeaderMap) -> ApiResult {
             "roles": roles,
             "scheduler_active": state.scheduler_active.load(std::sync::atomic::Ordering::SeqCst),
             "repo_types": types,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoTypeLoad {
+    /// The Starlark script, as text (host-api-v1).
+    script: String,
+}
+
+/// `PUT /api/v1/repo-types/{name}` (E04 story 4.2): loads or replaces a
+/// Starlark repository type without a release. Installation admins only:
+/// scripts are operator-installed (PRD OQ-45). `201` for a new type,
+/// `200` for a replaced one; a changed script is an audited
+/// `repo_type.loaded` event and re-renders the type's repositories.
+async fn load_repo_type(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let req: RepoTypeLoad = body(&raw)?;
+    let (t, previous, queued) = state
+        .extensions
+        .load_api(
+            &state.repos,
+            &state.store,
+            &state.clock,
+            &c.principal,
+            &name,
+            &req.script,
+        )
+        .await?;
+    let m = registry_repo::types::RepoType::manifest(t.as_ref());
+    let status = if previous.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok(json_response(
+        status,
+        json!({
+            "name": m.name,
+            "api": m.api,
+            "source": "api",
+            "script_digest": t.digest(),
+            "previous_digest": previous,
+            "default_hold": format_duration(m.default_hold),
+            "rerender_repositories": queued,
         }),
     ))
 }

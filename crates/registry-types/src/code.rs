@@ -74,7 +74,13 @@ openseat_error::codes! {
         AuthFederationNoRule => "auth.federation_no_rule", Some(400), Caller;
         AuthFederationUntrustedIssuer => "auth.federation_untrusted_issuer", Some(400), Caller;
         AuthFederationActorUnsupported => "auth.federation_actor_unsupported", Some(400), Caller;
-        ExtLimitExceeded => "ext.limit_exceeded", None, Publisher;
+        // E04 story 4.2 (host-api-v1 Error codes, ADR-003 ruling 9): as a
+        // top-level code, a wall-clock breach (machine-dependent); a tick,
+        // heap, result or read breach is a refusal carried in
+        // `artifact.invalid` `detail.type_code`.
+        ExtLimitExceeded => "ext.limit_exceeded", Some(503), Registry;
+        ExtScriptError => "ext.script_error", Some(500), Operator;
+        ExtBadResult => "ext.bad_result", Some(500), Operator;
         PolicyMalicious => "policy.malicious", None, Publisher;
         PolicyInvalid => "policy.invalid", Some(400), Caller;
         PolicyWidensDefault => "policy.widens_default", Some(400), Caller;
@@ -94,7 +100,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(79));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(81));
     }
 
     #[test]
@@ -110,6 +116,12 @@ mod tests {
         assert_eq!(AuthUnauthorized.http_status(), Some(401));
         assert_eq!(RequestBusy.http_status(), Some(503));
         assert_eq!(RequestBusy.fault(), Fault::Registry);
+        // E04 story 4.2 (host-api-v1 Error codes).
+        assert_eq!(ExtLimitExceeded.http_status(), Some(503));
+        assert_eq!(ExtLimitExceeded.fault(), Fault::Registry);
+        assert_eq!(ExtScriptError.http_status(), Some(500));
+        assert_eq!(ExtScriptError.fault(), Fault::Operator);
+        assert_eq!(ExtBadResult.http_status(), Some(500));
         assert_eq!(LifecycleAdminQuarantine.http_status(), None);
         assert_eq!(RequestRangeNotSatisfiable.http_status(), Some(416));
     }

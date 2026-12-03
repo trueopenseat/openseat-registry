@@ -37,6 +37,9 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", 
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
 sha2 = "=0.11.3"
+# Git object ids for `archive.git_tree_hash` (E04 story 4.2).
+sha1 = "=0.11.0"
+semver = "=1.0.28"
 hmac = "=0.13.0"
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }
 toml = "=1.2.3"
@@ -76,4 +79,9 @@ all = { level = "warn", priority = -1 }
 # Starlark evaluation is ~10x slower unoptimised; tests that measure ticks
 # and wall-clock limits want the evaluator as it runs in a release build.
 [profile.dev.package.starlark]
+opt-level = 3
+
+# Archive reads in tests inflate hundreds of MiB (E04 story 4.2 bounds and
+# the 1 GiB criterion); unoptimised inflate makes them minutes long.
+[profile.dev.package.miniz_oxide]
 opt-level = 3

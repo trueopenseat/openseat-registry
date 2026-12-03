@@ -117,6 +117,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "registry-ext",
         &[
             "openseat-starlark-host",
+            "openseat-telemetry",
             "registry-repo",
             "registry-types",
             "registry-testkit",

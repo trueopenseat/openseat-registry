@@ -1143,15 +1143,15 @@ impl registry_repo::types::RepoType for Telling {
     fn validate(
         &self,
         input: &registry_repo::types::UploadInput,
-        archive: &dyn registry_repo::types::ArchiveReader,
+        archive: &registry_repo::types::ArchiveReader,
     ) -> Result<registry_repo::types::ValidatedArtifact, registry_repo::types::TypeError> {
         self.0.validate(input, archive)
     }
     fn facts(
         &self,
         a: &registry_repo::types::ValidatedArtifact,
-        archive: &dyn registry_repo::types::ArchiveReader,
-    ) -> Value {
+        archive: &registry_repo::types::ArchiveReader,
+    ) -> Result<Value, registry_repo::types::TypeError> {
         self.0.facts(a, archive)
     }
     fn render_package(
@@ -1164,7 +1164,7 @@ impl registry_repo::types::RepoType for Telling {
             "name": package,
             "files": files.iter().map(|f| json!({
                 "version": f.version,
-                "sha256": f.digest.hex(),
+                "sha256": f.digest.map(|d| d.hex()),
                 "size": f.size,
                 "facts": f.facts,
             })).collect::<Vec<_>>(),
@@ -1192,7 +1192,8 @@ impl registry_repo::types::RepoType for Telling {
 }
 
 /// I1: the edges of the `upstream` index mode: a file whose upstream
-/// announces no digest is left out until fetched; a file known only
+/// announces no digest is listed with none and its bytes stay gated (story
+/// 4.2 crit 6, deferred from story 1.2); a file known only
 /// upstream is listed with size 0 and no facts; a file waiting for review
 /// stays listed but serves no bytes.
 #[tokio::test(flavor = "multi_thread")]
@@ -1223,12 +1224,17 @@ async fn the_upstream_index_mode_at_its_edges() {
             .iter()
             .map(|f| f["version"].as_str().unwrap())
             .collect();
-        assert_eq!(versions, ["1.0", "3.0"], "2.0 announces no digest");
+        assert_eq!(versions, ["1.0", "2.0", "3.0"], "2.0 announces no digest");
         for f in &files {
             assert_eq!(f["size"], 0, "unknown until fetched");
             assert_eq!(f["facts"], json!({}));
         }
         assert_eq!(files[0]["sha256"], sha256_hex(&one), "the announced digest");
+        assert_eq!(files[1]["sha256"], Value::Null, "listed with no digest");
+        // Listed, not served: its bytes wait for the gate like any other.
+        let r = reg.get(&file_path("px", "edge", "2.0")).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.json());
+        assert_eq!(r.json()["code"], "proxy.first_fetch_pending");
 
         // 1.0 is fetched (no adapter: it stays scanning), then waits for
         // review: still listed, no bytes.

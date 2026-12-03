@@ -2786,12 +2786,16 @@ dependencies = [
  "flate2",
  "hex",
  "openseat-starlark-host",
+ "openseat-telemetry",
  "registry-repo",
  "registry-testkit",
  "registry-types",
+ "semver",
  "serde_json",
+ "sha1",
  "sha2",
  "tar",
+ "tempfile",
  "toml",
 ]
 
