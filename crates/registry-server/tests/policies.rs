@@ -848,7 +848,17 @@ async fn crit8_a_policy_change_reevaluates_without_rescanning() {
             assert_eq!(d["state"], state, "{d}");
         }
         // The re-evaluation ran as a policy.reevaluate job, with no scan.
-        let jobs = reg.jobs("policy.reevaluate").await;
+        // The job writes each decision in its own commit and is marked
+        // done only after its handler returns, so decisions on B can be
+        // seen while the job is still leased: wait for it to finish.
+        let mut jobs = Vec::new();
+        for _ in 0..400 {
+            jobs = reg.jobs("policy.reevaluate").await;
+            if !jobs.is_empty() && jobs.iter().all(|j| j["state"] == "done") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(
             !jobs.is_empty() && jobs.iter().all(|j| j["state"] == "done"),
             "{jobs:?}"
