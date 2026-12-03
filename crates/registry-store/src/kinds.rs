@@ -82,6 +82,11 @@ pub fn spec(name: &str) -> Option<&'static KindSpec> {
     KINDS.iter().find(|k| k.name == name)
 }
 
+/// The key of a scan of `digest` by `adapter` at (`adapter_version`, `db_epoch`).
+pub fn scan_key(digest: Digest, adapter: &str, adapter_version: &str, db_epoch: &str) -> String {
+    format!("scan:{digest}:{adapter}:{adapter_version}:{db_epoch}")
+}
+
 /// A scan of `digest` by `adapter` (key `scan:<digest>:<adapter>:<version>:<db_epoch>`).
 pub fn scan_job(
     digest: Digest,
@@ -94,7 +99,7 @@ pub fn scan_job(
 ) -> NewJob {
     NewJob {
         kind: kind::SCAN.to_owned(),
-        idempotency_key: format!("scan:{digest}:{adapter}:{adapter_version}:{db_epoch}"),
+        idempotency_key: scan_key(digest, adapter, adapter_version, db_epoch),
         priority: prio,
         max_attempts: spec(kind::SCAN).map_or(5, |s| s.max_attempts),
         dedupe: Dedupe::Forever,
