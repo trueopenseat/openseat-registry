@@ -12,9 +12,10 @@ use axum::extract::{Path, Query, State as St};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
-use registry_auth::{Action, CallerKind, Target};
+use registry_auth::{Action, Caller, CallerKind, Target};
+use registry_ext::policy::SUPPORTED_APIS;
 use registry_lifecycle::Effective;
-use registry_lifecycle::policy::{PolicySet, Stated};
+use registry_lifecycle::policy::{self, CheckError, PolicySet, Stated};
 use registry_store::kinds::reevaluate_repo_job;
 use registry_store::{
     LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox, PolicyRepo, PolicyRevisionRow,
@@ -43,14 +44,41 @@ pub fn router() -> Router<State> {
         .route("/review-queue", get(review_queue))
 }
 
-fn set_json(row: &PolicySetRow) -> Value {
-    json!({
+/// Whether `c` may read `[decide]` scripts whole: their text and raw
+/// errors are the operator's, an installation admin's (story 4.4 review
+/// F8, owner decision; OQ-45). Everyone else sees a script's digest and
+/// policy api only.
+fn sees_scripts(c: &Caller) -> bool {
+    c.kind != CallerKind::Worker && c.can(Action::Admin, &Target::Installation)
+}
+
+/// A set's TOML without its `[decide]` table, for a caller who may not
+/// read the script; `None` when it states none (the text is shown as
+/// saved).
+fn source_without_script(source: &str) -> Option<String> {
+    let mut t: toml::Table = source.parse().ok()?;
+    t.remove("decide")?;
+    Some(t.to_string())
+}
+
+fn set_json(row: &PolicySetRow, scripts: bool) -> Value {
+    let normalised = serde_json::from_str::<Value>(&row.normalised).unwrap_or(Value::Null);
+    let withheld = (!scripts)
+        .then(|| source_without_script(&row.source))
+        .flatten();
+    let mut v = json!({
         "scope": if row.repo_id.is_some() { "repo" } else { "org" },
-        "source": row.source,
-        "normalised": serde_json::from_str::<Value>(&row.normalised).unwrap_or(Value::Null),
+        "source": withheld.as_deref().unwrap_or(&row.source),
+        "normalised": if scripts { normalised } else { policy::without_script(&normalised) },
         "revision": row.revision,
         "updated_at": rfc3339(row.updated_at),
-    })
+    });
+    if withheld.is_some() {
+        // The source is shown without its `[decide]` table; `normalised`
+        // keeps the script's digest and api.
+        v["script_withheld"] = json!(true);
+    }
+    v
 }
 
 /// The TOML body of a policy save, parsed and validated (strict), with
@@ -73,6 +101,56 @@ fn parse_body(state: &State, raw: &Bytes) -> Result<(String, Stated), Error> {
         }
     }
     Ok((text, stated))
+}
+
+/// A change to a set's `[decide]` script (E04 story 4.4): attaching,
+/// replacing or removing one is the operator's (PRD OQ-45: extensions are
+/// operator-installed), so it needs `admin` on the installation; a new
+/// script must load and declare a policy api this host runs.
+async fn check_decide(
+    state: &State,
+    c: &registry_auth::Caller,
+    before: Option<&Stated>,
+    after: Option<&Stated>,
+) -> Result<(), Error> {
+    let b = before.and_then(Stated::decide);
+    let a = after.and_then(Stated::decide);
+    if b == a {
+        return Ok(());
+    }
+    c.require(Action::Admin, &Target::Installation)?;
+    let Some(a) = a else { return Ok(()) };
+    let invalid = |field: &str, problem: String| {
+        Error::new(RegistryCode::PolicyInvalid, "the policy set is not valid")
+            .with_detail(json!({ "field": field, "problem": problem }))
+    };
+    match state.lifecycle().scripts().check(&a.script).await {
+        Ok(api) => match a.api {
+            Some(stated) if stated != api => Err(invalid(
+                "decide.api",
+                format!("the table states api {stated}; the script declares policy(api = {api})"),
+            )),
+            _ => Ok(()),
+        },
+        Err(CheckError::Unsupported { api }) => Err(Error::new(
+            RegistryCode::ExtApiUnsupported,
+            format!("the decide() script declares policy api {api}, which this host does not run"),
+        )
+        .with_detail(json!({ "api": api, "supported": SUPPORTED_APIS }))),
+        Err(CheckError::Invalid(m)) => Err(invalid("decide.script", m)),
+        Err(CheckError::Fault(e)) => Err(e),
+    }
+}
+
+/// The revision a save commits against: the caller's `If-Match`, else
+/// the revision this request read (`Some(0)`: there was none). The checks
+/// of the save (who may change `[decide]`, narrowing) were made against
+/// the set as read, so a set changed meanwhile must refuse the write
+/// (`conflict.revision`), never overwrite it: otherwise a save that read
+/// no script could drop one attached meanwhile, without the installation
+/// admin's right (story 4.4 review B7).
+fn commit_against(expected: Option<i64>, read: Option<&PolicySetRow>) -> Option<i64> {
+    expected.or(Some(read.map_or(0, |r| r.revision)))
 }
 
 /// `If-Match`: the set revision read last (compare-and-set).
@@ -141,7 +219,10 @@ async fn get_org_policy(
         .policy_set(o.id, None)
         .await?
         .ok_or_else(|| not_found("policy_set"))?;
-    Ok(json_response(StatusCode::OK, set_json(&row)))
+    Ok(json_response(
+        StatusCode::OK,
+        set_json(&row, sees_scripts(&c)),
+    ))
 }
 
 /// Saves the organisation default (AD-63): every repository whose
@@ -160,6 +241,7 @@ async fn put_org_policy(
     let now = state.clock.now();
     let existing = state.store.policy_set(o.id, None).await?;
     let old_org = stated_of(existing.as_ref())?;
+    check_decide(&state, &c, old_org.as_ref(), Some(&stated)).await?;
     let org_set = PolicySet::org(Some(&stated));
     let mut revisions = vec![revision_row(&org_set, now)];
     let mut changed = Vec::new();
@@ -211,20 +293,26 @@ async fn put_org_policy(
         source: text,
         normalised: org_set.canonical(),
     };
+    let expected = commit_against(expected, existing.as_ref());
     let stored = state
         .store
         .put_policy_set(&row, expected, &revisions, ob, now)
         .await
         .map_err(conflict)?;
     state.jobs.notify_enqueued();
-    let mut out = set_json(&stored);
+    let mut out = set_json(&stored, sees_scripts(&c));
     out["effective_revision"] = json!(org_set.revision());
     out["overridden_keys"] = json!(overridden);
     Ok(json_response(StatusCode::OK, out))
 }
 
 /// The repository's sets and effective policy (api-v1 `RepoPolicy`).
-async fn repo_policy_json(state: &State, o: &Organisation, r: &Repository) -> Result<Value, Error> {
+async fn repo_policy_json(
+    state: &State,
+    o: &Organisation,
+    r: &Repository,
+    scripts: bool,
+) -> Result<Value, Error> {
     let org_row = state.store.policy_set(o.id, None).await?;
     let own_row = state.store.policy_set(o.id, Some(r.id)).await?;
     let eff = Effective::of(stated_of(org_row.as_ref())?, stated_of(own_row.as_ref())?);
@@ -242,9 +330,13 @@ async fn repo_policy_json(state: &State, o: &Organisation, r: &Repository) -> Re
     required.sort();
     required.dedup();
     Ok(json!({
-        "repo_set": own_row.as_ref().map(set_json),
-        "org_set": org_row.as_ref().map(set_json),
-        "effective": eff.set.normalised(),
+        "repo_set": own_row.as_ref().map(|s| set_json(s, scripts)),
+        "org_set": org_row.as_ref().map(|s| set_json(s, scripts)),
+        "effective": if scripts {
+            eff.set.normalised().clone()
+        } else {
+            policy::without_script(eff.set.normalised())
+        },
         "effective_revision": eff.set.revision(),
         "overridden_keys": eff.overridden,
         "required_adapters": required,
@@ -261,7 +353,7 @@ async fn get_repo_policy(
     c.require(Action::Read, &repo_target(&o, &r))?;
     Ok(json_response(
         StatusCode::OK,
-        repo_policy_json(&state, &o, &r).await?,
+        repo_policy_json(&state, &o, &r, sees_scripts(&c)).await?,
     ))
 }
 
@@ -291,7 +383,9 @@ async fn save_repo_policy(
     let expected = if_match(headers)?;
     let now = state.clock.now();
     let existing = state.store.policy_set(o.id, Some(r.id)).await?;
-    let before = Effective::of(org_stated.clone(), stated_of(existing.as_ref())?);
+    let old_own = stated_of(existing.as_ref())?;
+    check_decide(state, &c, old_own.as_ref(), parsed.as_ref().map(|(_, s)| s)).await?;
+    let before = Effective::of(org_stated.clone(), old_own);
     let after = Effective::of(org_stated, parsed.as_ref().map(|(_, s)| s.clone()));
     let mut ob = Outbox::new();
     let mut changed = Vec::new();
@@ -322,6 +416,7 @@ async fn save_repo_policy(
         )
         .repo(o.id, r.id),
     );
+    let expected = commit_against(expected, existing.as_ref());
     match parsed {
         Some((text, _)) => {
             let row = PolicySetRow {
@@ -352,7 +447,7 @@ async fn save_repo_policy(
         }
     }
     state.jobs.notify_enqueued();
-    repo_policy_json(state, &o, &r).await
+    repo_policy_json(state, &o, &r, sees_scripts(&c)).await
 }
 
 async fn put_repo_policy(
@@ -496,4 +591,36 @@ async fn review_queue(
         StatusCode::OK,
         json!({ "items": items, "next_cursor": next }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(revision: i64) -> PolicySetRow {
+        PolicySetRow {
+            id: RowId::new(),
+            created_at: 0,
+            updated_at: 0,
+            revision,
+            org_id: registry_types::id::OrgId::new(),
+            repo_id: None,
+            source: String::new(),
+            normalised: String::new(),
+        }
+    }
+
+    /// Review B7: a save without `If-Match` commits against the revision
+    /// it read, so a set changed between the read (and the `[decide]`
+    /// check made on it) and the write is refused, not overwritten.
+    #[test]
+    fn a_save_commits_against_what_it_read() {
+        assert_eq!(commit_against(None, None), Some(0), "none was read");
+        assert_eq!(commit_against(None, Some(&row(4))), Some(4));
+        assert_eq!(
+            commit_against(Some(2), Some(&row(4))),
+            Some(2),
+            "If-Match wins"
+        );
+    }
 }

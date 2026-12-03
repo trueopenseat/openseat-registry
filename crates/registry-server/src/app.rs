@@ -706,12 +706,19 @@ pub async fn start_with_clock(
     // package names (story 3.2 review F10).
     let names = types.clone();
     let released = metrics.clone();
+    // One extension pool for the process: scripted types and policy
+    // decide() scripts share its threads (E04 story 4.4).
+    let ext_pool = registry_repo::ext_pool::ExtPool::new(config.extensions.threads());
     let lifecycle = Lifecycle::new(store.clone(), blobs.clone(), scanners, clock.clone())
         .rescan_cfg(registry_lifecycle::RescanCfg {
             max_rate: i64::from(config.rescan.max_rate),
             page_size: i64::from(config.rescan.page_size),
         })
         .on_released_clean(Arc::new(move |n| released.released_clean(n)))
+        .decide_runner(Arc::new(crate::extensions::PolicyRunner::new(
+            extensions.pool().clone(),
+            ext_pool.clone(),
+        )))
         .on_enqueue(Arc::new(move || notify_jobs.notify_enqueued()))
         .on_change(Arc::new(move || woken.notify_waiters()))
         .name_normaliser(Arc::new(move |ty, n| {
@@ -769,9 +776,7 @@ pub async fn start_with_clock(
         },
     )
     .with_signer(signer)
-    .with_ext_pool(registry_repo::ext_pool::ExtPool::new(
-        config.extensions.threads(),
-    ));
+    .with_ext_pool(ext_pool);
     extensions.start(&repos, &store, &clock).await?;
     let lease = Arc::new(crate::lease::LeaseBackend {
         store: store.clone(),

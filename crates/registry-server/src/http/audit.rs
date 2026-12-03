@@ -6,7 +6,7 @@
 //! is `/downloads?digest=…`, with the anonymous aggregates; both export
 //! JSONL (`format=jsonl`, one JSON object per line, streamed).
 
-use super::api::event_json;
+use super::api::event_json_for;
 use super::{ApiError, State, caller};
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -46,6 +46,9 @@ const NOTIFY: &[&str] = &[
     "decision.flagged",
     "decision.unflagged",
     "decision.review_requested",
+    // A served file no policy judges while its decide() script fails, and
+    // an upload retried after a machine fault (story 4.4 review F6, F7).
+    "policy.evaluation_failed",
     "exemption.expired",
     "scanner.epoch_changed",
     "job.dead",
@@ -82,6 +85,7 @@ async fn notifications(
             .filter(|n| (1..=1000).contains(n))
             .ok_or_else(|| invalid("limit", "an integer from 1 to 1000"))?,
     };
+    let scripts = is_installation_admin(&c);
     let mut names = Names::default();
     let mut items = Vec::new();
     let mut cursor = after;
@@ -100,7 +104,7 @@ async fn notifications(
                 None => is_installation_admin(&c),
             };
             if shown {
-                items.push(event_json(e));
+                items.push(event_json_for(e, scripts));
                 if items.len() == limit {
                     break;
                 }
@@ -218,6 +222,7 @@ async fn search_audit(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let c = caller(&state, &headers).await?;
+    let scripts = is_installation_admin(&c);
     let org_name = text_param(&q, "org");
     let mut f = AuditFilter::default();
     let mut none = false;
@@ -295,7 +300,7 @@ async fn search_audit(
                         let next = events.last().map(|e| e.seq);
                         let mut out = Vec::new();
                         for e in &events {
-                            out.extend(line(&event_json(e)));
+                            out.extend(line(&event_json_for(e, scripts)));
                         }
                         Some((Ok::<_, std::io::Error>(Bytes::from(out)), next))
                     }
@@ -311,7 +316,7 @@ async fn search_audit(
         state.store.search_events(&f, after, limit).await?
     };
     let last_seq = events.last().map_or(after, |e| e.seq);
-    let items: Vec<Value> = events.iter().map(event_json).collect();
+    let items: Vec<Value> = events.iter().map(|e| event_json_for(e, scripts)).collect();
     Ok((
         StatusCode::OK,
         axum::Json(json!({ "items": items, "last_seq": last_seq })),

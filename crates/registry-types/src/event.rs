@@ -79,6 +79,12 @@ pub const SCANNER_EPOCH_CHANGED: &str = "scanner.epoch_changed";
 pub const RESCAN_STARTED: &str = "rescan.started";
 /// E03 (AD-62): a rescan run enqueued its last page, or was superseded.
 pub const RESCAN_FINISHED: &str = "rescan.finished";
+/// E04 (story 4.4, AD-65 `Failed`): a policy's `decide()` script could not
+/// judge a current decision that stays where it is: a `scanning` one
+/// retried after a machine fault (`retry`, `retry_at`), or a published
+/// or yanked one that stays served (no policy judges it until the script
+/// answers again).
+pub const POLICY_EVALUATION_FAILED: &str = "policy.evaluation_failed";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {

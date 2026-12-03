@@ -101,6 +101,9 @@ struct StubToml {
     /// Its id (default `STUB-VULN-1`).
     #[serde(default)]
     finding_id: Option<String>,
+    /// E04 story 4.4: the `licence` fact a policy script reads.
+    #[serde(default)]
+    licence: Option<String>,
 }
 
 fn is_name(s: &str) -> bool {
@@ -250,12 +253,16 @@ impl RepoType for StubType {
                 }
             }
         }
-        Ok(json!({
+        let mut facts = json!({
             "purl": a.purl,
             "name": a.package,
             "version": a.version,
             "extra": extra,
-        }))
+        });
+        if let Some(l) = m.as_ref().and_then(|m| m.licence.as_ref()) {
+            facts["licence"] = json!(l);
+        }
+        Ok(facts)
     }
 
     fn render_package(
@@ -403,6 +410,16 @@ pub fn stub_archive_finding(
     let toml = format!(
         "name = \"{name}\"\nversion = \"{version}\"\nverdict = \"findings\"\nfinding_kind = \"{kind}\"\nseverity = \"{severity}\"\nfinding_id = \"{id}\"\n"
     );
+    tar_gz(&[
+        ("STUB.toml", toml.as_bytes()),
+        ("README", b"a stub package\n"),
+    ])
+}
+
+/// A valid, clean stub archive whose `licence` fact is `licence` (E04
+/// story 4.4).
+pub fn stub_archive_licensed(name: &str, version: &str, licence: &str) -> Vec<u8> {
+    let toml = format!("name = \"{name}\"\nversion = \"{version}\"\nlicence = \"{licence}\"\n");
     tar_gz(&[
         ("STUB.toml", toml.as_bytes()),
         ("README", b"a stub package\n"),
