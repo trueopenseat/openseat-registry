@@ -841,6 +841,7 @@ pub trait TrustRepo: Send + Sync {
     /// (`version`, `epoch`) recorded since `since` (the run's start): a
     /// verdict an adapter gave at that epoch before announcing it is
     /// judged again now that the epoch is current (story 3.3 review F1).
+    #[allow(clippy::too_many_arguments)]
     fn rescan_page(
         &self,
         adapter: &str,

@@ -279,6 +279,7 @@ impl TrustRepo for SqlStore {
         get(&row, "slot")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rescan_page(
         &self,
         adapter: &str,
