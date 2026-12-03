@@ -370,6 +370,15 @@ async fn crit1_crit2_a_feed_hit_quarantines_everywhere_and_admins_export_the_evi
             assert_eq!(reg.get(path).await.status, StatusCode::OK, "{path}");
         }
         assert_eq!(reg.admin_get(secret_path).await.status, StatusCode::OK);
+        // Every replica served it before the feed hit (whatever it might
+        // cache is warm; review G1, G2).
+        reg.settle().await;
+        for r in &replicas {
+            for path in [hosted_path, virtual_path, dated_path.as_str()] {
+                assert_eq!(r.get(path).await.status, StatusCode::OK, "{path}");
+            }
+            assert_eq!(r.get(&dated_index).await.status, StatusCode::OK);
+        }
 
         // The feed lists the package; the adapter reads it, announces the
         // new epoch, and the rescan quarantines every decision.
@@ -404,27 +413,22 @@ async fn crit1_crit2_a_feed_hit_quarantines_everywhere_and_admins_export_the_evi
             StatusCode::FORBIDDEN,
             "artifact.quarantined",
         );
-        // The index is history: the dated view still lists the file.
-        reg.settle().await;
-        let mut idx = reg.get(&dated_index).await;
-        for _ in 0..400 {
-            if idx.status == StatusCode::OK {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            idx = reg.get(&dated_index).await;
+        // The index is history: the dated view still lists the file, on
+        // every replica, at once (no settle, no retry; review G2).
+        for r in &replicas {
+            let idx = r.get(&dated_index).await;
+            assert_eq!(
+                idx.status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&idx.body)
+            );
+            assert!(
+                String::from_utf8_lossy(&idx.body).contains("uj4-1.0.tar.gz"),
+                "{}",
+                String::from_utf8_lossy(&idx.body)
+            );
         }
-        assert_eq!(
-            idx.status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&idx.body)
-        );
-        assert!(
-            String::from_utf8_lossy(&idx.body).contains("uj4-1.0.tar.gz"),
-            "{}",
-            String::from_utf8_lossy(&idx.body)
-        );
         // Membership closed; the epoch change, its rescan and the
         // quarantines are events; admins are notified of both repositories.
         let epochs = events_of(&reg, seq, "scanner.epoch_changed").await;
@@ -558,11 +562,62 @@ async fn crit1_crit2_a_feed_hit_quarantines_everywhere_and_admins_export_the_evi
         )
         .await;
         refused(&r, StatusCode::NOT_FOUND, "request.not_found");
+
+        // Crit 5 end to end (review G15): the feed withdraws the entry; the
+        // adapter announces the new epoch, its rescans answer clean, and
+        // both decisions are released as false quarantines.
+        let seq = reg.last_seq().await;
+        feed.list(mal_entry("MAL-2026-0002", "nothing-here"));
+        refresh_feeds(&reg).await;
+        for d in [&id, &secret_id] {
+            wait_decision(&reg, d, "released", |d| d["state"] == "published").await;
+        }
+        assert_eq!(
+            events_of(&reg, seq, "scanner.epoch_changed").await.len(),
+            1,
+            "a second epoch"
+        );
+        let released = events_of(&reg, seq, "decision.published").await;
+        assert_eq!(released.len(), 2, "{released:?}");
+        assert!(
+            released
+                .iter()
+                .all(|e| e["payload"]["detail"]["released"] == "clean")
+        );
+        let stats = reg
+            .admin_get("/api/v1/stats/quarantine?window=30d")
+            .await
+            .json();
+        assert_eq!(stats["released_clean"], 2, "{stats}");
+        assert_eq!(reg.get(hosted_path).await.status, StatusCode::OK);
+
+        // The gate audit after the scenario (review G9): the downloads
+        // before the feed hit were backed by the verdicts of their time,
+        // whatever happened to the decision later.
+        let audit = gate_audit(&reg, midnight() - DAY_MS, midnight() + 3 * DAY_MS, 6).await;
+        assert_eq!(audit["unbacked_downloads"], 0, "{audit}");
+        assert!(
+            audit["by_basis"]["backed"].as_i64().unwrap() >= 5,
+            "{audit}"
+        );
         for r in others {
             r.shutdown().await;
         }
         reg.stop().await;
     }
+}
+
+/// The gate audit over [from, to), with the unbacked rows, once it
+/// counts at least `min` downloads (the anonymous counts are flushed by
+/// the download-log writer).
+async fn gate_audit(reg: &Reg, from: i64, to: i64, min: i64) -> Value {
+    let path = format!(
+        "/api/v1/gate-audit?from={}&to={}&detail=true",
+        registry_types::time::rfc3339(from),
+        registry_types::time::rfc3339(to)
+    );
+    reg.wait_json_admin(&path, |v| v["downloads"].as_i64().unwrap_or(0) >= min)
+        .await
 }
 
 /// Crit 4 (R7): an admin's exemption releases a false positive and is
@@ -575,6 +630,10 @@ async fn crit4_exemptions_release_a_false_positive_and_expire() {
         hosted(&reg, "apps", "public", json!({})).await;
         let (id, digest) = reg.publish("apps", "fp", "1.0").await;
         let path = "/default/apps/files/fp/1.0/fp-1.0.tar.gz";
+        let started = clock.now();
+        // Served while its verdicts backed it (the gate audit below).
+        assert_eq!(reg.admin_get(path).await.status, StatusCode::OK);
+        assert_eq!(reg.get(path).await.status, StatusCode::OK);
         // A rescan finds it malicious: a false positive.
         reg.state()
             .lifecycle()
@@ -647,8 +706,16 @@ async fn crit4_exemptions_release_a_false_positive_and_expire() {
             .await
             .json();
         assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        // Served under the exemption.
+        assert_eq!(reg.admin_get(path).await.status, StatusCode::OK);
+        // Just before the 7 days: still in force (review G12).
+        let granted_at = clock.now();
+        clock.set(granted_at + 7 * DAY_MS - HOUR);
+        reg.settle().await;
+        assert_eq!(reg.decision(&id).await["state"], "published");
+        assert_eq!(reg.get(path).await.status, StatusCode::OK);
         // The expiry passes: the scheduler quarantines it again.
-        clock.set(clock.now() + 8 * DAY_MS);
+        clock.set(granted_at + 8 * DAY_MS);
         let d = wait_decision(&reg, &id, "quarantined again", |d| {
             d["state"] == "quarantined"
         })
@@ -692,6 +759,20 @@ async fn crit4_exemptions_release_a_false_positive_and_expire() {
         let d = reg.decision(&id).await;
         assert_eq!(d["state"], "quarantined", "at once");
         assert_eq!(events_of(&reg, seq, "exemption.revoked").await.len(), 1);
+        // The gate audit after it all (review G9): what was served before
+        // the rescan was backed by its verdicts, what was served under the
+        // exemption by the exemption, though the decision now is
+        // quarantined and its basis changed since.
+        let audit = gate_audit(&reg, started - DAY_MS, clock.now() + DAY_MS, 4).await;
+        assert_eq!(audit["unbacked_downloads"], 0, "{audit}");
+        assert!(
+            audit["by_basis"]["backed"].as_i64().unwrap() >= 1,
+            "{audit}"
+        );
+        assert!(
+            audit["by_basis"]["exempted"].as_i64().unwrap() >= 1,
+            "{audit}"
+        );
         reg.stop().await;
     }
 }
@@ -976,8 +1057,23 @@ async fn crit7_the_gate_audit_proves_what_was_served() {
                 .unwrap();
             db.close().await.unwrap();
         }
-        // A fail-open repository's download.
-        reg.publish("open", "loose", "1.0").await;
+        // A fail-open repository's download of a file no adapter covers
+        // (review G10: what allow_unscanned really publishes unscanned;
+        // the fixture moves the type out of the stub's coverage).
+        let (loose_id, _) = reg.publish("open", "loose", "1.0").await;
+        {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query(
+                "UPDATE artifacts SET media_type = 'application/x-uncovered'
+                 WHERE id = (SELECT artifact_id FROM decisions WHERE id = $1)",
+            )
+            .bind(loose_id.clone())
+            .execute(&mut db)
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
         // A serve_then_scan proxy's first fetch.
         let up = StubUpstream::start().await;
         up.add("stream", "1.0", stub_archive("stream", "1.0", None, None));
@@ -1022,8 +1118,12 @@ async fn crit7_the_gate_audit_proves_what_was_served() {
         assert_eq!(audit["backed_share"], 1.0, "{audit}");
         assert!(by["backed"].as_i64().unwrap() >= 2, "{audit}");
         assert_eq!(by["exempted"], 2, "{audit}");
+        assert_eq!(
+            by["fail_open"], 3,
+            "the unscanned file twice, the proxy once: {audit}"
+        );
         assert_eq!(by["derived_backed"], 2, "{audit}");
-        assert!(by["fail_open"].as_i64().unwrap() >= 1, "{audit}");
+        assert!(by["fail_open"].as_i64().unwrap() >= 3, "{audit}");
         let open: Vec<&Value> = audit["fail_open_repositories"]
             .as_array()
             .unwrap()
@@ -1039,6 +1139,7 @@ async fn crit7_the_gate_audit_proves_what_was_served() {
         );
         assert!(px["downloads"].as_i64().unwrap() >= 1);
         let loose = find("default/open").expect("the allow_unscanned repository is listed");
+        assert_eq!(loose["downloads"], 2, "{audit}");
         assert!(
             loose["reasons"]
                 .as_array()
@@ -1147,6 +1248,247 @@ async fn a_revoked_approvers_approval_no_longer_counts() {
         let r = approve(cid).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         assert_eq!(r.json()["state"], "published");
+        reg.stop().await;
+    }
+}
+
+/// A malicious stub verdict at `epoch` listing `ids`.
+fn malicious(digest: &str, epoch: &str, ids: &[&str]) -> NewVerdict {
+    NewVerdict {
+        digest: digest.parse().unwrap(),
+        adapter: "stub".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        status: "completed".into(),
+        verdict: "malicious".into(),
+        envelope: json!({ "findings": ids.iter().map(|i| json!({ "id": i, "kind": "malware", "severity": "critical" })).collect::<Vec<_>>() }),
+    }
+}
+
+/// A download-log row of decision `id` at `at` (a fixture: the gate never
+/// served these; the audit must say so).
+async fn logged_download(reg: &Reg, id: &str, at: i64) {
+    use sqlx::{Connection, Row};
+    let mut db = common::writable_db(reg).await;
+    let row = sqlx::query(
+        "SELECT d.repo_id, r.org_id, a.digest FROM decisions d
+         JOIN repositories r ON r.id = d.repo_id JOIN artifacts a ON a.id = d.artifact_id
+         WHERE d.id = $1",
+    )
+    .bind(id.to_owned())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    let (repo, org, digest): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+    sqlx::query(
+        "INSERT INTO download_log (id, at, principal_kind, principal_id, token_id, org_id,
+            repo_id, served_repo_id, view, digest, path, decision_id, client, source_ip, ranged)
+         VALUES ($1, $2, 'user', 'fixture', NULL, $3, $4, $4, NULL, $5, $6, $7, 'fixture',
+            '127.0.0.1', 0)",
+    )
+    .bind(registry_types::id::RowId::new().to_string())
+    .bind(at)
+    .bind(org)
+    .bind(repo)
+    .bind(digest)
+    .bind(format!("fixture/{id}"))
+    .bind(id.to_owned())
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+}
+
+/// Review G8 (F8): the gate audit reports what nothing backed: a download
+/// before the required verdict, a download of a digest a feed hit had
+/// quarantined (no exemption), a derived file whose source was such a
+/// digest, and a file no adapter covers in a repository that is not
+/// fail-open.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_audit_reports_unbacked_downloads() {
+    for b in backends() {
+        let (reg, clock, _) = start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let lc = reg.state().lifecycle().clone();
+        let t0 = clock.now();
+        // Before its verdict.
+        let (early, _) = reg.publish("apps", "early", "1.0").await;
+        logged_download(&reg, &early, t0 - 60_000).await;
+        // After a feed hit quarantined it.
+        let (bad, bad_digest) = reg.publish("apps", "bad", "1.0").await;
+        lc.record_verdict(None, malicious(&bad_digest, "e2", &["MAL-B"]))
+            .await
+            .unwrap();
+        reg.wait_state(&bad, "quarantined").await;
+        logged_download(&reg, &bad, clock.now()).await;
+        // A derived file of that source.
+        let (derived, _) = reg.publish("apps", "derived", "1.0").await;
+        // No adapter covers its type, and the repository is not fail-open.
+        let (uncovered, _) = reg.publish("apps", "uncovered", "1.0").await;
+        {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("UPDATE decisions SET derived_from_decision_id = $1, publish_basis = 'derived' WHERE id = $2")
+                .bind(bad.clone())
+                .bind(derived.clone())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE artifacts SET media_type = 'application/x-uncovered'
+                 WHERE id = (SELECT artifact_id FROM decisions WHERE id = $1)",
+            )
+            .bind(uncovered.clone())
+            .execute(&mut db)
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
+        logged_download(&reg, &derived, clock.now()).await;
+        logged_download(&reg, &uncovered, clock.now()).await;
+        let audit = gate_audit(&reg, t0 - DAY_MS, clock.now() + DAY_MS, 4).await;
+        assert_eq!(audit["unbacked_downloads"], 4, "{audit}");
+        assert_eq!(audit["backed_share"], 0.0, "{audit}");
+        let listed: std::collections::BTreeSet<&str> = audit["unbacked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["class"] == "unbacked")
+            .filter_map(|r| r["decision_id"].as_str())
+            .collect();
+        let want: std::collections::BTreeSet<&str> = [
+            early.as_str(),
+            bad.as_str(),
+            derived.as_str(),
+            uncovered.as_str(),
+        ]
+        .into();
+        assert_eq!(listed, want, "{audit}");
+        // An empty or inverted window is refused (review F23).
+        let at = registry_types::time::rfc3339(t0);
+        refused(
+            &reg.admin_get(&format!("/api/v1/gate-audit?from={at}&to={at}"))
+                .await,
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        );
+        reg.stop().await;
+    }
+}
+
+/// Review G13 and G16: an exemption releases its own repository's
+/// decision only, and a file yanked before the feed hit goes back to
+/// `yanked`, never `published`, when an exemption releases it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exemption_releases_its_repository_only_and_keeps_a_yank() {
+    for b in backends() {
+        let (reg, _clock, _) =
+            start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        hosted(&reg, "other", "public", json!({})).await;
+        let (here, digest) = reg.publish("apps", "both", "1.0").await;
+        let (there, there_digest) = reg.publish("other", "both", "1.0").await;
+        assert_eq!(digest, there_digest, "the same bytes");
+        let (yanked, yanked_digest) = reg.publish("apps", "gone", "1.0").await;
+        let r = reg.transition(&yanked, "yank").await;
+        assert!(r.status.is_success(), "{}", r.json());
+        let lc = reg.state().lifecycle().clone();
+        lc.record_verdict(None, malicious(&digest, "e2", &["MAL-S"]))
+            .await
+            .unwrap();
+        lc.record_verdict(None, malicious(&yanked_digest, "e2", &["MAL-Y"]))
+            .await
+            .unwrap();
+        for d in [&here, &there, &yanked] {
+            reg.wait_state(d, "quarantined").await;
+        }
+        let grant = |digest: &str, finding: &str| json!({ "digest": digest, "finding": finding, "reason": "a false positive", "expires_in": "2d" });
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/apps/exemptions",
+                grant(&digest, "MAL-S"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(reg.decision(&here).await["state"], "published");
+        assert_eq!(
+            reg.decision(&there).await["state"],
+            "quarantined",
+            "another repository's decision stays"
+        );
+        refused(
+            &reg.get("/default/other/files/both/1.0/both-1.0.tar.gz")
+                .await,
+            StatusCode::FORBIDDEN,
+            "artifact.quarantined",
+        );
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/apps/exemptions",
+                grant(&yanked_digest, "MAL-Y"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(
+            reg.decision(&yanked).await["state"],
+            "yanked",
+            "yanked again"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Review G14 (and F15): who may announce an adapter's epoch, and what an
+/// announcement writes: a worker of another pool is refused, the same
+/// values again change nothing, an unknown adapter is 404, an over-long
+/// version is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn announcements_are_scoped_to_the_adapters_pool() {
+    for b in backends() {
+        let (reg, _clock, _) =
+            start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        let t = reg
+            .post(
+                "/api/v1/tokens",
+                json!({ "kind": "worker", "name": "elsewhere", "grants": [{ "action": "jobs:lease", "resource": "pool/x" }] }),
+            )
+            .await;
+        assert!(t.status.is_success(), "{}", t.json());
+        let other = t.json()["token"].as_str().unwrap().to_owned();
+        let put = |token: &str, name: &str, body: Value| {
+            let token = token.to_owned();
+            let path = format!("/api/v1/scanners/{name}/state");
+            let reg = &reg;
+            async move { send(reg, reqwest::Method::PUT, &path, Some(&token), Some(body)).await }
+        };
+        let state = json!({ "version": "1", "db_epoch": "e7" });
+        refused(
+            &put(&other, "stub", state.clone()).await,
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+        );
+        let seq = reg.last_seq().await;
+        let first = put(&reg.token, "stub", state.clone()).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.json());
+        assert_eq!(first.json()["changed"], true);
+        let again = put(&reg.token, "stub", state.clone()).await;
+        assert_eq!(again.json()["changed"], false, "{}", again.json());
+        assert_eq!(events_of(&reg, seq, "scanner.epoch_changed").await.len(), 1);
+        refused(
+            &put(&reg.token, "nope", state).await,
+            StatusCode::NOT_FOUND,
+            "request.not_found",
+        );
+        refused(
+            &put(
+                &reg.token,
+                "stub",
+                json!({ "version": "v".repeat(201), "db_epoch": "e8" }),
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        );
         reg.stop().await;
     }
 }

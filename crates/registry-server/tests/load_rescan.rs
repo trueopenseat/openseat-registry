@@ -353,6 +353,23 @@ async fn rescans_follow_the_epoch_within_the_rate_and_never_slow_first_fetches()
         in_first_two <= usize::try_from(2 * per_sec + per_sec).unwrap(),
         "{doc}"
     );
+    // ...and in every second of the run, not only the first two (review
+    // G4): verdicts in any 1 s window, with the same slack.
+    let busiest = verdicts_after
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            verdicts_after[i..]
+                .iter()
+                .take_while(|u| **u < t + 1000)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        busiest <= usize::try_from(2 * per_sec).unwrap(),
+        "{busiest} rescans in one second: {doc}"
+    );
     // A first fetch arriving meanwhile overtook every queued rescan: it
     // was scanned while hundreds still waited.
     assert!(pending_at_first_fetch > FILES / 4, "{doc}");
@@ -410,6 +427,30 @@ async fn rescans_follow_the_epoch_within_the_rate_and_never_slow_first_fetches()
     assert_eq!(released, 1);
     let (_, rate) = total(&exporter, openseat_telemetry::names::QUARANTINE_FALSE_RATE);
     assert_eq!(rate, Some(1.0));
+    // OKR-4 at serve time (review G11): a serve_then_scan download counts
+    // one fail-open download; the verdict-backed first fetch above none.
+    up.add_stub("streamed", "1.0", None, 0);
+    reg.proxy(
+        "streams",
+        &up.url,
+        json!({ "first_fetch": { "serve_then_scan": true } }),
+    )
+    .await;
+    let r = reg
+        .get("/default/streams/files/streamed/1.0/streamed-1.0.tar.gz")
+        .await;
+    assert_eq!(
+        r.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    provider.force_flush().unwrap();
+    let (unbacked, _) = total(
+        &exporter,
+        openseat_telemetry::names::GATE_UNBACKED_DOWNLOADS,
+    );
+    assert_eq!(unbacked, 1, "one fail-open download");
     let (executed, _) = total(&exporter, openseat_telemetry::names::SCAN_EXEC_DURATION);
     assert!(
         executed >= FILES as u64,

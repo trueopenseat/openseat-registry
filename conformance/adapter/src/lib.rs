@@ -686,14 +686,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let mut starts: Vec<String> = rescans
-        .iter()
-        .filter_map(|j| j["not_before"].as_str().map(str::to_owned))
-        .collect();
-    starts.sort();
-    // Each one `1 / rescan.max_rate` after the one before (the first ones
-    // may start at once when the fan-out ran late).
-    let spaced = starts.len() < 2 || starts.first() != starts.last();
+    let spaced = rescans_spaced(&rescans);
     let of_clean = rescans
         .iter()
         .any(|j| j["payload"]["digest"] == clean_digest.as_str());
@@ -701,9 +694,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
         && announced.body["changed"] == true
         && of_clean
         && spaced
-        && rescans
-            .iter()
-            .all(|j| j["priority"] == 80 && j["state"] == "done")
+        && rescans_answered(&rescans)
     {
         pass(format!(
             "{} rescans at priority 80, spaced by rescan.max_rate, all answered",
@@ -743,9 +734,60 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     report
 }
 
+/// Whether every rescan ran at rescan priority and was answered: done,
+/// and not completed `skipped` by the registry (a superseded run's job is
+/// never answered by the adapter; story 3.3 review G5).
+fn rescans_answered(rescans: &[Value]) -> bool {
+    !rescans.is_empty()
+        && rescans.iter().all(|j| {
+            j["priority"] == 80 && j["state"] == "done" && j["result"]["skipped"].is_null()
+        })
+}
+
+/// Whether the rescans start one after another (each `1 / rescan.max_rate`
+/// after the one before): no two at the same moment.
+fn rescans_spaced(rescans: &[Value]) -> bool {
+    let mut starts: Vec<String> = rescans
+        .iter()
+        .filter_map(|j| j["not_before"].as_str().map(str::to_owned))
+        .collect();
+    starts.sort();
+    starts.len() == rescans.len() && starts.windows(2).all(|w| w[0] < w[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review G5: a rescan the registry skipped as superseded is no
+    /// answer, and two rescans starting together are not spaced.
+    #[test]
+    fn the_epoch_scenario_needs_answered_spaced_rescans() {
+        let job = |at: &str, result: Value| json!({ "priority": 80, "state": "done", "not_before": at, "result": result });
+        let answered = [
+            job(
+                "2026-12-03T00:00:00.000Z",
+                json!({ "schema": "openseat.scan-result/v1" }),
+            ),
+            job(
+                "2026-12-03T00:00:00.100Z",
+                json!({ "schema": "openseat.scan-result/v1" }),
+            ),
+        ];
+        assert!(rescans_answered(&answered) && rescans_spaced(&answered));
+        let skipped = [job(
+            "2026-12-03T00:00:00.000Z",
+            json!({ "skipped": "superseded", "db_epoch": "e2" }),
+        )];
+        assert!(!rescans_answered(&skipped));
+        assert!(!rescans_answered(&[]));
+        let together = [
+            job("2026-12-03T00:00:00.000Z", Value::Null),
+            job("2026-12-03T00:00:00.000Z", Value::Null),
+            job("2026-12-03T00:00:00.100Z", Value::Null),
+        ];
+        assert!(!rescans_spaced(&together));
+    }
 
     #[test]
     fn the_schema_accepts_v1_and_refuses_breaks() {

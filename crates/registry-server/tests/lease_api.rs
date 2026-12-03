@@ -578,3 +578,142 @@ async fn a_heartbeat_tells_a_scan_nobody_waits_for_to_cancel() {
         reg.stop().await;
     }
 }
+
+// ---- Story 3.3 code review (G3, G6, G7): rescans at the lease ----
+
+/// TIMINGS with a rescan rate high enough that every rescan is due at
+/// once.
+fn rescan_timings(max_rate: u32) -> String {
+    format!("{TIMINGS}[rescan]\nmax_rate = {max_rate}\npage_size = 100\n")
+}
+
+/// Uploads `name` 1.0 to `stubs` and publishes it on a clean verdict
+/// posted by this test (the stub is an external worker nobody runs).
+async fn published(reg: &Reg, name: &str) -> String {
+    let up = reg
+        .upload(
+            "stubs",
+            name,
+            "1.0",
+            registry_testkit::stub_archive(name, "1.0", None, None),
+        )
+        .await;
+    let decision = up.json()["decision_id"].as_str().unwrap().to_owned();
+    let job = next_scan(reg).await;
+    let r = reg
+        .post(
+            &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+            clean_result(&job, &job["fencing"]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    reg.wait_state(&decision, "published").await;
+    decision
+}
+
+/// Announces `epoch` for the stub as the admin.
+async fn announce(reg: &Reg, epoch: &str) {
+    let r = reg
+        .send(
+            reg.http
+                .put(format!("{}/api/v1/scanners/stub/state", reg.base))
+                .bearer_auth(&reg.token)
+                .json(&json!({ "version": "1", "db_epoch": epoch })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+}
+
+/// The rescan scan jobs at `epoch`, once `n` exist.
+async fn rescans_at(reg: &Reg, epoch: &str, n: usize) -> Vec<Value> {
+    for _ in 0..400 {
+        let jobs: Vec<Value> = reg
+            .jobs("scan")
+            .await
+            .into_iter()
+            .filter(|j| j["payload"]["cause"] == "rescan" && j["payload"]["db_epoch"] == epoch)
+            .collect();
+        if jobs.len() >= n {
+            return jobs;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the {epoch} rescans were never enqueued");
+}
+
+/// G3 (crit 3, OKR-6): with every rescan due, an upload's scan arriving
+/// after them is leased first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_scan_is_leased_before_due_rescans() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        for n in ["r1", "r2", "r3"] {
+            published(&reg, n).await;
+        }
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 3).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reg.upload(
+            "stubs",
+            "urgent",
+            "1.0",
+            registry_testkit::stub_archive("urgent", "1.0", None, None),
+        )
+        .await;
+        let first = next_scan(&reg).await;
+        assert_eq!(first["payload"]["cause"], "upload", "{first}");
+        let second = next_scan(&reg).await;
+        assert_eq!(second["payload"]["cause"], "rescan", "{second}");
+        reg.stop().await;
+    }
+}
+
+/// G6: a rescan of an epoch a newer announcement superseded is completed
+/// `skipped` at the lease, never handed out; the newer run's is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_rescan_is_skipped_at_the_lease() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        published(&reg, "old").await;
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 1).await;
+        announce(&reg, "e2").await;
+        rescans_at(&reg, "e2", 1).await;
+        let job = next_scan(&reg).await;
+        assert_eq!(job["payload"]["db_epoch"], "e2", "{job}");
+        let stale = rescans_at(&reg, "e1", 1).await.remove(0);
+        assert_eq!(stale["state"], "done", "{stale}");
+        assert_eq!(stale["result"]["skipped"], "superseded", "{stale}");
+        reg.stop().await;
+    }
+}
+
+/// G7: a rescan of a published file (no decision waits on it) is never
+/// told to cancel by its heartbeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescan_is_never_called_off_by_its_heartbeat() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        published(&reg, "kept").await;
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 1).await;
+        let job = next_scan(&reg).await;
+        assert_eq!(job["payload"]["cause"], "rescan", "{job}");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/heartbeat", job["id"].as_str().unwrap()),
+                json!({ "fencing": job["fencing"] }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            r.json()["cancel"],
+            false,
+            "a rescan re-judges what is published"
+        );
+        reg.stop().await;
+    }
+}
