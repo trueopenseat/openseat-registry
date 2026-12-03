@@ -30,6 +30,10 @@ const INDEX_CONCURRENCY: usize = 2;
 const BUDGET_MS: f64 = 50.0;
 /// Load phases per backend; the gate is on their median.
 const RUNS: usize = 3;
+/// The calibrated gate: a run passes when its commit p95 is within
+/// `max(BUDGET_MS, baseline p95 * SLACK_FACTOR + SLACK_MS)`.
+const SLACK_FACTOR: f64 = 2.0;
+const SLACK_MS: f64 = 10.0;
 
 /// The middle value (of an odd count).
 fn median(v: &[f64]) -> f64 {
@@ -92,6 +96,47 @@ fn bucket_p95_ms(count: u64, bounds: &[f64], buckets: &[u64]) -> Option<f64> {
         }
     }
     None
+}
+
+/// The calibration probe: `DOWNLOADS` trivial one-row INSERT+COMMITs,
+/// `CONCURRENCY` at a time, on the registry's own writer pool (the one
+/// the download log commits through); their p95 in ms, bucketed on the
+/// commit histogram's `bounds` (in s) as the load's p95 is, so the two
+/// compare bucket for bucket. A p95 past the last bound reads as that
+/// bound (the tighter budget).
+async fn calibrate(pool: &sqlx::AnyPool, bounds: &[f64]) -> f64 {
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS load_calibration_probe (n INTEGER NOT NULL)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for w in 0..CONCURRENCY {
+        let pool = pool.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut s = Vec::new();
+            for _ in (w..DOWNLOADS).step_by(CONCURRENCY) {
+                let t = Instant::now();
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::raw_sql("INSERT INTO load_calibration_probe (n) VALUES (1)")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                s.push(t.elapsed().as_secs_f64());
+            }
+            s
+        }));
+    }
+    let mut buckets = vec![0u64; bounds.len() + 1];
+    let mut count = 0;
+    for t in tasks {
+        for s in t.await.unwrap() {
+            buckets[bounds.partition_point(|b| *b < s)] += 1;
+            count += 1;
+        }
+    }
+    bucket_p95_ms(count, bounds, &buckets)
+        .unwrap_or_else(|| bounds.last().copied().unwrap_or(0.0) * 1000.0)
 }
 
 fn p95_ms(mut ms: Vec<f64>) -> f64 {
@@ -189,6 +234,10 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
         // Warm-up.
         run(&reg.http, &file, &token, 4, 1).await;
         run(&reg.http, &index, &token, 20, 1).await;
+        provider.force_flush().unwrap();
+        let (_, bounds, _) = hist(&exporter, commit);
+        assert!(!bounds.is_empty(), "{b:?}: the warm-up committed");
+        let pool = reg.state().store.writer_pool().clone();
 
         // The gate: the load phase runs RUNS times and each assertion is
         // on the median of the runs' values. One run's p95 is 20 or so
@@ -197,9 +246,27 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
         // at 250 ms on main and on branches alike), moves it a whole
         // bucket; the median of three runs, each starting from a
         // checkpoint already written, measures the writer, not that one
-        // stall. The budget (AD-19, 50 ms) is unchanged; every run is
-        // printed.
+        // stall.
+        //
+        // Calibrated gate (approved by the project owner, 2026-12-03): CI
+        // runners sometimes run slow for a whole job, Postgres commit p95
+        // reading 75-250 ms on unchanged code against a normal 25-30 ms,
+        // which no median of runs absorbs. So each run also measures the
+        // p95 of a trivial one-row INSERT+COMMIT on the same database,
+        // through the same pool, CONCURRENCY at a time, as many samples as
+        // the load, bucketed on the same bounds, before and after the
+        // load; the baseline is the larger of the two (a stall that starts
+        // mid-run counts). A run passes when its commit p95 is within
+        // max(50 ms, baseline * 2 + 10 ms), and the gate is on the median
+        // of the runs. The absolute budget (AD-19, 50 ms) is unchanged and
+        // always reported: `nfr_verified` says whether the commit p95 met
+        // it, and a pass decided by the relaxed branch prints "NFR 50 ms
+        // not verified on this runner". Every run is printed.
         let mut commit_p95s = Vec::new();
+        let mut baseline_p95s = Vec::new();
+        let mut effective_budgets = Vec::new();
+        // Per run, commit p95 less its effective budget: <= 0 passes.
+        let mut margins = Vec::new();
         let mut during_p95s = Vec::new();
         let mut unlogged_p95s = Vec::new();
         let mut alone_p95s = Vec::new();
@@ -227,6 +294,7 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
             );
             let unlogged_p95 = p95_ms(during_unlogged);
 
+            let baseline_before = calibrate(&pool, &bounds).await;
             provider.force_flush().unwrap();
             let (c0, _, before) = hist(&exporter, commit);
             let t0 = Instant::now();
@@ -236,7 +304,11 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
             );
             let wall = t0.elapsed();
             provider.force_flush().unwrap();
-            let (c1, bounds, after) = hist(&exporter, commit);
+            let (c1, run_bounds, after) = hist(&exporter, commit);
+            assert_eq!(run_bounds, bounds, "{b:?}: the commit histogram's bounds");
+            let baseline_after = calibrate(&pool, &bounds).await;
+            let baseline_p95 = baseline_before.max(baseline_after);
+            let effective_budget = BUDGET_MS.max(baseline_p95 * SLACK_FACTOR + SLACK_MS);
             let count = c1 - c0;
             assert_eq!(
                 count,
@@ -250,6 +322,7 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
                 .collect();
             let commit_p95 = bucket_p95_ms(count, &bounds, &delta);
             let during_p95 = p95_ms(during);
+            let commit_p95_or_inf = commit_p95.unwrap_or(f64::INFINITY);
             let one = json!({
                 "backend": format!("{b:?}").to_lowercase(),
                 "run": i + 1,
@@ -257,6 +330,12 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
                 "concurrency": CONCURRENCY,
                 "commit_p95_ms": commit_p95,
                 "commit_budget_p95_ms": BUDGET_MS,
+                "baseline_p95_ms": baseline_p95,
+                "baseline_p95_ms_before": baseline_before,
+                "baseline_p95_ms_after": baseline_after,
+                "effective_budget_ms": effective_budget,
+                "nfr_verified": commit_p95_or_inf <= BUDGET_MS,
+                "pass": commit_p95_or_inf <= effective_budget,
                 "download_client_p95_ms": p95_ms(downloads),
                 "index_p95_ms_alone": alone,
                 "index_p95_ms_during_unlogged_downloads": unlogged_p95,
@@ -264,12 +343,26 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
                 "wall_ms": u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
             });
             eprintln!("download log run: {one}");
-            commit_p95s.push(commit_p95.unwrap_or(f64::INFINITY));
+            if commit_p95_or_inf > BUDGET_MS && commit_p95_or_inf <= effective_budget {
+                eprintln!(
+                    "download log run {} ({b:?}): NFR 50 ms not verified on this runner",
+                    i + 1
+                );
+            }
+            commit_p95s.push(commit_p95_or_inf);
+            baseline_p95s.push(baseline_p95);
+            effective_budgets.push(effective_budget);
+            margins.push(commit_p95_or_inf - effective_budget);
             during_p95s.push(during_p95);
             unlogged_p95s.push(unlogged_p95);
             alone_p95s.push(alone);
         }
         let p95 = median(&commit_p95s);
+        let baseline_p95 = median(&baseline_p95s);
+        let effective_budget = median(&effective_budgets);
+        let nfr_verified = p95 <= BUDGET_MS;
+        // The median run passes its own rule (two of three runs do).
+        let gate_pass = median(&margins) <= 0.0;
         let during_p95 = median(&during_p95s);
         let unlogged_p95 = median(&unlogged_p95s);
         let alone = median(&alone_p95s);
@@ -281,12 +374,28 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
             "commit_p95_ms": p95,
             "commit_p95_ms_runs": commit_p95s,
             "commit_budget_p95_ms": BUDGET_MS,
+            "baseline_p95_ms": baseline_p95,
+            "baseline_p95_ms_runs": baseline_p95s,
+            "effective_budget_ms": effective_budget,
+            "effective_budget_ms_runs": effective_budgets,
+            "nfr_verified": nfr_verified,
+            "pass": gate_pass,
             "index_p95_ms_alone": alone,
             "index_p95_ms_during_unlogged_downloads": unlogged_p95,
             "index_p95_ms_during_downloads": during_p95,
         });
         eprintln!("download log (median of {RUNS} runs): {run}");
-        assert!(p95 <= BUDGET_MS, "{b:?}: commit p95 over budget: {run}");
+        assert!(
+            gate_pass,
+            "{b:?}: commit p95 over the calibrated budget: {run}"
+        );
+        if !nfr_verified {
+            eprintln!(
+                "download log ({b:?}): NFR 50 ms not verified on this runner \
+                 (commit p95 {p95} ms, baseline p95 {baseline_p95} ms, \
+                 effective budget {effective_budget} ms)"
+            );
+        }
         // Index serving does not wait for the log: under the same
         // download load its p95 with logging stays near its p95 without
         // (lenient bound for shared CI machines), and near its baseline.
