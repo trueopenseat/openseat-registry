@@ -405,7 +405,14 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             };
             (fencing, Some(b.clone()))
         }
-        _ => (fail("the kit could not lease the job twice"), None),
+        _ => (
+            fail(format!(
+                "the kit could not lease the job twice: leased {} then {}",
+                leased(&first),
+                leased(&second)
+            )),
+            None,
+        ),
     };
     scenarios.insert("fencing", fencing);
     // The second lease also runs out unanswered; the restarted adapter
@@ -689,6 +696,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             json!({ "version": kit_version, "db_epoch": epoch }),
         )
         .await;
+    // This run's rescans only: they are keyed at the version and epoch it
+    // announced (`scan:<digest>:<adapter>:<version>:<epoch>`); a rescan
+    // of an earlier run at the same epoch, done long ago, is not one.
+    let key_end = format!(":{}:{kit_version}:{epoch}", subject.name);
     let end = tokio::time::Instant::now() + WAIT;
     let rescans = loop {
         let jobs: Vec<Value> = c
@@ -698,7 +709,9 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             .filter(|j| {
                 j["payload"]["adapter"] == subject.name.as_str()
                     && j["payload"]["cause"] == "rescan"
-                    && j["payload"]["db_epoch"] == epoch
+                    && j["idempotency_key"]
+                        .as_str()
+                        .is_some_and(|k| k.ends_with(&key_end))
             })
             .collect();
         let settled = !jobs.is_empty() && jobs.iter().all(|j| j["state"] == "done");
@@ -729,7 +742,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             rescans.len(),
             rescans
                 .iter()
-                .map(|j| format!("{}:{}:{}", j["priority"], j["state"], j["not_before"]))
+                .map(|j| format!(
+                    "{} {}:{}:{}",
+                    j["idempotency_key"], j["priority"], j["state"], j["not_before"]
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
@@ -753,6 +769,17 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     )
     .expect("writing the report");
     report
+}
+
+/// The keys of leased jobs, for a failure's detail.
+fn leased(jobs: &[Value]) -> String {
+    format!(
+        "[{}]",
+        jobs.iter()
+            .map(|j| j["idempotency_key"].as_str().unwrap_or("?").to_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Whether every rescan ran at rescan priority and was answered: done,
