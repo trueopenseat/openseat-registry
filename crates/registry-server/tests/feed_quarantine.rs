@@ -1072,6 +1072,12 @@ async fn crit7_the_gate_audit_proves_what_was_served() {
             .execute(&mut db)
             .await
             .unwrap();
+            // Published so: no adapter was required (review F9).
+            sqlx::query("UPDATE decisions SET published_required = '[]' WHERE id = $1")
+                .bind(loose_id.clone())
+                .execute(&mut db)
+                .await
+                .unwrap();
             db.close().await.unwrap();
         }
         // A serve_then_scan proxy's first fetch.
@@ -1342,6 +1348,12 @@ async fn the_gate_audit_reports_unbacked_downloads() {
             .execute(&mut db)
             .await
             .unwrap();
+            // Published so: no adapter was required (review F9).
+            sqlx::query("UPDATE decisions SET published_required = '[]' WHERE id = $1")
+                .bind(uncovered.clone())
+                .execute(&mut db)
+                .await
+                .unwrap();
             db.close().await.unwrap();
         }
         logged_download(&reg, &derived, clock.now()).await;
@@ -1467,6 +1479,36 @@ async fn announcements_are_scoped_to_the_adapters_pool() {
             StatusCode::FORBIDDEN,
             "auth.forbidden",
         );
+        // A worker of the stub's pool announces only the adapter its token
+        // answers for (review F11).
+        let worker = |name: &'static str, adapter: &'static str| {
+            let reg = &reg;
+            async move {
+                let t = reg
+                    .post(
+                        "/api/v1/tokens",
+                        json!({ "kind": "worker", "name": name, "grants": [
+                            { "action": "jobs:lease", "resource": "pool/scanners" },
+                            { "action": "jobs:lease", "resource": format!("scanner/{adapter}") },
+                        ] }),
+                    )
+                    .await;
+                assert!(t.status.is_success(), "{}", t.json());
+                t.json()["token"].as_str().unwrap().to_owned()
+            }
+        };
+        let osv_worker = worker("osv-worker", "osv").await;
+        let r = put(&osv_worker, "stub", state.clone()).await;
+        refused(&r, StatusCode::FORBIDDEN, "auth.forbidden");
+        assert_eq!(r.json()["detail"]["resource"], "scanner/stub");
+        let stub_worker = worker("stub-worker", "stub").await;
+        let ok = put(
+            &stub_worker,
+            "stub",
+            json!({ "version": "1", "db_epoch": "e6" }),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::OK, "{}", ok.json());
         let seq = reg.last_seq().await;
         let first = put(&reg.token, "stub", state.clone()).await;
         assert_eq!(first.status, StatusCode::OK, "{}", first.json());
@@ -1489,6 +1531,336 @@ async fn announcements_are_scoped_to_the_adapters_pool() {
             StatusCode::BAD_REQUEST,
             "request.invalid",
         );
+        reg.stop().await;
+    }
+}
+
+/// Review F4: replicas whose embedded OSV adapters hold data at different
+/// epochs never both answer: only the holder of the adapter's lease
+/// announces and leases, so the announced epoch never flips between them
+/// and every verdict comes from one replica's data. Postgres only (two
+/// serving processes on one database).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_replicas_embedded_adapter_announces_and_leases() {
+    for b in backends().into_iter().filter(|b| *b == Backend::Postgres) {
+        let feed = Feed::start().await;
+        let lagging = Feed::start().await;
+        lagging.list(mal_entry("MAL-2026-0002", "something-else"));
+        let db = tempfile::tempdir().unwrap();
+        let other_db = tempfile::tempdir().unwrap();
+        let scanners = osv_embedded(db.path(), &feed.url);
+        let (reg, clock, text) =
+            start_clocked_at_url(b, &scanners, registry_types::time::now_ms()).await;
+        let other_text = text.replace(&scanners, &osv_embedded(other_db.path(), &lagging.url));
+        let other = registry_server::start_with_clock(
+            registry_server::config::parse(&other_text).unwrap(),
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await
+        .unwrap();
+        // Both adapters loaded their (different) data.
+        let ready = |s: &registry_server::app::AppState| {
+            s.embedded_osv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|a| a.status())
+                .find(|st| st.state == registry_adapter_osv::DataState::Ready)
+        };
+        let mut epochs = (None, None);
+        for _ in 0..400 {
+            epochs = (ready(&reg.state()), ready(&other.state));
+            if epochs.0.is_some() && epochs.1.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (Some(mine), Some(theirs)) = epochs else {
+            panic!("both adapters load their data");
+        };
+        assert_ne!(mine.epoch, theirs.epoch, "the replicas' data differ");
+        // Files are scanned meanwhile (leases run on the holder).
+        hosted(&reg, "apps", "public", json!({})).await;
+        for n in ["one", "two", "three"] {
+            reg.publish("apps", n, "1.0").await;
+        }
+        let announced = events_of(&reg, 0, "scanner.epoch_changed").await;
+        assert_eq!(announced.len(), 1, "one announcer: {announced:?}");
+        other.shutdown().await;
+        reg.stop().await;
+    }
+}
+
+/// Review F7: a grant that names no adapter stores the adapter whose
+/// verdict holds the finding; an exemption granted for a vulnerability
+/// never clears malware that shares its id or alias, and one granted for
+/// the malware finding does (OQ-31).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vulnerability_exemption_never_clears_malware() {
+    for b in backends() {
+        let (reg, _clock, _) =
+            start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let (id, digest) = reg.publish("apps", "shared", "1.0").await;
+        let lc = reg.state().lifecycle().clone();
+        // A low vulnerability: published, and exempted all the same.
+        lc.record_verdict(
+            None,
+            NewVerdict {
+                digest: digest.parse().unwrap(),
+                adapter: "stub".into(),
+                adapter_version: "1".into(),
+                db_epoch: "e1".into(),
+                status: "completed".into(),
+                verdict: "findings".into(),
+                envelope: json!({ "findings": [{ "id": "GHSA-9", "kind": "vuln", "severity": "low" }] }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reg.decision(&id).await["state"], "published");
+        let grant = |finding: &str| json!({ "digest": digest, "finding": finding, "reason": "a false positive", "expires_in": "2d" });
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/apps/exemptions",
+                grant("GHSA-9"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(r.json()["adapter"], "stub", "the matched adapter is stored");
+        assert_eq!(r.json()["finding_kind"], "vuln");
+        // The feed now calls it malware, aliased to that vulnerability.
+        lc.record_verdict(
+            None,
+            NewVerdict {
+                digest: digest.parse().unwrap(),
+                adapter: "stub".into(),
+                adapter_version: "1".into(),
+                db_epoch: "e2".into(),
+                status: "completed".into(),
+                verdict: "malicious".into(),
+                envelope: json!({ "findings": [{ "id": "MAL-9", "aliases": ["GHSA-9"], "kind": "malware", "severity": "critical" }] }),
+            },
+        )
+        .await
+        .unwrap();
+        let q = reg.wait_state(&id, "quarantined").await;
+        assert_eq!(q["reason"], "policy.malicious", "{q}");
+        // A grant naming the malware finding clears it.
+        let r = reg
+            .post("/api/v1/orgs/default/repos/apps/exemptions", grant("MAL-9"))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(r.json()["finding_kind"], "malware");
+        assert_eq!(r.json()["decision"]["state"], "published", "{}", r.json());
+        reg.stop().await;
+    }
+}
+
+/// A stub verdict written straight to the store at `at` (a fixture: no
+/// evaluation follows, so the decision keeps its state).
+async fn verdict_fixture(reg: &Reg, digest: &str, epoch: &str, verdict: &str, at: i64) {
+    use sqlx::Connection;
+    let mut db = common::writable_db(reg).await;
+    let findings = if verdict == "malicious" {
+        json!({ "findings": [{ "id": "MAL-F", "kind": "malware", "severity": "critical" }] })
+    } else {
+        json!({ "findings": [] })
+    };
+    sqlx::query(
+        "INSERT INTO verdicts (id, created_at, digest, adapter, adapter_version, db_epoch,
+            status, verdict, job_id, envelope)
+         VALUES ($1, $2, $3, 'stub', '1', $4, 'completed', $5, NULL, $6)",
+    )
+    .bind(registry_types::id::RowId::new().to_string())
+    .bind(at)
+    .bind(digest.to_owned())
+    .bind(epoch.to_owned())
+    .bind(verdict.to_owned())
+    .bind(findings.to_string())
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+}
+
+/// An anonymous aggregate of `count` downloads of decision `id` on `day`.
+async fn aggregate(reg: &Reg, id: &str, digest: &str, day: &str, count: i64) {
+    use registry_store::{DownloadAgg, DownloadRepo, LifecycleRepo};
+    let store = reg.state().store.clone();
+    let d = store.decision(id.parse().unwrap()).await.unwrap().unwrap();
+    store
+        .add_download_counts(&[DownloadAgg {
+            day: day.to_owned(),
+            repo_id: d.repo_id,
+            digest: digest.parse().unwrap(),
+            decision_id: Some(d.id),
+            count,
+        }])
+        .await
+        .unwrap();
+}
+
+/// Review F9: the gate audit judges a download by the required adapters
+/// the decision was published under, not by today's scanner config: a
+/// file published on the stub's clean verdict stays backed after its type
+/// left every adapter's coverage.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_audit_uses_the_required_set_recorded_at_publish() {
+    for b in backends() {
+        let (reg, clock, _) = start_clocked(b, STUB_SCANNERS, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let t0 = clock.now();
+        let (id, _) = reg.publish("apps", "moved", "1.0").await;
+        {
+            use sqlx::{Connection, Row};
+            let mut db = common::writable_db(&reg).await;
+            let row = sqlx::query("SELECT published_required FROM decisions WHERE id = $1")
+                .bind(id.clone())
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            let recorded: Option<String> = row.get(0);
+            assert_eq!(recorded.as_deref(), Some("[\"stub\"]"));
+            // Today no adapter covers its type any more.
+            sqlx::query(
+                "UPDATE artifacts SET media_type = 'application/x-uncovered'
+                 WHERE id = (SELECT artifact_id FROM decisions WHERE id = $1)",
+            )
+            .bind(id.clone())
+            .execute(&mut db)
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
+        logged_download(&reg, &id, clock.now()).await;
+        let audit = gate_audit(&reg, t0 - HOUR, clock.now() + HOUR, 1).await;
+        assert_eq!(audit["unbacked_downloads"], 0, "{audit}");
+        assert_eq!(audit["by_basis"]["backed"], 1, "{audit}");
+        reg.stop().await;
+    }
+}
+
+/// Review F10: a day's anonymous aggregate is judged strictly, by the
+/// worst class the decision had at any moment of the day it was served:
+/// a malicious verdict in force for part of a day (the decision still
+/// published) makes the day's aggregate unbacked, though a clean verdict
+/// backs it again by the day's end. A day the decision was not served
+/// backs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn day_aggregates_are_judged_by_their_worst_served_moment() {
+    for b in backends() {
+        let (reg, clock, _) = start_clocked(b, STUB_SCANNERS, midnight() + 8 * HOUR).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let (steady, steady_digest) = reg.publish("apps", "steady", "1.0").await;
+        let (flip, flip_digest) = reg.publish("apps", "flip", "1.0").await;
+        let t = clock.now();
+        verdict_fixture(&reg, &flip_digest, "x1", "malicious", t + HOUR).await;
+        verdict_fixture(&reg, &flip_digest, "x2", "clean", t + 2 * HOUR).await;
+        assert_eq!(reg.decision(&flip).await["state"], "published");
+        aggregate(&reg, &steady, &steady_digest, DAY, 3).await;
+        aggregate(&reg, &flip, &flip_digest, DAY, 2).await;
+        // The day before: published only later.
+        aggregate(&reg, &steady, &steady_digest, "2030-03-09", 4).await;
+        let audit = gate_audit(&reg, midnight() - DAY_MS, midnight() + DAY_MS, 9).await;
+        assert_eq!(audit["by_basis"]["backed"], 3, "{audit}");
+        assert_eq!(audit["unbacked_downloads"], 6, "{audit}");
+        let days: std::collections::BTreeSet<(String, String)> = audit["unbacked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["decision_id"].as_str().unwrap().to_owned(),
+                    r["day"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            days,
+            [
+                (flip.clone(), DAY.to_owned()),
+                (steady.clone(), "2030-03-09".to_owned())
+            ]
+            .into()
+        );
+        reg.stop().await;
+    }
+}
+
+/// Review F14: the gate audit reads a bounded window and row count; a
+/// truncated audit says it is incomplete and gives no coverage share, and
+/// its detail list is capped; the evidence export ends with an
+/// `incomplete` line when it holds fewer rows than exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_truncated_gate_audit_is_marked_incomplete() {
+    for b in backends() {
+        let scanners = format!(
+            "{STUB_SCANNERS}\n[gate_audit]\nmax_window_days = 3\nmax_rows = 2\nmax_detail = 1\nevidence_max_rows = 2\n"
+        );
+        let (reg, clock, _) = start_clocked(b, &scanners, registry_types::time::now_ms()).await;
+        hosted(&reg, "apps", "public", json!({})).await;
+        let t0 = clock.now();
+        let (id, digest) = reg.publish("apps", "many", "1.0").await;
+        for i in 0..3 {
+            logged_download(&reg, &id, t0 - 1000 * (i + 1)).await;
+        }
+        let at = |t: i64| registry_types::time::rfc3339(t);
+        // A window longer than max_window_days is refused.
+        refused(
+            &reg.admin_get(&format!(
+                "/api/v1/gate-audit?from={}&to={}",
+                at(t0 - 4 * DAY_MS),
+                at(t0)
+            ))
+            .await,
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        );
+        let r = reg
+            .admin_get(&format!(
+                "/api/v1/gate-audit?from={}&to={}&detail=true",
+                at(t0 - HOUR),
+                at(t0 + HOUR)
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let a = r.json();
+        assert_eq!(a["complete"], false, "{a}");
+        assert_eq!(a["backed_share"], Value::Null, "{a}");
+        assert_eq!(a["downloads"], 2, "{a}");
+        assert_eq!(a["unbacked_downloads"], 2, "before the verdict: {a}");
+        assert_eq!(a["unbacked"].as_array().unwrap().len(), 1, "{a}");
+        assert_eq!(a["unbacked_truncated"], true, "{a}");
+        // A complete one says so and gives its share.
+        let r = reg
+            .admin_get(&format!(
+                "/api/v1/gate-audit?from={}&to={}",
+                at(t0 - 1500),
+                at(t0 + HOUR)
+            ))
+            .await;
+        assert_eq!(r.json()["complete"], true, "{}", r.json());
+        assert_eq!(r.json()["backed_share"], 0.0, "{}", r.json());
+        // The evidence export holds two rows, then says it is incomplete.
+        let text = reg
+            .http
+            .get(format!("{}/api/v1/digests/{digest}/evidence", reg.base))
+            .bearer_auth(&reg.token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let last = lines.last().unwrap();
+        assert_eq!(last["kind"], "incomplete", "{text}");
+        assert_eq!(last["rows"], 2, "{text}");
         reg.stop().await;
     }
 }

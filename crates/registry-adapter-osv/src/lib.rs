@@ -275,7 +275,12 @@ pub struct OsvAdapter {
     settings: Settings,
     db: Arc<RwLock<Arc<OsvDb>>>,
     observer: Option<Observer>,
+    gate: Option<Gate>,
 }
+
+/// Whether this adapter may announce and lease now: one replica's embedded
+/// adapter does, the holder of the adapter's lease (story 3.3 review F4).
+pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl OsvAdapter {
     /// An adapter serving registration `name`, its data read now from
@@ -299,6 +304,7 @@ impl OsvAdapter {
             settings,
             db: Arc::new(RwLock::new(Arc::new(db))),
             observer: None,
+            gate: None,
         })
     }
 
@@ -307,6 +313,18 @@ impl OsvAdapter {
     #[must_use]
     pub fn with_observer(mut self, observer: Observer) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Announces and leases only while `gate` answers true (story 3.3
+    /// review F4: replicas' embedded adapters hold data of their own, so
+    /// one of them, the holder of the adapter's lease, answers for all;
+    /// the others keep their data fresh and stand by). On losing the gate
+    /// it forgets its announcement, so whoever holds it next announces
+    /// its own epoch.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Gate) -> Self {
+        self.gate = Some(gate);
         self
     }
 
@@ -567,6 +585,17 @@ impl OsvAdapter {
         let mut announced: Option<String> = None;
         while !*stop.borrow() {
             let st = self.status();
+            if self.gate.as_ref().is_some_and(|g| !g()) {
+                announced = None;
+                if let Some(o) = &self.observer {
+                    o(&self.name, &st);
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = stop.changed() => break,
+                }
+                continue;
+            }
             if st.state == DataState::Ready && announced.as_deref() != Some(st.epoch.as_str()) {
                 match self.client.announce(&self.name, VERSION, &st.epoch).await {
                     Ok(a) => {
@@ -829,6 +858,7 @@ mod tests {
     #[derive(Default)]
     struct Leases {
         count: std::sync::atomic::AtomicUsize,
+        announced: std::sync::atomic::AtomicUsize,
         probe: Option<PathBuf>,
         saw: std::sync::Mutex<Vec<bool>>,
     }
@@ -890,6 +920,8 @@ mod tests {
             '_,
             registry_types::Result<registry_worker_kit::Announced>,
         > {
+            self.announced
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async {
                 Ok(registry_worker_kit::Announced {
                     changed: false,
@@ -921,6 +953,42 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    /// Story 3.3 review F4: an embedded adapter that does not hold its
+    /// adapter's lease neither announces nor leases; once it does, it
+    /// announces its own epoch, and again after losing and regaining it.
+    #[tokio::test]
+    async fn only_the_gate_holder_announces_and_leases() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        entry(dir.path(), "MAL-1");
+        let leases = Arc::new(Leases::default());
+        let held = Arc::new(AtomicBool::new(false));
+        let h = held.clone();
+        let a = OsvAdapter::new(leases.clone(), "osv", "w", Settings::new(dir.path().into()))
+            .unwrap()
+            .with_gate(Arc::new(move || h.load(Ordering::SeqCst)));
+        let (stop, rx) = watch::channel(false);
+        let run = tokio::spawn(a.run(rx));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(leases.count(), 0, "a standby leases nothing");
+        assert_eq!(leases.announced.load(Ordering::SeqCst), 0, "nor announces");
+        held.store(true, Ordering::SeqCst);
+        until("leasing", || leases.count() > 0).await;
+        assert_eq!(leases.announced.load(Ordering::SeqCst), 1);
+        held.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let leased = leases.count();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(leases.count(), leased, "no lease once the gate is lost");
+        held.store(true, Ordering::SeqCst);
+        until("announced again", || {
+            leases.announced.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        stop.send(true).unwrap();
+        run.await.unwrap();
     }
 
     /// Review F1 (decided): with no data the adapter leases nothing and

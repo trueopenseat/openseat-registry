@@ -85,6 +85,10 @@ pub struct Decision {
     /// `exemption`, `unscanned` or `derived`; `None` before E03 or never
     /// published.
     pub publish_basis: Option<String>,
+    /// E03 (story 3.3 review F9): the required adapters in force when it
+    /// last entered `published` (the gate audit judges by these); `None`
+    /// before E03 or never published.
+    pub published_required: Option<Vec<String>>,
     /// E03 (OQ-21): the source decision of a derived artifact (E06 writes
     /// it; the gate audit reads it).
     pub derived_from: Option<DecisionId>,
@@ -409,8 +413,13 @@ pub struct Exemption {
     pub digest: Digest,
     /// A finding id or one of its aliases.
     pub finding_id: String,
-    /// Only that adapter's finding, when set.
+    /// Only that adapter's finding, when set (a grant that names none
+    /// stores the adapter whose verdict held the finding: story 3.3
+    /// review F7).
     pub adapter: Option<String>,
+    /// `malware` when the grant named a malware finding: only such an
+    /// exemption covers a malware finding (OQ-31; story 3.3 review F7).
+    pub finding_kind: Option<String>,
     pub reason: String,
     pub expires_at: Millis,
     pub approver_kind: String,
@@ -544,6 +553,9 @@ pub struct DecisionExtra {
     /// but `yanked`); `None` there means `verdicts`. On a `published` stay,
     /// `Some` replaces the basis. Ignored otherwise.
     pub publish_basis: Option<String>,
+    /// E03 (story 3.3 review F9): the required adapters in force, written
+    /// with the basis (whenever the basis is).
+    pub published_required: Option<Vec<String>>,
 }
 
 /// A finding behind the `flagged` annotation (AD-68).

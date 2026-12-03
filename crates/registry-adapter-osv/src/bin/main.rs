@@ -1,6 +1,7 @@
 //! `openseat-registry-adapter-osv`: the OSV and malicious-packages feed
 //! adapter as its own process. It leases scan jobs over `/api/v1/jobs/*`
-//! with an E02 worker token granted `(jobs:lease, pool/<pool>)`.
+//! with an E02 worker token granted `(jobs:lease, pool/<pool>)` and
+//! `(jobs:lease, scanner/<name>)`.
 //!
 //! ```text
 //! openseat-registry-adapter-osv --registry https://registry.example \

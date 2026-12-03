@@ -249,7 +249,11 @@ impl StubAdapter {
                     let _ = self.client.result(&job.id, failed).await;
                     continue;
                 }
-                let envelope = Envelope::for_job(&job, &self.name, &self.version, "0");
+                // The stub holds no data: it answers at the epoch its job
+                // was keyed at (the announced one), so its answer is never
+                // stale (story 3.3 review F4).
+                let epoch = job.payload["db_epoch"].as_str().unwrap_or("0").to_owned();
+                let envelope = Envelope::for_job(&job, &self.name, &self.version, &epoch);
                 let envelope = if self.script.is_none()
                     && job.payload["media_type"].as_str() != Some(STUB_MEDIA_TYPE)
                 {

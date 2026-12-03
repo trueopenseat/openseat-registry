@@ -196,6 +196,7 @@ pub(crate) fn stage_write(
             filename,
             not_before: None,
             publish_basis: None,
+            published_required: None,
             derived_from: None,
         },
         artifact,

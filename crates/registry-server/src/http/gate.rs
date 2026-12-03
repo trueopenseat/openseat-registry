@@ -231,21 +231,46 @@ pub(super) async fn evidence(
         digest: Some(digest),
         ..DownloadFilter::default()
     };
+    // Bounded (story 3.3 review F14): at most `gate_audit.evidence_max_rows`
+    // download rows and aggregates, then a last line saying the export is
+    // incomplete (streaming is E12 story 2's).
+    let max_rows = u64::from(state.config.gate_audit.evidence_max_rows);
+    let mut rows = 0_u64;
+    let mut truncated = false;
     let mut cursor = None;
-    loop {
+    'rows: loop {
         let batch = state.store.search_downloads(&f, cursor, 500).await?;
         let Some(last) = batch.last() else { break };
         cursor = Some((last.at, last.id));
         for d in &batch {
             if let Some(v) = names.row_json(&state, &c, d).await? {
+                if rows >= max_rows {
+                    truncated = true;
+                    break 'rows;
+                }
+                rows += 1;
                 out.extend(line(&v));
             }
         }
     }
-    for a in state.store.search_download_counts(&f).await? {
-        if let Some(v) = names.agg_json(&state, &c, &a).await? {
-            out.extend(line(&v));
+    if !truncated {
+        for a in state.store.search_download_counts(&f).await? {
+            if let Some(v) = names.agg_json(&state, &c, &a).await? {
+                if rows >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                rows += 1;
+                out.extend(line(&v));
+            }
         }
+    }
+    if truncated {
+        out.extend(line(&json!({
+            "kind": "incomplete",
+            "rows": rows,
+            "max_rows": max_rows,
+        })));
     }
     Ok(ndjson(Body::from(out)))
 }
@@ -267,6 +292,8 @@ struct Audit<'s> {
     revisions: HashMap<String, Vec<String>>,
     sets: HashMap<String, registry_lifecycle::policy::PolicySet>,
     repos: HashMap<RepoId, Option<Repository>>,
+    served: HashMap<DecisionId, Vec<(Millis, Millis)>>,
+    committed: HashMap<Digest, HashMap<String, Millis>>,
 }
 
 impl<'s> Audit<'s> {
@@ -280,6 +307,8 @@ impl<'s> Audit<'s> {
             revisions: HashMap::new(),
             sets: HashMap::new(),
             repos: HashMap::new(),
+            served: HashMap::new(),
+            committed: HashMap::new(),
         }
     }
 
@@ -314,67 +343,131 @@ impl<'s> Audit<'s> {
         }))
     }
 
-    /// The moments of a day `[start, end]` at which a decision's backing
-    /// may change (its digest's verdicts and exemptions), and the day's
-    /// end: an anonymous aggregate carries a day, not a time.
+    /// When decision `id` was served: the spans `[from, until)` from each
+    /// `decision.published` to the `decision.quarantined` or
+    /// `decision.rejected` that ended it (a yank keeps it served to pins),
+    /// read from its events.
+    async fn served(&mut self, id: DecisionId) -> Result<Vec<(Millis, Millis)>, Error> {
+        if let Some(s) = self.served.get(&id) {
+            return Ok(s.clone());
+        }
+        let f = AuditFilter {
+            subject_kind: Some(registry_types::event::subject::DECISION.to_owned()),
+            subject_id: Some(id.to_string()),
+            type_prefix: Some("decision.".to_owned()),
+            ..AuditFilter::default()
+        };
+        let mut spans = Vec::new();
+        let mut open: Option<Millis> = None;
+        for e in all_events(self.state, &f).await? {
+            match e.event_type.as_str() {
+                registry_types::event::DECISION_PUBLISHED => {
+                    open.get_or_insert(e.at);
+                }
+                registry_types::event::DECISION_QUARANTINED
+                | registry_types::event::DECISION_REJECTED => {
+                    if let Some(from) = open.take() {
+                        spans.push((from, e.at));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(from) = open {
+            spans.push((from, Millis::MAX));
+        }
+        self.served.insert(id, spans.clone());
+        Ok(spans)
+    }
+
+    /// When each verdict of `digest` was committed: its `verdict.recorded`
+    /// event's time, by verdict id.
+    async fn committed(&mut self, digest: Digest) -> Result<HashMap<String, Millis>, Error> {
+        if let Some(c) = self.committed.get(&digest) {
+            return Ok(c.clone());
+        }
+        let f = AuditFilter {
+            event_type: Some(registry_types::event::VERDICT_RECORDED.to_owned()),
+            digest: Some(digest),
+            ..AuditFilter::default()
+        };
+        let c: HashMap<String, Millis> = all_events(self.state, &f)
+            .await?
+            .into_iter()
+            .map(|e| (e.subject_id, e.at))
+            .collect();
+        self.committed.insert(digest, c.clone());
+        Ok(c)
+    }
+
+    /// The moments of a day `[start, end]` at which decision `id` was
+    /// served and its backing may have changed: the start of each span it
+    /// was published in, and each verdict and exemption change within
+    /// one (story 3.3 review F10).
     async fn moments(
         &mut self,
-        id: Option<DecisionId>,
+        id: DecisionId,
         start: Millis,
         end: Millis,
     ) -> Result<Vec<Millis>, Error> {
-        let mut out = vec![end];
-        let Some(did) = id else { return Ok(out) };
-        let Some(d) = self.decision(did).await? else {
-            return Ok(out);
-        };
-        let Some(a) = self.artifact(&d).await? else {
-            return Ok(out);
-        };
-        let within = |t: Millis| (start..=end).contains(&t);
-        for v in self.verdicts(a.digest).await? {
-            out.extend(
-                [v.created_at, v.created_at - 1]
-                    .into_iter()
-                    .filter(|t| within(*t)),
-            );
+        let spans: Vec<(Millis, Millis)> = self
+            .served(id)
+            .await?
+            .into_iter()
+            .filter(|(from, until)| *from <= end && *until > start)
+            .map(|(from, until)| (from.max(start), until.min(end.saturating_add(1))))
+            .collect();
+        let mut out: Vec<Millis> = spans.iter().map(|(from, _)| *from).collect();
+        let mut changes = Vec::new();
+        if let Some(d) = self.decision(id).await?
+            && let Some(a) = self.artifact(&d).await?
+        {
+            for v in self.verdicts(a.digest).await? {
+                changes.extend([v.created_at, v.created_at - 1]);
+            }
+            for e in self.exemptions(a.digest).await? {
+                let ended = e.ended_at.unwrap_or(e.expires_at).min(e.expires_at);
+                changes.extend([e.created_at, ended - 1]);
+            }
         }
-        for e in self.exemptions(a.digest).await? {
-            let ended = e.ended_at.unwrap_or(e.expires_at).min(e.expires_at);
-            out.extend([e.created_at, ended - 1].into_iter().filter(|t| within(*t)));
-        }
+        out.extend(changes.into_iter().filter(|t| {
+            spans
+                .iter()
+                .any(|(from, until)| (*from..*until).contains(t))
+        }));
         out.sort_unstable();
         out.dedup();
         Ok(out)
     }
 
-    /// The class of an aggregate of `day`: its class at the day's end
-    /// when that is backed, else (lenient) the most favourable class the
-    /// decision had at any moment of the day.
+    /// The class of an aggregate of a day `[start, end]` (strict, story
+    /// 3.3 review F10): an aggregate carries a day, not a time, so it is
+    /// judged by the worst class the decision had at any moment of the
+    /// day it was served. A decision never served that day backs none of
+    /// it. Hourly aggregates are E12 story 3's.
     async fn classify_day(
         &mut self,
         id: Option<DecisionId>,
         start: Millis,
         end: Millis,
     ) -> Result<(&'static str, Option<&'static str>), Error> {
-        let at_end = self.classify(id, end).await?;
-        if matches!(at_end.0, BACKED | EXEMPTED | DERIVED_BACKED | FAIL_OPEN) {
-            return Ok(at_end);
-        }
+        let Some(did) = id else {
+            return self.classify(None, end).await;
+        };
         let rank = |c: &str| {
             [BACKED, EXEMPTED, DERIVED_BACKED, FAIL_OPEN, UNBACKED]
                 .iter()
                 .position(|x| *x == c)
                 .unwrap_or(usize::MAX)
         };
-        let mut best: Option<(&'static str, Option<&'static str>)> = None;
-        for t in self.moments(id, start, end).await? {
+        let mut worst: Option<(&'static str, Option<&'static str>)> = None;
+        for t in self.moments(did, start, end).await? {
             let c = self.classify(id, t).await?;
-            if best.is_none_or(|b| rank(c.0) < rank(b.0)) {
-                best = Some(c);
+            if worst.is_none_or(|w| rank(c.0) > rank(w.0)) {
+                worst = Some(c);
             }
         }
-        Ok(best.unwrap_or((UNBACKED, None)))
+        Ok(worst.unwrap_or((UNBACKED, None)))
     }
 
     async fn decision(&mut self, id: DecisionId) -> Result<Option<Decision>, Error> {
@@ -400,7 +493,18 @@ impl<'s> Audit<'s> {
         if let Some(v) = self.verdicts.get(&digest) {
             return Ok(v.clone());
         }
-        let v = self.state.store.verdicts_for_digest(digest).await?;
+        let mut v = self.state.store.verdicts_for_digest(digest).await?;
+        // A verdict counts from the commit that recorded it (its
+        // `verdict.recorded` event), not from when it was built: nothing
+        // served saw it earlier, and a verdict that quarantined the
+        // decision in that commit was never served on (story 3.3 review
+        // F10).
+        let committed = self.committed(digest).await?;
+        for x in &mut v {
+            if let Some(at) = committed.get(&x.id.to_string()) {
+                x.created_at = x.created_at.max(*at);
+            }
+        }
         self.verdicts.insert(digest, v.clone());
         Ok(v)
     }
@@ -436,6 +540,29 @@ impl<'s> Audit<'s> {
         };
         self.revisions.insert(revision.to_owned(), named.clone());
         Ok(named)
+    }
+
+    /// Today's required adapters of a decision's file: the registrations
+    /// plus its revision's `required_adapters` that cover the type.
+    async fn required_today(&mut self, d: &Decision, a: &Artifact) -> Result<Vec<String>, Error> {
+        let mut required: Vec<String> = self
+            .state
+            .lifecycle()
+            .required_for(&a.media_type)
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        for n in self.named(&d.policy_revision).await? {
+            let covers = self
+                .state
+                .lifecycle()
+                .scanner(&n)
+                .is_some_and(|s| s.media_types.contains(&a.media_type));
+            if covers && !required.contains(&n) {
+                required.push(n);
+            }
+        }
+        Ok(required)
     }
 
     /// The class of a download of decision `id` at `at`, and the
@@ -480,23 +607,14 @@ impl<'s> Audit<'s> {
             return Ok((UNBACKED, None));
         };
         let verdicts = self.verdicts(a.digest).await?;
-        let mut required: Vec<String> = self
-            .state
-            .lifecycle()
-            .required_for(&a.media_type)
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        for n in self.named(&d.policy_revision).await? {
-            let covers = self
-                .state
-                .lifecycle()
-                .scanner(&n)
-                .is_some_and(|s| s.media_types.contains(&a.media_type));
-            if covers && !required.contains(&n) {
-                required.push(n);
-            }
-        }
+        // The required adapters the decision was published under (story
+        // 3.3 review F9); a decision published before E03 recorded none,
+        // and is judged by today's registrations and its revision's
+        // `required_adapters`.
+        let required = match &d.published_required {
+            Some(r) => r.clone(),
+            None => self.required_today(&d, &a).await?,
+        };
         // No adapter covers the type: no verdict backs it. A repository
         // that declares allow_unscanned served it fail-open (an E01
         // publish without a recorded basis included); otherwise nothing
@@ -568,6 +686,19 @@ pub(super) async fn gate_audit(
     if from >= to {
         return Err(invalid("to", "after from").into());
     }
+    // Bounded (story 3.3 review F14): a window of at most
+    // `gate_audit.max_window_days`, at most `max_rows` rows classified.
+    let caps = state.config.gate_audit.clone();
+    let max_window = i64::from(caps.max_window_days).saturating_mul(86_400_000);
+    if to - from > max_window {
+        return Err(invalid(
+            "to",
+            &format!("at most {} days after from", caps.max_window_days),
+        )
+        .into());
+    }
+    let max_rows = i64::from(caps.max_rows);
+    let max_detail = usize::try_from(caps.max_detail).unwrap_or(usize::MAX);
     let detail = match q.get("detail").map(String::as_str) {
         None | Some("false") => false,
         Some("true") => true,
@@ -588,12 +719,22 @@ pub(super) async fn gate_audit(
     let mut open_reasons: HashMap<RepoId, BTreeSet<&'static str>> = HashMap::new();
     let mut listed = Vec::new();
     let mut total = 0_i64;
+    // Rows read: a download row is one, an aggregate one however many
+    // downloads it counts.
+    let mut rows = 0_i64;
+    let mut truncated = false;
+    let mut detail_truncated = false;
     let mut cursor = None;
-    loop {
+    'rows: loop {
         let batch = state.store.search_downloads(&f, cursor, 500).await?;
         let Some(last) = batch.last() else { break };
         cursor = Some((last.at, last.id));
         for d in &batch {
+            if rows >= max_rows {
+                truncated = true;
+                break 'rows;
+            }
+            rows += 1;
             let (class, why) = audit.classify(d.decision_id, d.at).await?;
             total += 1;
             *by.entry(class).or_default() += 1;
@@ -602,6 +743,10 @@ pub(super) async fn gate_audit(
                 open_reasons.entry(d.served_repo_id).or_default().insert(w);
             }
             if detail && matches!(class, FAIL_OPEN | UNBACKED) {
+                if listed.len() >= max_detail {
+                    detail_truncated = true;
+                    continue;
+                }
                 listed.push(json!({
                     "kind": "download",
                     "class": class,
@@ -615,9 +760,14 @@ pub(super) async fn gate_audit(
         }
     }
     for a in state.store.search_download_counts(&f).await? {
-        // A day's aggregate is judged at each moment of the day its
-        // backing may have changed, the most favourable class counting
-        // (lenient: an aggregate carries a day, not a time).
+        if rows >= max_rows {
+            truncated = true;
+            break;
+        }
+        rows += 1;
+        // A day's aggregate is judged at each moment of the day it was
+        // served and its backing may have changed, the worst class
+        // counting (strict; story 3.3 review F10).
         let (start, end) =
             parse_utc_date(&a.day).map_or((from, to), |day| (day, day + 86_400_000 - 1));
         let (class, why) = audit.classify_day(a.decision_id, start, end).await?;
@@ -628,6 +778,10 @@ pub(super) async fn gate_audit(
             open_reasons.entry(a.repo_id).or_default().insert(w);
         }
         if detail && matches!(class, FAIL_OPEN | UNBACKED) {
+            if listed.len() >= max_detail {
+                detail_truncated = true;
+                continue;
+            }
             listed.push(json!({
                 "kind": "aggregate",
                 "class": class,
@@ -675,17 +829,26 @@ pub(super) async fn gate_audit(
     } else {
         backed as f64 / gated as f64
     };
+    // A truncated audit proves nothing about the whole window: it is
+    // marked incomplete, and its share is no coverage figure (null), only
+    // the share of what it read (story 3.3 review F14).
     let mut out = json!({
         "from": rfc3339(from),
         "to": rfc3339(to),
+        "complete": !truncated,
         "downloads": total,
-        "backed_share": share,
+        "backed_share": if truncated { Value::Null } else { json!(share) },
         "by_basis": by,
         "unbacked_downloads": by[UNBACKED],
         "fail_open_repositories": fail_open,
     });
+    if truncated {
+        out["read_share"] = json!(share);
+        out["rows_read"] = json!(rows);
+    }
     if detail {
         out["unbacked"] = json!(listed);
+        out["unbacked_truncated"] = json!(detail_truncated);
     }
     Ok(json_response(StatusCode::OK, out))
 }

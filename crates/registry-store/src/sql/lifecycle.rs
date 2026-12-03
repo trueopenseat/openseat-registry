@@ -48,7 +48,8 @@ impl SqlStore {
                     policy_revision = COALESCE($8, policy_revision),
                     not_before = CASE WHEN $9 = 1 THEN $10 ELSE not_before END,
                     flagged = CASE WHEN $11 = 1 THEN $12 ELSE flagged END,
-                    publish_basis = CASE WHEN $13 = 1 THEN $14 ELSE publish_basis END
+                    publish_basis = CASE WHEN $13 = 1 THEN $14 ELSE publish_basis END,
+                    published_required = CASE WHEN $13 = 1 THEN $15 ELSE published_required END
                  WHERE id = $4 AND state = $5 AND current = 1
                    AND ($6 < 0 OR revision = $6)",
             )
@@ -76,6 +77,11 @@ impl SqlStore {
                 x.publish_basis
                     .clone()
                     .unwrap_or_else(|| "verdicts".to_owned()),
+            )
+            .bind(
+                x.published_required
+                    .as_ref()
+                    .and_then(|r| serde_json::to_string(r).ok()),
             )
             .execute(&mut **tx)
             .await
@@ -582,7 +588,8 @@ impl LifecycleRepo for SqlStore {
         let rows = sqlx::query(
             "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
                 d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
-                d.filename, d.not_before, d.publish_basis, d.derived_from_decision_id,
+                d.filename, d.not_before, d.publish_basis, d.published_required,
+                d.derived_from_decision_id,
                 a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
                 a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
                 a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
@@ -604,7 +611,8 @@ impl LifecycleRepo for SqlStore {
         let rows = sqlx::query(
             "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
                 d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
-                d.filename, d.not_before, d.publish_basis, d.derived_from_decision_id,
+                d.filename, d.not_before, d.publish_basis, d.published_required,
+                d.derived_from_decision_id,
                 a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
                 a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
                 a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,

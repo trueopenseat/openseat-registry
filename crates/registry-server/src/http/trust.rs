@@ -56,6 +56,7 @@ pub(super) fn exemption_json(e: &Exemption) -> Value {
         "digest": e.digest.to_string(),
         "finding": e.finding_id,
         "adapter": e.adapter,
+        "finding_kind": e.finding_kind,
         "reason": e.reason,
         "expires_at": rfc3339(e.expires_at),
         "approver": { "kind": e.approver_kind, "id": e.approver_id },
@@ -131,7 +132,8 @@ struct Announce {
 }
 
 /// `PUT /scanners/{name}/state` (AD-62): needs `jobs:lease` on the
-/// adapter's pool (its worker token) or `admin` on `*`.
+/// adapter's pool and on `scanner/<name>` (its worker token; story 3.3
+/// review F11) or `admin` on `*`.
 async fn announce(
     St(state): St<State>,
     headers: HeaderMap,
@@ -154,6 +156,13 @@ async fn announce(
         None => {}
         Some(p) if p.contains(&reg.pool) => {}
         Some(_) => return Err(forbidden(Action::JobsLease, &Target::Pool(&reg.pool)).into()),
+    }
+    // And the adapter itself: a worker of a pool several adapters share
+    // announces only the one its token answers for (story 3.3 review F11).
+    match c.lease_scanners() {
+        None => {}
+        Some(s) if s.contains(&name) => {}
+        Some(_) => return Err(forbidden(Action::JobsLease, &Target::Scanner(&name)).into()),
     }
     let a: Announce = body(&raw)?;
     // Bounded like the epoch: both go into scanner_state, rescan runs,

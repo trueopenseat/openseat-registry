@@ -90,6 +90,12 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
         return;
     };
     let quarantined = match job.payload["adapter"].as_str() {
+        // Every attempt answered from data at another epoch (story 3.3
+        // review F4): what waits on it, and what it re-judged, fails
+        // closed.
+        Some(adapter) if job.last_error.as_deref() == Some(STALE_EPOCH) => {
+            lifecycle.scan_stale_for(digest, adapter).await
+        }
         Some(adapter) => lifecycle.scan_dead_for(digest, adapter).await,
         None => lifecycle.scan_dead_digest(digest).await,
     };
@@ -103,6 +109,10 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
         }
     }
 }
+
+/// The job error of a scan result refused for its data epoch (story 3.3
+/// review F4).
+pub const STALE_EPOCH: &str = "scan.stale_epoch";
 
 fn job_id(text: &str) -> Result<JobId> {
     text.parse()
@@ -219,6 +229,16 @@ impl LeaseBackend {
                 self.lifecycle.scan_unsupported(digest, &adapter).await?;
                 complete(stored).await
             }
+            ScanStatus::Completed if self.stale(job, &adapter, &env.scanner.db_version).await? => {
+                // Answered from data at an epoch that is neither the job's
+                // nor the announced one (a replica whose feed lags): not
+                // recorded, retried; once the attempts run out the job is
+                // dead and fails closed (story 3.3 review F4, INV-6).
+                tracing::warn!(job = %job.id, %adapter, db_version = %env.scanner.db_version, "a scan answered from data at another epoch; retried");
+                let after = self.jobs.fail(job, r.fencing, STALE_EPOCH).await?;
+                after_dead(&self.lifecycle, &after).await;
+                Ok(ResultStatus::Recorded)
+            }
             ScanStatus::Completed => {
                 let stored = self.store_reports(&env, &result).await?;
                 // The verdict first: a crash before the completion leaves a
@@ -269,6 +289,22 @@ impl LeaseBackend {
                 Ok(status)
             }
         }
+    }
+
+    /// Whether a completed scan answered at `db_version` is stale: the
+    /// adapter announced an epoch, and `db_version` is neither it nor the
+    /// epoch the job was keyed at (story 3.3 review F4). Epochs are opaque,
+    /// so an answer at the job's own older epoch is taken (F1 ranks it
+    /// below the announced epoch's).
+    async fn stale(&self, job: &Job, adapter: &str, db_version: &str) -> Result<bool> {
+        if job.payload["db_epoch"].as_str() == Some(db_version) {
+            return Ok(false);
+        }
+        Ok(
+            registry_store::TrustRepo::scanner_state(&self.store, adapter)
+                .await?
+                .is_some_and(|s| s.db_epoch != db_version),
+        )
     }
 
     /// Writes each report as a blob and returns the envelope to store,
@@ -558,9 +594,29 @@ impl LeaseBackend {
         })
     }
 
-    /// A result posted by a caller limited to `pools`.
-    pub async fn result_in(&self, job: &str, r: JobResult, pools: &Pools) -> Result<ResultStatus> {
-        self.visible_job(job_id(job)?, pools).await?;
+    /// A result posted by a caller limited to `pools`, and, for a scan
+    /// job, to the adapters `scanners` names (`None`: any; story 3.3
+    /// review F11): a worker records verdicts only for the adapter its
+    /// token answers for.
+    pub async fn result_in(
+        &self,
+        job: &str,
+        r: JobResult,
+        pools: &Pools,
+        scanners: &Option<Vec<String>>,
+    ) -> Result<ResultStatus> {
+        let j = self.visible_job(job_id(job)?, pools).await?;
+        if j.kind == kind::SCAN
+            && let Some(s) = scanners
+        {
+            let adapter = j.payload["adapter"].as_str().unwrap_or_default();
+            if !s.iter().any(|n| n == adapter) {
+                return Err(registry_auth::caller::forbidden(
+                    registry_auth::Action::JobsLease,
+                    &registry_auth::Target::Scanner(adapter),
+                ));
+            }
+        }
         self.post_result(job, r).await
     }
 }

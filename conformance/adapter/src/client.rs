@@ -258,13 +258,18 @@ impl Client {
         self.post(&format!("/api/v1/jobs/{job}/result"), body).await
     }
 
-    /// A worker token granted `(jobs:lease, pool/<pool>)` (E02 AD-56).
-    pub async fn worker_token(&self, pool: &str) -> String {
+    /// A worker token granted `(jobs:lease, pool/<pool>)` (E02 AD-56) and
+    /// `(jobs:lease, scanner/<adapter>)`, the adapter it answers for (story
+    /// 3.3 review F11).
+    pub async fn worker_token(&self, pool: &str, adapter: &str) -> String {
         let r = self
             .post(
                 "/api/v1/tokens",
                 json!({ "kind": "worker", "name": format!("kit-{pool}"),
-                        "grants": [{ "action": "jobs:lease", "resource": format!("pool/{pool}") }] }),
+                        "grants": [
+                            { "action": "jobs:lease", "resource": format!("pool/{pool}") },
+                            { "action": "jobs:lease", "resource": format!("scanner/{adapter}") },
+                        ] }),
             )
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "a worker token: {}", r.body);

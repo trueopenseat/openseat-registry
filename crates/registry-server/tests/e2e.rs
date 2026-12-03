@@ -713,6 +713,7 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
             filename: "demo-1.0.tar.gz".into(),
             not_before: None,
             publish_basis: None,
+            published_required: None,
             derived_from: None,
         };
         let out = state

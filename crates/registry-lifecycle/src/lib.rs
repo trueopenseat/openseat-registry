@@ -265,6 +265,10 @@ pub mod cause {
     pub const EGRESS_NOT_PERMITTED: &str = "egress_not_permitted";
     /// A required adapter answered `unsupported` (AD-61).
     pub const UNSUPPORTED: &str = "unsupported";
+    /// A required adapter answered, attempt after attempt, from data at an
+    /// epoch that was neither its job's nor the one it announced (story
+    /// 3.3 review F4).
+    pub const STALE_EPOCH: &str = "stale_epoch";
 }
 
 /// Whether `adapter` has a completed verdict among `verdicts` (the
@@ -273,6 +277,21 @@ fn answered(verdicts: &[Verdict], adapter: &str) -> bool {
     verdicts
         .iter()
         .any(|v| v.adapter == adapter && v.status == "completed")
+}
+
+/// Whether `adapter` has a completed verdict at its announced (version,
+/// epoch) among `verdicts`, or any completed one when it announced none
+/// (story 3.3 review F4).
+fn answered_now(verdicts: &[Verdict], adapter: &str, at: &Epochs) -> bool {
+    match at.get(adapter) {
+        None => answered(verdicts, adapter),
+        Some((version, epoch)) => verdicts.iter().any(|v| {
+            v.adapter == adapter
+                && v.status == "completed"
+                && v.adapter_version == *version
+                && v.db_epoch == *epoch
+        }),
+    }
 }
 
 fn unavailable_detail(adapter: Option<&str>, cause: &str) -> Value {
@@ -504,6 +523,37 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         }
     }
 
+    /// [`stamp_required`] for writes made outside an evaluation (an admin
+    /// clear, an approval, an unscanned publish): the required set is read
+    /// from each decision's repository policy now.
+    async fn stamp_required_of(&self, writes: &mut [TransitionWrite]) -> Result<()> {
+        for i in 0..writes.len() {
+            if !records_basis(&writes[i]) || writes[i].extra.published_required.is_some() {
+                continue;
+            }
+            let Some(d) = self.store.decision(writes[i].decision_id).await? else {
+                continue;
+            };
+            let (Some(repo), Some(a)) = (
+                self.store.repository(d.repo_id).await?,
+                self.store.artifact(d.artifact_id).await?,
+            ) else {
+                continue;
+            };
+            let set = self
+                .effective_or_failed(&repo)
+                .await?
+                .unwrap_or_else(|_| PolicySet::builtin());
+            let required: Vec<String> = self
+                .required_in(&set, &a.media_type)
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            stamp_required(&mut writes[i..=i], &required);
+        }
+        Ok(())
+    }
+
     /// The adapters registered `required = true` covering `media_type`
     /// (the registration alone, without any policy).
     pub fn required_for(&self, media_type: &str) -> Vec<&ScannerReg> {
@@ -683,6 +733,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 filename: a.filename.clone(),
                 not_before: None,
                 publish_basis: None,
+                published_required: None,
                 derived_from: None,
             };
             let mut ob = Outbox::new();
@@ -1024,6 +1075,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         &mut ob,
                     )
                     .await?;
+                let required: Vec<String> = self
+                    .required_in(set, &artifact.media_type)
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                stamp_required(&mut ws, &required);
                 if ws.is_empty() && pre.and_then(|p| p.touch) == Some(repo.id) {
                     ws.push(TransitionWrite {
                         decision_id: d.id,
@@ -1439,6 +1496,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         || required_regs.iter().any(|s| !eligible(s, repo)))
                 {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
+                }
+                // An adapter that announced an epoch must have answered at
+                // it: an older verdict never releases what a stale answer
+                // failed closed (story 3.3 review F4).
+                if unavailable {
+                    let at = self.epochs().await?;
+                    if required.iter().any(|n| !answered_now(verdicts, n, &at)) {
+                        return Ok(moved.then(|| stay(extra)).into_iter().collect());
+                    }
                 }
                 let malicious = d.reason.as_deref() == Some(RegistryCode::PolicyMalicious.as_str());
                 let basis = basis_for(was_published);
@@ -2130,9 +2196,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             w
         };
         let enqueued = !ob.jobs.is_empty();
+        let mut w = [w];
+        self.stamp_required_of(&mut w).await?;
         let out = self
             .store
-            .transition(&[w], ob, now)
+            .transition(&w, ob, now)
             .await
             .map_err(|e| match e {
                 StoreError::Conflict => Error::new(
@@ -2200,6 +2268,68 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .await
     }
 
+    /// `adapter`'s scan of `digest` went dead because every answer came
+    /// from data at an epoch neither its job's nor the announced one (a
+    /// replica whose feed lags; story 3.3 review F4): fail closed (INV-6).
+    /// Every decision waiting on `adapter`, and every published one whose
+    /// repository requires it, is quarantined with
+    /// `lifecycle.scanner_unavailable` (cause `stale_epoch`) unless the
+    /// adapter already answered at its announced epoch. Such a quarantine
+    /// is released only by a verdict at the announced epoch.
+    pub async fn scan_stale_for(&self, digest: Digest, adapter: &str) -> Result<Vec<Decision>> {
+        let mut out = self
+            .fail_waiting(digest, Some(adapter), cause::STALE_EPOCH)
+            .await?;
+        let at = self.epochs().await?;
+        let verdicts = self.store.verdicts_for_digest(digest).await?;
+        if !at.contains_key(adapter) || answered_now(&verdicts, adapter, &at) {
+            return Ok(out);
+        }
+        for (d, a) in self.store.current_for_digest(digest).await? {
+            if !matches!(d.state, DecisionState::Published | DecisionState::Yanked) {
+                continue;
+            }
+            let Some(repo) = self.store.repository(d.repo_id).await? else {
+                continue;
+            };
+            let set = self
+                .effective_or_failed(&repo)
+                .await?
+                .unwrap_or_else(|_| PolicySet::builtin());
+            if !self
+                .required_in(&set, &a.media_type)
+                .iter()
+                .any(|s| s.name == adapter)
+            {
+                continue;
+            }
+            let mut ob = Outbox::new();
+            let ws = self
+                .quarantine_published(
+                    &repo,
+                    &d,
+                    RegistryCode::LifecycleScannerUnavailable,
+                    unavailable_detail(Some(adapter), cause::STALE_EPOCH),
+                    &mut ob,
+                )
+                .await?;
+            for e in &mut ob.events {
+                e.digest.get_or_insert(digest);
+            }
+            let enqueued = !ob.jobs.is_empty();
+            match self.store.transition(&ws, ob, self.clock.now()).await {
+                Ok(q) => {
+                    self.changed(enqueued);
+                    out.extend(q.into_iter().last());
+                }
+                // Moved on meanwhile: the next evaluation judges it.
+                Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(out)
+    }
+
     async fn fail_waiting(
         &self,
         digest: Digest,
@@ -2207,11 +2337,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         why: &str,
     ) -> Result<Vec<Decision>> {
         let verdicts = self.store.verdicts_for_digest(digest).await?;
-        let has_verdict = |name: &str| {
-            verdicts
-                .iter()
-                .any(|v| v.adapter == name && v.status == "completed")
+        // After stale answers only a verdict at the announced epoch counts
+        // (story 3.3 review F4).
+        let at = if why == cause::STALE_EPOCH {
+            self.epochs().await?
+        } else {
+            Epochs::new()
         };
+        let has_verdict = |name: &str| answered_now(&verdicts, name, &at);
         let mut out = Vec::new();
         for (d, a) in self.store.scanning_for_digest(digest).await? {
             let Some(repo) = self.store.repository(d.repo_id).await? else {
@@ -2276,6 +2409,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             &mut ob,
         )?;
         w.extra.publish_basis = Some(BASIS_UNSCANNED.to_owned());
+        w.extra.published_required = Some(Vec::new());
         let enqueued = !ob.jobs.is_empty();
         let out = self.store.transition(&[w], ob, self.clock.now()).await?;
         self.changed(enqueued);
@@ -2660,6 +2794,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 e.digest.get_or_insert(a.digest);
             }
         }
+        let mut writes = writes;
+        self.stamp_required_of(&mut writes).await?;
         let enqueued = !ob.jobs.is_empty();
         let now = self.clock.now();
         let out = if held {
@@ -3080,37 +3216,53 @@ fn not_found(kind: &str) -> Error {
         .with_detail(json!({ "kind": kind }))
 }
 
-/// Whether some verdict of the digest (of `adapter`, when named) holds a
-/// finding named `finding` (its id or an alias, or the id policy gives a
-/// verdict that lists none).
-fn finding_known(verdicts: &[Verdict], finding: &str, adapter: Option<&str>) -> bool {
-    verdicts
+/// The `(adapter, kind)` of every finding of the digest's completed
+/// verdicts (of `adapter`, when named) that `finding` names: its id or an
+/// alias, or the id policy gives a verdict that lists none.
+fn findings_named(
+    verdicts: &[Verdict],
+    finding: &str,
+    adapter: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for v in verdicts
         .iter()
         .filter(|v| v.status == "completed" && adapter.is_none_or(|a| a == v.adapter))
-        .any(|v| {
-            let listed: Vec<&Value> = v.envelope["findings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .collect();
-            // The ids policy gives a verdict that describes nothing it
-            // found (`PolicySet::findings_of`), and only then: never a
-            // clean verdict's `<adapter>:clean` (story 3.3 review F20).
-            let synthetic = match v.verdict.as_str() {
-                "findings" if listed.is_empty() => Some(format!("{}:findings", v.adapter)),
-                "malicious" if !listed.iter().any(|f| f["kind"] == "malware") => {
-                    Some(format!("{}:malicious", v.adapter))
-                }
-                _ => None,
-            };
-            synthetic.as_deref() == Some(finding)
-                || listed.iter().any(|f| {
-                    f["id"] == finding
-                        || f["aliases"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|x| x == finding))
-                })
-        })
+    {
+        let listed: Vec<&Value> = v.envelope["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        // The ids policy gives a verdict that describes nothing it found
+        // (`PolicySet::findings_of`), and only then: never a clean
+        // verdict's `<adapter>:clean` (story 3.3 review F20).
+        let synthetic = match v.verdict.as_str() {
+            "findings" if listed.is_empty() => Some((format!("{}:findings", v.adapter), "policy")),
+            "malicious" if !listed.iter().any(|f| f["kind"] == "malware") => {
+                Some((format!("{}:malicious", v.adapter), "malware"))
+            }
+            _ => None,
+        };
+        if let Some((id, kind)) = synthetic
+            && id == finding
+        {
+            out.push((v.adapter.clone(), kind.to_owned()));
+        }
+        for f in listed {
+            let named = f["id"] == finding
+                || f["aliases"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == finding));
+            if named {
+                out.push((
+                    v.adapter.clone(),
+                    f["kind"].as_str().unwrap_or_default().to_owned(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The false-quarantine counts of a window (AD-68; api-v1
@@ -3508,13 +3660,41 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             return Err(not_found("digest"));
         };
         let verdicts = self.store.verdicts_for_digest(x.digest).await?;
-        if !finding_known(&verdicts, &x.finding, x.adapter.as_deref()) {
+        let named = findings_named(&verdicts, &x.finding, x.adapter.as_deref());
+        if named.is_empty() {
             return Err(Error::new(
                 RegistryCode::PolicyFindingUnknown,
                 "no verdict of this digest holds that finding",
             )
             .with_detail(json!({ "finding": x.finding })));
         }
+        // The exemption is of one adapter's finding: the one the grant
+        // names, else the one whose verdict holds it; when two hold it,
+        // the grant must say which (story 3.3 review F7).
+        let mut adapters: Vec<&str> = named.iter().map(|(a, _)| a.as_str()).collect();
+        adapters.sort_unstable();
+        adapters.dedup();
+        let adapter = match (x.adapter.as_deref(), adapters.as_slice()) {
+            (Some(a), _) => a.to_owned(),
+            (None, [one]) => (*one).to_owned(),
+            (None, many) => {
+                return Err(Error::new(
+                    RegistryCode::RequestInvalid,
+                    "more than one adapter reports that finding: name the adapter",
+                )
+                .with_detail(json!({ "field": "adapter", "problem": "name one of the adapters", "adapters": many })));
+            }
+        };
+        // Malware only when the grant named a malware finding: an
+        // exemption of anything else never clears malware (OQ-31).
+        let kind = if named.iter().any(|(a, k)| *a == adapter && k == "malware") {
+            "malware".to_owned()
+        } else {
+            named
+                .iter()
+                .find(|(a, _)| *a == adapter)
+                .map_or_else(String::new, |(_, k)| k.clone())
+        };
         let now = self.clock.now();
         let e = Exemption {
             id: RowId::new(),
@@ -3522,7 +3702,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             repo_id: repo.id,
             digest: x.digest,
             finding_id: x.finding.clone(),
-            adapter: x.adapter.clone(),
+            adapter: Some(adapter),
+            finding_kind: Some(kind),
             reason: x.reason.clone(),
             expires_at: now.saturating_add(x.expires_in),
             approver_kind: p.kind.as_str().to_owned(),
@@ -3544,6 +3725,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     "exemption_id": e.id.to_string(),
                     "finding": e.finding_id,
                     "adapter": e.adapter,
+                    "finding_kind": e.finding_kind,
                     "reason": e.reason,
                     "expires_at": e.expires_at,
                 }),
@@ -3860,6 +4042,29 @@ fn has_malware(v: &Verdict) -> bool {
         || v.envelope["findings"]
             .as_array()
             .is_some_and(|fs| fs.iter().any(|f| f["kind"] == "malware"))
+}
+
+/// Whether write `w` records a publish basis (the store writes the basis
+/// on exactly these: an entry into `published` other than an unyank, or
+/// a published stay naming a new basis).
+fn records_basis(w: &TransitionWrite) -> bool {
+    w.to == DecisionState::Published
+        && (w.extra.publish_basis.is_some()
+            || !matches!(w.from, DecisionState::Published | DecisionState::Yanked))
+}
+
+/// Stamps the required adapters in force on every write that records a
+/// publish basis, so the gate audit judges a download by the set the
+/// decision was published under, not by today's config (story 3.3 review
+/// F9).
+fn stamp_required(writes: &mut [TransitionWrite], required: &[String]) {
+    for w in writes.iter_mut().filter(|w| records_basis(w)) {
+        if w.extra.published_required.is_none() {
+            let mut r = required.to_vec();
+            r.sort();
+            w.extra.published_required = Some(r);
+        }
+    }
 }
 
 /// Keeps, for each adapter with a completed verdict at its announced

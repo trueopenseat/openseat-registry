@@ -921,9 +921,27 @@ pub async fn start_with_clock(
             })?;
             // Its data age and readiness as gauges (review F1, F14).
             let metrics = state.lease.metrics.clone();
-            let adapter = adapter.with_observer(Arc::new(move |name, st| {
-                metrics.scan_data(name, st.age, st.state.as_str());
-            }));
+            // One replica's embedded adapter announces and leases: the
+            // holder of the store lease `adapter:<name>` (story 3.3 review
+            // F4). The others keep their data fresh and stand by, so no
+            // two answer from data at different epochs.
+            let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Tried once before the adapter starts, so a lone replica
+            // announces at once.
+            try_adapter_lease(&state, name, &held).await;
+            tasks.push(tokio::spawn(hold_adapter_lease(
+                state.clone(),
+                name.clone(),
+                held.clone(),
+                stop_rx.clone(),
+            )));
+            let adapter = adapter
+                .with_observer(Arc::new(move |name, st| {
+                    metrics.scan_data(name, st.age, st.state.as_str());
+                }))
+                .with_gate(Arc::new(move || {
+                    held.load(std::sync::atomic::Ordering::SeqCst)
+                }));
             if let Ok(mut held) = state.embedded_osv.lock() {
                 held.push(adapter.clone());
             }
@@ -960,4 +978,59 @@ pub async fn start_with_clock(
         stop,
         tasks,
     })
+}
+
+/// The store lease an embedded adapter holds while it answers for every
+/// replica (story 3.3 review F4).
+pub fn adapter_lease(name: &str) -> String {
+    format!("adapter:{name}")
+}
+
+/// One attempt to acquire or renew `adapter:<name>`; sets `held`.
+#[cfg(feature = "embedded-osv")]
+async fn try_adapter_lease(state: &AppState, name: &str, held: &std::sync::atomic::AtomicBool) {
+    use registry_store::LeaseRepo;
+    use std::sync::atomic::Ordering;
+    let ttl = i64::try_from(state.config.scheduler.lease_ttl.0.as_millis()).unwrap_or(i64::MAX);
+    let got = state
+        .store
+        .acquire_lease(
+            &adapter_lease(name),
+            &format!("{}/adapter-{name}", state.instance),
+            ttl,
+            state.clock.now(),
+        )
+        .await;
+    let now_held = matches!(got, Ok(Some(_)));
+    if now_held != held.swap(now_held, Ordering::SeqCst) {
+        tracing::info!(adapter = %name, held = now_held, "embedded adapter lease");
+    }
+}
+
+/// Acquires and renews `adapter:<name>` on the scheduler's timings,
+/// setting `held` while this process holds it; released at stop.
+#[cfg(feature = "embedded-osv")]
+async fn hold_adapter_lease(
+    state: Arc<AppState>,
+    name: String,
+    held: Arc<std::sync::atomic::AtomicBool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    use registry_store::LeaseRepo;
+    use std::sync::atomic::Ordering;
+    let mut renew = tokio::time::interval(state.config.scheduler.renew_every.0);
+    loop {
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => break,
+            _ = renew.tick() => {}
+        }
+        try_adapter_lease(&state, &name, &held).await;
+    }
+    let lease = adapter_lease(&name);
+    let holder = format!("{}/adapter-{name}", state.instance);
+    held.store(false, Ordering::SeqCst);
+    let _ = state
+        .store
+        .release_lease(&lease, &holder, state.clock.now())
+        .await;
 }

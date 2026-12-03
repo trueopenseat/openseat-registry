@@ -717,3 +717,95 @@ async fn a_rescan_is_never_called_off_by_its_heartbeat() {
         reg.stop().await;
     }
 }
+
+/// A completed stub result for `job` answered from data at `epoch`.
+fn clean_at(job: &Value, epoch: &str) -> Value {
+    let mut env = envelope(job, "completed", "clean");
+    env["scanner"]["db_version"] = json!(epoch);
+    json!({
+        "fencing": job["fencing"],
+        "idempotency_key": job["idempotency_key"],
+        "outcome": "done",
+        "result": env,
+    })
+}
+
+/// Answers the next `attempts` leases of a scan from data at `epoch`.
+async fn answer_at(reg: &Reg, epoch: &str, attempts: i64) {
+    for attempt in 1..=attempts {
+        let job = next_scan(reg).await;
+        assert_eq!(job["attempt"], attempt, "{job}");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                clean_at(&job, epoch),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    }
+}
+
+/// Story 3.3 review F4: a result answered from data at an epoch that is
+/// neither its job's nor the announced one (a replica whose feed lags) is
+/// never recorded; it is retried, and once the attempts run out the scan
+/// is dead and fails closed: a waiting upload and a published file it
+/// re-judged both end `lifecycle.scanner_unavailable`, and only a verdict
+/// at the announced epoch releases the published one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_epoch_answer_is_retried_then_fails_closed() {
+    for b in backends() {
+        let reg = start_external(b, &rescan_timings(60_000)).await;
+        reg.repo("stubs").await;
+        let kept = published(&reg, "kept").await;
+        announce(&reg, "e1").await;
+        rescans_at(&reg, "e1", 1).await;
+        // The rescan of the published file, answered at e0 every time.
+        answer_at(&reg, "e0", 5).await;
+        let d = reg.wait_state(&kept, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
+        let rescan = rescans_at(&reg, "e1", 1).await.remove(0);
+        assert_eq!(rescan["state"], "dead", "{rescan}");
+        let digest = rescan["payload"]["digest"].as_str().unwrap().to_owned();
+        let v = reg.admin_get(&format!("/api/v1/digests/{digest}")).await;
+        assert!(
+            v.json()["verdicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["db_epoch"] != "e0"),
+            "no stale verdict was recorded: {}",
+            v.json()
+        );
+
+        // An upload whose scan is keyed at e1, answered at e0.
+        let up = reg
+            .upload(
+                "stubs",
+                "lagging",
+                "1.0",
+                registry_testkit::stub_archive("lagging", "1.0", None, None),
+            )
+            .await;
+        let waiting = up.json()["decision_id"].as_str().unwrap().to_owned();
+        answer_at(&reg, "e0", 5).await;
+        let d = reg.wait_state(&waiting, "quarantined").await;
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
+
+        // A manual rescan answered at the announced epoch releases it.
+        let r = reg
+            .post(&format!("/api/v1/decisions/{kept}/rescan"), json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+        let job = next_scan(&reg).await;
+        assert_eq!(job["payload"]["db_epoch"], "e1", "{job}");
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", job["id"].as_str().unwrap()),
+                clean_at(&job, "e1"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&kept, "published").await;
+        reg.stop().await;
+    }
+}

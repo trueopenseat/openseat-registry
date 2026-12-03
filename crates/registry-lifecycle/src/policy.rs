@@ -379,9 +379,13 @@ pub struct PolicyInput<'a> {
 }
 
 /// Whether `e` exempts `f`: its finding id or one of its aliases, and the
-/// adapter when the exemption names one (AD-67).
+/// adapter when the exemption names one (AD-67). A malware finding is
+/// exempted only by an exemption granted for a malware finding: an
+/// exemption of a vulnerability never clears malware that shares an id
+/// or alias with it (OQ-31; story 3.3 review F7).
 pub fn exempts(e: &Exemption, f: &FindingRef) -> bool {
     e.adapter.as_ref().is_none_or(|a| *a == f.adapter)
+        && (f.kind != "malware" || e.finding_kind.as_deref() == Some("malware"))
         && (e.finding_id == f.id || f.aliases.contains(&e.finding_id))
 }
 
@@ -1072,6 +1076,10 @@ mod tests {
     }
 
     fn exemption(finding: &str, adapter: Option<&str>) -> Exemption {
+        exemption_of("malware", finding, adapter)
+    }
+
+    fn exemption_of(kind: &str, finding: &str, adapter: Option<&str>) -> Exemption {
         Exemption {
             id: registry_types::id::RowId::new(),
             created_at: 0,
@@ -1079,6 +1087,7 @@ mod tests {
             digest: Digest::from_bytes([1; 32]),
             finding_id: finding.into(),
             adapter: adapter.map(str::to_owned),
+            finding_kind: Some(kind.to_owned()),
             reason: "false positive".into(),
             expires_at: i64::MAX,
             approver_kind: "user".into(),
@@ -1126,7 +1135,8 @@ mod tests {
             json!([vuln("1", "critical")]),
             1,
         )];
-        let alias: &'static [Exemption] = Box::leak(Box::new([exemption("CVE-1", Some("osv"))]));
+        let alias: &'static [Exemption] =
+            Box::leak(Box::new([exemption_of("vuln", "CVE-1", Some("osv"))]));
         let i = PolicyInput {
             exemptions: alias,
             ..input(&req, &crit, "p")
@@ -1150,6 +1160,41 @@ mod tests {
             ..input(&req, &bare, "p")
         };
         assert!(matches!(base.decide(&i, true), Outcome::Allow { .. }));
+    }
+
+    /// Story 3.3 review F7: an exemption granted for a vulnerability never
+    /// clears a malware finding sharing its id or alias; one granted for
+    /// the malware finding does (OQ-31).
+    #[test]
+    fn a_vulnerability_exemption_never_clears_malware() {
+        let req = vec!["osv".to_owned()];
+        let base = set("api = 1\n[vulnerabilities]\ndeny_at = \"critical\"\n");
+        let mal = [verdict(
+            "osv",
+            "malicious",
+            json!([{ "id": "MAL-1", "aliases": ["GHSA-1"], "kind": "malware", "severity": "critical" }]),
+            1,
+        )];
+        let with = |ex: &'static [Exemption]| PolicyInput {
+            exemptions: ex,
+            ..input(&req, &mal, "p")
+        };
+        for (kind, finding) in [("vuln", "GHSA-1"), ("vuln", "MAL-1"), ("policy", "MAL-1")] {
+            let ex: &'static [Exemption] =
+                Box::leak(Box::new([exemption_of(kind, finding, Some("osv"))]));
+            assert!(
+                matches!(base.decide(&with(ex), true), Outcome::Quarantine { .. }),
+                "{kind} {finding}"
+            );
+        }
+        for finding in ["MAL-1", "GHSA-1"] {
+            let ex: &'static [Exemption] =
+                Box::leak(Box::new([exemption_of("malware", finding, Some("osv"))]));
+            assert!(
+                matches!(base.decide(&with(ex), true), Outcome::Allow { .. }),
+                "{finding}"
+            );
+        }
     }
 
     /// Story 3.3 review F8: a stored revision's set is rebuilt as it was.

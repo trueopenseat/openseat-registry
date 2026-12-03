@@ -26,7 +26,9 @@
 //!   the retry with a fresh one reads the bytes;
 //! - `epoch` (story 3.3): a new data epoch announced for the adapter fans
 //!   out rescans of what is published, at rescan priority, spaced by
-//!   `rescan.max_rate`, and the adapter answers them.
+//!   `rescan.max_rate`, and the adapter answers them (an adapter that
+//!   announced its own epoch gets it again under a new version, since an
+//!   answer at another epoch is stale: story 3.3 review F4).
 //!
 //! A skip of any scenario outside [`DEFERRED`] (now empty) fails the
 //! report. The report goes to `<out>/<label>.json`.
@@ -256,7 +258,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     c.hosted("kit-pub", "stub", false).await;
     c.hosted("kit-priv", "stub", true).await;
     c.hosted("kit-x", "kitx", false).await;
-    let token = c.worker_token(&subject.pool).await;
+    let token = c.worker_token(&subject.pool, &subject.name).await;
     h.start_adapter(ep.clone(), token.clone()).await;
 
     // envelope
@@ -660,12 +662,31 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     scenarios.insert("blob_url", blob_url);
 
     // epoch: a new epoch announced for the adapter rescans what is
-    // published.
-    let epoch = "kit-epoch-1";
+    // published. An adapter that announced its own data epoch answers
+    // from it, and a result at any other epoch is refused as stale (story
+    // 3.3 review F4): the kit announces that epoch again under a new
+    // version, so the adapter's data and the announcement agree. An
+    // adapter that announced nothing gets a new epoch of the kit's.
+    let own = c.get("/api/v1/scanners").await.body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["name"] == subject.name.as_str())
+        .and_then(|i| i["state"]["db_epoch"].as_str().map(str::to_owned));
+    let base = if version.is_empty() {
+        "1"
+    } else {
+        version.as_str()
+    };
+    let (kit_version, epoch) = match &own {
+        Some(e) => (format!("{base}+kit"), e.clone()),
+        None => (base.to_owned(), "kit-epoch-1".to_owned()),
+    };
+    let epoch = epoch.as_str();
     let announced = c
         .put(
             &format!("/api/v1/scanners/{}/state", subject.name),
-            json!({ "version": if version.is_empty() { "1" } else { &version }, "db_epoch": epoch }),
+            json!({ "version": kit_version, "db_epoch": epoch }),
         )
         .await;
     let end = tokio::time::Instant::now() + WAIT;

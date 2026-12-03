@@ -1029,7 +1029,14 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         reg.repo("stubs").await;
         let (worker, worker_id) = token(
             &reg,
-            json!({ "kind": "worker", "name": "scanner-1", "grants": grants(&[("jobs:lease", "pool/scanners")]) }),
+            json!({ "kind": "worker", "name": "scanner-1", "grants": grants(&[("jobs:lease", "pool/scanners"), ("jobs:lease", "scanner/stub")]) }),
+        )
+        .await;
+        // A worker of the same pool answering for another adapter (story
+        // 3.3 review F11).
+        let (other_adapter, _) = token(
+            &reg,
+            json!({ "kind": "worker", "name": "scanner-2", "grants": grants(&[("jobs:lease", "pool/scanners"), ("jobs:lease", "scanner/osv")]) }),
         )
         .await;
         let (builder, _) = token(
@@ -1119,6 +1126,38 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
         let still = reg.jobs("scan").await;
         assert_eq!(still[0]["state"], scan[0]["state"], "the job is untouched");
         assert_eq!(still[0]["attempts"], scan[0]["attempts"]);
+
+        // A worker of the job's pool not granted its adapter may not
+        // record its verdict, whatever its lease (story 3.3 review F11).
+        let r = call(
+            &reg,
+            Method::POST,
+            &format!("/api/v1/jobs/{job}/result"),
+            Auth::Bearer(&other_adapter),
+            Some(json!({
+                "fencing": 1,
+                "idempotency_key": scan[0]["idempotency_key"],
+                "outcome": "done",
+                "result": {
+                    "schema": "openseat.scan-result/v1",
+                    "job_id": job,
+                    "subject": { "digest": scan[0]["payload"]["digest"] },
+                    "scanner": { "name": "stub", "version": "1", "db_version": "0" },
+                    "status": "completed",
+                    "verdict": "clean",
+                    "findings": [],
+                },
+            })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.forbidden");
+        assert_eq!(r.json()["detail"]["resource"], "scanner/stub");
+        assert_eq!(
+            reg.decision(&id).await["state"],
+            "scanning",
+            "no verdict was recorded"
+        );
 
         // The stub adapter, as an external worker with the worker token.
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(

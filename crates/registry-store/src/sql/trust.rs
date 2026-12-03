@@ -15,8 +15,8 @@ const SCANNER_COLS: &str =
     "name, version, db_epoch, announced_at, announced_by_kind, announced_by_id";
 const RUN_COLS: &str =
     "id, created_at, adapter, adapter_version, db_epoch, cursor, enqueued, state, finished_at";
-const EXEMPTION_COLS: &str = "id, created_at, repo_id, digest, finding_id, adapter, reason, \
-    expires_at, approver_kind, approver_id, state, ended_at, ended_by_kind, ended_by_id";
+const EXEMPTION_COLS: &str = "id, created_at, repo_id, digest, finding_id, adapter, finding_kind, \
+    reason, expires_at, approver_kind, approver_id, state, ended_at, ended_by_kind, ended_by_id";
 
 fn scanner_from(r: &AnyRow) -> StoreResult<ScannerState> {
     Ok(ScannerState {
@@ -51,6 +51,7 @@ fn exemption_from(r: &AnyRow) -> StoreResult<Exemption> {
         digest: parsed(r, "digest")?,
         finding_id: get(r, "finding_id")?,
         adapter: get(r, "adapter")?,
+        finding_kind: get(r, "finding_kind")?,
         reason: get(r, "reason")?,
         expires_at: get(r, "expires_at")?,
         approver_kind: get(r, "approver_kind")?,
@@ -73,7 +74,7 @@ pub(crate) async fn apply(
             TrustWrite::Exemption(e) => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO exemptions ({EXEMPTION_COLS})
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
                 )))
                 .bind(e.id.to_string())
                 .bind(e.created_at)
@@ -81,6 +82,7 @@ pub(crate) async fn apply(
                 .bind(e.digest.to_string())
                 .bind(e.finding_id.clone())
                 .bind(e.adapter.clone())
+                .bind(e.finding_kind.clone())
                 .bind(e.reason.clone())
                 .bind(e.expires_at)
                 .bind(e.approver_kind.clone())

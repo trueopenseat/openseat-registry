@@ -251,6 +251,7 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
         not_before: Some(Some(T0 + 5)),
         approval: None,
         publish_basis: None,
+        published_required: None,
     };
     let out = s.transition(&[w], Outbox::new(), T0 + 2).await.unwrap();
     assert_eq!(out[0].state, DecisionState::Published);
@@ -428,6 +429,26 @@ pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
         Some("verdicts"),
         "the default basis"
     );
+    assert_eq!(a.published_required, None, "none given");
+    // The required adapters ride with the basis (story 3.3 review F9).
+    let mut w = step(
+        &a,
+        DecisionState::Published,
+        DecisionState::Published,
+        MembershipOp::None,
+    );
+    w.extra.publish_basis = Some("exemption".into());
+    w.extra.published_required = Some(vec!["osv".into(), "stub".into()]);
+    let a = s
+        .transition(&[w], Outbox::new(), T0)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(a.publish_basis.as_deref(), Some("exemption"));
+    assert_eq!(
+        a.published_required,
+        Some(vec!["osv".to_owned(), "stub".to_owned()])
+    );
     let b = publish(s, &r, "b", "1.0", digest(32)).await;
     let state = |epoch: &str| ScannerState {
         name: "osv".into(),
@@ -527,6 +548,7 @@ pub async fn announcements_runs_and_exemptions<S: Store>(s: &S) {
         digest: digest(31),
         finding_id: "MAL-1".into(),
         adapter: Some("osv".into()),
+        finding_kind: Some("malware".into()),
         reason: "false positive".into(),
         expires_at: T0 + 100,
         approver_kind: "user".into(),
