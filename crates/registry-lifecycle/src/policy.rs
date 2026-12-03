@@ -1877,4 +1877,35 @@ mod tests {
         assert_eq!(ctx["exemptions"], json!([]));
         assert_eq!(decide_ctx(&[], &[], &Value::Null, &[])["facts"], json!({}));
     }
+
+    /// Story 4.3 crit 4 for the policy ctx: the keys of the dict a
+    /// `decide()` script receives (ctx, a verdict, a finding) are the ones
+    /// recorded for each policy api in api-surface.json; a key removed
+    /// here fails, and a new one must be recorded.
+    #[test]
+    fn the_decide_ctx_keys_are_the_recorded_ones() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/extension-kit/api-surface.json");
+        let recorded: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let ctx = decide_ctx(
+            &["osv".to_owned()],
+            &[verdict("osv", "findings", json!([vuln("1", "high")]), 1)],
+            &json!({}),
+            &[],
+        );
+        let keys = |v: &Value| -> Value {
+            let mut k: Vec<&String> = v.as_object().unwrap().keys().collect();
+            k.sort();
+            json!(k)
+        };
+        let observed = json!({
+            "ctx": keys(&ctx),
+            "verdict": keys(&ctx["verdicts"][0]),
+            "finding": keys(&ctx["verdicts"][0]["findings"][0]),
+        });
+        for p in recorded["policy"].as_array().unwrap() {
+            assert_eq!(p["inputs"], observed, "policy api {}", p["api"]);
+        }
+    }
 }

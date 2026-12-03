@@ -240,7 +240,24 @@ impl PolicyScript {
             Failure::Fail { code, message } => {
                 PolicyLoadError::Invalid(format!("{code}: {message}"))
             }
-            Failure::Script(m) | Failure::BadResult(m) => PolicyLoadError::Invalid(m),
+            // As for a type: a newer api's script may not compile here.
+            Failure::Script(m) => {
+                match openseat_starlark_host::declared_int("decide.star", text, "policy", "api") {
+                    Some(digits) => {
+                        let api = digits.parse::<i64>().unwrap_or(i64::MAX);
+                        if u64::try_from(api).is_ok_and(|a| apis.runs(a)) {
+                            PolicyLoadError::Invalid(m)
+                        } else {
+                            PolicyLoadError::Unsupported {
+                                api,
+                                supported: apis.supported(),
+                            }
+                        }
+                    }
+                    None => PolicyLoadError::Invalid(m),
+                }
+            }
+            Failure::BadResult(m) => PolicyLoadError::Invalid(m),
         })?;
         let declared = host.declared.ok_or_else(|| {
             PolicyLoadError::Invalid("the script does not call policy(api = ...)".to_owned())

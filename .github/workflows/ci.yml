@@ -212,6 +212,23 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Golden files, N and N−1, API surface
         run: cargo test -p registry-ext --locked --test golden --test api_versions --test api_surface
+      # Review F9: the recorded surface cannot be edited in the same change
+      # to hide a removal. Pull requests only: on main the merge base is
+      # HEAD itself. (Once releases exist, the base becomes the file at the
+      # last release tag.)
+      - name: API surface only grows from the merge base
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          git fetch --no-tags --deepen=500 origin
+          base="$(git merge-base HEAD "origin/${GITHUB_BASE_REF}")"
+          file=conformance/extension-kit/api-surface.json
+          if git cat-file -e "$base:$file" 2>/dev/null; then
+            git show "$base:$file" >"$RUNNER_TEMP/api-surface-base.json"
+            cargo run -p registry-ext --locked --example surface_baseline -- "$RUNNER_TEMP/api-surface-base.json" "$file"
+          else
+            echo "the merge base $base records no API surface yet; nothing to compare"
+          fi
       - name: SDK from outside the checkout
         run: |
           cargo build -p registry-server --bin openseat-registry --locked

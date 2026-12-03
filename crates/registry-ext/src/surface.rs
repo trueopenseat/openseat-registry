@@ -134,7 +134,10 @@ fn strings(items: &[&str]) -> Value {
 }
 
 /// The surface this release offers: one entry per api each script kind
-/// runs (N and N−1).
+/// runs (N and N−1). The input dicts a script receives (`inputs`) and the
+/// default limits (`limits`) are recorded beside these names; the tests
+/// observe them from the dicts the host builds and the limits it uses
+/// (registry-ext tests/api_surface.rs, registry-lifecycle `decide_ctx`).
 pub fn current() -> Value {
     current_at(Apis::HOST, Apis::POLICY)
 }
@@ -226,6 +229,80 @@ pub fn compare(recorded: &Value, current: &Value) -> Vec<String> {
     problems
 }
 
+/// `{input: [key, …]}` as `input.key` names (and `input` itself, so an
+/// input with no key is still recorded).
+fn input_keys(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (input, keys) in v.as_object().into_iter().flatten() {
+        out.push(input.clone());
+        out.extend(names(keys).into_iter().map(|k| format!("{input}.{k}")));
+    }
+    out
+}
+
+/// Default limits, `{function: {limit: number}}`: within an api a default
+/// may be raised (and must then be recorded), never lowered or dropped.
+fn compare_limits(kind: &str, api: &Value, r: &Value, c: &Value, problems: &mut Vec<String>) {
+    let flat = |v: &Value| -> Vec<(String, Option<f64>)> {
+        let mut out = Vec::new();
+        for (f, limits) in v.as_object().into_iter().flatten() {
+            for (l, n) in limits.as_object().into_iter().flatten() {
+                out.push((format!("{f}.{l}"), n.as_f64()));
+            }
+        }
+        out
+    };
+    let (rs, cs) = (flat(r), flat(c));
+    for (name, was) in &rs {
+        match cs.iter().find(|(n, _)| n == name) {
+            None => problems.push(format!(
+                "{kind} api {api}: the default limit `{name}` was removed; within an api changes are additive only"
+            )),
+            Some((_, now)) if now < was => problems.push(format!(
+                "{kind} api {api}: the default limit `{name}` was lowered from {} to {}; within an api defaults may only be raised",
+                was.unwrap_or_default(),
+                now.unwrap_or_default()
+            )),
+            Some((_, now)) if now > was => problems.push(format!(
+                "{kind} api {api}: the default limit `{name}` was raised to {}; record it in conformance/extension-kit/api-surface.json",
+                now.unwrap_or_default()
+            )),
+            Some(_) => {}
+        }
+    }
+    for (name, _) in cs.iter().filter(|(n, _)| !rs.iter().any(|(m, _)| m == n)) {
+        problems.push(format!(
+            "{kind} api {api}: the default limit `{name}` is new; record it in conformance/extension-kit/api-surface.json"
+        ));
+    }
+}
+
+/// What `head` (api-surface.json as a change leaves it) breaks of `base`
+/// (the file at the change's merge base): every name, parameter, input
+/// key or default limit recorded in `base` for an api `head` still
+/// records must still be there, unchanged (a limit may be raised). So the
+/// recorded file cannot be edited to hide a removal (review F9; a
+/// comparison with the last release tag replaces the merge base once
+/// releases exist). Additions, and an api `head` no longer records (N−2
+/// dropped), are fine.
+pub fn removals(base: &Value, head: &Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    for kind in ["host", "policy"] {
+        for h in head[kind].as_array().into_iter().flatten() {
+            if let Some(b) = base[kind]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|b| b["api"] == h["api"])
+            {
+                compare_one(kind, &h["api"], b, h, &mut problems);
+            }
+        }
+    }
+    problems.retain(|m| !(m.contains("is new; record it") || m.contains("was raised to")));
+    problems
+}
+
 fn compare_one(kind: &str, api: &Value, r: &Value, c: &Value, problems: &mut Vec<String>) {
     let mut sections: Vec<&String> = r
         .as_object()
@@ -239,7 +316,15 @@ fn compare_one(kind: &str, api: &Value, r: &Value, c: &Value, problems: &mut Vec
         }
     }
     for section in sections.into_iter().filter(|s| *s != "api") {
-        let (rs, cs) = (names(&r[section]), names(&c[section]));
+        if section == "limits" {
+            compare_limits(kind, api, &r[section], &c[section], problems);
+            continue;
+        }
+        let (rs, cs) = if section == "inputs" {
+            (input_keys(&r[section]), input_keys(&c[section]))
+        } else {
+            (names(&r[section]), names(&c[section]))
+        };
         for n in &rs {
             if !cs.contains(n) {
                 problems.push(format!(
@@ -314,6 +399,38 @@ def wide(
         );
         assert_eq!(f["s.pick"], json!(["x=\"a,b=c\""]));
         assert_eq!(f["wide"], json!(["first", "second=(1, 2)", "third=None"]));
+    }
+
+    /// Against the merge base, a removal fails even when the recorded file
+    /// was edited to match; additions and raised limits pass.
+    #[test]
+    fn the_recorded_file_only_grows_from_its_base() {
+        let base = json!({"host": [{"api": 1,
+            "functions": {"a.read": ["path"], "a.list": []},
+            "inputs": {"upload": ["package", "size"]},
+            "limits": {"validate": {"ticks": 10}}}], "policy": []});
+        let mut grown = base.clone();
+        grown["host"][0]["functions"]["a.new"] = json!([]);
+        grown["host"][0]["inputs"]["upload"] = json!(["package", "size", "sha"]);
+        grown["host"][0]["limits"]["validate"]["ticks"] = json!(20);
+        assert!(
+            removals(&base, &grown).is_empty(),
+            "{:?}",
+            removals(&base, &grown)
+        );
+        let mut shrunk = base.clone();
+        shrunk["host"][0]["functions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("a.list");
+        shrunk["host"][0]["inputs"]["upload"] = json!(["package"]);
+        shrunk["host"][0]["limits"]["validate"]["ticks"] = json!(5);
+        let p = removals(&base, &shrunk);
+        assert_eq!(p.len(), 3, "{p:#?}");
+        // An api the change stops recording (N−2 dropped) is not a removal.
+        let mut dropped = base.clone();
+        dropped["host"][0]["api"] = json!(2);
+        assert!(removals(&base, &dropped).is_empty());
     }
 
     /// N−1 keeps its own recorded surface once N exists: a name removed

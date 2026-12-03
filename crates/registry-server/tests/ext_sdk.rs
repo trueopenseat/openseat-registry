@@ -360,3 +360,103 @@ async fn the_third_party_sample_loads_from_config_and_serves_an_upload() {
         reg.stop().await;
     }
 }
+
+/// Crit 3 in a running registry: on a host running the test-only pair
+/// (N = 2, N−1 = 1) the sample at api 1 (from config) and its twin at api
+/// 2 (admin API) are served side by side, each publishing an upload and
+/// rendering its index; api 3 is refused naming the range this registry
+/// runs, `[1, 2]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registry_serves_n_and_n_minus_1_side_by_side() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let author = tempfile::tempdir().unwrap();
+        copy_dir(&kit_root().join("sample"), author.path());
+        let script = author.path().join("datapack.star");
+        let source = std::fs::read_to_string(&script).unwrap();
+        let text = format!(
+            "{}\n[extensions.repo_types.datapack]\nscript = \"{}\"\n",
+            config_text_with(b, dir.path(), SCANNER).await,
+            script.display()
+        );
+        let reg = common::start_text_apis(
+            b,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            Arc::new(registry_types::time::SystemClock),
+            registry_ext::Apis::TEST_PAIR,
+        )
+        .await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let scanner = registry_testkit::StubAdapter::new(
+            Arc::new(registry_worker_kit::InProcessLeaseClient::new(
+                reg.state().lease.clone(),
+            )),
+            "datascan",
+            "1",
+            "datascan-worker",
+        )
+        .scripted(registry_testkit::Script {
+            verdict: Some("clean".into()),
+            delay: None,
+            fail: false,
+        });
+        tokio::spawn(scanner.run(stopped));
+        reg.repo("stubs").await; // the org
+
+        // The api-2 twin, loaded beside the api-1 type.
+        let put = |name: &str, api: u32| {
+            let s = source
+                .replace("api = 1,", &format!("api = {api},"))
+                .replace("name = \"datapack\"", &format!("name = \"{name}\""));
+            reg.http
+                .put(format!("{}/api/v1/repo-types/{name}", reg.base))
+                .bearer_auth(&reg.token)
+                .json(&json!({ "script": s }))
+        };
+        let r = reg.send(put("datapack2", 2)).await;
+        assert!(r.status.is_success(), "{}", r.json());
+        let meta = reg.get("/api/v1/meta").await.json();
+        for name in ["datapack", "datapack2"] {
+            assert!(
+                meta["repo_types"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == name),
+                "{name} is loaded: {meta}"
+            );
+        }
+
+        for (repo, ty) in [("packs1", "datapack"), ("packs2", "datapack2")] {
+            let r = reg
+                .post(
+                    "/api/v1/orgs/default/repos",
+                    json!({ "name": repo, "kind": "hosted", "repo_type": ty }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+            let archive = datapack("weather", "1.2.0", "MIT");
+            let r = reg.upload(repo, "weather", "1.2.0", archive.clone()).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{ty}: {}", r.json());
+            let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+            reg.wait_state(&id, "published").await;
+            let index = reg
+                .wait_json(
+                    &format!("/default/{repo}/datapacks/weather/index.json"),
+                    |v| v["versions"].as_array().is_some_and(|f| f.len() == 1),
+                )
+                .await;
+            assert_eq!(index["versions"][0]["sha256"], common::sha256_hex(&archive));
+        }
+
+        // Outside the pair: refused naming the range this registry runs.
+        let r = reg.send(put("datapack3", 3)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "ext.api_unsupported", "{}", r.json());
+        assert_eq!(r.json()["detail"]["supported"], json!([1, 2]));
+        let _ = stop.send(true);
+        reg.stop().await;
+    }
+}

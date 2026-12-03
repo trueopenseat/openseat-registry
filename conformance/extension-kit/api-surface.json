@@ -1,5 +1,5 @@
 {
-  "about": "Host API and Policy API surface, one entry per api the host runs (N and N−1; story 4.3; host-api-v1 Versioning). Within an api changes are additive only: the surface check (registry-ext tests/api_surface.rs) fails when a name or a parameter (with its default) recorded here is removed or changed, when a new one is not recorded yet, and when the host runs an api with no entry here. Edit this file by hand, only to add; a new api gets its own entry beside the ones still run.",
+  "about": "Host API and Policy API surface, one entry per api the host runs (N and N−1; story 4.3; host-api-v1 Versioning). Within an api changes are additive only: the surface check (registry-ext tests/api_surface.rs) fails when a name or a parameter (with its default) recorded here is removed or changed, when a new one is not recorded yet, and when the host runs an api with no entry here. It also records the keys of each input dict a script receives (`inputs`, observed from the dicts the host builds) and the default limits (`limits`; within an api a default may only be raised, and a raise is recorded). Edit this file by hand, only to add; a new api gets its own entry beside the ones still run.",
   "host": [
     {
       "api": 1,
@@ -125,7 +125,76 @@
         "render_package",
         "render_root",
         "validate"
-      ]
+      ],
+      "inputs": {
+        "artifact": [
+          "filename",
+          "media_type",
+          "package",
+          "purl",
+          "version"
+        ],
+        "files": [
+          "facts",
+          "filename",
+          "sha256",
+          "size",
+          "version",
+          "yanked"
+        ],
+        "render_ctx": [
+          "base_path",
+          "public_url"
+        ],
+        "upload": [
+          "filename",
+          "package",
+          "size",
+          "version"
+        ]
+      },
+      "limits": {
+        "facts": {
+          "heap": 67108864,
+          "read": 536870912,
+          "result_nodes": 10000,
+          "result_text": 1048576,
+          "ticks": 1000000,
+          "wall_ms": 2000
+        },
+        "load": {
+          "heap": 16777216,
+          "read": 0,
+          "result_nodes": 1,
+          "result_text": 0,
+          "ticks": 100000,
+          "wall_ms": 500
+        },
+        "render_package": {
+          "heap": 67108864,
+          "read": 0,
+          "result_nodes": 200000,
+          "result_text": 16777216,
+          "ticks": 2000000,
+          "wall_ms": 1000
+        },
+        "render_root": {
+          "heap": 268435456,
+          "read": 0,
+          "result_nodes": 1000000,
+          "result_text": 67108864,
+          "ticks": 5000000,
+          "wall_ms": 5000
+        },
+        "validate": {
+          "heap": 67108864,
+          "read": 536870912,
+          "result_nodes": 100,
+          "result_text": 65536,
+          "ticks": 1000000,
+          "wall_ms": 2000
+        }
+      }
     }
   ],
   "policy": [
@@ -146,7 +215,44 @@
       ],
       "script_functions": [
         "decide"
-      ]
+      ],
+      "inputs": {
+        "ctx": [
+          "api",
+          "exemptions",
+          "facts",
+          "verdicts"
+        ],
+        "finding": [
+          "aliases",
+          "id",
+          "kind",
+          "severity"
+        ],
+        "verdict": [
+          "adapter",
+          "findings",
+          "verdict"
+        ]
+      },
+      "limits": {
+        "decide": {
+          "heap": 67108864,
+          "read": 0,
+          "result_nodes": 100,
+          "result_text": 4096,
+          "ticks": 1000000,
+          "wall_ms": 1000
+        },
+        "load": {
+          "heap": 16777216,
+          "read": 0,
+          "result_nodes": 1,
+          "result_text": 0,
+          "ticks": 100000,
+          "wall_ms": 500
+        }
+      }
     }
   ]
 }

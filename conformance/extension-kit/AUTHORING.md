@@ -205,7 +205,10 @@ must also configure a required scanner whose `media_types` include them
 stays unpublished.
 
 A script declaring an `api` the registry does not run is refused at load
-with `ext.api_unsupported`, naming the versions it runs.
+with `ext.api_unsupported`, naming the versions it runs, even when it uses
+names only that api has. Write the api as a plain number
+(`api = 2`): it is read from the script's text when the script cannot
+run on the registry.
 
 ## Versions
 

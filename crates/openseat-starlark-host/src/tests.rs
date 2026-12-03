@@ -317,3 +317,30 @@ fn a_full_pool_refuses_at_once_and_abandoned_threads_keep_their_place() {
         Err(Failure::Busy(_))
     ));
 }
+
+#[test]
+fn a_declared_integer_is_read_without_running_the_script() {
+    let text = "repo_type(name = \"x\", api = 3)\n\ndef f():\n    return blob.read()\n";
+    assert_eq!(
+        declared_int("t.star", text, "repo_type", "api").as_deref(),
+        Some("3")
+    );
+    let big = "repo_type(api = 99999999999999999999999)\n";
+    assert_eq!(
+        declared_int("t.star", big, "repo_type", "api").as_deref(),
+        Some("99999999999999999999999")
+    );
+    for not_literal in [
+        "repo_type(api = N)\n",
+        "repo_type(api = -1)\n",
+        "repo_type(api = \"3\")\n",
+        "other(api = 3)\n",
+        "def f(:\n",
+    ] {
+        assert_eq!(
+            declared_int("t.star", not_literal, "repo_type", "api"),
+            None,
+            "{not_literal}"
+        );
+    }
+}

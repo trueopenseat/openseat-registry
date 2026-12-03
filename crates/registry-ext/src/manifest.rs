@@ -443,6 +443,19 @@ mod tests {
         }
     }
 
+    /// The policy host has no removal gate yet (review F34, deferred to
+    /// the Policy API 2 design story): a Policy API range that removes a
+    /// name must add `removed_at` to the policy host first, so this fails
+    /// until it does.
+    #[test]
+    fn the_policy_range_removes_nothing_until_its_host_has_the_gate() {
+        assert!(
+            Apis::POLICY.removed.is_empty(),
+            "Apis::POLICY removes {:?}: give PolicyHost the removed_at gate RegistryHost has",
+            Apis::POLICY.removed
+        );
+    }
+
     /// The api is checked before the rest of the declaration: a newer
     /// api's script with a key this api lacks is refused for its api.
     #[test]

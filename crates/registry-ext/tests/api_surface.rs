@@ -15,10 +15,152 @@ fn recorded() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+fn limits_json(l: &openseat_starlark_host::Limits) -> Value {
+    serde_json::json!({
+        "ticks": l.ticks, "heap": l.heap, "wall_ms": l.wall.as_millis() as u64,
+        "result_nodes": l.result_nodes, "result_text": l.result_text, "read": l.read,
+    })
+}
+
+/// The keys of each dict a type's functions receive, observed from a
+/// probe script that answers with them (`fail` carries them out).
+fn observed_inputs() -> Value {
+    use registry_ext::{ExtLimits, Pool, StarlarkType, kit};
+    use registry_repo::types::*;
+    let probe = r#"
+repo_type(name = "probe", api = 1, media_types = ["application/x-p"], purl_type = "generic",
+          routes = [{"method": "PUT", "pattern": "upload/{package}/{version}/{filename}", "kind": "upload"}])
+
+def _keys(d):
+    return ",".join(sorted(d.keys()))
+
+def validate(u):
+    fail("probe.keys", _keys(u))
+
+def facts(a):
+    fail("probe.keys", _keys(a))
+
+def render_package(ctx, package, files):
+    fail("probe.keys", _keys(ctx) + "|" + _keys(files[0]))
+
+def render_root(ctx, names):
+    fail("probe.keys", _keys(ctx))
+"#;
+    let t = StarlarkType::try_load_in(&Pool::shared(), "probe.star", probe, ExtLimits::default())
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let keys = |r: Result<(), TypeError>| -> String {
+        let e = r.unwrap_err();
+        assert_eq!(e.code, "probe.keys", "{}", e.message);
+        e.message
+    };
+    let list = |s: &str| -> Value { serde_json::json!(s.split(',').collect::<Vec<_>>()) };
+    let a = ArchiveReader::from_bytes(kit::tar_gz(&[("README", b"x")]));
+    let up = UploadInput {
+        package: "d".into(),
+        version: "1".into(),
+        filename: "d-1".into(),
+        size: 1,
+    };
+    let art = ValidatedArtifact {
+        package: "d".into(),
+        version: "1".into(),
+        filename: "d-1".into(),
+        media_type: "application/x-p".into(),
+        purl: "pkg:generic/d@1".into(),
+    };
+    let ctx = RenderCtx {
+        base_path: "/b".into(),
+        public_url: "http://x".into(),
+    };
+    let file = MemberFileView {
+        version: "1".into(),
+        filename: "d-1".into(),
+        digest: None,
+        size: 1,
+        yanked: false,
+        facts: serde_json::json!({}),
+    };
+    let upload = keys(t.validate(&up, &a).map(|_| ()));
+    let artifact = keys(t.facts(&art, &a).map(|_| ()));
+    let pkg = keys(t.render_package(&ctx, "d", &[file]).map(|_| ()));
+    let (render_ctx, files) = pkg.split_once('|').unwrap();
+    let root_ctx = keys(t.render_root(&ctx, &["d".into()]).map(|_| ()));
+    assert_eq!(render_ctx, root_ctx, "both renders get one ctx");
+    serde_json::json!({
+        "upload": list(&upload),
+        "artifact": list(&artifact),
+        "render_ctx": list(render_ctx),
+        "files": list(files),
+    })
+}
+
+/// The surface as the host offers it: the names `current()` reads, plus
+/// the input dicts observed from a running script and the default
+/// limits. The policy `ctx` keys are observed where the dict is built
+/// (registry-lifecycle `decide_ctx` test against this file).
+fn observed() -> Value {
+    let mut c = current();
+    let inputs = observed_inputs();
+    let d = registry_ext::ExtLimits::default();
+    let host_limits = serde_json::json!({
+        "load": limits_json(&d.load), "validate": limits_json(&d.validate),
+        "facts": limits_json(&d.facts), "render_package": limits_json(&d.render_package),
+        "render_root": limits_json(&d.render_root),
+    });
+    for h in c["host"].as_array_mut().unwrap() {
+        h["inputs"] = inputs.clone();
+        h["limits"] = host_limits.clone();
+    }
+    let p = registry_ext::policy::PolicyLimits::default();
+    let rec = recorded();
+    for (i, h) in c["policy"].as_array_mut().unwrap().iter_mut().enumerate() {
+        h["limits"] =
+            serde_json::json!({ "load": limits_json(&p.load), "decide": limits_json(&p.decide) });
+        h["inputs"] = rec["policy"][i]["inputs"].clone();
+    }
+    c
+}
+
 #[test]
 fn the_surface_is_the_recorded_one() {
-    let problems = compare(&recorded(), &current());
+    let problems = compare(&recorded(), &observed());
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Crit 4 for inputs and limits: a key removed from a dict a script
+/// receives, or a lowered default limit, fails; a raised one must be
+/// recorded.
+#[test]
+fn removing_an_input_key_or_lowering_a_limit_fails() {
+    let rec = recorded();
+    let mut c = observed();
+    let keys: Vec<Value> = c["host"][0]["inputs"]["upload"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| *k != "size")
+        .cloned()
+        .collect();
+    c["host"][0]["inputs"]["upload"] = Value::Array(keys);
+    c["policy"][0]["inputs"]["ctx"] = serde_json::json!(["api", "facts", "verdicts"]);
+    let ticks = c["host"][0]["limits"]["validate"]["ticks"]
+        .as_u64()
+        .unwrap();
+    c["host"][0]["limits"]["validate"]["ticks"] = (ticks - 1).into();
+    c["host"][0]["limits"]["render_root"]["heap"] = (c["host"][0]["limits"]["render_root"]["heap"]
+        .as_u64()
+        .unwrap()
+        * 2)
+    .into();
+    let p = compare(&rec, &c);
+    for want in [
+        "host api 1: `upload.size` (inputs) was removed",
+        "policy api 1: `ctx.exemptions` (inputs) was removed",
+        "host api 1: the default limit `validate.ticks` was lowered",
+        "host api 1: the default limit `render_root.heap` was raised",
+    ] {
+        assert!(p.iter().any(|m| m.contains(want)), "{want}: {p:#?}");
+    }
 }
 
 #[test]
@@ -27,7 +169,7 @@ fn removing_or_renaming_a_name_fails() {
     let fns = |v: &Value| v["host"][0]["functions"].as_object().unwrap().clone();
 
     // A host function removed.
-    let mut c = current();
+    let mut c = observed();
     let mut f = fns(&c);
     f.remove("archive.read");
     c["host"][0]["functions"] = Value::Object(f);
@@ -39,7 +181,7 @@ fn removing_or_renaming_a_name_fails() {
     );
 
     // A host function renamed: the old name is gone, the new one is new.
-    let mut c = current();
+    let mut c = observed();
     let mut f = fns(&c);
     let v = f.remove("semver.compare").unwrap();
     f.insert("semver.cmp".into(), v);
@@ -57,7 +199,7 @@ fn removing_or_renaming_a_name_fails() {
     );
 
     // A parameter renamed.
-    let mut c = current();
+    let mut c = observed();
     c["host"][0]["functions"]["archive.read"] =
         serde_json::json!(["path", "limit=None", "inflate=None"]);
     let p = compare(&rec, &c);
@@ -68,7 +210,7 @@ fn removing_or_renaming_a_name_fails() {
     );
 
     // A manifest field renamed, and a policy constant removed.
-    let mut c = current();
+    let mut c = observed();
     let m: Vec<Value> = c["host"][0]["manifest"]
         .as_array()
         .unwrap()
@@ -96,7 +238,7 @@ fn removing_or_renaming_a_name_fails() {
     );
 
     // A default dropped (an optional parameter made required) or changed.
-    let mut c = current();
+    let mut c = observed();
     c["host"][0]["functions"]["archive.read"] = serde_json::json!(["path", "max", "inflate=None"]);
     let p = compare(&rec, &c);
     assert!(
@@ -106,7 +248,7 @@ fn removing_or_renaming_a_name_fails() {
     );
 
     // An api bump needs its own recorded surface.
-    let mut c = current();
+    let mut c = observed();
     c["host"][0]["api"] = 2.into();
     let p = compare(&rec, &c);
     assert!(

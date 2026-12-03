@@ -485,7 +485,27 @@ impl StarlarkType {
                 format!("{LIMIT_EXCEEDED}: {} limit: {message}", kind.as_str()).into()
             }
             Failure::Fail { code, message } => format!("{code}: {message}").into(),
-            Failure::Script(m) | Failure::BadResult(m) => m.into(),
+            // A script for an api this host does not run may not even
+            // compile here (it uses that api's names): its declared api,
+            // read as a literal from the source, is the reason to give.
+            Failure::Script(m) => {
+                match openseat_starlark_host::declared_int(file_name, text, "repo_type", "api") {
+                    Some(digits) => {
+                        let api = digits.parse::<u64>().unwrap_or(u64::MAX);
+                        if apis.runs(api) {
+                            m.into()
+                        } else {
+                            LoadError {
+                                message: apis.refusal("repo_type():", &digits),
+                                fault: None,
+                                api_unsupported: Some((api, apis.supported())),
+                            }
+                        }
+                    }
+                    None => m.into(),
+                }
+            }
+            Failure::BadResult(m) => m.into(),
         })?;
         let declared = host
             .declared

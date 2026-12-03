@@ -273,3 +273,48 @@ def render_root(ctx, names):
         );
     }
 }
+
+/// A newer script that uses that api's names (unknown here) cannot even
+/// compile on this host; it is still refused for its declared api, naming
+/// the range. An api that is not a literal integer keeps the compile
+/// error, and so does an in-range script with an unknown name.
+#[test]
+fn a_newer_script_using_new_names_is_refused_naming_the_range() {
+    let stub = text("stub/stub.star");
+    let with_new_name = |api: &str| {
+        format!(
+            "{}\ndef _later(u):\n    return blob.read(u)\n",
+            stub.replace("api = 1,", &format!("api = {api},"))
+        )
+    };
+    let e = load(&with_new_name("3"), Apis::TEST_PAIR).unwrap_err();
+    assert_eq!(e.api_unsupported, Some((3, vec![1, 2])), "{}", e.message);
+    assert!(
+        e.message.starts_with("ext.api_unsupported"),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("[1, 2]"), "{}", e.message);
+    let e = load(&with_new_name("2"), Apis::HOST).unwrap_err();
+    assert_eq!(e.api_unsupported, Some((2, vec![1])), "{}", e.message);
+    for (api, apis) in [("1", Apis::HOST), ("1 + 2", Apis::TEST_PAIR)] {
+        let e = load(&with_new_name(api), apis).unwrap_err();
+        assert_eq!(e.api_unsupported, None, "api {api}: {}", e.message);
+        assert!(e.message.contains("blob"), "{}", e.message);
+    }
+    // decide() scripts likewise.
+    let e = PolicyScript::load_at(
+        &Pool::shared(),
+        "policy(api = 3)\n\ndef decide(ctx):\n    return verdict.of(ctx)\n",
+        PolicyLimits::default(),
+        Apis::TEST_PAIR,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e,
+        PolicyLoadError::Unsupported {
+            api: 3,
+            supported: vec![1, 2]
+        }
+    );
+}

@@ -210,8 +210,20 @@ pub async fn start_text_clocked(
     types: registry_repo::TypeRegistry,
     clock: registry_types::time::SharedClock,
 ) -> Reg {
+    start_text_apis(backend, dir, text, types, clock, registry_ext::Apis::HOST).await
+}
+
+/// As [`start_text_clocked`], running the Host API range `apis`.
+pub async fn start_text_apis(
+    backend: Backend,
+    dir: tempfile::TempDir,
+    text: &str,
+    types: registry_repo::TypeRegistry,
+    clock: registry_types::time::SharedClock,
+    apis: registry_ext::Apis,
+) -> Reg {
     let c: Config = config::parse(text).unwrap();
-    let running = registry_server::start_with_clock(c, types, clock)
+    let running = registry_server::start_with_apis(c, types, clock, apis)
         .await
         .expect("the registry starts");
     let token = std::fs::read_to_string(&running.token_file)
