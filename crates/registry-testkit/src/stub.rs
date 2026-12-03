@@ -1,7 +1,7 @@
 //! The stub repository type.
 
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use registry_repo::types::*;
 use registry_types::Error;
@@ -111,7 +111,7 @@ fn is_version(s: &str) -> bool {
 
 /// Reads `STUB.toml` out of a `.tar.gz` without extracting anything.
 fn read_manifest(archive: &ArchiveReader) -> Result<String, TypeError> {
-    let gz = GzDecoder::new(archive.stream()).take(MAX_UNPACKED);
+    let gz = MultiGzDecoder::new(archive.stream()).take(MAX_UNPACKED);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
         .entries()

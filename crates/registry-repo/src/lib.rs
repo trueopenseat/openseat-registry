@@ -101,6 +101,22 @@ impl types::RangeSource for BlobRange {
     }
 }
 
+/// A judgement made while the archive's store failed a read is no
+/// judgement of the upload: the type saw an unreadable archive, whatever it
+/// concluded, so the call fails `blob.unavailable` and stages nothing.
+fn unless_unreadable<T>(
+    judged: std::result::Result<T, types::TypeError>,
+    archive: &ArchiveReader,
+) -> Result<std::result::Result<T, types::TypeError>> {
+    match archive.source_error() {
+        Some(e) => Err(Error::new(
+            RegistryCode::BlobUnavailable,
+            format!("the archive could not be read: {e}"),
+        )),
+        None => Ok(judged),
+    }
+}
+
 /// The variant of a doc that has only one.
 pub const DEFAULT_VARIANT: &str = "default";
 
@@ -397,6 +413,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             ))
         };
         let call_input = input.clone();
+        let probe = archive.clone();
         let judged = self
             .with_type(t, move |t| {
                 let v = t.validate(&call_input, &archive)?;
@@ -405,8 +422,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             })
             .await;
         // A failure that is not the upload's (an operator's script, a wall
-        // clock, a full pool) stages nothing: no verdict against the
-        // publisher (ADR-003 ruling 9).
+        // clock, a full pool, a blob store that failed a read) stages
+        // nothing: no verdict against the publisher (ADR-003 ruling 9).
+        let judged = unless_unreadable(judged, &probe)?;
         if let Err(e) = &judged
             && !e.is_refusal()
         {
@@ -513,6 +531,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// The blob store's read counts ([`BlobStore::read_counts`]).
+    pub fn blob_read_counts(&self) -> (u64, u64) {
+        self.blobs.read_counts()
     }
 
     /// Stores an extension script's text as a blob addressed by its sha256
@@ -717,31 +740,24 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .ok_or(StoreError::NotFound)?;
         if job.payload.get("all").and_then(serde_json::Value::as_bool) == Some(true) {
-            self.render_all(&repo).await?;
-        } else {
-            self.render_docs(&repo, package).await?;
+            return self.render_all(&repo).await;
         }
+        self.render_docs(&repo, package).await?;
         Ok(Outbox::new())
     }
 
-    /// Every package's docs, then the root's: after a type's script
-    /// changed (E04 R4). Stored artifacts are not validated again.
-    /// One package that fails to render does not hold the others back:
-    /// the first failure is returned after the rest are done, so the job
-    /// retries and the failed package keeps its earlier docs.
-    pub async fn render_all(&self, repo: &Repository) -> Result<()> {
-        let mut first: Option<Error> = None;
+    /// After a type's script changed (E04 R4): one `index.render` job per
+    /// package and one for the root, so each renders, retries and fails on
+    /// its own (a repository of any size, within each job's timeout; one
+    /// bad package holds no other back and keeps its earlier docs). Stored
+    /// artifacts are not validated again.
+    pub async fn render_all(&self, repo: &Repository) -> Result<Outbox> {
+        let mut ob = Outbox::new();
         for pkg in self.package_names(repo).await? {
-            if let Err(e) = self.render_docs(repo, Some(&pkg)).await {
-                tracing::warn!(repo = %repo.id, package = pkg, code = %e.code, error = %e.message, "re-rendering a package failed");
-                first.get_or_insert(e);
-            }
+            ob.job(registry_store::kinds::render_job(repo.id, Some(&pkg)));
         }
-        let root = self.render_docs(repo, None).await;
-        match first {
-            Some(e) => Err(e),
-            None => root,
-        }
+        ob.job(registry_store::kinds::render_job(repo.id, None));
+        Ok(ob)
     }
 
     /// The names a repository's root lists: its open packages and, for a
@@ -952,6 +968,44 @@ pub enum Served {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that fails every read past the first `ok` bytes.
+    struct Failing(Vec<u8>, u64);
+
+    impl types::RangeSource for Failing {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= self.1 {
+                return Err(std::io::Error::other("the store is down"));
+            }
+            self.0.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn a_store_failure_during_judgement_is_no_refusal() {
+        use std::io::Read as _;
+        let reader = ArchiveReader::new(Arc::new(Failing(vec![7; 1 << 20], 0)));
+        // A type that maps an unreadable archive to its own refusal.
+        let judged: std::result::Result<(), types::TypeError> = {
+            let r = reader.clone();
+            let mut buf = Vec::new();
+            match r.stream().read_to_end(&mut buf) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(types::TypeError::new("x.not_an_archive", "unreadable")),
+            }
+        };
+        let e = unless_unreadable(judged, &reader).unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable);
+        // A refusal of readable bytes stands.
+        let fine = ArchiveReader::from_bytes(vec![1, 2, 3]);
+        let refused: std::result::Result<(), types::TypeError> =
+            Err(types::TypeError::new("x.bad", "no"));
+        assert!(unless_unreadable(refused, &fine).unwrap().is_err());
+    }
 
     #[test]
     fn if_none_match_compares_strong_tags() {

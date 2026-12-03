@@ -259,6 +259,29 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
         let root: Value = reg.get("/default/spins/simple/").await.json();
         assert_eq!(root["packages"], json!([]));
 
+        // A type the configuration manages is not replaced through the
+        // API: refused, nothing recorded, the config's script still serves.
+        let seq = reg.last_seq().await;
+        let r = load_type(&reg, "stubstar", &stub_b(&stub_text())).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["code"], "conflict.revision");
+        assert_eq!(r.json()["detail"]["source"], "config");
+        assert!(
+            !reg.events(seq)
+                .await
+                .iter()
+                .any(|e| e["type"] == "repo_type.loaded")
+        );
+        let meta = reg.get("/api/v1/meta").await.json();
+        let t = meta["repo_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "stubstar")
+            .cloned()
+            .unwrap();
+        assert_eq!(t["script_digest"], sha256(&stub_text()));
+
         // Loaded from config: audited at start with the system principal.
         let loads: Vec<Value> = reg
             .events(0)
@@ -284,6 +307,39 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
             .filter(|e| e["type"] == "repo_type.loaded")
             .count();
         assert_eq!(again, 2);
+
+        // A restart with a changed config script is audited (the digest
+        // it replaced, principal `system`) and re-renders; the artifact
+        // keeps the digest that validated it.
+        let b_path = reg.dir.path().join("b.star");
+        let b_text = stub_b(&stub_text());
+        std::fs::write(&b_path, &b_text).unwrap();
+        let text_b = text.replace(
+            &stub_star().display().to_string(),
+            &b_path.display().to_string(),
+        );
+        assert_ne!(text, text_b);
+        let seq = reg.last_seq().await;
+        let reg = reg.restart(&text_b).await;
+        let loads: Vec<Value> = reg
+            .events(seq)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "repo_type.loaded")
+            .collect();
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0]["subject"]["id"], "stubstar");
+        assert_eq!(loads[0]["principal"]["kind"], "system");
+        assert_eq!(loads[0]["payload"]["source"], "config");
+        assert_eq!(loads[0]["payload"]["script_digest"], sha256(&b_text));
+        assert_eq!(loads[0]["payload"]["previous_digest"], sha256(&stub_text()));
+        reg.wait_json("/default/stars/simple/demo/", |v| v["renderer"] == "b")
+            .await;
+        assert_eq!(
+            reg.decision(&ids[1]).await["artifact"]["script_digest"],
+            sha256(&stub_text()),
+            "validated by the first script"
+        );
         reg.stop().await;
     }
 }
@@ -430,6 +486,8 @@ async fn an_admin_loads_a_type_at_runtime_and_it_serves_the_gated_path() {
             .get("/default/stars/files/demo/1.0/demo-1.0.tar.gz")
             .await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+        // A scripted type reads the archive by ranges, never whole.
+        let (whole, ranges) = reg.state().repos.blob_read_counts();
         let r = reg
             .upload(
                 "stars",
@@ -439,6 +497,9 @@ async fn an_admin_loads_a_type_at_runtime_and_it_serves_the_gated_path() {
             )
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let (whole_after, ranges_after) = reg.state().repos.blob_read_counts();
+        assert_eq!(whole_after, whole, "no whole-archive read");
+        assert!(ranges_after > ranges, "ranged reads");
         reg.stop().await;
     }
 }
@@ -466,13 +527,38 @@ async fn replacing_a_script_re_renders_and_is_traceable() {
         reg.wait_state(&id, "published").await;
         reg.wait_json("/default/stars/simple/demo/", |v| v["files"].is_array())
             .await;
+        // A second package, which script B cannot render.
+        let r = reg
+            .upload(
+                "stars",
+                "alpha",
+                "1.0",
+                stub_archive("alpha", "1.0", None, None),
+            )
+            .await;
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        reg.wait_json("/default/stars/simple/alpha/", |v| v["files"].is_array())
+            .await;
+        // A virtual repository over it: its live view is rendered by the
+        // type's script too.
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "vstars", "kind": "virtual", "repo_type": "stubstar",
+                        "config": { "members": ["stars"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let v: Value = reg.get("/default/vstars/simple/demo/").await.json();
+        assert_eq!(v["renderer"], Value::Null, "{v}");
 
-        // Script B renders one more field.
-        let b_text = a.replace(
-            "json = {\"name\": package, \"files\": out},",
-            "json = {\"name\": package, \"files\": out, \"renderer\": \"b\"},",
+        // Script B renders one more field, and fails on `alpha`.
+        let b_text = stub_b(&a).replace(
+            "def render_package(ctx, package, files):\n",
+            "def render_package(ctx, package, files):\n    if package == \"alpha\":\n        fail(\"stub.no_alpha\", \"B cannot render alpha\")\n",
         );
-        assert_ne!(a, b_text);
+        assert!(b_text.contains("no_alpha"));
         let before = reg.last_seq().await;
         let r = load_type(&reg, "stubstar", &b_text).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -489,22 +575,35 @@ async fn replacing_a_script_re_renders_and_is_traceable() {
         assert_eq!(ev["payload"]["script_digest"], sha256(&b_text));
         assert_eq!(ev["principal"]["kind"], "bootstrap_admin");
 
-        // The repositories re-render with B; the artifact keeps A.
+        // The repositories re-render with B; the artifact keeps A. The
+        // package B cannot render keeps its earlier doc and holds no other
+        // back.
         reg.wait_json("/default/stars/simple/demo/", |v| v["renderer"] == "b")
             .await;
         let rid = repo_id(&reg, "stars").await;
         let store = reg.state().store.clone();
+        let others = |d: &registry_store::IndexDoc| d.doc_key != "simple/alpha/";
         for _ in 0..100 {
             let docs = store.list_index_docs(rid).await.unwrap();
             if docs
                 .iter()
+                .filter(|d| others(d))
                 .all(|d| d.script_digest.as_deref() == Some(sha256(&b_text).as_str()))
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let alpha: Value = reg.get("/default/stars/simple/alpha/").await.json();
+        assert_eq!(alpha["renderer"], Value::Null, "the earlier doc: {alpha}");
+        // The live virtual view is rendered again by B.
+        reg.wait_json("/default/vstars/simple/demo/", |v| v["renderer"] == "b")
+            .await;
         for d in store.list_index_docs(rid).await.unwrap() {
+            if !others(&d) {
+                assert_eq!(d.script_digest.as_deref(), Some(sha256(&a).as_str()));
+                continue;
+            }
             assert_eq!(
                 d.script_digest.as_deref(),
                 Some(sha256(&b_text).as_str()),
@@ -540,6 +639,16 @@ async fn replacing_a_script_re_renders_and_is_traceable() {
         );
         reg.stop().await;
     }
+}
+
+/// The stub with one more field in its package doc (`renderer = "b"`).
+fn stub_b(a: &str) -> String {
+    let b = a.replace(
+        "json = {\"name\": package, \"files\": out},",
+        "json = {\"name\": package, \"files\": out, \"renderer\": \"b\"},",
+    );
+    assert_ne!(a, b);
+    b
 }
 
 /// Waits until no evaluation thread is alive (an abandoned one runs on
@@ -658,22 +767,29 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
             let http = reg.http.clone();
             let body = archive.clone();
             tokio::spawn(async move {
-                http.put(format!(
-                    "{base}/default/sleeper/upload/demo/2.0/demo-2.0.tar.gz"
-                ))
-                .bearer_auth(token)
-                .body(body)
-                .send()
-                .await
-                .unwrap()
-                .status()
+                let r = http
+                    .put(format!(
+                        "{base}/default/sleeper/upload/demo/2.0/demo-2.0.tar.gz"
+                    ))
+                    .bearer_auth(token)
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = r.status();
+                (status, r.json::<Value>().await.unwrap())
             })
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
         let r = reg.upload("broken", "demo", "1.0", archive.clone()).await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.json());
         assert_eq!(r.json()["code"], "request.busy");
-        assert_eq!(slow.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        let (status, body) = slow.await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            body["code"], "ext.limit_exceeded",
+            "the wall clock, not busy"
+        );
         assert_eq!(staged("broken").await, 0);
         // The pool's place comes back once the abandoned evaluation stops.
         pool_free(&reg).await;
@@ -743,6 +859,144 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
             reg.events(0).await.iter().any(|e| e["type"] == "job.dead"),
             "job.dead is recorded"
         );
+        reg.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_on_one_process_reaches_another() {
+    // Two processes on one store need Postgres (SQLite's file is one
+    // process's); without a Postgres URL, `backends()` has none to run.
+    for b in backends()
+        .into_iter()
+        .filter(|b| *b == common::Backend::Postgres)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        // Two processes on one store: `a` serves only; `b` also schedules,
+        // so it runs every render job. Neither polls for loads in this
+        // test's time: `b` must apply a load before it renders for it.
+        let base = format!(
+            "{}\n[events]\nfollow_interval = \"1h\"\n",
+            config_text(b, dir.path()).await
+        );
+        let text_a = base.replace(
+            "listen = \"127.0.0.1:0\"",
+            "listen = \"127.0.0.1:0\"\nroles = [\"serve\"]",
+        );
+        assert_ne!(text_a, base);
+        let reg_b = start_text(b, dir, &base).await;
+        let reg_a = start_text(b, tempfile::tempdir().unwrap(), &text_a).await;
+        reg_a.repo("stubs").await;
+
+        let a = stub_text();
+        let r = load_type(&reg_a, "stubstar", &a).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg_a, "stars", "stubstar").await;
+        let r = reg_a
+            .upload(
+                "stars",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", None, None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg_a
+            .wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        // Rendered on `b` with the script loaded on `a`; `b` serves it.
+        reg_b
+            .wait_json("/default/stars/simple/demo/", |v| v["files"].is_array())
+            .await;
+        let meta = reg_b.get("/api/v1/meta").await.json();
+        assert!(
+            meta["repo_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "stubstar" && t["script_digest"] == sha256(&a)),
+            "{meta}"
+        );
+
+        // A replacement on `a` re-renders on `b` with the new script.
+        let b_text = stub_b(&a);
+        let r = load_type(&reg_a, "stubstar", &b_text).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["previous_digest"], sha256(&a));
+        reg_b
+            .wait_json("/default/stars/simple/demo/", |v| v["renderer"] == "b")
+            .await;
+        // `b`, which held A, records the right previous digest too.
+        let r = load_type(&reg_b, "stubstar", &a).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["previous_digest"], sha256(&b_text));
+        reg_a.stop().await;
+        reg_b.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_empties_loses_every_variant_of_its_docs() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let script = probe("variants", "pass", "pass").replace(
+            ")]\n\ndef render_root",
+            "), doc(key = \"simple/%s/\" % package, media_type = \"text/html\", text = \"x\", variant = \"html\")]\n\ndef render_root",
+        );
+        assert!(script.contains("variant = \"html\""));
+        let r = load_type(&reg, "variants", &script).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg, "vars", "variants").await;
+        let r = reg
+            .upload(
+                "vars",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", None, None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&id, "published").await;
+        let rid = repo_id(&reg, "vars").await;
+        let store = reg.state().store.clone();
+        let variants = || {
+            let store = store.clone();
+            async move {
+                let mut v: Vec<String> = store
+                    .list_index_docs(rid)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|d| d.doc_key == "simple/demo/")
+                    .map(|d| d.variant)
+                    .collect();
+                v.sort();
+                v
+            }
+        };
+        for _ in 0..200 {
+            if variants().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(variants().await, ["default", "html"]);
+        // Its only file leaves membership: both variants go.
+        let r = reg.transition(&id, "quarantine").await;
+        assert!(r.status.is_success(), "{}", r.json());
+        for _ in 0..200 {
+            if variants().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(variants().await, Vec::<String>::new());
+        let r = reg.get("/default/vars/simple/demo/").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
         reg.stop().await;
     }
 }

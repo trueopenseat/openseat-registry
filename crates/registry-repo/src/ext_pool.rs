@@ -27,11 +27,14 @@ pub struct ExtPool {
 }
 
 impl ExtPool {
-    /// A pool of `threads` threads (at least one).
+    /// A pool of `threads` threads (at least one). A job that panics
+    /// ends its call with an error and leaves its thread serving; the
+    /// pool counts only the threads that started.
     pub fn new(threads: usize) -> Self {
         let threads = threads.max(1);
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
+        let mut started = 0;
         for i in 0..threads {
             let rx = Arc::clone(&rx);
             let spawned = std::thread::Builder::new()
@@ -43,20 +46,29 @@ impl ExtPool {
                             rx.recv()
                         };
                         match job {
-                            Ok(job) => job(),
+                            // A panic drops the job's result sender, so its
+                            // caller gets an error; the thread lives on.
+                            Ok(job) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                            }
                             // Every sender is gone: the pool was dropped.
                             Err(_) => return,
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::error!(error = %e, "could not start an extension pool thread");
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => {
+                    tracing::error!(error = %e, "could not start an extension pool thread")
+                }
             }
         }
+        // As many calls at once as threads that run them: with none, every
+        // call is refused busy rather than queued for no one.
         Self {
             tx,
-            permits: Arc::new(Semaphore::new(threads)),
-            threads,
+            permits: Arc::new(Semaphore::new(started)),
+            threads: started,
         }
     }
 
@@ -134,5 +146,19 @@ mod tests {
         go_tx.send(()).unwrap();
         assert_eq!(slow.await.unwrap().unwrap(), 1);
         assert_eq!(pool.run(|| Ok(3)).await.unwrap(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panicking_call_fails_and_the_thread_serves_on() {
+        let pool = ExtPool::new(1);
+        for _ in 0..3 {
+            let e = pool
+                .run(|| -> Result<u8, TypeError> { panic!("a bug in type glue") })
+                .await
+                .unwrap_err();
+            assert_eq!(e.fault, Some(RegistryCode::ExtScriptError));
+        }
+        let ok = tokio::time::timeout(Duration::from_secs(5), pool.run(|| Ok(7))).await;
+        assert_eq!(ok.expect("the pool still runs calls").unwrap(), 7);
     }
 }

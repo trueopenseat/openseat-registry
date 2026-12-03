@@ -187,9 +187,29 @@ pub struct BlobStore {
     /// The directory of a local store: it must exist to be ready (a local
     /// store would otherwise quietly recreate a deleted root).
     root: Option<std::path::PathBuf>,
+    /// Promoted blobs read whole, and ranges read (shared by clones).
+    reads: Arc<ReadCounts>,
+}
+
+/// How a store's promoted blobs were read, for checks that a path never
+/// buffers a whole archive.
+#[derive(Debug, Default)]
+struct ReadCounts {
+    whole: std::sync::atomic::AtomicU64,
+    ranges: std::sync::atomic::AtomicU64,
 }
 
 impl BlobStore {
+    /// Promoted blobs read whole ([`BlobStore::read_promoted`]) and ranges
+    /// read ([`BlobStore::read_range`]) through this store so far.
+    pub fn read_counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.reads.whole.load(Relaxed),
+            self.reads.ranges.load(Relaxed),
+        )
+    }
+
     /// Blobs in a local directory, created if absent.
     pub fn local(dir: &std::path::Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(unavailable)?;
@@ -197,12 +217,17 @@ impl BlobStore {
         Ok(Self {
             inner: Arc::new(fs),
             root: Some(dir.to_path_buf()),
+            reads: Arc::default(),
         })
     }
 
     /// Over any object store (memory in tests).
     pub fn with_store(inner: Arc<dyn ObjectStore>) -> Self {
-        Self { inner, root: None }
+        Self {
+            inner,
+            root: None,
+            reads: Arc::default(),
+        }
     }
 
     /// Blobs in an S3 or S3-compatible bucket. Nothing is contacted here;
@@ -249,7 +274,11 @@ impl BlobStore {
         } else {
             Arc::new(object_store::prefix::PrefixStore::new(s3, prefix))
         };
-        Ok(Self { inner, root: None })
+        Ok(Self {
+            inner,
+            root: None,
+            reads: Arc::default(),
+        })
     }
 
     /// Streams `body` into staging, hashing as it goes. Refuses more than
@@ -386,6 +415,9 @@ impl BlobStore {
     /// Reads a just-promoted blob whole, for its repository type's
     /// `validate` (at most `max` bytes).
     pub async fn read_promoted(&self, blob: &PromotedBlob, max: u64) -> Result<Bytes> {
+        self.reads
+            .whole
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if blob.size > max {
             return Err(Error::new(
                 RegistryCode::RequestTooLarge,
@@ -405,6 +437,9 @@ impl BlobStore {
     /// Reads `len` bytes of a promoted blob from `offset` (fewer at its
     /// end), for a repository type's ranged archive reads (E04 R2).
     pub async fn read_range(&self, blob: &PromotedBlob, offset: u64, len: u64) -> Result<Bytes> {
+        self.reads
+            .ranges
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let end = offset.saturating_add(len).min(blob.size);
         if offset >= end {
             return Ok(Bytes::new());

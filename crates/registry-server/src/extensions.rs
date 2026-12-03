@@ -12,7 +12,7 @@
 //! OQ-45): config is the operator's, the API takes an installation admin.
 
 use crate::config::Config;
-use registry_ext::{ExtLimits, Pool, StarlarkType};
+use registry_ext::{ExtLimits, LoadError, Pool, StarlarkType};
 use registry_repo::types::RepoType;
 use registry_repo::{Repos, TypeRegistry};
 use registry_store::{EventRepo, LifecycleRepo, NewEvent, Outbox, SqlStore, kinds};
@@ -20,7 +20,7 @@ use registry_types::event::{self as ev, subject};
 use registry_types::time::SharedClock;
 use registry_types::{Digest, Error, Principal, RegistryCode};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -52,7 +52,17 @@ pub struct Extensions {
     native: BTreeSet<String>,
     /// The last `repo_type.loaded` event applied here.
     seen: AtomicI64,
+    /// Admin-API loads run one at a time here, so the event order and
+    /// the order the types are replaced in agree.
+    loading: tokio::sync::Mutex<()>,
+    /// Failed attempts to apply a recorded load, by digest: a load that
+    /// keeps failing for a passing reason is given up after
+    /// [`MAX_APPLY_ATTEMPTS`] polls instead of being retried forever.
+    attempts: std::sync::Mutex<HashMap<String, u32>>,
 }
+
+/// Polls a recorded load is retried for before it is given up (logged).
+pub const MAX_APPLY_ATTEMPTS: u32 = 20;
 
 fn config_error(key: &str, problem: String) -> Error {
     Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {problem}"))
@@ -68,18 +78,28 @@ fn load_named(
     file_name: &str,
     text: &str,
     limits: ExtLimits,
-) -> Result<StarlarkType, String> {
+) -> Result<StarlarkType, LoadError> {
     if native.contains(name) {
-        return Err(format!("`{name}` is already a type of this binary"));
+        return Err(format!("`{name}` is already a type of this binary").into());
     }
-    let t = StarlarkType::load_in(pool, file_name, text, limits)?;
+    let t = StarlarkType::try_load_in(pool, file_name, text, limits)?;
     if t.manifest().name != name {
         return Err(format!(
             "the script declares type `{}`, not `{name}`",
             t.manifest().name
-        ));
+        )
+        .into());
     }
     Ok(t)
+}
+
+/// A load's error for the extension pool: a fault keeps its code (busy,
+/// a wall clock), so the caller can tell it from a bad script.
+fn load_type_error(e: LoadError) -> registry_repo::types::TypeError {
+    match e.fault {
+        Some(code) => registry_repo::types::TypeError::fault(code, e.message),
+        None => registry_repo::types::TypeError::new("ext.load", e.message),
+    }
 }
 
 impl Extensions {
@@ -96,6 +116,8 @@ impl Extensions {
                 .map(|t| t.manifest().name.clone())
                 .collect(),
             seen: AtomicI64::new(0),
+            loading: tokio::sync::Mutex::new(()),
+            attempts: Default::default(),
         }
     }
 
@@ -120,7 +142,7 @@ impl Extensions {
                 .ext_limits()
                 .map_err(|p| config_error(&format!("extensions.repo_types.{name}.limits"), p))?;
             let t = load_named(&self.pool, &self.native, name, &file_name, &text, limits)
-                .map_err(|p| config_error(&key, p))?;
+                .map_err(|p| config_error(&key, p.message))?;
             tracing::info!(repo_type = %name, script_digest = %t.digest(), "loaded a Starlark repository type from config");
             types.replace(Arc::new(t));
         }
@@ -209,13 +231,15 @@ impl Extensions {
             if held.as_ref().and_then(|t| t.script_digest()) == Some(digest) {
                 continue;
             }
+            // A failure for a passing reason (busy, an unreadable blob).
+            let mut passing = false;
             let loaded = async {
                 let blob = digest
                     .strip_prefix("sha256:")
                     .and_then(Digest::from_hex)
                     .ok_or_else(|| format!("`{digest}` is not a script digest"))?;
                 let text = repos.read_script(blob).await.map_err(|e| {
-                    done = false;
+                    passing = true;
                     e.message
                 })?;
                 // Loading runs the script: off the runtime.
@@ -231,12 +255,12 @@ impl Extensions {
                             &text,
                             ExtLimits::default(),
                         )
-                        .map_err(|e| registry_repo::types::TypeError::new("ext.load", e))
+                        .map_err(load_type_error)
                     })
                     .await
                     .map_err(|e| {
                         if e.fault.is_some() {
-                            done = false;
+                            passing = true;
                         }
                         e.message
                     })
@@ -246,16 +270,42 @@ impl Extensions {
                 Ok(t) => {
                     tracing::info!(repo_type = %name, script_digest = %digest, "loaded a Starlark repository type recorded by the admin API");
                     repos.types().replace(Arc::new(t));
+                    self.attempts_of(digest, false);
                 }
                 Err(e) => {
                     tracing::error!(repo_type = %name, script_digest = %digest, error = %e, "a recorded Starlark repository type could not be loaded");
+                    if passing {
+                        if self.attempts_of(digest, true) >= MAX_APPLY_ATTEMPTS {
+                            tracing::error!(repo_type = %name, script_digest = %digest, attempts = MAX_APPLY_ATTEMPTS, "giving up on a recorded Starlark repository type until the next load or restart");
+                            self.attempts_of(digest, false);
+                        } else {
+                            done = false;
+                        }
+                    }
                 }
             }
         }
         done
     }
 
+    /// Counts a failed attempt to apply `digest` (`failed`), or forgets
+    /// it; the attempts so far.
+    fn attempts_of(&self, digest: &str, failed: bool) -> u32 {
+        let mut a = self.attempts.lock().unwrap_or_else(|p| p.into_inner());
+        if failed {
+            let n = a.entry(digest.to_owned()).or_insert(0);
+            *n += 1;
+            *n
+        } else {
+            a.remove(digest);
+            0
+        }
+    }
+
     /// Applies the loads other processes recorded since the last call.
+    /// Fails `request.busy` when one could not be applied yet (it is tried
+    /// again on the next call), so a caller that must run the latest
+    /// script (a render job) can retry.
     pub async fn follow(&self, repos: &Repos<SqlStore>, store: &SqlStore) -> Result<(), Error> {
         // Read first: events are numbered in commit order (one counter
         // row), so every event up to `head` is visible now and the next
@@ -264,7 +314,10 @@ impl Extensions {
         let after = self.seen.load(Ordering::SeqCst);
         let (latest, seq) = Self::latest_loads(store, after).await?;
         if !latest.is_empty() && !self.apply(repos, &latest).await {
-            return Ok(());
+            return Err(Error::new(
+                RegistryCode::RequestBusy,
+                "a recorded repository type load is not applied here yet",
+            ));
         }
         self.seen.fetch_max(seq.max(head), Ordering::SeqCst);
         Ok(())
@@ -344,6 +397,9 @@ impl Extensions {
         if text.len() > MAX_SCRIPT {
             return Err(invalid("script", format!("longer than {MAX_SCRIPT} bytes")));
         }
+        // One load at a time: the event order is the order the types are
+        // replaced in, and each event names the digest it replaced.
+        let _one = self.loading.lock().await;
         // Loading runs a script: off the async runtime, like every call.
         let (pool, native) = (self.pool.clone(), self.native.clone());
         let (owned_name, owned_text) = (name.to_owned(), text.to_owned());
@@ -358,7 +414,7 @@ impl Extensions {
                     &owned_text,
                     ExtLimits::default(),
                 )
-                .map_err(|e| registry_repo::types::TypeError::new("ext.load", e))
+                .map_err(load_type_error)
             })
             .await
             .map_err(|e| match e.fault {
@@ -366,10 +422,14 @@ impl Extensions {
                 None => invalid("script", e.message),
             })?;
         let t = Arc::new(t);
-        let previous = repos
-            .types()
+        // The digest replaced is the last one recorded, wherever it was
+        // loaded (this process may not have followed another's load yet).
+        let (latest, _) = Self::latest_loads(store, 0).await?;
+        let previous = latest
             .get(name)
-            .and_then(|p| p.script_digest().map(str::to_owned));
+            .and_then(|p| p.get("script_digest"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let kept = repos.put_script(text).await?;
         debug_assert_eq!(format!("sha256:{}", kept.hex()), t.digest());
         let queued = if previous.as_deref() == Some(t.digest()) {

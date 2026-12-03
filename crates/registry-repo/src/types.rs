@@ -246,15 +246,38 @@ impl RangeSource for bytes::Bytes {
 }
 
 /// Host-provided read access to an archive (AD-36): ranged reads over a
-/// [`RangeSource`], shareable with a thread that outlives the call.
+/// [`RangeSource`], shareable with a thread that outlives the call. A read
+/// the source fails (a blob store that is down) is remembered: the type
+/// sees an unreadable archive, and the host can tell that it was the
+/// store, not the upload ([`ArchiveReader::source_error`]).
 #[derive(Clone)]
 pub struct ArchiveReader {
     source: std::sync::Arc<dyn RangeSource>,
+    failed: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+fn remember(failed: &std::sync::Mutex<Option<String>>, e: &std::io::Error) {
+    let mut f = failed.lock().unwrap_or_else(|p| p.into_inner());
+    if f.is_none() {
+        *f = Some(e.to_string());
+    }
 }
 
 impl ArchiveReader {
     pub fn new(source: std::sync::Arc<dyn RangeSource>) -> Self {
-        Self { source }
+        Self {
+            source,
+            failed: Default::default(),
+        }
+    }
+
+    /// The first error the source gave a read through this reader (or a
+    /// clone of it), if any.
+    pub fn source_error(&self) -> Option<String> {
+        self.failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// An archive held in memory (tests, small documents).
@@ -267,7 +290,9 @@ impl ArchiveReader {
     }
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.source.read_at(offset, buf)
+        self.source.read_at(offset, buf).inspect_err(|e| {
+            remember(&self.failed, e);
+        })
     }
 
     /// The source, for a reader that outlives this borrow.
@@ -279,6 +304,7 @@ impl ArchiveReader {
     pub fn stream_from(&self, offset: u64) -> ArchiveStream {
         ArchiveStream {
             source: self.source(),
+            failed: std::sync::Arc::clone(&self.failed),
             pos: offset,
             buf: Vec::new(),
             at: 0,
@@ -306,6 +332,7 @@ pub const RANGE_CHUNK: usize = 256 << 10;
 /// [`RANGE_CHUNK`], never more held.
 pub struct ArchiveStream {
     source: std::sync::Arc<dyn RangeSource>,
+    failed: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pos: u64,
     buf: Vec<u8>,
     at: usize,
@@ -315,7 +342,10 @@ impl std::io::Read for ArchiveStream {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.at >= self.buf.len() {
             self.buf.resize(RANGE_CHUNK, 0);
-            let n = self.source.read_at(self.pos, &mut self.buf)?;
+            let n = self
+                .source
+                .read_at(self.pos, &mut self.buf)
+                .inspect_err(|e| remember(&self.failed, e))?;
             self.buf.truncate(n);
             self.pos += n as u64;
             self.at = 0;

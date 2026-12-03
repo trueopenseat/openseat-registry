@@ -182,6 +182,9 @@ async fn cached_index_serving_runs_no_script_and_holds_its_p95_during_uploads() 
                         .await;
                     // A full extension pool says so; the client retries.
                     if r.status == StatusCode::SERVICE_UNAVAILABLE {
+                        // Only a full pool is retried: a wall-clock
+                        // breach (also 503) fails the run.
+                        assert_eq!(r.json()["code"], "request.busy", "{}", r.json());
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         continue;
                     }

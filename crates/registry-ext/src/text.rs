@@ -134,19 +134,42 @@ struct Line {
     raw: usize,
 }
 
-/// The line without a trailing `# comment` (outside quotes).
+/// The line without a trailing `# comment` (outside quotes). A quote
+/// opens a quoted scalar only where a scalar starts (the line's start, or
+/// after `: `, `- `, `[`, `{` or `,`): an apostrophe inside a plain
+/// scalar (`it's`) is text. Inside double quotes a backslash escapes the
+/// next character; inside single quotes `''` is an apostrophe.
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut prev = ' ';
+    // The last character before this one that is not a space.
+    let mut last: Option<char> = None;
     for (i, c) in line.char_indices() {
         match quote {
+            Some(_) if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            // `''` is an apostrophe inside single quotes.
+            Some('\'') if c == '\'' && line[i + 1..].starts_with('\'') => escaped = true,
             Some(q) if c == q => quote = None,
             Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
+            None if (c == '"' || c == '\'')
+                && match last {
+                    None => true,
+                    Some(':' | '-') => prev == ' ',
+                    Some('[' | '{' | ',') => true,
+                    Some(_) => false,
+                } =>
+            {
+                quote = Some(c);
+            }
             None if c == '#' && (prev == ' ' || i == 0) => return line[..i].trim_end(),
             None => {}
         }
         prev = c;
+        if c != ' ' {
+            last = Some(c);
+        }
     }
     line.trim_end()
 }
@@ -184,7 +207,10 @@ impl Parser<'_> {
             self.at += 1;
             if rest.is_empty() {
                 items.push(self.nested(indent, depth)?);
-            } else if rest.contains(": ") || rest.ends_with(':') {
+            } else if rest == "-" || rest.starts_with("- ") {
+                // `- - a`: a sequence in a sequence's item is not read.
+                return None;
+            } else if (rest.contains(": ") || rest.ends_with(':')) && split_key(&rest).is_some() {
                 // `- key: value` opens a mapping at the item's indent.
                 let item_indent = indent + (line.text.len() - rest.len());
                 let mut synthetic = vec![Line {
@@ -293,6 +319,8 @@ impl Parser<'_> {
             body.push(&r[bi..]);
             taken += 1;
         }
+        // Trailing blank lines are kept only with `+` (keep).
+        let trailing = body.iter().rev().take_while(|l| l.is_empty()).count();
         // Skip the parsed lines the block scalar covered.
         let mut skipped = 0;
         while skipped < taken {
@@ -324,6 +352,11 @@ impl Parser<'_> {
         };
         if chomp != "-" && !text.is_empty() {
             text.push('\n');
+        }
+        if chomp == "+" {
+            for _ in 0..trailing {
+                text.push('\n');
+            }
         }
         Some(Value::String(text))
     }
@@ -436,6 +469,15 @@ fn split_flow(inner: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
+/// The character of the next `digits` hex digits (`\x`, `\u`, `\U`).
+fn hex_char(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let hex: String = chars.take(digits).collect();
+    if hex.len() != digits {
+        return None;
+    }
+    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)
+}
+
 fn unescape_double(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -449,6 +491,13 @@ fn unescape_double(s: &str) -> Option<String> {
                 '"' => out.push('"'),
                 '/' => out.push('/'),
                 '0' => out.push('\0'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'e' => out.push('\u{1b}'),
+                ' ' => out.push(' '),
+                'x' => out.push(hex_char(&mut chars, 2)?),
+                'u' => out.push(hex_char(&mut chars, 4)?),
+                'U' => out.push(hex_char(&mut chars, 8)?),
                 _ => return None,
             },
             c => out.push(c),
@@ -475,6 +524,53 @@ mod tests {
         assert_eq!(dcf("  orphan\n"), None);
         assert_eq!(dcf("A: 1\nA: 2\n"), None);
         assert_eq!(dcf("no colon here\n"), None);
+    }
+
+    fn meta(header: &str) -> Option<serde_json::Value> {
+        yaml_frontmatter(&format!("---\n{header}---\n")).map(|v| v["meta"].clone())
+    }
+
+    #[test]
+    fn quotes_and_comments_as_yaml_reads_them() {
+        // An apostrophe inside a plain scalar opens no quote.
+        assert_eq!(
+            meta("description: don't do this # note\n").unwrap(),
+            json!({"description": "don't do this"})
+        );
+        // An escaped double quote does not close the scalar.
+        assert_eq!(
+            meta("a: \"x \\\" # y\" # z\n").unwrap(),
+            json!({"a": "x \" # y"})
+        );
+        // `''` inside single quotes is an apostrophe.
+        assert_eq!(
+            meta("a: 'it''s # here' # gone\n").unwrap(),
+            json!({"a": "it's # here"})
+        );
+        // A quoted item with a colon is a scalar, not a mapping.
+        assert_eq!(
+            meta("l:\n- \"a: b\"\n- c\n").unwrap(),
+            json!({"l": ["a: b", "c"]})
+        );
+        // A sequence nested in an item is not read as text.
+        assert_eq!(meta("l:\n- - a\n"), None);
+    }
+
+    #[test]
+    fn keep_chomping_and_escapes() {
+        assert_eq!(
+            meta("a: |+\n  x\n\n\nb: 1\n").unwrap(),
+            json!({"a": "x\n\n\n", "b": "1"})
+        );
+        assert_eq!(
+            meta("a: |\n  x\n\n\nb: 1\n").unwrap(),
+            json!({"a": "x\n", "b": "1"})
+        );
+        assert_eq!(
+            meta("a: \"caf\\u00e9 \\x41\\r\"\n").unwrap(),
+            json!({"a": "café A\r"})
+        );
+        assert_eq!(meta("a: \"\\u00\"\n"), None);
     }
 
     #[test]

@@ -211,9 +211,27 @@ pub enum HostFault {
 pub struct Meter<'a>(&'a State);
 
 impl Meter<'_> {
+    /// Past the wall clock, or abandoned by its caller: a host function
+    /// doing long work (reading an archive by ranges) stops at its next
+    /// charge instead of running on, holding the pool's place.
+    fn in_time(&self) -> Result<(), HostFault> {
+        let s = self.0;
+        if s.abandoned.load(Ordering::Relaxed) || Instant::now() >= s.deadline {
+            let message = format!(
+                "the evaluation ran longer than {} ms",
+                s.limits.wall.as_millis()
+            );
+            s.hit(LimitKind::WallClock, &message);
+            return Err(HostFault::Limit(message));
+        }
+        Ok(())
+    }
+
     /// Counts `bytes` against the heap limit; an error ends the evaluation
-    /// with [`LimitKind::Heap`].
+    /// with [`LimitKind::Heap`] (or [`LimitKind::WallClock`] once the
+    /// evaluation is out of time).
     pub fn charge(&self, bytes: u64) -> Result<(), HostFault> {
+        self.in_time()?;
         let total = self.0.charged.get().saturating_add(bytes);
         self.0.charged.set(total);
         if total > self.0.limits.heap {
@@ -228,8 +246,10 @@ impl Meter<'_> {
     }
 
     /// Counts `bytes` the host read on the script's behalf against the
-    /// read limit; an error ends the evaluation with [`LimitKind::Read`].
+    /// read limit; an error ends the evaluation with [`LimitKind::Read`]
+    /// (or [`LimitKind::WallClock`] once the evaluation is out of time).
     pub fn charge_read(&self, bytes: u64) -> Result<(), HostFault> {
+        self.in_time()?;
         let total = self.0.read.get().saturating_add(bytes);
         self.0.read.set(total);
         if total > self.0.limits.read {

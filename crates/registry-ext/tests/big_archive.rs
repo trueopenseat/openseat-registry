@@ -121,4 +121,38 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
         grew < BOUND,
         "validating a {size}-byte archive raised peak memory by {grew} bytes"
     );
+
+    // A script that walks into the 1 GiB member, as far as one walk may
+    // unpack (`MAX_UNPACKED`): listing past it and hashing it stream
+    // through it, never holding it. The read limit is raised to its cap
+    // so both walks run to their bound.
+    let walker = SCRIPT
+        .replace(
+            "def validate(u):\n    m = _manifest()",
+            "def validate(u):\n    r = archive.entries()\n    if r[\"end\"] != \"error\" or len(r[\"entries\"]) != 2:\n        fail(\"big.walk\", r[\"end\"])\n    if archive.sha256(\"data.bin\") != None:\n        fail(\"big.hash\", \"past the bound\")\n    m = _manifest()",
+        );
+    assert_ne!(walker, SCRIPT);
+    let mut limits = ExtLimits::default();
+    limits.validate.read = ExtLimits::caps().validate.read;
+    limits.validate.wall = ExtLimits::caps().validate.wall;
+    let t = StarlarkType::load("walk.star", &walker, limits).unwrap();
+    let before = peak_rss();
+    let out = t.call(
+        "validate",
+        vec![serde_json::json!({
+            "package": "big", "version": "1.0", "filename": "big-1.0.tar.gz", "size": size,
+        })],
+        Some(&archive),
+    );
+    let grew = peak_rss().saturating_sub(before);
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(
+        out.usage.read >= 2 * registry_ext::MAX_UNPACKED,
+        "both walks went through the large member: {:?}",
+        out.usage
+    );
+    assert!(
+        grew < BOUND,
+        "walking the 1 GiB member raised peak memory by {grew} bytes"
+    );
 }

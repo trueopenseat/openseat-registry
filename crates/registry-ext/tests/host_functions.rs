@@ -359,3 +359,40 @@ fn malformed_archives_end_in_none_or_a_limit_never_a_panic() {
     }
     assert!(ended > 300);
 }
+
+/// The bytes one call read, for a `validate` whose body is `body`.
+fn read_by(body: &str, bytes: Vec<u8>) -> u64 {
+    let text = SCRIPT.replace(
+        "def validate(u):\n",
+        &format!("def validate(u):\n    {body}\n"),
+    );
+    let t = StarlarkType::load("p.star", &text, ExtLimits::default()).unwrap();
+    let out = t.call(
+        "validate",
+        vec![json!({"package": "demo", "version": "1", "filename": "demo-1.zip", "size": 1})],
+        Some(&ArchiveReader::from_bytes(bytes)),
+    );
+    assert!(out.result.is_ok(), "{body}: {:?}", out.result);
+    out.usage.read
+}
+
+#[test]
+fn each_read_is_charged_on_its_own() {
+    // A member far larger than the archive (it compresses well), so no
+    // other read the host makes (a zip's tail, its central directory) can
+    // stand in for it.
+    let big = vec![b'x'; 1 << 20];
+    let files: &[(&str, &[u8])] = &[("pkg/a", b"small"), ("pkg/big", &big)];
+    for (format, bytes) in [("tar.gz", kit::tar_gz(files)), ("zip", kit::zip(files))] {
+        assert!(bytes.len() < 64 << 10, "{format}");
+        let read = read_by("archive.read('pkg/big', max = 1048576)", bytes.clone());
+        assert!(read >= 1 << 20, "{format}: archive.read charged {read}");
+        let sha = read_by("archive.sha256('pkg/big')", bytes.clone());
+        assert!(sha >= 1 << 20, "{format}: archive.sha256 charged {sha}");
+        let tree = read_by("archive.git_tree_hash('pkg')", bytes.clone());
+        assert!(tree >= 1 << 20, "{format}: git_tree_hash charged {tree}");
+        // Naming the format reads no member.
+        let none = read_by("archive.format()", bytes);
+        assert!(none < 1024, "{format}: archive.format charged {none}");
+    }
+}

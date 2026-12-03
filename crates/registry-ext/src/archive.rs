@@ -13,7 +13,7 @@
 //! Every byte the host inflates or copies for the script is charged to the
 //! call's `read` limit.
 
-use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use openseat_starlark_host::HostFault;
 use registry_repo::types::ArchiveReader;
 use serde_json::{Value, json};
@@ -56,8 +56,14 @@ pub struct Entry {
     pub kind: &'static str,
     /// Unix permission bits, when the archive records them.
     pub mode: u32,
-    /// A symbolic link's target.
+    /// A link's target: a symbolic link's, or a hard link's (a path in
+    /// the archive).
     pub link: Option<String>,
+    /// A hard link (`kind` is `link`).
+    pub hard: bool,
+    /// The name (or link target) is not UTF-8: `path` is a lossy copy,
+    /// so two members can read the same.
+    pub lossy: bool,
 }
 
 impl Entry {
@@ -98,6 +104,8 @@ struct ZipMember {
     compressed: u64,
     crc: u32,
     local_offset: u64,
+    /// The name's bytes, which the local header must repeat.
+    name: Vec<u8>,
 }
 
 /// One call's view of the upload.
@@ -247,7 +255,9 @@ impl Archive {
         let fault = Rc::new(RefCell::new(None));
         let over = Rc::new(Cell::new(false));
         let gz = Capped {
-            inner: GzDecoder::new(self.reader.stream()),
+            // Every gzip member, as `tar` and `gunzip` read them: a
+            // second member must not hide entries from the type.
+            inner: MultiGzDecoder::new(self.reader.stream()),
             left: inflate.min(MAX_UNPACKED),
             over: Rc::clone(&over),
         };
@@ -268,22 +278,20 @@ impl Archive {
                 let Ok(mut entry) = entry else {
                     return End::Error;
                 };
-                let Ok(path) = entry.path() else {
-                    return End::Error;
-                };
-                let path = path.to_string_lossy().into_owned();
+                let (path, mut lossy) = text_of(&entry.path_bytes());
                 let header = entry.header();
                 let Ok(size) = header.size() else {
                     return End::Error;
                 };
                 let kind = tar_kind(header.entry_type());
                 let mode = header.mode().unwrap_or(0o644);
-                let link = if header.entry_type().is_symlink() {
-                    entry
-                        .link_name()
-                        .ok()
-                        .flatten()
-                        .map(|l| l.to_string_lossy().into_owned())
+                let hard = header.entry_type().is_hard_link();
+                let link = if header.entry_type().is_symlink() || hard {
+                    entry.link_name_bytes().map(|l| {
+                        let (l, bad) = text_of(&l);
+                        lossy |= bad;
+                        l
+                    })
                 } else {
                     None
                 };
@@ -293,6 +301,8 @@ impl Archive {
                     kind,
                     mode,
                     link,
+                    hard,
+                    lossy,
                 };
                 if let Step::Stop = visit(&e, &mut entry) {
                     return End::Stopped;
@@ -393,13 +403,16 @@ impl Archive {
             if name_at + n + x + c > cd.len() {
                 return Ok(None);
             }
-            let path = String::from_utf8_lossy(&cd[name_at..name_at + n]).into_owned();
+            let name = cd[name_at..name_at + n].to_vec();
+            let (path, lossy) = text_of(&name);
             let unix = if made_by_unix { external >> 16 } else { 0 };
             let kind = match unix & 0o170_000 {
                 0o040_000 => "dir",
                 0o120_000 => "link",
                 0o100_000 => "file",
-                0 if path.ends_with('/') => "dir",
+                // The MS-DOS directory attribute, for archives made
+                // elsewhere.
+                0 if path.ends_with('/') || external & 0x10 != 0 => "dir",
                 0 => "file",
                 _ => "other",
             };
@@ -409,77 +422,70 @@ impl Archive {
                     size,
                     kind,
                     mode: if unix == 0 { 0o644 } else { unix & 0o7777 },
+                    // A zip link's target is its data (read when needed).
                     link: None,
+                    hard: false,
+                    lossy,
                 },
                 method,
                 encrypted: flags & 1 != 0,
                 compressed,
                 crc,
                 local_offset,
+                name,
             });
             at = name_at + n + x + c;
+        }
+        // Members never share or overlap their bytes, and all sit before
+        // the central directory: a reader that walks the local headers
+        // then sees the same members as this one.
+        let mut spans: Vec<(u64, u64)> = out
+            .iter()
+            .map(|m| {
+                let end = m.local_offset + 30 + m.name.len() as u64 + m.compressed;
+                (m.local_offset, end)
+            })
+            .collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[1].0 < w[0].1)
+            || spans.last().is_some_and(|&(_, end)| end > cd_offset)
+        {
+            return Ok(None);
         }
         Ok(Some(out))
     }
 
-    /// A zip member's bytes, inflated, at most `max` of them; `None` when
-    /// the member cannot be read (encrypted, an unknown method, a bad
-    /// header, a CRC or size that does not match).
-    fn zip_member_bytes(
-        &self,
-        m: &ZipMember,
-        max: u64,
-        charge: &mut dyn Charge,
-    ) -> Result<Option<Vec<u8>>, HostFault> {
+    /// A zip member's data as a reader of its inflated bytes; `None` when
+    /// it cannot be read (encrypted, an unknown method, a local header
+    /// that does not repeat the central directory's name and method, or
+    /// data past the archive's end). The CRC and size are checked as the
+    /// bytes go by ([`LazyZip`]).
+    fn open_member(&self, m: &ZipMember) -> Option<Box<dyn Read>> {
         if m.encrypted || !(m.method == 0 || m.method == 8) {
-            return Ok(None);
+            return None;
         }
-        let Some(h) = read_exact_at(&self.reader, m.local_offset, 30) else {
-            return Ok(None);
-        };
-        if le32(&h, 0) != 0x0403_4b50 {
-            return Ok(None);
+        let h = read_exact_at(&self.reader, m.local_offset, 30)?;
+        if le32(&h, 0) != 0x0403_4b50 || le16(&h, 8) != m.method {
+            return None;
         }
-        let data_at = m.local_offset + 30 + u64::from(le16(&h, 26)) + u64::from(le16(&h, 28));
+        let (n, x) = (u64::from(le16(&h, 26)), u64::from(le16(&h, 28)));
+        if n != m.name.len() as u64 {
+            return None;
+        }
+        let name = read_exact_at(&self.reader, m.local_offset + 30, m.name.len())?;
+        if name != m.name {
+            return None;
+        }
+        let data_at = m.local_offset + 30 + n + x;
         if data_at.saturating_add(m.compressed) > self.reader.size() {
-            return Ok(None);
+            return None;
         }
         let raw = self.reader.stream_from(data_at).take(m.compressed);
-        let mut inner: Box<dyn Read> = if m.method == 8 {
+        Some(if m.method == 8 {
             Box::new(DeflateDecoder::new(raw))
         } else {
             Box::new(raw)
-        };
-        // A member is read whole to check its CRC unless only its start
-        // is wanted; never more than it declares (a bomb that lies about
-        // its size stops at the declared size plus one byte).
-        let want = m.entry.size.min(max);
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 64 << 10];
-        let mut crc = flate2::Crc::new();
-        let mut total = 0u64;
-        loop {
-            let n = match inner.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => return Ok(None),
-            };
-            charge.read(n as u64)?;
-            total += n as u64;
-            if total > m.entry.size {
-                return Ok(None);
-            }
-            crc.update(&buf[..n]);
-            let room = want.saturating_sub(out.len() as u64) as usize;
-            out.extend_from_slice(&buf[..n.min(room)]);
-            if want < m.entry.size && out.len() as u64 >= want {
-                return Ok(Some(out));
-            }
-        }
-        if total != m.entry.size || crc.sum() != m.crc {
-            return Ok(None);
-        }
-        Ok(Some(out))
+        })
     }
 
     fn walk_zip(
@@ -492,7 +498,6 @@ impl Archive {
             return Ok(End::Error);
         };
         let budget = inflate.min(MAX_UNPACKED);
-        let declared: u64 = members.iter().map(|m| m.entry.size).sum();
         let mut unpacked = 0u64;
         for m in members.iter() {
             // A visitor that reads a member gets its bytes; one that only
@@ -501,8 +506,7 @@ impl Archive {
                 archive: self,
                 member: m,
                 charge: &mut *charge,
-                data: None,
-                at: 0,
+                open: None,
                 fault: None,
                 unpacked: &mut unpacked,
                 budget,
@@ -515,7 +519,8 @@ impl Archive {
                 return Ok(End::Stopped);
             }
         }
-        Ok(if declared > budget || unpacked > budget {
+        // Only bytes unpacked count: listing members unpacks none.
+        Ok(if unpacked > budget {
             End::Error
         } else {
             End::Complete
@@ -565,6 +570,9 @@ impl Archive {
         inflate: u64,
         charge: &mut dyn Charge,
     ) -> Result<(Vec<Entry>, &'static str), HostFault> {
+        if limit == Some(0) {
+            return Ok((Vec::new(), "limit"));
+        }
         let mut out = Vec::new();
         let mut why = "complete";
         let end = self.walk(inflate, charge, &mut |e, _| {
@@ -611,11 +619,15 @@ impl Archive {
                 None
             } else {
                 let mut bytes = Vec::new();
+                let truncated = e.size > max;
                 match r.take(max).read_to_end(&mut bytes) {
-                    Ok(_) => {
-                        let truncated = e.size > max;
-                        Some((bytes, truncated, e.clone()))
-                    }
+                    // A member read whole is read to its end, so a zip
+                    // member's CRC and size are checked even when it is
+                    // exactly `max` bytes.
+                    Ok(_) if !truncated && r.read(&mut [0u8; 1]).ok() != Some(0) => None,
+                    // A walk cut at its bound ends a member early.
+                    Ok(_) if bytes.len() as u64 != e.size.min(max) => None,
+                    Ok(_) => Some((bytes, truncated, e.clone())),
                     Err(_) => None,
                 }
             });
@@ -642,7 +654,17 @@ impl Archive {
         if truncated && max.is_none() {
             return Ok(None);
         }
-        Ok(String::from_utf8(bytes).ok())
+        Ok(match String::from_utf8(bytes) {
+            Ok(t) => Some(t),
+            // Cut inside a character: the text up to it.
+            Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+                let valid = e.utf8_error().valid_up_to();
+                let mut bytes = e.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).ok()
+            }
+            Err(_) => None,
+        })
     }
 
     /// `archive.sha256`: lowercase hex sha256 of a regular file's bytes.
@@ -662,7 +684,7 @@ impl Archive {
                 return Step::Next;
             }
             found = Some(if e.kind == "file" {
-                hash_reader(r)
+                hash_reader(r, e.size)
             } else {
                 None
             });
@@ -699,7 +721,10 @@ impl Archive {
             if e.kind == "dir" {
                 return Step::Next;
             }
-            if rel.is_empty()
+            // A name that is not UTF-8 has no exact text here: its id
+            // would be another tree's.
+            if e.lossy
+                || rel.is_empty()
                 || rel
                     .split('/')
                     .any(|s| s.is_empty() || s == "." || s == "..")
@@ -716,10 +741,35 @@ impl Archive {
                     };
                     git_blob(r, e.size).map(|id| (mode, id))
                 }
-                "link" => e
+                // A hard link checks out as a copy of the file it names,
+                // which comes before it in the archive.
+                "link" if e.hard => e
                     .link
                     .as_deref()
-                    .map(|t| (0o120_000, git_blob_bytes(t.as_bytes()))),
+                    .map(|t| t.strip_prefix("./").unwrap_or(t))
+                    .and_then(|t| {
+                        if prefix.is_empty() {
+                            Some(t)
+                        } else {
+                            t.strip_prefix(prefix).and_then(|t| t.strip_prefix('/'))
+                        }
+                    })
+                    .and_then(|t| files.get(t).copied())
+                    .filter(|(mode, _)| *mode != 0o120_000),
+                "link" => {
+                    // A zip link's target is its data.
+                    let target = match &e.link {
+                        Some(t) => Some(t.as_bytes().to_vec()),
+                        None => {
+                            let mut t = Vec::new();
+                            match r.take(MAX_LINK + 1).read_to_end(&mut t) {
+                                Ok(_) if t.len() as u64 <= MAX_LINK && !t.is_empty() => Some(t),
+                                _ => None,
+                            }
+                        }
+                    };
+                    target.map(|t| (0o120_000, git_blob_bytes(&t)))
+                }
                 _ => None,
             };
             match entry {
@@ -733,58 +783,100 @@ impl Archive {
         if bad || end != End::Complete || files.is_empty() {
             return Ok(None);
         }
-        Ok(tree_of(&files, "").map(hex::encode))
+        Ok(tree_of(&files).map(hex::encode))
     }
 }
 
-/// A zip member as a reader: its bytes are read only when asked for.
+/// A zip member as a reader: its bytes are inflated only when asked for,
+/// a chunk at a time, and checked against the central directory's size
+/// and CRC as they go (an error at the end when they differ).
 struct LazyZip<'a> {
     archive: &'a Archive,
     member: &'a ZipMember,
     charge: &'a mut dyn Charge,
-    data: Option<Option<Vec<u8>>>,
-    at: usize,
+    /// `None` until the first read; then the open member, or `None` when
+    /// it cannot be read.
+    open: Option<Option<ZipStream>>,
     fault: Option<HostFault>,
     unpacked: &'a mut u64,
     budget: u64,
 }
 
+struct ZipStream {
+    inner: Box<dyn Read>,
+    crc: flate2::Crc,
+    total: u64,
+}
+
 impl Read for LazyZip<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.data.is_none() {
+        let unreadable = || std::io::Error::other("the member cannot be read");
+        if self.open.is_none() {
             *self.unpacked += self.member.entry.size;
-            if *self.unpacked > self.budget {
-                self.data = Some(None);
+            self.open = Some(if *self.unpacked > self.budget {
+                None
             } else {
-                match self
-                    .archive
-                    .zip_member_bytes(self.member, u64::MAX, self.charge)
-                {
-                    Ok(d) => self.data = Some(d),
-                    Err(f) => {
-                        self.fault = Some(f);
-                        self.data = Some(None);
-                    }
-                }
-            }
+                self.archive
+                    .open_member(self.member)
+                    .map(|inner| ZipStream {
+                        inner,
+                        crc: flate2::Crc::new(),
+                        total: 0,
+                    })
+            });
         }
-        let Some(Some(data)) = &self.data else {
-            return Err(std::io::Error::other("the member cannot be read"));
+        let Some(Some(s)) = &mut self.open else {
+            return Err(unreadable());
         };
-        let n = buf.len().min(data.len() - self.at);
-        buf[..n].copy_from_slice(&data[self.at..self.at + n]);
-        self.at += n;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = s.inner.read(buf).map_err(|_| unreadable())?;
+        if n == 0 {
+            // A bomb that lies about its size, or bytes that are not the
+            // ones recorded, end in an error rather than a short member.
+            if s.total != self.member.entry.size || s.crc.sum() != self.member.crc {
+                return Err(unreadable());
+            }
+            return Ok(0);
+        }
+        if let Err(f) = self.charge.read(n as u64) {
+            self.fault = Some(f);
+            return Err(std::io::Error::other("read limit"));
+        }
+        s.total += n as u64;
+        if s.total > self.member.entry.size {
+            return Err(unreadable());
+        }
+        s.crc.update(&buf[..n]);
         Ok(n)
     }
 }
 
-fn hash_reader(r: &mut dyn Read) -> Option<String> {
+/// Most bytes of a zip link's target.
+const MAX_LINK: u64 = 4096;
+
+/// A name's text, and whether it had to be made UTF-8 (lossy).
+fn text_of(bytes: &[u8]) -> (String, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => (t.to_owned(), false),
+        Err(_) => (String::from_utf8_lossy(bytes).into_owned(), true),
+    }
+}
+
+/// The sha256 of `size` bytes streamed from `r`; `None` when it gives
+/// other than `size` (a walk cut at its bound ends a member early).
+fn hash_reader(r: &mut dyn Read, size: u64) -> Option<String> {
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0u8; 64 << 10];
+    let mut total = 0u64;
     loop {
         match r.read(&mut buf) {
-            Ok(0) => return Some(hex::encode(h.finalize())),
-            Ok(n) => h.update(&buf[..n]),
+            Ok(0) => return (total == size).then(|| hex::encode(h.finalize())),
+            Ok(n) => {
+                total += n as u64;
+                h.update(&buf[..n]);
+            }
             Err(_) => return None,
         }
     }
@@ -818,48 +910,10 @@ fn git_blob(r: &mut dyn Read, size: u64) -> Option<[u8; 20]> {
     (total == size).then(|| h.finalize().into())
 }
 
-/// The tree id of the directory `dir` (`""`: the top) of `files`.
-fn tree_of(files: &BTreeMap<String, (u32, [u8; 20])>, dir: &str) -> Option<[u8; 20]> {
+/// A git tree object's id over `entries` (name as git sorts it → mode,
+/// name, id).
+fn tree_id(entries: &BTreeMap<Vec<u8>, (u32, String, [u8; 20])>) -> [u8; 20] {
     use sha1::Digest as _;
-    // name → (mode, id); a directory's name sorts as `name/` in git.
-    let mut entries: BTreeMap<Vec<u8>, (u32, String, [u8; 20])> = BTreeMap::new();
-    let mut subdirs: Vec<String> = Vec::new();
-    for (path, (mode, id)) in files.range(dir.to_owned()..) {
-        let rest = if dir.is_empty() {
-            path.as_str()
-        } else {
-            match path.strip_prefix(dir).and_then(|p| p.strip_prefix('/')) {
-                Some(r) => r,
-                None if path.as_str() > dir => break,
-                None => continue,
-            }
-        };
-        match rest.split_once('/') {
-            None => {
-                entries.insert(rest.as_bytes().to_vec(), (*mode, rest.to_owned(), *id));
-            }
-            Some((sub, _)) => {
-                if !subdirs.iter().any(|s| s == sub) {
-                    subdirs.push(sub.to_owned());
-                }
-            }
-        }
-    }
-    for sub in subdirs {
-        let full = if dir.is_empty() {
-            sub.clone()
-        } else {
-            format!("{dir}/{sub}")
-        };
-        let id = tree_of(files, &full)?;
-        let mut key = sub.as_bytes().to_vec();
-        key.push(b'/');
-        // A file and a directory of one name cannot both be checked out.
-        if entries.contains_key(sub.as_bytes()) {
-            return None;
-        }
-        entries.insert(key, (0o040_000, sub, id));
-    }
     let mut body = Vec::new();
     for (mode, name, id) in entries.values() {
         body.extend_from_slice(format!("{mode:o} {name}\0").as_bytes());
@@ -868,7 +922,58 @@ fn tree_of(files: &BTreeMap<String, (u32, [u8; 20])>, dir: &str) -> Option<[u8; 
     let mut h = sha1::Sha1::new();
     h.update(format!("tree {}\0", body.len()).as_bytes());
     h.update(&body);
-    Some(h.finalize().into())
+    h.finalize().into()
+}
+
+/// The id of the top tree of `files` (path → mode, blob id), built in one
+/// pass without recursion: in path order, every path under `dir/` is
+/// contiguous, so a directory is complete as soon as a path outside it
+/// comes. `None` when a file and a directory share a name.
+fn tree_of(files: &BTreeMap<String, (u32, [u8; 20])>) -> Option<[u8; 20]> {
+    type Entries = BTreeMap<Vec<u8>, (u32, String, [u8; 20])>;
+    // The open directories, outermost first: (name, entries so far).
+    let mut open: Vec<(String, Entries)> = vec![(String::new(), Entries::new())];
+    fn close(open: &mut Vec<(String, Entries)>) -> Option<()> {
+        let (name, entries) = open.pop()?;
+        let id = tree_id(&entries);
+        let parent = &mut open.last_mut()?.1;
+        // A file and a directory of one name cannot both be checked out.
+        if parent.contains_key(name.as_bytes()) {
+            return None;
+        }
+        // A directory sorts as `name/` in git.
+        let mut key = name.clone().into_bytes();
+        key.push(b'/');
+        parent.insert(key, (0o040_000, name, id));
+        Some(())
+    }
+    for (path, (mode, id)) in files {
+        let (dirs, file) = match path.rsplit_once('/') {
+            Some((d, f)) => (d.split('/').collect::<Vec<_>>(), f),
+            None => (Vec::new(), path.as_str()),
+        };
+        let mut common = 0;
+        while common < dirs.len() && common + 1 < open.len() && open[common + 1].0 == dirs[common] {
+            common += 1;
+        }
+        while open.len() > common + 1 {
+            close(&mut open)?;
+        }
+        for d in &dirs[common..] {
+            open.push(((*d).to_owned(), Entries::new()));
+        }
+        let entries = &mut open.last_mut()?.1;
+        let mut as_dir = file.as_bytes().to_vec();
+        as_dir.push(b'/');
+        if entries.contains_key(&as_dir) {
+            return None;
+        }
+        entries.insert(file.as_bytes().to_vec(), (*mode, file.to_owned(), *id));
+    }
+    while open.len() > 1 {
+        close(&mut open)?;
+    }
+    Some(tree_id(&open.pop()?.1))
 }
 
 #[cfg(test)]
@@ -911,6 +1016,263 @@ mod tests {
         let bytes = tar_gz(&[("a", 512), ("b", 512)]);
         let (seen, why) = open(bytes).entries(Some(1), None, 1024, &mut Free).unwrap();
         assert_eq!((seen.len(), why), (1, "limit"));
+    }
+
+    /// Charges counted, never refused.
+    #[derive(Default)]
+    struct Count(u64);
+
+    impl Charge for Count {
+        fn read(&mut self, bytes: u64) -> Result<(), HostFault> {
+            self.0 += bytes;
+            Ok(())
+        }
+    }
+
+    fn tree(bytes: Vec<u8>, prefix: &str) -> Option<String> {
+        open(bytes).git_tree_hash(prefix, &mut Free).unwrap()
+    }
+
+    /// A tar.gz built member by member (`entry` sets each header).
+    /// One member: name bytes, data, kind, link target.
+    type RawMember<'a> = (&'a [u8], &'a [u8], tar::EntryType, Option<&'a str>);
+
+    fn raw_tar(members: &[RawMember<'_>], end: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data, kind, link) in members {
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..name.len()].copy_from_slice(name);
+            h.set_entry_type(*kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(0);
+            if let Some(l) = link {
+                h.set_link_name(l).unwrap();
+            }
+            h.set_cksum();
+            out.extend_from_slice(h.as_bytes());
+            out.extend_from_slice(data);
+            out.resize(out.len().next_multiple_of(512), 0);
+        }
+        if end {
+            out.extend_from_slice(&[0u8; 1024]);
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &out).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// Rewrites the central-directory entry of `name` in a zip.
+    fn patch_cd(bytes: &mut [u8], name: &str, f: impl Fn(&mut [u8])) {
+        let mut at = 0;
+        while at + 46 <= bytes.len() {
+            if le32(bytes, at) == 0x0201_4b50 {
+                let n = usize::from(le16(bytes, at + 28));
+                if &bytes[at + 46..at + 46 + n] == name.as_bytes() {
+                    f(&mut bytes[at..at + 46]);
+                    return;
+                }
+            }
+            at += 1;
+        }
+        panic!("no entry {name}");
+    }
+
+    #[test]
+    fn a_sibling_that_sorts_before_a_directory_does_not_hide_it() {
+        // `docs.md` and `docs-x/` sort between `docs` and `docs/a`; the
+        // id is the one `git write-tree` gives.
+        let files: &[(&str, &[u8])] = &[("docs/a", b"A"), ("docs.md", b"M"), ("docs-x/y", b"Y")];
+        for bytes in [crate::kit::tar_gz(files), crate::kit::zip(files)] {
+            assert_eq!(
+                tree(bytes, "").as_deref(),
+                Some("ea70ef04820cfeda4d7df1716bfaf8434feae2bc")
+            );
+        }
+    }
+
+    #[test]
+    fn a_deep_path_does_not_exhaust_the_stack() {
+        let path = format!("{}f", "a/".repeat(20_000));
+        let bytes = crate::kit::zip(&[(path.as_str(), b"x")]);
+        // A small stack: one frame per directory would overflow it.
+        let id = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || tree(bytes, ""))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(id.is_some());
+    }
+
+    #[test]
+    fn links_hash_as_git_checks_them_out() {
+        // `l` → `a` as `git write-tree` hashes it.
+        let want = Some("c875e9f08d9a9120556f3071ef8cb710c9103465");
+        let tar = raw_tar(
+            &[
+                (b"a", b"hello\n", tar::EntryType::Regular, None),
+                (b"l", b"", tar::EntryType::Symlink, Some("a")),
+            ],
+            true,
+        );
+        assert_eq!(tree(tar, "").as_deref(), want);
+        // A zip link's target is its data.
+        let mut zip = crate::kit::zip(&[("a", b"hello\n"), ("l", b"a")]);
+        patch_cd(&mut zip, "l", |e| {
+            e[38..42].copy_from_slice(&((0o120_777u32) << 16).to_le_bytes())
+        });
+        assert_eq!(tree(zip, "").as_deref(), want);
+        // A hard link is a copy of the file it names.
+        let hard = raw_tar(
+            &[
+                (b"p/a", b"hello\n", tar::EntryType::Regular, None),
+                (b"p/b", b"", tar::EntryType::Link, Some("p/a")),
+            ],
+            true,
+        );
+        let copies = crate::kit::tar_gz(&[("p/a", b"hello\n"), ("p/b", b"hello\n")]);
+        assert!(tree(copies.clone(), "p").is_some());
+        assert_eq!(tree(hard, "p"), tree(copies, "p"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_has_no_tree_id() {
+        let bytes = raw_tar(&[(b"p/\xff", b"x", tar::EntryType::Regular, None)], true);
+        assert_eq!(tree(bytes, ""), None);
+    }
+
+    #[test]
+    fn every_gzip_member_is_read() {
+        // Two gzip members, as `cat a.tar.gz b.tar.gz` makes: `tar` reads
+        // both, so the type must see both.
+        let mut bytes = raw_tar(&[(b"a", b"1", tar::EntryType::Regular, None)], false);
+        bytes.extend(raw_tar(
+            &[(b"b", b"2", tar::EntryType::Regular, None)],
+            true,
+        ));
+        let list = open(bytes).list(&mut Free).unwrap().unwrap();
+        let names: Vec<&str> = list.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn zip_local_headers_must_repeat_the_central_directory() {
+        let good = crate::kit::zip(&[("a.txt", b"one"), ("b.txt", b"two")]);
+        // A local header that names another file.
+        let mut renamed = good.clone();
+        renamed[30] = b'z';
+        let mut a = open(renamed);
+        assert_eq!(
+            a.read_text("a.txt", None, MAX_UNPACKED, &mut Free).unwrap(),
+            None
+        );
+        assert_eq!(
+            a.read_text("b.txt", None, MAX_UNPACKED, &mut Free).unwrap(),
+            Some("two".to_owned())
+        );
+        // Two central entries over one member's bytes.
+        let mut shared = good;
+        patch_cd(&mut shared, "b.txt", |e| {
+            e[42..46].copy_from_slice(&0u32.to_le_bytes())
+        });
+        assert_eq!(open(shared).list(&mut Free).unwrap(), None);
+    }
+
+    #[test]
+    fn a_zip_member_is_inflated_only_as_far_as_it_is_read() {
+        let big = vec![b'x'; 8 << 20];
+        let bytes = crate::kit::zip(&[("big", big.as_slice())]);
+        let mut charged = Count::default();
+        let start = open(bytes.clone())
+            .read_text("big", Some(16), MAX_UNPACKED, &mut charged)
+            .unwrap();
+        assert_eq!(start.as_deref(), Some("x".repeat(16).as_str()));
+        assert!(charged.0 < 1 << 20, "charged {}", charged.0);
+        // Read whole, the CRC is checked: a changed byte is refused.
+        assert!(
+            open(bytes.clone())
+                .sha256("big", &mut Free)
+                .unwrap()
+                .is_some()
+        );
+        let mut bad = bytes;
+        patch_cd(&mut bad, "big", |e| e[16] ^= 1);
+        assert_eq!(open(bad).sha256("big", &mut Free).unwrap(), None);
+    }
+
+    #[test]
+    fn a_member_of_exactly_max_bytes_is_still_checked() {
+        let mut bytes = crate::kit::zip(&[("a", b"abcd")]);
+        patch_cd(&mut bytes, "a", |e| e[16] ^= 1);
+        assert_eq!(
+            open(bytes)
+                .read_text("a", Some(4), MAX_UNPACKED, &mut Free)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cut_inside_a_character_keeps_the_text_before_it() {
+        for bytes in [
+            crate::kit::tar_gz(&[("t", "hé!".as_bytes())]),
+            crate::kit::zip(&[("t", "hé!".as_bytes())]),
+        ] {
+            let mut a = open(bytes);
+            assert_eq!(
+                a.read_text("t", Some(2), MAX_UNPACKED, &mut Free).unwrap(),
+                Some("h".to_owned())
+            );
+            assert_eq!(
+                a.read_text("t", Some(3), MAX_UNPACKED, &mut Free).unwrap(),
+                Some("hé".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn entries_of_limit_zero_is_empty_and_zip_listing_unpacks_nothing() {
+        for bytes in [
+            crate::kit::tar_gz(&[("a", b"1"), ("b", b"2")]),
+            crate::kit::zip(&[("a", b"1"), ("b", b"2")]),
+        ] {
+            let (seen, why) = open(bytes)
+                .entries(Some(0), None, MAX_UNPACKED, &mut Free)
+                .unwrap();
+            assert_eq!((seen.len(), why), (0, "limit"));
+        }
+        // A zip is listed from its central directory: a small `inflate`
+        // does not stop a walk that reads no member.
+        let zip = crate::kit::zip(&[("a", &[0u8; 4096]), ("b", b"2")]);
+        let (seen, why) = open(zip).entries(None, None, 16, &mut Free).unwrap();
+        assert_eq!((seen.len(), why), (2, "complete"));
+    }
+
+    #[test]
+    fn an_ms_dos_directory_is_a_directory() {
+        let mut bytes = crate::kit::zip(&[("d", b""), ("f", b"x")]);
+        patch_cd(&mut bytes, "d", |e| {
+            e[4..6].copy_from_slice(&20u16.to_le_bytes()); // made by MS-DOS
+            e[38..42].copy_from_slice(&0x10u32.to_le_bytes());
+        });
+        let list = open(bytes).list(&mut Free).unwrap().unwrap();
+        assert_eq!(list[0].kind, "dir");
+        assert_eq!(list[1].kind, "file");
+    }
+
+    #[test]
+    fn a_member_cut_by_the_walks_bound_is_not_read_short() {
+        // 1 KiB may be unpacked: the header and half of `a`.
+        let bytes = tar_gz(&[("a", 1024)]);
+        let mut a = open(bytes);
+        assert_eq!(a.read_text("a", None, 1024, &mut Free).unwrap(), None);
+        assert_eq!(
+            a.read_text("a", None, MAX_UNPACKED, &mut Free)
+                .unwrap()
+                .map(|t| t.len()),
+            Some(1024)
+        );
     }
 
     #[test]

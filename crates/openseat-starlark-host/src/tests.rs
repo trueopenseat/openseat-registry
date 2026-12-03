@@ -26,6 +26,11 @@ impl Host for TestHost {
                 meter.charge_read(args[0].as_u64().unwrap_or(0))?;
                 Ok(Json::from(meter.read()))
             }
+            // A host function that blocks (a slow store), checking nothing.
+            "sleep" => {
+                std::thread::sleep(Duration::from_millis(args[0].as_u64().unwrap_or(0)));
+                Ok(Json::Null)
+            }
             other => Err(HostFault::Error(format!("no host function `{other}`"))),
         }
     }
@@ -36,6 +41,7 @@ echo = lambda *a: _host("echo", *a)
 fail = lambda code, message: _host("fail", code, message)
 charge = lambda n: _host("charge", n)
 read = lambda n: _host("read", n)
+sleep = lambda n: _host("sleep", n)
 "#;
 
 fn limits() -> Limits {
@@ -241,9 +247,9 @@ fn a_full_pool_refuses_at_once_and_abandoned_threads_keep_their_place() {
     let (s, _) = Script::load_in(
         &pool,
         "t.star",
-        "def f(n):\n    s = 'x' * 1000000\n    for i in range(n):\n        s.replace('y', 'z')\n    return 1\n",
+        "def f(n):\n    s = 'x' * 1000000\n    for i in range(n):\n        s.replace('y', 'z')\n    return 1\ndef g(ms):\n    sleep(ms)\n    return 1\n",
         PRELUDE,
-        &["f"],
+        &["f", "g"],
         &limits(),
         TestHost,
     )
@@ -256,17 +262,20 @@ fn a_full_pool_refuses_at_once_and_abandoned_threads_keep_their_place() {
         wall: Duration::from_millis(50),
         ..limits()
     };
-    // Abandoned at its wall clock: the thread may run on a little, and
-    // while it does the pool has no place.
-    let out = s.call("f", vec![json!(100_000_000)], &short, TestHost);
+    // Abandoned at its wall clock inside a host call that does not stop:
+    // while the thread runs on, the pool has no place.
+    let out = s.call("g", vec![json!(1500)], &short, TestHost);
     assert_eq!(limit_kind(out.result), LimitKind::WallClock);
+    assert_eq!(pool.live(), 1, "the abandoned thread keeps its place");
+    let mut seen_busy = false;
     let deadline = Instant::now() + Duration::from_secs(10);
     while pool.live() > 0 && Instant::now() < deadline {
         if let Err(Failure::Busy(_)) = s.call("f", vec![json!(1)], &limits(), TestHost).result {
-            // Seen busy while the abandoned thread ran: what we wanted.
+            seen_busy = true;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert!(seen_busy, "refused while the abandoned thread ran");
     assert_eq!(
         pool.live(),
         0,

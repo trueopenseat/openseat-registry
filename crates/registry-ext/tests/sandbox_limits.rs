@@ -623,3 +623,81 @@ fn one_operation_can_allocate_past_the_heap_limit_before_it_is_stopped() {
         out.usage
     );
 }
+
+#[test]
+fn bytes_read_from_a_zip_are_charged_to_the_read_limit() {
+    let big = kit::zip(&[
+        ("a", &vec![b'x'; 1536 << 10]),
+        ("b", &vec![b'y'; 600 << 10]),
+    ]);
+    let a = ArchiveReader::from_bytes(big);
+    let t = probe(
+        1,
+        &script("archive.sha256('a')", "pass", "pass", "pass"),
+        small(),
+    )
+    .unwrap();
+    // 1 MiB read limit: hashing `a` inflates more than that.
+    let e = t.validate(&upload(), &a).unwrap_err();
+    assert_eq!(e.code, LIMIT_EXCEEDED);
+    assert!(
+        e.message.starts_with("validate: read limit"),
+        "{}",
+        e.message
+    );
+    assert!(e.is_refusal());
+}
+
+/// An archive whose every ranged read is slow, like an object store under
+/// load.
+struct Slow(Vec<u8>);
+
+impl RangeSource for Slow {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(Duration::from_millis(40));
+        self.0.read_at(offset, buf)
+    }
+}
+
+#[test]
+fn a_host_function_stops_at_the_wall_clock_and_gives_its_place_back() {
+    // Incompressible bytes: each 256 KiB ranged read is a fresh chunk.
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let noise: Vec<u8> = (0..(16 << 20))
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let bytes = kit::tar_gz(&[("noise", &noise), ("last", b"x")]);
+    let a = ArchiveReader::new(std::sync::Arc::new(Slow(bytes)));
+    let mut limits = ExtLimits::default();
+    limits.validate.wall = Duration::from_millis(200);
+    let pool = registry_ext::Pool::new(1);
+    let text = format!(
+        "API = 1\n{HEAD}\n{}",
+        script("archive.list()", "pass", "pass", "pass")
+    );
+    let t = StarlarkType::load_in(&pool, "probe.star", &text, limits).unwrap();
+    // One walk of the whole archive takes over two seconds of reads.
+    let e = t.validate(&upload(), &a).unwrap_err();
+    assert!(
+        e.message.starts_with("validate: wall_clock limit"),
+        "{}",
+        e.message
+    );
+    let returned = std::time::Instant::now();
+    while pool.live() > 0 {
+        assert!(
+            returned.elapsed() < Duration::from_secs(1),
+            "the abandoned evaluation kept reading the archive"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

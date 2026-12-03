@@ -151,20 +151,30 @@ impl ExtLimits {
                 .clone();
             let l = out.slot(function).expect("same names");
             let over = |what: &str| format!("`{function}.{what}` is above the host cap");
+            let zero = |what: &str| format!("`{function}.{what}` must be at least 1");
             if let Some(v) = o.ticks {
-                if v > cap.ticks || v == 0 {
+                if v == 0 {
+                    return Err(zero("ticks"));
+                }
+                if v > cap.ticks {
                     return Err(over("ticks"));
                 }
                 l.ticks = v;
             }
             if let Some(v) = o.heap {
-                if v > cap.heap || v == 0 {
+                if v == 0 {
+                    return Err(zero("heap"));
+                }
+                if v > cap.heap {
                     return Err(over("heap"));
                 }
                 l.heap = v;
             }
             if let Some(v) = o.wall {
-                if v > cap.wall || v.is_zero() {
+                if v.is_zero() {
+                    return Err(zero("wall"));
+                }
+                if v > cap.wall {
                     return Err(over("wall"));
                 }
                 l.wall = v;
@@ -215,6 +225,45 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 /// Starlark function calls made by this process so far.
 pub fn calls() -> u64 {
     CALLS.load(Ordering::SeqCst)
+}
+
+/// Why a script did not load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadError {
+    pub message: String,
+    /// Set when the failure is not the script's (a full pool, a wall clock
+    /// passed): the code to answer with, and loading again may succeed.
+    pub fault: Option<RegistryCode>,
+}
+
+impl LoadError {
+    fn fault(code: RegistryCode, message: String) -> Self {
+        Self {
+            message,
+            fault: Some(code),
+        }
+    }
+}
+
+impl From<String> for LoadError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            fault: None,
+        }
+    }
+}
+
+impl From<&str> for LoadError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// A Starlark repository type.
@@ -330,6 +379,18 @@ impl StarlarkType {
         text: &str,
         limits: ExtLimits,
     ) -> Result<Self, String> {
+        Self::try_load_in(pool, file_name, text, limits).map_err(|e| e.message)
+    }
+
+    /// As [`StarlarkType::load_in`], telling a failure that is not the
+    /// script's (a full pool, a wall clock passed on a busy machine) from
+    /// one that is: the caller may try the first kind again.
+    pub fn try_load_in(
+        pool: &Pool,
+        file_name: &str,
+        text: &str,
+        limits: ExtLimits,
+    ) -> Result<Self, LoadError> {
         let out = Script::load_in(
             pool,
             file_name,
@@ -340,16 +401,24 @@ impl StarlarkType {
             RegistryHost::new(Phase::Load),
         );
         let (script, host) = out.result.map_err(|f| match f {
+            Failure::Limit {
+                kind: LimitKind::WallClock,
+                message,
+            } => LoadError::fault(
+                RegistryCode::ExtLimitExceeded,
+                format!("{LIMIT_EXCEEDED}: wall_clock limit: {message}"),
+            ),
+            Failure::Busy(m) => LoadError::fault(RegistryCode::RequestBusy, m),
             Failure::Limit { kind, message } => {
-                format!("{LIMIT_EXCEEDED}: {} limit: {message}", kind.as_str())
+                format!("{LIMIT_EXCEEDED}: {} limit: {message}", kind.as_str()).into()
             }
-            Failure::Fail { code, message } => format!("{code}: {message}"),
-            Failure::Script(m) | Failure::BadResult(m) | Failure::Busy(m) => m,
+            Failure::Fail { code, message } => format!("{code}: {message}").into(),
+            Failure::Script(m) | Failure::BadResult(m) => m.into(),
         })?;
         let declared = host
             .declared
-            .ok_or("the script does not call repo_type(...)")?;
-        let d = manifest::parse(&declared)?;
+            .ok_or_else(|| LoadError::from("the script does not call repo_type(...)"))?;
+        let d = manifest::parse(&declared).map_err(LoadError::from)?;
         Ok(Self {
             digest: format!("sha256:{}", script.digest()),
             script,
@@ -655,6 +724,55 @@ mod tests {
         ] {
             assert!(ExtLimits::with_overrides(&[(f.into(), o)]).is_err(), "{f}");
         }
+        // Zero is refused as zero, not as over the cap.
+        let e = ExtLimits::with_overrides(&[(
+            "validate".into(),
+            LimitOverrides {
+                wall: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        )])
+        .unwrap_err();
+        assert_eq!(e, "`validate.wall` must be at least 1");
+    }
+
+    #[test]
+    fn a_load_that_could_not_run_is_a_fault_not_the_scripts() {
+        let text = "repo_type(name = 'x')\n";
+        // A pool with its one place taken: busy, not a bad script.
+        let pool = Pool::new(1);
+        let busy = {
+            let p = pool.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slow = std::thread::spawn(move || {
+                let mut l = ExtLimits::default();
+                l.load.ticks = 400_000_000;
+                l.load.wall = Duration::from_secs(5);
+                let spin = "def f():\n    for i in range(100000000):\n        pass\nf()\n";
+                tx.send(()).unwrap();
+                StarlarkType::try_load_in(&p, "spin.star", spin, l)
+            });
+            rx.recv().unwrap();
+            while pool.live() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let e =
+                StarlarkType::try_load_in(&pool, "x.star", text, ExtLimits::default()).unwrap_err();
+            drop(slow); // runs on to its wall clock
+            e
+        };
+        assert_eq!(busy.fault, Some(RegistryCode::RequestBusy), "{busy}");
+        // A wall clock passed: the machine's fault.
+        let mut l = ExtLimits::default();
+        l.load.ticks = 400_000_000;
+        l.load.wall = Duration::from_millis(50);
+        let spin = "def f():\n    for i in range(100000000):\n        pass\nf()\n";
+        let e = StarlarkType::try_load_in(&Pool::new(4), "spin.star", spin, l).unwrap_err();
+        assert_eq!(e.fault, Some(RegistryCode::ExtLimitExceeded), "{e}");
+        // A script that is wrong is the script's.
+        let e = StarlarkType::try_load_in(&Pool::new(4), "bad.star", "x = (", ExtLimits::default())
+            .unwrap_err();
+        assert_eq!(e.fault, None, "{e}");
     }
 
     #[test]

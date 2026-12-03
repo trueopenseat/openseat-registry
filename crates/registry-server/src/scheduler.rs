@@ -17,14 +17,21 @@ use tokio::sync::watch;
 
 pub const LEASE: &str = "scheduler";
 
-struct RenderHandler(Repos<SqlStore>);
+struct RenderHandler(Arc<AppState>);
 
 impl InternalHandler for RenderHandler {
     fn handle<'a>(
         &'a self,
         job: &'a Job,
     ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
-        Box::pin(self.0.render(job))
+        Box::pin(async move {
+            // Render with the latest recorded script: a load made on
+            // another process (whose re-render this may be) is applied
+            // here first, or the job fails and retries (E04 R4).
+            let s = &self.0;
+            s.extensions.follow(&s.repos, &s.store).await?;
+            s.repos.render(job).await
+        })
     }
 }
 
@@ -284,7 +291,7 @@ fn start_workers(
     n: u32,
 ) -> (watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>) {
     let (tx, rx) = watch::channel(false);
-    let render: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.repos.clone()));
+    let render: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.clone()));
     let fetch: Arc<dyn InternalHandler> = Arc::new(FetchHandler(state.repos.clone()));
     let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
     let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
