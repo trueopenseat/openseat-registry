@@ -28,6 +28,30 @@ const INDEX_REQUESTS: usize = 200;
 const INDEX_CONCURRENCY: usize = 2;
 /// AD-19: at most 50 ms added to a private download, at p95.
 const BUDGET_MS: f64 = 50.0;
+/// Load phases per backend; the gate is on their median.
+const RUNS: usize = 3;
+
+/// The middle value (of an odd count).
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Writes Postgres's dirty pages now, so a load phase does not start
+/// with a checkpoint pending (its full-page writes and fsyncs land
+/// mid-run otherwise).
+async fn checkpoint() {
+    use sqlx::Connection;
+    sqlx::any::install_default_drivers();
+    let url = common::postgres_url().expect("the Postgres run has its URL");
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql("CHECKPOINT")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
 
 /// A histogram's `result = ok` point (count, bounds in s, bucket counts),
 /// cumulative: the latest point wins.
@@ -161,65 +185,107 @@ async fn load_suite_reports_download_log_commit_p95_per_backend() {
             .to_owned();
         let file = format!("{}/default/internal/files/pkg/1.0/pkg-1.0.tar.gz", reg.base);
         let index = format!("{}/default/internal/simple/pkg/", reg.base);
-        // Warm-up, then the cached-index baseline with no downloads.
+        let open_file = format!("{}/default/open/files/pkg/1.0/pkg-1.0.tar.gz", reg.base);
+        // Warm-up.
         run(&reg.http, &file, &token, 4, 1).await;
         run(&reg.http, &index, &token, 20, 1).await;
-        let alone = p95_ms(run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY).await);
 
-        // The same download load, unlogged: anonymous public downloads are
-        // only counted.
-        let open_file = format!("{}/default/open/files/pkg/1.0/pkg-1.0.tar.gz", reg.base);
-        provider.force_flush().unwrap();
-        let (u0, _, _) = hist(&exporter, commit);
-        let (_, during_unlogged) = tokio::join!(
-            run(&reg.http, &open_file, "", DOWNLOADS, CONCURRENCY),
-            run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY),
-        );
-        provider.force_flush().unwrap();
-        assert_eq!(
-            hist(&exporter, commit).0,
-            u0,
-            "{b:?}: anonymous public downloads commit nothing"
-        );
-        let unlogged_p95 = p95_ms(during_unlogged);
+        // The gate: the load phase runs RUNS times and each assertion is
+        // on the median of the runs' values. One run's p95 is 20 or so
+        // commits (groups of a few), so a single stall of the CI machine's
+        // disk, such as Postgres's timed checkpoint starting mid-run (seen
+        // at 250 ms on main and on branches alike), moves it a whole
+        // bucket; the median of three runs, each starting from a
+        // checkpoint already written, measures the writer, not that one
+        // stall. The budget (AD-19, 50 ms) is unchanged; every run is
+        // printed.
+        let mut commit_p95s = Vec::new();
+        let mut during_p95s = Vec::new();
+        let mut unlogged_p95s = Vec::new();
+        let mut alone_p95s = Vec::new();
+        for i in 0..RUNS {
+            if b == common::Backend::Postgres {
+                checkpoint().await;
+            }
+            // The cached-index baseline with no downloads.
+            let alone =
+                p95_ms(run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY).await);
 
-        provider.force_flush().unwrap();
-        let (c0, _, before) = hist(&exporter, commit);
-        let t0 = Instant::now();
-        let (downloads, during) = tokio::join!(
-            run(&reg.http, &file, &token, DOWNLOADS, CONCURRENCY),
-            run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY),
-        );
-        let wall = t0.elapsed();
-        provider.force_flush().unwrap();
-        let (c1, bounds, after) = hist(&exporter, commit);
-        let count = c1 - c0;
-        assert_eq!(
-            count,
-            u64::try_from(DOWNLOADS).unwrap(),
-            "{b:?}: one commit per download, none for the index"
-        );
-        let delta: Vec<u64> = after
-            .iter()
-            .enumerate()
-            .map(|(i, n)| n - before.get(i).copied().unwrap_or(0))
-            .collect();
-        let commit_p95 = bucket_p95_ms(count, &bounds, &delta);
-        let during_p95 = p95_ms(during);
+            // The same download load, unlogged: anonymous public downloads
+            // are only counted.
+            provider.force_flush().unwrap();
+            let (u0, _, _) = hist(&exporter, commit);
+            let (_, during_unlogged) = tokio::join!(
+                run(&reg.http, &open_file, "", DOWNLOADS, CONCURRENCY),
+                run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY),
+            );
+            provider.force_flush().unwrap();
+            assert_eq!(
+                hist(&exporter, commit).0,
+                u0,
+                "{b:?}: anonymous public downloads commit nothing"
+            );
+            let unlogged_p95 = p95_ms(during_unlogged);
+
+            provider.force_flush().unwrap();
+            let (c0, _, before) = hist(&exporter, commit);
+            let t0 = Instant::now();
+            let (downloads, during) = tokio::join!(
+                run(&reg.http, &file, &token, DOWNLOADS, CONCURRENCY),
+                run(&reg.http, &index, &token, INDEX_REQUESTS, INDEX_CONCURRENCY),
+            );
+            let wall = t0.elapsed();
+            provider.force_flush().unwrap();
+            let (c1, bounds, after) = hist(&exporter, commit);
+            let count = c1 - c0;
+            assert_eq!(
+                count,
+                u64::try_from(DOWNLOADS).unwrap(),
+                "{b:?}: one commit per download, none for the index"
+            );
+            let delta: Vec<u64> = after
+                .iter()
+                .enumerate()
+                .map(|(i, n)| n - before.get(i).copied().unwrap_or(0))
+                .collect();
+            let commit_p95 = bucket_p95_ms(count, &bounds, &delta);
+            let during_p95 = p95_ms(during);
+            let one = json!({
+                "backend": format!("{b:?}").to_lowercase(),
+                "run": i + 1,
+                "downloads": DOWNLOADS,
+                "concurrency": CONCURRENCY,
+                "commit_p95_ms": commit_p95,
+                "commit_budget_p95_ms": BUDGET_MS,
+                "download_client_p95_ms": p95_ms(downloads),
+                "index_p95_ms_alone": alone,
+                "index_p95_ms_during_unlogged_downloads": unlogged_p95,
+                "index_p95_ms_during_downloads": during_p95,
+                "wall_ms": u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+            });
+            eprintln!("download log run: {one}");
+            commit_p95s.push(commit_p95.unwrap_or(f64::INFINITY));
+            during_p95s.push(during_p95);
+            unlogged_p95s.push(unlogged_p95);
+            alone_p95s.push(alone);
+        }
+        let p95 = median(&commit_p95s);
+        let during_p95 = median(&during_p95s);
+        let unlogged_p95 = median(&unlogged_p95s);
+        let alone = median(&alone_p95s);
         let run = json!({
             "backend": format!("{b:?}").to_lowercase(),
+            "runs": RUNS,
             "downloads": DOWNLOADS,
             "concurrency": CONCURRENCY,
-            "commit_p95_ms": commit_p95,
+            "commit_p95_ms": p95,
+            "commit_p95_ms_runs": commit_p95s,
             "commit_budget_p95_ms": BUDGET_MS,
-            "download_client_p95_ms": p95_ms(downloads),
             "index_p95_ms_alone": alone,
             "index_p95_ms_during_unlogged_downloads": unlogged_p95,
             "index_p95_ms_during_downloads": during_p95,
-            "wall_ms": u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
         });
-        eprintln!("download log: {run}");
-        let p95 = commit_p95.unwrap_or(f64::INFINITY);
+        eprintln!("download log (median of {RUNS} runs): {run}");
         assert!(p95 <= BUDGET_MS, "{b:?}: commit p95 over budget: {run}");
         // Index serving does not wait for the log: under the same
         // download load its p95 with logging stays near its p95 without
