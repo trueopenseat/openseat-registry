@@ -9,7 +9,7 @@ use registry_blob::BlobStore;
 use registry_blob::signed::{Signer, SigningKey};
 use registry_jobs::{JobConfig, Jobs};
 use registry_lifecycle::policy::RequiredClean;
-use registry_lifecycle::{Lifecycle, ScannerReg};
+use registry_lifecycle::{Egress, Lifecycle, ScannerReg};
 use registry_repo::proxy::ProxyConfig;
 use registry_repo::types::RepoType;
 use registry_repo::{Repos, TypeRegistry};
@@ -24,13 +24,59 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
-/// Adapters this binary can run in process.
+/// Adapters this binary can run in process (AD-23): the OSV adapter
+/// (feature `embedded-osv`, on by default) and, in test builds, the stub.
 pub fn embeddable_adapters() -> &'static [&'static str] {
-    if cfg!(feature = "test-fixtures") {
-        &["stub"]
-    } else {
-        &[]
+    match (
+        cfg!(feature = "embedded-osv"),
+        cfg!(feature = "test-fixtures"),
+    ) {
+        (true, true) => &["osv", "stub"],
+        (true, false) => &["osv"],
+        (false, true) => &["stub"],
+        (false, false) => &[],
     }
+}
+
+/// The embedded OSV adapter's settings for `name` (`[scanners.<name>.settings]`;
+/// its data under `{data}/scanners/<name>` unless `db_dir` says otherwise).
+#[cfg(feature = "embedded-osv")]
+fn osv_settings(config: &Config, name: &str) -> Result<registry_adapter_osv::Settings, Error> {
+    let s = config.scanners.get(name);
+    registry_adapter_osv::Settings::from_toml(
+        s.and_then(|s| s.settings.as_ref()),
+        config.data.dir.join("scanners").join(name),
+    )
+    .map_err(|(k, problem)| {
+        let key = format!("scanners.{name}.settings.{k}");
+        Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {problem}"))
+            .with_detail(serde_json::json!({ "key": key, "problem": problem }))
+    })
+}
+
+/// Every config rule, as `check` and `serve` apply them: the file's own
+/// (AD-42), then the settings of the embedded adapters it names.
+pub fn check_config(config: &Config) -> Result<(), Error> {
+    config.check(embeddable_adapters())?;
+    // Only the embedded OSV adapter reads settings; on any other they
+    // would be ignored silently (review F33).
+    for (name, s) in &config.scanners {
+        if s.embedded && s.settings.is_some() && name != "osv" {
+            let key = format!("scanners.{name}.settings");
+            return Err(Error::new(
+                RegistryCode::ConfigInvalid,
+                format!("`{key}`: this embedded adapter reads no settings"),
+            )
+            .with_detail(serde_json::json!({ "key": key, "problem": "this embedded adapter reads no settings" })));
+        }
+    }
+    #[cfg(feature = "embedded-osv")]
+    for (name, s) in &config.scanners {
+        if s.embedded && name == "osv" {
+            osv_settings(config, name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Repository types compiled into this binary.
@@ -216,6 +262,138 @@ fn store_target(config: &Config) -> Result<StoreTarget, Error> {
     })
 }
 
+/// The adapter registrations of `config` (scanner-adapter.yaml
+/// `registration`; AD-59).
+pub fn scanner_regs(config: &Config) -> Vec<ScannerReg> {
+    config
+        .scanners
+        .iter()
+        .map(|(name, s)| ScannerReg {
+            name: name.clone(),
+            required: s.required,
+            media_types: s.media_types.clone(),
+            version: s.version.clone().unwrap_or_else(|| "1".to_owned()),
+            timeout_ms: i64::try_from(s.timeout.0.as_millis()).unwrap_or(60_000),
+            egress: match s.egress {
+                crate::config::Egress::None => Egress::None,
+                crate::config::Egress::Metadata => Egress::Metadata,
+                crate::config::Egress::Content => Egress::Content,
+            },
+            egress_hosts: s.egress_hosts.clone(),
+            pool: s.pool.clone(),
+        })
+        .collect()
+}
+
+/// A registration as the audit keeps it (`scanner_registrations` and the
+/// `scanner.*` events): the effective table, with every URL in its
+/// adapter `settings` stripped of user info, query and fragment, which
+/// may hold credentials or signatures (review F8). A change of the rest
+/// of a URL is still recorded.
+pub fn audit_registration(s: &crate::config::ScannerCfg) -> serde_json::Value {
+    fn redact_url(text: &str) -> Option<String> {
+        let (scheme, rest) = text.split_once("://")?;
+        let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+        let (main, tail) = rest.split_at(cut);
+        let (authority, path) = match main.find('/') {
+            Some(i) => main.split_at(i),
+            None => (main, ""),
+        };
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.len() == authority.len() && tail.is_empty() {
+            return None;
+        }
+        let user = if host.len() == authority.len() {
+            ""
+        } else {
+            "redacted@"
+        };
+        let tail = if tail.is_empty() { "" } else { "?redacted" };
+        Some(format!("{scheme}://{user}{host}{path}{tail}"))
+    }
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(t) => {
+                if let Some(r) = redact_url(t) {
+                    *t = r;
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
+            serde_json::Value::Object(o) => o.values_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    if let Some(settings) = v.get_mut("settings") {
+        walk(settings);
+    }
+    v
+}
+
+/// Records, once, a change of the adapter registrations since the last
+/// start (story 3.1 crit 1; AD-59): `scanner.registered`, `.updated` and
+/// `.removed` with principal system, in the transaction that saves them.
+/// Replicas starting together write each change once (compare-and-set).
+async fn record_scanner_registrations(
+    store: &SqlStore,
+    config: &Config,
+    now: registry_types::Millis,
+) -> Result<(), Error> {
+    use registry_store::{NewEvent, Outbox, ScannerRepo, StoreError};
+    use registry_types::Principal;
+    use registry_types::event::{self as ev, subject};
+    use std::collections::BTreeMap;
+    let as_json = |s: &crate::config::ScannerCfg| audit_registration(s);
+    let next: BTreeMap<String, String> = config
+        .scanners
+        .iter()
+        .map(|(n, s)| (n.clone(), as_json(s).to_string()))
+        .collect();
+    let parse = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap_or_default();
+    for _ in 0..5 {
+        let saved = store.scanner_registrations().await?;
+        if saved == next {
+            return Ok(());
+        }
+        let p = Principal::system();
+        let mut ob = Outbox::new();
+        for (name, reg) in &next {
+            let payload = match saved.get(name) {
+                None => Some((
+                    ev::SCANNER_REGISTERED,
+                    serde_json::json!({ "name": name, "registration": parse(reg) }),
+                )),
+                Some(old) if old != reg => Some((
+                    ev::SCANNER_UPDATED,
+                    serde_json::json!({ "name": name, "before": parse(old), "after": parse(reg) }),
+                )),
+                Some(_) => None,
+            };
+            if let Some((t, payload)) = payload {
+                ob.event(NewEvent::new(t, &p, subject::SCANNER, name, payload));
+            }
+        }
+        for name in saved.keys().filter(|n| !next.contains_key(*n)) {
+            ob.event(NewEvent::new(
+                ev::SCANNER_REMOVED,
+                &p,
+                subject::SCANNER,
+                name,
+                serde_json::json!({ "name": name }),
+            ));
+        }
+        match store
+            .replace_scanner_registrations(&saved, &next, ob, now)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(StoreError::Conflict) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(StoreError::Conflict.into())
+}
+
 /// Quarantines, at start, every decision still waiting for a scan that no
 /// required adapter in this config covers: with the scanner gone it would
 /// otherwise wait forever (fail closed, OQ-28, INV-6).
@@ -392,7 +570,7 @@ pub async fn start_with_clock(
     mut types: TypeRegistry,
     clock: SharedClock,
 ) -> Result<Running, Error> {
-    config.check(embeddable_adapters())?;
+    check_config(&config)?;
     load_extension_types(&config, &mut types)?;
     registry_blob::install_crypto_provider();
     let fresh = !config.data.dir.exists();
@@ -426,17 +604,8 @@ pub async fn start_with_clock(
     .await?;
 
     let signer = blob_url_signer(&config)?;
-    let scanners: Vec<ScannerReg> = config
-        .scanners
-        .iter()
-        .map(|(name, s)| ScannerReg {
-            name: name.clone(),
-            required: s.required,
-            media_types: s.media_types.clone(),
-            version: s.version.clone().unwrap_or_else(|| "1".to_owned()),
-            timeout_ms: i64::try_from(s.timeout.0.as_millis()).unwrap_or(60_000),
-        })
-        .collect();
+    let scanners = scanner_regs(&config);
+    record_scanner_registrations(&store, &config, clock.now()).await?;
     let metrics = Metrics::global();
     let auth = registry_auth::Authn::new(store.clone(), metrics.clone());
     let jobs = Jobs::new(
@@ -522,6 +691,8 @@ pub async fn start_with_clock(
         repos: repos.clone(),
         clock: clock.clone(),
         url_margin: config.blob_urls.margin.0,
+        blobs: blobs.clone(),
+        metrics: Metrics::global(),
     });
     let instance = instance_name(&config);
     let (stop, stop_rx) = watch::channel(false);
@@ -603,6 +774,35 @@ pub async fn start_with_clock(
         let s = state.clone();
         let rx = stop_rx.clone();
         tasks.push(tokio::spawn(scheduler::run(s, rx)));
+    }
+
+    // The embedded OSV adapter (AD-23): the same lease contract, in
+    // process; it reads job metadata and hashes bytes, never runs them.
+    #[cfg(feature = "embedded-osv")]
+    for (name, s) in &config.scanners {
+        if s.embedded && name == "osv" {
+            let client = Arc::new(registry_worker_kit::InProcessLeaseClient::new(
+                state.lease.clone(),
+            ));
+            let settings = osv_settings(&config, name)?;
+            let adapter = registry_adapter_osv::OsvAdapter::new(
+                client,
+                name,
+                &format!("{}/adapter-{name}", state.instance),
+                settings,
+            )
+            .map_err(|e| {
+                let key = format!("scanners.{name}.settings.db_dir");
+                Error::new(RegistryCode::ConfigInvalid, format!("`{key}`: {e}"))
+                    .with_detail(serde_json::json!({ "key": key, "problem": e }))
+            })?;
+            // Its data age and readiness as gauges (review F1, F14).
+            let metrics = state.lease.metrics.clone();
+            let adapter = adapter.with_observer(Arc::new(move |name, st| {
+                metrics.scan_data(name, st.age, st.state.as_str());
+            }));
+            tasks.push(tokio::spawn(adapter.run(stop_rx.clone())));
+        }
     }
 
     #[cfg(feature = "test-fixtures")]

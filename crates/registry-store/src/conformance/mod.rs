@@ -10,6 +10,7 @@ pub mod crud;
 pub mod identity;
 pub mod jobs;
 pub mod signin_logs;
+pub mod trust;
 pub mod upstream;
 pub mod views;
 
@@ -49,6 +50,9 @@ where
     jobs::a_stale_scheduler_cannot_reap(&open().await).await;
     jobs::dead_scans_with_waiting_decisions_are_found(&open().await).await;
     jobs::first_fetch_work_outranks_everything(&open().await).await;
+    trust::scanner_registrations_are_compare_and_set(&open().await).await;
+    trust::report_blobs_and_decisions_of_a_digest(&open().await).await;
+    trust::a_leased_job_can_be_killed(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     signin_logs::sign_in_writes_user_bindings_and_session_together(&open().await).await;

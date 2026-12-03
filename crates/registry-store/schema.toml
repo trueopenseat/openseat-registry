@@ -319,3 +319,9 @@ repo_id = "text"
 digest = "text"
 decision_id = "text"
 count = "int"
+
+# 0008_trust (E03 story 3.1)
+[tables.scanner_registrations]
+name = "text"
+registration = "text"
+updated_at = "int"

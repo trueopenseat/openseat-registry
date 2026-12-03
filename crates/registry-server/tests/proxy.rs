@@ -845,7 +845,7 @@ async fn proxy_configuration_and_upstream_failures() {
         // scanned_only lists published files only; a denied file leaves an
         // upstream-mode listing.
         up.add_stub("mixed", "1.0", None, 0);
-        up.add_stub("mixed", "2.0", Some("malicious"), 0);
+        up.add_stub("mixed", "2.0", Some("findings"), 0);
         reg.proxy(
             "strict",
             &up.url,

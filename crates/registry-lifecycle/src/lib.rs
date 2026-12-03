@@ -25,15 +25,82 @@ use registry_types::{DecisionState, Digest, Error, Principal, RegistryCode, Resu
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// A scanner adapter as configured (config-schema.json `[scanners.<name>]`,
-/// E01 subset).
+/// What an adapter may send off-host during a scan (spine AD-9, INV-10;
+/// scanner-adapter.yaml `egress`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Egress {
+    /// No network during a scan.
+    None,
+    /// Package identity (purl, digest) only, never bytes.
+    #[default]
+    Metadata,
+    /// Bytes or extracted content, to the registration's `egress_hosts`.
+    Content,
+}
+
+impl Egress {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Egress::None => "none",
+            Egress::Metadata => "metadata",
+            Egress::Content => "content",
+        }
+    }
+}
+
+/// A scanner adapter as configured (config-schema.json `[scanners.<name>]`;
+/// scanner-adapter.yaml `registration`, arch-epic E03 AD-59).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScannerReg {
     pub name: String,
+    /// `true`: the gate waits for it (INV-6); `false`: advisory, recorded,
+    /// never gates.
     pub required: bool,
     pub media_types: Vec<String>,
     pub version: String,
     pub timeout_ms: i64,
+    pub egress: Egress,
+    /// Where a `content` adapter sends content (documentation and audit;
+    /// enforcement is by scheduling).
+    pub egress_hosts: Vec<String>,
+    /// The job pool its scans are leased from (E02 AD-56).
+    pub pool: String,
+}
+
+impl Default for ScannerReg {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            required: true,
+            media_types: Vec::new(),
+            version: "1".to_owned(),
+            timeout_ms: 60_000,
+            egress: Egress::Metadata,
+            egress_hosts: Vec::new(),
+            pool: registry_store::kinds::SCAN_POOL.to_owned(),
+        }
+    }
+}
+
+/// The `content` adapters a private repository allows (config-schema.json
+/// `x-repository-config` `scanning.content_opt_in`; AD-60).
+pub fn content_opt_in(repo: &Repository) -> Vec<String> {
+    repo.config["scanning"]["content_opt_in"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `s` may receive `repo`'s artifacts (INV-10, AD-60): an adapter
+/// of egress `none` or `metadata` always; a `content` one for a public
+/// repository, or a private one that opted in to it by name.
+pub fn eligible(s: &ScannerReg, repo: &Repository) -> bool {
+    s.egress != Egress::Content
+        || repo.visibility == registry_types::Visibility::Public
+        || content_opt_in(repo).contains(&s.name)
 }
 
 /// An artifact to stage, as the repository type validated its upload.
@@ -130,6 +197,32 @@ pub struct Lifecycle<S> {
 /// its media type.
 const NO_ADAPTER: &str = "no required adapter covers the media type";
 
+/// Why a decision failed closed with `lifecycle.scanner_unavailable`
+/// (error-codes.md E03 detail `cause`).
+pub mod cause {
+    /// A required scan went `dead`.
+    pub const DEAD: &str = "dead";
+    /// No enabled required adapter covers the media type.
+    pub const UNCOVERED: &str = "uncovered";
+    /// A required `content` adapter may not receive this repository's
+    /// artifact (AD-60).
+    pub const EGRESS_NOT_PERMITTED: &str = "egress_not_permitted";
+    /// A required adapter answered `unsupported` (AD-61).
+    pub const UNSUPPORTED: &str = "unsupported";
+}
+
+/// Whether `adapter` has a completed verdict among `verdicts` (the
+/// verdicts the policy counts).
+fn answered(verdicts: &[Verdict], adapter: &str) -> bool {
+    verdicts
+        .iter()
+        .any(|v| v.adapter == adapter && v.status == "completed")
+}
+
+fn unavailable_detail(adapter: Option<&str>, cause: &str) -> Value {
+    json!({ "adapter": adapter, "cause": cause })
+}
+
 /// The note on a decision published unscanned under `allow_unscanned`.
 const UNSCANNED: &str = "published unscanned: the repository allows unscanned files (fail-open)";
 
@@ -182,10 +275,20 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
 
     /// Raises the scan jobs of `artifact` to `prio` (a first request for a
     /// file pre-scanned at a lower priority; AD-32: priority only rises).
-    pub async fn lift_scans(&self, artifact: &Artifact, prio: i64) -> Result<()> {
+    pub async fn lift_scans(
+        &self,
+        repo: &Repository,
+        artifact: &Artifact,
+        prio: i64,
+    ) -> Result<()> {
         let mut ob = Outbox::new();
-        for s in self.required_for(&artifact.media_type) {
-            ob.job(self.scan_for(artifact, s, prio));
+        // Raising a job's priority enqueues it if it is missing, so a
+        // content adapter's scan is lifted only for a repository that may
+        // send it the file (AD-60).
+        for s in self.covering(&artifact.media_type) {
+            if eligible(s, repo) {
+                ob.job(self.scan_for(artifact, s, prio));
+            }
         }
         if ob.jobs.is_empty() {
             return Ok(());
@@ -196,10 +299,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     }
 
     fn scan_for(&self, artifact: &Artifact, s: &ScannerReg, prio: i64) -> registry_store::NewJob {
-        scan_job(
+        let mut job = scan_job(
             artifact.digest,
             &s.name,
             &s.version,
+            // Epochs are announced from story 3.3 (AD-62); until then
+            // every key uses "0" and a verdict carries the adapter's own
+            // data epoch.
             "0",
             prio,
             json!({
@@ -209,12 +315,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 "purl": artifact.purl,
                 "facts": artifact.facts,
                 "adapter": s.name,
+                "egress": s.egress.as_str(),
+                "db_epoch": "0",
+                "cause": priority_band(prio),
                 // The signed URL is issued at lease time (its expiry runs
                 // from the grant), so the stored payload holds none.
                 "blob_url": Value::Null,
             }),
             s.timeout_ms,
-        )
+        );
+        job.pool = Some(s.pool.clone());
+        job
     }
 
     /// Called after every commit that enqueued jobs (wakes workers).
@@ -238,6 +349,85 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .iter()
             .filter(|s| s.required && s.media_types.iter().any(|m| m == media_type))
             .collect()
+    }
+
+    /// Every adapter covering `media_type`, required and advisory.
+    pub fn covering(&self, media_type: &str) -> Vec<&ScannerReg> {
+        self.scanners
+            .iter()
+            .filter(|s| s.media_types.iter().any(|m| m == media_type))
+            .collect()
+    }
+
+    /// The registration named `name`.
+    pub fn scanner(&self, name: &str) -> Option<&ScannerReg> {
+        self.scanners.iter().find(|s| s.name == name)
+    }
+
+    /// Every registration.
+    pub fn scanners(&self) -> &[ScannerReg] {
+        &self.scanners
+    }
+
+    /// Whether some current decision of `digest` sits in a repository
+    /// that may send it to `adapter` (AD-60: checked again when a job is
+    /// leased; a non-`content` adapter is always eligible).
+    /// An adapter no longer registered is not eligible: nothing says
+    /// where it would send the file (review F7).
+    pub async fn content_eligible(&self, digest: Digest, adapter: &str) -> Result<bool> {
+        let Some(s) = self.scanner(adapter) else {
+            return Ok(false);
+        };
+        if s.egress != Egress::Content {
+            return Ok(true);
+        }
+        for (d, _) in self.store.current_for_digest(digest).await? {
+            if let Some(repo) = self.store.repository(d.repo_id).await?
+                && eligible(s, &repo)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Enqueues the scans `repo`'s waiting decisions may now have (a
+    /// private repository opted in to a `content` adapter, or turned
+    /// public; AD-60). Returns how many jobs were offered (existing ones
+    /// are deduplicated by key).
+    pub async fn enqueue_eligible(&self, repo: &Repository) -> Result<usize> {
+        let mut after = None;
+        let mut offered = 0;
+        loop {
+            let page = self
+                .store
+                .list_decisions(repo.id, None, Some(DecisionState::Scanning), after, 200)
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(offered);
+            };
+            after = Some(last.id);
+            let mut ob = Outbox::new();
+            for d in &page {
+                let Some(a) = self.store.artifact(d.artifact_id).await? else {
+                    continue;
+                };
+                for s in self.covering(&a.media_type) {
+                    if s.egress == Egress::Content && eligible(s, repo) {
+                        ob.job(self.scan_for(
+                            &a,
+                            s,
+                            registry_types::event::priority::HOSTED_UPLOAD,
+                        ));
+                    }
+                }
+            }
+            if !ob.jobs.is_empty() {
+                offered += ob.jobs.len();
+                self.store.write_outbox(ob, self.clock.now()).await?;
+                (self.on_enqueue)();
+            }
+        }
     }
 
     /// Stages an artifact into a repository: claims its file and writes
@@ -356,6 +546,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     ) -> Result<Decision> {
         let required = self.required_for(&artifact.media_type);
         let names: Vec<String> = required.iter().map(|s| s.name.clone()).collect();
+        // A required adapter this repository may not send the file to
+        // (egress `content`, private, no opt-in) can never answer: the
+        // decision fails closed (AD-60, INV-10), unless its verdict on
+        // these bytes is already in (scanned for a repository that could
+        // send them): no byte leaves again (review F20).
+        let mut blocked = None;
+        if required.iter().any(|s| !eligible(s, repo)) {
+            let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
+            blocked = required
+                .iter()
+                .find(|s| !eligible(s, repo) && !answered(&verdicts, &s.name))
+                .map(|s| s.name.clone());
+        }
         let mut ob = Outbox::new();
         ob.event(
             ev_for(
@@ -371,8 +574,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             )
             .digest(artifact.digest),
         );
-        for s in &required {
-            ob.job(self.scan_for(artifact, s, scan_priority));
+        if blocked.is_none() {
+            // Required and advisory adapters alike, when the repository may
+            // send them the file; an advisory one never gates (R1).
+            for s in self.covering(&artifact.media_type) {
+                if eligible(s, repo) {
+                    ob.job(self.scan_for(artifact, s, scan_priority));
+                }
+            }
         }
         let enqueued = !ob.jobs.is_empty();
         let write = TransitionWrite {
@@ -401,7 +610,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             }
             // No required adapter covers the type any more (OQ-28): fail
             // closed.
-            return self.scan_unavailable(&scanning, NO_ADAPTER).await;
+            return self
+                .scan_unavailable(
+                    &scanning,
+                    NO_ADAPTER,
+                    unavailable_detail(None, cause::UNCOVERED),
+                )
+                .await;
+        }
+        if let Some(adapter) = blocked {
+            return self
+                .scan_unavailable(
+                    &scanning,
+                    "a required content adapter may not receive this private repository's files",
+                    unavailable_detail(Some(&adapter), cause::EGRESS_NOT_PERMITTED),
+                )
+                .await;
         }
         self.evaluate_digest(artifact.digest, None).await?;
         Ok(self.store.decision(scanning.id).await?.unwrap_or(scanning))
@@ -463,14 +687,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             job_id: job,
             envelope: v.envelope.clone(),
         };
-        let mut out = self.evaluate_digest(v.digest, Some(verdict)).await?;
-        // The decisions evaluated above were read before this verdict
-        // committed. One that entered `scanning` in between, and whose own
-        // evaluation (`validated`) read the verdicts before this commit,
-        // was seen by neither and would wait for good. Read them again
-        // now that the verdict is visible.
-        out.extend(self.evaluate_digest(v.digest, None).await?);
-        Ok(out)
+        // evaluate_digest evaluates the digest's scanning decisions once
+        // more after the verdict commits, so a decision that entered
+        // `scanning` before that commit is seen (main f25ea4c).
+        self.evaluate_digest(v.digest, Some(verdict)).await
     }
 
     /// Evaluates the scanning decisions of `digest` with the policy,
@@ -512,11 +732,34 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let Some(repo) = self.store.repository(d.repo_id).await? else {
                     continue;
                 };
-                let required: Vec<String> = self
-                    .required_for(&artifact.media_type)
+                let required_regs = self.required_for(&artifact.media_type);
+                let required: Vec<String> = required_regs.iter().map(|s| s.name.clone()).collect();
+                if let Some(s) = required_regs
                     .iter()
-                    .map(|s| s.name.clone())
-                    .collect();
+                    .find(|s| !eligible(s, &repo) && !answered(&verdicts, &s.name))
+                {
+                    // The repository may no longer send the file to a
+                    // required content adapter (opt-in removed) whose
+                    // verdict is still missing: fail closed (AD-60). With
+                    // the verdict in, the required set is satisfied and
+                    // the policy decides (review F20).
+                    writes.push(self.plan(
+                        &Principal::system(),
+                        &repo,
+                        &d,
+                        Transition::ScannerFailed,
+                        None,
+                        Some(RegistryCode::LifecycleScannerUnavailable.as_str()),
+                        None,
+                        Some(unavailable_detail(
+                            Some(&s.name),
+                            cause::EGRESS_NOT_PERMITTED,
+                        )),
+                        None,
+                        &mut ob,
+                    )?);
+                    continue;
+                }
                 if required.is_empty() && allows_unscanned(&repo) {
                     writes.push(self.plan(
                         &Principal::system(),
@@ -526,6 +769,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         None,
                         None,
                         Some(UNSCANNED),
+                        None,
                         None,
                         &mut ob,
                     )?);
@@ -543,6 +787,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         None,
                         Some(RegistryCode::LifecycleScannerUnavailable.as_str()),
                         Some(NO_ADAPTER),
+                        Some(unavailable_detail(None, cause::UNCOVERED)),
                         None,
                         &mut ob,
                     )?);
@@ -553,17 +798,27 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     verdicts: &verdicts,
                 });
                 let p = Principal::system();
-                let t = match outcome {
+                let (t, reason, detail) = match &outcome {
                     Outcome::Pending => continue,
-                    Outcome::Allow => Transition::Allow,
-                    Outcome::NeedsReview => Transition::NeedsReview,
-                    Outcome::Deny { .. } => Transition::Deny,
+                    Outcome::Allow => (Transition::Allow, None, None),
+                    Outcome::NeedsReview => (Transition::NeedsReview, None, None),
+                    Outcome::Deny { adapters } => (
+                        Transition::Deny,
+                        Some(RegistryCode::LifecyclePolicyDenied.as_str()),
+                        Some(json!({ "adapters": adapters })),
+                    ),
+                    // OQ-31: a malicious first scan ends quarantined.
+                    Outcome::Quarantine { adapters } => (
+                        Transition::Malicious,
+                        Some(RegistryCode::PolicyMalicious.as_str()),
+                        Some(json!({
+                            "adapters": adapters,
+                            "findings": malware_findings(&verdicts, adapters),
+                        })),
+                    ),
                 };
-                let reason = match &outcome {
-                    Outcome::Deny { .. } => Some(RegistryCode::LifecyclePolicyDenied.as_str()),
-                    _ => None,
-                };
-                writes.push(self.plan(&p, &repo, &d, t, None, reason, None, None, &mut ob)?);
+                writes
+                    .push(self.plan(&p, &repo, &d, t, None, reason, None, detail, None, &mut ob)?);
             }
             if new.is_none() && writes.is_empty() {
                 return Ok(Vec::new());
@@ -577,6 +832,29 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             match result {
                 Ok(out) => {
                     self.changed(enqueued);
+                    if new.is_some() {
+                        // The reads above ran before this commit: a
+                        // decision that entered `scanning`, or a verdict of
+                        // another adapter that committed, in between was
+                        // not seen, and its own evaluation may not have
+                        // seen this verdict either. Evaluating once more
+                        // after the commit closes the gap: whichever of two
+                        // racing writers commits last sees both (story
+                        // 3.1: two required adapters; one file uploaded to
+                        // two repositories at once).
+                        // The verdict is committed: a failure here is
+                        // logged, not the result's (review F18); the
+                        // scheduler's sweeps and the next verdict
+                        // evaluate again.
+                        let mut out = out;
+                        match Box::pin(self.evaluate_digest(digest, None)).await {
+                            Ok(more) => out.extend(more),
+                            Err(e) => {
+                                tracing::warn!(%digest, error = %e, "re-evaluating after a recorded verdict failed");
+                            }
+                        }
+                        return Ok(out);
+                    }
                     return Ok(out);
                 }
                 Err(StoreError::Conflict) => continue,
@@ -590,16 +868,74 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// (`lifecycle.scanner_unavailable`, INV-6).
     pub async fn scan_dead(&self, d: DecisionId) -> Result<Decision> {
         let d = self.store.decision(d).await?.ok_or(StoreError::NotFound)?;
-        self.scan_unavailable(&d, "a required scan failed").await
+        self.scan_unavailable(
+            &d,
+            "a required scan failed",
+            unavailable_detail(None, cause::DEAD),
+        )
+        .await
     }
 
-    /// A scan of `digest` went dead (`max_attempts` reached): every
-    /// decision still waiting on it, in any repository, is quarantined
-    /// with `lifecycle.scanner_unavailable` (R7, INV-6). Returns them.
+    /// Scans of `digest` can no longer bring a verdict (none is left to
+    /// run): every decision still waiting on a missing required verdict,
+    /// in any repository, is quarantined with
+    /// `lifecycle.scanner_unavailable` (R7, INV-6). Returns them.
     pub async fn scan_dead_digest(&self, digest: Digest) -> Result<Vec<Decision>> {
+        self.fail_waiting(digest, None, cause::DEAD).await
+    }
+
+    /// `adapter`'s scan of `digest` went dead (`max_attempts` reached):
+    /// every decision for which `adapter` is required and has no completed
+    /// verdict is quarantined (INV-6). An advisory adapter's dead scan
+    /// moves nothing (R1).
+    pub async fn scan_dead_for(&self, digest: Digest, adapter: &str) -> Result<Vec<Decision>> {
+        self.fail_waiting(digest, Some(adapter), cause::DEAD).await
+    }
+
+    /// `adapter` answered `unsupported` for `digest` (AD-61): where it is
+    /// required, the waiting decisions fail closed; nothing is retried.
+    pub async fn scan_unsupported(&self, digest: Digest, adapter: &str) -> Result<Vec<Decision>> {
+        self.fail_waiting(digest, Some(adapter), cause::UNSUPPORTED)
+            .await
+    }
+
+    async fn fail_waiting(
+        &self,
+        digest: Digest,
+        adapter: Option<&str>,
+        why: &str,
+    ) -> Result<Vec<Decision>> {
+        let verdicts = self.store.verdicts_for_digest(digest).await?;
+        let has_verdict = |name: &str| {
+            verdicts
+                .iter()
+                .any(|v| v.adapter == name && v.status == "completed")
+        };
         let mut out = Vec::new();
-        for (d, _) in self.store.scanning_for_digest(digest).await? {
-            match self.scan_unavailable(&d, "a required scan failed").await {
+        for (d, a) in self.store.scanning_for_digest(digest).await? {
+            let required = self.required_for(&a.media_type);
+            let missing: Vec<&str> = required
+                .iter()
+                .map(|s| s.name.as_str())
+                .filter(|n| !has_verdict(n))
+                .collect();
+            let culprit = match adapter {
+                Some(name) if missing.contains(&name) => name,
+                Some(_) => continue,
+                None => match missing.first() {
+                    Some(n) => n,
+                    None => continue,
+                },
+            };
+            let note = if why == cause::UNSUPPORTED {
+                "a required adapter does not support this file"
+            } else {
+                "a required scan failed"
+            };
+            match self
+                .scan_unavailable(&d, note, unavailable_detail(Some(culprit), why))
+                .await
+            {
                 Ok(q) => out.push(q),
                 // Moved on meanwhile (another verdict arrived): leave it.
                 Err(e) if e.code == RegistryCode::ConflictRevision => {}
@@ -625,6 +961,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             None,
             None,
             Some(UNSCANNED),
+            None,
             None,
             &mut ob,
         )?;
@@ -659,7 +996,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     let moved_on = if allows_unscanned(repo) {
                         self.publish_unscanned(d).await
                     } else {
-                        self.scan_unavailable(d, NO_ADAPTER).await
+                        self.scan_unavailable(
+                            d,
+                            NO_ADAPTER,
+                            unavailable_detail(None, cause::UNCOVERED),
+                        )
+                        .await
                     };
                     match moved_on {
                         Ok(_) => moved += 1,
@@ -672,7 +1014,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         }
     }
 
-    async fn scan_unavailable(&self, d: &Decision, why: &str) -> Result<Decision> {
+    async fn scan_unavailable(&self, d: &Decision, why: &str, detail: Value) -> Result<Decision> {
         let repo = self
             .store
             .repository(d.repo_id)
@@ -687,6 +1029,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             None,
             Some(RegistryCode::LifecycleScannerUnavailable.as_str()),
             Some(why),
+            Some(detail),
             None,
             &mut ob,
         )?;
@@ -749,7 +1092,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .into_iter()
             .find(|m| m.removed_seq.is_none())
             .map(|m| m.id);
-        let w = self.plan(p, &repo, &d, t, Some(revision), reason, note, open, &mut ob)?;
+        let w = self.plan(
+            p,
+            &repo,
+            &d,
+            t,
+            Some(revision),
+            reason,
+            note,
+            None,
+            open,
+            &mut ob,
+        )?;
         let enqueued = !ob.jobs.is_empty();
         let out = self
             .store
@@ -780,6 +1134,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         expected_revision: Option<i64>,
         reason: Option<&str>,
         note: Option<&str>,
+        detail: Option<Value>,
         open_membership: Option<MembershipId>,
         ob: &mut Outbox,
     ) -> Result<TransitionWrite> {
@@ -793,6 +1148,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             // The operator's or the gate's own words, for the audit trail.
             if let (Some(n), Some(obj)) = (note, payload.as_object_mut()) {
                 obj.insert("note".to_owned(), Value::from(n));
+            }
+            // The reason's detail (error-codes.md: `{adapter, cause}` for
+            // scanner_unavailable, `{adapters, findings}` for
+            // policy.malicious, `{adapters}` for policy_denied).
+            if let (Some(d), Some(obj)) = (&detail, payload.as_object_mut()) {
+                obj.insert("detail".to_owned(), d.clone());
             }
             let mut e = ev_for(ty, p, repo, d, payload);
             if let Some(r) = reason {
@@ -860,7 +1221,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ));
                 MembershipOp::None
             }
-            Transition::ScannerFailed => {
+            Transition::ScannerFailed | Transition::Malicious => {
                 ob.event(decision_event(
                     ev::DECISION_QUARANTINED,
                     json!({ "decision_id": id, "from": from, "policy_revision": pol }),
@@ -1058,6 +1419,43 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         let body = self.blobs.open(&grant, range).await?;
         Ok(Download { file, body })
     }
+}
+
+/// The scan cause a priority band stands for (job-lease.yaml E03
+/// `ScanPayload.cause`; the `priority_band` label of
+/// `registry.scan.duration`).
+pub fn priority_band(prio: i64) -> &'static str {
+    use registry_types::event::priority;
+    match prio {
+        p if p <= priority::FIRST_FETCH => "first_fetch",
+        p if p <= priority::HOSTED_UPLOAD => "upload",
+        p if p <= priority::PRESCAN => "prescan",
+        _ => "rescan",
+    }
+}
+
+/// The `malware` findings of `adapters`' latest completed verdicts, as
+/// `{adapter, id, kind, severity}` (events.yaml E03 `findings`).
+fn malware_findings(verdicts: &[Verdict], adapters: &[String]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for a in adapters {
+        let latest = verdicts
+            .iter()
+            .filter(|v| &v.adapter == a && v.status == "completed")
+            .max_by_key(|v| (v.created_at, v.id));
+        let Some(v) = latest else { continue };
+        for f in v.envelope["findings"].as_array().into_iter().flatten() {
+            if f["kind"] == "malware" {
+                out.push(json!({
+                    "adapter": a,
+                    "id": f["id"],
+                    "kind": f["kind"],
+                    "severity": f["severity"],
+                }));
+            }
+        }
+    }
+    out
 }
 
 fn quarantined(digest: Digest, d: &Decision) -> Error {

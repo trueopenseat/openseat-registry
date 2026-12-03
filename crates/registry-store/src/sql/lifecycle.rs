@@ -451,6 +451,49 @@ impl LifecycleRepo for SqlStore {
             .collect()
     }
 
+    async fn current_for_digest(&self, digest: Digest) -> StoreResult<Vec<(Decision, Artifact)>> {
+        let rows = sqlx::query(
+            "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
+                d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
+                d.filename,
+                a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
+                a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
+                a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
+                a.purl AS a_purl, a.facts AS a_facts, a.script_digest AS a_script_digest
+             FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+             WHERE a.digest = $1 AND d.current = 1
+             ORDER BY d.id",
+        )
+        .bind(digest.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| Ok((decision_from(r)?, artifact_prefixed(r, "a_")?)))
+            .collect()
+    }
+
+    async fn put_blobs(&self, blobs: &[Blob]) -> StoreResult<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin().await?;
+        for b in blobs {
+            sqlx::query(
+                "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
+                 ON CONFLICT (digest) DO NOTHING",
+            )
+            .bind(b.digest.to_string())
+            .bind(b.size)
+            .bind(b.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(())
+    }
+
     async fn verdicts_for_digest(&self, digest: Digest) -> StoreResult<Vec<Verdict>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {VERDICT_COLS} FROM verdicts WHERE digest = $1 ORDER BY id"

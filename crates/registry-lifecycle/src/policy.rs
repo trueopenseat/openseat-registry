@@ -6,6 +6,11 @@ use registry_store::Verdict;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Allow,
+    /// A required adapter's latest verdict is `malicious`: never published,
+    /// quarantined (owner ruling OQ-31).
+    Quarantine {
+        adapters: Vec<String>,
+    },
     Deny {
         adapters: Vec<String>,
     },
@@ -26,12 +31,14 @@ pub trait Policy: Send + Sync {
     fn decide(&self, input: &PolicyInput<'_>) -> Outcome;
 }
 
-/// `builtin:required-clean@1`: allow when every required adapter's latest
-/// verdict is `clean`; deny when any is `findings` or `malicious`.
+/// `builtin:required-clean@2`: allow when every required adapter's latest
+/// verdict is `clean`; quarantine when any is `malicious` (OQ-31); else
+/// deny when any is `findings`. Revision 1 (E01) denied malicious files
+/// too; the revision names the rule a decision was made under.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RequiredClean;
 
-pub const BUILTIN_REVISION: &str = "builtin:required-clean@1";
+pub const BUILTIN_REVISION: &str = "builtin:required-clean@2";
 
 impl Policy for RequiredClean {
     fn revision(&self) -> String {
@@ -40,6 +47,7 @@ impl Policy for RequiredClean {
 
     fn decide(&self, input: &PolicyInput<'_>) -> Outcome {
         let mut bad = Vec::new();
+        let mut malicious = Vec::new();
         for adapter in input.required {
             let latest = input
                 .verdicts
@@ -48,11 +56,16 @@ impl Policy for RequiredClean {
                 .max_by_key(|v| (v.created_at, v.id));
             match latest.map(|v| v.verdict.as_str()) {
                 Some("clean") => {}
-                Some("findings" | "malicious") => bad.push(adapter.clone()),
+                Some("findings") => bad.push(adapter.clone()),
+                Some("malicious") => malicious.push(adapter.clone()),
                 _ => return Outcome::Pending,
             }
         }
-        if bad.is_empty() {
+        if !malicious.is_empty() {
+            Outcome::Quarantine {
+                adapters: malicious,
+            }
+        } else if bad.is_empty() {
             Outcome::Allow
         } else {
             Outcome::Deny { adapters: bad }
@@ -104,13 +117,31 @@ mod tests {
             decide(
                 &["a", "b"],
                 &[
-                    v("a", "malicious", "completed", 1),
+                    v("a", "findings", "completed", 1),
                     v("b", "findings", "completed", 1)
                 ]
             ),
             Outcome::Deny {
                 adapters: vec!["a".into(), "b".into()]
             }
+        );
+        // Malicious outranks findings: quarantined, never rejected (OQ-31).
+        assert_eq!(
+            decide(
+                &["a", "b"],
+                &[
+                    v("a", "malicious", "completed", 1),
+                    v("b", "findings", "completed", 1)
+                ]
+            ),
+            Outcome::Quarantine {
+                adapters: vec!["a".into()]
+            }
+        );
+        // Still pending while another required verdict is missing.
+        assert_eq!(
+            decide(&["a", "b"], &[v("a", "malicious", "completed", 1)]),
+            Outcome::Pending
         );
         // An adapter nobody requires does not count either way.
         assert_eq!(

@@ -98,7 +98,19 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-auth",
             "openseat-token",
             "openseat-oidc",
+            // E03 AD-71: the embedded OSV adapter (feature embedded-osv).
+            "registry-adapter-osv",
         ],
+    ),
+    // E03 (arch-epic-e03 Crate boundaries): adapters and the kit reach the
+    // server only through the lease API.
+    (
+        "registry-adapter-osv",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    (
+        "registry-adapter-kit",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
     ),
     ("openseat-starlark-host", &[]),
     (
@@ -119,12 +131,65 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// `starlark_map`, …).
 const EXTERNAL_ONLY: &[(&str, &[&str])] = &[("starlark", &["openseat-starlark-host"])];
 
+/// Workspace crates a crate's tests may use beyond [`ALLOWED`]: an
+/// adapter's tests start a registry in process to drive it, and run the
+/// conformance kit over it (E03 AD-72). Never a normal dependency.
+const DEV_ALLOWED: &[(&str, &[&str])] = &[(
+    "registry-adapter-osv",
+    &[
+        "registry-server",
+        "registry-testkit",
+        "registry-adapter-kit",
+        "registry-store",
+        "registry-blob",
+    ],
+)];
+
 /// Crates that may depend on a workspace crate only optionally (behind a
-/// feature), never in a default build.
+/// feature). Whether that feature may be a default one is
+/// [`NEVER_DEFAULT`]'s rule: `embedded-osv` is on by default (AD-23),
+/// `test-fixtures` never is.
 const OPTIONAL_ONLY: &[(&str, &str)] = &[
+    ("registry-server", "registry-testkit"),
+    ("registry-server", "registry-adapter-osv"),
+    ("registry-ext", "registry-testkit"),
+];
+
+/// Optional dependencies a crate's `default` features may never turn on
+/// (test fixtures stay out of every default and release build, AD-23,
+/// AD-36).
+const NEVER_DEFAULT: &[(&str, &str)] = &[
     ("registry-server", "registry-testkit"),
     ("registry-ext", "registry-testkit"),
 ];
+
+/// The optional dependencies `package`'s `default` features turn on,
+/// following features that enable other features.
+fn default_deps(package: &serde_json::Value) -> BTreeSet<String> {
+    let features = &package["features"];
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let mut todo = vec!["default".to_owned()];
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        for item in features[f.as_str()].as_array().into_iter().flatten() {
+            let Some(item) = item.as_str() else { continue };
+            if let Some(dep) = item.strip_prefix("dep:") {
+                out.insert(dep.to_owned());
+            } else if let Some((dep, _)) = item.split_once('/') {
+                out.insert(dep.trim_end_matches('?').to_owned());
+            } else if features.get(item).is_some() {
+                todo.push(item.to_owned());
+            } else {
+                // An implicit feature named after an optional dependency.
+                out.insert(item.to_owned());
+            }
+        }
+    }
+    out
+}
 
 /// Where `ReadGrant` may be constructed (AD-35).
 const GRANT_MAKERS: &[&str] = &[
@@ -185,8 +250,16 @@ fn check_deps() -> Result<(), Vec<String>> {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| vec![format!("cannot read cargo metadata: {e}")])?;
     let mut deps = BTreeMap::new();
+    let mut problems = Vec::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         let name = package["name"].as_str().unwrap_or_default().to_owned();
+        for dep in default_deps(package) {
+            if NEVER_DEFAULT.iter().any(|(n, d)| *n == name && *d == dep) {
+                problems.push(format!(
+                    "crate `{name}` may not turn on `{dep}` in its default features"
+                ));
+            }
+        }
         let on: BTreeSet<Dep> = package["dependencies"]
             .as_array()
             .into_iter()
@@ -201,7 +274,7 @@ fn check_deps() -> Result<(), Vec<String>> {
             .collect();
         deps.insert(name, on);
     }
-    let problems = violations(&deps);
+    problems.extend(violations(&deps));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -242,6 +315,12 @@ fn violations(deps: &BTreeMap<String, BTreeSet<Dep>>) -> Vec<String> {
                 continue;
             }
             if dep.dev && dep.name == *name {
+                continue;
+            }
+            let dev_allowed = DEV_ALLOWED
+                .iter()
+                .any(|(n, d)| n == name && d.contains(&dep.name.as_str()));
+            if dep.dev && dev_allowed {
                 continue;
             }
             if !allowed.contains(&dep.name.as_str()) {
@@ -329,6 +408,23 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 mod tests {
     use super::*;
 
+    /// Review F36: a default feature that turns on an optional dependency,
+    /// directly or through another feature, is found.
+    #[test]
+    fn default_features_are_followed() {
+        let p = serde_json::json!({ "features": {
+            "default": ["embedded-osv", "extra"],
+            "embedded-osv": ["dep:registry-adapter-osv"],
+            "extra": ["fixtures"],
+            "fixtures": ["registry-testkit/x"],
+            "test-fixtures": ["dep:other"]
+        }});
+        let on = default_deps(&p);
+        assert!(on.contains("registry-adapter-osv"));
+        assert!(on.contains("registry-testkit"));
+        assert!(!on.contains("other"));
+    }
+
     fn graph(edges: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<Dep>> {
         edges
             .iter()
@@ -366,6 +462,46 @@ mod tests {
             ("registry-worker-kit", &["registry-types", "openseat-error"]),
         ]);
         assert!(violations(&g).is_empty());
+    }
+
+    /// E03: an adapter reaches the server only through the lease API; its
+    /// tests may start one; the server links the OSV adapter only behind
+    /// its feature.
+    #[test]
+    fn adapters_never_link_the_server() {
+        let mut g = graph(&[
+            ("registry-server", &["registry-adapter-osv?"]),
+            (
+                "registry-adapter-osv",
+                &["registry-worker-kit", "registry-server"],
+            ),
+            ("registry-worker-kit", &[]),
+        ]);
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-adapter-osv` may not depend on `registry-server`"]
+        );
+        let osv = g.get_mut("registry-adapter-osv").unwrap();
+        osv.retain(|d| d.name != "registry-server");
+        osv.insert(Dep {
+            name: "registry-server".into(),
+            optional: false,
+            dev: true,
+        });
+        assert!(violations(&g).is_empty(), "a test may start a registry");
+        g.insert(
+            "registry-server".into(),
+            [Dep {
+                name: "registry-adapter-osv".into(),
+                optional: false,
+                dev: false,
+            }]
+            .into(),
+        );
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-server` may depend on `registry-adapter-osv` only behind a feature"]
+        );
     }
 
     #[test]

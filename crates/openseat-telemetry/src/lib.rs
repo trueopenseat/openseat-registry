@@ -23,6 +23,16 @@ pub mod names {
     pub const AUTH_LOOKUP_DURATION: &str = "registry.auth.lookup.duration";
     /// Refused credentials, by reason.
     pub const AUTH_FAILURES: &str = "registry.auth.failures";
+    /// E03 (AD-72, R14): a scan from enqueue to its verdict recorded,
+    /// by adapter, egress class and priority band.
+    pub const SCAN_DURATION: &str = "registry.scan.duration";
+    /// E03 (story 3.1 review F14): an adapter's data age, in seconds since
+    /// its newest entry was written, by adapter.
+    pub const SCAN_DB_AGE: &str = "registry.scan.db_age";
+    /// E03 (story 3.1 review F1, F14): 1 when an adapter's data lets it
+    /// lease, 0 while it is paused (data empty or older than
+    /// `feed.max_age`), by adapter and state.
+    pub const SCAN_DB_READY: &str = "registry.scan.db_ready";
     /// A download-log row from enqueue to its commit (AD-53; the AD-19
     /// budget is a p95 of 50 ms).
     pub const DOWNLOAD_LOG_COMMIT_DURATION: &str = "registry.download_log.commit.duration";
@@ -36,6 +46,9 @@ pub mod names {
         JOBS_LEASE_AGE,
         AUTH_LOOKUP_DURATION,
         AUTH_FAILURES,
+        SCAN_DURATION,
+        SCAN_DB_AGE,
+        SCAN_DB_READY,
         DOWNLOAD_LOG_COMMIT_DURATION,
         DOWNLOAD_LOG_BATCH_SIZE,
     ];
@@ -49,6 +62,10 @@ pub mod attr {
     pub const STATUS: &str = "status";
     pub const RESULT: &str = "result";
     pub const REASON: &str = "reason";
+    pub const ADAPTER: &str = "adapter";
+    pub const EGRESS: &str = "egress";
+    pub const PRIORITY_BAND: &str = "priority_band";
+    pub const STATE: &str = "state";
 }
 
 const SECONDS: &[f64] = &[
@@ -77,6 +94,9 @@ pub struct Metrics {
     pub jobs_lease_age: Histogram<f64>,
     pub auth_lookup_duration: Histogram<f64>,
     pub auth_failures: Counter<u64>,
+    pub scan_duration: Histogram<f64>,
+    pub scan_db_age: Gauge<f64>,
+    pub scan_db_ready: Gauge<i64>,
     pub download_log_commit_duration: Histogram<f64>,
     pub download_log_batch_size: Histogram<f64>,
 }
@@ -119,6 +139,23 @@ impl Metrics {
             auth_failures: meter
                 .u64_counter(names::AUTH_FAILURES)
                 .with_description("Refused credentials, by reason.")
+                .build(),
+            scan_duration: seconds(
+                names::SCAN_DURATION,
+                "Time from a scan's enqueue to its verdict recorded (queue wait and execution).",
+            ),
+            scan_db_age: meter
+                .f64_gauge(names::SCAN_DB_AGE)
+                .with_unit("s")
+                .with_description(
+                    "Age of an adapter's data: time since its newest entry was written.",
+                )
+                .build(),
+            scan_db_ready: meter
+                .i64_gauge(names::SCAN_DB_READY)
+                .with_description(
+                    "1 when an adapter's data lets it lease scan jobs; 0 while empty or stale.",
+                )
                 .build(),
             download_log_commit_duration: meter
                 .f64_histogram(names::DOWNLOAD_LOG_COMMIT_DURATION)
@@ -185,6 +222,34 @@ impl Metrics {
     pub fn auth_failed(&self, reason: &str) {
         self.auth_failures
             .add(1, &[KeyValue::new(attr::REASON, reason.to_owned())]);
+    }
+
+    /// One scan verdict recorded, `duration` after its job was enqueued.
+    pub fn scan_finished(&self, duration: Duration, adapter: &str, egress: &str, band: &str) {
+        self.scan_duration.record(
+            duration.as_secs_f64(),
+            &[
+                KeyValue::new(attr::ADAPTER, adapter.to_owned()),
+                KeyValue::new(attr::EGRESS, egress.to_owned()),
+                KeyValue::new(attr::PRIORITY_BAND, band.to_owned()),
+            ],
+        );
+    }
+
+    /// An adapter's data status: its age (`None`: no data, not recorded)
+    /// and whether it leases (`state`: `ready`, `empty` or `stale`).
+    pub fn scan_data(&self, adapter: &str, age: Option<Duration>, state: &str) {
+        let by = [KeyValue::new(attr::ADAPTER, adapter.to_owned())];
+        if let Some(age) = age {
+            self.scan_db_age.record(age.as_secs_f64(), &by);
+        }
+        self.scan_db_ready.record(
+            i64::from(state == "ready"),
+            &[
+                KeyValue::new(attr::ADAPTER, adapter.to_owned()),
+                KeyValue::new(attr::STATE, state.to_owned()),
+            ],
+        );
     }
 
     /// One download-log row committed (`result`: `ok` or `error`).
@@ -334,6 +399,29 @@ mod tests {
             names.contains(&names::INDEX_SERVE_DURATION.to_owned()),
             "{names:?}"
         );
+    }
+
+    /// Story 3.1 review F14: the data-age and readiness gauges export.
+    #[test]
+    fn scan_data_gauges_are_exported() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = Metrics::new(&provider.meter(SCOPE));
+        metrics.scan_data("osv", Some(Duration::from_secs(90)), "ready");
+        provider.force_flush().unwrap();
+        let names: Vec<String> = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .map(|m| m.name().to_owned())
+            .collect();
+        for n in [names::SCAN_DB_AGE, names::SCAN_DB_READY] {
+            assert!(names.contains(&n.to_owned()), "{n}: {names:?}");
+        }
     }
 
     #[test]

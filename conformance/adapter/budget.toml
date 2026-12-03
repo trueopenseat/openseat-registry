@@ -1,0 +1,25 @@
+# The scan-latency budget (story 3.1 crit 9; E03 R14, AD-72): mirrors
+# scanner-adapter.yaml `budget.metadata_class_required` (p95 <= 3 s,
+# p99 <= 8 s from enqueue to verdict for required metadata- and
+# none-class adapters). The load run
+# (crates/registry-server/tests/load_scan.rs) measures
+# registry.scan.duration{adapter, egress} against it, with first-fetch
+# p95 and install success per hold.
+
+[budget]
+p95_ms = 3000
+p99_ms = 8000
+
+# First fetches of never-seen files through a stub proxy, with `osv` as
+# the only required adapter, per hold (PyPI-like 12 s, others 30 s).
+[[runs]]
+name = "hold-12s"
+hold = "12s"
+files = 24
+concurrency = 6
+
+[[runs]]
+name = "hold-30s"
+hold = "30s"
+files = 24
+concurrency = 6

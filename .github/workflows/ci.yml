@@ -74,15 +74,27 @@ jobs:
           name: conformance-reports
           path: target/tmp/conformance/
           if-no-files-found: warn
+      # Story 3.1 crit 8 (E03 R11, OKR-5): the adapter conformance kit ran
+      # in the Test step over the OSV adapter (its own process and
+      # embedded), the E01 stub and a content-class stub; crit 9 (R14):
+      # the scan-latency load run wrote load-scan-report.json above.
+      # Publish the kit's matrix.
+      - name: Adapter conformance kit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapter-conformance-reports
+          path: target/conformance/adapter/
+          if-no-files-found: warn
 
   # The suites that can run on Postgres (story 1.1 crit 9, story 1.2 crit
   # 1-9, story 1.3 crit 1-7, story 1.4, story 2.1 crit 1-7; spine Stack
-  # range 16–18; story 2.2 crit 1-7): the store conformance suite, the
-  # end-to-end suite, the proxy suite, the lease API suite, the virtual and
-  # snapshot suite, the scheduler suite, the auth suite (with its route
-  # sweep), the client harness's auth scenarios, the load suite's auth
-  # lookup run, the sign-in suite, the audit and download-log suite and
-  # the download-log load run. They are
+  # range 16–18; story 2.2 crit 1-7; story 3.1): the store conformance
+  # suite, the end-to-end suite, the proxy suite, the lease API suite, the
+  # virtual and snapshot suite, the scheduler suite, the auth suite (with
+  # its route sweep), the trust suite, the client harness's auth
+  # scenarios, the load suite's auth lookup run, the sign-in suite, the
+  # audit and download-log suite and the download-log load run. They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -126,6 +138,11 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test scheduler --locked
       - name: Tokens, grants and the uniform 401 on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test auth --locked
+      # Story 3.1 crit 1 and 4-7 (E03 R1, R2, R11): adapter registrations,
+      # shared verdicts, advisory and content-egress scheduling, and the
+      # outage scenario on two serving replicas.
+      - name: Trust pipeline (story 3.1) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test trust --locked
       # Story 2.1 crit 7: the harness's auth scenarios and the auth lookup
       # p95, on Postgres (the SQLite runs are in test-sqlite).
       - name: Client conformance auth scenarios on Postgres ${{ matrix.postgres }}
