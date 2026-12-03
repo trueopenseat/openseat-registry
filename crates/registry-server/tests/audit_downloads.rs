@@ -384,10 +384,17 @@ async fn crit5_downloads_are_logged_before_their_bytes() {
             assert_eq!(r.status(), StatusCode::OK);
             r.bytes().await.unwrap();
         }
+        // The flusher runs every `flush_every` (1 s): a flush can land
+        // between the three downloads, so wait for all three to be counted
+        // (they fold into the same aggregate row), not for the first flush.
         let mut agg = Value::Null;
         for _ in 0..100 {
             agg = downloads(&reg, &format!("digest={digest}&repo=default/pub")).await;
-            if agg["aggregates"].as_array().is_some_and(|a| !a.is_empty()) {
+            let counted: i64 = agg["aggregates"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x["count"].as_i64()).sum())
+                .unwrap_or(0);
+            if counted >= 3 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
