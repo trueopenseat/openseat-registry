@@ -69,7 +69,7 @@ fn ms(d: Duration) -> i64 {
 }
 
 /// Housekeeping that need not run every tick (staging sweep, dead-scan
-/// sweep, sign-in sweep) runs every this many ticks: once a minute at the default tick.
+/// sweep, sign-in and jti sweeps) runs every this many ticks: once a minute at the default tick.
 const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
@@ -205,6 +205,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_dead_scans(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
+        sweep_federation_jti(state).await;
     }
     Ok(())
 }
@@ -233,6 +234,13 @@ async fn sweep_dead_scans(state: &AppState) {
 
 /// Deletes expired pending sign-ins and long-ended sessions (story 2.2
 /// review F10: moved here from `/oauth/login`, which ran it per request).
+/// Exchanged `jti`s an hour past their subject token's expiry (AD-54).
+async fn sweep_federation_jti(state: &AppState) {
+    if let Err(e) = state.federation.sweep(state.clock.now()).await {
+        tracing::warn!(error = %e, "sweeping exchanged jti records failed");
+    }
+}
+
 async fn sweep_sign_ins(state: &AppState) {
     if let Err(e) = registry_auth::signin::sweep(&state.store, state.clock.now()).await {
         tracing::warn!(error = %e, "sweeping old sign-ins failed");

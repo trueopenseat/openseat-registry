@@ -37,6 +37,12 @@ pub const ROLE_REVOKED: &str = "role.revoked";
 pub const TOKEN_ISSUED: &str = "token.issued";
 /// E02: a token was revoked.
 pub const TOKEN_REVOKED: &str = "token.revoked";
+/// E02: a federation rule (trusted publishing or Hub) was saved.
+pub const FEDERATION_RULE_CREATED: &str = "federation_rule.created";
+/// E02: a federation rule changed.
+pub const FEDERATION_RULE_UPDATED: &str = "federation_rule.updated";
+/// E02: a federation rule was deleted (its tokens stop working).
+pub const FEDERATION_RULE_DELETED: &str = "federation_rule.deleted";
 
 /// E03: start-up saw a scanner registration `scanner_registrations` did
 /// not hold (scanner-adapter.yaml; story 3.1 crit 1).
@@ -61,6 +67,7 @@ pub mod subject {
     pub const ROLE_BINDING: &str = "role_binding";
     pub const TOKEN: &str = "token";
     pub const SESSION: &str = "session";
+    pub const FEDERATION_RULE: &str = "federation_rule";
     /// E03: an adapter registration (id = its name).
     pub const SCANNER: &str = "scanner";
 }

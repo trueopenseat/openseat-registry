@@ -325,3 +325,45 @@ count = "int"
 name = "text"
 registration = "text"
 updated_at = "int"
+
+# 0009_federation (E02 story 2.3).
+[tables.federation_rules]
+id = "text"
+created_at = "int"
+updated_at = "int"
+revision = "int"
+name = "text"
+kind = "text"
+issuer = "text"
+audience = "text"
+matchers = "text"
+grants = "text"
+max_ttl_ms = "int"
+scope_org_id = "text?"
+priority = "int"
+enabled = "int"
+created_by_kind = "text"
+created_by_id = "text?"
+jwks_checked_at = "int"
+
+[tables.federation_jwks]
+issuer = "text"
+discovery = "text"
+jwks = "text"
+fetched_at = "int"
+
+[tables.federation_jti]
+issuer = "text"
+jti = "text"
+expires_at = "int"
+
+[tables.publish_holds]
+decision_id = "text"
+repo_id = "text"
+artifact_id = "text"
+created_at = "int"
+staged_by_kind = "text"
+staged_by_id = "text?"
+released_at = "int?"
+released_by_kind = "text?"
+released_by_id = "text?"

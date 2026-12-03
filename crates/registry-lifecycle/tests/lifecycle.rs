@@ -110,6 +110,7 @@ async fn staged(
             &blob,
             serde_json::json!({}),
             Source::Upload,
+            false,
         )
         .await
         .unwrap()

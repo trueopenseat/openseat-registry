@@ -12,6 +12,7 @@
 //! file that keeps a second process off the database.
 
 mod downloads;
+mod federation;
 mod identity;
 mod jobs;
 mod lifecycle;
@@ -58,6 +59,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0007_sessions_and_logs.sql"),
     ),
     (8, include_str!("../../migrations/sqlite/0008_trust.sql")),
+    (
+        9,
+        include_str!("../../migrations/sqlite/0009_federation.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -83,6 +88,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/postgres/0007_sessions_and_logs.sql"),
     ),
     (8, include_str!("../../migrations/postgres/0008_trust.sql")),
+    (
+        9,
+        include_str!("../../migrations/postgres/0009_federation.sql"),
+    ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).

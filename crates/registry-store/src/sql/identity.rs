@@ -1,6 +1,6 @@
 //! `users`, `role_bindings` and `tokens` (E02 AD-47..AD-50).
 
-use super::{SqlStore, get, json, map_error, parsed, write_outbox};
+use super::{SqlStore, get, json, json_opt, map_error, parsed, write_outbox};
 use crate::model::{
     OidcLogin, Outbox, RoleBinding, SessionRow, SignInUser, SignInWrite, TokenFilter, TokenRow,
     User,
@@ -15,7 +15,8 @@ const USER_COLS: &str = "id, created_at, updated_at, revision, login, display_na
 const BINDING_COLS: &str =
     "id, created_at, user_id, role, resource, source, granted_by_kind, granted_by_id";
 const TOKEN_COLS: &str = "id, created_at, kind, name, hash, hint, grants, owner_kind, owner_id, \
-    expires_at, revoked_at, revoked_by_kind, revoked_by_id, created_by_kind, created_by_id";
+    expires_at, revoked_at, revoked_by_kind, revoked_by_id, created_by_kind, created_by_id, \
+    fed_issuer, fed_subject, fed_jti, fed_claims";
 
 fn user_from(r: &AnyRow) -> StoreResult<User> {
     Ok(User {
@@ -138,7 +139,48 @@ fn token_from(r: &AnyRow) -> StoreResult<TokenRow> {
         revoked_by_id: get(r, "revoked_by_id")?,
         created_by_kind: get(r, "created_by_kind")?,
         created_by_id: get(r, "created_by_id")?,
+        fed_issuer: get(r, "fed_issuer")?,
+        fed_subject: get(r, "fed_subject")?,
+        fed_jti: get(r, "fed_jti")?,
+        fed_claims: json_opt(r, "fed_claims")?,
     })
+}
+
+/// Inserts a token row inside `tx`.
+pub(super) async fn insert_token_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+    t: &TokenRow,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO tokens (id, created_at, kind, name, hash, hint, grants, owner_kind,
+            owner_id, expires_at, revoked_at, revoked_by_kind, revoked_by_id,
+            created_by_kind, created_by_id, fed_issuer, fed_subject, fed_jti, fed_claims)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+            $18, $19)",
+    )
+    .bind(t.id.to_string())
+    .bind(t.created_at)
+    .bind(t.kind.clone())
+    .bind(t.name.clone())
+    .bind(t.hash.clone())
+    .bind(t.hint.clone())
+    .bind(t.grants.to_string())
+    .bind(t.owner_kind.clone())
+    .bind(t.owner_id.clone())
+    .bind(t.expires_at)
+    .bind(t.revoked_at)
+    .bind(t.revoked_by_kind.clone())
+    .bind(t.revoked_by_id.clone())
+    .bind(t.created_by_kind.clone())
+    .bind(t.created_by_id.clone())
+    .bind(t.fed_issuer.clone())
+    .bind(t.fed_subject.clone())
+    .bind(t.fed_jti.clone())
+    .bind(t.fed_claims.as_ref().map(ToString::to_string))
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
 }
 
 impl IdentityRepo for SqlStore {
@@ -259,30 +301,7 @@ impl IdentityRepo for SqlStore {
 
     async fn insert_token(&self, t: &TokenRow, outbox: Outbox, now: Millis) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        sqlx::query(
-            "INSERT INTO tokens (id, created_at, kind, name, hash, hint, grants, owner_kind,
-                owner_id, expires_at, revoked_at, revoked_by_kind, revoked_by_id,
-                created_by_kind, created_by_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
-        )
-        .bind(t.id.to_string())
-        .bind(t.created_at)
-        .bind(t.kind.clone())
-        .bind(t.name.clone())
-        .bind(t.hash.clone())
-        .bind(t.hint.clone())
-        .bind(t.grants.to_string())
-        .bind(t.owner_kind.clone())
-        .bind(t.owner_id.clone())
-        .bind(t.expires_at)
-        .bind(t.revoked_at)
-        .bind(t.revoked_by_kind.clone())
-        .bind(t.revoked_by_id.clone())
-        .bind(t.created_by_kind.clone())
-        .bind(t.created_by_id.clone())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        insert_token_tx(&mut tx, t).await?;
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())

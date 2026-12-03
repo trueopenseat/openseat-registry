@@ -101,6 +101,11 @@ pub enum CallerKind {
     User,
     /// A worker token: leases jobs, never reads repositories.
     Worker,
+    /// A trusted-publishing token minted by `/oauth/token` from a `ci`
+    /// federation rule (AD-54).
+    Federated,
+    /// A `hub_job` token minted from a `hub` rule (read only in E02).
+    HubJob,
 }
 
 /// The caller of one request.
@@ -162,6 +167,25 @@ impl Caller {
             grants: owner,
             expires_at: None,
             session_id: Some(session_id),
+        }
+    }
+
+    /// A token minted from a federation rule: `grants` ∩ the rule's
+    /// current grants (AD-50). `kind` is [`CallerKind::Federated`] or
+    /// [`CallerKind::HubJob`].
+    pub fn federated(
+        kind: CallerKind,
+        principal: Principal,
+        grants: Vec<Grant>,
+        rule: Vec<Grant>,
+    ) -> Self {
+        Self {
+            principal,
+            kind,
+            rights: Rights::Sets(vec![grants.clone(), rule]),
+            grants,
+            expires_at: None,
+            session_id: None,
         }
     }
 
@@ -276,14 +300,62 @@ impl Caller {
         }
     }
 
-    /// The read gate, then `a` on `t`: an anonymous caller gets `401`
+    /// Whether the caller holds a write action (anything but `read` and
+    /// `jobs:lease`) on the repository of `t` or something in it, in every
+    /// rights set: it knows the repository exists, so a refused write is
+    /// a `403`, not the `401` of a stranger (story 2.3; a stage-only CI
+    /// token asking to publish).
+    pub fn writes_in(&self, t: &Target) -> bool {
+        let Some((org, repo, _)) = t.repository() else {
+            return false;
+        };
+        if self.kind == CallerKind::Worker {
+            return false;
+        }
+        let touches = |r: &Resource| match r {
+            Resource::Installation => true,
+            Resource::Org(o) => o == org,
+            Resource::Repo(o, r) | Resource::Package(o, r, _) => o == org && r == repo,
+            Resource::Pool(_) => false,
+        };
+        match &self.rights {
+            Rights::None => false,
+            Rights::All => true,
+            Rights::Sets(sets) => {
+                !sets.is_empty()
+                    && sets.iter().all(|s| {
+                        s.iter().any(|g| {
+                            !matches!(g.action, Action::Read | Action::JobsLease)
+                                && touches(&g.resource)
+                        })
+                    })
+            }
+        }
+    }
+
+    /// The gate of a write to `t`: the read gate, or a caller that
+    /// [`Caller::writes_in`] the repository. Index and download routes
+    /// keep the plain read gate.
+    pub fn write_gate(&self, t: &Target) -> Result<(), Error> {
+        match self.read_gate(t) {
+            Ok(()) => Ok(()),
+            Err(_) if self.writes_in(t) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The write gate, then `a` on `t`: an anonymous caller gets `401`
     /// (so clients send their credential), anyone else lacking `a` gets
     /// `403 auth.forbidden {action, resource}`.
     pub fn require(&self, a: Action, t: &Target) -> Result<(), Error> {
         if self.is_anonymous() {
             return Err(unauthorized());
         }
-        self.read_gate(t)?;
+        if a == Action::Read {
+            self.read_gate(t)?;
+        } else {
+            self.write_gate(t)?;
+        }
         if self.can(a, t) {
             Ok(())
         } else {
@@ -556,5 +628,64 @@ mod tests {
                 .is_ok()
         );
         assert!(Caller::anonymous().covers(&[g("read", "acme/x")]).is_err());
+    }
+
+    #[test]
+    fn a_stage_only_federated_token_stages_and_is_refused_the_rest() {
+        let rule = vec![g("stage", "acme/internal/acmeutils")];
+        let c = Caller::federated(
+            CallerKind::Federated,
+            Principal::federated("r1", "t1"),
+            rule.clone(),
+            rule,
+        );
+        assert!(c.require(Action::Stage, &pkg("acmeutils")).is_ok());
+        for a in [Action::Publish, Action::DistTag] {
+            let e = c.require(a, &pkg("acmeutils")).unwrap_err();
+            assert_eq!(e.code, RegistryCode::AuthForbidden, "{a}");
+            assert_eq!(e.detail.unwrap()["action"], a.as_str());
+        }
+        // It may not read the private repository: downloads and index
+        // routes keep the read gate.
+        assert_eq!(
+            c.read_gate(&PRIVATE).unwrap_err().code,
+            RegistryCode::AuthUnauthorized
+        );
+        assert_eq!(
+            c.require(Action::Read, &PRIVATE).unwrap_err().code,
+            RegistryCode::AuthUnauthorized
+        );
+        // Another repository is a stranger's 401.
+        let other = Target::Package {
+            org: "acme",
+            repo: "other",
+            public: false,
+            package: "acmeutils",
+        };
+        assert_eq!(
+            c.require(Action::Publish, &other).unwrap_err().code,
+            RegistryCode::AuthUnauthorized
+        );
+        // The rule's current grants bound it: a rule narrowed to nothing
+        // here leaves nothing.
+        let narrowed = Caller::federated(
+            CallerKind::Federated,
+            Principal::federated("r1", "t1"),
+            vec![g("stage", "acme/internal/acmeutils")],
+            vec![g("stage", "acme/elsewhere/other")],
+        );
+        assert_eq!(
+            narrowed
+                .require(Action::Stage, &pkg("acmeutils"))
+                .unwrap_err()
+                .code,
+            RegistryCode::AuthUnauthorized
+        );
+        // A worker token never passes the write gate.
+        let w = Caller::worker(
+            Principal::worker_token("w1"),
+            vec![g("jobs:lease", "pool/scanners")],
+        );
+        assert!(!w.writes_in(&pkg("acmeutils")));
     }
 }

@@ -2,13 +2,13 @@
 //! `Authorization` header goes through [`Authn::resolve`], and nothing
 //! else reads it.
 
-use crate::caller::Caller;
+use crate::caller::{Caller, CallerKind};
 use crate::grant::{Grant, Resource};
 use crate::role::Role;
 use crate::unauthorized;
 use base64::Engine;
 use openseat_telemetry::Metrics;
-use registry_store::{BootstrapRepo, IdentityRepo, TokenRow};
+use registry_store::{BootstrapRepo, FederationRepo, IdentityRepo, TokenRow};
 use registry_types::id::RowId;
 use registry_types::{Error, Millis, Principal};
 use std::time::Instant;
@@ -17,6 +17,10 @@ use std::time::Instant;
 pub mod kinds {
     pub const PERSONAL: &str = "personal";
     pub const WORKER: &str = "worker";
+    /// Minted by `/oauth/token` from a `ci` rule (story 2.3).
+    pub const TRUSTED_PUBLISHING: &str = "trusted_publishing";
+    /// Minted from a `hub` rule (E02: read only; E11 profiles it).
+    pub const HUB_JOB: &str = "hub_job";
 }
 
 /// Resolves credentials against the store, per request (no cache).
@@ -103,7 +107,7 @@ pub fn owner_rights(bindings: &[registry_store::RoleBinding]) -> Vec<Grant> {
     out
 }
 
-impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
+impl<S: IdentityRepo + BootstrapRepo + FederationRepo> Authn<S> {
     pub fn new(store: S, metrics: Metrics) -> Self {
         Self { store, metrics }
     }
@@ -261,7 +265,40 @@ impl<S: IdentityRepo + BootstrapRepo> Authn<S> {
                 Ok(Caller::worker(Principal::worker_token(&token_id), grants)
                     .expiring(row.expires_at))
             }
-            // Kinds minted by /oauth/token arrive with stories 2.3 and E11.
+            (kind @ (kinds::TRUSTED_PUBLISHING | kinds::HUB_JOB), "federation_rule") => {
+                // Owner rights: the rule's current grants while it exists
+                // and is enabled (AD-50); else the token is disowned.
+                let rule_id: RowId = row
+                    .owner_id
+                    .as_deref()
+                    .and_then(|i| i.parse().ok())
+                    .ok_or(Ok(Refusal::Disabled))?;
+                let rule = self
+                    .store
+                    .federation_rule(rule_id)
+                    .await
+                    .map_err(|e| Err(e.into()))?
+                    .filter(|r| r.enabled)
+                    .ok_or(Ok(Refusal::Disabled))?;
+                let owner = Grant::parse_list(&rule.grants, "grants").map_err(|e| {
+                    tracing::warn!(rule = %rule.id, error = %e.message, "a stored rule's grants do not parse; refused");
+                    Ok(Refusal::Disabled)
+                })?;
+                let rule_id = rule.id.to_string();
+                let (kind, principal) = if kind == kinds::TRUSTED_PUBLISHING {
+                    (
+                        CallerKind::Federated,
+                        Principal::federated(&rule_id, &token_id),
+                    )
+                } else {
+                    (
+                        CallerKind::HubJob,
+                        Principal::hub_workload(&rule_id, &token_id),
+                    )
+                };
+                Ok(Caller::federated(kind, principal, grants, owner).expiring(row.expires_at))
+            }
+            // `julia_refresh` arrives with E09.
             _ => Err(Ok(Refusal::Unknown)),
         }
     }

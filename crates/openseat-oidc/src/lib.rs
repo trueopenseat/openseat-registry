@@ -369,6 +369,173 @@ impl Provider {
     }
 }
 
+/// Why a federated issuer's keys could not be read: the step
+/// (`discovery` or `jwks`) and the problem, in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeysError {
+    pub step: &'static str,
+    pub problem: String,
+}
+
+impl std::fmt::Display for KeysError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.step, self.problem)
+    }
+}
+
+/// Why a federated token did not verify against its issuer's keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeysVerifyError {
+    /// The token, its algorithm, its key or its signature.
+    Token(jws::VerifyError),
+    /// The JWKS refetch for an unknown key failed.
+    Unreachable(KeysError),
+}
+
+/// A federated issuer's signing keys (trusted publishing; the Hub reuses
+/// it): discovery needs only `issuer` and `jwks_uri` (a CI issuer such as
+/// GitHub Actions has no authorization or token endpoint), and an unknown
+/// `kid` refetches the JWKS at most once per interval.
+pub struct IssuerKeys {
+    pub issuer: String,
+    pub jwks_uri: String,
+    /// The keys, and when they were last fetched (`None`: loaded from a
+    /// cache, so the first unknown key may refetch at once).
+    keys: Mutex<(jws::Jwks, Option<Instant>)>,
+}
+
+/// What [`IssuerKeys::discover`] read: the keys and both documents (to
+/// cache them).
+pub struct DiscoveredKeys {
+    pub keys: IssuerKeys,
+    pub discovery: Value,
+    pub jwks: Value,
+}
+
+fn keys_error(step: &'static str, problem: impl Into<String>) -> KeysError {
+    KeysError {
+        step,
+        problem: problem.into(),
+    }
+}
+
+impl IssuerKeys {
+    /// Reads `<issuer>/.well-known/openid-configuration`, which must name
+    /// exactly `issuer` and an acceptable `jwks_uri`, then the JWKS, which
+    /// must hold a key for one of `algorithms`.
+    pub fn discover(
+        fetch: &dyn Fetch,
+        issuer: &str,
+        algorithms: &[&str],
+    ) -> std::result::Result<DiscoveredKeys, KeysError> {
+        if !acceptable_url(issuer) {
+            return Err(keys_error(
+                "discovery",
+                "an issuer is an https:// URL (http:// only on a loopback host)",
+            ));
+        }
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            issuer.trim_end_matches('/')
+        );
+        let discovery = fetch
+            .get_json(&url)
+            .map_err(|e| keys_error("discovery", e.to_string()))?;
+        if discovery["issuer"].as_str() != Some(issuer) {
+            return Err(keys_error(
+                "discovery",
+                "the discovery document names another issuer",
+            ));
+        }
+        let jwks_uri = discovery["jwks_uri"]
+            .as_str()
+            .filter(|u| acceptable_url(u))
+            .ok_or_else(|| keys_error("discovery", "no https:// jwks_uri"))?
+            .to_owned();
+        let jwks = fetch
+            .get_json(&jwks_uri)
+            .map_err(|e| keys_error("jwks", e.to_string()))?;
+        let parsed = jws::Jwks::parse(&jwks).map_err(|e| keys_error("jwks", e))?;
+        if !parsed.has_key_for(algorithms) {
+            return Err(keys_error(
+                "jwks",
+                format!(
+                    "no key for an allowed algorithm ({})",
+                    algorithms.join(", ")
+                ),
+            ));
+        }
+        Ok(DiscoveredKeys {
+            keys: IssuerKeys {
+                issuer: issuer.to_owned(),
+                jwks_uri,
+                keys: Mutex::new((parsed, Some(Instant::now()))),
+            },
+            discovery,
+            jwks,
+        })
+    }
+
+    /// Keys from cached documents (read back after a restart); `None`
+    /// when they do not parse.
+    pub fn from_cached(issuer: &str, discovery: &Value, jwks: &Value) -> Option<Self> {
+        let jwks_uri = discovery["jwks_uri"]
+            .as_str()
+            .filter(|u| acceptable_url(u))?
+            .to_owned();
+        let parsed = jws::Jwks::parse(jwks).ok()?;
+        Some(IssuerKeys {
+            issuer: issuer.to_owned(),
+            jwks_uri,
+            keys: Mutex::new((parsed, None)),
+        })
+    }
+
+    /// Verifies a compact JWS with these keys and returns its claims. An
+    /// unknown `kid` refetches the JWKS once when the last fetch is at
+    /// least `min_refresh` old (claimed under the lock, so concurrent
+    /// tokens do not refetch again), and then the new JWKS document comes
+    /// back too, to be cached.
+    pub fn verify(
+        &self,
+        fetch: &dyn Fetch,
+        token: &str,
+        algorithms: &[&str],
+        min_refresh: Duration,
+    ) -> std::result::Result<(Value, Option<Value>), KeysVerifyError> {
+        let first = {
+            let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            jws::verify(token, &keys.0, algorithms)
+        };
+        match first {
+            Err(jws::VerifyError::UnknownKey) => {
+                let claimed = {
+                    let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+                    let stale = keys.1.is_none_or(|t| t.elapsed() >= min_refresh);
+                    if stale {
+                        keys.1 = Some(Instant::now());
+                    }
+                    stale
+                };
+                if !claimed {
+                    return Err(KeysVerifyError::Token(jws::VerifyError::UnknownKey));
+                }
+                let doc = fetch
+                    .get_json(&self.jwks_uri)
+                    .map_err(|e| KeysVerifyError::Unreachable(keys_error("jwks", e.to_string())))?;
+                let parsed = jws::Jwks::parse(&doc)
+                    .map_err(|e| KeysVerifyError::Unreachable(keys_error("jwks", e)))?;
+                let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+                keys.0 = parsed;
+                jws::verify(token, &keys.0, algorithms)
+                    .map(|claims| (claims, Some(doc)))
+                    .map_err(KeysVerifyError::Token)
+            }
+            other => other.map(|c| (c, None)).map_err(KeysVerifyError::Token),
+        }
+    }
+}
+
 /// Checks an ID token's claims (signature already verified).
 pub fn check_id_claims(claims: &Value, e: &Expect<'_>) -> Result<()> {
     let bad = |m: &str| Err(OidcError::Invalid(m.to_owned()));
@@ -664,5 +831,94 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode("a+b:p%3Aw")
             )
         });
+    }
+
+    #[test]
+    fn issuer_keys_need_only_a_jwks_uri_and_refetch_once_for_a_rotated_key() {
+        let (old, old_jwk) = key("k1");
+        let (new, new_jwk) = key("k2");
+        let (never, _) = key("k3");
+        let idp = FakeIdp::new(json!({ "keys": [old_jwk] }));
+        // A CI issuer's discovery: no authorization or token endpoint.
+        *idp.discovery.lock().unwrap() =
+            json!({ "issuer": ISSUER, "jwks_uri": format!("{ISSUER}/jwks") });
+        let algs = ["ES256"];
+        let found = IssuerKeys::discover(&idp, ISSUER, &algs).unwrap();
+        assert_eq!(found.jwks["keys"][0]["kid"], "k1");
+        let keys = found.keys;
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 1);
+        let (claims, refreshed) = keys
+            .verify(&idp, &token(&old, "k1"), &algs, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!((claims["sub"].as_str(), refreshed), (Some("u1"), None));
+        // Rotated: k2 replaces k1.
+        *idp.jwks.lock().unwrap() = Some(json!({ "keys": [new_jwk] }));
+        let (_, refreshed) = keys
+            .verify(&idp, &token(&new, "k2"), &algs, Duration::ZERO)
+            .unwrap();
+        assert_eq!(refreshed.unwrap()["keys"][0]["kid"], "k2");
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2, "one refetch");
+        // A key never published is refused, after at most one refetch per
+        // interval.
+        assert_eq!(
+            keys.verify(&idp, &token(&never, "k3"), &algs, Duration::from_secs(60))
+                .unwrap_err(),
+            KeysVerifyError::Token(jws::VerifyError::UnknownKey)
+        );
+        assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 2, "throttled");
+        // The old key is gone.
+        assert!(
+            keys.verify(&idp, &token(&old, "k1"), &algs, Duration::ZERO)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn issuer_keys_refuse_an_issuer_without_usable_keys() {
+        let (_, jwk) = key("k1");
+        let idp = FakeIdp::new(json!({ "keys": [jwk] }));
+        let e = IssuerKeys::discover(&idp, ISSUER, &["RS256"])
+            .err()
+            .unwrap();
+        assert_eq!(e.step, "jwks");
+        *idp.jwks.lock().unwrap() = None;
+        assert_eq!(
+            IssuerKeys::discover(&idp, ISSUER, &["ES256"])
+                .err()
+                .unwrap()
+                .step,
+            "jwks"
+        );
+        *idp.discovery.lock().unwrap() = json!({ "issuer": "https://other.example" });
+        assert_eq!(
+            IssuerKeys::discover(&idp, ISSUER, &["ES256"])
+                .err()
+                .unwrap()
+                .step,
+            "discovery"
+        );
+        assert_eq!(
+            IssuerKeys::discover(&idp, "http://idp.example", &["ES256"])
+                .err()
+                .unwrap()
+                .step,
+            "discovery"
+        );
+        // Cached documents load back; their first unknown key may refetch.
+        let cached = IssuerKeys::from_cached(
+            ISSUER,
+            &json!({ "jwks_uri": format!("{ISSUER}/jwks") }),
+            &json!({ "keys": [] }),
+        );
+        assert!(cached.is_some());
+        assert!(IssuerKeys::from_cached(ISSUER, &json!({}), &json!({ "keys": [] })).is_none());
+    }
+
+    #[test]
+    fn peek_claims_reads_the_payload_without_verifying() {
+        let (kp, _) = key("k1");
+        assert_eq!(jws::peek_claims(&token(&kp, "k1")).unwrap()["sub"], "u1");
+        assert!(jws::peek_claims("a.b").is_none());
+        assert!(jws::peek_claims("a.!!.c").is_none());
     }
 }

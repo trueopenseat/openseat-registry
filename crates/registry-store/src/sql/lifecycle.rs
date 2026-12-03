@@ -285,6 +285,22 @@ impl LifecycleRepo for SqlStore {
             StoreError::NameTaken => StoreError::Conflict,
             other => other,
         })?;
+        if let Some(h) = &write.hold {
+            sqlx::query(
+                "INSERT INTO publish_holds (decision_id, repo_id, artifact_id, created_at,
+                    staged_by_kind, staged_by_id, released_at, released_by_kind, released_by_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, NULL)",
+            )
+            .bind(d.id.to_string())
+            .bind(d.repo_id.to_string())
+            .bind(a.id.to_string())
+            .bind(h.created_at)
+            .bind(h.staged_by_kind.clone())
+            .bind(h.staged_by_id.clone())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
         write_outbox(self, &mut tx, &outbox, now).await?;
         let decision = Self::decision_in(&mut tx, d.id)
             .await?
@@ -336,6 +352,64 @@ impl LifecycleRepo for SqlStore {
             StoreError::NameTaken => StoreError::Conflict,
             other => other,
         })?;
+        let out = self
+            .apply_transitions(&mut tx, writes, &outbox, now)
+            .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(out)
+    }
+
+    async fn publish_hold(&self, decision: DecisionId) -> StoreResult<Option<PublishHold>> {
+        let row = sqlx::query(
+            "SELECT decision_id, repo_id, artifact_id, created_at, staged_by_kind, staged_by_id,
+                released_at, released_by_kind, released_by_id
+             FROM publish_holds WHERE decision_id = $1",
+        )
+        .bind(decision.to_string())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.map(|r| {
+            Ok(PublishHold {
+                decision_id: super::parsed(&r, "decision_id")?,
+                repo_id: super::parsed(&r, "repo_id")?,
+                artifact_id: super::parsed(&r, "artifact_id")?,
+                created_at: get(&r, "created_at")?,
+                staged_by_kind: get(&r, "staged_by_kind")?,
+                staged_by_id: get(&r, "staged_by_id")?,
+                released_at: get(&r, "released_at")?,
+                released_by_kind: get(&r, "released_by_kind")?,
+                released_by_id: get(&r, "released_by_id")?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn release_publish_hold(
+        &self,
+        decision: DecisionId,
+        by: &registry_types::Principal,
+        writes: &[TransitionWrite],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<Vec<Decision>> {
+        let mut tx = self.begin_write().await?;
+        let released = sqlx::query(
+            "UPDATE publish_holds SET released_at = $1, released_by_kind = $2, released_by_id = $3
+             WHERE decision_id = $4 AND released_at IS NULL",
+        )
+        .bind(now)
+        .bind(by.kind.as_str())
+        .bind(by.id.clone())
+        .bind(decision.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?
+        .rows_affected();
+        if released == 0 {
+            tx.rollback().await.map_err(map_error)?;
+            return Err(StoreError::Conflict);
+        }
         let out = self
             .apply_transitions(&mut tx, writes, &outbox, now)
             .await?;

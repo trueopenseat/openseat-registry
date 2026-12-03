@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod ci_issuer;
 pub mod idp;
 pub mod replica;
 pub mod upstream;

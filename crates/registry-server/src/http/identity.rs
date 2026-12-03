@@ -168,7 +168,13 @@ fn token_json(t: &TokenRow, now: Millis) -> Value {
         "state": token_state(t, now),
         "expires_at": t.expires_at.map(rfc3339),
         "revoked_at": t.revoked_at.map(rfc3339),
-        "federated": Value::Null,
+        "federated": t.fed_issuer.as_ref().map(|issuer| json!({
+            "issuer": issuer,
+            "subject": t.fed_subject,
+            "rule_id": t.owner_id,
+            "jti": t.fed_jti,
+            "claims": t.fed_claims,
+        })),
         "created_at": rfc3339(t.created_at),
         "created_by": { "kind": t.created_by_kind, "id": t.created_by_id },
     })
@@ -746,6 +752,10 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
         revoked_by_id: None,
         created_by_kind: c.principal.kind.as_str().to_owned(),
         created_by_id: c.principal.id.clone(),
+        fed_issuer: None,
+        fed_subject: None,
+        fed_jti: None,
+        fed_claims: None,
     };
     let mut ob = Outbox::new();
     ob.event(NewEvent::new(

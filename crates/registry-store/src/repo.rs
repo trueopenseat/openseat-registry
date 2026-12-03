@@ -208,6 +208,22 @@ pub trait LifecycleRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// The publish hold of a decision (AD-57), released or not.
+    fn publish_hold(
+        &self,
+        decision: DecisionId,
+    ) -> impl Future<Output = StoreResult<Option<PublishHold>>> + Send;
+    /// Releases the decision's unreleased hold by `by` and applies
+    /// `writes` with `outbox`, in one transaction; [`StoreError::Conflict`]
+    /// (nothing written) when there is no unreleased hold.
+    fn release_publish_hold(
+        &self,
+        decision: DecisionId,
+        by: &registry_types::Principal,
+        writes: &[TransitionWrite],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
     /// Writes only the outbox (e.g. a job enqueue with an event).
     fn write_outbox(
         &self,
@@ -887,6 +903,72 @@ pub trait IdentityRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
+/// Federation rules, issuer keys, exchanged `jti`s and federated tokens
+/// (E02 story 2.3; AD-54, AD-55).
+pub trait FederationRepo: Send + Sync {
+    /// Inserts the rule and caches the issuer's documents, with `outbox`.
+    /// [`StoreError::NameTaken`] when the scope already has the name.
+    fn insert_federation_rule(
+        &self,
+        rule: &FederationRule,
+        keys: &IssuerJwks,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Compare-and-set on `revision` (`rule.revision` is the stored one
+    /// plus one); [`StoreError::Conflict`] when it moved,
+    /// [`StoreError::NotFound`] when the rule is gone.
+    fn update_federation_rule(
+        &self,
+        rule: &FederationRule,
+        keys: &IssuerJwks,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<FederationRule>> + Send;
+    /// Deletes the rule and marks every unrevoked token it minted revoked
+    /// by `by`, with `outbox`, in one transaction.
+    /// [`StoreError::NotFound`] when there is no such rule.
+    fn delete_federation_rule(
+        &self,
+        id: RowId,
+        by: &registry_types::Principal,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn federation_rule(
+        &self,
+        id: RowId,
+    ) -> impl Future<Output = StoreResult<Option<FederationRule>>> + Send;
+    /// Every rule, ordered by priority, then id.
+    fn list_federation_rules(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<FederationRule>>> + Send;
+    /// The enabled rules naming `issuer`, ordered by priority, then id.
+    fn federation_rules_for_issuer(
+        &self,
+        issuer: &str,
+    ) -> impl Future<Output = StoreResult<Vec<FederationRule>>> + Send;
+    fn issuer_jwks(
+        &self,
+        issuer: &str,
+    ) -> impl Future<Output = StoreResult<Option<IssuerJwks>>> + Send;
+    /// Replaces the cached documents of an issuer.
+    fn put_issuer_jwks(&self, keys: &IssuerJwks) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records the `jti` and inserts the token with `outbox`, in one
+    /// transaction; [`StoreError::NameTaken`] (nothing written) when the
+    /// `(issuer, jti)` was exchanged before.
+    fn mint_federated_token(
+        &self,
+        jti: &FederationJti,
+        token: &TokenRow,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes recorded `jti`s whose subject token expired before `before`.
+    fn sweep_federation_jti(&self, before: Millis)
+    -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
 /// The download log (AD-53). Rows are never deleted (INV-9).
 pub trait DownloadRepo: Send + Sync {
     /// Inserts `rows` in one transaction.
@@ -945,6 +1027,7 @@ pub trait Store:
     + LeaseRepo
     + BootstrapRepo
     + IdentityRepo
+    + FederationRepo
     + DownloadRepo
     + StoreMeta
     + Clone
@@ -967,6 +1050,7 @@ impl<T> Store for T where
         + LeaseRepo
         + BootstrapRepo
         + IdentityRepo
+        + FederationRepo
         + DownloadRepo
         + StoreMeta
         + Clone

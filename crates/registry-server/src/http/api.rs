@@ -54,6 +54,7 @@ pub fn router() -> Router<State> {
         .route("/jobs/{id}/result", post(super::jobs::result))
         .route("/meta", get(meta))
         .merge(super::identity::router())
+        .merge(super::federation::router())
         .merge(super::audit::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
@@ -990,6 +991,8 @@ enum AdminTransition {
     Clear,
     Yank,
     Unyank,
+    /// Release of a stage-only upload (E02 AD-57): the approve edge.
+    Publish,
 }
 
 impl From<AdminTransition> for Transition {
@@ -999,6 +1002,7 @@ impl From<AdminTransition> for Transition {
             AdminTransition::Clear => Transition::Clear,
             AdminTransition::Yank => Transition::Yank,
             AdminTransition::Unyank => Transition::Unyank,
+            AdminTransition::Publish => Transition::Approve,
         }
     }
 }
@@ -1027,12 +1031,37 @@ async fn transition(
         return Err(invalid("note", "at most 1000 characters").into());
     }
     // Quarantine and clear need `admin` on the repository; yank and
-    // un-yank `yank` on the package (api-v1 E02 transitionDecision).
+    // un-yank `yank` on the package; publish `publish` on the package
+    // (api-v1 E02 transitionDecision).
     let action = match req.transition {
         AdminTransition::Quarantine | AdminTransition::Clear => Action::Admin,
         AdminTransition::Yank | AdminTransition::Unyank => Action::Yank,
+        AdminTransition::Publish => Action::Publish,
     };
-    find_decision(&state, &c, &id, action).await?;
+    let found = find_decision(&state, &c, &id, action).await?;
+    if matches!(req.transition, AdminTransition::Publish) {
+        let r = state
+            .store
+            .repository(found.repo_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let o = state
+            .store
+            .org(r.org_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        // Publishing on an enforcing repository takes a trusted-publishing
+        // token too (AD-57).
+        super::eco::trusted_publishing_gate(&c, &o, &r)?;
+        let d = state
+            .lifecycle()
+            .release_hold(&c.principal, found.id, req.revision, req.note.as_deref())
+            .await?;
+        return Ok(json_response(
+            StatusCode::OK,
+            decision_json(&state, &d, true).await?,
+        ));
+    }
     let p = c.principal;
     let d = state
         .lifecycle()

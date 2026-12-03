@@ -8,6 +8,7 @@ mod api;
 mod audit;
 mod blobs;
 mod eco;
+mod federation;
 mod identity;
 mod jobs;
 mod oauth;
@@ -36,6 +37,46 @@ pub fn router(state: State) -> Router {
             session_origin,
         ))
         .with_state(state)
+}
+
+/// `/oauth/token` requests per source IP and minute
+/// (`auth.federation.exchange_rate`; oauth-token-exchange.yaml): a fixed
+/// one-minute window per address, per process.
+pub struct ExchangeLimit {
+    per_minute: u32,
+    windows: std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+}
+
+impl ExchangeLimit {
+    pub fn new(per_minute: u32) -> Self {
+        Self {
+            per_minute,
+            windows: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Counts a request from `ip` at `now` (ms); `Some(seconds)` to wait
+    /// when it is over the limit.
+    pub fn check(&self, ip: &str, now: registry_types::Millis) -> Option<u64> {
+        let minute = now.div_euclid(60_000);
+        let mut w = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.len() > 10_000 {
+            w.retain(|_, (m, _)| *m == minute);
+        }
+        let slot = w.entry(ip.to_owned()).or_insert((minute, 0));
+        if slot.0 != minute {
+            *slot = (minute, 0);
+        }
+        if slot.1 >= self.per_minute {
+            let left = 60_000 - now.rem_euclid(60_000);
+            return Some(u64::try_from((left + 999) / 1000).unwrap_or(60).max(1));
+        }
+        slot.1 += 1;
+        None
+    }
 }
 
 /// The console session cookie (AD-51; tokens-federation.yaml `x-session`).

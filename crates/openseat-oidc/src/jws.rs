@@ -83,6 +83,39 @@ impl Jwks {
         }
         Ok(Self { keys })
     }
+
+    /// Whether some key can verify a token under one of `algorithms`
+    /// (never `none` or `HS*`): the check a federation rule makes at save.
+    pub fn has_key_for(&self, algorithms: &[&str]) -> bool {
+        algorithms.iter().any(|alg| {
+            *alg != "none"
+                && !alg.starts_with("HS")
+                && verifier(alg).is_some_and(|(kty, _)| {
+                    self.keys.iter().any(|k| {
+                        let type_ok = match (&k.key, kty) {
+                            (Key::Rsa { .. }, "RSA") => true,
+                            (Key::Ec { crv, .. }, c) => crv == c,
+                            _ => false,
+                        };
+                        type_ok && k.alg.as_deref().is_none_or(|a| a == *alg)
+                    })
+                })
+        })
+    }
+}
+
+/// The payload of a compact JWS, **unverified**: only for choosing which
+/// keys to verify it with (its `iss`). `None` when it is not a JWS with a
+/// JSON object payload.
+pub fn peek_claims(token: &str) -> Option<Value> {
+    let mut parts = token.split('.');
+    let (Some(_), Some(p), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
+    v.is_object().then_some(v)
 }
 
 /// Why a JWS did not verify.

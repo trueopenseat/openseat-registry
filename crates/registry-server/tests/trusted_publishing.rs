@@ -1,0 +1,1164 @@
+//! Story 2.3 crit 1-6 (E02 R5, R6, R7; AD-54, AD-55, AD-57): federation
+//! rules checked at save, the RFC 8693 exchange of a CI job's id-token for
+//! a 15-minute `osr_` token, its refusals, per-action grants with the
+//! publish hold, the enforce switch, RFC 7009 revocation and the
+//! read-only `hub` kind. The CI issuer is local (`common::ci_issuer`),
+//! never GitHub; crit 7 is `github_oidc.rs`. On SQLite and (with
+//! `REGISTRY_TEST_POSTGRES_URL`) Postgres.
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use common::ci_issuer::{AUDIENCE, CiIssuer};
+use common::{Backend, Reg, backends};
+use registry_auth::{Action, Target};
+use registry_types::time::OffsetClock;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ID_TOKEN: &str = "urn:ietf:params:oauth:token-type:id_token";
+
+/// A registry whose clock the test can move; unknown keys refetch the
+/// JWKS at once (`jwks_min_refresh = "0s"`) so rotation is seen.
+async fn start(b: Backend) -> (Reg, Arc<OffsetClock>) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{}\n[auth.federation]\njwks_min_refresh = \"0s\"\n",
+        common::config_text(b, dir.path()).await
+    );
+    let clock = Arc::new(OffsetClock::at(registry_types::time::now_ms()));
+    let reg = common::start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    (reg, clock)
+}
+
+fn grants(list: &[(&str, &str)]) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|(a, r)| json!({ "action": a, "resource": r }))
+            .collect(),
+    )
+}
+
+async fn call(
+    reg: &Reg,
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> common::Resp {
+    let mut rb = reg.http.request(method, format!("{}{path}", reg.base));
+    if let Some(t) = token {
+        rb = rb.bearer_auth(t);
+    }
+    if let Some(b) = body {
+        rb = rb.json(&b);
+    }
+    reg.send(rb).await
+}
+
+async fn ok(reg: &Reg, method: reqwest::Method, path: &str, body: Value) -> Value {
+    let r = call(reg, method, path, Some(&reg.token), Some(body)).await;
+    assert!(r.status.is_success(), "{path}: {} {}", r.status, r.json());
+    r.json()
+}
+
+/// Org `acme`, private hosted `acme/internal`, and alice: admin on
+/// `acme/*` with an admin personal token. Returns alice's token.
+async fn setup(reg: &Reg) -> String {
+    ok(
+        reg,
+        reqwest::Method::POST,
+        "/api/v1/orgs",
+        json!({ "name": "acme" }),
+    )
+    .await;
+    ok(
+        reg,
+        reqwest::Method::POST,
+        "/api/v1/orgs/acme/repos",
+        json!({ "name": "internal", "kind": "hosted", "repo_type": "stub", "visibility": "private" }),
+    )
+    .await;
+    let alice = ok(
+        reg,
+        reqwest::Method::POST,
+        "/api/v1/users",
+        json!({ "login": "alice" }),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        reg,
+        reqwest::Method::POST,
+        &format!("/api/v1/users/{alice}/roles"),
+        json!({ "role": "admin", "resource": "acme/*" }),
+    )
+    .await;
+    ok(
+        reg,
+        reqwest::Method::POST,
+        "/api/v1/tokens",
+        json!({ "kind": "personal", "name": "alice", "owner": alice, "grants": grants(&[("admin", "acme/*")]) }),
+    )
+    .await["token"]
+    .as_str()
+    .unwrap()
+    .to_owned()
+}
+
+fn rule_body(ci: &CiIssuer, name: &str, kind: &str, g: &[(&str, &str)]) -> Value {
+    json!({
+        "name": name,
+        "kind": kind,
+        "org": "acme",
+        "issuer": ci.issuer,
+        "audience": AUDIENCE,
+        "matchers": [
+            { "claim": "repository", "equals": "acme/acmeutils" },
+            { "claim": "ref", "glob": "refs/heads/*" },
+        ],
+        "grants": grants(g),
+    })
+}
+
+async fn save_rule(reg: &Reg, token: &str, body: Value) -> common::Resp {
+    call(
+        reg,
+        reqwest::Method::POST,
+        "/api/v1/federation-rules",
+        Some(token),
+        Some(body),
+    )
+    .await
+}
+
+/// `POST /oauth/token` with these form fields.
+async fn exchange_form(reg: &Reg, fields: &[(&str, &str)]) -> common::Resp {
+    let body: String = fields
+        .iter()
+        .map(|(k, v)| format!("{k}={}", pct(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    reg.send(
+        reg.http
+            .post(format!("{}/oauth/token", reg.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body),
+    )
+    .await
+}
+
+async fn exchange(reg: &Reg, id_token: &str) -> common::Resp {
+    exchange_form(
+        reg,
+        &[
+            ("grant_type", EXCHANGE),
+            ("subject_token", id_token),
+            ("subject_token_type", ID_TOKEN),
+        ],
+    )
+    .await
+}
+
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+async fn upload_with(reg: &Reg, token: &str, name: &str, version: &str) -> common::Resp {
+    reg.send(
+        reg.http
+            .put(format!(
+                "{}/acme/internal/upload/{name}/{version}/{name}-{version}.tar.gz",
+                reg.base
+            ))
+            .bearer_auth(token)
+            .body(registry_testkit::stub_archive(name, version, None, None)),
+    )
+    .await
+}
+
+fn now_s(reg: &Reg) -> i64 {
+    reg.state().clock.now() / 1000
+}
+
+async fn events_of(reg: &Reg, after: i64, ty: &str) -> Vec<Value> {
+    reg.events(after)
+        .await
+        .into_iter()
+        .filter(|e| e["type"] == ty)
+        .collect()
+}
+
+async fn rule_count(reg: &Reg) -> usize {
+    reg.admin_get("/api/v1/federation-rules").await.json()["items"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+async fn federated_tokens(reg: &Reg) -> usize {
+    reg.admin_get("/api/v1/tokens?kind=trusted_publishing&limit=500")
+        .await
+        .json()["items"]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+/// Crit 1: a rule is saved only after the issuer's discovery document and
+/// JWKS were read, and is refused with the `auth.*` code of its cause,
+/// writing nothing, otherwise. Crit 6: a `hub` rule grants `read` only.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_are_checked_when_saved() {
+    for b in backends() {
+        let (reg, _) = start(b).await;
+        let ci = CiIssuer::start().await;
+        let alice = setup(&reg).await;
+        let before = reg.last_seq().await;
+        let fetches = ci.jwks_fetches();
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "acmeutils-release",
+                "ci",
+                &[
+                    ("stage", "acme/internal/acmeutils"),
+                    ("publish", "acme/internal/acmeutils"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let rule = r.json();
+        assert_eq!(rule["max_ttl"], "15m", "ci rules default to 15 minutes");
+        assert_eq!(rule["org"], "acme");
+        assert_eq!(ci.jwks_fetches(), fetches + 1, "the JWKS was read at save");
+        let created = events_of(&reg, before, "federation_rule.created").await;
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["principal"]["kind"], "user");
+        assert!(created[0]["at"].is_string());
+        assert_eq!(created[0]["subject"]["id"], rule["id"]);
+
+        assert_eq!(rule_count(&reg).await, 1);
+        let seq = reg.last_seq().await;
+        let refuse = |body: Value, status: StatusCode, code: &'static str| {
+            let (reg, alice) = (&reg, alice.clone());
+            async move {
+                let r = save_rule(reg, &alice, body.clone()).await;
+                assert_eq!(r.status, status, "{body}: {}", r.json());
+                assert_eq!(r.json()["code"], code, "{body}: {}", r.json());
+                r.json()
+            }
+        };
+        // Unreachable issuer: nothing answers on port 1.
+        let mut body = rule_body(&ci, "down", "ci", &[("stage", "acme/internal/acmeutils")]);
+        body["issuer"] = json!("http://127.0.0.1:1");
+        let e = refuse(body, StatusCode::BAD_REQUEST, "auth.issuer_unreachable").await;
+        assert_eq!(e["detail"]["step"], "discovery");
+        // The issuer answers no longer: discovery fails.
+        ci.set_down(true);
+        refuse(
+            rule_body(&ci, "down2", "ci", &[("stage", "acme/internal/acmeutils")]),
+            StatusCode::BAD_REQUEST,
+            "auth.issuer_unreachable",
+        )
+        .await;
+        ci.set_down(false);
+        // A JWKS without a usable key.
+        ci.publish(&[]);
+        let e = refuse(
+            rule_body(&ci, "nokeys", "ci", &[("stage", "acme/internal/acmeutils")]),
+            StatusCode::BAD_REQUEST,
+            "auth.issuer_unreachable",
+        )
+        .await;
+        assert_eq!(e["detail"]["step"], "jwks");
+        ci.publish(&["k1"]);
+        // A malformed matcher.
+        let mut body = rule_body(
+            &ci,
+            "badmatch",
+            "ci",
+            &[("stage", "acme/internal/acmeutils")],
+        );
+        body["matchers"] = json!([{ "claim": "repository", "regex": "acme/.*" }]);
+        let e = refuse(body, StatusCode::BAD_REQUEST, "auth.invalid_rule").await;
+        assert_eq!(e["detail"]["field"], "matchers[0].regex");
+        // Grants beyond the creator: bob maintains acme/internal only.
+        let bob = ok(
+            &reg,
+            reqwest::Method::POST,
+            "/api/v1/users",
+            json!({ "login": "bob" }),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ok(
+            &reg,
+            reqwest::Method::POST,
+            &format!("/api/v1/users/{bob}/roles"),
+            json!({ "role": "repository_maintainer", "resource": "acme/internal" }),
+        )
+        .await;
+        let bob_token = ok(
+            &reg,
+            reqwest::Method::POST,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "bob", "owner": bob, "grants": grants(&[("admin", "acme/internal")]) }),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+        let r = save_rule(
+            &reg,
+            &bob_token,
+            rule_body(&ci, "beyond", "ci", &[("stage", "acme/other/acmeutils")]),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.grant_exceeds_rights");
+        assert_eq!(
+            r.json()["detail"]["grant"]["resource"],
+            "acme/other/acmeutils"
+        );
+        // Bob may save one for his own repository.
+        let r = save_rule(
+            &reg,
+            &bob_token,
+            rule_body(&ci, "bobs", "ci", &[("stage", "acme/internal/tools")]),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let bobs = r.json()["id"].as_str().unwrap().to_owned();
+        // Kind limits: no jobs or admin actions, and at most 15 minutes.
+        let e = refuse(
+            rule_body(&ci, "toowide", "ci", &[("admin", "acme/internal")]),
+            StatusCode::BAD_REQUEST,
+            "auth.invalid_rule",
+        )
+        .await;
+        assert_eq!(e["detail"]["field"], "grants[0].action");
+        let mut body = rule_body(
+            &ci,
+            "toolong",
+            "ci",
+            &[("stage", "acme/internal/acmeutils")],
+        );
+        body["max_ttl"] = json!("16m");
+        refuse(body, StatusCode::BAD_REQUEST, "auth.invalid_rule").await;
+        // Scope: an acme rule grants inside acme only.
+        refuse(
+            rule_body(&ci, "outside", "ci", &[("stage", "beta/internal/x")]),
+            StatusCode::BAD_REQUEST,
+            "auth.invalid_rule",
+        )
+        .await;
+        // The name is unique in its scope.
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "acmeutils-release",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        // Crit 6: a hub rule beyond read is refused.
+        let e = refuse(
+            rule_body(
+                &ci,
+                "hub-stage",
+                "hub",
+                &[
+                    ("read", "acme/internal"),
+                    ("stage", "acme/internal/acmeutils"),
+                ],
+            ),
+            StatusCode::BAD_REQUEST,
+            "auth.invalid_rule",
+        )
+        .await;
+        assert_eq!(e["detail"]["field"], "grants[1].action");
+        assert_eq!(rule_count(&reg).await, 2, "only bob's rule was added");
+        let after: Vec<Value> = reg.events(seq).await;
+        assert!(
+            after
+                .iter()
+                .filter(|e| e["type"] == "federation_rule.created")
+                .all(|e| e["subject"]["id"] == bobs.as_str()),
+            "no refused save wrote an event: {after:?}"
+        );
+        // Bob administers acme/internal, so he sees both rules (each
+        // grants inside it); a rule for another repository he would not.
+        let mine = call(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/federation-rules",
+            Some(&bob_token),
+            None,
+        )
+        .await
+        .json();
+        assert_eq!(mine["items"].as_array().unwrap().len(), 2);
+        let r = call(
+            &reg,
+            reqwest::Method::GET,
+            &format!("/api/v1/federation-rules/{}", rule["id"].as_str().unwrap()),
+            Some(&bob_token),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "other-repo",
+                "ci",
+                &[("stage", "acme/other/acmeutils")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let other = r.json()["id"].as_str().unwrap().to_owned();
+        let r = call(
+            &reg,
+            reqwest::Method::GET,
+            &format!("/api/v1/federation-rules/{other}"),
+            Some(&bob_token),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "not bob's to see");
+        let r = call(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/federation-rules",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+        // Crit 6: a hub rule granting read only is saved and exchanges
+        // like a ci rule, for a read-only hub_job token.
+        let mut hub = rule_body(&ci, "hub-read", "hub", &[("read", "acme/internal")]);
+        hub["matchers"] = json!([{ "claim": "workflow", "equals": "hub-build" }]);
+        let r = save_rule(&reg, &alice, hub).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(r.json()["max_ttl"], "1h");
+        let id_token = ci.sign(
+            "k1",
+            &ci.claims(
+                now_s(&reg),
+                json!({ "workflow": "hub-build", "repository": "acme/hub" }),
+            ),
+        );
+        let r = exchange(&reg, &id_token).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let t = r.json()["access_token"].as_str().unwrap().to_owned();
+        let me = call(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/users/me",
+            Some(&t),
+            None,
+        )
+        .await
+        .json();
+        assert_eq!(me["principal"]["kind"], "hub_workload");
+        assert_eq!(me["rights"], grants(&[("read", "acme/internal")]));
+        let r = upload_with(&reg, &t, "acmeutils", "0.1").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        reg.stop().await;
+    }
+}
+
+/// Crit 2: a CI job's id-token exchanges for a 15-minute token with
+/// exactly the rule's grants, which uploads; the upload's events name a
+/// `federated` principal whose token names issuer, subject and rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ci_job_exchanges_its_id_token_and_publishes() {
+    for b in backends() {
+        let (reg, clock) = start(b).await;
+        let ci = CiIssuer::start().await;
+        let alice = setup(&reg).await;
+        let g = [
+            ("stage", "acme/internal/acmeutils"),
+            ("publish", "acme/internal/acmeutils"),
+        ];
+        let r = save_rule(&reg, &alice, rule_body(&ci, "release", "ci", &g)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let rule_id = r.json()["id"].as_str().unwrap().to_owned();
+        let before = reg.last_seq().await;
+        let r = exchange(&reg, &ci.id_token(json!({}))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        let out = r.json();
+        assert_eq!(out["token_type"], "Bearer");
+        assert_eq!(
+            out["issued_token_type"],
+            "urn:ietf:params:oauth:token-type:access_token"
+        );
+        assert_eq!(out["expires_in"], 900, "15 minutes");
+        assert_eq!(
+            out["scope"],
+            "stage:acme/internal/acmeutils publish:acme/internal/acmeutils"
+        );
+        let t = out["access_token"].as_str().unwrap().to_owned();
+        assert!(
+            t.starts_with("osr_") && t.len() == 47,
+            "an opaque osr_ token"
+        );
+        assert_eq!(t.matches('.').count(), 0, "not a JWT");
+        let me = call(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/users/me",
+            Some(&t),
+            None,
+        )
+        .await
+        .json();
+        assert_eq!(me["rights"], grants(&g), "only the rule's grants");
+        assert_eq!(me["principal"]["kind"], "federated");
+        assert_eq!(me["principal"]["id"], rule_id.as_str());
+        let token_id = me["principal"]["token_id"].as_str().unwrap().to_owned();
+        // The token row names issuer, subject and rule; it lives 15 min.
+        let row = reg
+            .admin_get(&format!("/api/v1/tokens/{token_id}"))
+            .await
+            .json();
+        assert_eq!(row["kind"], "trusted_publishing");
+        assert_eq!(row["federated"]["issuer"], ci.issuer.as_str());
+        assert_eq!(
+            row["federated"]["subject"],
+            "repo:acme/acmeutils:ref:refs/heads/main"
+        );
+        assert_eq!(row["federated"]["rule_id"], rule_id.as_str());
+        assert_eq!(
+            row["federated"]["claims"],
+            json!({ "repository": "acme/acmeutils", "ref": "refs/heads/main" })
+        );
+        let issued = events_of(&reg, before, "token.issued").await;
+        assert_eq!(issued.len(), 1);
+        assert_eq!(issued[0]["principal"]["kind"], "federated");
+        assert_eq!(
+            issued[0]["payload"]["federated"]["rule_id"],
+            rule_id.as_str()
+        );
+        assert!(issued[0]["payload"].get("token").is_none());
+        // It uploads acmeutils, published as the policy allows.
+        let r = upload_with(&reg, &t, "acmeutils", "1.0").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let decision = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&decision, "published").await;
+        let staged = events_of(&reg, before, "artifact.staged").await;
+        assert_eq!(staged.len(), 1);
+        let p = &staged[0]["principal"];
+        assert_eq!(p["kind"], "federated");
+        assert_eq!(p["id"], rule_id.as_str());
+        assert_eq!(p["token_id"], token_id.as_str());
+        // Nothing else: another package, or reading the repository.
+        let r = upload_with(&reg, &t, "othertool", "1.0").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        let r = call(
+            &reg,
+            reqwest::Method::GET,
+            "/acme/internal/simple/",
+            Some(&t),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        // After 15 minutes it is the identical 401.
+        clock.set(reg.state().clock.now() + 15 * 60_000 + 1_000);
+        let r = upload_with(&reg, &t, "acmeutils", "1.1").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        let r = call(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/users/me",
+            Some(&t),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        reg.stop().await;
+    }
+}
+
+/// Crit 3: a replayed `jti`, another audience, an expired token, an
+/// unknown key and claims no rule matches are each refused in the RFC
+/// 6749 shape, and no token is issued. The high-risk check: a JWKS
+/// rotated after the rule was saved is followed after one refetch, and a
+/// key never published is never accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_exchanges_are_refused_and_rotation_is_followed() {
+    for b in backends() {
+        let (reg, _) = start(b).await;
+        let ci = CiIssuer::start().await;
+        let alice = setup(&reg).await;
+        let g = [("stage", "acme/internal/acmeutils")];
+        let r = save_rule(&reg, &alice, rule_body(&ci, "release", "ci", &g)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let now = now_s(&reg);
+        let good = ci.sign("k1", &ci.claims(now, json!({})));
+        assert_eq!(exchange(&reg, &good).await.status, StatusCode::OK);
+        let tokens = federated_tokens(&reg).await;
+        let seq = reg.last_seq().await;
+        ci.add_key("never");
+        let cases: Vec<(&str, String, &str, &str)> = vec![
+            (
+                "replayed jti",
+                good.clone(),
+                "invalid_grant",
+                "auth.federation_replay",
+            ),
+            (
+                "another audience",
+                ci.sign("k1", &ci.claims(now, json!({ "aud": "someone-else" }))),
+                "invalid_target",
+                "auth.federation_wrong_audience",
+            ),
+            (
+                "expired",
+                ci.sign("k1", &ci.claims(now - 1_000, json!({}))),
+                "invalid_grant",
+                "auth.federation_expired",
+            ),
+            (
+                "not yet valid",
+                ci.sign("k1", &ci.claims(now + 600, json!({}))),
+                "invalid_grant",
+                "auth.federation_expired",
+            ),
+            (
+                "unknown key",
+                ci.sign("never", &ci.claims(now, json!({}))),
+                "invalid_grant",
+                "auth.federation_bad_signature",
+            ),
+            (
+                "no rule matches",
+                ci.sign("k1", &ci.claims(now, json!({ "repository": "acme/evil" }))),
+                "invalid_grant",
+                "auth.federation_no_rule",
+            ),
+            (
+                "a tag ref",
+                ci.sign("k1", &ci.claims(now, json!({ "ref": "refs/tags/v1/x" }))),
+                "invalid_grant",
+                "auth.federation_no_rule",
+            ),
+            (
+                "an untrusted issuer",
+                ci.sign(
+                    "k1",
+                    &ci.claims(now, json!({ "iss": "https://elsewhere.example" })),
+                ),
+                "invalid_grant",
+                "auth.federation_untrusted_issuer",
+            ),
+            (
+                "no jti",
+                ci.sign("k1", &ci.claims(now, json!({ "jti": null }))),
+                "invalid_request",
+                "auth.invalid_request",
+            ),
+            (
+                "not a JWT",
+                "osr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "invalid_request",
+                "auth.invalid_request",
+            ),
+        ];
+        for (what, token, error, code) in &cases {
+            let r = exchange(&reg, token).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: {}", r.json());
+            assert_eq!(r.json()["error"], *error, "{what}: {}", r.json());
+            assert_eq!(r.header("x-openseat-error"), Some(*code), "{what}");
+            assert!(r.json()["error_description"].is_string(), "{what}");
+            assert!(r.json().get("access_token").is_none(), "{what}");
+        }
+        // A tampered signature.
+        let mut parts: Vec<String> = ci
+            .sign("k1", &ci.claims(now, json!({})))
+            .split('.')
+            .map(str::to_owned)
+            .collect();
+        parts[1] = parts[1].chars().rev().collect();
+        let r = exchange(&reg, &parts.join(".")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        // Wrong grant or token type, actor tokens, duplicates.
+        let id = ci.id_token(json!({}));
+        for (what, fields, code) in [
+            (
+                "grant type",
+                vec![
+                    ("grant_type", "client_credentials"),
+                    ("subject_token", id.as_str()),
+                    ("subject_token_type", ID_TOKEN),
+                ],
+                "auth.invalid_request",
+            ),
+            (
+                "token type",
+                vec![
+                    ("grant_type", EXCHANGE),
+                    ("subject_token", id.as_str()),
+                    ("subject_token_type", "urn:x"),
+                ],
+                "auth.invalid_request",
+            ),
+            (
+                "actor",
+                vec![
+                    ("grant_type", EXCHANGE),
+                    ("subject_token", id.as_str()),
+                    ("subject_token_type", ID_TOKEN),
+                    ("actor_token", "x"),
+                ],
+                "auth.federation_actor_unsupported",
+            ),
+            (
+                "twice",
+                vec![
+                    ("grant_type", EXCHANGE),
+                    ("grant_type", EXCHANGE),
+                    ("subject_token", id.as_str()),
+                    ("subject_token_type", ID_TOKEN),
+                ],
+                "auth.invalid_request",
+            ),
+            (
+                "scope beyond the rule",
+                vec![
+                    ("grant_type", EXCHANGE),
+                    ("subject_token", id.as_str()),
+                    ("subject_token_type", ID_TOKEN),
+                    ("scope", "publish:acme/internal/acmeutils"),
+                ],
+                "auth.grant_exceeds_rights",
+            ),
+        ] {
+            let r = exchange_form(&reg, &fields).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+            assert_eq!(
+                r.header("x-openseat-error"),
+                Some(code),
+                "{what}: {}",
+                r.json()
+            );
+        }
+        assert_eq!(federated_tokens(&reg).await, tokens, "no token was issued");
+        assert!(
+            events_of(&reg, seq, "token.issued").await.is_empty(),
+            "no token.issued"
+        );
+
+        // Rotation: k2 replaces k1 after the rule was saved.
+        ci.add_key("k2");
+        ci.publish(&["k2"]);
+        let fetches = ci.jwks_fetches();
+        let rotated = ci.sign("k2", &ci.claims(now_s(&reg), json!({})));
+        let r = exchange(&reg, &rotated).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(ci.jwks_fetches(), fetches + 1, "exactly one refetch");
+        let again = ci.sign("k2", &ci.claims(now_s(&reg), json!({})));
+        assert_eq!(exchange(&reg, &again).await.status, StatusCode::OK);
+        assert_eq!(ci.jwks_fetches(), fetches + 1, "the new key is cached");
+        let never = ci.sign("never", &ci.claims(now_s(&reg), json!({})));
+        let r = exchange(&reg, &never).await;
+        assert_eq!(
+            r.header("x-openseat-error"),
+            Some("auth.federation_bad_signature")
+        );
+        let old = ci.sign("k1", &ci.claims(now_s(&reg), json!({})));
+        let r = exchange(&reg, &old).await;
+        assert_eq!(
+            r.header("x-openseat-error"),
+            Some("auth.federation_bad_signature"),
+            "a key the issuer withdrew is no longer accepted"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Crit 4: a stage-only token stages (held for publish) and is refused
+/// `publish` and `dist_tag` with `auth.forbidden`; a repository enforcing
+/// trusted publishing refuses a personal token's upload, and admins only
+/// with `admins_exempt`.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_action_grants_and_the_enforce_switch() {
+    for b in backends() {
+        let (reg, _) = start(b).await;
+        let ci = CiIssuer::start().await;
+        let alice = setup(&reg).await;
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "stage-only",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let r = exchange(&reg, &ci.id_token(json!({}))).await;
+        let t = r.json()["access_token"].as_str().unwrap().to_owned();
+        // The stage succeeds and is held for someone with publish.
+        let r = upload_with(&reg, &t, "acmeutils", "1.0").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let decision = r.json()["decision_id"].as_str().unwrap().to_owned();
+        let d = reg.wait_state(&decision, "awaiting_review").await;
+        assert_eq!(d["reason"], "auth.publish_required", "{d}");
+        // publish: refused.
+        let r = call(
+            &reg,
+            reqwest::Method::POST,
+            &format!("/api/v1/decisions/{decision}/transitions"),
+            Some(&t),
+            Some(json!({ "transition": "publish", "revision": d["revision"] })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.forbidden");
+        assert_eq!(r.json()["detail"]["action"], "publish");
+        // dist_tag (no E02 route; E08 enforces it there): the resolved
+        // token is refused it.
+        let state = reg.state();
+        let c = state
+            .auth
+            .resolve(Some(format!("Bearer {t}").as_bytes()), state.clock.now())
+            .await
+            .unwrap();
+        let pkg = Target::Package {
+            org: "acme",
+            repo: "internal",
+            public: false,
+            package: "acmeutils",
+        };
+        let e = c.require(Action::DistTag, &pkg).unwrap_err();
+        assert_eq!(e.code.as_str(), "auth.forbidden");
+        assert_eq!(e.detail.unwrap()["action"], "dist_tag");
+        assert!(c.require(Action::Stage, &pkg).is_ok());
+        // Someone with publish releases it.
+        let r = reg.transition(&decision, "publish").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["state"], "published");
+        let r = reg.transition(&decision, "publish").await;
+        assert_eq!(
+            r.status,
+            StatusCode::CONFLICT,
+            "released once: {}",
+            r.json()
+        );
+
+        // A personal publisher token uploads while enforcement is off.
+        let carol = ok(
+            &reg,
+            reqwest::Method::POST,
+            "/api/v1/users",
+            json!({ "login": "carol" }),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ok(
+            &reg,
+            reqwest::Method::POST,
+            &format!("/api/v1/users/{carol}/roles"),
+            json!({ "role": "publisher", "resource": "acme/internal" }),
+        )
+        .await;
+        let personal = ok(
+            &reg,
+            reqwest::Method::POST,
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "carol", "owner": carol,
+                    "grants": grants(&[("read", "acme/internal"), ("stage", "acme/internal"), ("publish", "acme/internal")]) }),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+        let r = upload_with(&reg, &personal, "acmeutils", "2.0").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        // Enforcement on (audited as repository.updated).
+        let repo = reg
+            .admin_get("/api/v1/orgs/acme/repos/internal")
+            .await
+            .json();
+        let seq = reg.last_seq().await;
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/acme/repos/internal",
+                json!({ "revision": repo["revision"], "config": { "trusted_publishing": { "enforce": true } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(events_of(&reg, seq, "repository.updated").await.len(), 1);
+        let r = upload_with(&reg, &personal, "acmeutils", "3.0").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.trusted_publishing_required");
+        assert_eq!(
+            r.header("x-openseat-error"),
+            Some("auth.trusted_publishing_required")
+        );
+        assert_eq!(r.json()["detail"]["repo"], "acme/internal");
+        // The bootstrap admin too, while admins are not exempt.
+        let r = reg
+            .put(
+                "/acme/internal/upload/acmeutils/3.0/acmeutils-3.0.tar.gz",
+                registry_testkit::stub_archive("acmeutils", "3.0", None, None),
+                &[],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.trusted_publishing_required");
+        // The trusted-publishing token still stages.
+        let r = upload_with(&reg, &t, "acmeutils", "3.0").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let held = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&held, "awaiting_review").await;
+        // Releasing it on an enforcing repository also needs a trusted
+        // publishing token, unless admins are exempt.
+        let r = reg.transition(&held, "publish").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.trusted_publishing_required");
+        let repo = reg
+            .admin_get("/api/v1/orgs/acme/repos/internal")
+            .await
+            .json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/acme/repos/internal",
+                json!({ "revision": repo["revision"], "config": { "trusted_publishing": { "enforce": true, "admins_exempt": true } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = reg.transition(&held, "publish").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = reg
+            .put(
+                "/acme/internal/upload/acmeutils/4.0/acmeutils-4.0.tar.gz",
+                registry_testkit::stub_archive("acmeutils", "4.0", None, None),
+                &[],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "admins exempt: {}", r.json());
+        let r = upload_with(&reg, &personal, "acmeutils", "5.0").await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "a publisher is not an admin"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Crit 5: the holder revokes an exchanged token through RFC 7009; the
+/// next request with it is 401 and `token.revoked` is recorded. Deleting
+/// the rule ends the tokens it minted.
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_through_rfc_7009_and_rule_deletion() {
+    for b in backends() {
+        let (reg, _) = start(b).await;
+        let ci = CiIssuer::start().await;
+        let alice = setup(&reg).await;
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "release",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            ),
+        )
+        .await;
+        let rule = r.json()["id"].as_str().unwrap().to_owned();
+        let t = exchange(&reg, &ci.id_token(json!({}))).await.json()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let me = |t: String| {
+            let reg = &reg;
+            async move {
+                call(
+                    reg,
+                    reqwest::Method::GET,
+                    "/api/v1/users/me",
+                    Some(&t),
+                    None,
+                )
+                .await
+                .status
+            }
+        };
+        assert_eq!(me(t.clone()).await, StatusCode::OK);
+        let revoke = |body: String| {
+            let reg = &reg;
+            async move {
+                reg.send(
+                    reg.http
+                        .post(format!("{}/oauth/revoke", reg.base))
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(body),
+                )
+                .await
+            }
+        };
+        let seq = reg.last_seq().await;
+        let r = revoke(format!("token={t}&token_type_hint=access_token")).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(me(t.clone()).await, StatusCode::UNAUTHORIZED);
+        let revoked = events_of(&reg, seq, "token.revoked").await;
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0]["payload"]["via"], "oauth_revoke");
+        assert_eq!(revoked[0]["principal"]["kind"], "federated");
+        // Again, or garbage: 200 and no event.
+        let seq = reg.last_seq().await;
+        assert_eq!(revoke(format!("token={t}")).await.status, StatusCode::OK);
+        assert_eq!(
+            revoke("token=garbage".to_owned()).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            revoke("token_type_hint=access_token".to_owned())
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(events_of(&reg, seq, "token.revoked").await.is_empty());
+        // Deleting the rule ends what it minted.
+        let t2 = exchange(&reg, &ci.id_token(json!({}))).await.json()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(me(t2.clone()).await, StatusCode::OK);
+        let seq = reg.last_seq().await;
+        let r = call(
+            &reg,
+            reqwest::Method::DELETE,
+            &format!("/api/v1/federation-rules/{rule}"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json());
+        assert_eq!(me(t2).await, StatusCode::UNAUTHORIZED);
+        let ev = reg.events(seq).await;
+        let types: Vec<&str> = ev.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            ["token.revoked", "federation_rule.deleted"],
+            "{ev:?}"
+        );
+        assert_eq!(ev[0]["payload"]["via"], "rule_deleted");
+        // A disabled rule matches nothing.
+        reg.stop().await;
+    }
+}
+
+/// A rule update is validated like a save; a disabled rule matches
+/// nothing and its tokens stop working on their next request (AD-50).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_update_is_checked_and_disabling_it_ends_its_tokens() {
+    for b in backends() {
+        let (reg, _) = start(b).await;
+        let ci = CiIssuer::start().await;
+        let alice = setup(&reg).await;
+        let r = save_rule(
+            &reg,
+            &alice,
+            rule_body(
+                &ci,
+                "release",
+                "ci",
+                &[("stage", "acme/internal/acmeutils")],
+            ),
+        )
+        .await;
+        let rule = r.json();
+        let id = rule["id"].as_str().unwrap().to_owned();
+        let t = exchange(&reg, &ci.id_token(json!({}))).await.json()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let patch = |body: Value| {
+            let (reg, alice, id) = (&reg, alice.clone(), id.clone());
+            async move {
+                call(
+                    reg,
+                    reqwest::Method::PATCH,
+                    &format!("/api/v1/federation-rules/{id}"),
+                    Some(&alice),
+                    Some(body),
+                )
+                .await
+            }
+        };
+        let r =
+            patch(json!({ "revision": 1, "grants": grants(&[("admin", "acme/internal")]) })).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.invalid_rule");
+        let r = patch(json!({ "revision": 7, "enabled": false })).await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        let seq = reg.last_seq().await;
+        let r = patch(json!({ "revision": 1, "enabled": false })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["revision"], 2);
+        assert_eq!(
+            events_of(&reg, seq, "federation_rule.updated").await.len(),
+            1
+        );
+        let r = call(
+            &reg,
+            reqwest::Method::GET,
+            "/api/v1/users/me",
+            Some(&t),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "the rule is disabled");
+        let r = exchange(&reg, &ci.id_token(json!({}))).await;
+        assert_eq!(
+            r.header("x-openseat-error"),
+            Some("auth.federation_untrusted_issuer")
+        );
+        reg.stop().await;
+    }
+}

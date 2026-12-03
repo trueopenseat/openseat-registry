@@ -744,6 +744,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 (&package, &version, &filename),
                 source,
                 prio,
+                false,
             )
             .await;
         match done {
