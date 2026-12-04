@@ -29,6 +29,7 @@ registry-worker-kit = { path = "crates/registry-worker-kit" }
 registry-testkit = { path = "crates/registry-testkit" }
 registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }
+registry-eco-pypi = { path = "crates/registry-eco-pypi" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-eco-r = { path = "crates/registry-eco-r" }

@@ -53,6 +53,8 @@ fn files(n: usize) -> Vec<MemberFileView> {
             size: 1000,
             yanked: i % 7 == 0,
             facts: json!({ "extra": { "verdict": "clean" } }),
+            uploaded_at: None,
+            yank_reason: None,
         })
         .collect()
 }
@@ -104,6 +106,7 @@ fn starlark_against_native() {
         version: "1.0".into(),
         filename: "demo-1.0.tar.gz".into(),
         size: 0,
+        source: Default::default(),
     };
     for members in [2usize, 500] {
         let mut entries: Vec<(String, Vec<u8>)> = vec![(

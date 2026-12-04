@@ -94,6 +94,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-worker-kit",
             "registry-cli",
             "registry-ext",
+            "registry-eco-pypi",
             "registry-eco-r",
             "registry-testkit",
             "registry-auth",
@@ -112,6 +113,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "registry-adapter-kit",
         &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    // E07 (spine capability map): a native repository type reaches the
+    // host only through the RepoType contract.
+    (
+        "registry-eco-pypi",
+        &["registry-repo", "registry-types", "openseat-error"],
     ),
     // Story 3.4 (AD-70, AD-71): GuardDog, SkillSpector and the push bridge
     // are separate binaries on the worker kit, never linked by the server.

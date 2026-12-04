@@ -288,6 +288,11 @@ fn main() -> ExitCode {
                 registry_types::time::format_duration(c.cran.proxy.metadata_refresh.0),
                 registry_types::time::format_duration(c.cran.proxy.sync.0)
             );
+            println!(
+                "#   pypi {} {}",
+                registry_types::time::format_duration(c.pypi.proxy.metadata_refresh.0),
+                registry_types::time::format_duration(c.pypi.proxy.sync.0)
+            );
             // Story 3.1 crit 1: each adapter with its role, effective
             // timeout and egress (AD-59).
             println!("# scanner adapters (role, timeout, egress, pool, embedded):");

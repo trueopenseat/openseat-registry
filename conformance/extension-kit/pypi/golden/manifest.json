@@ -1,0 +1,44 @@
+{
+  "ok": {
+    "default_variant": "html",
+    "form_uploads": [
+      {
+        "action": {
+          "field": ":action",
+          "value": "file_upload"
+        },
+        "file": "content",
+        "package": "name",
+        "pattern": "legacy/",
+        "sha256": "sha256_digest",
+        "version": "version"
+      }
+    ],
+    "redirect_unnormalised": true,
+    "sidecars": [
+      {
+        "media_type": "text/plain; charset=utf-8",
+        "suffix": ".metadata"
+      }
+    ],
+    "variants": [
+      {
+        "default": false,
+        "media_types": [
+          "application/vnd.pypi.simple.v1+json",
+          "application/vnd.pypi.simple.latest+json"
+        ],
+        "name": "json"
+      },
+      {
+        "default": true,
+        "media_types": [
+          "application/vnd.pypi.simple.v1+html",
+          "application/vnd.pypi.simple.latest+html",
+          "text/html"
+        ],
+        "name": "html"
+      }
+    ]
+  }
+}

@@ -2825,7 +2825,23 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "toml",
  "ureq",
+]
+
+[[package]]
+name = "registry-eco-pypi"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "registry-eco-pypi",
+ "registry-repo",
+ "registry-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
 ]
 
 [[package]]
@@ -2941,6 +2957,7 @@ dependencies = [
  "registry-auth",
  "registry-blob",
  "registry-cli",
+ "registry-eco-pypi",
  "registry-eco-r",
  "registry-ext",
  "registry-jobs",

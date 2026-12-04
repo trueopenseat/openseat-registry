@@ -354,7 +354,9 @@ pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
     }
 }
 
-/// Reads a proxy's whole upstream index (key `sync:<repo>`; story 5.1).
+/// A proxy's scheduled upstream read (key `sync:<repo>`): its whole
+/// upstream index (story 5.1), or, without one, its observed packages
+/// whose metadata is older than its sync cadence (E07 R4).
 pub fn proxy_sync_job(repo: RepoId) -> NewJob {
     NewJob {
         kind: kind::PROXY_SYNC.to_owned(),
@@ -366,7 +368,7 @@ pub fn proxy_sync_job(repo: RepoId) -> NewJob {
         payload: serde_json::json!({ "repo_id": repo.to_string() }),
         repo_id: Some(repo),
         subject_digest: None,
-        timeout_ms: 1_800_000,
+        timeout_ms: 3_600_000,
         pool: None,
         not_before: None,
     }

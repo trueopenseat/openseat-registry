@@ -7,6 +7,7 @@ openseat_error::codes! {
     pub enum RegistryCode {
         RequestInvalid => "request.invalid", Some(400), Caller;
         RequestNotFound => "request.not_found", Some(404), Caller;
+        RequestNotAcceptable => "request.not_acceptable", Some(406), Caller;
         RequestTooLarge => "request.too_large", Some(413), Caller;
         RequestMethodNotAllowed => "request.method_not_allowed", Some(405), Caller;
         RequestBusy => "request.busy", Some(503), Registry;
@@ -106,7 +107,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(84));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(85));
     }
 
     #[test]
@@ -132,5 +133,8 @@ mod tests {
         assert_eq!(ExtApiUnsupported.fault(), Fault::Caller);
         assert_eq!(LifecycleAdminQuarantine.http_status(), None);
         assert_eq!(RequestRangeNotSatisfiable.http_status(), Some(416));
+        // E07 story 7.1: Simple API content negotiation.
+        assert_eq!(RequestNotAcceptable.http_status(), Some(406));
+        assert_eq!(RequestNotAcceptable.fault(), Fault::Caller);
     }
 }

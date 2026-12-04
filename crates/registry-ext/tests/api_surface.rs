@@ -60,6 +60,7 @@ def render_root(ctx, names):
         version: "1".into(),
         filename: "d-1".into(),
         size: 1,
+        source: UploadSource::default(),
     };
     let art = ValidatedArtifact {
         package: "d".into(),
@@ -67,6 +68,7 @@ def render_root(ctx, names):
         filename: "d-1".into(),
         media_type: "application/x-p".into(),
         purl: "pkg:generic/d@1".into(),
+        sidecars: Vec::new(),
     };
     let ctx = RenderCtx {
         base_path: "/b".into(),
@@ -79,6 +81,8 @@ def render_root(ctx, names):
         size: 1,
         yanked: false,
         facts: serde_json::json!({}),
+        uploaded_at: Some(1),
+        yank_reason: None,
     };
     let upload = keys(t.validate(&up, &a).map(|_| ()));
     let artifact = keys(t.facts(&art, &a).map(|_| ()));
@@ -264,13 +268,14 @@ fn removing_or_renaming_a_name_fails() {
 #[test]
 fn every_recorded_host_function_is_dispatched() {
     use registry_ext::{ExtLimits, Pool, StarlarkType, kit};
-    use registry_repo::types::{ArchiveReader, RepoType, UploadInput};
+    use registry_repo::types::{ArchiveReader, RepoType, UploadInput, UploadSource};
     let rec = recorded();
     let up = UploadInput {
         package: "demo".into(),
         version: "1.0".into(),
         filename: "demo-1.0.tar.gz".into(),
         size: 0,
+        source: UploadSource::default(),
     };
     let a = ArchiveReader::from_bytes(kit::tar_gz(&[("README", b"x")]));
     let bound: Vec<&str> = registry_ext::PRELUDE

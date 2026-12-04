@@ -51,6 +51,9 @@ impl StubType {
                 media_types: vec![STUB_MEDIA_TYPE.to_owned()],
                 default_hold: default_hold(name),
                 purl_type: "generic".to_owned(),
+                variants: Vec::new(),
+                redirect_unnormalised: false,
+                sidecars: Vec::new(),
                 aggregates: Vec::new(),
             },
             routes: vec![
@@ -226,6 +229,7 @@ impl RepoType for StubType {
             filename: up.filename.clone(),
             media_type: STUB_MEDIA_TYPE.to_owned(),
             purl: format!("pkg:generic/{}@{}", up.package, up.version),
+            sidecars: Vec::new(),
         })
     }
 
@@ -363,7 +367,7 @@ impl UpstreamCodec for StubCodec {
                 filename: f.filename,
                 url: f.url,
                 sha256: f.sha256,
-                meta: serde_json::Value::Null,
+                ..UpstreamEntry::default()
             })
             .collect();
         out.sort_by(|a, b| compare_versions(&a.version, &b.version));
@@ -458,6 +462,7 @@ mod tests {
             version: v.into(),
             filename: format!("{p}-{v}.tar.gz"),
             size: 0,
+            source: Default::default(),
         }
     }
 
@@ -553,6 +558,8 @@ mod tests {
             size: 3,
             yanked: false,
             facts: json!({}),
+            uploaded_at: None,
+            yank_reason: None,
         };
         let a = t
             .render_package(&ctx, "demo", std::slice::from_ref(&f))

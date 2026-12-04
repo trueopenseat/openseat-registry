@@ -1,0 +1,9 @@
+{
+  "ok": {
+    "filename": "acme-1.0-py3-none-any.whl",
+    "media_type": "application/vnd.openseat.pypi.wheel",
+    "package": "acme",
+    "purl": "pkg:pypi/acme@1.0",
+    "version": "1.0"
+  }
+}

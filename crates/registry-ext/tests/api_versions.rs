@@ -111,6 +111,7 @@ def render_root(ctx, names):
         version: "1.0".into(),
         filename: "demo-1.0.tar.gz".into(),
         size: 0,
+        source: Default::default(),
     };
     let a = ArchiveReader::from_bytes(kit::tar_gz(&[("README", b"x")]));
     let v1 = load(&script(1), Apis::TEST_PAIR).unwrap();

@@ -451,3 +451,47 @@ tick = "200ms"
     drop((gate, probe));
     reg.stop().await;
 }
+
+/// Story 7.1 code review F16: a proxy's sync counts as queued only once
+/// its job was written, so a failed write leaves it due at the next tick
+/// instead of a whole cadence later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_sync_stays_due_until_it_is_queued() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let timings = "[jobs]\npoll_interval = \"50ms\"\n[scheduler]\nlease_ttl = \"2h\"\nrenew_every = \"1h\"\ntick = \"1h\"\n";
+        let text = config_text_timed(b, dir.path(), EXTERNAL_STUB_SCANNER, timings).await;
+        let reg: Reg = common::start_text(b, dir, &text).await;
+        let state = reg.state();
+        eventually(Duration::from_secs(5), "the first tick done", async || {
+            state.scheduler_ticks.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        reg.repo("stubs").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "px", "kind": "proxy", "repo_type": "stub",
+                        "config": { "upstream": { "url": "http://127.0.0.1:9/up" },
+                                    "proxy": { "sync": "1h" } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let id: registry_types::id::RepoId = r.json()["id"].as_str().unwrap().parse().unwrap();
+        let due = async || {
+            state
+                .repos
+                .due_syncs()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|(r, _)| *r == id)
+                .count()
+        };
+        assert_eq!(due().await, 1);
+        assert_eq!(due().await, 1, "listed, not queued: still due");
+        state.repos.syncs_queued(&[id]);
+        assert_eq!(due().await, 0, "queued: due again a cadence later");
+        reg.stop().await;
+    }
+}

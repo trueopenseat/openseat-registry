@@ -54,7 +54,7 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// One file of an upstream package document.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpstreamEntry {
     pub version: String,
     pub filename: String,
@@ -67,6 +67,20 @@ pub struct UpstreamEntry {
     /// to renders as the file's facts until the file is fetched; `Null`
     /// when the type keeps nothing (story 5.1).
     pub meta: Value,
+    /// Its size in bytes, when announced.
+    pub size: Option<u64>,
+    /// Yanked upstream: `Some` with the reason, empty when none is given.
+    /// A proxy lists the file yanked too, and pre-scan skips it.
+    pub yanked: Option<String>,
+    /// When it was uploaded upstream, ms since the epoch.
+    pub upload_time: Option<registry_types::Millis>,
+    /// Its version is a pre-release by the ecosystem's rules: pre-scan,
+    /// which warms what installers pick by default, skips it unless the
+    /// package has nothing else.
+    pub prerelease: bool,
+    /// Facts the type reads before the file is fetched, listed as the
+    /// file's `facts.extra` until it is (pypi: `requires_python`).
+    pub facts_extra: std::collections::BTreeMap<String, String>,
 }
 
 /// A check of a fetched file's bytes against what the upstream's index
@@ -92,6 +106,10 @@ pub trait UpstreamCodec: Send + Sync {
     /// The URL listing the upstream's most popular packages, if it has one.
     fn top_url(&self, base: &str, n: u32) -> Option<String>;
     fn parse_top(&self, body: &[u8]) -> Result<Vec<String>, TypeError>;
+    /// The `Accept` header sent with upstream metadata reads, if any.
+    fn accept(&self) -> Option<&str> {
+        None
+    }
     /// Version order, oldest first.
     fn version_order(&self, a: &str, b: &str) -> std::cmp::Ordering {
         compare_versions(a, b)
@@ -145,10 +163,142 @@ pub struct Manifest {
     pub default_hold: Duration,
     /// purl type of its packages.
     pub purl_type: String,
+    /// Content-negotiation variants of its index documents (AD-13), in the
+    /// type's order of preference. Empty: one variant, `default`, served
+    /// whatever the request accepts. Data the host negotiates over (Host
+    /// API 1): no type runs code to pick a variant.
+    pub variants: Vec<Variant>,
+    /// An index request naming a package otherwise than normalised is
+    /// redirected to the normalised path (PEP 503), not served the same
+    /// document.
+    pub redirect_unnormalised: bool,
+    /// The extra files the type may store with an artifact, served at the
+    /// file's URL plus the suffix (PEP 658 `.metadata`).
+    pub sidecars: Vec<SidecarDecl>,
     /// Root documents the host assembles from per-package parts (story
     /// 5.1): an index that lists every package with its fields in one
     /// file, which `render_root` (names only) cannot write.
     pub aggregates: Vec<Aggregate>,
+}
+
+/// A variant of every index document of a type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    /// The doc variant name its renders write (`json`, `html`).
+    pub name: String,
+    /// The media types that name it in an `Accept` header; the first is
+    /// the one listed in a `406`.
+    pub media_types: Vec<String>,
+    /// Served to a request without `Accept`, or one that only a `*/*`
+    /// range matches. Exactly one variant is the default.
+    pub default: bool,
+}
+
+/// A sidecar a type declares: its suffix (`.metadata`) and media type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidecarDecl {
+    pub suffix: String,
+    pub media_type: String,
+}
+
+impl Manifest {
+    /// The variant served without negotiation.
+    pub fn default_variant(&self) -> String {
+        self.variants
+            .iter()
+            .find(|v| v.default)
+            .map_or_else(|| crate::DEFAULT_VARIANT.to_owned(), |v| v.name.clone())
+    }
+
+    /// The variant a request's `Accept` header (its text; `None` without
+    /// one) selects among [`Manifest::variants`] (RFC 9110 §12.5.1). The
+    /// most specific range matching a variant gives its quality, the
+    /// highest among equally specific ones; the highest quality wins. On a
+    /// tie the first variant, in the type's order, that a range other than
+    /// `*/*` named wins, else the default. Invalid qualities read as 0.
+    pub fn negotiate(&self, accept: Option<&str>) -> Result<String, NotAcceptable> {
+        let Some(accept) = accept.map(str::trim).filter(|a| !a.is_empty()) else {
+            return Ok(self.default_variant());
+        };
+        if self.variants.is_empty() {
+            return Ok(crate::DEFAULT_VARIANT.to_owned());
+        }
+        // (specificity, quality) per variant; specificity 2 exact, 1
+        // `type/*`, 0 `*/*`.
+        let mut best: Vec<Option<(u8, f32)>> = vec![None; self.variants.len()];
+        for range in accept.split(',') {
+            let mut parts = range.split(';');
+            let mt = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let mut q = 1.0f32;
+            for p in parts {
+                if let Some((k, v)) = p.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    q = v
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|q| (0.0..=1.0).contains(q))
+                        .unwrap_or(0.0);
+                }
+            }
+            for (slot, v) in best.iter_mut().zip(&self.variants) {
+                let spec = if mt == "*/*" {
+                    Some(0)
+                } else if let Some(ty) = mt.strip_suffix("/*") {
+                    v.media_types
+                        .iter()
+                        .any(|m| m.split('/').next() == Some(ty))
+                        .then_some(1)
+                } else {
+                    v.media_types
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&mt))
+                        .then_some(2)
+                };
+                if let Some(spec) = spec
+                    && slot.is_none_or(|(s, sq)| spec > s || (spec == s && q > sq))
+                {
+                    *slot = Some((spec, q));
+                }
+            }
+        }
+        let top = best
+            .iter()
+            .map(|b| b.map_or(0.0, |(_, q)| q))
+            .fold(0.0f32, f32::max);
+        if top <= 0.0 {
+            return Err(NotAcceptable {
+                available: self
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.media_types.first().cloned())
+                    .collect(),
+            });
+        }
+        let tied: Vec<usize> = (0..best.len())
+            .filter(|&i| best[i].is_some_and(|(_, q)| q == top))
+            .collect();
+        if let Some(&i) = tied.iter().find(|&&i| best[i].is_some_and(|(s, _)| s > 0)) {
+            return Ok(self.variants[i].name.clone());
+        }
+        let default = self.default_variant();
+        if tied.iter().any(|&i| self.variants[i].name == default) {
+            return Ok(default);
+        }
+        Ok(self.variants[tied[0]].name.clone())
+    }
+
+    /// For a filename that names a declared sidecar (`x.whl.metadata`):
+    /// the file it belongs to and the sidecar's suffix.
+    pub fn sidecar_of(&self, filename: &str) -> Option<(String, String)> {
+        self.sidecars.iter().find_map(|s| {
+            filename
+                .strip_suffix(s.suffix.as_str())
+                .filter(|base| !base.is_empty())
+                .map(|base| (base.to_owned(), s.suffix.clone()))
+        })
+    }
 }
 
 /// A root document assembled by the host (story 5.1; host-api-v1
@@ -213,6 +363,35 @@ pub enum RouteKind {
     UploadAt { filename: String },
     /// A type-specific JSON endpoint.
     JsonApi { name: String },
+    /// A multipart form upload whose fields name the package, version and
+    /// file (PyPI's legacy upload API, used by twine and uv). The host
+    /// parses the form by the field names the route declares (Host API 1
+    /// `form_upload`).
+    FormUpload(FormFields),
+}
+
+/// The fields of a form upload: which part is the file and which name the
+/// upload. Each of these may appear once (a repeat must say the same).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormFields {
+    /// The file part; every field the upload needs comes before it.
+    pub file: String,
+    pub package: String,
+    pub version: String,
+    /// A field holding the file's sha256 in hex, checked when present.
+    pub sha256: Option<String>,
+    /// A field that must hold this value (`:action` = `file_upload`).
+    pub action: Option<(String, String)>,
+}
+
+impl FormFields {
+    /// The fields that name the upload.
+    pub fn single(&self) -> Vec<&str> {
+        let mut v = vec![self.package.as_str(), self.version.as_str()];
+        v.extend(self.sha256.as_deref());
+        v.extend(self.action.as_ref().map(|(f, _)| f.as_str()));
+        v
+    }
 }
 
 /// One route, relative to `/{org}/{repo}/`.
@@ -254,7 +433,10 @@ impl Matched {
 
     /// Whether the route takes an upload.
     pub fn is_upload(&self) -> bool {
-        matches!(self.kind, RouteKind::Upload | RouteKind::UploadAt { .. })
+        matches!(
+            self.kind,
+            RouteKind::Upload | RouteKind::UploadAt { .. } | RouteKind::FormUpload(_)
+        )
     }
 
     /// The doc key of an index route, its template filled.
@@ -302,6 +484,11 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
         let Some(params) = match_pattern(&r.pattern, path) else {
             continue;
         };
+        // A client may percent-encode a segment (pip writes `+` as `%2B`,
+        // `!` as `%21`): the route sees what it names.
+        let Some(params) = decode_params(params) else {
+            continue;
+        };
         if r.method != method {
             path_matched = true;
             continue;
@@ -312,6 +499,37 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
         });
     }
     Err(path_matched)
+}
+
+/// Percent-decodes each parameter; `None` for a malformed escape, a
+/// value that is not UTF-8, or one that decodes to an empty, `.` or `..`
+/// segment.
+fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in params {
+        let b = v.as_bytes();
+        let mut bytes = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                let hex = b.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                bytes.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                i += 3;
+            } else {
+                bytes.push(b[i]);
+                i += 1;
+            }
+        }
+        let d = String::from_utf8(bytes).ok()?;
+        if d.is_empty() || d == "." || d == ".." {
+            return None;
+        }
+        out.insert(k, d);
+    }
+    Some(out)
 }
 
 pub(crate) fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, String>> {
@@ -440,6 +658,26 @@ pub struct UploadInput {
     pub version: String,
     pub filename: String,
     pub size: u64,
+    /// Who sent the bytes: a client's upload, or a proxy's fetch from its
+    /// upstream (which keeps the upstream's names, older rules included).
+    pub source: UploadSource,
+}
+
+/// Where an upload came from (Host API 1 `upload.source`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UploadSource {
+    #[default]
+    Client,
+    Upstream,
+}
+
+impl UploadSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UploadSource::Client => "client",
+            UploadSource::Upstream => "upstream",
+        }
+    }
 }
 
 /// Where an archive's bytes come from: ranged reads (E04 R2; deferred
@@ -606,6 +844,10 @@ pub struct ValidatedArtifact {
     pub filename: String,
     pub media_type: String,
     pub purl: String,
+    /// Sidecars a scripted type returned with the artifact (`artifact(...,
+    /// sidecars = {suffix: text})`); a native type returns its own from
+    /// [`RepoType::sidecars`]. Each suffix is one the manifest declares.
+    pub sidecars: Vec<Sidecar>,
 }
 
 /// A type's refusal: its own code and message, carried in
@@ -700,6 +942,27 @@ pub struct MemberFileView {
     pub size: i64,
     pub yanked: bool,
     pub facts: Value,
+    /// When the file was first stored (ms since the epoch), if known.
+    pub uploaded_at: Option<registry_types::Millis>,
+    /// The note given with the yank that is in force, if any.
+    pub yank_reason: Option<String>,
+}
+
+/// One extra file a type derives from an upload and the host serves at
+/// the file's URL plus `suffix` (PEP 658 `.metadata`), through the file's
+/// own live gate. Native types only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sidecar {
+    pub suffix: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Why a type picked no variant of a document for a request's `Accept`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotAcceptable {
+    /// The media types the document has.
+    pub available: Vec<String>,
 }
 
 /// A rendered document.
@@ -758,6 +1021,17 @@ pub trait RepoType: Send + Sync + 'static {
     /// the async runtime, on the extension pool.
     fn script_digest(&self) -> Option<&str> {
         None
+    }
+    /// The sidecars of a validated artifact, stored with it, besides those
+    /// in [`ValidatedArtifact::sidecars`]: a native type's way of writing
+    /// `artifact(..., sidecars = …)`. Each suffix must be declared in the
+    /// manifest. A failure is fatal for the upload, as a failed `facts` is.
+    fn sidecars(
+        &self,
+        _a: &ValidatedArtifact,
+        _archive: &ArchiveReader,
+    ) -> Result<Vec<Sidecar>, TypeError> {
+        Ok(Vec::new())
     }
 }
 
@@ -934,6 +1208,28 @@ mod tests {
             Err(false)
         );
         assert_eq!(match_route(&routes(), Method::Put, "simple/"), Err(true));
+        // Percent-encoded segments are decoded (pip quotes `+` and `!`).
+        let m = match_route(
+            &routes(),
+            Method::Get,
+            "files/p/1%211.0%2Blocal/p-1%211.0%2Blocal-py3-none-any.whl",
+        )
+        .unwrap();
+        assert_eq!(m.param("version"), "1!1.0+local");
+        assert_eq!(m.param("filename"), "p-1!1.0+local-py3-none-any.whl");
+        for bad in [
+            "files/p/%2e%2e/x",
+            "files/p/1.0/%zz",
+            "files/p/1.0/%+1",
+            "files/p/1.0/%ff",
+            "files/p/1.0/%2",
+        ] {
+            assert_eq!(
+                match_route(&routes(), Method::Get, bad),
+                Err(false),
+                "{bad}"
+            );
+        }
         assert_eq!(
             match_route(&routes(), Method::Get, "sha256/abc"),
             Err(false)

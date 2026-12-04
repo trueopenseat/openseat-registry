@@ -9,6 +9,7 @@ fn up(package: &str, version: &str, filename: &str) -> UploadInput {
         version: version.into(),
         filename: filename.into(),
         size: 0,
+        source: registry_repo::types::UploadSource::Client,
     }
 }
 
@@ -301,6 +302,8 @@ fn view(version: &str, filename: &str, yanked: bool, facts: Value) -> MemberFile
         size: 1,
         yanked,
         facts,
+        uploaded_at: None,
+        yank_reason: None,
     }
 }
 

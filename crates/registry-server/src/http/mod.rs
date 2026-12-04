@@ -12,6 +12,7 @@ mod federation;
 mod gate;
 mod identity;
 mod jobs;
+mod multipart;
 mod oauth;
 mod policy;
 mod trust;

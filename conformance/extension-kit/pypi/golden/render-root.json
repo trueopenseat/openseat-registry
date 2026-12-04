@@ -1,0 +1,16 @@
+{
+  "ok": [
+    {
+      "body": "{\"meta\":{\"api-version\":\"1.4\"},\"projects\":[{\"name\":\"acme\"},{\"name\":\"acme-utils\"}]}",
+      "key": "simple/",
+      "media_type": "application/vnd.pypi.simple.v1+json",
+      "variant": "json"
+    },
+    {
+      "body": "<!DOCTYPE html>\n<html>\n  <head>\n    <meta name=\"pypi:repository-version\" content=\"1.4\">\n    <title>Simple index</title>\n  </head>\n  <body>\n    <a href=\"/default/py/simple/acme/\">acme</a><br />\n    <a href=\"/default/py/simple/acme-utils/\">acme-utils</a><br />\n  </body>\n</html>\n",
+      "key": "simple/",
+      "media_type": "text/html; charset=utf-8",
+      "variant": "html"
+    }
+  ]
+}

@@ -391,6 +391,9 @@ impl CranType {
                         separator: "\n".to_owned(),
                     },
                 ],
+                variants: Vec::new(),
+                redirect_unnormalised: false,
+                sidecars: Vec::new(),
             },
             routes: vec![
                 // The first placeholder-free index route is the root a
@@ -584,6 +587,7 @@ impl RepoType for CranType {
             filename: up.filename.clone(),
             media_type: media_type.to_owned(),
             purl,
+            sidecars: Vec::new(),
         })
     }
 

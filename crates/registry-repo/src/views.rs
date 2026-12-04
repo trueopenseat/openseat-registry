@@ -33,14 +33,14 @@
 
 use crate::settings::{IndexMode, RepoSettings};
 use crate::types::{MemberFileView, RenderCtx, RepoType, RouteKind};
-use crate::{DEFAULT_VARIANT, IndexResponse, Repos, Served};
+use crate::{IndexResponse, Repos, Served};
 use bytes::Bytes;
 use registry_blob::ByteRange;
 use registry_lifecycle::snapshot;
 use registry_store::kinds;
 use registry_store::{Blob, NewJob, Outbox, Repository, SnapshotDay, Store, StoreError, ViewDoc};
 use registry_types::id::RowId;
-use registry_types::{Error, RegistryCode, RepoKind, Result};
+use registry_types::{Digest, Error, RegistryCode, RepoKind, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -128,14 +128,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         view: &View,
         m: &crate::types::Matched,
+        variant: &str,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
         if *view == View::Live && repo.kind != RepoKind::Virtual {
             let key = self.index_doc_key(repo, m)?;
-            return self.serve_index(repo, &key, if_none_match).await;
+            return self.serve_index(repo, &key, variant, if_none_match).await;
         }
         let started = Instant::now();
-        let out = self.view_index(repo, view, m, if_none_match).await;
+        let out = self.view_index(repo, view, m, variant, if_none_match).await;
         let status = match &out {
             Ok(IndexResponse::NotModified { .. }) => 304,
             Ok(IndexResponse::Body { .. }) => 200,
@@ -154,6 +155,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         view: &View,
         m: &crate::types::Matched,
+        variant: &str,
         if_none_match: Option<&str>,
     ) -> Result<IndexResponse> {
         let t = self.repo_type(repo)?;
@@ -167,10 +169,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 if let Some(p) = &package {
                     self.prepare_virtual_index(repo, &t, p).await?;
                 }
-                let doc = self
-                    .store
-                    .index_doc(repo.id, &doc_key, DEFAULT_VARIANT)
-                    .await?;
+                let doc = self.store.index_doc(repo.id, &doc_key, variant).await?;
                 return match doc {
                     Some(doc) => {
                         self.serve_stored(doc.digest, doc.media_type, if_none_match)
@@ -193,7 +192,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let key = self.dated_key(repo, d, &ctx).await?;
         if let Some(hit) = self
             .store
-            .view_doc(repo.id, &key, &doc_key, DEFAULT_VARIANT)
+            .view_doc(repo.id, &key, &doc_key, variant)
             .await?
         {
             self.touch(&hit).await;
@@ -364,7 +363,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         let key = self.dated_key(repo, &day, &ctx).await?;
         let probe = match package {
             Some(p) => t.package_doc_keys(p).into_iter().next(),
-            None => root_doc_key(t.as_ref()).map(|k| (k, DEFAULT_VARIANT.to_owned())),
+            None => root_doc_key(t.as_ref()).map(|k| {
+                // The variant a request without `Accept` reads.
+                let v = t.manifest().default_variant();
+                (k, v)
+            }),
         };
         if let Some((doc_key, variant)) = probe
             && self
@@ -599,6 +602,42 @@ impl<S: Store + Send + Sync> Repos<S> {
                 Err(no_file())
             }
         }
+    }
+
+    /// A sidecar of a file (`<file><suffix>`, PEP 658 `.metadata`): the
+    /// file is resolved exactly as its own download is, through its live
+    /// gate, and then the sidecar its facts name is served instead of its
+    /// bytes. A file without that sidecar has none (`artifact.not_found`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_sidecar(
+        &self,
+        repo: &Repository,
+        view: &View,
+        package: &str,
+        version: &str,
+        filename: &str,
+        suffix: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<(IndexResponse, Digest)> {
+        let served = self
+            .download_view(repo, view, package, version, filename, None, true)
+            .await?;
+        let Served::Blob(dl) = served else {
+            return Err(no_file());
+        };
+        let named = &dl.file.facts["sidecars"][suffix];
+        let digest = named["digest"]
+            .as_str()
+            .and_then(|d| d.parse::<Digest>().ok())
+            .ok_or_else(no_file)?;
+        let media_type = named["media_type"]
+            .as_str()
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        Ok((
+            self.serve_stored(digest, media_type, if_none_match).await?,
+            dl.file.digest,
+        ))
     }
 
     /// The packages a virtual lists now, with the file count of the
@@ -846,23 +885,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         package: &str,
         seq: i64,
     ) -> Result<Vec<MemberFileView>> {
-        let views = |files: Vec<registry_store::MemberFile>| -> Vec<MemberFileView> {
-            files
-                .into_iter()
-                .map(|f| MemberFileView {
-                    version: f.membership.version,
-                    filename: f.membership.filename,
-                    digest: Some(f.digest),
-                    size: f.size,
-                    yanked: f.membership.yanked,
-                    facts: f.facts,
-                })
-                .collect()
-        };
         if repo.kind != RepoKind::Virtual {
-            return Ok(views(
-                self.store.member_files_at(repo.id, package, seq).await?,
-            ));
+            let files = self.store.member_files_at(repo.id, package, seq).await?;
+            return self.file_views(files, Some(seq)).await;
         }
         let at = self.virtual_at(repo, seq).await?;
         if !at.settings.allows(package) {
@@ -874,7 +899,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             let files = self.store.member_files_at(m.repo.id, package, seq).await?;
             if !files.is_empty() {
-                return Ok(views(files));
+                return self.file_views(files, Some(seq)).await;
             }
             // Claimed then with nothing open (quarantined by then): the
             // member keeps the name, and lists nothing (F2).

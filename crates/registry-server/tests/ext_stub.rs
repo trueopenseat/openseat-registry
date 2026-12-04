@@ -883,18 +883,25 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
+        // The publish queued render jobs (in its own commit) that take the
+        // pool's one place when they run; an upload meanwhile is refused
+        // `request.busy` at once, so the next one waits for them to end.
+        settled(&reg).await;
 
         // A render breach: the job fails, retries, ends dead; the docs of
         // the first file stay live.
         let r = reg
             .upload("renderbomb", "demo", "1.0", archive.clone())
             .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
         reg.wait_json("/default/renderbomb/simple/demo/", |v| {
             v["files"] == json!(["1.0"])
         })
         .await;
+        // Its root render may still hold the pool's place.
+        settled(&reg).await;
         let r = reg
             .upload(
                 "renderbomb",
@@ -903,6 +910,7 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
                 stub_archive("demo", "2.0", None, None),
             )
             .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
         let mut dead = None;
@@ -1185,11 +1193,19 @@ async fn a_package_that_empties_loses_every_variant_of_its_docs() {
         let text = config_text(b, dir.path()).await;
         let reg = start_text(b, dir, &text).await;
         reg.repo("stubs").await;
-        let script = probe("variants", "pass", "pass").replace(
-            ")]\n\ndef render_root",
-            "), doc(key = \"simple/%s/\" % package, media_type = \"text/html\", text = \"x\", variant = \"html\")]\n\ndef render_root",
-        );
+        // Two declared variants (Host API 1 `variants`, story 7.1 review
+        // F23): a render may write only these.
+        let script = probe("variants", "pass", "pass")
+            .replace(
+                ")]\n\ndef render_root",
+                "), doc(key = \"simple/%s/\" % package, media_type = \"text/html\", text = \"x\", variant = \"html\")]\n\ndef render_root",
+            )
+            .replace(
+                "    purl_type = \"generic\",\n",
+                "    purl_type = \"generic\",\n    variants = [{\"name\": \"default\", \"media_types\": [\"application/json\"], \"default\": True}, {\"name\": \"html\", \"media_types\": [\"text/html\"]}],\n",
+            );
         assert!(script.contains("variant = \"html\""));
+        assert!(script.contains("variants = ["));
         let r = load_type(&reg, "variants", &script).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         create(&reg, "vars", "variants").await;

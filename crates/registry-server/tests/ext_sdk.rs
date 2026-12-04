@@ -258,6 +258,7 @@ async fn the_third_party_sample_loads_from_config_and_serves_an_upload() {
         .scripted(registry_testkit::Script {
             verdict: Some("clean".into()),
             delay: None,
+            delays: Default::default(),
             fail: false,
         });
         tokio::spawn(scanner.run(stopped));
@@ -400,6 +401,7 @@ async fn a_registry_serves_n_and_n_minus_1_side_by_side() {
         .scripted(registry_testkit::Script {
             verdict: Some("clean".into()),
             delay: None,
+            delays: Default::default(),
             fail: false,
         });
         tokio::spawn(scanner.run(stopped));

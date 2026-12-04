@@ -91,8 +91,12 @@ pub mod attr {
     pub const STATE: &str = "state";
 }
 
+/// Second buckets; 12 and 15 resolve the PyPI first-fetch hold (12 s, inside
+/// pip's 15 s timeout), so a p95 past it shows on the server's clock too
+/// (story 7.1 review F27).
 const SECONDS: &[f64] = &[
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 12.0, 15.0, 30.0,
+    60.0,
 ];
 
 /// Finer buckets for the auth lookup: the spine's token-cache trigger is a

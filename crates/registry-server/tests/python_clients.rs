@@ -1,0 +1,673 @@
+//! E07 story 7.1 crit 7: client conformance with the pinned pip, uv and
+//! twine of `conformance/client/python/requirements.txt`, run as the real
+//! programs against a registry started here, on SQLite and (with
+//! `REGISTRY_TEST_POSTGRES_URL`) Postgres. Scenarios: upload (twine and
+//! `uv publish`), install, auth (the token as the Basic password with any
+//! username, and netrc), yank, snapshot, and the 503 retry within the 12 s
+//! hold. The clients are installed into a virtual environment under
+//! `CARGO_TARGET_TMPDIR` on first use (from PyPI: the run needs it, and
+//! fails, never skips, without it). Results are written to
+//! `<CARGO_TARGET_TMPDIR>/conformance/python-clients-report.json`.
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use common::pypi::{self, FakePypi, filenames, wait_page};
+use common::{Backend, Reg, backends};
+use registry_eco_pypi::fixture::Dist;
+use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+fn requirements() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/client/python/requirements.txt")
+}
+
+/// The virtual environment holding the pinned clients, made once per
+/// requirements file (its text is the stamp).
+fn venv() -> PathBuf {
+    static VENV: OnceLock<PathBuf> = OnceLock::new();
+    VENV.get_or_init(|| {
+        let reqs = std::fs::read_to_string(requirements()).unwrap();
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("python-clients-venv");
+        let stamp = dir.join("osr-requirements.txt");
+        if std::fs::read_to_string(&stamp).ok().as_deref() == Some(reqs.as_str()) {
+            return dir;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let out = Command::new(&python)
+            .args(["-m", "venv"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "venv: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new(dir.join("bin/python"))
+            .args([
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                "--disable-pip-version-check",
+                "-r",
+            ])
+            .arg(requirements())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "installing the pinned clients (needs PyPI): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::write(&stamp, reqs).unwrap();
+        dir
+    })
+    .clone()
+}
+
+/// What one client run did.
+struct Run {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+    ms: u128,
+}
+
+/// Runs a client of the venv with an environment of its own: no proxies,
+/// no user or site config, `home` as HOME (for `.netrc`).
+async fn client(home: &Path, program: &str, args: Vec<String>) -> Run {
+    let bin = venv().join("bin").join(program);
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args);
+        for (k, _) in std::env::vars() {
+            let upper = k.to_ascii_uppercase();
+            if upper.ends_with("_PROXY")
+                || upper.starts_with("PIP_")
+                || upper.starts_with("UV_")
+                || upper.starts_with("TWINE_")
+                || upper == "NETRC"
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env("HOME", &home)
+            .env("NO_PROXY", "*")
+            .env("PIP_CONFIG_FILE", "/dev/null")
+            .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+            .env("PIP_NO_INPUT", "1")
+            .env("UV_NO_CONFIG", "1")
+            .env("UV_CACHE_DIR", home.join("uv-cache"))
+            .env("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+            .env("XDG_CONFIG_HOME", home.join("config"));
+        let out: Output = cmd.output().unwrap();
+        Run {
+            ok: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            ms: started.elapsed().as_millis(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The scenario results, written once all tests of this binary are done.
+fn report() -> &'static Mutex<Vec<Value>> {
+    static R: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
+    R.get_or_init(Mutex::default)
+}
+
+fn record(b: Backend, client: &str, scenario: &str, run: &Run, ok: bool) {
+    let mut r = report().lock().unwrap();
+    r.push(json!({
+        "backend": format!("{b:?}"), "client": client, "scenario": scenario,
+        "passed": ok, "ms": run.ms,
+    }));
+    let doc = json!({
+        "clients": std::fs::read_to_string(requirements()).unwrap(),
+        "results": *r,
+    });
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("python-clients-report.json"),
+        serde_json::to_vec_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Asserts a run went as `expect` and records it.
+fn check(b: Backend, client: &str, scenario: &str, run: &Run, expect: bool) {
+    record(b, client, scenario, run, run.ok == expect);
+    assert_eq!(
+        run.ok, expect,
+        "{client} {scenario}\nstdout:\n{}\nstderr:\n{}",
+        run.stdout, run.stderr
+    );
+}
+
+/// The index URL of a repository, with `user:token@` when given.
+fn index(reg: &Reg, repo: &str, cred: Option<(&str, &str)>) -> String {
+    let host = reg.base.trim_start_matches("http://");
+    match cred {
+        Some((u, t)) => format!("http://{u}:{t}@{host}/default/{repo}/simple/"),
+        None => format!("http://{host}/default/{repo}/simple/"),
+    }
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| (*x).to_owned()).collect()
+}
+
+/// `pip install --target <dir> <req>` from `index`.
+async fn pip_install(home: &Path, index: &str, req: &str, target: &Path) -> Run {
+    let mut a = s(&[
+        "install",
+        "--no-deps",
+        "--no-cache-dir",
+        "--index-url",
+        index,
+        "--target",
+    ]);
+    a.push(target.display().to_string());
+    a.push(req.to_owned());
+    client(home, "pip", a).await
+}
+
+/// `uv pip install --target <dir> <req>` from `index`.
+async fn uv_install(home: &Path, index: &str, req: &str, target: &Path) -> Run {
+    let mut a = s(&[
+        "pip",
+        "install",
+        "--no-deps",
+        "--no-cache",
+        "--index-url",
+        index,
+        "--python",
+    ]);
+    a.push(venv().join("bin/python").display().to_string());
+    a.push("--target".to_owned());
+    a.push(target.display().to_string());
+    a.push(req.to_owned());
+    client(home, "uv", a).await
+}
+
+/// The version a `--target` install left, from the module's `VERSION`.
+fn installed(target: &Path, module: &str) -> Option<String> {
+    let text = std::fs::read_to_string(target.join(module).join("__init__.py")).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("VERSION = "))
+        .map(|v| v.trim_matches('"').to_owned())
+}
+
+/// Writes a distribution's files into `dir`; their paths.
+fn write_dist(dir: &Path, d: &Dist, sdist: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let w = dir.join(d.wheel_name());
+    std::fs::write(&w, d.wheel()).unwrap();
+    out.push(w.display().to_string());
+    if sdist {
+        let p = dir.join(d.sdist_name());
+        std::fs::write(&p, d.sdist()).unwrap();
+        out.push(p.display().to_string());
+    }
+    out
+}
+
+/// Waits until every file of `project` in `repo` is published.
+async fn wait_published(reg: &Reg, repo: &str, project: &str, n: usize) {
+    for _ in 0..800 {
+        let files = reg.files(repo, project).await;
+        if files.len() >= n
+            && files
+                .iter()
+                .all(|f| f["state"] == "published" || f["state"] == "yanked")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "{project} in {repo} never published: {:?}",
+        reg.files(repo, project).await
+    );
+}
+
+/// twine and `uv publish` upload; pip and uv install, pinned and not,
+/// with the token as the Basic password under any username and from
+/// `.netrc`; a yank keeps a file for an exact pin only; `Requires-Python`
+/// is honoured.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_install_auth_and_yank_with_real_clients() {
+    venv();
+    for b in backends() {
+        let (reg, _scan) = pypi::start(b, true, "").await;
+        pypi::repo(&reg, "py", "hosted", "private", json!({})).await;
+        let token = pypi::token(
+            &reg,
+            "ci",
+            "publisher",
+            "default/py",
+            &[
+                ("read", "default/py"),
+                ("stage", "default/py"),
+                ("publish", "default/py"),
+            ],
+        )
+        .await;
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let legacy = format!("{}/default/py/legacy/", reg.base);
+        // twine: a wheel and an sdist.
+        let one = Dist::new("Acme_Utils", "1.0").requires_python(">=3.8");
+        let mut a = s(&[
+            "upload",
+            "--non-interactive",
+            "--disable-progress-bar",
+            "--repository-url",
+        ]);
+        a.extend([
+            legacy.clone(),
+            "-u".into(),
+            "__token__".into(),
+            "-p".into(),
+            token.clone(),
+        ]);
+        a.extend(write_dist(home, &one, true));
+        let r = client(home, "twine", a).await;
+        check(b, "twine", "upload", &r, true);
+        wait_published(&reg, "py", "acme-utils", 2).await;
+        // twine again with the same files: the same bytes are accepted.
+        let mut a = s(&[
+            "upload",
+            "--non-interactive",
+            "--disable-progress-bar",
+            "--repository-url",
+        ]);
+        a.extend([
+            legacy.clone(),
+            "-u".into(),
+            "__token__".into(),
+            "-p".into(),
+            token.clone(),
+        ]);
+        a.extend(write_dist(home, &one, false));
+        check(
+            b,
+            "twine",
+            "re-upload-same-bytes",
+            &client(home, "twine", a).await,
+            true,
+        );
+        // twine with other bytes under the published filename: refused.
+        let rebuilt = Dist::new("Acme_Utils", "1.0")
+            .requires_python(">=3.8")
+            .payload("rebuilt");
+        let other_dir = home.join("rebuilt");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let mut a = s(&[
+            "upload",
+            "--non-interactive",
+            "--disable-progress-bar",
+            "--repository-url",
+        ]);
+        a.extend([
+            legacy.clone(),
+            "-u".into(),
+            "__token__".into(),
+            "-p".into(),
+            token.clone(),
+        ]);
+        a.extend(write_dist(&other_dir, &rebuilt, false));
+        let r = client(home, "twine", a).await;
+        check(b, "twine", "re-upload-other-bytes-refused", &r, false);
+        assert!(
+            r.stderr.contains("409") || r.stdout.contains("409"),
+            "{}",
+            r.stderr
+        );
+        // uv publish: a newer version, any username. (uv publishes only
+        // files with normalised names.)
+        let two = Dist::new("acme_utils", "1.1").requires_python(">=3.8");
+        let mut a = s(&["publish", "--publish-url"]);
+        a.extend([
+            legacy.clone(),
+            "--username".into(),
+            "whoever".into(),
+            "--password".into(),
+            token.clone(),
+        ]);
+        a.extend(write_dist(home, &two, false));
+        let r = client(home, "uv", a).await;
+        check(b, "uv", "publish", &r, true);
+        assert!(!r.stderr.contains("skipping"), "{}", r.stderr);
+        // A version no supported Python can install.
+        let future = Dist::new("Acme_Utils", "1.2").requires_python(">=99");
+        let mut a = s(&[
+            "upload",
+            "--non-interactive",
+            "--disable-progress-bar",
+            "--repository-url",
+        ]);
+        a.extend([
+            legacy.clone(),
+            "-u".into(),
+            "__token__".into(),
+            "-p".into(),
+            token.clone(),
+        ]);
+        a.extend(write_dist(home, &future, false));
+        check(
+            b,
+            "twine",
+            "upload-requires-python",
+            &client(home, "twine", a).await,
+            true,
+        );
+        wait_published(&reg, "py", "acme-utils", 4).await;
+        wait_page(&reg, "/default/py/simple/acme-utils/", |_| true).await;
+
+        // Anonymous: the private repository refuses.
+        let anon = index(&reg, "py", None);
+        let t = home.join("t-anon");
+        check(
+            b,
+            "pip",
+            "anonymous-refused",
+            &pip_install(home, &anon, "acme-utils", &t).await,
+            false,
+        );
+        // The token as the Basic password, any username; Requires-Python
+        // skips 1.2.
+        let with_token = index(&reg, "py", Some(("anyone", &token)));
+        let t = home.join("t-pip");
+        let r = pip_install(home, &with_token, "acme-utils", &t).await;
+        check(b, "pip", "install-basic-any-username", &r, true);
+        assert_eq!(installed(&t, "acme_utils").as_deref(), Some("1.1"));
+        let t = home.join("t-uv");
+        let r = uv_install(home, &with_token, "acme-utils", &t).await;
+        check(b, "uv", "install-basic-any-username", &r, true);
+        assert_eq!(installed(&t, "acme_utils").as_deref(), Some("1.1"));
+        // From .netrc.
+        let host = reg.base.trim_start_matches("http://");
+        let host = host.split(':').next().unwrap();
+        std::fs::write(
+            home.join(".netrc"),
+            format!("machine {host}\nlogin netrc-user\npassword {token}\n"),
+        )
+        .unwrap();
+        let t = home.join("t-pip-netrc");
+        let r = pip_install(home, &anon, "acme-utils==1.0", &t).await;
+        check(b, "pip", "install-netrc", &r, true);
+        assert_eq!(installed(&t, "acme_utils").as_deref(), Some("1.0"));
+        let t = home.join("t-uv-netrc");
+        let r = uv_install(home, &anon, "acme-utils==1.0", &t).await;
+        check(b, "uv", "install-netrc", &r, true);
+        assert_eq!(installed(&t, "acme_utils").as_deref(), Some("1.0"));
+        std::fs::remove_file(home.join(".netrc")).unwrap();
+
+        // Yank 1.1 with a reason: unpinned installs take 1.0; an exact pin
+        // still installs 1.1, and pip names the reason.
+        let d = reg
+            .files("py", "acme-utils")
+            .await
+            .into_iter()
+            .find(|d| d["artifact"]["version"] == "1.1")
+            .unwrap();
+        let id = d["id"].as_str().unwrap();
+        let r = reg
+            .post(
+                &format!("/api/v1/decisions/{id}/transitions"),
+                json!({ "transition": "yank", "revision": d["revision"], "note": "broken build" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        wait_page(&reg, "/default/py/simple/acme-utils/", |p| {
+            p["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["yanked"] == "broken build")
+        })
+        .await;
+        for (c, scenario) in [("pip", "yanked-skipped"), ("uv", "yanked-skipped")] {
+            let t = home.join(format!("t-{c}-yank"));
+            let r = if c == "pip" {
+                pip_install(home, &with_token, "acme-utils", &t).await
+            } else {
+                uv_install(home, &with_token, "acme-utils", &t).await
+            };
+            check(b, c, scenario, &r, true);
+            assert_eq!(installed(&t, "acme_utils").as_deref(), Some("1.0"), "{c}");
+            let t = home.join(format!("t-{c}-pin"));
+            let r = if c == "pip" {
+                pip_install(home, &with_token, "acme-utils==1.1", &t).await
+            } else {
+                uv_install(home, &with_token, "acme-utils==1.1", &t).await
+            };
+            check(b, c, "yanked-exact-pin", &r, true);
+            assert_eq!(installed(&t, "acme_utils").as_deref(), Some("1.1"), "{c}");
+            if c == "pip" {
+                assert!(
+                    r.stderr.contains("broken build"),
+                    "pip names the reason: {}",
+                    r.stderr
+                );
+            }
+        }
+        reg.stop().await;
+    }
+}
+
+/// Waits until `n` requests are held for a first fetch on `reg`.
+async fn wait_held(reg: &Reg, n: usize) {
+    for _ in 0..2400 {
+        if reg.state().repos.held_now() == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never {n} held requests: {}", reg.state().repos.held_now());
+}
+
+/// A never-seen file through the PyPI proxy at the 12 s default hold,
+/// per client on a registry of its own: with no scanner running the hold
+/// ends in a 503 with Retry-After, and the client's own retry is served
+/// once a scanner runs; with the scanner running, a first fetch is served
+/// in one request.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_first_fetch_within_the_hold_with_real_clients() {
+    venv();
+    for b in backends() {
+        for c in ["pip", "uv"] {
+            let up = FakePypi::start().await;
+            let (reg, _) = pypi::start(b, false, "[first_fetch]\nretry_after = \"1s\"\n").await;
+            let created = pypi::repo(
+                &reg,
+                "pypi-proxy",
+                "proxy",
+                "public",
+                json!({ "upstream": { "url": up.url } }),
+            )
+            .await;
+            assert_eq!(created["effective"]["hold"], "12s");
+            let work = tempfile::tempdir().unwrap();
+            let home = work.path().to_path_buf();
+            let idx = index(&reg, "pypi-proxy", None);
+            let install = |name: &str| {
+                let (h, i, req) = (home.clone(), idx.clone(), format!("{name}==1.0"));
+                let t = home.join(format!("t-{name}"));
+                async move {
+                    if c == "pip" {
+                        pip_install(&h, &i, &req, &t).await
+                    } else {
+                        uv_install(&h, &i, &req, &t).await
+                    }
+                }
+            };
+            let slow = Dist::new("slow", "1.0");
+            up.add(&slow);
+            let run = tokio::spawn(install("slow"));
+            // The client's file request is held, then refused: no scanner
+            // runs, so the hold cannot end any other way.
+            wait_held(&reg, 1).await;
+            let held = std::time::Instant::now();
+            wait_held(&reg, 0).await;
+            // The server ends the hold itself, inside pip's 15 s timeout:
+            // a longer hold would be the client giving up instead.
+            assert!(
+                held.elapsed() < std::time::Duration::from_secs(14),
+                "{c}: the hold ended after {:?}",
+                held.elapsed()
+            );
+            let _scanner = pypi::scan(&reg);
+            let r = run.await.unwrap();
+            check(b, c, "503-retry-within-hold", &r, true);
+            assert!(
+                r.ms >= 12_000,
+                "{c} waited out the hold first ({} ms)",
+                r.ms
+            );
+            assert_eq!(
+                installed(&home.join("t-slow"), "slow").as_deref(),
+                Some("1.0")
+            );
+            let fast = Dist::new("fast", "1.0");
+            up.add(&fast);
+            let r = install("fast").await;
+            check(b, c, "served-within-hold", &r, true);
+            assert!(r.ms < 12_000, "{c}: {} ms", r.ms);
+            assert_eq!(
+                installed(&home.join("t-fast"), "fast").as_deref(),
+                Some("1.0")
+            );
+            reg.stop().await;
+            up.stop();
+        }
+    }
+}
+
+const DAY: &str = "2030-03-10";
+const HOUR: i64 = 3_600_000;
+
+/// Through a virtual (hosted, then the proxy) and its dated view: the
+/// hosted name wins; the day's view installs the day's version; a file
+/// quarantined since is refused to pip and uv on every path.
+#[tokio::test(flavor = "multi_thread")]
+async fn virtual_and_snapshot_with_real_clients() {
+    venv();
+    for b in backends() {
+        let midnight = parse_utc_date(DAY).unwrap();
+        let clock = Arc::new(OffsetClock::at(midnight + 22 * HOUR));
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), &pypi::scanner()).await;
+        let reg = common::start_text_clocked(
+            b,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await;
+        let _scan = pypi::scan(&reg);
+        let up = FakePypi::start().await;
+        pypi::repo(&reg, "py", "hosted", "public", json!({})).await;
+        pypi::repo(
+            &reg,
+            "pypi-proxy",
+            "proxy",
+            "public",
+            json!({ "upstream": { "url": up.url } }),
+        )
+        .await;
+        pypi::repo(
+            &reg,
+            "python",
+            "virtual",
+            "public",
+            json!({ "members": ["py", "pypi-proxy"] }),
+        )
+        .await;
+        up.add(&Dist::new("acme", "9.0"));
+        up.add(&Dist::new("other", "1.0"));
+        let ids = pypi::publish(&reg, "py", &Dist::new("acme", "1.0"), false).await;
+        wait_page(&reg, "/default/python/simple/acme/", |p| {
+            filenames(p).len() == 1
+        })
+        .await;
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let live = index(&reg, "python", None);
+        for c in ["pip", "uv"] {
+            let t = home.join(format!("t-{c}-shadow"));
+            let r = if c == "pip" {
+                pip_install(home, &live, "acme", &t).await
+            } else {
+                uv_install(home, &live, "acme", &t).await
+            };
+            check(b, c, "virtual-hosted-shadows-proxy", &r, true);
+            assert_eq!(installed(&t, "acme").as_deref(), Some("1.0"), "{c}");
+            let t = home.join(format!("t-{c}-other"));
+            let r = if c == "pip" {
+                pip_install(home, &live, "other", &t).await
+            } else {
+                uv_install(home, &live, "other", &t).await
+            };
+            check(b, c, "virtual-from-proxy", &r, true);
+            assert_eq!(installed(&t, "other").as_deref(), Some("1.0"), "{c}");
+        }
+        clock.set(midnight + DAY_MS + HOUR);
+        pypi::publish(&reg, "py", &Dist::new("acme", "1.1"), false).await;
+        reg.wait_closed(DAY).await;
+        wait_page(&reg, "/default/python/simple/acme/", |p| {
+            filenames(p).len() == 2
+        })
+        .await;
+        let dated = index(&reg, &format!("python@{DAY}"), None);
+        for c in ["pip", "uv"] {
+            let t = home.join(format!("t-{c}-dated"));
+            let r = if c == "pip" {
+                pip_install(home, &dated, "acme", &t).await
+            } else {
+                uv_install(home, &dated, "acme", &t).await
+            };
+            check(b, c, "snapshot-installs-the-days-version", &r, true);
+            assert_eq!(installed(&t, "acme").as_deref(), Some("1.0"), "{c}");
+            let t = home.join(format!("t-{c}-now"));
+            let r = if c == "pip" {
+                pip_install(home, &live, "acme", &t).await
+            } else {
+                uv_install(home, &live, "acme", &t).await
+            };
+            check(b, c, "live-installs-the-newest", &r, true);
+            assert_eq!(installed(&t, "acme").as_deref(), Some("1.1"), "{c}");
+        }
+        let r = reg.transition(&ids[0], "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for c in ["pip", "uv"] {
+            let t = home.join(format!("t-{c}-quarantined"));
+            let r = if c == "pip" {
+                pip_install(home, &dated, "acme==1.0", &t).await
+            } else {
+                uv_install(home, &dated, "acme==1.0", &t).await
+            };
+            check(b, c, "snapshot-refuses-quarantined", &r, false);
+            assert_eq!(installed(&t, "acme"), None, "{c}");
+        }
+        reg.stop().await;
+        up.stop();
+    }
+}

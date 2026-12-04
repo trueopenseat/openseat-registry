@@ -306,6 +306,25 @@ pub fn removals(base: &Value, head: &Value) -> Vec<String> {
     problems
 }
 
+/// The parameters `current` appends to `recorded`, when that is all it
+/// changes and each has a default (`sidecars=None`): every call written
+/// against `recorded` still binds the same way, so this is an addition
+/// (to be recorded), not a break. `None` for any other change.
+fn appended_optional<'a>(recorded: &Value, current: &'a Value) -> Option<Vec<&'a str>> {
+    let (r, c) = (recorded.as_array()?, current.as_array()?);
+    let star = |p: &Value| p.as_str().is_none_or(|p| p.starts_with('*'));
+    if c.len() <= r.len() || c[..r.len()] != r[..] || r.iter().any(star) {
+        return None;
+    }
+    c[r.len()..]
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .filter(|p| p.contains('=') && !p.starts_with('*'))
+        })
+        .collect()
+}
+
 fn compare_one(kind: &str, api: &Value, r: &Value, c: &Value, problems: &mut Vec<String>) {
     let mut sections: Vec<&String> = r
         .as_object()
@@ -334,6 +353,13 @@ fn compare_one(kind: &str, api: &Value, r: &Value, c: &Value, problems: &mut Vec
                     "{kind} api {api}: `{n}` ({section}) was removed or renamed; within an api changes are additive only, so this needs a new api"
                 ));
             } else if section == "functions" && r[section][n] != c[section][n] {
+                if let Some(added) = appended_optional(&r[section][n], &c[section][n]) {
+                    problems.push(format!(
+                        "{kind} api {api}: `{n}({})` (functions) is new; record it in conformance/extension-kit/api-surface.json",
+                        added.join(", ")
+                    ));
+                    continue;
+                }
                 problems.push(format!(
                     "{kind} api {api}: the parameters of `{n}` changed from {} to {}; within an api changes are additive only",
                     r[section][n], c[section][n]
@@ -430,6 +456,20 @@ def wide(
         shrunk["host"][0]["limits"]["validate"]["ticks"] = json!(5);
         let p = removals(&base, &shrunk);
         assert_eq!(p.len(), 3, "{p:#?}");
+        // A defaulted parameter appended to a function is an addition; a
+        // required one, a renamed one or a reordering is not.
+        for (params, ok) in [
+            (json!(["path", "max=None"]), true),
+            (json!(["path", "max"]), false),
+            (json!(["file", "max=None"]), false),
+            (json!(["path", "*rest"]), false),
+            (json!([]), false),
+        ] {
+            let mut head = base.clone();
+            head["host"][0]["functions"]["a.read"] = params.clone();
+            assert_eq!(removals(&base, &head).is_empty(), ok, "{params}");
+            assert!(!compare(&base, &head).is_empty(), "{params}: record it");
+        }
         // An api the change stops recording (N−2 dropped) is not a removal.
         let mut dropped = base.clone();
         dropped["host"][0]["api"] = json!(2);

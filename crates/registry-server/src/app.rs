@@ -80,6 +80,7 @@ pub fn check_config(config: &Config) -> Result<(), Error> {
 /// Repository types compiled into this binary.
 pub fn type_registry() -> TypeRegistry {
     let mut types = TypeRegistry::new();
+    types.register(Arc::new(registry_eco_pypi::PypiType::new()));
     // E05 story 5.1: R (native; ADR-003).
     types.register(Arc::new(registry_eco_r::CranType::new()));
     #[cfg(feature = "test-fixtures")]
@@ -780,14 +781,26 @@ pub async fn start_with_apis(
             prescan_versions: usize::try_from(config.first_fetch.prescan_versions)
                 .unwrap_or(usize::MAX),
             follow_interval: config.events.follow_interval.0,
-            type_timings: [(
-                "cran".to_owned(),
-                registry_repo::proxy::TypeTimings {
-                    metadata_refresh: config.cran.proxy.metadata_refresh.0,
-                    sync: config.cran.proxy.sync.0,
-                    top_list: config.cran.proxy.top_list.clone(),
-                },
-            )]
+            min_metadata_refresh: config.proxy.min_metadata_refresh.0,
+            min_sync: config.proxy.min_sync.0,
+            type_timings: [
+                (
+                    "cran".to_owned(),
+                    registry_repo::proxy::TypeTimings {
+                        metadata_refresh: config.cran.proxy.metadata_refresh.0,
+                        sync: config.cran.proxy.sync.0,
+                        top_list: config.cran.proxy.top_list.clone(),
+                    },
+                ),
+                (
+                    "pypi".to_owned(),
+                    registry_repo::proxy::TypeTimings {
+                        metadata_refresh: config.pypi.proxy.metadata_refresh.0,
+                        sync: config.pypi.proxy.sync.0,
+                        top_list: None,
+                    },
+                ),
+            ]
             .into_iter()
             .collect(),
             ..ProxyConfig::default()

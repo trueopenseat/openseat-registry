@@ -152,7 +152,8 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
         .unwrap_or_else(|_| json!({ "fail_open": false }));
     effective["observed_from"] = json!(r.observed_from);
     if let Value::Object(t) = state.repos.effective_timings(r) {
-        // Story 5.1: the proxy's metadata refresh and upstream sync.
+        // The proxy's metadata refresh and sync: the repository's own,
+        // else its type's defaults (story 5.1; E07 R4).
         for (k, v) in t {
             effective[k] = v;
         }
@@ -578,6 +579,7 @@ fn check_repo_config(
     config: &Value,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
+    state.repos.check_proxy_timings(&settings)?;
     // An opt-in names registered content adapters only (AD-60).
     if let Some(bad) = settings.content_opt_in.iter().find(|n| {
         state
@@ -782,7 +784,7 @@ async fn create_repo(
             ob.job(registry_store::kinds::render_job(r.id, None));
             // A proxy whose upstream has one index reads it now, so its
             // first client finds it listed (story 5.1).
-            if state.repos.upstream_sync(&r).is_some() {
+            if state.repos.has_index(&r) {
                 ob.job(registry_store::kinds::proxy_sync_job(r.id));
             }
             state.store.insert_repository(&r, ob, now).await

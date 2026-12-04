@@ -26,8 +26,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_openseat-registry");
 const DAY: &str = "2030-04-14";
 const HOUR: i64 = 3_600_000;
 
-/// Short job timings: retries within seconds.
+/// Short job timings: retries within seconds; proxies may refresh and
+/// sync every second (below `[proxy]`'s defaults, story 7.1 review F22).
 const FAST: &str = r#"
+[proxy]
+min_metadata_refresh = "1s"
+min_sync = "1s"
 [jobs]
 poll_interval = "50ms"
 backoff_base = "50ms"
@@ -594,6 +598,7 @@ async fn crit3_a_scan_slower_than_the_hold_answers_503() {
             .scripted(registry_testkit::Script {
                 verdict: Some("clean".into()),
                 delay: Some(std::time::Duration::from_secs(3)),
+                delays: Default::default(),
                 fail: false,
             });
         let (stop, rx) = tokio::sync::watch::channel(false);

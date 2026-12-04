@@ -10,7 +10,7 @@
 
 use crate::settings::RepoSettings;
 use crate::types::{RepoType, UpstreamCodec, UpstreamEntry};
-use crate::upstream::{resolve, unreachable};
+use crate::upstream::{file_url_allowed, resolve, unreachable};
 use crate::{Repos, Served};
 use registry_blob::ByteRange;
 use registry_lifecycle::Source;
@@ -65,8 +65,13 @@ pub struct ProxyConfig {
     pub metadata_ttl: Duration,
     /// The largest upstream document read.
     pub max_doc: u64,
-    /// Per repository type timings (`[cran.proxy]`); a type without an
-    /// entry refreshes after `metadata_ttl` and is never synced.
+    /// The shortest metadata refresh and sync cadence a repository may
+    /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
+    pub min_metadata_refresh: Duration,
+    pub min_sync: Duration,
+    /// Per repository type timings (`[cran.proxy]`, `[pypi.proxy]`); a
+    /// type without an entry refreshes after `metadata_ttl` and is synced
+    /// only when a repository sets its own `proxy.sync`.
     pub type_timings: std::collections::BTreeMap<String, TypeTimings>,
 }
 
@@ -79,6 +84,8 @@ impl Default for ProxyConfig {
             follow_interval: Duration::from_millis(250),
             metadata_ttl: Duration::from_secs(300),
             max_doc: 16 << 20,
+            min_metadata_refresh: Duration::from_secs(60),
+            min_sync: Duration::from_secs(3600),
             type_timings: std::collections::BTreeMap::new(),
         }
     }
@@ -219,6 +226,13 @@ fn observed(doc_url: &str, e: UpstreamEntry) -> ObservedFile {
             .map(|h| h.to_ascii_lowercase())
             .filter(|h| Digest::from_hex(h).is_some()),
         meta: e.meta,
+        announced: registry_store::UpstreamMeta {
+            size: e.size.and_then(|n| i64::try_from(n).ok()),
+            yanked: e.yanked,
+            upload_time: e.upload_time,
+            prerelease: e.prerelease,
+            facts_extra: e.facts_extra,
+        },
     }
 }
 
@@ -257,6 +271,145 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     fn settings(&self, repo: &Repository) -> Result<RepoSettings> {
         RepoSettings::parse(repo.kind, &repo.config)
+    }
+
+    /// Refuses a repository's own metadata refresh or sync cadence below
+    /// this installation's minimums (F22): an upstream is not to be read
+    /// every second because one repository says so.
+    pub fn check_proxy_timings(&self, s: &RepoSettings) -> Result<()> {
+        for (field, set, min) in [
+            (
+                "metadata_refresh",
+                s.metadata_refresh,
+                self.proxy.min_metadata_refresh,
+            ),
+            ("sync", s.sync, self.proxy.min_sync),
+        ] {
+            if set.is_some_and(|d| d < min) {
+                return Err(
+                    Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+                        .with_detail(json!({
+                            "field": format!("config.proxy.{field}"),
+                            "problem": format!(
+                                "at least {} (this installation's [proxy] min_{field})",
+                                registry_types::time::format_duration(min)
+                            ),
+                        })),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A proxy's metadata refresh interval and, when it has one, its sync
+    /// cadence: the repository's own, else its type's installation
+    /// default, else (refresh only) [`ProxyConfig::metadata_ttl`].
+    pub fn proxy_timings(&self, repo: &Repository) -> (Duration, Option<Duration>) {
+        (self.metadata_refresh(repo), self.upstream_sync(repo))
+    }
+
+    /// The `proxy.sync` jobs due now (the scheduler's housekeeping). A
+    /// proxy whose upstream has one index (story 5.1) is due when its last
+    /// sync, as recorded in the store, is older than its cadence. Any other
+    /// proxy with a sync cadence (E07 R4) is due when the cadence passed
+    /// since this process last queued its sync (a new scheduler queues
+    /// each once at its start, which re-reads only packages whose metadata
+    /// is older than the cadence). A job counts as queued only once
+    /// [`Repos::syncs_queued`] records it, after its outbox write: a
+    /// failed write leaves it due.
+    pub async fn due_syncs(&self) -> Result<Vec<(RepoId, registry_store::NewJob)>> {
+        let mut out = Vec::new();
+        let mut paced = Vec::new();
+        let proxies = self.all_repositories(|r| r.kind == RepoKind::Proxy).await?;
+        for repo in &proxies {
+            let Some(sync) = self.upstream_sync(repo) else {
+                continue;
+            };
+            if self.has_index(repo) {
+                if !self.checked_within(repo, SYNC_KEY, sync).await? {
+                    out.push((repo.id, registry_store::kinds::proxy_sync_job(repo.id)));
+                }
+            } else {
+                paced.push((repo.id, sync));
+            }
+        }
+        let now = std::time::Instant::now();
+        let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+        // Forget repositories that are gone.
+        last.retain(|id, _| proxies.iter().any(|r| r.id == *id));
+        for (id, sync) in paced {
+            if last
+                .get(&id)
+                .is_some_and(|at| now.duration_since(*at) < sync)
+            {
+                continue;
+            }
+            out.push((id, registry_store::kinds::proxy_sync_job(id)));
+        }
+        Ok(out)
+    }
+
+    /// Records that the syncs of `ids` were queued now.
+    pub fn syncs_queued(&self, ids: &[RepoId]) {
+        let now = std::time::Instant::now();
+        let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            last.insert(*id, now);
+        }
+    }
+
+    /// A sync of a proxy whose upstream has no index (E07 R4): every
+    /// package the proxy observed upstream whose metadata is older than its
+    /// sync cadence is read again (the read re-renders it). A package that fails is logged and left to the
+    /// next sync; the job fails only when the store does.
+    async fn sync_repo(&self, job: &Job) -> Result<Outbox> {
+        let repo_id: Option<RepoId> = job
+            .payload
+            .get("repo_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok());
+        let Some(repo) = (match repo_id {
+            Some(id) => self.store.repository(id).await?,
+            None => None,
+        }) else {
+            return Ok(Outbox::new());
+        };
+        let (_, Some(sync)) = self.proxy_timings(&repo) else {
+            return Ok(Outbox::new());
+        };
+        if repo.kind != RepoKind::Proxy {
+            return Ok(Outbox::new());
+        }
+        // A repository that takes no writes, or a disabled organisation's,
+        // reads nothing upstream on its own.
+        let org_disabled = self
+            .store
+            .org(repo.org_id)
+            .await?
+            .is_none_or(|o| o.state == registry_types::OrgState::Disabled);
+        if repo.state != registry_types::RepoState::Active || org_disabled {
+            return Ok(Outbox::new());
+        }
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .upstream_packages(repo.id, after.as_deref(), 500)
+                .await?;
+            let Some(last) = page.last().cloned() else {
+                break;
+            };
+            for package in page {
+                if self.checked_within(&repo, &package, sync).await? {
+                    continue;
+                }
+                if let Err(e) = self.refresh_package(&repo, &package).await {
+                    tracing::warn!(repo = %repo.id, package, error = %e, "upstream sync of a package failed");
+                }
+            }
+            after = Some(last);
+        }
+        Ok(Outbox::new())
     }
 
     /// Fetches one package's upstream document and records what it lists
@@ -301,7 +454,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             if index_url.as_deref() == Some(url.as_str()) {
                 continue;
             }
-            let Some(body) = self.upstream.get_doc(&url, self.proxy.max_doc).await? else {
+            let Some(body) = self
+                .upstream
+                .get_doc(base, &url, self.proxy.max_doc, codec.accept())
+                .await?
+            else {
                 continue;
             };
             let entries = codec
@@ -312,6 +469,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .iter()
                     .any(|f| f.version == e.version && f.filename == e.filename)
                 {
+                    continue;
+                }
+                if !file_url_allowed(base, &resolve(&url, &e.url)) {
+                    tracing::warn!(
+                        repo = %repo.id,
+                        package,
+                        file = %e.filename,
+                        "an upstream file URL off the upstream's origin was ignored"
+                    );
                     continue;
                 }
                 files.push(observed(&url, e));
@@ -332,6 +498,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         filename: f.filename,
                         upstream_sha256: f.upstream_sha256,
                         meta: f.meta,
+                        announced: f.announced,
                     });
                 }
             }
@@ -368,18 +535,33 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
-    /// How often the scheduler syncs a proxy's upstream index: `None` for
-    /// a repository that is not a proxy, or whose type's upstream has no
-    /// index (story 5.1).
+    /// How often the scheduler syncs a proxy: the repository's
+    /// `proxy.sync`, else its type's `[<type>.proxy]` default; `None` for
+    /// a repository that is not a proxy, or that has neither. A sync reads
+    /// the upstream's whole index when it has one (story 5.1), else every
+    /// observed package again (E07 R4).
     pub fn upstream_sync(&self, repo: &Repository) -> Option<Duration> {
         if repo.kind != RepoKind::Proxy {
             return None;
         }
-        let t = self.repo_type(repo).ok()?;
         let s = self.settings(repo).ok()?;
-        t.upstream()?.index_url(s.upstream_url.as_deref()?)?;
         s.sync
             .or_else(|| self.proxy.type_timings.get(&repo.repo_type).map(|t| t.sync))
+    }
+
+    /// Whether a proxy's upstream has one index its clients read (CRAN
+    /// `PACKAGES`; story 5.1): its root reads and syncs read it whole.
+    pub fn has_index(&self, repo: &Repository) -> bool {
+        if repo.kind != RepoKind::Proxy {
+            return false;
+        }
+        let (Ok(t), Ok(s)) = (self.repo_type(repo), self.settings(repo)) else {
+            return false;
+        };
+        t.upstream()
+            .zip(s.upstream_url.as_deref())
+            .and_then(|(c, base)| c.index_url(base))
+            .is_some()
     }
 
     /// The proxy timings the API reports as `effective` (story 5.1).
@@ -414,7 +596,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         })?;
         let body = self
             .upstream
-            .get_doc(&url, self.proxy.max_doc)
+            .get_doc(base, &url, self.proxy.max_doc, codec.accept())
             .await?
             .ok_or_else(|| unreachable(&url, "no index"))?;
         let index = codec
@@ -426,6 +608,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             url: f.url,
             sha256: f.upstream_sha256,
             meta: f.meta,
+            size: f.announced.size.and_then(|n| u64::try_from(n).ok()),
+            yanked: f.announced.yanked,
+            upload_time: f.announced.upload_time,
+            prerelease: f.announced.prerelease,
+            facts_extra: f.announced.facts_extra,
         };
         let mut known: std::collections::BTreeMap<String, Vec<UpstreamEntry>> = Default::default();
         for f in self.store.all_upstream_files(repo.id).await? {
@@ -489,7 +676,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(changed)
     }
 
-    /// The `proxy.sync` handler (story 5.1).
+    /// The `proxy.sync` handler: an upstream index read (story 5.1), or,
+    /// for an upstream without one, the observed packages read again (E07
+    /// R4).
     pub async fn sync_job(&self, job: &Job) -> Result<Outbox> {
         let repo_id: Option<RepoId> = job
             .payload
@@ -502,25 +691,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Some(repo) = self.store.repository(id).await? else {
             return Ok(Outbox::new());
         };
+        if !self.has_index(&repo) {
+            return self.sync_repo(job).await;
+        }
         if self.upstream_sync(&repo).is_some() {
             self.sync_index(&repo).await?;
         }
         Ok(Outbox::new())
-    }
-
-    /// The `proxy.sync` jobs due now: each proxy whose upstream has an
-    /// index and whose last sync is older than its cadence (story 5.1).
-    pub async fn due_syncs(&self) -> Result<Outbox> {
-        let mut ob = Outbox::new();
-        for repo in self.all_repositories(|r| r.kind == RepoKind::Proxy).await? {
-            let Some(every) = self.upstream_sync(&repo) else {
-                continue;
-            };
-            if !self.checked_within(&repo, SYNC_KEY, every).await? {
-                ob.job(registry_store::kinds::proxy_sync_job(repo.id));
-            }
-        }
-        Ok(ob)
     }
 
     /// Before a proxy's root document is served, for a type whose upstream
@@ -533,7 +710,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// (one per process, shared). Each sync is followed by one bounded
     /// pre-scan of names the proxy fetched before (review F28).
     pub async fn prepare_proxy_root(&self, repo: &Repository) -> Result<()> {
-        if self.upstream_sync(repo).is_none() {
+        if !self.has_index(repo) {
             return Ok(());
         }
         let s = self.settings(repo)?;
@@ -761,8 +938,27 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t
             .normalise_name(package)
             .map_err(|_| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
-        let (_, refreshed) = self.observed(repo, &package).await?;
-        if refreshed {
+        let (files, refreshed) = self.observed(repo, &package).await?;
+        // A request that found the observations fresh because another one
+        // just read them may come before that one's render is stored (a
+        // large project renders for seconds): it renders too, rather than
+        // serve no document (story 7.1 review, found by F25).
+        let missing = !refreshed && !files.is_empty() && {
+            let mut missing = false;
+            for (key, variant) in t.package_doc_keys(&package) {
+                if self
+                    .store
+                    .index_doc(repo.id, &key, &variant)
+                    .await?
+                    .is_none()
+                {
+                    missing = true;
+                    break;
+                }
+            }
+            missing
+        };
+        if refreshed || missing {
             self.render_docs(repo, Some(&package)).await?;
         }
         Ok(())
@@ -789,7 +985,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(n)
     }
 
-    /// The files of the `n` newest versions, by the type's version order.
+    /// The files of the `n` newest versions, by the type's version order,
+    /// among what an installer takes by default (F28): never a file the
+    /// upstream yanked, and a pre-release only when the package has no
+    /// other version.
     fn newest<'a>(
         &self,
         t: &Arc<dyn RepoType>,
@@ -799,12 +998,22 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Some(codec) = t.upstream() else {
             return Vec::new();
         };
+        let listed: Vec<&UpstreamFile> = files
+            .iter()
+            .filter(|f| f.announced.yanked.is_none())
+            .collect();
+        let finals: Vec<&UpstreamFile> = listed
+            .iter()
+            .copied()
+            .filter(|f| !f.announced.prerelease)
+            .collect();
+        let files = if finals.is_empty() { listed } else { finals };
         let mut versions: Vec<&str> = files.iter().map(|f| f.version.as_str()).collect();
         versions.sort_by(|a, b| codec.version_order(b, a));
         versions.dedup();
         versions.truncate(n);
         files
-            .iter()
+            .into_iter()
             .filter(|f| versions.contains(&f.version.as_str()))
             .collect()
     }
@@ -953,7 +1162,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 (Some(url), _) => {
                     let body = self
                         .upstream
-                        .get_doc(&url, self.proxy.max_doc)
+                        .get_doc(base, &url, self.proxy.max_doc, codec.accept())
                         .await?
                         .ok_or_else(|| unreachable(&url, "no top list"))?;
                     codec
@@ -1171,7 +1380,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .ok_or_else(not_found)?;
         let t = self.repo_type(&repo)?;
-        let (body, _) = self.upstream.get_stream(&file.url).await?;
+        let base = self.settings(&repo)?.upstream_url.unwrap_or_default();
+        let (body, _) = self.upstream.get_stream(&base, &file.url).await?;
         // The type's own check of the bytes (CRAN `MD5sum`), run as they
         // stream into staging.
         let check = t
@@ -1450,7 +1660,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                     digest,
                 });
             }
-            let (body, length) = self.upstream.get_stream(&file.url).await?;
+            let base = s.upstream_url.clone().unwrap_or_default();
+            let (body, length) = self.upstream.get_stream(&base, &file.url).await?;
             // Bytes that are not what the upstream announced are cut off
             // before their end, as the gate's own fetch would refuse them.
             let body = match digest {

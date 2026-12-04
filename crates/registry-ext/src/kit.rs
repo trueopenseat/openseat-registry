@@ -11,8 +11,13 @@
 //!
 //! Case file (`cases.json`): a list of
 //! `{name, function, input}` where `function` is `normalise_name`,
-//! `validate`, `facts`, `render_package`, `render_root` or `decide`
-//! (input `{ctx}`, for a policy script). An `archive`
+//! `validate`, `facts`, `sidecars`, `render_package`, `render_root`,
+//! `manifest` (the declared data the host acts on: variants, the redirect
+//! flag, sidecars, form fields), `negotiate` (`{accept}`, the variant
+//! the host picks from the manifest) or `decide` (input `{ctx}`, for a
+//! policy script). An `upload` may give `source` (`client`, the default,
+//! or `upstream`); a `render_package` file may give `uploaded_at` and
+//! `yank_reason`. An `archive`
 //! input is `{stub: {name, version, verdict?, scan_delay_ms?, padding?}}`
 //! (`padding` empty members before `STUB.toml`),
 //! `{entries: [[path, text, kind?], …]}` (`kind` is `dir`, or `hex` for
@@ -277,7 +282,40 @@ fn upload(input: &Value) -> UploadInput {
         version: u["version"].as_str().unwrap_or_default().to_owned(),
         filename: u["filename"].as_str().unwrap_or_default().to_owned(),
         size: u["size"].as_u64().unwrap_or(0),
+        source: if u["source"] == "upstream" {
+            UploadSource::Upstream
+        } else {
+            UploadSource::Client
+        },
     }
+}
+
+/// The manifest data the host acts on, as JSON.
+fn manifest_json(t: &dyn RepoType) -> Value {
+    let m = t.manifest();
+    let forms: Vec<Value> = t
+        .routes()
+        .iter()
+        .filter_map(|r| match &r.kind {
+            RouteKind::FormUpload(f) => Some(json!({
+                "pattern": r.pattern, "file": f.file, "package": f.package,
+                "version": f.version, "sha256": f.sha256,
+                "action": f.action.as_ref().map(|(k, v)| json!({ "field": k, "value": v })),
+            })),
+            _ => None,
+        })
+        .collect();
+    json!({
+        "variants": m.variants.iter().map(|v| json!({
+            "name": v.name, "media_types": v.media_types, "default": v.default,
+        })).collect::<Vec<_>>(),
+        "default_variant": m.default_variant(),
+        "redirect_unnormalised": m.redirect_unnormalised,
+        "sidecars": m.sidecars.iter().map(|s| json!({
+            "suffix": s.suffix, "media_type": s.media_type,
+        })).collect::<Vec<_>>(),
+        "form_uploads": forms,
+    })
 }
 
 fn artifact_json(a: &ValidatedArtifact) -> Value {
@@ -295,6 +333,26 @@ pub fn run(t: &dyn RepoType, case: &Value) -> Value {
             Ok(n) => json!({ "ok": n }),
             Err(e) => refusal(e),
         },
+        "manifest" => json!({ "ok": manifest_json(t) }),
+        "negotiate" => match t.manifest().negotiate(input["accept"].as_str()) {
+            Ok(v) => json!({ "ok": v }),
+            Err(na) => json!({ "err": "request.not_acceptable", "available": na.available }),
+        },
+        "sidecars" => {
+            let a = ArchiveReader::from_bytes(archive(&input["archive"]));
+            let got = t.validate(&upload(input), &a).and_then(|v| {
+                let mut all = v.sidecars.clone();
+                all.extend(t.sidecars(&v, &a)?);
+                Ok(all)
+            });
+            match got {
+                Ok(all) => json!({ "ok": all.iter().map(|s| json!({
+                    "suffix": s.suffix, "media_type": s.media_type,
+                    "body": String::from_utf8_lossy(&s.bytes),
+                })).collect::<Vec<_>>() }),
+                Err(e) => refusal(e),
+            }
+        }
         "validate" => {
             let a = ArchiveReader::from_bytes(archive(&input["archive"]));
             match t.validate(&upload(input), &a) {
@@ -323,6 +381,8 @@ pub fn run(t: &dyn RepoType, case: &Value) -> Value {
                     size: f["size"].as_i64().unwrap_or(0),
                     yanked: f["yanked"].as_bool().unwrap_or(false),
                     facts: f.get("facts").cloned().unwrap_or(json!({})),
+                    uploaded_at: f["uploaded_at"].as_i64(),
+                    yank_reason: f["yank_reason"].as_str().map(str::to_owned),
                 })
                 .collect();
             docs(t.render_package(
@@ -433,8 +493,11 @@ pub fn load_dir(dir: &Path, script: Option<&Path>) -> Result<KitDir, String> {
         "normalise_name",
         "validate",
         "facts",
+        "sidecars",
         "render_package",
         "render_root",
+        "manifest",
+        "negotiate",
     ];
     let decide = list.iter().filter(|c| c["function"] == "decide").count();
     if decide != 0 && decide != list.len() {

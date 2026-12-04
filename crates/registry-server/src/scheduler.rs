@@ -71,7 +71,8 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
-/// `proxy.sync` (story 5.1): a proxy's whole upstream index.
+/// `proxy.sync`: a proxy's whole upstream index (story 5.1), or its
+/// observed packages read again (E07 R4).
 struct SyncHandler(Repos<SqlStore>);
 
 impl InternalHandler for SyncHandler {
@@ -82,7 +83,6 @@ impl InternalHandler for SyncHandler {
         Box::pin(self.0.sync_job(job))
     }
 }
-
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -281,25 +281,37 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
         sweep_federation_jti(state).await;
-        queue_upstream_syncs(state).await;
+        queue_proxy_syncs(state).await;
     }
     Ok(())
 }
 
-/// Queues `proxy.sync` for each proxy whose upstream index was last read
-/// longer ago than its `proxy.sync` cadence (story 5.1).
-async fn queue_upstream_syncs(state: &AppState) {
-    match state.repos.due_syncs().await {
-        Ok(ob) if ob.jobs.is_empty() => {}
-        Ok(ob) => {
-            match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
-                .await
-            {
-                Ok(_) => state.jobs.notify_enqueued(),
-                Err(e) => tracing::warn!(error = %e, "queueing upstream syncs failed"),
-            }
+/// Queues a `proxy.sync` for each proxy whose sync came due (story 5.1;
+/// E07 R4).
+async fn queue_proxy_syncs(state: &AppState) {
+    let due = match state.repos.due_syncs().await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "listing due proxy syncs failed");
+            return;
         }
-        Err(e) => tracing::warn!(error = %e, "listing due upstream syncs failed"),
+    };
+    if due.is_empty() {
+        return;
+    }
+    let mut ob = Outbox::new();
+    let mut ids = Vec::with_capacity(due.len());
+    for (id, j) in due {
+        ids.push(id);
+        ob.job(j);
+    }
+    match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now()).await {
+        // Only a queued sync waits a cadence; a failed write stays due.
+        Ok(_) => {
+            state.repos.syncs_queued(&ids);
+            state.jobs.notify_enqueued();
+        }
+        Err(e) => tracing::warn!(error = %e, "queueing proxy syncs failed"),
     }
 }
 

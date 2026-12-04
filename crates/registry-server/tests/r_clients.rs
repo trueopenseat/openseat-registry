@@ -468,6 +468,7 @@ async fn hold_scenarios(b: Backend, work: &Path, report: &mut Report) {
         registry_testkit::Script {
             verdict: Some("clean".into()),
             delay: Some(Duration::from_secs(3)),
+            delays: Default::default(),
             fail: false,
         },
     );

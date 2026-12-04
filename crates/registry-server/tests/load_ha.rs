@@ -66,6 +66,12 @@ struct LoadRun {
     concurrency: usize,
     hold: String,
     scan_delay: String,
+    /// Read by the v1 suite's pypi runs (`load.rs`); this suite drives the
+    /// stub files only.
+    #[serde(default, rename = "scan_delays")]
+    _scan_delays: Vec<String>,
+    #[serde(default, rename = "retry")]
+    _retry: bool,
 }
 
 fn ms(d: Duration) -> u64 {

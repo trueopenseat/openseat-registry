@@ -1,0 +1,29 @@
+[package]
+name = "registry-eco-pypi"
+description = "The native `pypi` repository type (E07; spine AD-11): the Simple API v1 (PEP 503, 691, 658, 700, 714, 792) as pre-rendered JSON and HTML documents, wheel and sdist validation, and the PyPI upstream codec."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-repo.workspace = true
+registry-types.workspace = true
+flate2.workspace = true
+tar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[features]
+# Wheel and sdist builders for tests (this crate's and the server's).
+fixtures = []
+
+[dev-dependencies]
+registry-eco-pypi = { path = ".", features = ["fixtures"] }
+
+[lints]
+workspace = true

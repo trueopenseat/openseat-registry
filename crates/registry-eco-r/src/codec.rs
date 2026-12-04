@@ -128,6 +128,7 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
             url,
             sha256,
             meta: Value::Object(meta),
+            ..UpstreamEntry::default()
         },
     ))
 }
@@ -178,6 +179,7 @@ fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
             url: file.to_owned(),
             sha256: None,
             meta: archived_meta(Value::Null),
+            ..UpstreamEntry::default()
         });
     }
     out
@@ -456,6 +458,7 @@ mod tests {
             url: url.into(),
             sha256: None,
             meta: Value::Null,
+            ..UpstreamEntry::default()
         };
         let known = vec![
             e(

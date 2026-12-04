@@ -12,9 +12,10 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_blob::ByteRange;
+use registry_repo::IndexResponse;
 use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
 use registry_repo::views::View;
-use registry_repo::{IndexResponse, Served, etag};
+use registry_repo::{Served, etag};
 use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
 use registry_types::name::RESERVED;
 use registry_types::{Digest, Error, OrgState, RegistryCode, RepoKind, Visibility};
@@ -148,8 +149,48 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         },
     };
     let head = req.method() == HttpMethod::HEAD;
+    // A type that redirects names written otherwise than normalised
+    // (PEP 503) sends index readers to the normalised path; downloads keep
+    // the path they were given.
+    if let RouteKind::IndexDoc { .. } = matched.kind
+        && t.manifest().redirect_unnormalised
+        && let Some(raw) = matched.params.get("package")
+        && let Ok(normal) = t.normalise_name(raw)
+        && &normal != raw
+    {
+        let repo_seg = match &date {
+            Some(d) => format!("{repo}@{d}"),
+            None => repo.to_owned(),
+        };
+        // The route's own document key, with the normalised name: the
+        // path as given may have spelled the name percent-encoded.
+        let mut params = matched.params.clone();
+        params.insert("package".to_owned(), normal);
+        let rest_normal = registry_repo::types::Matched {
+            kind: matched.kind.clone(),
+            params,
+        }
+        .doc_key()
+        .unwrap_or_default();
+        let mut location = format!("/{org}/{repo_seg}/{rest_normal}");
+        if let Some(q) = req.uri().query() {
+            location.push('?');
+            location.push_str(q);
+        }
+        return Response::builder()
+            .status(StatusCode::MOVED_PERMANENTLY)
+            .header(header::LOCATION, location)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::empty())
+            .unwrap_or_default();
+    }
     let out = match matched.kind.clone() {
-        RouteKind::IndexDoc { .. } => index(&state, &r, &view, &matched, req.headers(), head).await,
+        RouteKind::IndexDoc { .. } => {
+            index(&state, &r, t.as_ref(), &view, &matched, req.headers(), head).await
+        }
+        RouteKind::Blob if t.manifest().sidecar_of(matched.param("filename")).is_some() => {
+            sidecar(&state, &r, t.as_ref(), &view, &matched, req.headers(), head).await
+        }
         RouteKind::Blob | RouteKind::BlobAt { .. } => {
             let who = Downloader {
                 caller: &c,
@@ -162,6 +203,9 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         }
         RouteKind::Upload | RouteKind::UploadAt { .. } => {
             upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
+        }
+        RouteKind::FormUpload(fields) => {
+            form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
         }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
@@ -209,6 +253,7 @@ async fn resolve(
 async fn index(
     state: &State,
     r: &Repository,
+    t: &dyn RepoType,
     view: &View,
     m: &Matched,
     headers: &HeaderMap,
@@ -217,6 +262,19 @@ async fn index(
     let inm = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
+    // Content negotiation picks a pre-rendered variant (AD-13); a type
+    // with one variant answers every `Accept` with it.
+    let accept = headers
+        .get(header::ACCEPT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let variant = t.manifest().negotiate(accept.as_deref()).map_err(|na| {
+        Error::new(
+            RegistryCode::RequestNotAcceptable,
+            "no variant of this document is acceptable",
+        )
+        .with_detail(serde_json::json!({ "available": na.available }))
+    })?;
+    let negotiated = !t.manifest().variants.is_empty();
     let proxied = (r.kind == RepoKind::Proxy && *view == View::Live)
         .then(|| m.params.get("package").cloned())
         .flatten();
@@ -245,7 +303,20 @@ async fn index(
             }
         });
     }
-    let served = state.repos.serve_view_index(r, view, m, inm).await?;
+    let served = state
+        .repos
+        .serve_view_index(r, view, m, &variant, inm)
+        .await?;
+    let mut resp = stored_response(r, served, head);
+    if negotiated {
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept"));
+    }
+    Ok(resp)
+}
+
+/// A stored document's response: `304` or its bytes, strong ETag.
+fn stored_response(r: &Repository, served: IndexResponse, head: bool) -> Response {
     // A private repository's documents (its aggregate root docs among
     // them) are never kept by a shared cache.
     let cache = if r.visibility == Visibility::Public {
@@ -254,12 +325,12 @@ async fn index(
         "private, no-cache"
     };
     match served {
-        IndexResponse::NotModified { etag } => Ok(Response::builder()
+        IndexResponse::NotModified { etag } => Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
             .header(header::CACHE_CONTROL, cache)
             .body(Body::empty())
-            .unwrap_or_default()),
+            .unwrap_or_default(),
         IndexResponse::Body {
             etag,
             media_type,
@@ -276,9 +347,42 @@ async fn index(
             } else {
                 Body::from_stream(body.stream)
             };
-            Ok(b.body(body).unwrap_or_default())
+            b.body(body).unwrap_or_default()
         }
     }
+}
+
+/// A file's sidecar (PEP 658 `.metadata`): the file goes through its own
+/// download path and live gate first, so a quarantined file's metadata is
+/// refused exactly as its bytes are. Not a download: nothing is logged.
+async fn sidecar(
+    state: &State,
+    r: &Repository,
+    t: &dyn RepoType,
+    view: &View,
+    m: &Matched,
+    headers: &HeaderMap,
+    head: bool,
+) -> Result<Response, Error> {
+    let Some((base, suffix)) = t.manifest().sidecar_of(m.param("filename")) else {
+        return Err(no_route());
+    };
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    let (served, _) = state
+        .repos
+        .download_sidecar(
+            r,
+            view,
+            m.param("package"),
+            m.param("version"),
+            &base,
+            &suffix,
+            inm,
+        )
+        .await?;
+    Ok(stored_response(r, served, head))
 }
 
 /// `Range: bytes=a-b` or `bytes=a-` (one range); anything else is ignored.
@@ -643,6 +747,196 @@ async fn upload(
             publish_allowed,
         )
         .await?;
+    let d = &up.decision;
+    let body = serde_json::json!({
+        "decision_id": d.id.to_string(),
+        "state": d.state.as_str(),
+        "revision": d.revision,
+        "package": d.package,
+        "version": d.version,
+        "filename": d.filename,
+        "digest": up.digest.to_string(),
+    });
+    let status = if up.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, axum::Json(body)).into_response())
+}
+
+/// The most bytes of one non-file field of the legacy upload form.
+const MAX_FORM_FIELD: usize = 1 << 20;
+/// The most bytes of all the parts before `content`, and the most parts.
+const MAX_FORM_BEFORE_CONTENT: usize = 8 << 20;
+const MAX_FORM_PARTS: usize = 1_000;
+/// The longest version and filename the form may name (PEP 440 versions
+/// are parsed up to 128 bytes; filenames are one path segment).
+const MAX_FORM_VERSION: usize = 128;
+const MAX_FORM_FILENAME: usize = 255;
+
+fn form_invalid(field: &str, problem: &str) -> Error {
+    Error::new(RegistryCode::RequestInvalid, "the upload form is not valid")
+        .with_detail(serde_json::json!({ "field": field, "problem": problem }))
+}
+
+/// The legacy upload API (twine, `uv publish`): a `multipart/form-data`
+/// POST whose fields name the project and version and whose `content`
+/// part is the file. The fields before `content` (both clients send them
+/// first) are read, rights are checked on the named project before any
+/// byte of the file is staged, and the file streams into the same upload
+/// path as every other upload (AD-57 holds, the gate, immutability).
+async fn form_upload(
+    state: &State,
+    c: &Caller,
+    (o, r): (&Organisation, &Repository),
+    t: &dyn RepoType,
+    form_fields: &registry_repo::types::FormFields,
+    req: Request,
+) -> Result<Response, Error> {
+    if c.is_anonymous() {
+        return Err(unauthorized());
+    }
+    let ct = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(b) = super::multipart::boundary(ct) else {
+        return Err(form_invalid(
+            "Content-Type",
+            "multipart/form-data with a boundary",
+        ));
+    };
+    let stream = req.into_body().into_data_stream();
+    let mut form = super::multipart::Multipart::new(stream, &b);
+    let mut fields: std::collections::BTreeMap<String, String> = Default::default();
+    let mut read = 0usize;
+    let mut parts = 0usize;
+    let too_big = || form_invalid("body", "the fields before content are too large");
+    let single = form_fields.single();
+    let file_field = form_fields.file.as_str();
+    let filename = loop {
+        let Some(part) = form.next_part().await? else {
+            return Err(form_invalid("content", "the form has no content part"));
+        };
+        parts += 1;
+        if parts > MAX_FORM_PARTS {
+            return Err(form_invalid("body", "the form has too many parts"));
+        }
+        if part.name == file_field {
+            break part
+                .filename
+                .ok_or_else(|| form_invalid(file_field, "a file part with a filename"))?;
+        }
+        if part.filename.is_some() {
+            // Signatures and other files ride along; this story stores
+            // none, but their bytes count against the bound.
+            while let Some(c) = form.chunk().await? {
+                read += c.len();
+                if read > MAX_FORM_BEFORE_CONTENT {
+                    return Err(too_big());
+                }
+            }
+            continue;
+        }
+        let v = form.text(MAX_FORM_FIELD).await?;
+        read += v.len();
+        if read > MAX_FORM_BEFORE_CONTENT {
+            return Err(too_big());
+        }
+        // Repeated fields (classifiers, requires_dist) keep their first
+        // value; a field naming the upload may not say two things.
+        match fields.get(&part.name) {
+            Some(prev) if prev != &v && single.contains(&part.name.as_str()) => {
+                return Err(form_invalid(
+                    &part.name,
+                    "given twice with different values",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                fields.insert(part.name, v);
+            }
+        }
+    };
+    if filename.len() > MAX_FORM_FILENAME {
+        return Err(form_invalid(file_field, "a filename of at most 255 bytes"));
+    }
+    if let Some((field, want)) = &form_fields.action
+        && fields.get(field) != Some(want)
+    {
+        return Err(form_invalid(field, want));
+    }
+    let raw_name = fields
+        .get(&form_fields.package)
+        .ok_or_else(|| form_invalid(&form_fields.package, "required before the file"))?;
+    let version = fields
+        .get(&form_fields.version)
+        .ok_or_else(|| form_invalid(&form_fields.version, "required before the file"))?;
+    if version.len() > MAX_FORM_VERSION {
+        return Err(form_invalid(&form_fields.version, "at most 128 bytes"));
+    }
+    let package = t.normalise_name(raw_name).map_err(|e| e.into_error())?;
+    let target = Target::Package {
+        org: &o.name,
+        repo: &r.name,
+        public: r.visibility == Visibility::Public,
+        package: &package,
+    };
+    c.require(Action::Stage, &target)?;
+    trusted_publishing_gate(c, o, r)?;
+    let publish_allowed = c.can(Action::Publish, &target);
+    if o.state == OrgState::Disabled {
+        return Err(Error::new(
+            RegistryCode::OrgDisabled,
+            "the organisation is disabled; its repositories take no writes",
+        ));
+    }
+    let sha_field = form_fields.sha256.as_deref();
+    let declared = match sha_field.and_then(|f| fields.get(f)).map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(h) => Some(
+            Digest::from_hex(&h.to_ascii_lowercase())
+                .ok_or_else(|| form_invalid(sha_field.unwrap_or_default(), "64 hex characters"))?,
+        ),
+    };
+    // The file part streams into staging while it is read.
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+    .boxed();
+    let pump = async move {
+        loop {
+            match form.chunk().await {
+                Ok(Some(b)) => {
+                    if tx.send(Ok(b)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.message.clone()))).await;
+                    return Err(e);
+                }
+            }
+        }
+    };
+    let p = &c.principal;
+    let (pumped, up) = tokio::join!(
+        pump,
+        state.repos.upload(
+            p,
+            r,
+            (raw_name, version, &filename),
+            body,
+            declared,
+            publish_allowed,
+        )
+    );
+    pumped?;
+    let up = up?;
     let d = &up.decision;
     let body = serde_json::json!({
         "decision_id": d.id.to_string(),

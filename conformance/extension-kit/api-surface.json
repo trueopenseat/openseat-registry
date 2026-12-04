@@ -39,7 +39,8 @@
           "version",
           "filename",
           "media_type",
-          "purl"
+          "purl",
+          "sidecars=None"
         ],
         "doc": [
           "key",
@@ -95,7 +96,10 @@
         "name",
         "names",
         "purl_type",
-        "routes"
+        "redirect_unnormalised",
+        "routes",
+        "sidecars",
+        "variants"
       ],
       "names": [
         "code",
@@ -105,6 +109,7 @@
       ],
       "route_keys": [
         "filename",
+        "form",
         "key",
         "kind",
         "method",
@@ -113,6 +118,7 @@
       ],
       "route_kinds": [
         "blob",
+        "form_upload",
         "index_doc",
         "json_api",
         "upload"
@@ -141,7 +147,9 @@
           "filename",
           "sha256",
           "size",
+          "uploaded_at",
           "version",
+          "yank_reason",
           "yanked"
         ],
         "render_ctx": [
@@ -152,6 +160,7 @@
           "filename",
           "package",
           "size",
+          "source",
           "version"
         ]
       },

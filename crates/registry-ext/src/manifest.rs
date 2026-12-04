@@ -4,7 +4,8 @@
 
 use openseat_starlark_host::Json;
 use registry_repo::types::{
-    Aggregate, Manifest, Method, Route, RouteKind, default_hold, segment_is_valid,
+    Aggregate, FormFields, Manifest, Method, Route, RouteKind, SidecarDecl, Variant, default_hold,
+    segment_is_valid,
 };
 
 /// The api versions a host runs: N and N−1 (AD-11; host-api-v1
@@ -84,16 +85,22 @@ pub const MANIFEST_KEYS: &[&str] = &[
     "names",
     "routes",
     "aggregates",
+    "variants",
+    "redirect_unnormalised",
+    "sidecars",
 ];
 /// The keys of `names = {...}`.
 pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code"];
 /// The keys a route may have (`key` with `index_doc`, `name` with
-/// `json_api`, `filename` with `blob` and `upload`: story 5.1).
-pub const ROUTE_KEYS: &[&str] = &["method", "pattern", "kind", "key", "name", "filename"];
+/// `json_api`, `filename` with `blob` and `upload`: story 5.1, `form` with
+/// `form_upload`).
+pub const ROUTE_KEYS: &[&str] = &[
+    "method", "pattern", "kind", "key", "name", "filename", "form",
+];
 /// The keys of an aggregate root document (story 5.1, `aggregates = [...]`).
 pub const AGGREGATE_KEYS: &[&str] = &["key", "gzip_key", "media_type", "separator"];
 /// The route kinds.
-pub const ROUTE_KINDS: &[&str] = &["index_doc", "blob", "upload", "json_api"];
+pub const ROUTE_KINDS: &[&str] = &["index_doc", "blob", "upload", "json_api", "form_upload"];
 /// The route methods.
 pub const ROUTE_METHODS: &[&str] = &["GET", "PUT", "POST"];
 
@@ -397,6 +404,158 @@ fn name_rule(type_name: &str, n: &serde_json::Map<String, Json>) -> Result<NameR
     })
 }
 
+/// A non-empty list of non-empty strings.
+fn strings(v: Option<&Json>, what: &str) -> Result<Vec<String>, String> {
+    v.and_then(Json::as_array)
+        .and_then(|a| {
+            a.iter()
+                .map(|m| m.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("repo_type(): {what} must be a non-empty list of strings"))
+}
+
+/// A media type as `Accept` names it: `type/subtype`, lower case, no
+/// parameters and no wildcard.
+fn is_media_type(m: &str) -> bool {
+    m.split_once('/').is_some_and(|(t, s)| {
+        let ok = |x: &str| {
+            !x.is_empty()
+                && x.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$&-^_.+".contains(&b)
+                })
+        };
+        ok(t) && ok(s)
+    })
+}
+
+/// `variants = [{name, media_types, default?}, …]`: content negotiation is
+/// the host's over this data (AD-13). Exactly one is the default.
+fn variants(v: &Json) -> Result<Vec<Variant>, String> {
+    let list = v
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or("repo_type(): `variants` must be a non-empty list of dicts")?;
+    let mut out: Vec<Variant> = Vec::new();
+    for x in list {
+        let x = x.as_object().ok_or("repo_type(): each variant is a dict")?;
+        known_keys(x, "a variant", &["name", "media_types", "default"])?;
+        let name = str_of(x, "name")?.to_owned();
+        if !is_type_name(&name) {
+            return Err(format!("repo_type(): variant `{name}` is not a name"));
+        }
+        if out.iter().any(|o| o.name == name) {
+            return Err(format!("repo_type(): variant `{name}` is declared twice"));
+        }
+        let media_types = strings(x.get("media_types"), "a variant's `media_types`")?;
+        if let Some(m) = media_types.iter().find(|m| !is_media_type(m)) {
+            return Err(format!(
+                "repo_type(): `{m}` is not a media type (lower case, no parameters or wildcard)"
+            ));
+        }
+        let default = match x.get("default") {
+            None => false,
+            Some(Json::Bool(b)) => *b,
+            Some(_) => return Err("repo_type(): a variant's `default` must be a bool".to_owned()),
+        };
+        out.push(Variant {
+            name,
+            media_types,
+            default,
+        });
+    }
+    if out.iter().filter(|v| v.default).count() != 1 {
+        return Err("repo_type(): exactly one variant is the default".to_owned());
+    }
+    Ok(out)
+}
+
+/// `sidecars = [{suffix, media_type}, …]`: a suffix starts with `.` and
+/// holds lower-case letters, digits and `.` (at most 32 bytes).
+fn sidecars(v: &Json) -> Result<Vec<SidecarDecl>, String> {
+    let list = v
+        .as_array()
+        .ok_or("repo_type(): `sidecars` must be a list of dicts")?;
+    let mut out: Vec<SidecarDecl> = Vec::new();
+    for x in list {
+        let x = x.as_object().ok_or("repo_type(): each sidecar is a dict")?;
+        known_keys(x, "a sidecar", &["suffix", "media_type"])?;
+        let suffix = str_of(x, "suffix")?.to_owned();
+        let ok = suffix.len() >= 2
+            && suffix.len() <= 32
+            && suffix.starts_with('.')
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.');
+        if !ok {
+            return Err(format!(
+                "repo_type(): sidecar suffix `{suffix}` must be `.` then lower-case letters, digits and `.`"
+            ));
+        }
+        if out.iter().any(|o| o.suffix == suffix) {
+            return Err(format!("repo_type(): sidecar `{suffix}` is declared twice"));
+        }
+        let media_type = str_of(x, "media_type")?.to_owned();
+        if media_type.is_empty() {
+            return Err("repo_type(): a sidecar needs a media_type".to_owned());
+        }
+        out.push(SidecarDecl { suffix, media_type });
+    }
+    Ok(out)
+}
+
+/// A `form_upload` route's `form = {file, package, version, sha256?,
+/// action?: {field, value}}`: the names of the form's fields.
+fn form_fields(v: Option<&Json>) -> Result<FormFields, String> {
+    let f = v
+        .and_then(Json::as_object)
+        .ok_or("repo_type(): a form_upload route needs `form`, a dict")?;
+    known_keys(
+        f,
+        "`form`",
+        &["file", "package", "version", "sha256", "action"],
+    )?;
+    let field = |k: &str| -> Result<String, String> {
+        let s = str_of(f, k)?;
+        if s.is_empty() || s.len() > 64 {
+            return Err(format!("repo_type(): `form.{k}` must be a field name"));
+        }
+        Ok(s.to_owned())
+    };
+    let sha256 = match f.get("sha256") {
+        None | Some(Json::Null) => None,
+        Some(_) => Some(field("sha256")?),
+    };
+    let action = match f.get("action") {
+        None | Some(Json::Null) => None,
+        Some(Json::Object(a)) => {
+            known_keys(a, "`form.action`", &["field", "value"])?;
+            Some((
+                str_of(a, "field")?.to_owned(),
+                str_of(a, "value")?.to_owned(),
+            ))
+        }
+        Some(_) => return Err("repo_type(): `form.action` must be a dict".to_owned()),
+    };
+    let out = FormFields {
+        file: field("file")?,
+        package: field("package")?,
+        version: field("version")?,
+        sha256,
+        action,
+    };
+    let mut names = out.single();
+    names.push(&out.file);
+    let n = names.len();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != n {
+        return Err("repo_type(): `form` names one field twice".to_owned());
+    }
+    Ok(out)
+}
+
 /// Checks and parses `repo_type(...)`'s keyword arguments, for a host
 /// running `apis`. An api it does not run is refused before anything else:
 /// the rest of the declaration may follow another api's rules.
@@ -460,6 +619,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
         let extra_key = match r.get("kind").and_then(Json::as_str) {
             Some("index_doc") => Some("key"),
             Some("json_api") => Some("name"),
+            Some("form_upload") => Some("form"),
             Some("blob" | "upload") => Some("filename"),
             _ => None,
         };
@@ -527,6 +687,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
                 }
                 Some(_) => return Err("repo_type(): `filename` must be a string".to_owned()),
             },
+            "form_upload" => RouteKind::FormUpload(form_fields(r.get("form"))?),
             "json_api" => RouteKind::JsonApi {
                 name: str_of(r, "name")?.to_owned(),
             },
@@ -546,6 +707,21 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             default_hold: default_hold(name),
             purl_type,
             aggregates,
+            variants: match d.get("variants") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(v) => variants(v)?,
+            },
+            redirect_unnormalised: match d.get("redirect_unnormalised") {
+                None => false,
+                Some(Json::Bool(b)) => *b,
+                Some(_) => {
+                    return Err("repo_type(): `redirect_unnormalised` must be a bool".to_owned());
+                }
+            },
+            sidecars: match d.get("sidecars") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(v) => sidecars(v)?,
+            },
         },
         routes,
         names,
@@ -591,6 +767,8 @@ mod tests {
                 let route = match *k {
                     "index_doc" => json!({"method": m, "pattern": "x/", "kind": k, "key": "x/"}),
                     "json_api" => json!({"method": m, "pattern": "x/", "kind": k, "name": "x"}),
+                    "form_upload" => json!({"method": m, "pattern": "x/", "kind": k,
+                        "form": {"file": "f", "package": "p", "version": "v"}}),
                     _ => json!({"method": m, "pattern": "x/", "kind": k}),
                 };
                 parse(&declared(json!({ "routes": [route] })), &Apis::HOST)
@@ -600,10 +778,15 @@ mod tests {
         let names = json!({"lowercase": true, "max_len": 8, "extra": "-", "code": "probe.bad"});
         assert_eq!(names.as_object().unwrap().len(), NAME_KEYS.len());
         parse(&declared(json!({ "names": names })), &Apis::HOST).unwrap();
-        assert_eq!(
-            declared(json!({"names": {}, "aggregates": []})).len(),
-            MANIFEST_KEYS.len()
-        );
+        let all = declared(json!({
+            "names": {},
+            "aggregates": [],
+            "variants": [{"name": "a", "media_types": ["text/html"], "default": true}],
+            "redirect_unnormalised": false,
+            "sidecars": [],
+        }));
+        assert_eq!(all.len(), MANIFEST_KEYS.len());
+        parse(&all, &Apis::HOST).unwrap();
         // Story 5.1: a blob route's `filename`, an aggregate's every key.
         let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n"});
         assert_eq!(agg.as_object().unwrap().len(), AGGREGATE_KEYS.len());
@@ -707,6 +890,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(all.names.extra, NAME_EXTRA);
+    }
+
+    /// F23: variants, the redirect flag, sidecars and form uploads are
+    /// manifest and route data the host acts on.
+    #[test]
+    fn negotiation_redirects_sidecars_and_forms_are_data() {
+        let d = parse(
+            &declared(json!({
+            "variants": [
+                {"name": "json", "media_types": ["application/vnd.x+json"]},
+                {"name": "html", "media_types": ["text/html"], "default": true},
+            ],
+            "redirect_unnormalised": true,
+            "sidecars": [{"suffix": ".metadata", "media_type": "text/plain"}],
+            "routes": [
+                {"method": "POST", "pattern": "legacy/", "kind": "form_upload",
+                 "form": {"file": "content", "package": "name", "version": "version",
+                          "sha256": "sha256_digest", "action": {"field": ":action", "value": "file_upload"}}},
+            ],
+            })),
+            &Apis::HOST,
+        )
+        .unwrap();
+        let m = &d.manifest;
+        assert!(m.redirect_unnormalised);
+        assert_eq!(m.default_variant(), "html");
+        assert_eq!(m.negotiate(Some("application/vnd.x+json")).unwrap(), "json");
+        assert_eq!(m.negotiate(None).unwrap(), "html");
+        assert!(m.negotiate(Some("image/png")).is_err());
+        assert_eq!(
+            m.sidecar_of("a-1.whl.metadata"),
+            Some(("a-1.whl".into(), ".metadata".into()))
+        );
+        let RouteKind::FormUpload(f) = &d.routes[0].kind else {
+            panic!("{:?}", d.routes[0].kind)
+        };
+        assert_eq!(f.single(), ["name", "version", "sha256_digest", ":action"]);
+        for (patch, why) in [
+            (json!({"variants": []}), "variants"),
+            (
+                json!({"variants": [{"name": "a", "media_types": ["text/html"]}]}),
+                "default",
+            ),
+            (
+                json!({"variants": [{"name": "a", "media_types": ["text/*"], "default": true}]}),
+                "media type",
+            ),
+            (
+                json!({"variants": [{"name": "a", "media_types": ["text/html; q=1"], "default": true}]}),
+                "media type",
+            ),
+            (
+                json!({"variants": [
+                {"name": "a", "media_types": ["a/b"], "default": true},
+                {"name": "a", "media_types": ["a/c"]}]}),
+                "twice",
+            ),
+            (
+                json!({"redirect_unnormalised": "yes"}),
+                "redirect_unnormalised",
+            ),
+            (
+                json!({"sidecars": [{"suffix": "metadata", "media_type": "t/p"}]}),
+                "suffix",
+            ),
+            (
+                json!({"sidecars": [{"suffix": ".x/y", "media_type": "t/p"}]}),
+                "suffix",
+            ),
+            (
+                json!({"routes": [{"method": "POST", "pattern": "l/", "kind": "form_upload"}]}),
+                "form",
+            ),
+            (
+                json!({"routes": [{"method": "POST", "pattern": "l/", "kind": "form_upload",
+                "form": {"file": "x", "package": "x", "version": "v"}}]}),
+                "twice",
+            ),
+        ] {
+            let e = refused(patch.clone());
+            assert!(e.contains(why), "{patch}: {e}");
+        }
     }
 
     #[test]

@@ -1,0 +1,9 @@
+{
+  "ok": {
+    "filename": "Acme.Utils-1.0.tar.gz",
+    "media_type": "application/vnd.openseat.pypi.sdist",
+    "package": "acme-utils",
+    "purl": "pkg:pypi/acme-utils@1.0",
+    "version": "1.0"
+  }
+}
