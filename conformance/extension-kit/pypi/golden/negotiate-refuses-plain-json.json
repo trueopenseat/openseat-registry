@@ -1,0 +1,7 @@
+{
+  "available": [
+    "application/vnd.pypi.simple.v1+json",
+    "application/vnd.pypi.simple.v1+html"
+  ],
+  "err": "request.not_acceptable"
+}

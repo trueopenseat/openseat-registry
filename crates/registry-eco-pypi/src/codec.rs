@@ -22,6 +22,47 @@ struct JsonFile {
     url: String,
     #[serde(default)]
     hashes: std::collections::BTreeMap<String, String>,
+    /// PEP 592 / 691: `false`, `true` or the reason.
+    #[serde(default)]
+    yanked: Option<serde_json::Value>,
+    #[serde(default, rename = "requires-python")]
+    requires_python: Option<String>,
+    /// PEP 700.
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default, rename = "upload-time")]
+    upload_time: Option<String>,
+}
+
+/// What a page says of a file besides its name, URL and digest.
+#[derive(Default)]
+struct Said {
+    yanked: Option<String>,
+    requires_python: Option<String>,
+    size: Option<u64>,
+    upload_time: Option<registry_types::Millis>,
+}
+
+/// A PEP 700 `upload-time`: `yyyy-mm-ddThh:mm:ss[.ffffff]Z`, in ms.
+fn upload_time(t: &str) -> Option<registry_types::Millis> {
+    let t = t.strip_suffix('Z')?;
+    let (date, time) = t.split_once('T')?;
+    let day = registry_types::time::parse_utc_date(date)?;
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut it = hms.split(':').map(|p| {
+        (p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<i64>().ok())
+            .flatten()
+    });
+    let (h, m, s) = (it.next()??, it.next()??, it.next()??);
+    if it.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms = format!("{frac:0<3}")[..3].parse::<i64>().ok()?;
+    Some(day + ((h * 60 + m) * 60 + s) * 1000 + ms)
 }
 
 /// An entry for `filename` of `package` at `url`, when it is a
@@ -33,6 +74,7 @@ fn entry(
     filename: &str,
     url: &str,
     sha256: Option<String>,
+    said: Said,
 ) -> Option<UpstreamEntry> {
     if sha256
         .as_ref()
@@ -44,12 +86,22 @@ fn entry(
     if name::normalise(&d.name)? != package {
         return None;
     }
-    let version = version::canonical(&d.version)?;
+    let parsed = version::Version::parse(&d.version)?;
     Some(UpstreamEntry {
-        version,
+        version: parsed.canonical(),
         filename: filename.to_owned(),
         url: url.split('#').next().unwrap_or(url).to_owned(),
         sha256,
+        size: said.size,
+        yanked: said.yanked,
+        upload_time: said.upload_time,
+        prerelease: parsed.is_prerelease(),
+        facts_extra: said
+            .requires_python
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| ("requires_python".to_owned(), r))
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -63,7 +115,31 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// `(href, text)` of every `<a …>text</a>` in an HTML page. A plain scan:
+/// The value of attribute `name` of a start tag, unescaped: `Some("")`
+/// for one given without a value. Only an attribute of its own (after
+/// whitespace), never the tail of a longer name (`data-href=`).
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let tl = tag.to_ascii_lowercase();
+    let at = tl.match_indices(name).map(|(i, _)| i).find(|&i| {
+        tl[..i].ends_with(|c: char| c.is_ascii_whitespace())
+            && !tl[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+    })?;
+    let rest = tag[at + name.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix('=') else {
+        return Some(String::new());
+    };
+    let rest = rest.trim_start();
+    let v = match rest.chars().next() {
+        Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+        _ => rest
+            .split(|c: char| c.is_whitespace() || c == '>')
+            .next()
+            .unwrap_or(""),
+    };
+    Some(unescape(v))
+}
+
+/// `(tag, text)` of every `<a …>text</a>` in an HTML page. A plain scan:
 /// enough for the anchors PEP 503 requires, never a general HTML parser.
 fn anchors(html: &str) -> Vec<(String, String)> {
     let lower = html.to_ascii_lowercase();
@@ -85,24 +161,7 @@ fn anchors(html: &str) -> Vec<(String, String)> {
             .map_or(html.len(), |j| tag_end + j);
         let text = html[tag_end + 1..close].trim().to_owned();
         at = close;
-        let tl = tag.to_ascii_lowercase();
-        // `href=` as its own attribute, never the tail of `data-href=`.
-        let Some(h) = tl
-            .match_indices("href=")
-            .map(|(i, _)| i)
-            .find(|&i| tl[..i].ends_with(|c: char| c.is_ascii_whitespace()))
-        else {
-            continue;
-        };
-        let rest = &tag[h + 5..];
-        let href = match rest.chars().next() {
-            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
-            _ => rest
-                .split(|c: char| c.is_whitespace() || c == '>')
-                .next()
-                .unwrap_or(""),
-        };
-        out.push((unescape(href), unescape(&text)));
+        out.push((tag.to_owned(), unescape(&text)));
     }
     out
 }
@@ -122,13 +181,29 @@ impl UpstreamCodec for PypiCodec {
                 .into_iter()
                 .filter_map(|f| {
                     let sha = f.hashes.get("sha256").map(|h| h.to_ascii_lowercase());
-                    entry(package, &f.filename, &f.url, sha)
+                    let said = Said {
+                        yanked: match f.yanked {
+                            Some(serde_json::Value::Bool(true)) => Some(String::new()),
+                            Some(serde_json::Value::String(r)) => Some(r),
+                            _ => None,
+                        },
+                        requires_python: f.requires_python,
+                        size: f.size,
+                        upload_time: f.upload_time.as_deref().and_then(upload_time),
+                    };
+                    entry(package, &f.filename, &f.url, sha, said)
                 })
                 .collect()
         } else {
             anchors(text)
                 .into_iter()
-                .filter_map(|(href, text)| {
+                .filter_map(|(tag, text)| {
+                    let href = attr(&tag, "href")?;
+                    let said = Said {
+                        yanked: attr(&tag, "data-yanked"),
+                        requires_python: attr(&tag, "data-requires-python"),
+                        ..Said::default()
+                    };
                     let sha = href
                         .split_once("#sha256=")
                         .map(|(_, h)| h.to_ascii_lowercase());
@@ -143,7 +218,7 @@ impl UpstreamCodec for PypiCodec {
                             .unwrap_or("")
                             .to_owned()
                     };
-                    entry(package, &filename, &href, sha)
+                    entry(package, &filename, &href, sha, said)
                 })
                 .collect()
         };
@@ -205,6 +280,42 @@ mod tests {
             urls,
             ["https://f/acme-1.0.tar.gz", "https://f/acme-2.0.tar.gz"]
         );
+    }
+
+    /// F4, F20, F28: what a page says of a file besides its digest.
+    #[test]
+    fn yanks_sizes_times_and_requirements_are_read() {
+        let body = br#"{"meta":{"api-version":"1.1"},"name":"acme","files":[
+          {"filename":"acme-1.0.tar.gz","url":"a","hashes":{},"yanked":"broken","requires-python":">=3.8","size":42,"upload-time":"2025-12-03T01:02:03.456789Z"},
+          {"filename":"acme-1.1.tar.gz","url":"b","hashes":{},"yanked":true,"upload-time":"2025-12-03T01:02:03Z"},
+          {"filename":"acme-2.0rc1.tar.gz","url":"c","hashes":{},"yanked":false,"upload-time":"bad"},
+          {"filename":"acme-2.0.dev1.tar.gz","url":"d","hashes":{}}
+        ]}"#;
+        let got = PypiCodec.parse_package("acme", body).unwrap();
+        let day = registry_types::time::parse_utc_date("2025-12-03").unwrap();
+        assert_eq!(got[0].yanked.as_deref(), Some("broken"));
+        assert_eq!(got[0].size, Some(42));
+        assert_eq!(got[0].upload_time, Some(day + 3_723_456));
+        assert_eq!(got[0].facts_extra["requires_python"], ">=3.8");
+        assert!(!got[0].prerelease);
+        assert_eq!(got[1].yanked.as_deref(), Some(""));
+        assert_eq!(got[1].upload_time, Some(day + 3_723_000));
+        assert_eq!((got[2].yanked.as_deref(), got[2].upload_time), (None, None));
+        assert!(got[2].prerelease && got[3].prerelease);
+        let html = b"<a href=\"/f/acme-1.0.tar.gz\" data-yanked=\"bad &lt;build&gt;\" data-requires-python=\"&gt;=3.9\">acme-1.0.tar.gz</a>\n<a href=/f/acme-1.1.tar.gz data-yanked>acme-1.1.tar.gz</a>\n<a data-yanked-not=\"x\" href=/f/acme-1.2.tar.gz>acme-1.2.tar.gz</a>";
+        let got = PypiCodec.parse_package("acme", html).unwrap();
+        assert_eq!(got[0].yanked.as_deref(), Some("bad <build>"));
+        assert_eq!(got[0].facts_extra["requires_python"], ">=3.9");
+        assert_eq!(got[1].yanked.as_deref(), Some(""));
+        assert_eq!(got[2].yanked, None);
+        for bad in [
+            "2025-12-03T25:00:00Z",
+            "2025-12-03 01:02:03Z",
+            "2025-12-03T01:02:03",
+            "2025-12-03T1:02:03Z",
+        ] {
+            assert_eq!(upload_time(bad), None, "{bad}");
+        }
     }
 
     #[test]

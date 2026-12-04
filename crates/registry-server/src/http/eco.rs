@@ -132,7 +132,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         }
         Err(false) => return refuse(&no_route()),
     };
-    let uploading = matches!(matched.kind, RouteKind::Upload | RouteKind::FormUpload);
+    let uploading = matches!(matched.kind, RouteKind::Upload | RouteKind::FormUpload(_));
     if !uploading && let Err(e) = &readable {
         return envelope_response(e, None);
     }
@@ -152,7 +152,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     // (PEP 503) sends index readers to the normalised path; downloads keep
     // the path they were given.
     if let RouteKind::IndexDoc { .. } = matched.kind
-        && t.redirects_unnormalised()
+        && t.manifest().redirect_unnormalised
         && let Some(raw) = matched.params.get("package")
         && let Ok(normal) = t.normalise_name(raw)
         && &normal != raw
@@ -187,7 +187,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::IndexDoc { .. } => {
             index(&state, &r, t.as_ref(), &view, &matched, req.headers(), head).await
         }
-        RouteKind::Blob if t.sidecar_of(matched.param("filename")).is_some() => {
+        RouteKind::Blob if t.manifest().sidecar_of(matched.param("filename")).is_some() => {
             sidecar(&state, &r, t.as_ref(), &view, &matched, req.headers(), head).await
         }
         RouteKind::Blob => {
@@ -201,7 +201,9 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             download(&state, &r, &view, &matched, req.headers(), head, &who).await
         }
         RouteKind::Upload => upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await,
-        RouteKind::FormUpload => form_upload(&state, &c, (&o, &r), t.as_ref(), req).await,
+        RouteKind::FormUpload(fields) => {
+            form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
+        }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
@@ -262,15 +264,14 @@ async fn index(
     let accept = headers
         .get(header::ACCEPT)
         .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-    let doc_key = m.doc_key().unwrap_or_default();
-    let variant = t.negotiate(&doc_key, accept.as_deref()).map_err(|na| {
+    let variant = t.manifest().negotiate(accept.as_deref()).map_err(|na| {
         Error::new(
             RegistryCode::RequestNotAcceptable,
             "no variant of this document is acceptable",
         )
         .with_detail(serde_json::json!({ "available": na.available }))
     })?;
-    let negotiated = variant != registry_repo::DEFAULT_VARIANT;
+    let negotiated = !t.manifest().variants.is_empty();
     let proxied = (r.kind == RepoKind::Proxy && *view == View::Live)
         .then(|| m.params.get("package").cloned())
         .flatten();
@@ -342,7 +343,7 @@ async fn sidecar(
     headers: &HeaderMap,
     head: bool,
 ) -> Result<Response, Error> {
-    let Some((base, suffix)) = t.sidecar_of(m.param("filename")) else {
+    let Some((base, suffix)) = t.manifest().sidecar_of(m.param("filename")) else {
         return Err(no_route());
     };
     let inm = headers
@@ -752,8 +753,6 @@ const MAX_FORM_PARTS: usize = 1_000;
 /// are parsed up to 128 bytes; filenames are one path segment).
 const MAX_FORM_VERSION: usize = 128;
 const MAX_FORM_FILENAME: usize = 255;
-/// Fields that name the upload: a second, different value is refused.
-const SINGLE_FIELDS: [&str; 4] = [":action", "name", "version", "sha256_digest"];
 
 fn form_invalid(field: &str, problem: &str) -> Error {
     Error::new(RegistryCode::RequestInvalid, "the upload form is not valid")
@@ -771,6 +770,7 @@ async fn form_upload(
     c: &Caller,
     (o, r): (&Organisation, &Repository),
     t: &dyn RepoType,
+    form_fields: &registry_repo::types::FormFields,
     req: Request,
 ) -> Result<Response, Error> {
     if c.is_anonymous() {
@@ -793,6 +793,8 @@ async fn form_upload(
     let mut read = 0usize;
     let mut parts = 0usize;
     let too_big = || form_invalid("body", "the fields before content are too large");
+    let single = form_fields.single();
+    let file_field = form_fields.file.as_str();
     let filename = loop {
         let Some(part) = form.next_part().await? else {
             return Err(form_invalid("content", "the form has no content part"));
@@ -801,10 +803,10 @@ async fn form_upload(
         if parts > MAX_FORM_PARTS {
             return Err(form_invalid("body", "the form has too many parts"));
         }
-        if part.name == "content" {
+        if part.name == file_field {
             break part
                 .filename
-                .ok_or_else(|| form_invalid("content", "a file part with a filename"))?;
+                .ok_or_else(|| form_invalid(file_field, "a file part with a filename"))?;
         }
         if part.filename.is_some() {
             // Signatures and other files ride along; this story stores
@@ -825,7 +827,7 @@ async fn form_upload(
         // Repeated fields (classifiers, requires_dist) keep their first
         // value; a field naming the upload may not say two things.
         match fields.get(&part.name) {
-            Some(prev) if prev != &v && SINGLE_FIELDS.contains(&part.name.as_str()) => {
+            Some(prev) if prev != &v && single.contains(&part.name.as_str()) => {
                 return Err(form_invalid(
                     &part.name,
                     "given twice with different values",
@@ -838,20 +840,21 @@ async fn form_upload(
         }
     };
     if filename.len() > MAX_FORM_FILENAME {
-        return Err(form_invalid("content", "a filename of at most 255 bytes"));
+        return Err(form_invalid(file_field, "a filename of at most 255 bytes"));
     }
-    match fields.get(":action").map(String::as_str) {
-        Some("file_upload") => {}
-        _ => return Err(form_invalid(":action", "file_upload")),
+    if let Some((field, want)) = &form_fields.action
+        && fields.get(field) != Some(want)
+    {
+        return Err(form_invalid(field, want));
     }
     let raw_name = fields
-        .get("name")
-        .ok_or_else(|| form_invalid("name", "required before content"))?;
+        .get(&form_fields.package)
+        .ok_or_else(|| form_invalid(&form_fields.package, "required before the file"))?;
     let version = fields
-        .get("version")
-        .ok_or_else(|| form_invalid("version", "required before content"))?;
+        .get(&form_fields.version)
+        .ok_or_else(|| form_invalid(&form_fields.version, "required before the file"))?;
     if version.len() > MAX_FORM_VERSION {
-        return Err(form_invalid("version", "at most 128 bytes"));
+        return Err(form_invalid(&form_fields.version, "at most 128 bytes"));
     }
     let package = t.normalise_name(raw_name).map_err(|e| e.into_error())?;
     let target = Target::Package {
@@ -869,11 +872,12 @@ async fn form_upload(
             "the organisation is disabled; its repositories take no writes",
         ));
     }
-    let declared = match fields.get("sha256_digest").map(|s| s.trim()) {
+    let sha_field = form_fields.sha256.as_deref();
+    let declared = match sha_field.and_then(|f| fields.get(f)).map(|s| s.trim()) {
         None | Some("") => None,
         Some(h) => Some(
             Digest::from_hex(&h.to_ascii_lowercase())
-                .ok_or_else(|| form_invalid("sha256_digest", "64 hex characters"))?,
+                .ok_or_else(|| form_invalid(sha_field.unwrap_or_default(), "64 hex characters"))?,
         ),
     };
     // The file part streams into staging while it is read.

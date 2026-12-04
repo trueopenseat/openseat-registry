@@ -36,6 +36,12 @@ struct LoadRun {
     concurrency: usize,
     hold: String,
     scan_delay: String,
+    /// Per file, cycling (pypi runs): overrides `scan_delay`.
+    #[serde(default)]
+    scan_delays: Vec<String>,
+    /// On a 503, wait out Retry-After and ask again until served.
+    #[serde(default)]
+    retry: bool,
 }
 
 fn dur(text: &str) -> Duration {
@@ -297,13 +303,36 @@ async fn pypi_runs(
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
             &reg.base, &reg.token,
         ));
-        let adapter = registry_testkit::StubAdapter::new(client, "stub", "1", "load-pypi")
-            .scripted(registry_testkit::Script {
-                delay: Some(dur(&run.scan_delay)),
-                ..Default::default()
-            });
+        let names: Vec<String> = (0..run.files).map(|f| format!("l{i}f{f}")).collect();
+        let delays: BTreeMap<String, Duration> = if run.scan_delays.is_empty() {
+            Default::default()
+        } else {
+            names
+                .iter()
+                .enumerate()
+                .map(|(f, n)| (n.clone(), dur(&run.scan_delays[f % run.scan_delays.len()])))
+                .collect()
+        };
+        // An adapter scans one file at a time: a run whose scans are long
+        // gets one per concurrent request, as a scanner fleet would.
+        let fleet = if run.scan_delays.is_empty() {
+            1
+        } else {
+            run.concurrency.max(1)
+        };
         let (stop, rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(adapter.run(rx));
+        for k in 0..fleet {
+            let instance = format!("load-pypi-{k}");
+            let adapter =
+                registry_testkit::StubAdapter::new(client.clone(), "stub", "1", &instance)
+                    .leasing(if fleet > 1 { 1 } else { 4 })
+                    .scripted(registry_testkit::Script {
+                        delay: Some(dur(&run.scan_delay)),
+                        delays: delays.clone(),
+                        ..Default::default()
+                    });
+            tokio::spawn(adapter.run(rx.clone()));
+        }
         pypi::repo(
             &reg,
             "load",
@@ -312,14 +341,16 @@ async fn pypi_runs(
             json!({ "upstream": { "url": up.url }, "first_fetch": { "hold": run.hold } }),
         )
         .await;
-        let dists: Vec<_> = (0..run.files)
-            .map(|f| registry_eco_pypi::fixture::Dist::new(&format!("l{i}f{f}"), "1.0"))
+        let dists: Vec<_> = names
+            .iter()
+            .map(|n| registry_eco_pypi::fixture::Dist::new(n, "1.0"))
             .collect();
         for d in &dists {
             up.add(d);
         }
         let sem = Arc::new(tokio::sync::Semaphore::new(run.concurrency.max(1)));
         let started = Instant::now();
+        let retry = run.retry;
         let tasks: Vec<_> = dists
             .iter()
             .map(|d| {
@@ -328,24 +359,81 @@ async fn pypi_runs(
                 tokio::spawn(async move {
                     let _p = sem.acquire_owned().await.unwrap();
                     let t0 = Instant::now();
+                    let ms = |t: Instant| u64::try_from(t.elapsed().as_millis()).unwrap();
                     let r = reg.get(&path).await;
-                    let outcome = match r.status.as_u16() {
-                        200 => "served",
-                        503 => "pending_503",
+                    let mut out = vec![match r.status.as_u16() {
+                        200 => ("served", ms(t0)),
+                        503 => ("pending_503", ms(t0)),
                         other => panic!("unexpected {other}: {}", String::from_utf8_lossy(&r.body)),
-                    };
-                    (outcome, u64::try_from(t0.elapsed().as_millis()).unwrap())
+                    }];
+                    let mut r = r;
+                    while retry && r.status.as_u16() == 503 {
+                        let wait: u64 = r
+                            .header("retry-after")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap();
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        r = reg.get(&path).await;
+                        assert!(
+                            matches!(r.status.as_u16(), 200 | 503),
+                            "retry: {}",
+                            r.status
+                        );
+                        if r.status.as_u16() == 200 {
+                            out.push(("served_after_retry", ms(t0)));
+                        }
+                        assert!(t0.elapsed() < Duration::from_secs(60), "never served");
+                    }
+                    out
                 })
             })
             .collect();
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut this_run: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
         for t in tasks {
-            let (outcome, ms) = t.await.unwrap();
-            *counts.entry(outcome).or_default() += 1;
-            samples
-                .entry((file.repo_type.clone(), outcome.to_owned()))
-                .or_default()
-                .push(ms);
+            for (outcome, ms) in t.await.unwrap() {
+                *counts.entry(outcome).or_default() += 1;
+                this_run.entry(outcome).or_default().push(ms);
+                samples
+                    .entry((file.repo_type.clone(), outcome.to_owned()))
+                    .or_default()
+                    .push(ms);
+            }
+        }
+        if !run.scan_delays.is_empty() {
+            // The gate's own check on the run built to fail it: a scan
+            // under the hold is served within it, one over it gets its 503
+            // at the hold (not before, not long after), and the retry is
+            // served once the scan is done.
+            let hold = u64::try_from(dur(&run.hold).as_millis()).unwrap();
+            let longest = run
+                .scan_delays
+                .iter()
+                .map(|d| u64::try_from(dur(d).as_millis()).unwrap())
+                .max()
+                .unwrap();
+            let served = this_run.get("served").cloned().unwrap_or_default();
+            let pending = this_run.get("pending_503").cloned().unwrap_or_default();
+            let retried = this_run
+                .get("served_after_retry")
+                .cloned()
+                .unwrap_or_default();
+            assert!(!served.is_empty() && !pending.is_empty(), "{this_run:?}");
+            assert!(
+                served.iter().all(|ms| *ms <= hold),
+                "served past the hold: {this_run:?}"
+            );
+            assert!(
+                pending
+                    .iter()
+                    .all(|ms| *ms + 250 >= hold && *ms <= hold + 1_000),
+                "503 not at the hold: {this_run:?}"
+            );
+            assert_eq!(retried.len(), pending.len(), "{this_run:?}");
+            assert!(
+                retried.iter().all(|ms| *ms <= longest + 3_000),
+                "{this_run:?}"
+            );
         }
         out.push(json!({
             "repo_type": file.repo_type,
@@ -354,6 +442,7 @@ async fn pypi_runs(
             "concurrency": run.concurrency,
             "hold": run.hold,
             "scan_delay": run.scan_delay,
+            "scan_delays": run.scan_delays,
             "outcomes": counts,
             "wall_ms": u64::try_from(started.elapsed().as_millis()).unwrap(),
         }));

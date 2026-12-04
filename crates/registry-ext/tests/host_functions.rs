@@ -97,6 +97,7 @@ fn artifact() -> ValidatedArtifact {
         filename: "demo-1.zip".into(),
         media_type: "application/x-probe".into(),
         purl: "pkg:generic/demo@1".into(),
+        sidecars: Vec::new(),
     }
 }
 
@@ -327,6 +328,7 @@ fn malformed_archives_end_in_none_or_a_limit_never_a_panic() {
         version: "1".into(),
         filename: "demo-1".into(),
         size: 0,
+        source: Default::default(),
     };
     let mut ended = 0;
     for (name, bytes) in mutants() {

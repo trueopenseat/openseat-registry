@@ -33,7 +33,7 @@
 
 use crate::settings::{IndexMode, RepoSettings};
 use crate::types::{MemberFileView, RenderCtx, RepoType, RouteKind};
-use crate::{DEFAULT_VARIANT, IndexResponse, Repos, Served};
+use crate::{IndexResponse, Repos, Served};
 use bytes::Bytes;
 use registry_blob::ByteRange;
 use registry_lifecycle::snapshot;
@@ -337,9 +337,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             Some(p) => t.package_doc_keys(p).into_iter().next(),
             None => root_doc_key(t.as_ref()).map(|k| {
                 // The variant a request without `Accept` reads.
-                let v = t
-                    .negotiate(&k, None)
-                    .unwrap_or_else(|_| DEFAULT_VARIANT.to_owned());
+                let v = t.manifest().default_variant();
                 (k, v)
             }),
         };

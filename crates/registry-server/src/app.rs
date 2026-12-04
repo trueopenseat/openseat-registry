@@ -767,6 +767,8 @@ pub async fn start_with_clock(
             prescan_versions: usize::try_from(config.first_fetch.prescan_versions)
                 .unwrap_or(usize::MAX),
             follow_interval: config.events.follow_interval.0,
+            min_metadata_refresh: config.proxy.min_metadata_refresh.0,
+            min_sync: config.proxy.min_sync.0,
             ..ProxyConfig::default()
         },
         wake,

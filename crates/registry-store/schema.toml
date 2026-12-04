@@ -180,6 +180,13 @@ url = "text"
 upstream_sha256 = "text?"
 observed_at = "int"
 refreshed_at = "int"
+# 0015 (story 7.1 code review F4): what the upstream says of the file.
+size = "int?"
+yanked = "int?"
+yank_reason = "text?"
+upload_time = "int?"
+prerelease = "int?"
+facts_extra = "text?"
 
 [tables.upstream_checks]
 repo_id = "text"

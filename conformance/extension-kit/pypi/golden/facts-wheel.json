@@ -1,0 +1,17 @@
+{
+  "ok": {
+    "dependencies": [
+      "requests>=2"
+    ],
+    "extra": {
+      "display_name": "acme",
+      "filetype": "bdist_wheel",
+      "metadata_version": "2.3",
+      "requires_python": ">=3.9",
+      "summary": "A kit distribution"
+    },
+    "name": "acme",
+    "purl": "pkg:pypi/acme@1.0",
+    "version": "1.0"
+  }
+}

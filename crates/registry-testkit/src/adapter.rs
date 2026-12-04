@@ -27,6 +27,9 @@ pub struct Script {
     pub verdict: Option<String>,
     /// Waits this long first (heartbeating).
     pub delay: Option<Duration>,
+    /// Waits this long for a file whose facts name this package, before
+    /// `delay` (a load run whose scans straddle a hold).
+    pub delays: std::collections::BTreeMap<String, Duration>,
     /// Every attempt fails (`outcome: failed`).
     pub fail: bool,
 }
@@ -80,6 +83,8 @@ pub struct StubAdapter {
     version: String,
     worker: String,
     script: Option<Script>,
+    /// Jobs leased at once (each answered in turn).
+    lease_max: u32,
 }
 
 impl StubAdapter {
@@ -90,7 +95,16 @@ impl StubAdapter {
             version: version.to_owned(),
             worker: worker.to_owned(),
             script: None,
+            lease_max: 4,
         }
+    }
+
+    /// Leases at most `n` jobs at a time (default 4): one per adapter makes
+    /// a fleet of adapters scan in parallel.
+    #[must_use]
+    pub fn leasing(mut self, n: u32) -> Self {
+        self.lease_max = n.max(1);
+        self
     }
 
     /// Answers as `script` says instead of from the facts.
@@ -137,7 +151,7 @@ impl StubAdapter {
             let req = LeaseRequest {
                 kinds: vec!["scan".to_owned()],
                 capabilities: vec![format!("adapter:{}", self.name)],
-                max: 4,
+                max: self.lease_max,
                 wait: "1s".to_owned(),
                 worker: self.worker.clone(),
             };
@@ -213,7 +227,11 @@ impl StubAdapter {
                     .verdict
                     .clone()
                     .unwrap_or_else(|| extra["verdict"].as_str().unwrap_or("clean").to_owned());
-                let delay = script.delay.unwrap_or(Duration::from_millis(
+                let named = job.payload["facts"]["name"]
+                    .as_str()
+                    .and_then(|n| script.delays.get(n))
+                    .copied();
+                let delay = named.or(script.delay).unwrap_or(Duration::from_millis(
                     extra["scan_delay_ms"].as_u64().unwrap_or(0),
                 ));
                 if !delay.is_zero() {

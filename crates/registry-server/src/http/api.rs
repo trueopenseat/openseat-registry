@@ -578,6 +578,7 @@ fn check_repo_config(
     config: &Value,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
+    state.repos.check_proxy_timings(&settings)?;
     // An opt-in names registered content adapters only (AD-60).
     if let Some(bad) = settings.content_opt_in.iter().find(|n| {
         state

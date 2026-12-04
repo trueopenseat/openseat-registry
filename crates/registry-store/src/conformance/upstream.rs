@@ -11,6 +11,7 @@ fn seen(version: &str, filename: &str, sha: Option<&str>) -> ObservedFile {
         filename: filename.to_owned(),
         url: format!("http://upstream.invalid/{filename}"),
         upstream_sha256: sha.map(str::to_owned),
+        meta: UpstreamMeta::default(),
     }
 }
 
@@ -72,6 +73,43 @@ pub async fn upstream_observations<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(f2.upstream_sha256.as_deref(), Some("bb"));
     assert_eq!((f2.observed_at, f2.refreshed_at), (T0, T0 + 86_400_000));
+    assert_eq!(
+        f2.meta,
+        UpstreamMeta::default(),
+        "an upstream that says nothing more"
+    );
+
+    // What the upstream says besides the digest is kept, and refreshed
+    // with it (migration 0015; story 7.1 review F4, F20, F28).
+    let mut said = seen("2.0", "pkg-2.0.tar.gz", Some("bb"));
+    said.meta = UpstreamMeta {
+        size: Some(4096),
+        yanked: Some("broken build".to_owned()),
+        upload_time: Some(T0 - 1000),
+        prerelease: true,
+        facts_extra: [("requires_python".to_owned(), ">=3.9".to_owned())].into(),
+    };
+    s.observe_upstream(r.id, "pkg", &[said.clone()], Outbox::new(), T0 + 86_400_000)
+        .await
+        .unwrap();
+    let got = s
+        .upstream_file(r.id, "pkg", "2.0", "pkg-2.0.tar.gz")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.meta, said.meta);
+    said.meta = UpstreamMeta {
+        yanked: Some(String::new()),
+        ..UpstreamMeta::default()
+    };
+    s.observe_upstream(r.id, "pkg", &[said.clone()], Outbox::new(), T0 + 86_400_000)
+        .await
+        .unwrap();
+    let got = s.upstream_files(r.id, "pkg").await.unwrap();
+    assert_eq!(
+        got[0].meta, said.meta,
+        "yanked with no reason; the rest cleared"
+    );
     assert_eq!(s.upstream_files(r.id, "pkg").await.unwrap().len(), 1);
     assert_eq!(
         s.upstream_file(r.id, "pkg", "1.0", "pkg-1.0.tar.gz")

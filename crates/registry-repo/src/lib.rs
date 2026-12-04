@@ -412,6 +412,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             version: version.to_owned(),
             filename: filename.to_owned(),
             size: blob.size(),
+            source: if source == Source::Upload {
+                types::UploadSource::Client
+            } else {
+                types::UploadSource::Upstream
+            },
         };
         // A scripted type reads the archive by ranges, off the runtime; a
         // native one still gets it whole (deferred: native ranged reads).
@@ -439,7 +444,21 @@ impl<S: Store + Send + Sync> Repos<S> {
             .with_type(t, move |t| {
                 let v = t.validate(&call_input, &archive)?;
                 let facts = t.facts(&v, &archive)?;
-                let sidecars = t.sidecars(&v, &archive)?;
+                let mut sidecars = v.sidecars.clone();
+                sidecars.extend(t.sidecars(&v, &archive)?);
+                // Only what the manifest declares is stored and served.
+                if let Some(sc) = sidecars
+                    .iter()
+                    .find(|sc| !t.manifest().sidecars.iter().any(|d| d.suffix == sc.suffix))
+                {
+                    return Err(TypeError::fault(
+                        RegistryCode::ExtBadResult,
+                        format!(
+                            "the sidecar `{}` is not one the manifest declares",
+                            sc.suffix
+                        ),
+                    ));
+                }
                 Ok((v, (facts, sidecars)))
             })
             .await;
@@ -993,32 +1012,68 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.file_views(files, None).await
     }
 
-    /// What a render sees of member files: their upload time (the
-    /// artifact's) and, for a yanked file, the note of the yank in force
-    /// (as of `upto`, a dated view's `last_seq`).
+    /// What a render sees of member files: their upload time and, for a
+    /// yanked file, the note of the yank in force (as of `upto`, a dated
+    /// view's `last_seq`). The upload time is this repository's decision
+    /// time (when it took the file, not when another repository first
+    /// stored the bytes; F20), or, for a proxy, the upstream's own upload
+    /// time when it announced one (PEP 700). A live view of a proxy also
+    /// lists a file its upstream yanked as yanked (F4); a dated view keeps
+    /// the yanks of its day.
     pub(crate) async fn file_views(
         &self,
         files: Vec<registry_store::MemberFile>,
         upto: Option<i64>,
     ) -> Result<Vec<MemberFileView>> {
+        let mut upstream: BTreeMap<(String, String), registry_store::UpstreamMeta> =
+            BTreeMap::new();
+        let mut seen: Vec<(registry_types::id::RepoId, String)> = Vec::new();
+        for f in &files {
+            let key = (f.membership.repo_id, f.membership.package.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            if self
+                .store
+                .repository(key.0)
+                .await?
+                .is_some_and(|r| r.kind == RepoKind::Proxy)
+            {
+                for u in self.store.upstream_files(key.0, &key.1).await? {
+                    upstream.insert((u.version, u.filename), u.meta);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(files.len());
         for f in files {
-            let uploaded_at = self
+            let up = upstream.get(&(f.membership.version.clone(), f.membership.filename.clone()));
+            let decided = self
                 .store
-                .artifact(f.membership.artifact_id)
+                .decision(f.membership.decision_id)
                 .await?
-                .map(|a| a.created_at);
-            let yank_reason = if f.membership.yanked {
+                .map(|d| d.created_at);
+            let uploaded_at = up.and_then(|u| u.upload_time).or(decided);
+            let mut yanked = f.membership.yanked;
+            let mut yank_reason = if yanked {
                 self.yank_reason(f.membership.decision_id, upto).await?
             } else {
                 None
             };
+            if upto.is_none()
+                && let Some(reason) = up.and_then(|u| u.yanked.as_ref())
+            {
+                yanked = true;
+                if yank_reason.is_none() && !reason.is_empty() {
+                    yank_reason = Some(reason.clone());
+                }
+            }
             out.push(MemberFileView {
                 version: f.membership.version,
                 filename: f.membership.filename,
                 digest: Some(f.digest),
                 size: f.size,
-                yanked: f.membership.yanked,
+                yanked,
                 facts: f.facts,
                 uploaded_at,
                 yank_reason,
@@ -1097,17 +1152,24 @@ impl<S: Store + Send + Sync> Repos<S> {
             if refused {
                 continue;
             }
+            // Listed as the upstream lists it (F4): its size, yank and
+            // upload time, and the facts the type reads before a fetch.
+            let facts = if u.meta.facts_extra.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "extra": u.meta.facts_extra })
+            };
             out.insert(
                 key,
                 MemberFileView {
                     version: u.version,
                     filename: u.filename,
                     digest,
-                    size: 0,
-                    yanked: false,
-                    facts: serde_json::json!({}),
-                    uploaded_at: None,
-                    yank_reason: None,
+                    size: u.meta.size.unwrap_or(0),
+                    yanked: u.meta.yanked.is_some(),
+                    facts,
+                    uploaded_at: u.meta.upload_time,
+                    yank_reason: u.meta.yanked.filter(|r| !r.is_empty()),
                 },
             );
         }

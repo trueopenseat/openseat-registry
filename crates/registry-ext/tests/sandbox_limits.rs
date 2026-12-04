@@ -88,6 +88,7 @@ fn upload() -> UploadInput {
         version: "1.0".into(),
         filename: "demo-1.0.tar.gz".into(),
         size: 1,
+        source: Default::default(),
     }
 }
 
@@ -186,7 +187,7 @@ fn inputs_carry_no_principal_and_no_other_package() {
     let t = probe(1, &body, ExtLimits::default()).unwrap();
     assert_eq!(
         refusal(&t, "validate").message,
-        "filename,package,size,version"
+        "filename,package,size,source,version"
     );
     assert_eq!(
         refusal(&t, "render_package").message,
@@ -460,8 +461,42 @@ fn a_render_writes_only_the_doc_keys_the_route_table_declares_for_it() {
         ExtLimits::default(),
     )
     .unwrap();
-    let docs = t.render_package(&ctx(), "demo", &[]).unwrap();
-    assert_eq!(docs.len(), 2);
+    // A variant the manifest does not declare is refused (F23): no
+    // request could select it.
+    let e = t.render_package(&ctx(), "demo", &[]).unwrap_err();
+    assert_eq!(e.code, BAD_RESULT);
+    assert!(
+        e.message.contains("declares no variant `html`"),
+        "{}",
+        e.message
+    );
+}
+
+/// F23: a render's file carries its upload time and yank note.
+#[test]
+fn a_file_input_carries_its_upload_time_and_yank_note() {
+    let body = script(
+        "pass",
+        "pass",
+        "fail('keys', ','.join(sorted(files[0].keys())) + '|' + str(files[0]['uploaded_at']) + '|' + files[0]['yank_reason'])",
+        "pass",
+    );
+    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let f = registry_repo::types::MemberFileView {
+        version: "1.0".into(),
+        filename: "demo-1.0.tar.gz".into(),
+        digest: None,
+        size: 1,
+        yanked: true,
+        facts: serde_json::json!({}),
+        uploaded_at: Some(1_764_720_000_123),
+        yank_reason: Some("broken".into()),
+    };
+    let e = t.render_package(&ctx(), "demo", &[f]).unwrap_err();
+    assert_eq!(
+        e.message,
+        "facts,filename,sha256,size,uploaded_at,version,yank_reason,yanked|1764720000123|broken"
+    );
 }
 
 #[test]

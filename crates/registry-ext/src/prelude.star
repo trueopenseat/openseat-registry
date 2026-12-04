@@ -38,13 +38,14 @@ name = struct(
     normalise = lambda raw: _host("name.normalise", raw),
 )
 
-def artifact(package, version, filename, media_type, purl):
+def artifact(package, version, filename, media_type, purl, sidecars = None):
     return {
         "package": package,
         "version": version,
         "filename": filename,
         "media_type": media_type,
         "purl": purl,
+        "sidecars": sidecars,
     }
 
 def doc(key, media_type, json = None, text = None, variant = "default"):

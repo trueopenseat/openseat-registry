@@ -1185,11 +1185,19 @@ async fn a_package_that_empties_loses_every_variant_of_its_docs() {
         let text = config_text(b, dir.path()).await;
         let reg = start_text(b, dir, &text).await;
         reg.repo("stubs").await;
-        let script = probe("variants", "pass", "pass").replace(
-            ")]\n\ndef render_root",
-            "), doc(key = \"simple/%s/\" % package, media_type = \"text/html\", text = \"x\", variant = \"html\")]\n\ndef render_root",
-        );
+        // Two declared variants (Host API 1 `variants`, story 7.1 review
+        // F23): a render may write only these.
+        let script = probe("variants", "pass", "pass")
+            .replace(
+                ")]\n\ndef render_root",
+                "), doc(key = \"simple/%s/\" % package, media_type = \"text/html\", text = \"x\", variant = \"html\")]\n\ndef render_root",
+            )
+            .replace(
+                "    purl_type = \"generic\",\n",
+                "    purl_type = \"generic\",\n    variants = [{\"name\": \"default\", \"media_types\": [\"application/json\"], \"default\": True}, {\"name\": \"html\", \"media_types\": [\"text/html\"]}],\n",
+            );
         assert!(script.contains("variant = \"html\""));
+        assert!(script.contains("variants = ["));
         let r = load_type(&reg, "variants", &script).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         create(&reg, "vars", "variants").await;

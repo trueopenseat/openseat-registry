@@ -367,6 +367,7 @@ async fn crit5_advisory_adapters_never_gate() {
                 verdict: Some("findings".into()),
                 delay: Some(slow),
                 fail: false,
+                delays: Default::default(),
             }),
         );
         let t0 = Instant::now();
@@ -401,6 +402,7 @@ async fn crit5_advisory_adapters_never_gate() {
                 verdict: None,
                 delay: None,
                 fail: true,
+                delays: Default::default(),
             }),
         );
         let (id, digest) = upload(&reg, "hosted", "advised", "2.0").await;

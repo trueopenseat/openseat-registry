@@ -1,0 +1,9 @@
+{
+  "ok": [
+    {
+      "body": "Metadata-Version: 2.3\nName: acme\nVersion: 1.0\nSummary: A kit distribution\n",
+      "media_type": "text/plain; charset=utf-8",
+      "suffix": ".metadata"
+    }
+  ]
+}

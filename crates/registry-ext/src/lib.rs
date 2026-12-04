@@ -527,6 +527,44 @@ impl StarlarkType {
             .map_err(|f| failure_to_type_error(function, f))
     }
 
+    /// `artifact(..., sidecars = {suffix: text})`: each suffix one the
+    /// manifest declares, each value text (stored as its UTF-8 bytes).
+    fn sidecars_of(&self, out: &Json) -> Result<Vec<Sidecar>, TypeError> {
+        let map = match out.get("sidecars") {
+            None | Some(Json::Null) => return Ok(Vec::new()),
+            Some(Json::Object(m)) => m,
+            Some(_) => {
+                return Err(bad(
+                    "validate",
+                    "`sidecars` must be a dict of suffix to text",
+                ));
+            }
+        };
+        map.iter()
+            .map(|(suffix, text)| {
+                let decl = self
+                    .manifest
+                    .sidecars
+                    .iter()
+                    .find(|d| &d.suffix == suffix)
+                    .ok_or_else(|| {
+                        bad(
+                            "validate",
+                            format!("the sidecar `{suffix}` is not one the manifest declares"),
+                        )
+                    })?;
+                let text = text.as_str().ok_or_else(|| {
+                    bad("validate", format!("the sidecar `{suffix}` must be text"))
+                })?;
+                Ok(Sidecar {
+                    suffix: suffix.clone(),
+                    media_type: decl.media_type.clone(),
+                    bytes: text.as_bytes().to_vec(),
+                })
+            })
+            .collect()
+    }
+
     fn render_ctx(ctx: &RenderCtx) -> Json {
         json!({ "base_path": ctx.base_path, "public_url": ctx.public_url })
     }
@@ -581,6 +619,18 @@ impl StarlarkType {
                         return Err(bad(function, "a doc's variant must be a non-empty string"));
                     }
                 };
+                // A variant no request can select would never be served.
+                let declared = if self.manifest.variants.is_empty() {
+                    variant == "default"
+                } else {
+                    self.manifest.variants.iter().any(|v| v.name == variant)
+                };
+                if !declared {
+                    return Err(bad(
+                        function,
+                        format!("the manifest declares no variant `{variant}`"),
+                    ));
+                }
                 let media_type = string_field(d, "media_type")
                     .filter(|m| !m.is_empty())
                     .ok_or_else(|| bad(function, "a doc needs a media_type"))?;
@@ -618,6 +668,7 @@ impl RepoType for StarlarkType {
         let arg = json!({
             "package": up.package, "version": up.version,
             "filename": up.filename, "size": up.size,
+            "source": up.source.as_str(),
         });
         let out = self.run("validate", vec![arg], Some(archive))?;
         let shape = || bad("validate", "must return artifact(...)");
@@ -627,6 +678,7 @@ impl RepoType for StarlarkType {
             filename: string_field(&out, "filename").ok_or_else(shape)?,
             media_type: string_field(&out, "media_type").ok_or_else(shape)?,
             purl: string_field(&out, "purl").ok_or_else(shape)?,
+            sidecars: self.sidecars_of(&out)?,
         };
         // The host owns identity: a script cannot move an upload elsewhere.
         if a.package != up.package || a.version != up.version || a.filename != up.filename {
@@ -690,6 +742,7 @@ impl RepoType for StarlarkType {
                     "version": f.version, "filename": f.filename,
                     "sha256": f.digest.map(|d| d.hex()),
                     "size": f.size, "yanked": f.yanked, "facts": f.facts,
+                    "uploaded_at": f.uploaded_at, "yank_reason": f.yank_reason,
                 })
             })
             .collect();

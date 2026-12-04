@@ -49,6 +49,10 @@ pub struct ProxyConfig {
     pub metadata_ttl: Duration,
     /// The largest upstream document read.
     pub max_doc: u64,
+    /// The shortest metadata refresh and sync cadence a repository may
+    /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
+    pub min_metadata_refresh: Duration,
+    pub min_sync: Duration,
 }
 
 impl Default for ProxyConfig {
@@ -60,6 +64,8 @@ impl Default for ProxyConfig {
             follow_interval: Duration::from_millis(250),
             metadata_ttl: Duration::from_secs(300),
             max_doc: 16 << 20,
+            min_metadata_refresh: Duration::from_secs(60),
+            min_sync: Duration::from_secs(3600),
         }
     }
 }
@@ -183,6 +189,34 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// A proxy's metadata refresh interval and, when it has one, its sync
     /// cadence: the repository's own, else its type's installation
     /// default, else (refresh only) [`ProxyConfig::metadata_ttl`].
+    /// Refuses a repository's own metadata refresh or sync cadence below
+    /// this installation's minimums (F22): an upstream is not to be read
+    /// every second because one repository says so.
+    pub fn check_proxy_timings(&self, s: &RepoSettings) -> Result<()> {
+        for (field, set, min) in [
+            (
+                "metadata_refresh",
+                s.metadata_refresh,
+                self.proxy.min_metadata_refresh,
+            ),
+            ("sync", s.sync, self.proxy.min_sync),
+        ] {
+            if set.is_some_and(|d| d < min) {
+                return Err(
+                    Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+                        .with_detail(json!({
+                            "field": format!("config.proxy.{field}"),
+                            "problem": format!(
+                                "at least {} (this installation's [proxy] min_{field})",
+                                registry_types::time::format_duration(min)
+                            ),
+                        })),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn proxy_timings(&self, repo: &Repository) -> (Duration, Option<Duration>) {
         let s = self.settings(repo).unwrap_or_default();
         let t = self.type_proxy.get(&repo.repo_type);
@@ -301,7 +335,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let url = codec.package_url(base, package);
         let files: Vec<ObservedFile> = match self
             .upstream
-            .get_doc(&url, self.proxy.max_doc, codec.accept())
+            .get_doc(base, &url, self.proxy.max_doc, codec.accept())
             .await?
         {
             None => Vec::new(),
@@ -329,6 +363,13 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .sha256
                         .map(|h| h.to_ascii_lowercase())
                         .filter(|h| Digest::from_hex(h).is_some()),
+                    meta: registry_store::UpstreamMeta {
+                        size: e.size.and_then(|n| i64::try_from(n).ok()),
+                        yanked: e.yanked,
+                        upload_time: e.upload_time,
+                        prerelease: e.prerelease,
+                        facts_extra: e.facts_extra,
+                    },
                 })
                 .collect(),
         };
@@ -439,8 +480,27 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t
             .normalise_name(package)
             .map_err(|_| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
-        let (_, refreshed) = self.observed(repo, &package).await?;
-        if refreshed {
+        let (files, refreshed) = self.observed(repo, &package).await?;
+        // A request that found the observations fresh because another one
+        // just read them may come before that one's render is stored (a
+        // large project renders for seconds): it renders too, rather than
+        // serve no document (story 7.1 review, found by F25).
+        let missing = !refreshed && !files.is_empty() && {
+            let mut missing = false;
+            for (key, variant) in t.package_doc_keys(&package) {
+                if self
+                    .store
+                    .index_doc(repo.id, &key, &variant)
+                    .await?
+                    .is_none()
+                {
+                    missing = true;
+                    break;
+                }
+            }
+            missing
+        };
+        if refreshed || missing {
             self.render_docs(repo, Some(&package)).await?;
         }
         Ok(())
@@ -467,7 +527,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(n)
     }
 
-    /// The files of the `n` newest versions, by the type's version order.
+    /// The files of the `n` newest versions, by the type's version order,
+    /// among what an installer takes by default (F28): never a file the
+    /// upstream yanked, and a pre-release only when the package has no
+    /// other version.
     fn newest<'a>(
         &self,
         t: &Arc<dyn RepoType>,
@@ -477,12 +540,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Some(codec) = t.upstream() else {
             return Vec::new();
         };
+        let listed: Vec<&UpstreamFile> = files.iter().filter(|f| f.meta.yanked.is_none()).collect();
+        let finals: Vec<&UpstreamFile> = listed
+            .iter()
+            .copied()
+            .filter(|f| !f.meta.prerelease)
+            .collect();
+        let files = if finals.is_empty() { listed } else { finals };
         let mut versions: Vec<&str> = files.iter().map(|f| f.version.as_str()).collect();
         versions.sort_by(|a, b| codec.version_order(b, a));
         versions.dedup();
         versions.truncate(n);
         files
-            .iter()
+            .into_iter()
             .filter(|f| versions.contains(&f.version.as_str()))
             .collect()
     }
@@ -635,7 +705,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             })?;
             let body = self
                 .upstream
-                .get_doc(&url, self.proxy.max_doc, codec.accept())
+                .get_doc(base, &url, self.proxy.max_doc, codec.accept())
                 .await?
                 .ok_or_else(|| unreachable(&url, "no top list"))?;
             let names = codec
@@ -844,7 +914,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .ok_or_else(not_found)?;
         let t = self.repo_type(&repo)?;
-        let (body, _) = self.upstream.get_stream(&file.url).await?;
+        let base = self.settings(&repo)?.upstream_url.unwrap_or_default();
+        let (body, _) = self.upstream.get_stream(&base, &file.url).await?;
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let expect = file.upstream_sha256.as_deref().and_then(Digest::from_hex);
         let blob = match self.blobs.promote(staged, expect).await {
@@ -1090,7 +1161,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                     digest,
                 });
             }
-            let (body, length) = self.upstream.get_stream(&file.url).await?;
+            let base = s.upstream_url.clone().unwrap_or_default();
+            let (body, length) = self.upstream.get_stream(&base, &file.url).await?;
             // Bytes that are not what the upstream announced are cut off
             // before their end, as the gate's own fetch would refuse them.
             let body = match digest {

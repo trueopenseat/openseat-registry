@@ -627,6 +627,25 @@ pub struct UpstreamFile {
     pub upstream_sha256: Option<String>,
     pub observed_at: Millis,
     pub refreshed_at: Millis,
+    /// What the upstream announced besides the digest (migration 0015).
+    pub meta: UpstreamMeta,
+}
+
+/// What an upstream page says of a file besides its digest; each `None`
+/// (or empty) when it said nothing (E07 story 7.1 review F4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpstreamMeta {
+    pub size: Option<i64>,
+    /// Yanked upstream (PEP 592): `Some` with the reason, empty when it
+    /// gave none.
+    pub yanked: Option<String>,
+    /// When it was uploaded upstream (PEP 700), ms since the epoch.
+    pub upload_time: Option<Millis>,
+    /// Its version is a pre-release (the type's reading).
+    pub prerelease: bool,
+    /// Facts the type reads before the file is fetched (pypi:
+    /// `requires_python`), name to text.
+    pub facts_extra: std::collections::BTreeMap<String, String>,
 }
 
 /// A file seen in an upstream package document.
@@ -636,6 +655,8 @@ pub struct ObservedFile {
     pub filename: String,
     pub url: String,
     pub upstream_sha256: Option<String>,
+    /// What the upstream announced besides the digest (migration 0015).
+    pub meta: UpstreamMeta,
 }
 
 /// One column of the live schema, for the parity check (AD-27).

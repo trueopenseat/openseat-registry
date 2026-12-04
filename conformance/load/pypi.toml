@@ -14,6 +14,20 @@ concurrency = 6
 hold = "12s"
 scan_delay = "200ms"
 
+# Story 7.1 review F27: scans that straddle the 12 s hold, so the gate can
+# fail. Files cycle through `scan_delays`: those under 12 s are served
+# near the hold (a hold that ran over would put the served p95 past 12 s),
+# those over it get a 503 at the hold and are served on a retry after
+# Retry-After (`served_after_retry`, measured from the first request).
+[[runs]]
+name = "first-fetch-straddling-hold"
+files = 8
+concurrency = 8
+hold = "12s"
+scan_delay = "200ms"
+scan_delays = ["8s", "11s", "13s", "15s"]
+retry = true
+
 [[runs]]
 name = "first-fetch-past-hold"
 files = 12

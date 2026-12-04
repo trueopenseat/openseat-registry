@@ -726,13 +726,72 @@ async fn crit5_virtuals_and_dated_views_serve_python() {
     }
 }
 
+/// Story 7.1 code review F22: a repository may not set a metadata refresh
+/// or sync cadence below the installation's `[proxy]` minimums (1 min and
+/// 1 h by default); such a value is refused, never clamped.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_proxy_timings_have_floors() {
+    for b in backends() {
+        let up = FakePypi::start().await;
+        let (reg, _) = pypi::start(b, false, "").await;
+        pypi::repo(&reg, "py", "hosted", "public", json!({})).await;
+        for (i, (proxy, field, problem)) in [
+            (
+                json!({ "metadata_refresh": "30s" }),
+                "config.proxy.metadata_refresh",
+                "at least 1m",
+            ),
+            (json!({ "sync": "59m" }), "config.proxy.sync", "at least 1h"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = reg
+                .post(
+                    "/api/v1/orgs/default/repos",
+                    json!({ "name": format!("low-{i}"), "kind": "proxy", "repo_type": "pypi",
+                            "config": { "upstream": { "url": up.url }, "proxy": proxy } }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+            assert_eq!(r.json()["detail"]["field"], field);
+            let p = r.json()["detail"]["problem"].as_str().unwrap().to_owned();
+            assert!(p.starts_with(problem), "{p}");
+        }
+        let created = proxy(
+            &reg,
+            "at-floor",
+            &up,
+            json!({ "proxy": { "metadata_refresh": "1m", "sync": "1h" } }),
+        )
+        .await;
+        assert_eq!(created["effective"]["metadata_refresh"], "1m", "{created}");
+        // An update below the floor is refused too.
+        let repo = reg
+            .admin_get("/api/v1/orgs/default/repos/at-floor")
+            .await
+            .json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/at-floor",
+                json!({ "revision": repo["revision"],
+                        "config": { "upstream": { "url": up.url }, "proxy": { "sync": "10s" } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["detail"]["field"], "config.proxy.sync");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
 /// Crit 6 (behaviour): a proxy's own metadata refresh and sync cadence
 /// apply; a sync re-reads an observed project without any request.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit6_proxy_timings_are_per_repository_and_sync_rereads_upstream() {
     for b in backends() {
         let up = FakePypi::start().await;
-        let (reg, _scan) = pypi::start(b, true, "").await;
+        let (reg, _scan) = pypi::start(b, true, pypi::FAST_PROXY).await;
         let created = proxy(
             &reg,
             "pypi-proxy",
@@ -931,7 +990,7 @@ async fn review_the_legacy_route_refuses_malformed_forms_and_reaches_every_versi
 #[tokio::test(flavor = "multi_thread")]
 async fn review_proxy_refresh_is_per_repository_and_html_upstreams_proxy() {
     for b in backends() {
-        let (reg, _scan) = pypi::start(b, true, "").await;
+        let (reg, _scan) = pypi::start(b, true, pypi::FAST_PROXY).await;
         // An HTML-only upstream.
         let html = FakePypi::start().await;
         html.serve_html();
@@ -998,5 +1057,169 @@ async fn review_proxy_refresh_is_per_repository_and_html_upstreams_proxy() {
         for up in [html, fresh, stale] {
             up.stop();
         }
+    }
+}
+
+/// The page entry of `filename`.
+fn entry_of(page: &Value, filename: &str) -> Value {
+    page["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["filename"] == filename)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Story 7.1 code review F4, F20, F28: a proxy lists what its upstream
+/// says of a file (yanked and why, `requires-python`, size, PEP 700
+/// upload time) before and after fetching it, and a later upstream yank;
+/// pre-scan warms the newest version an installer takes by default, never
+/// a yanked one or a pre-release. A hosted file's upload time is its own
+/// repository's decision time, not the shared bytes' first storing.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_proxies_list_upstream_metadata_and_prescan_installable_versions() {
+    for b in backends() {
+        let up = FakePypi::start().await;
+        let (reg, _scan) = pypi::start(b, true, pypi::FAST_PROXY).await;
+        let (one, two, rc) = (
+            Dist::new("acme", "1.0"),
+            Dist::new("acme", "2.0"),
+            Dist::new("acme", "3.0rc1"),
+        );
+        for d in [&one, &two, &rc] {
+            up.add(d);
+        }
+        up.set_meta(
+            &one.wheel_name(),
+            json!({ "requires-python": ">=3.9", "size": 4242,
+                    "upload-time": "2024-01-02T03:04:05.678Z" }),
+        );
+        for f in [two.wheel_name(), two.sdist_name()] {
+            up.set_meta(&f, json!({ "yanked": "broken build" }));
+        }
+        proxy(
+            &reg,
+            "pp",
+            &up,
+            json!({ "proxy": { "index_mode": "upstream", "metadata_refresh": "1s" } }),
+        )
+        .await;
+        let page = wait_page(&reg, "/default/pp/simple/acme/", |p| {
+            filenames(p).len() == 6
+        })
+        .await;
+        let w1 = entry_of(&page, &one.wheel_name());
+        assert_eq!(w1["requires-python"], ">=3.9", "{w1}");
+        assert_eq!(w1["size"], 4242);
+        assert_eq!(w1["upload-time"], "2024-01-02T03:04:05.678000Z");
+        assert_eq!(w1["yanked"], false);
+        assert_eq!(entry_of(&page, &two.wheel_name())["yanked"], "broken build");
+        assert_eq!(entry_of(&page, &rc.wheel_name())["yanked"], false);
+        // Pre-scan warms 1.0: 2.0 is yanked and 3.0rc1 a pre-release.
+        let jobs = reg
+            .wait_jobs("proxy.fetch", |jobs| {
+                jobs.iter().any(|j| j["payload"]["source"] == "prescan")
+            })
+            .await;
+        let warmed: Vec<&str> = jobs
+            .iter()
+            .filter(|j| j["payload"]["source"] == "prescan")
+            .filter_map(|j| j["payload"]["version"].as_str())
+            .collect();
+        assert!(warmed.iter().all(|v| *v == "1.0"), "{warmed:?}");
+        // Fetched, the file keeps the upstream's upload time.
+        let r = reg
+            .get(&file_url("pp", "acme", "1.0", &one.wheel_name()))
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        reg.wait_file_state("pp", "acme", "1.0", "published").await;
+        // Upstream yanks it later: the proxy lists it yanked.
+        up.set_meta(
+            &one.wheel_name(),
+            json!({ "yanked": "security", "upload-time": "2024-01-02T03:04:05.678Z" }),
+        );
+        let page = wait_page(&reg, "/default/pp/simple/acme/", |p| {
+            entry_of(p, &one.wheel_name())["yanked"] == "security"
+        })
+        .await;
+        let w1 = entry_of(&page, &one.wheel_name());
+        assert_eq!(w1["upload-time"], "2024-01-02T03:04:05.678000Z", "{w1}");
+        assert_eq!(w1["hashes"]["sha256"], common::sha256_hex(&one.wheel()));
+
+        // Hosted: the same bytes in two repositories, a second apart, list
+        // two upload times.
+        pypi::repo(&reg, "h1", "hosted", "public", json!({})).await;
+        pypi::repo(&reg, "h2", "hosted", "public", json!({})).await;
+        let d = Dist::new("shared", "1.0");
+        pypi::publish(&reg, "h1", &d, false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        pypi::publish(&reg, "h2", &d, false).await;
+        let t1 = entry_of(
+            &wait_page(&reg, "/default/h1/simple/shared/", |p| {
+                filenames(p).len() == 1
+            })
+            .await,
+            &d.wheel_name(),
+        )["upload-time"]
+            .clone();
+        let t2 = entry_of(
+            &wait_page(&reg, "/default/h2/simple/shared/", |p| {
+                filenames(p).len() == 1
+            })
+            .await,
+            &d.wheel_name(),
+        )["upload-time"]
+            .clone();
+        assert!(t1.is_string() && t2.is_string());
+        assert_ne!(t1, t2, "each repository's own decision time");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Story 7.1 code review (found by the F25 run over real PyPI): a read
+/// that finds a package's observations fresh, because another request
+/// just read them and is still rendering, renders the document itself
+/// rather than answer that the project has no files.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_fresh_observations_without_a_document_are_rendered() {
+    use registry_store::UpstreamRepo;
+    for b in backends() {
+        let up = FakePypi::start().await;
+        let (reg, _scan) = pypi::start(b, true, "").await;
+        let created = proxy(&reg, "pp", &up, json!({})).await;
+        let id: registry_types::id::RepoId = created["id"].as_str().unwrap().parse().unwrap();
+        let d = Dist::new("acme", "1.0");
+        let state = reg.state();
+        // Observed just now, its render not stored yet.
+        state
+            .store
+            .observe_upstream(
+                id,
+                "acme",
+                &[registry_store::ObservedFile {
+                    version: "1.0".into(),
+                    filename: d.wheel_name(),
+                    url: format!("{}/files/{}", up.url, d.wheel_name()),
+                    upstream_sha256: Some(sha256_hex(&d.wheel())),
+                    meta: Default::default(),
+                }],
+                registry_store::Outbox::new(),
+                registry_types::time::now_ms(),
+            )
+            .await
+            .unwrap();
+        let page = json_page(&reg, "/default/pp/simple/acme/").await;
+        assert_eq!(
+            page.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&page.body)
+        );
+        assert_eq!(filenames(&page.json()), [d.wheel_name()]);
+        assert_eq!(up.page_hits(), 0, "the observations were fresh");
+        reg.stop().await;
+        up.stop();
     }
 }

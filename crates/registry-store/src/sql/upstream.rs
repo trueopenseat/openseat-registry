@@ -1,7 +1,7 @@
 //! `upstream_files`: what proxy repositories observed upstream (AD-38).
 
 use super::{SqlStore, get, map_error, parsed, write_outbox};
-use crate::model::{ObservedFile, Outbox, UpstreamFile};
+use crate::model::{ObservedFile, Outbox, UpstreamFile, UpstreamMeta};
 use crate::repo::{StoreResult, UpstreamRepo};
 use registry_types::Millis;
 use registry_types::id::{RepoId, RowId};
@@ -9,7 +9,7 @@ use registry_types::time::utc_date;
 use sqlx::any::AnyRow;
 
 const UPSTREAM_COLS: &str = "id, repo_id, package, version, filename, url, upstream_sha256, \
-    observed_at, refreshed_at";
+    observed_at, refreshed_at, size, yanked, yank_reason, upload_time, prerelease, facts_extra";
 
 fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
     Ok(UpstreamFile {
@@ -22,6 +22,18 @@ fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
         upstream_sha256: get(r, "upstream_sha256")?,
         observed_at: get(r, "observed_at")?,
         refreshed_at: get(r, "refreshed_at")?,
+        meta: UpstreamMeta {
+            size: get(r, "size")?,
+            yanked: match get::<Option<i64>>(r, "yanked")? {
+                Some(1) => Some(get::<Option<String>>(r, "yank_reason")?.unwrap_or_default()),
+                _ => None,
+            },
+            upload_time: get(r, "upload_time")?,
+            prerelease: get::<Option<i64>>(r, "prerelease")? == Some(1),
+            facts_extra: get::<Option<String>>(r, "facts_extra")?
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default(),
+        },
     })
 }
 
@@ -80,11 +92,15 @@ impl UpstreamRepo for SqlStore {
         for f in files {
             sqlx::query(
                 "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
-                    upstream_sha256, observed_at, refreshed_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+                    upstream_sha256, observed_at, refreshed_at, size, yanked, yank_reason,
+                    upload_time, prerelease, facts_extra)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13, $14)
                  ON CONFLICT (repo_id, package, version, filename) DO UPDATE
                     SET url = excluded.url, upstream_sha256 = excluded.upstream_sha256,
-                        refreshed_at = excluded.refreshed_at",
+                        refreshed_at = excluded.refreshed_at, size = excluded.size,
+                        yanked = excluded.yanked, yank_reason = excluded.yank_reason,
+                        upload_time = excluded.upload_time,
+                        prerelease = excluded.prerelease, facts_extra = excluded.facts_extra",
             )
             .bind(RowId::new().to_string())
             .bind(repo.to_string())
@@ -94,6 +110,15 @@ impl UpstreamRepo for SqlStore {
             .bind(f.url.clone())
             .bind(f.upstream_sha256.clone())
             .bind(now)
+            .bind(f.meta.size)
+            .bind(i64::from(f.meta.yanked.is_some()))
+            .bind(f.meta.yanked.clone().filter(|r| !r.is_empty()))
+            .bind(f.meta.upload_time)
+            .bind(i64::from(f.meta.prerelease))
+            .bind(
+                (!f.meta.facts_extra.is_empty())
+                    .then(|| serde_json::to_string(&f.meta.facts_extra).unwrap_or_default()),
+            )
             .execute(&mut *tx)
             .await
             .map_err(map_error)?;

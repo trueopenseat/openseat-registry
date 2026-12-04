@@ -404,6 +404,24 @@ pub struct PypiCfg {
     pub proxy: ProxyTimingCfg,
 }
 
+/// `[proxy]`: the shortest metadata refresh and sync cadence a proxy
+/// repository may set; a shorter one is refused (F22).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProxyCfg {
+    pub min_metadata_refresh: Dur,
+    pub min_sync: Dur,
+}
+
+impl Default for ProxyCfg {
+    fn default() -> Self {
+        Self {
+            min_metadata_refresh: Dur::secs(60),
+            min_sync: Dur::secs(3600),
+        }
+    }
+}
+
 /// A type's proxy timings (E07 R4; epic assumption: 10 min and daily).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -563,6 +581,9 @@ pub struct Config {
     pub first_fetch: FirstFetchCfg,
     /// `[pypi]` (E07).
     pub pypi: PypiCfg,
+    /// `[proxy]` (E07 story 7.1 review F22): limits on what a proxy
+    /// repository may set.
+    pub proxy: ProxyCfg,
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,

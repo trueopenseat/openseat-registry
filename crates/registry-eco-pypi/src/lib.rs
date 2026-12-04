@@ -62,6 +62,32 @@ impl PypiType {
                 media_types: vec![WHEEL_MEDIA_TYPE.to_owned(), SDIST_MEDIA_TYPE.to_owned()],
                 default_hold: default_hold(TYPE_NAME),
                 purl_type: "pypi".to_owned(),
+                // PEP 691: JSON is preferred on a tie; no `Accept` (a
+                // browser, a legacy client) reads HTML.
+                variants: vec![
+                    Variant {
+                        name: render::VARIANT_JSON.to_owned(),
+                        media_types: vec![
+                            render::JSON_TYPE.to_owned(),
+                            "application/vnd.pypi.simple.latest+json".to_owned(),
+                        ],
+                        default: false,
+                    },
+                    Variant {
+                        name: render::VARIANT_HTML.to_owned(),
+                        media_types: vec![
+                            render::HTML_TYPE.to_owned(),
+                            "application/vnd.pypi.simple.latest+html".to_owned(),
+                            "text/html".to_owned(),
+                        ],
+                        default: true,
+                    },
+                ],
+                redirect_unnormalised: true,
+                sidecars: vec![SidecarDecl {
+                    suffix: METADATA_SUFFIX.to_owned(),
+                    media_type: METADATA_MEDIA_TYPE.to_owned(),
+                }],
             },
             routes: vec![
                 route(
@@ -83,7 +109,17 @@ impl PypiType {
                     "files/{package}/{version}/{filename}",
                     RouteKind::Blob,
                 ),
-                route(Method::Post, "legacy/", RouteKind::FormUpload),
+                route(
+                    Method::Post,
+                    "legacy/",
+                    RouteKind::FormUpload(FormFields {
+                        file: "content".to_owned(),
+                        package: "name".to_owned(),
+                        version: "version".to_owned(),
+                        sha256: Some("sha256_digest".to_owned()),
+                        action: Some((":action".to_owned(), "file_upload".to_owned())),
+                    }),
+                ),
             ],
         }
     }
@@ -158,6 +194,22 @@ impl RepoType for PypiType {
                 format!("the filename's version `{}` is not PEP 440", d.version),
             )
         })?;
+        // PEP 625: an sdist uploaded now is `{name}-{version}.tar.gz`, the
+        // name normalised with `_` for `-` and the version normalised, so
+        // one release has one sdist name. Upstream files keep the names
+        // they were published under (F29).
+        if up.source == UploadSource::Client && matches!(d.kind, Kind::Sdist | Kind::SdistZip) {
+            let want = format!("{}-{file_version}.tar.gz", package.replace('-', "_"));
+            if up.filename != want {
+                return Err(TypeError::new(
+                    "pypi.invalid_filename",
+                    format!(
+                        "an sdist is named `{want}` (PEP 625), not `{}`",
+                        up.filename
+                    ),
+                ));
+            }
+        }
         let r = read(&up.filename, archive)?;
         if r.meta.get("Metadata-Version").is_none() {
             return Err(TypeError::new(
@@ -208,6 +260,7 @@ impl RepoType for PypiType {
             }
             .to_owned(),
             purl: format!("pkg:pypi/{package}@{file_version}"),
+            sidecars: Vec::new(),
         })
     }
 
@@ -316,28 +369,6 @@ impl RepoType for PypiType {
     fn upstream(&self) -> Option<&dyn UpstreamCodec> {
         Some(&codec::PypiCodec)
     }
-
-    fn negotiate(&self, _doc_key: &str, accept: Option<&str>) -> Result<String, NotAcceptable> {
-        render::negotiate(accept)
-            .map(str::to_owned)
-            .ok_or_else(|| NotAcceptable {
-                available: vec![
-                    render::JSON_TYPE.to_owned(),
-                    render::HTML_TYPE.to_owned(),
-                    "text/html".to_owned(),
-                ],
-            })
-    }
-
-    fn redirects_unnormalised(&self) -> bool {
-        true
-    }
-
-    fn sidecar_of(&self, filename: &str) -> Option<(String, String)> {
-        let base = filename.strip_suffix(METADATA_SUFFIX)?;
-        dist::parse_filename(base).ok()?;
-        Some((base.to_owned(), METADATA_SUFFIX.to_owned()))
-    }
 }
 
 #[cfg(all(test, feature = "fixtures"))]
@@ -357,6 +388,7 @@ mod tests {
                 version: version.into(),
                 filename: filename.into(),
                 size: bytes.len() as u64,
+                source: UploadSource::Client,
             },
             ArchiveReader::from_bytes(bytes.to_vec()),
         )
@@ -524,6 +556,35 @@ mod tests {
         }
     }
 
+    /// F29: a client's sdist is named as PEP 625 says; an upstream's keeps
+    /// the name it was published under.
+    #[test]
+    fn uploaded_sdists_are_named_by_pep_625() {
+        let t = PypiType::new();
+        let d = Dist::new("Acme.Utils", "1.0");
+        let bytes = d.sdist();
+        assert_eq!(d.sdist_name(), "acme_utils-1.0.tar.gz");
+        let (u, a) = up("acme-utils", "1.0", &d.sdist_name(), &bytes);
+        t.validate(&u, &a).unwrap();
+        for name in [
+            "Acme.Utils-1.0.tar.gz",
+            "acme-utils-1.0.tar.gz",
+            "Acme_Utils-1.0.tar.gz",
+            "acme_utils-1.0RC1.tar.gz",
+            "acme_utils-1.0.zip",
+        ] {
+            let version = if name.contains("RC") { "1.0rc1" } else { "1.0" };
+            let (mut u, a) = up("acme-utils", version, name, &bytes);
+            let e = t.validate(&u, &a).unwrap_err();
+            assert_eq!(e.code, "pypi.invalid_filename", "{name}: {}", e.message);
+            if name.ends_with(".tar.gz") && version == "1.0" {
+                u.source = UploadSource::Upstream;
+                t.validate(&u, &a)
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            }
+        }
+    }
+
     #[test]
     fn errors_are_problem_details() {
         let t = PypiType::new();
@@ -540,10 +601,11 @@ mod tests {
     fn metadata_sidecars_are_named_by_suffix() {
         let t = PypiType::new();
         assert_eq!(
-            t.sidecar_of("acme-1.0-py3-none-any.whl.metadata"),
+            t.manifest()
+                .sidecar_of("acme-1.0-py3-none-any.whl.metadata"),
             Some(("acme-1.0-py3-none-any.whl".into(), ".metadata".into()))
         );
-        assert_eq!(t.sidecar_of("acme-1.0-py3-none-any.whl"), None);
-        assert_eq!(t.sidecar_of("x.metadata"), None);
+        assert_eq!(t.manifest().sidecar_of("acme-1.0-py3-none-any.whl"), None);
+        assert_eq!(t.manifest().sidecar_of(".metadata"), None);
     }
 }

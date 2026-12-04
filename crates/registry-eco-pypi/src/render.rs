@@ -255,71 +255,6 @@ pub fn root(ctx: &RenderCtx, packages: &[String]) -> Vec<Doc> {
     ]
 }
 
-/// The variant a request's `Accept` selects, `None` for none it can take.
-/// The media range that matches a variant most specifically gives its
-/// quality; the highest quality wins; on a tie JSON wins when a range named
-/// it (PEP 691 prefers JSON), else HTML (no `Accept`, or only `*/*`, reads
-/// as a browser or a legacy client).
-pub fn negotiate(accept: Option<&str>) -> Option<&'static str> {
-    let Some(accept) = accept.map(str::trim).filter(|a| !a.is_empty()) else {
-        return Some(VARIANT_HTML);
-    };
-    // (quality, specificity) per variant; specificity 2 exact, 1 type/*, 0 */*.
-    let mut best: [(Option<(u8, f32)>, &str); 2] = [(None, VARIANT_JSON), (None, VARIANT_HTML)];
-    for range in accept.split(',') {
-        let mut parts = range.split(';');
-        let mt = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let mut q = 1.0f32;
-        for p in parts {
-            if let Some((k, v)) = p.split_once('=')
-                && k.trim().eq_ignore_ascii_case("q")
-            {
-                // RFC 9110 qvalues are 0 to 1; anything else reads as 0.
-                q = v
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|q| (0.0..=1.0).contains(q))
-                    .unwrap_or(0.0);
-            }
-        }
-        let matches: [Option<u8>; 2] = match mt.as_str() {
-            "application/vnd.pypi.simple.v1+json" | "application/vnd.pypi.simple.latest+json" => {
-                [Some(2), None]
-            }
-            "application/vnd.pypi.simple.v1+html"
-            | "application/vnd.pypi.simple.latest+html"
-            | "text/html" => [None, Some(2)],
-            "application/*" => [Some(1), Some(1)],
-            "text/*" => [None, Some(1)],
-            "*/*" => [Some(0), Some(0)],
-            _ => [None, None],
-        };
-        for (slot, m) in best.iter_mut().zip(matches) {
-            // The most specific range gives the quality; among equally
-            // specific ones, the highest.
-            if let Some(spec) = m
-                && slot
-                    .0
-                    .is_none_or(|(s, sq)| spec > s || (spec == s && q > sq))
-            {
-                slot.0 = Some((spec, q));
-            }
-        }
-    }
-    let q = |i: usize| best[i].0.map_or(0.0, |(_, q)| q);
-    let (jq, hq) = (q(0), q(1));
-    if jq <= 0.0 && hq <= 0.0 {
-        return None;
-    }
-    let json_named = best[0].0.is_some_and(|(s, _)| s > 0);
-    if jq > hq || (jq == hq && json_named) {
-        Some(VARIANT_JSON)
-    } else {
-        Some(VARIANT_HTML)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,8 +283,30 @@ mod tests {
         }
     }
 
+    /// The pypi manifest's variants, negotiated by the host (F23).
+    fn negotiate(accept: Option<&str>) -> Option<&'static str> {
+        crate::PypiType::new()
+            .manifest
+            .negotiate(accept)
+            .ok()
+            .map(|v| {
+                if v == VARIANT_JSON {
+                    VARIANT_JSON
+                } else {
+                    VARIANT_HTML
+                }
+            })
+    }
+
     #[test]
     fn accept_negotiates() {
+        assert_eq!(negotiate(Some("application/*")), Some(VARIANT_JSON));
+        assert_eq!(negotiate(Some("text/*")), Some(VARIANT_HTML));
+        assert_eq!(
+            negotiate(Some("text/html, application/*")),
+            Some(VARIANT_JSON),
+            "a tie goes to JSON when a range named it"
+        );
         let pip = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01";
         assert_eq!(negotiate(Some(pip)), Some(VARIANT_JSON));
         assert_eq!(negotiate(Some("text/html")), Some(VARIANT_HTML));

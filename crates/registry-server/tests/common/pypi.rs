@@ -25,6 +25,10 @@ pub fn scanner() -> String {
     )
 }
 
+/// Config that lets a test's proxies refresh and sync every second (the
+/// installation's `[proxy]` floors are 1 min and 1 h).
+pub const FAST_PROXY: &str = "[proxy]\nmin_metadata_refresh = \"1s\"\nmin_sync = \"1s\"\n";
+
 /// A registry with the pypi scanner and `extra` config; with `scanning`,
 /// its scanner runs from the start.
 pub async fn start(
@@ -255,6 +259,9 @@ struct Inner {
     file_hits: AtomicUsize,
     /// Answer project pages in PEP 503 HTML only (an older index).
     html: std::sync::atomic::AtomicBool,
+    /// filename → what its page entry says besides name, URL and hash
+    /// (`yanked`, `requires-python`, `size`, `upload-time`).
+    meta: Mutex<BTreeMap<String, Value>>,
 }
 
 /// A PyPI-shaped upstream on 127.0.0.1: `/simple/{project}/` (PEP 691
@@ -284,12 +291,27 @@ async fn page(
     let Some(files) = projects.get(&project) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let meta = i.meta.lock().unwrap();
     if i.html.load(Ordering::SeqCst) {
         // PEP 503: relative hrefs, the hash in the fragment.
         let mut body = String::from("<!DOCTYPE html>\n<html><body>\n");
         for (f, b) in files {
+            let mut attrs = String::new();
+            if let Some(m) = meta.get(f) {
+                match &m["yanked"] {
+                    Value::String(r) => attrs.push_str(&format!(" data-yanked=\"{r}\"")),
+                    Value::Bool(true) => attrs.push_str(" data-yanked"),
+                    _ => {}
+                }
+                if let Some(r) = m["requires-python"].as_str() {
+                    attrs.push_str(&format!(
+                        " data-requires-python=\"{}\"",
+                        r.replace('>', "&gt;")
+                    ));
+                }
+            }
             body.push_str(&format!(
-                "<a href=\"../../files/{f}#sha256={}\">{f}</a><br/>\n",
+                "<a href=\"../../files/{f}#sha256={}\"{attrs}>{f}</a><br/>\n",
                 super::sha256_hex(b)
             ));
         }
@@ -299,8 +321,14 @@ async fn page(
     let files: Vec<Value> = files
         .iter()
         .map(|(f, b)| {
-            json!({ "filename": f, "url": format!("/files/{f}"),
-                    "hashes": { "sha256": super::sha256_hex(b) } })
+            let mut e = json!({ "filename": f, "url": format!("/files/{f}"),
+                    "hashes": { "sha256": super::sha256_hex(b) } });
+            if let Some(Value::Object(m)) = meta.get(f) {
+                for (k, v) in m {
+                    e[k] = v.clone();
+                }
+            }
+            e
         })
         .collect();
     (
@@ -350,6 +378,16 @@ impl FakePypi {
         let files = p.entry(project).or_default();
         files.insert(d.wheel_name(), d.wheel());
         files.insert(d.sdist_name(), d.sdist());
+    }
+
+    /// What the page says of `filename` besides its name, URL and hash,
+    /// from now on (`{"yanked": "why", "upload-time": "…"}`).
+    pub fn set_meta(&self, filename: &str, meta: Value) {
+        self.inner
+            .meta
+            .lock()
+            .unwrap()
+            .insert(filename.to_owned(), meta);
     }
 
     /// From now on, answers project pages in HTML only.
