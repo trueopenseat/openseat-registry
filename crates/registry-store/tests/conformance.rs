@@ -6,6 +6,9 @@
 use registry_store::{JobRepo, LeaseQuery, SqlStore, StoreError, StoreMeta, StoreTarget};
 use std::sync::Arc;
 
+#[path = "support/pg_schema.rs"]
+mod pg_schema;
+
 const T0: i64 = 1_800_000_000_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -31,9 +34,16 @@ async fn postgres_passes_the_conformance_suite() {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: Postgres conformance skipped");
         return;
     };
+    // Each store's schema is dropped when the suite is done with it all.
+    let schemas = Arc::new(std::sync::Mutex::new(Vec::new()));
     registry_store::conformance::run(|| {
         let base = base.clone();
-        async move { open_fresh_postgres(&base).await }
+        let schemas = schemas.clone();
+        async move {
+            let (url, schema) = fresh_schema(&base).await;
+            schemas.lock().unwrap().push(schema);
+            open_postgres(url).await
+        }
     })
     .await;
 }
@@ -82,7 +92,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
         return;
     };
-    let (url, _) = fresh_schema(&base).await;
+    let (url, _schema) = fresh_schema(&base).await;
     let target = StoreTarget::Postgres {
         url: url.clone(),
         max_connections: 4,
@@ -207,7 +217,7 @@ async fn postgres_upgrade_to_0006_puts_queued_scans_in_the_scanners_pool() {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
         return;
     };
-    let (url, _) = fresh_schema(&base).await;
+    let (url, _schema) = fresh_schema(&base).await;
     schema_5_with_jobs(&url, &POSTGRES_UP_TO_5, "BIGINT", "").await;
     let s = SqlStore::open(
         &StoreTarget::Postgres {
@@ -227,26 +237,14 @@ fn postgres_url() -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
-/// A new schema in the test database and a URL whose connections use it.
-async fn fresh_schema(base: &str) -> (String, String) {
-    use sqlx::Connection;
-    sqlx::any::install_default_drivers();
-    let schema = format!("t{}", uuid_like());
-    let mut conn = sqlx::AnyConnection::connect(base).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
-    let sep = if base.contains('?') { '&' } else { '?' };
-    (
-        format!("{base}{sep}options=-c%20search_path%3D{schema}"),
-        schema,
-    )
+/// A new schema in the test database and a URL whose connections use it;
+/// the schema is dropped with the last clone of the handle.
+async fn fresh_schema(base: &str) -> (String, Arc<pg_schema::Schema>) {
+    let schema = pg_schema::fresh(base).await;
+    (schema.url(), schema)
 }
 
-async fn open_fresh_postgres(base: &str) -> SqlStore {
-    let (url, _) = fresh_schema(base).await;
+async fn open_postgres(url: String) -> SqlStore {
     SqlStore::open(
         &StoreTarget::Postgres {
             url,
@@ -256,20 +254,6 @@ async fn open_fresh_postgres(base: &str) -> SqlStore {
     )
     .await
     .unwrap()
-}
-
-fn uuid_like() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        "{nanos:x}{}{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    )
 }
 
 /// Postgres: a change that enqueues an `index.render` already queued holds
@@ -288,7 +272,7 @@ async fn postgres_a_lease_never_takes_a_render_from_an_uncommitted_change() {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
         return;
     };
-    let (url, _) = fresh_schema(&base).await;
+    let (url, _schema) = fresh_schema(&base).await;
     let s = SqlStore::open(
         &StoreTarget::Postgres {
             url: url.clone(),
@@ -383,4 +367,125 @@ async fn postgres_a_lease_never_takes_a_render_from_an_uncommitted_change() {
     );
     drop((gate, probe));
     s.close().await;
+}
+
+/// The test-schema harness itself: names, what the sweep removes.
+mod schema_harness {
+    use super::pg_schema::*;
+
+    #[test]
+    fn names_parse_and_only_leftovers_are_stale() {
+        let now = now_ns();
+        let me = std::process::id();
+        let mine = format!("e{now:019}{me}");
+        assert_eq!(parse(&mine), Some((now, Some(me))));
+        let dead = format!("e{now:019}4000000");
+        let old = format!("e{:019}{me}", now - MAX_AGE.as_nanos() - 1);
+        let old_t = format!("t{:016x}{me}0", now - MAX_AGE.as_nanos() - 1);
+        let new_t = format!("t{now:016x}{me}0");
+        let alive = |pid: u32| Some(pid != 4_000_000);
+        assert!(!is_stale(&mine, now, &alive), "this process's own");
+        assert!(is_stale(&dead, now, &alive), "its process is gone");
+        assert!(!is_stale(&dead, now, &|_| None), "cannot tell: kept");
+        assert!(is_stale(&old, now, &alive), "older than MAX_AGE");
+        assert!(is_stale(&old_t, now, &alive));
+        assert!(!is_stale(&new_t, now, &alive), "a young t-name is kept");
+        for other in [
+            "public",
+            "e123",
+            "ru17000000001234",
+            "e1234567890123456789x",
+        ] {
+            assert!(!is_stale(other, now, &|_| Some(false)), "{other}");
+        }
+    }
+
+    #[test]
+    fn local_urls() {
+        assert!(is_local("postgres://postgres@127.0.0.1:5432/x"));
+        assert!(is_local("postgres://u:p@localhost/x?sslmode=disable"));
+        assert!(is_local("postgres://[::1]:5432/x"));
+        assert!(is_local("postgres:///x?host=/run/postgresql"));
+        assert!(!is_local("postgres://u@db.example:5432/x"));
+    }
+
+    #[test]
+    fn names_are_unique_within_a_process() {
+        let a = next_name();
+        let b = next_name();
+        assert_ne!(a, b);
+        assert!(parse(&a).is_some());
+    }
+}
+
+/// Postgres: a test's schema is dropped when its handle goes, also when the
+/// test panics; a dead run's leftovers are swept, a live run's kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_test_schemas_are_dropped_and_leftovers_swept() {
+    use sqlx::Connection;
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    async fn exists(base: &str, name: &str) -> bool {
+        let mut c = sqlx::PgConnection::connect(base).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = $1")
+            .bind(name)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        let _ = c.close().await;
+        n == 1
+    }
+    async fn create(base: &str, name: &str) {
+        let mut c = sqlx::PgConnection::connect(base).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {name}; CREATE TABLE {name}.t (x INT)"
+        )))
+        .execute(&mut c)
+        .await
+        .unwrap();
+        let _ = c.close().await;
+    }
+
+    // Dropped with the last handle, and while a panic unwinds.
+    let (url, schema) = fresh_schema(&base).await;
+    let name = schema.name().to_owned();
+    let s = open_postgres(url).await;
+    let again = schema.clone();
+    assert!(exists(&base, &name).await);
+    drop(schema);
+    assert!(exists(&base, &name).await, "a handle is still held");
+    drop(again);
+    assert!(!exists(&base, &name).await, "dropped with the last handle");
+    s.close().await;
+    let b = base.clone();
+    let panicked = tokio::spawn(async move {
+        let (_, schema) = fresh_schema(&b).await;
+        let name = schema.name().to_owned();
+        let _schema = schema;
+        panic!("{name}");
+    })
+    .await
+    .unwrap_err()
+    .into_panic();
+    let name = panicked.downcast_ref::<String>().unwrap();
+    assert!(!exists(&base, name).await, "dropped on panic");
+
+    // A killed run (its pid is no process) is swept; this run, and a live
+    // process's (pid 1), are kept.
+    let now = pg_schema::now_ns();
+    let dead = format!("e{now:019}4194305");
+    let live = format!("e{now:019}1");
+    let (_, mine) = fresh_schema(&base).await;
+    create(&base, &dead).await;
+    create(&base, &live).await;
+    if pg_schema::is_local(&base) {
+        pg_schema::sweep(&base).await;
+        assert!(!exists(&base, &dead).await, "a dead run's schema is swept");
+        assert!(exists(&base, &live).await, "a live run's schema is kept");
+        assert!(exists(&base, mine.name()).await, "this run's is kept");
+    }
+    pg_schema::drop_schema(&base, &dead).await.unwrap();
+    pg_schema::drop_schema(&base, &live).await.unwrap();
 }

@@ -8,10 +8,12 @@
 //! When the tests run as root the processes run as `nobody` (65534): the
 //! registry is always started as a non-root user.
 
+use super::pg_schema::Schema;
 use super::{Backend, Reg, postgres_url};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_openseat-registry");
@@ -69,6 +71,8 @@ pub struct HaCluster {
     /// The Postgres URL with this install's schema.
     pub db_url: String,
     pub prefix: String,
+    /// Dropped with the cluster and its last replica.
+    pub schema: Arc<Schema>,
 }
 
 impl HaCluster {
@@ -82,7 +86,8 @@ impl HaCluster {
             return None;
         };
         let dir = tempfile::tempdir().unwrap();
-        let db_url = super::fresh_schema(&base).await;
+        let schema = super::fresh_schema(&base).await;
+        let db_url = schema.url();
         std::fs::write(dir.path().join("db-url"), &db_url).unwrap();
         std::fs::write(dir.path().join("admin.token"), TOKEN).unwrap();
         std::fs::write(dir.path().join("k1.key"), "cd".repeat(32)).unwrap();
@@ -95,6 +100,7 @@ impl HaCluster {
             dir,
             db_url,
             prefix,
+            schema,
         })
     }
 
@@ -145,12 +151,14 @@ log_format = "text"
         let config = self.dir.path().join(format!("{name}.toml"));
         std::fs::write(&config, self.config_text(name, timings, scanners)).unwrap();
         hand_to_nobody(self.dir.path());
-        Replica::spawn(
+        let mut r = Replica::spawn(
             name,
             &config,
             roles,
             &self.dir.path().join(format!("{name}.log")),
-        )
+        );
+        r.schema = Some(self.schema.clone());
+        r
     }
 
     /// A store handle on this install's schema (for fencing checks).
@@ -169,6 +177,9 @@ log_format = "text"
     /// The scheduler lease: (holder, fencing, expires_at).
     pub async fn scheduler_lease(&self) -> Option<(String, i64, i64)> {
         use sqlx::{Connection, Row};
+        // Idempotent; the harness no longer registers the Any drivers as a
+        // side effect of creating the schema.
+        sqlx::any::install_default_drivers();
         let mut conn = sqlx::AnyConnection::connect(&self.db_url).await.unwrap();
         let row =
             sqlx::query("SELECT holder, fencing, expires_at FROM leases WHERE name = 'scheduler'")
@@ -214,6 +225,8 @@ pub struct Replica {
     pub base: String,
     pub child: Child,
     pub log: PathBuf,
+    /// The schema of its install, kept until this process is stopped.
+    pub schema: Option<Arc<Schema>>,
 }
 
 impl Replica {
@@ -253,6 +266,7 @@ impl Replica {
             base: format!("http://{addr}"),
             child,
             log: log.to_path_buf(),
+            schema: None,
         }
     }
 
