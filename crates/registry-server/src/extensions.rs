@@ -21,7 +21,7 @@
 
 use crate::config::Config;
 use registry_ext::policy::{Answer, PolicyFault, PolicyLimits, PolicyLoadError, PolicyScript};
-use registry_ext::{ExtLimits, LoadError, Pool, StarlarkType};
+use registry_ext::{Apis, ExtLimits, LoadError, Pool, StarlarkType};
 use registry_lifecycle::policy::{
     BoxFuture, CheckError, DecideRunner, DecideScript, ScriptAnswer, ScriptFault,
 };
@@ -58,6 +58,9 @@ impl Source {
 /// The process's extension state.
 pub struct Extensions {
     pool: Pool,
+    /// The Host API range this registry runs (`Apis::HOST` in a release;
+    /// tests run the test-only N/N−1 pair).
+    apis: Apis,
     /// Types `[extensions.repo_types]` declares: the API leaves them be.
     config_types: BTreeSet<String>,
     /// Types compiled into the binary.
@@ -93,11 +96,12 @@ fn load_named(
     file_name: &str,
     text: &str,
     limits: ExtLimits,
+    apis: Apis,
 ) -> Result<StarlarkType, LoadError> {
     if native.contains(name) {
         return Err(format!("`{name}` is already a type of this binary").into());
     }
-    let t = StarlarkType::try_load_in(pool, file_name, text, limits)?;
+    let t = StarlarkType::try_load_at(pool, file_name, text, limits, apis)?;
     if t.manifest().name != name {
         return Err(format!(
             "the script declares type `{}`, not `{name}`",
@@ -111,18 +115,24 @@ fn load_named(
 /// A load's error for the extension pool: a fault keeps its code (busy,
 /// a wall clock), so the caller can tell it from a bad script.
 fn load_type_error(e: LoadError) -> registry_repo::types::TypeError {
-    match e.fault {
-        Some(code) => registry_repo::types::TypeError::fault(code, e.message),
-        None => registry_repo::types::TypeError::new("ext.load", e.message),
+    match (e.fault, e.api_unsupported) {
+        (Some(code), _) => registry_repo::types::TypeError::fault(code, e.message),
+        (None, Some(_)) => registry_repo::types::TypeError::new(
+            RegistryCode::ExtApiUnsupported.as_str(),
+            e.message,
+        ),
+        (None, None) => registry_repo::types::TypeError::new("ext.load", e.message),
     }
 }
 
 impl Extensions {
     /// The extension state for `types` (the binary's own, before any
     /// script) and `config`.
-    pub fn new(config: &Config, types: &TypeRegistry) -> Self {
+    /// `apis` is the Host API range it runs: [`Apis::HOST`] in a release.
+    pub fn new(config: &Config, types: &TypeRegistry, apis: Apis) -> Self {
         Self {
             pool: Pool::new(config.extensions.threads()),
+            apis,
             config_types: config.extensions.repo_types.keys().cloned().collect(),
             native: types
                 .all()
@@ -182,8 +192,16 @@ impl Extensions {
             let limits = ext
                 .ext_limits()
                 .map_err(|p| config_error(&format!("extensions.repo_types.{name}.limits"), p))?;
-            let t = load_named(&self.pool, &self.native, name, &file_name, &text, limits)
-                .map_err(|p| config_error(&key, p.message))?;
+            let t = load_named(
+                &self.pool,
+                &self.native,
+                name,
+                &file_name,
+                &text,
+                limits,
+                self.apis,
+            )
+            .map_err(|p| config_error(&key, p.message))?;
             tracing::info!(repo_type = %name, script_digest = %t.digest(), "loaded a Starlark repository type from config");
             types.replace(Arc::new(t));
         }
@@ -300,7 +318,12 @@ impl Extensions {
                     e.message
                 })?;
                 // Loading runs the script: off the runtime.
-                let (pool, native, owned) = (self.pool.clone(), self.native.clone(), name.clone());
+                let (pool, native, owned, apis) = (
+                    self.pool.clone(),
+                    self.native.clone(),
+                    name.clone(),
+                    self.apis,
+                );
                 repos
                     .ext_pool()
                     .run(move || {
@@ -311,6 +334,7 @@ impl Extensions {
                             &format!("{owned}.star"),
                             &text,
                             ExtLimits::default(),
+                            apis,
                         )
                         .map_err(load_type_error)
                     })
@@ -458,7 +482,7 @@ impl Extensions {
         // replaced in, and each event names the digest it replaced.
         let _one = self.loading.lock().await;
         // Loading runs a script: off the async runtime, like every call.
-        let (pool, native) = (self.pool.clone(), self.native.clone());
+        let (pool, native, apis) = (self.pool.clone(), self.native.clone(), self.apis);
         let (owned_name, owned_text) = (name.to_owned(), text.to_owned());
         let t = repos
             .ext_pool()
@@ -470,12 +494,23 @@ impl Extensions {
                     &format!("{owned_name}.star"),
                     &owned_text,
                     ExtLimits::default(),
+                    apis,
                 )
                 .map_err(load_type_error)
             })
             .await
             .map_err(|e| match e.fault {
                 Some(_) => e.into_error(),
+                // An api this host does not run (host-api-v1 Versioning).
+                None if e.code == RegistryCode::ExtApiUnsupported.as_str() => Error::new(
+                    RegistryCode::ExtApiUnsupported,
+                    "the script declares a Host API version this host does not run",
+                )
+                .with_detail(json!({
+                    "field": "script",
+                    "problem": e.message,
+                    "supported": self.apis.supported(),
+                })),
                 None => invalid("script", e.message),
             })?;
         let t = Arc::new(t);
@@ -517,7 +552,7 @@ impl Extensions {
 /// Loads `[extensions.repo_types]` into `types` as the server does at start
 /// (`registry-server check` uses it too).
 pub fn load_config_types(config: &Config, types: &TypeRegistry) -> Result<(), Error> {
-    Extensions::new(config, types).load_config(config, types)
+    Extensions::new(config, types, Apis::HOST).load_config(config, types)
 }
 
 /// How long a `decide()` call waits for an extension thread before it is
@@ -619,7 +654,9 @@ impl DecideRunner for PolicyRunner {
         Box::pin(async move {
             match self.load(script.into()).await {
                 Ok(p) => Ok(p.api()),
-                Err(PolicyLoadError::Unsupported { api }) => Err(CheckError::Unsupported { api }),
+                Err(PolicyLoadError::Unsupported { api, .. }) => {
+                    Err(CheckError::Unsupported { api })
+                }
                 Err(PolicyLoadError::Invalid(m)) => Err(CheckError::Invalid(m)),
                 Err(PolicyLoadError::Fault(f)) => {
                     Err(CheckError::Fault(Error::new(f.code, f.message)))

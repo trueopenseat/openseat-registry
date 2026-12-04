@@ -1,0 +1,9 @@
+{
+  "ok": {
+    "filename": "weather-1.2.0.tar.gz",
+    "media_type": "application/vnd.example.datapack+gzip",
+    "package": "weather",
+    "purl": "pkg:generic/weather@1.2.0",
+    "version": "1.2.0"
+  }
+}

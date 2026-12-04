@@ -3,8 +3,9 @@
 # Packaging; the Hub's scripts/build-release.sh pattern):
 #
 #   openseat-registry-<v>-x86_64-unknown-linux-musl.tar.gz
-#       The static binary (server and admin CLI in one), LICENSE, NOTICE
-#       and README.
+#       The static binary (server, admin CLI and the extension SDK,
+#       `openseat-registry ext`, in one), LICENSE, NOTICE, README and
+#       AUTHORING-EXTENSIONS.md (the SDK's authoring guide).
 #   openseat-registry_<v>_amd64.deb
 #       Ubuntu 22.04 and 24.04: the binary, a systemd unit running it as a
 #       dynamic user, and an example configuration.
@@ -148,6 +149,7 @@ name="openseat-registry-${version}-${TARGET}"
 mkdir -p "$work/$name"
 install -m 0755 "$work/openseat-registry" "$work/$name/openseat-registry"
 install -m 0644 LICENSE NOTICE README.md "$work/$name/"
+install -m 0644 conformance/extension-kit/AUTHORING.md "$work/$name/AUTHORING-EXTENSIONS.md"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
     -C "$work" -cf - "$name" | gzip -9 -n >"$out/$name.tar.gz"
 artefacts+=("$name.tar.gz")

@@ -2800,6 +2800,7 @@ dependencies = [
  "hex",
  "openseat-starlark-host",
  "openseat-telemetry",
+ "registry-ext",
  "registry-repo",
  "registry-testkit",
  "registry-types",

@@ -20,7 +20,11 @@ default = ["embedded-osv"]
 embedded-osv = ["dep:registry-adapter-osv"]
 # The stub repository type and the embedded stub adapter (registry-testkit).
 # Never on in a release build (AD-23, AD-36).
-test-fixtures = ["dep:registry-testkit", "registry-eco-r/test-fixtures"]
+test-fixtures = [
+    "dep:registry-testkit",
+    "registry-ext/test-fixtures",
+    "registry-eco-r/test-fixtures",
+]
 
 [dependencies]
 openseat-error.workspace = true

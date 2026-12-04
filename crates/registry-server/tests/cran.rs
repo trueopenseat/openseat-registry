@@ -1066,8 +1066,11 @@ fn the_starlark_manifest_takes_the_cran_layout() {
         "name": "cranlike", "api": 1, "media_types": [SRC, BIN_MT], "purl_type": "cran",
         "routes": routes, "aggregates": aggregates,
     });
-    let got = registry_ext::manifest::parse(declared.as_object().unwrap())
-        .unwrap_or_else(|e| panic!("{e}"));
+    let got = registry_ext::manifest::parse(
+        declared.as_object().unwrap(),
+        &registry_ext::manifest::Apis::HOST,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(got.routes, t.routes());
     assert_eq!(got.manifest.aggregates, t.manifest().aggregates);
 }

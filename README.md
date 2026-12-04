@@ -88,6 +88,14 @@ retry scenarios, and dated-snapshot scenarios) and the load suite
 (`conformance/load/`) run with the tests and write their reports to
 `target/tmp/conformance/`.
 
+Repository types and `decide()` policies in Starlark are written with the
+extension SDK in the binary (`openseat-registry ext new|golden|check`) and
+its guide, `conformance/extension-kit/AUTHORING.md` (`openseat-registry ext
+guide`). The golden-file kit runs against the Starlark stub, the native stub
+through the `RepoType` adapter, a third-party sample type
+(`conformance/extension-kit/sample/`) and a `decide()` sample; the recorded
+API surface (`api-surface.json`) keeps changes within an api additive.
+
 ## Workspace
 
 | Crate | Role |

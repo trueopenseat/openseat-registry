@@ -13,7 +13,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use registry_auth::{Action, Caller, CallerKind, Target};
-use registry_ext::policy::SUPPORTED_APIS;
 use registry_lifecycle::Effective;
 use registry_lifecycle::policy::{self, CheckError, PolicySet, Stated};
 use registry_store::kinds::reevaluate_repo_job;
@@ -136,7 +135,7 @@ async fn check_decide(
             RegistryCode::ExtApiUnsupported,
             format!("the decide() script declares policy api {api}, which this host does not run"),
         )
-        .with_detail(json!({ "api": api, "supported": SUPPORTED_APIS }))),
+        .with_detail(json!({ "api": api, "supported": registry_ext::Apis::POLICY.supported() }))),
         Err(CheckError::Invalid(m)) => Err(invalid("decide.script", m)),
         Err(CheckError::Fault(e)) => Err(e),
     }
