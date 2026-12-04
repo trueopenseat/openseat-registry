@@ -1268,7 +1268,12 @@ fn a_bad_extension_config_is_refused_at_start() {
     for (name, path, problem) in [
         ("other", wrong_name.clone(), "declares type `stubstar`"),
         ("stubstar", dir.path().join("missing.star"), "cannot read"),
-        ("stubstar", api2, "not supported"),
+        // Story 4.3: an api this host does not run, named with the range.
+        (
+            "stubstar",
+            api2,
+            "ext.api_unsupported: repo_type(): api 2 is not supported; this host runs api [1]",
+        ),
         // A Starlark type cannot replace one compiled into the binary.
         ("stub", clash, "already a type"),
     ] {

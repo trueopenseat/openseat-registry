@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"name\":\"weather\",\"versions\":[{\"licence\":null,\"sha256\":null,\"size\":0,\"url\":\"/default/packs/files/weather/1.0.0/weather-1.0.0.tar.gz\",\"version\":\"1.0.0\",\"yanked\":false}]}",
+      "key": "datapacks/weather/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}
