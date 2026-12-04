@@ -5,9 +5,85 @@
 use openseat_starlark_host::Json;
 use registry_repo::types::{Manifest, Method, Route, RouteKind, default_hold};
 
-/// The Host API versions this host runs: N and N−1 (AD-11). Version 1 is
-/// the first, so there is no N−1 yet.
-pub const SUPPORTED_APIS: &[u64] = &[1];
+/// The api versions a host runs: N and N−1 (AD-11; host-api-v1
+/// Versioning). A script declaring any other api is refused at load with
+/// `ext.api_unsupported`, naming [`Apis::supported`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Apis {
+    n: u64,
+    oldest: u64,
+    /// Host functions api `.1` and later no longer have (a removal is
+    /// what makes a new api; scripts at an earlier api keep them).
+    removed: &'static [(&'static str, u64)],
+}
+
+impl Apis {
+    /// Host API of this release: api 1, the first, so N−1 is empty.
+    pub const HOST: Apis = Apis {
+        n: 1,
+        oldest: 1,
+        removed: &[],
+    };
+
+    /// Policy API of this release (policy-api-v1.md): api 1.
+    pub const POLICY: Apis = Apis {
+        n: 1,
+        oldest: 1,
+        removed: &[],
+    };
+
+    /// A test-only host at api 2 with api 1 as N−1 (story 4.3): what the
+    /// host runs once a v2 exists. Its api 2 drops `archive.list`, the
+    /// all-or-nothing listing `archive.entries` replaced, so an api-1
+    /// script that still uses it proves N−1 is served on its own terms.
+    #[cfg(feature = "test-fixtures")]
+    pub const TEST_PAIR: Apis = Apis {
+        n: 2,
+        oldest: 1,
+        removed: &[("archive.list", 2)],
+    };
+
+    /// N, the newest api.
+    pub fn n(&self) -> u64 {
+        self.n
+    }
+
+    /// The apis run, oldest first.
+    pub fn supported(&self) -> Vec<u64> {
+        (self.oldest..=self.n).collect()
+    }
+
+    pub fn runs(&self, api: u64) -> bool {
+        (self.oldest..=self.n).contains(&api)
+    }
+
+    /// Whether a script at `api` lacks host function `name`.
+    pub fn removed_at(&self, name: &str, api: u64) -> bool {
+        self.removed
+            .iter()
+            .any(|(n, since)| *n == name && api >= *since)
+    }
+
+    /// The refusal of a script declaring `api`.
+    pub fn refusal(&self, what: &str, api: impl std::fmt::Display) -> String {
+        format!(
+            "ext.api_unsupported: {what} api {api} is not supported; this host runs api {:?}",
+            self.supported()
+        )
+    }
+}
+
+/// The keyword arguments of `repo_type(...)` (host-api-v1 Manifest).
+pub const MANIFEST_KEYS: &[&str] = &["name", "api", "media_types", "purl_type", "names", "routes"];
+/// The keys of `names = {...}`.
+pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code"];
+/// The keys a route may have (`key` with `index_doc`, `name` with
+/// `json_api`).
+pub const ROUTE_KEYS: &[&str] = &["method", "pattern", "kind", "key", "name"];
+/// The route kinds.
+pub const ROUTE_KINDS: &[&str] = &["index_doc", "blob", "upload", "json_api"];
+/// The route methods.
+pub const ROUTE_METHODS: &[&str] = &["GET", "PUT", "POST"];
 
 /// How a type normalises package names, declared, never scripted: names
 /// are normalised on every request path and allowlist check.
@@ -39,6 +115,34 @@ impl NameRule {
                 }) || self.extra.as_bytes().contains(&b)
             });
         ok.then_some(n)
+    }
+}
+
+/// Why a declaration was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It declares an api the host does not run.
+    Api(u64, String),
+    Invalid(String),
+}
+
+impl From<String> for Refused {
+    fn from(m: String) -> Self {
+        Refused::Invalid(m)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(m: &str) -> Self {
+        Refused::Invalid(m.to_owned())
+    }
+}
+
+impl Refused {
+    pub fn message(&self) -> &str {
+        match self {
+            Refused::Api(_, m) | Refused::Invalid(m) => m,
+        }
     }
 }
 
@@ -116,7 +220,7 @@ const NAME_EXTRA: &str = "-._~+@:!$&'()*,;=";
 
 /// Checks and parses `names = {...}`.
 fn name_rule(type_name: &str, n: &serde_json::Map<String, Json>) -> Result<NameRule, String> {
-    known_keys(n, "`names`", &["lowercase", "max_len", "extra", "code"])?;
+    known_keys(n, "`names`", NAME_KEYS)?;
     let lowercase = match n.get("lowercase") {
         None => true,
         Some(Json::Bool(b)) => *b,
@@ -160,10 +264,24 @@ fn name_rule(type_name: &str, n: &serde_json::Map<String, Json>) -> Result<NameR
     })
 }
 
-/// Checks and parses `repo_type(...)`'s keyword arguments.
-pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
-    const KEYS: &[&str] = &["name", "api", "media_types", "purl_type", "names", "routes"];
-    if let Some(k) = d.keys().find(|k| !KEYS.contains(&k.as_str())) {
+/// Checks and parses `repo_type(...)`'s keyword arguments, for a host
+/// running `apis`. An api it does not run is refused before anything else:
+/// the rest of the declaration may follow another api's rules.
+pub fn parse(d: &serde_json::Map<String, Json>, apis: &Apis) -> Result<Declared, Refused> {
+    // Any integer: one past i64 or below zero is refused here too.
+    if let Some(api) = d.get("api").filter(|v| v.is_i64() || v.is_u64())
+        && !api.as_u64().is_some_and(|a| apis.runs(a))
+    {
+        return Err(Refused::Api(
+            api.as_u64().unwrap_or(0),
+            apis.refusal("repo_type():", api),
+        ));
+    }
+    parse_declared(d).map_err(Refused::Invalid)
+}
+
+fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
+    if let Some(k) = d.keys().find(|k| !MANIFEST_KEYS.contains(&k.as_str())) {
         return Err(format!("repo_type() has no argument `{k}`"));
     }
     let name = str_of(d, "name")?;
@@ -174,11 +292,7 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
         .get("api")
         .and_then(Json::as_u64)
         .ok_or("repo_type(): `api` must be an integer")?;
-    if !SUPPORTED_APIS.contains(&api) {
-        return Err(format!(
-            "repo_type(): api {api} is not supported; this host runs api {SUPPORTED_APIS:?}"
-        ));
-    }
+    // `parse` refused an api the host does not run.
     let media_types: Vec<String> = d
         .get("media_types")
         .and_then(Json::as_array)
@@ -214,10 +328,7 @@ pub fn parse(d: &serde_json::Map<String, Json>) -> Result<Declared, String> {
             Some("json_api") => Some("name"),
             _ => None,
         };
-        let keys: Vec<&str> = ["method", "pattern", "kind"]
-            .into_iter()
-            .chain(extra_key)
-            .collect();
+        let keys: Vec<&str> = ROUTE_KEYS[..3].iter().copied().chain(extra_key).collect();
         known_keys(r, "a route", &keys)?;
         let method = match str_of(r, "method")? {
             "GET" => Method::Get,
@@ -291,15 +402,73 @@ mod tests {
     }
 
     fn refused(patch: Json) -> String {
-        match parse(&declared(patch)) {
+        match parse(&declared(patch), &Apis::HOST) {
             Ok(_) => panic!("accepted"),
-            Err(e) => e,
+            Err(Refused::Api(_, e)) => e,
+            Err(Refused::Invalid(e)) => e,
+        }
+    }
+
+    /// The key lists the surface check records are the ones the parser
+    /// takes: every method and kind parses, every name key is known.
+    #[test]
+    fn the_recorded_keys_are_the_parsers() {
+        for m in ROUTE_METHODS {
+            for k in ROUTE_KINDS {
+                let route = match *k {
+                    "index_doc" => json!({"method": m, "pattern": "x/", "kind": k, "key": "x/"}),
+                    "json_api" => json!({"method": m, "pattern": "x/", "kind": k, "name": "x"}),
+                    _ => json!({"method": m, "pattern": "x/", "kind": k}),
+                };
+                parse(&declared(json!({ "routes": [route] })), &Apis::HOST)
+                    .unwrap_or_else(|e| panic!("{m} {k}: {e:?}"));
+            }
+        }
+        let names = json!({"lowercase": true, "max_len": 8, "extra": "-", "code": "probe.bad"});
+        assert_eq!(names.as_object().unwrap().len(), NAME_KEYS.len());
+        parse(&declared(json!({ "names": names })), &Apis::HOST).unwrap();
+        assert_eq!(declared(json!({"names": {}})).len(), MANIFEST_KEYS.len());
+    }
+
+    #[test]
+    fn an_api_outside_the_range_is_refused_naming_it() {
+        for api in [json!(0), json!(2), json!(-1), json!(u64::MAX)] {
+            match parse(&declared(json!({ "api": api })), &Apis::HOST) {
+                Err(Refused::Api(_, m)) => {
+                    assert!(m.starts_with("ext.api_unsupported"), "{m}");
+                    assert!(m.contains("[1]"), "{m}");
+                }
+                other => panic!("api {api}: {:?}", other.err()),
+            }
+        }
+    }
+
+    /// The policy host has no removal gate yet (review F34, deferred to
+    /// the Policy API 2 design story): a Policy API range that removes a
+    /// name must add `removed_at` to the policy host first, so this fails
+    /// until it does.
+    #[test]
+    fn the_policy_range_removes_nothing_until_its_host_has_the_gate() {
+        assert!(
+            Apis::POLICY.removed.is_empty(),
+            "Apis::POLICY removes {:?}: give PolicyHost the removed_at gate RegistryHost has",
+            Apis::POLICY.removed
+        );
+    }
+
+    /// The api is checked before the rest of the declaration: a newer
+    /// api's script with a key this api lacks is refused for its api.
+    #[test]
+    fn the_api_is_checked_before_the_other_keys() {
+        match parse(&declared(json!({"api": 2, "newkey": 1})), &Apis::HOST) {
+            Err(Refused::Api(2, m)) => assert!(m.starts_with("ext.api_unsupported"), "{m}"),
+            other => panic!("{:?}", other.err()),
         }
     }
 
     #[test]
     fn a_plain_declaration_loads() {
-        let d = parse(&declared(json!({}))).unwrap();
+        let d = parse(&declared(json!({})), &Apis::HOST).unwrap();
         assert_eq!(d.names.code, "probe.invalid_name");
         assert_eq!(d.routes.len(), 2);
     }
@@ -339,12 +508,17 @@ mod tests {
             let e = refused(json!({ "names": names.clone() }));
             assert!(e.contains("names."), "{names}: {e}");
         }
-        let d = parse(&declared(
-            json!({"names": {"max_len": 1000, "extra": "-~"}}),
-        ))
+        let d = parse(
+            &declared(json!({"names": {"max_len": 1000, "extra": "-~"}})),
+            &Apis::HOST,
+        )
         .unwrap();
         assert_eq!((d.names.max_len, d.names.extra.as_str()), (256, "-~"));
-        let all = parse(&declared(json!({"names": {"extra": NAME_EXTRA}}))).unwrap();
+        let all = parse(
+            &declared(json!({"names": {"extra": NAME_EXTRA}})),
+            &Apis::HOST,
+        )
+        .unwrap();
         assert_eq!(all.names.extra, NAME_EXTRA);
     }
 
@@ -375,6 +549,6 @@ mod tests {
             {"method": "GET", "pattern": "simple/", "kind": "index_doc", "key": "simple/"},
             {"method": "PUT", "pattern": "simple/", "kind": "upload"},
         ]});
-        assert!(parse(&declared(both)).is_ok());
+        assert!(parse(&declared(both), &Apis::HOST).is_ok());
     }
 }

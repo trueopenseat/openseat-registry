@@ -1,0 +1,28 @@
+[
+  {"name": "normalise-lowercases", "function": "normalise_name", "input": {"raw": "My.Package"}},
+  {"name": "normalise-refuses-slash", "function": "normalise_name", "input": {"raw": "a/b"}},
+  {"name": "validate-ok", "function": "validate", "input": {
+    "upload": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0},
+    "archive": {"entries": [["META.toml", "name = \"demo\"\nversion = \"1.0\"\n"], ["README", "hello\n"]]}}},
+  {"name": "validate-missing-meta", "function": "validate", "input": {
+    "upload": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0},
+    "archive": {"entries": [["README", "hello\n"]]}}},
+  {"name": "validate-mismatch", "function": "validate", "input": {
+    "upload": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0},
+    "archive": {"entries": [["META.toml", "name = \"other\"\nversion = \"1.0\"\n"]]}}},
+  {"name": "validate-not-an-archive", "function": "validate", "input": {
+    "upload": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0},
+    "archive": {"raw": "not an archive"}}},
+  {"name": "facts-ok", "function": "facts", "input": {
+    "upload": {"package": "demo", "version": "1.0", "filename": "demo-1.0.tar.gz", "size": 0},
+    "archive": {"entries": [["META.toml", "name = \"demo\"\nversion = \"1.0\"\n"]]}}},
+  {"name": "render-package-two-files", "function": "render_package", "input": {
+    "ctx": {"base_path": "/default/__TYPE__", "public_url": "http://registry.test"},
+    "package": "demo",
+    "files": [
+      {"version": "1.0", "filename": "demo-1.0.tar.gz", "sha256": "0101010101010101010101010101010101010101010101010101010101010101", "size": 3, "yanked": false, "facts": {}},
+      {"version": "1.1", "filename": "demo-1.1.tar.gz", "sha256": "abababababababababababababababababababababababababababababababab", "size": 4, "yanked": true, "facts": {}}]}},
+  {"name": "render-root-names", "function": "render_root", "input": {
+    "ctx": {"base_path": "/default/__TYPE__", "public_url": "http://registry.test"},
+    "names": ["alpha", "beta"]}}
+]

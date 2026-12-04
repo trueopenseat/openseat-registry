@@ -549,6 +549,36 @@ fn dialect() -> Dialect {
     }
 }
 
+/// The integer literal a script passes as `kwarg` to a top-level call of
+/// `call` (`repo_type(api = 2, ...)`), read from its syntax tree without
+/// running it, as decimal digits; `None` when the script does not parse,
+/// has no such call, or the value is not a literal integer. Lets a host
+/// refuse a script for its declared api when the script cannot run on
+/// this host at all (it uses a newer api's names).
+pub fn declared_int(file_name: &str, text: &str, call: &str, kwarg: &str) -> Option<String> {
+    use starlark::syntax::ast::{Argument, AstLiteral, AstStmt, Expr, Stmt};
+    fn find(s: &AstStmt, call: &str, kwarg: &str) -> Option<String> {
+        match &s.node {
+            Stmt::Statements(v) => v.iter().find_map(|s| find(s, call, kwarg)),
+            Stmt::Expression(e) => match &e.node {
+                Expr::Call(f, args) if matches!(&f.node, Expr::Identifier(i) if i.ident == call) => {
+                    args.args.iter().find_map(|a| match &a.node {
+                        Argument::Named(name, v) if name.node == kwarg => match &v.node {
+                            Expr::Literal(AstLiteral::Int(i)) => Some(i.node.to_string()),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let ast = AstModule::parse(file_name, text.to_owned(), &dialect()).ok()?;
+    find(ast.statement(), call, kwarg)
+}
+
 /// What a script sees: standard functions and `struct`.
 fn script_globals() -> &'static Globals {
     static G: OnceLock<Globals> = OnceLock::new();
