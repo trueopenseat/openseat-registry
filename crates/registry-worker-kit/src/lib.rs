@@ -97,6 +97,16 @@ pub enum ResultStatus {
     AlreadyDone,
 }
 
+/// The answer to an announcement (api-v1 `announceScannerState`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announced {
+    /// Whether the (version, epoch) differed from the one recorded.
+    pub changed: bool,
+    /// The rescan run the change started, if any.
+    #[serde(default)]
+    pub rescan_run: Option<String>,
+}
+
 /// The answer to a heartbeat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat {
@@ -159,6 +169,15 @@ pub trait LeaseClient: Send + Sync {
     /// into a temporary file, never into memory whole, within `limits`.
     /// The file is rewound and goes away when dropped.
     fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>>;
+    /// Announces the adapter's version and data epoch
+    /// (scanner-adapter.yaml `epochs`; `PUT /api/v1/scanners/{name}/state`):
+    /// at start and whenever its data changes.
+    fn announce(
+        &self,
+        name: &str,
+        version: &str,
+        db_epoch: &str,
+    ) -> BoxFuture<'_, Result<Announced>>;
 }
 
 /// A lease client for an adapter embedded in the server: calls go to the
@@ -190,6 +209,15 @@ impl LeaseClient for InProcessLeaseClient {
 
     fn read_blob(&self, url: &str, limits: BlobLimits) -> BoxFuture<'_, Result<std::fs::File>> {
         self.backend.read_blob(url, limits)
+    }
+
+    fn announce(
+        &self,
+        name: &str,
+        version: &str,
+        db_epoch: &str,
+    ) -> BoxFuture<'_, Result<Announced>> {
+        self.backend.announce(name, version, db_epoch)
     }
 }
 
@@ -336,6 +364,24 @@ impl LeaseClient for HttpLeaseClient {
             }
             let reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
             spool(reader, limits.max_bytes)
+        })
+    }
+
+    fn announce(
+        &self,
+        name: &str,
+        version: &str,
+        db_epoch: &str,
+    ) -> BoxFuture<'_, Result<Announced>> {
+        let body = serde_json::json!({ "version": version, "db_epoch": db_epoch });
+        let name = name.to_owned();
+        self.off_thread(move |agent, base, token| {
+            answer(
+                agent
+                    .put(&format!("{base}/api/v1/scanners/{name}/state"))
+                    .header("Authorization", &format!("Bearer {token}"))
+                    .send_json(&body),
+            )
         })
     }
 }

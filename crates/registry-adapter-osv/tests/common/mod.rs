@@ -152,4 +152,25 @@ impl Harness for InProcess {
             }
         })
     }
+
+    fn slow_blob_reads(&mut self, delay: Option<std::time::Duration>) -> BoxFuture<'_, ()> {
+        let ms = delay.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if let Some(r) = &self.running {
+            r.state
+                .lease
+                .test_blob_delay_ms
+                .store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(async {})
+    }
+
+    fn expire_blob_urls(&mut self, n: u32) -> BoxFuture<'_, ()> {
+        if let Some(r) = &self.running {
+            r.state
+                .lease
+                .test_expired_urls
+                .store(u64::from(n), std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(async {})
+    }
 }

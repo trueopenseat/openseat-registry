@@ -291,6 +291,54 @@ impl Default for JobsCfg {
     }
 }
 
+/// `[rescan]` (config-schema.json E03, AD-62): the installation-wide
+/// rescan throttle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RescanCfg {
+    /// Rescan jobs started per minute.
+    pub max_rate: u32,
+    /// Digests per `rescan.fanout` page.
+    pub page_size: u32,
+}
+
+impl Default for RescanCfg {
+    fn default() -> Self {
+        Self {
+            max_rate: 600,
+            page_size: 1000,
+        }
+    }
+}
+
+/// `[gate_audit]` (config-schema.json E03; story 3.3 review F14): what
+/// one `GET /gate-audit` or evidence export may read. A request over a
+/// longer window is refused; one with more rows than `max_rows` stops
+/// there and says it is incomplete (streaming is E12 story 2's).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GateAuditCfg {
+    /// The longest `[from, to)` window, in days.
+    pub max_window_days: u32,
+    /// Download rows and aggregates one audit classifies at most.
+    pub max_rows: u32,
+    /// Unbacked and fail-open rows listed by `detail=true` at most.
+    pub max_detail: u32,
+    /// Download rows and aggregates one evidence export holds at most.
+    pub evidence_max_rows: u32,
+}
+
+impl Default for GateAuditCfg {
+    fn default() -> Self {
+        Self {
+            max_window_days: 92,
+            max_rows: 1_000_000,
+            max_detail: 1000,
+            evidence_max_rows: 100_000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SchedulerCfg {
@@ -528,8 +576,10 @@ pub struct Config {
     pub policy: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<toml::Table>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rescan: Option<toml::Table>,
+    /// `[rescan]` (E03 AD-62; story 3.3).
+    pub rescan: RescanCfg,
+    /// `[gate_audit]` (E03 AD-69; story 3.3 review F14).
+    pub gate_audit: GateAuditCfg,
     /// `[download_log]` (E02 AD-53).
     pub download_log: DownloadLogCfg,
     /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).
@@ -984,6 +1034,28 @@ impl Config {
         }
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
+        }
+        if self.rescan.max_rate == 0 {
+            return Err(invalid("rescan.max_rate", "at least 1"));
+        }
+        if self.rescan.page_size == 0 {
+            return Err(invalid("rescan.page_size", "at least 1"));
+        }
+        for (key, n) in [
+            (
+                "gate_audit.max_window_days",
+                self.gate_audit.max_window_days,
+            ),
+            ("gate_audit.max_rows", self.gate_audit.max_rows),
+            ("gate_audit.max_detail", self.gate_audit.max_detail),
+            (
+                "gate_audit.evidence_max_rows",
+                self.gate_audit.evidence_max_rows,
+            ),
+        ] {
+            if n == 0 {
+                return Err(invalid(key, "at least 1"));
+            }
         }
         if self
             .extensions

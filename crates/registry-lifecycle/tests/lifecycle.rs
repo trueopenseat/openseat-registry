@@ -1188,7 +1188,7 @@ async fn a_held_upload_under_review_is_approved_then_released() {
     assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
     let reviewer = Principal::user("u-reviewer", None);
     let reviewed = lc
-        .review(&reviewer, d.id, true, out[0].revision, None)
+        .review(&reviewer, d.id, true, out[0].revision, None, &[])
         .await
         .unwrap();
     assert_eq!(reviewed.state, DecisionState::AwaitingReview, "still held");
@@ -1212,4 +1212,564 @@ async fn a_held_upload_under_review_is_approved_then_released() {
     assert_eq!(done.state, DecisionState::Published);
     let hold = lc.store().publish_hold(d.id).await.unwrap().unwrap();
     assert!(hold.released_at.is_some());
+}
+
+// ---- Story 3.3 code review: announced epochs, rescans, exemptions ----
+
+/// A verdict of `adapter` at `epoch` with `findings`.
+fn at_epoch(
+    digest: registry_types::Digest,
+    adapter: &str,
+    epoch: &str,
+    word: &str,
+    findings: serde_json::Value,
+) -> NewVerdict {
+    NewVerdict {
+        adapter: adapter.into(),
+        db_epoch: epoch.into(),
+        verdict: word.into(),
+        envelope: serde_json::json!({ "findings": findings }),
+        ..clean(digest)
+    }
+}
+
+fn mal(ids: &[&str]) -> serde_json::Value {
+    serde_json::Value::Array(
+        ids.iter()
+            .map(|i| serde_json::json!({ "id": i, "kind": "malware", "severity": "critical" }))
+            .collect(),
+    )
+}
+
+/// Stages, validates and publishes `version` on a clean stub verdict.
+async fn published(
+    lc: &Lifecycle<SqlStore>,
+    blobs: &BlobStore,
+    repo: &Repository,
+    version: &str,
+    body: &'static [u8],
+) -> (registry_store::Decision, registry_store::Artifact) {
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(lc, blobs, repo, version, body).await;
+    lc.validated(&p, repo, &d, &a, 10).await.unwrap();
+    let out = lc.record_verdict(None, clean(a.digest)).await.unwrap();
+    assert_eq!(out[0].state, DecisionState::Published);
+    (out[0].clone(), a)
+}
+
+async fn state_of(
+    lc: &Lifecycle<SqlStore>,
+    d: &registry_store::Decision,
+) -> registry_store::Decision {
+    lc.store().decision(d.id).await.unwrap().unwrap()
+}
+
+fn exemption(a: &registry_store::Artifact, finding: &str) -> registry_lifecycle::NewExemption {
+    registry_lifecycle::NewExemption {
+        digest: a.digest,
+        finding: finding.into(),
+        adapter: None,
+        reason: "a false positive".into(),
+        expires_in: 86_400_000,
+    }
+}
+
+/// Review F1: once the adapter answered at its announced epoch, a late
+/// answer from older data (a slow scan, a lagging replica) never becomes
+/// its latest verdict: the feed hit stays quarantined.
+#[tokio::test]
+async fn a_late_verdict_from_older_data_never_outranks_the_announced_epoch() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = published(&lc, &blobs, &repo, "1.0", b"late").await;
+    lc.announce(&p, "stub", "1", "e2").await.unwrap();
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e2", "malicious", mal(&["MAL-1"])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state_of(&lc, &d).await.state, DecisionState::Quarantined);
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e1", "clean", serde_json::json!([])),
+    )
+    .await
+    .unwrap();
+    let now = state_of(&lc, &d).await;
+    assert_eq!(now.state, DecisionState::Quarantined, "{now:?}");
+    assert_eq!(now.reason.as_deref(), Some("policy.malicious"));
+}
+
+/// Review F3: a malicious quarantine is released clean only by a rescan
+/// of the adapter that found the malware; a verdict of another adapter
+/// after its requirement was dropped never releases it.
+#[tokio::test]
+async fn only_the_adapter_that_found_malware_withdraws_it() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let (d, a) = published(&lc, &blobs, &repo, "1.0", b"dropped").await;
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e2", "malicious", mal(&["MAL-1"])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state_of(&lc, &d).await.state, DecisionState::Quarantined);
+    let dropped = lifecycle_with(
+        &lc,
+        &blobs,
+        vec![
+            ScannerReg {
+                required: false,
+                ..reg("stub", Egress::Metadata)
+            },
+            ScannerReg {
+                required: false,
+                ..reg("adv", Egress::Metadata)
+            },
+        ],
+    );
+    dropped
+        .record_verdict(
+            None,
+            at_epoch(a.digest, "adv", "a1", "clean", serde_json::json!([])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&lc, &d).await.state,
+        DecisionState::Quarantined,
+        "another adapter's verdict is no rescan"
+    );
+    // The adapter itself withdrawing it releases it, counted clean.
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e3", "clean", serde_json::json!([])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state_of(&lc, &d).await.state, DecisionState::Published);
+    assert_eq!(
+        lc.quarantine_stats(86_400_000)
+            .await
+            .unwrap()
+            .released_clean,
+        1
+    );
+}
+
+/// Review F2 and F5: a decision still `scanning` is rescanned when the
+/// epoch changes (its waiting scan, keyed at the epoch announced before,
+/// may still be answered from that older data), and a run whose fan-out
+/// job went dead is re-armed.
+#[tokio::test]
+async fn rescans_cover_scanning_files_and_a_dead_fanout_is_rearmed() {
+    use registry_store::{LeaseQuery, TrustRepo};
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (_, first_run) = lc.announce(&p, "stub", "1", "e1").await.unwrap();
+    lc.fanout(first_run.unwrap()).await.unwrap();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"waiting").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    assert!(
+        lc.store()
+            .job_by_key("scan", &format!("scan:{}:stub:1:e1", a.digest))
+            .await
+            .unwrap()
+            .is_some(),
+        "the waiting scan is keyed at e1"
+    );
+    let (_, run) = lc.announce(&p, "stub", "1", "e2").await.unwrap();
+    let run = run.unwrap();
+    let fanout = registry_store::kinds::rescan_fanout_job("stub", "1", "e2", run);
+    // The fan-out job dies (five failures, or a crash loop).
+    let j = lc
+        .store()
+        .lease_jobs(
+            &LeaseQuery {
+                kinds: vec!["rescan.fanout".into()],
+                capabilities: vec![],
+                max: 10,
+                holder: "t".into(),
+                ttl: 60_000,
+                pools: None,
+            },
+            registry_types::time::now_ms(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.idempotency_key == fanout.idempotency_key)
+        .expect("e2's fan-out job");
+    lc.store()
+        .kill_job(j.id, j.fencing, "boom", registry_types::time::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(lc.rearm_rescan_runs().await.unwrap(), 1);
+    let again = lc
+        .store()
+        .job_by_key(&fanout.kind, &fanout.idempotency_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.state, registry_types::JobState::Queued, "re-armed");
+    assert_eq!(lc.rearm_rescan_runs().await.unwrap(), 0, "once");
+    lc.fanout(run).await.unwrap();
+    let rescan = lc
+        .store()
+        .job_by_key("scan", &format!("scan:{}:stub:1:e2", a.digest))
+        .await
+        .unwrap()
+        .expect("the scanning file is rescanned");
+    assert_eq!(rescan.payload["cause"], "rescan");
+    assert_eq!(
+        lc.store().rescan_run(run).await.unwrap().unwrap().state,
+        "done"
+    );
+}
+
+/// Review F13: `rescan.max_rate` is installation-wide: two adapters'
+/// runs share one schedule, each rescan at least 1/rate after the one
+/// before.
+#[tokio::test]
+async fn rescans_of_two_adapters_share_the_rate() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let two = lifecycle_with(
+        &lc,
+        &blobs,
+        vec![
+            reg("stub", Egress::Metadata),
+            reg("other", Egress::Metadata),
+        ],
+    )
+    .rescan_cfg(registry_lifecycle::RescanCfg {
+        max_rate: 60,
+        page_size: 100,
+    });
+    for (v, body) in [
+        ("1.0", b"r1" as &'static [u8]),
+        ("2.0", b"r2"),
+        ("3.0", b"r3"),
+    ] {
+        let (d, a) = staged(&two, &blobs, &repo, v, body).await;
+        two.validated(&p, &repo, &d, &a, 10).await.unwrap();
+        for s in ["stub", "other"] {
+            two.record_verdict(
+                None,
+                at_epoch(a.digest, s, "0", "clean", serde_json::json!([])),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let (_, r1) = two.announce(&p, "stub", "1", "e2").await.unwrap();
+    let (_, r2) = two.announce(&p, "other", "1", "e2").await.unwrap();
+    two.fanout(r1.unwrap()).await.unwrap();
+    two.fanout(r2.unwrap()).await.unwrap();
+    let mut at: Vec<i64> = two
+        .store()
+        .list_jobs(None, Some("scan"), None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|j| j.kind == "scan" && j.payload["cause"] == "rescan")
+        .map(|j| j.not_before)
+        .collect();
+    assert_eq!(at.len(), 6);
+    at.sort_unstable();
+    assert!(
+        at.windows(2).all(|w| w[1] - w[0] >= 1000),
+        "one schedule at 60/min: {at:?}"
+    );
+}
+
+/// Review F6: ending an exemption bumps the decision's revision even
+/// when it stays quarantined, so an evaluation that read the exemption
+/// as active loses its compare-and-set.
+#[tokio::test]
+async fn ending_an_exemption_bumps_the_decision_it_covered() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = published(&lc, &blobs, &repo, "1.0", b"two-mal").await;
+    lc.record_verdict(
+        None,
+        at_epoch(
+            a.digest,
+            "stub",
+            "e2",
+            "malicious",
+            mal(&["MAL-1", "MAL-2"]),
+        ),
+    )
+    .await
+    .unwrap();
+    let e = lc
+        .grant_exemption(&p, &repo, exemption(&a, "MAL-1"))
+        .await
+        .unwrap();
+    let before = state_of(&lc, &d).await;
+    assert_eq!(
+        before.state,
+        DecisionState::Quarantined,
+        "MAL-2 still holds it"
+    );
+    lc.revoke_exemption(&p, &repo, e.id).await.unwrap();
+    let after = state_of(&lc, &d).await;
+    assert_eq!(after.state, DecisionState::Quarantined);
+    assert!(
+        after.revision > before.revision,
+        "{} -> {}",
+        before.revision,
+        after.revision
+    );
+}
+
+/// Review F17: the basis is `exemption` only when an exemption removed a
+/// finding the policy acts on; a clean rescan moves a published decision
+/// back to `verdicts`.
+#[tokio::test]
+async fn the_publish_basis_follows_what_the_decision_rests_on() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let low = serde_json::json!({ "id": "CVE-1", "kind": "vuln", "severity": "low" });
+    // Exempting a flag-only finding leaves the basis on the verdicts.
+    let (d, a) = published(&lc, &blobs, &repo, "1.0", b"flag").await;
+    lc.record_verdict(
+        None,
+        at_epoch(
+            a.digest,
+            "stub",
+            "e2",
+            "malicious",
+            serde_json::json!([mal(&["MAL-1"])[0], low]),
+        ),
+    )
+    .await
+    .unwrap();
+    lc.grant_exemption(&p, &repo, exemption(&a, "CVE-1"))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&lc, &d).await.state, DecisionState::Quarantined);
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e3", "findings", serde_json::json!([low])),
+    )
+    .await
+    .unwrap();
+    let now = state_of(&lc, &d).await;
+    assert_eq!(now.state, DecisionState::Published);
+    assert_eq!(
+        now.publish_basis.as_deref(),
+        Some("verdicts"),
+        "released clean, not by the exemption"
+    );
+    // Published on an exemption, then a clean rescan: back to verdicts.
+    let (d, a) = published(&lc, &blobs, &repo, "2.0", b"exempt").await;
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e2", "malicious", mal(&["MAL-7"])),
+    )
+    .await
+    .unwrap();
+    lc.grant_exemption(&p, &repo, exemption(&a, "MAL-7"))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&lc, &d).await.publish_basis.as_deref(),
+        Some("exemption")
+    );
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e3", "clean", serde_json::json!([])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state_of(&lc, &d).await.publish_basis.as_deref(),
+        Some("verdicts")
+    );
+}
+
+/// Review F19: a release counts only against a policy quarantine of the
+/// same decision in the window (the rate never exceeds 1).
+#[tokio::test]
+async fn a_release_counts_only_against_a_quarantine_in_the_window() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let (_, a) = published(&lc, &blobs, &repo, "1.0", b"window").await;
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e2", "malicious", mal(&["MAL-1"])),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e3", "clean", serde_json::json!([])),
+    )
+    .await
+    .unwrap();
+    let all = lc.quarantine_stats(86_400_000).await.unwrap();
+    assert_eq!((all.quarantined, all.released_clean), (1, 1));
+    let recent = lc.quarantine_stats(150).await.unwrap();
+    assert_eq!(
+        (recent.quarantined, recent.released_clean),
+        (0, 0),
+        "the quarantine is before the window: {recent:?}"
+    );
+    assert!(recent.rate() <= 1.0);
+}
+
+/// Review F20: an exemption may name only a finding policy can drop: a
+/// listed id or alias, or the id policy gives a verdict that lists none.
+#[tokio::test]
+async fn an_exemption_names_a_finding_policy_can_drop() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (_, a) = published(&lc, &blobs, &repo, "1.0", b"names").await;
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e2", "malicious", mal(&["MAL-1"])),
+    )
+    .await
+    .unwrap();
+    for bad in ["stub:clean", "stub:malicious", "stub:findings"] {
+        let e = lc
+            .grant_exemption(&p, &repo, exemption(&a, bad))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::PolicyFindingUnknown, "{bad}");
+    }
+    let (_, b) = published(&lc, &blobs, &repo, "2.0", b"bare").await;
+    lc.record_verdict(
+        None,
+        at_epoch(b.digest, "stub", "e2", "malicious", serde_json::json!([])),
+    )
+    .await
+    .unwrap();
+    lc.grant_exemption(&p, &repo, exemption(&b, "stub:malicious"))
+        .await
+        .unwrap();
+}
+
+/// Review F1 (the other side): a verdict an adapter gave at an epoch it
+/// had not yet announced does not count over the announced one; once that
+/// epoch is announced, its run rescans the digest, and the evaluation the
+/// rescan causes counts it.
+#[tokio::test]
+async fn a_verdict_ahead_of_the_announcement_counts_once_announced() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = published(&lc, &blobs, &repo, "1.0", b"ahead").await;
+    lc.announce(&p, "stub", "1", "e2").await.unwrap();
+    lc.record_verdict(
+        None,
+        at_epoch(a.digest, "stub", "e2", "clean", serde_json::json!([])),
+    )
+    .await
+    .unwrap();
+    let hit = at_epoch(a.digest, "stub", "e3", "malicious", mal(&["MAL-3"]));
+    lc.record_verdict(None, hit.clone()).await.unwrap();
+    assert_eq!(state_of(&lc, &d).await.state, DecisionState::Published);
+    let (_, run) = lc.announce(&p, "stub", "1", "e3").await.unwrap();
+    lc.fanout(run.unwrap()).await.unwrap();
+    assert!(
+        lc.store()
+            .job_by_key("scan", &format!("scan:{}:stub:1:e3", a.digest))
+            .await
+            .unwrap()
+            .is_some(),
+        "the digest with an e3 verdict from before the announcement is rescanned"
+    );
+    // The rescan answers the same: the evaluation now counts it.
+    lc.record_verdict(None, hit).await.unwrap();
+    assert_eq!(state_of(&lc, &d).await.state, DecisionState::Quarantined);
+}
+
+/// A file uploaded before its adapter ever announced (it was still
+/// loading its data) has its scan keyed at epoch "0". When the adapter
+/// then announces, that scan, still to run, is answered only at the
+/// announced epoch: neither the announcement's rescan run nor another
+/// evaluation of the waiting decision enqueues a second scan of it (the
+/// race the adapter kit and trust crit 4 met on a slow CI runner). Once
+/// that scan answered, the next epoch's run rescans as before.
+#[tokio::test]
+async fn a_scan_enqueued_before_the_first_announcement_is_not_doubled() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"early").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    let scans = || async {
+        lc.store()
+            .list_jobs(None, Some("scan"), None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.subject_digest == Some(a.digest))
+            .map(|j| j.idempotency_key)
+            .collect::<Vec<_>>()
+    };
+    let first = scans().await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(
+        first[0].ends_with(":0"),
+        "keyed before any epoch: {first:?}"
+    );
+
+    let (_, run) = lc.announce(&p, "stub", "1", "e1").await.unwrap();
+    lc.fanout(run.unwrap()).await.unwrap();
+    lc.reevaluate_artifact(a.id).await.unwrap();
+    assert_eq!(scans().await, first, "one scan, not a rescan as well");
+
+    // Answered at the announced epoch: it publishes, and the run is covered.
+    let now = registry_types::time::now_ms();
+    let j = lc
+        .store()
+        .lease_jobs(
+            &registry_store::LeaseQuery {
+                kinds: vec!["scan".into()],
+                capabilities: vec!["adapter:stub".into()],
+                max: 1,
+                holder: "t".into(),
+                ttl: 60_000,
+                pools: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(j.idempotency_key, first[0]);
+    let out = lc
+        .record_verdict(
+            Some(j.id),
+            at_epoch(a.digest, "stub", "e1", "clean", serde_json::json!([])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out[0].state, DecisionState::Published);
+    lc.store()
+        .complete_job(
+            j.id,
+            j.fencing,
+            &j.idempotency_key,
+            None,
+            Outbox::new(),
+            now,
+        )
+        .await
+        .unwrap();
+
+    // The next epoch rescans it.
+    let (_, run) = lc.announce(&p, "stub", "1", "e2").await.unwrap();
+    lc.fanout(run.unwrap()).await.unwrap();
+    assert!(
+        lc.store()
+            .job_by_key("scan", &format!("scan:{}:stub:1:e2", a.digest))
+            .await
+            .unwrap()
+            .is_some(),
+        "a later epoch rescans as before"
+    );
 }

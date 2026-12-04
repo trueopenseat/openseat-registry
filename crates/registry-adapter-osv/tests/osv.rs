@@ -149,7 +149,7 @@ async fn the_osv_adapter_gates_uploads_as_a_process_and_embedded() {
     let data = root.path().join("binary");
     let (running, ep) = start_registry(&data, OSV).await;
     let c = Client::new(&ep.base, &ep.admin_token);
-    let token = c.worker_token("scanners").await;
+    let token = c.worker_token("scanners", "osv").await;
     let mut child = spawn_osv(&ep.base, &token, &db, root.path());
     let (clean_b, bad_b) = two_uploads(&c, &data, &running.state.store).await;
     // The verdict was posted by the worker token, over HTTP.

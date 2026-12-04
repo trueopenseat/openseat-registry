@@ -33,6 +33,10 @@ pub fn router() -> Router<State> {
         .route("/audit", get(search_audit))
         .route("/downloads", get(search_downloads))
         .route("/notifications", get(notifications))
+        .route("/digests/{digest}", get(super::gate::digest_view))
+        .route("/digests/{digest}/evidence", get(super::gate::evidence))
+        .route("/gate-audit", get(super::gate::gate_audit))
+        .route("/stats/quarantine", get(super::gate::quarantine_stats))
 }
 
 /// The event types of the admin notification feed (api-v1 E03
@@ -163,13 +167,13 @@ pub fn parse_rfc3339(text: &str) -> Option<Millis> {
     Some(day + ((h * 60 + m) * 60 + s) * 1000 + ms - offset)
 }
 
-fn time_param(q: &HashMap<String, String>, name: &str) -> Result<Option<Millis>, Error> {
+pub(super) fn time_param(q: &HashMap<String, String>, name: &str) -> Result<Option<Millis>, Error> {
     q.get(name)
         .map(|t| parse_rfc3339(t).ok_or_else(|| invalid(name, "an RFC 3339 date-time")))
         .transpose()
 }
 
-fn digest_param(q: &HashMap<String, String>) -> Result<Option<Digest>, Error> {
+pub(super) fn digest_param(q: &HashMap<String, String>) -> Result<Option<Digest>, Error> {
     q.get("digest")
         .map(|d| {
             d.parse::<Digest>()
@@ -190,7 +194,7 @@ fn jsonl(format: Option<&String>) -> Result<bool, Error> {
     }
 }
 
-fn ndjson(body: Body) -> Response {
+pub(super) fn ndjson(body: Body) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -199,13 +203,13 @@ fn ndjson(body: Body) -> Response {
     resp
 }
 
-fn line(v: &Value) -> Vec<u8> {
+pub(super) fn line(v: &Value) -> Vec<u8> {
     let mut b = serde_json::to_vec(v).unwrap_or_default();
     b.push(b'\n');
     b
 }
 
-fn is_installation_admin(c: &Caller) -> bool {
+pub(super) fn is_installation_admin(c: &Caller) -> bool {
     c.kind != CallerKind::Worker && c.can(Action::Admin, &Target::Installation)
 }
 
@@ -322,13 +326,17 @@ async fn search_audit(
 
 /// Names of organisations and repositories, read once per request.
 #[derive(Default)]
-struct Names {
+pub(super) struct Names {
     orgs: HashMap<OrgId, Option<Organisation>>,
     repos: HashMap<RepoId, Option<Repository>>,
 }
 
 impl Names {
-    async fn repo(&mut self, state: &State, id: RepoId) -> Result<Option<Repository>, Error> {
+    pub(super) async fn repo(
+        &mut self,
+        state: &State,
+        id: RepoId,
+    ) -> Result<Option<Repository>, Error> {
         if let Some(r) = self.repos.get(&id) {
             return Ok(r.clone());
         }
@@ -337,7 +345,11 @@ impl Names {
         Ok(r)
     }
 
-    async fn org(&mut self, state: &State, id: OrgId) -> Result<Option<Organisation>, Error> {
+    pub(super) async fn org(
+        &mut self,
+        state: &State,
+        id: OrgId,
+    ) -> Result<Option<Organisation>, Error> {
         if let Some(o) = self.orgs.get(&id) {
             return Ok(o.clone());
         }
@@ -348,7 +360,7 @@ impl Names {
 
     /// The (org, repo) names of a repository when the caller administers
     /// it (or the installation); `None` hides the row.
-    async fn visible(
+    pub(super) async fn visible(
         &mut self,
         state: &State,
         c: &Caller,
@@ -370,7 +382,7 @@ impl Names {
         Ok(ok.then(|| (o.name.clone(), r.name.clone())))
     }
 
-    async fn row_json(
+    pub(super) async fn row_json(
         &mut self,
         state: &State,
         c: &Caller,
@@ -404,7 +416,7 @@ impl Names {
         })))
     }
 
-    async fn agg_json(
+    pub(super) async fn agg_json(
         &mut self,
         state: &State,
         c: &Caller,

@@ -478,6 +478,20 @@ async fn download(
             } => (*repo_id, *digest, None),
         };
         log_download(state, r, who, headers, key).await?;
+        // OKR-4 at serve time (AD-69): bytes no backing decision covers.
+        match &served {
+            Served::Upstream { .. } => state.lease.metrics.unbacked_download("fail_open"),
+            Served::Blob(dl) => match dl.basis.as_deref() {
+                Some(registry_lifecycle::BASIS_UNSCANNED) => {
+                    state.lease.metrics.unbacked_download("fail_open");
+                }
+                // Verdicts, an exemption, a derived source, or a decision
+                // published before E03 recorded a basis (its verdicts are
+                // checked by the gate audit).
+                None | Some("verdicts" | registry_lifecycle::BASIS_EXEMPTION | "derived") => {}
+                Some(_) => state.lease.metrics.unbacked_download("unbacked"),
+            },
+        }
     }
     let dl = match served {
         Served::Blob(dl) => *dl,

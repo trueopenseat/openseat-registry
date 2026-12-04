@@ -6,7 +6,7 @@
 -- package's parts of the aggregate root docs (variant `part:<package>`)
 -- without reading the repository's other docs. NULL for types that keep nothing,
 -- and for rows observed before this migration. Additive: a binary of
--- schema 1 to 11 ignores the column. 0012 is story 3.3's, 0013 was left
+-- schema 1 to 12 ignores the column. 0012 is story 3.3's, 0013 was left
 -- to story 4.3 and 0015 is story 7.1's. Forward-only: never edit after a
 -- release contains it. The other backend's file of the same number holds
 -- the same logical schema (AD-27).
