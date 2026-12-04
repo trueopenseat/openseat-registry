@@ -276,6 +276,32 @@ async fn crit6_leases_are_fenced_and_results_at_least_once() {
     }
 }
 
+/// Story 3.4 review F15 (decided 2026-12-04): a leased scan job names its
+/// registration's egress and the hosts it may send content to, as the
+/// registration is at lease time.
+#[tokio::test(flavor = "multi_thread")]
+async fn leased_scans_name_their_egress_hosts() {
+    for b in backends() {
+        let extra = format!(
+            "{TIMINGS}\n[scanners.stub]\nrequired = true\nmedia_types = [\"application/vnd.openseat.stub.archive\"]\negress = \"content\"\negress_hosts = [\"scanner.example\"]\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_timed(b, dir.path(), "", &extra).await;
+        let reg = common::start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let bytes = registry_testkit::stub_archive("demo", "1.0", None, None);
+        reg.upload("stubs", "demo", "1.0", bytes).await;
+        let job = lease(&reg, "reader", "5s").await.remove(0);
+        assert_eq!(job["payload"]["egress"], "content", "{job}");
+        assert_eq!(
+            job["payload"]["egress_hosts"],
+            json!(["scanner.example"]),
+            "{job}"
+        );
+        reg.stop().await;
+    }
+}
+
 /// Crit 7: the URL in a leased scan job reads the exact bytes; after its
 /// TTL, or with the digest changed, it is refused; the payload carries no
 /// bytes; without its query the path is like any unknown path.
@@ -304,6 +330,7 @@ async fn crit7_workers_read_through_signed_expiring_urls() {
                     "facts",
                     "adapter",
                     "egress",
+                    "egress_hosts",
                     "db_epoch",
                     "cause",
                     "blob_url"
@@ -313,6 +340,10 @@ async fn crit7_workers_read_through_signed_expiring_urls() {
             );
         }
         assert_eq!(job["timeout_ms"], 1500);
+        // Story 3.4 review F15: the registration's egress and the hosts it
+        // may send content to (none for egress `none`).
+        assert_eq!(payload["egress"], "none");
+        assert_eq!(payload["egress_hosts"], json!([]));
         let url = payload["blob_url"].as_str().unwrap().to_owned();
         assert!(
             url.starts_with(&format!("{}/-/blobs/sha256/", reg.base)),

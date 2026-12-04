@@ -2680,6 +2680,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "registry-adapter-guarddog"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "registry-adapter-kit",
+ "registry-server",
+ "registry-worker-kit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "registry-adapter-kit"
 version = "0.1.0"
 dependencies = [
@@ -2725,6 +2738,42 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+]
+
+[[package]]
+name = "registry-adapter-push-bridge"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "flate2",
+ "registry-adapter-kit",
+ "registry-server",
+ "registry-worker-kit",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "registry-adapter-skillspector"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "registry-adapter-kit",
+ "registry-server",
+ "registry-worker-kit",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2983,12 +3032,15 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-channel",
+ "hex",
+ "nix 0.31.4",
  "openseat-error",
  "registry-types",
  "rustls",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "tempfile",
  "tokio",
  "ureq",

@@ -1,0 +1,35 @@
+[package]
+name = "registry-adapter-push-bridge"
+description = "The push bridge: a lease worker that lets an HTTP-only scanner (Harbor-style POST /scan + report poll) take part with the one result envelope, authenticated per bridged adapter (spine AD-9; arch-epic E03 AD-70; push-bridge.yaml)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openseat-registry-adapter-push-bridge"
+path = "src/bin/main.rs"
+
+[dependencies]
+registry-worker-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ureq = { workspace = true, features = ["json"] }
+rustls.workspace = true
+tokio.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+registry-server = { workspace = true, features = ["test-fixtures"] }
+registry-adapter-kit.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+flate2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

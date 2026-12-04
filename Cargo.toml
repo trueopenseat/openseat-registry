@@ -34,6 +34,9 @@ registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-eco-r = { path = "crates/registry-eco-r" }
 registry-adapter-kit = { path = "conformance/adapter" }
+registry-adapter-guarddog = { path = "crates/registry-adapter-guarddog" }
+registry-adapter-skillspector = { path = "crates/registry-adapter-skillspector" }
+registry-adapter-push-bridge = { path = "crates/registry-adapter-push-bridge" }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
@@ -69,6 +72,9 @@ futures-channel = "0.3"
 hex = "0.4"
 ring = "0.17"
 tempfile = "3"
+# Process groups of the tools scanner adapters run (registry-worker-kit
+# scan_worker; story 3.4 review): killpg without unsafe code.
+nix = { version = "=0.31.4", default-features = false, features = ["signal", "process"] }
 serde_path_to_error = "=0.1.20"
 # Exact: no stability promise across 0.x; imported only by
 # openseat-starlark-host (AD-11, AD-24; `xtask check-deps`).
