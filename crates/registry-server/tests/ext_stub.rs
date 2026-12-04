@@ -883,18 +883,25 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
+        // The publish queued render jobs (in its own commit) that take the
+        // pool's one place when they run; an upload meanwhile is refused
+        // `request.busy` at once, so the next one waits for them to end.
+        settled(&reg).await;
 
         // A render breach: the job fails, retries, ends dead; the docs of
         // the first file stay live.
         let r = reg
             .upload("renderbomb", "demo", "1.0", archive.clone())
             .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
         reg.wait_json("/default/renderbomb/simple/demo/", |v| {
             v["files"] == json!(["1.0"])
         })
         .await;
+        // Its root render may still hold the pool's place.
+        settled(&reg).await;
         let r = reg
             .upload(
                 "renderbomb",
@@ -903,6 +910,7 @@ async fn faults_never_leave_a_rejection_and_render_breaches_keep_docs_live() {
                 stub_archive("demo", "2.0", None, None),
             )
             .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
         let mut dead = None;
