@@ -49,25 +49,28 @@ embedded = true
 egress = "none"
 "#;
 
-pub async fn fresh_schema(base: &str) -> String {
-    use sqlx::Connection;
-    sqlx::any::install_default_drivers();
-    let schema = format!(
-        "e{}{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        std::process::id()
-    );
-    let mut conn = sqlx::AnyConnection::connect(base).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
-    let sep = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{sep}options=-c%20search_path%3D{schema}")
+#[path = "../../../registry-store/tests/support/pg_schema.rs"]
+pub mod pg_schema;
+
+/// A new schema in the test database (`e<epoch-ns><pid>`), dropped with
+/// the last clone of the handle; its URL is [`pg_schema::Schema::url`].
+pub async fn fresh_schema(base: &str) -> std::sync::Arc<pg_schema::Schema> {
+    pg_schema::fresh(base).await
+}
+
+/// The schemas that [`config_text_timed`] made, by the `db-url` file that
+/// names each. The schema belongs to that file's directory: it is dropped
+/// once a [`Reg`] holding that directory has been dropped (the directory
+/// with it) and no other `Reg` started on it is still alive.
+static OWNED: std::sync::Mutex<
+    std::collections::BTreeMap<PathBuf, std::sync::Arc<pg_schema::Schema>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn owned() -> std::sync::MutexGuard<
+    'static,
+    std::collections::BTreeMap<PathBuf, std::sync::Arc<pg_schema::Schema>>,
+> {
+    OWNED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Reg {
@@ -77,6 +80,30 @@ pub struct Reg {
     pub http: reqwest::Client,
     pub dir: tempfile::TempDir,
     pub backend: Backend,
+    /// The Postgres schema this registry runs on, kept until it is dropped.
+    pub schema: Option<std::sync::Arc<pg_schema::Schema>>,
+}
+
+impl Drop for Reg {
+    /// Stops the registry; when `dir` is the directory whose `db-url` made
+    /// the schema, removes the directory and lets the schema go. The
+    /// schema is dropped once no other `Reg` on it is alive.
+    fn drop(&mut self) {
+        drop(self.running.take());
+        let db_url = self.dir.path().join("db-url");
+        let owner = owned().remove(&db_url);
+        if owner.is_some() {
+            let dir = std::mem::replace(&mut self.dir, empty_dir());
+            drop(dir);
+        }
+        drop(self.schema.take());
+        drop(owner);
+    }
+}
+
+/// A placeholder for a moved-out directory (never holds a `db-url`).
+fn empty_dir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
 }
 
 /// A required stub scanner served by an external worker over
@@ -129,8 +156,9 @@ log_format = "text"
         data = dir.join("data").display()
     );
     if backend == Backend::Postgres {
-        let url = fresh_schema(&postgres_url().unwrap()).await;
-        std::fs::write(dir.join("db-url"), url).unwrap();
+        let schema = fresh_schema(&postgres_url().unwrap()).await;
+        std::fs::write(dir.join("db-url"), schema.url()).unwrap();
+        owned().insert(dir.join("db-url"), schema);
         std::fs::write(
             dir.join("admin.token"),
             "osr_testtesttesttesttesttesttesttesttesttest",
@@ -225,6 +253,11 @@ pub async fn start_text_apis(
     apis: registry_ext::Apis,
 ) -> Reg {
     let c: Config = config::parse(text).unwrap();
+    let schema = c
+        .store
+        .url_file
+        .as_ref()
+        .and_then(|f| owned().get(f).cloned());
     let running = registry_server::start_with_apis(c, types, clock, apis)
         .await
         .expect("the registry starts");
@@ -239,6 +272,7 @@ pub async fn start_text_apis(
         http: reqwest::Client::new(),
         dir,
         backend,
+        schema,
     }
 }
 
@@ -269,6 +303,7 @@ impl Reg {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             dir: tempfile::tempdir().unwrap(),
             backend,
+            schema: None,
         }
     }
 
