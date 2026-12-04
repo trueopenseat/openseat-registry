@@ -22,15 +22,7 @@ fn out_dir() -> PathBuf {
 }
 
 fn subject(label: &str, name: &str, egress: &str, embedded: bool) -> Subject {
-    Subject {
-        label: label.to_owned(),
-        name: name.to_owned(),
-        egress: egress.to_owned(),
-        embedded,
-        registration: String::new(),
-        embedded_tables: String::new(),
-        pool: "scanners".to_owned(),
-    }
+    Subject::new(label, name, egress, embedded)
 }
 
 fn show(r: &Report) -> String {

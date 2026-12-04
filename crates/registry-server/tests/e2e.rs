@@ -987,21 +987,23 @@ async fn declared_digests_and_the_upload_limit_are_enforced() {
 async fn a_bad_verdict_is_never_served() {
     let reg: Reg = start(Backend::Sqlite).await;
     reg.repo("stubs").await;
-    // A finding rejects; a malicious verdict quarantines (owner ruling
-    // OQ-31, story 3.1). Neither is ever served or listed.
+    // A (policy) finding is held for review (story 3.4 review F33, owner
+    // decision: the default no longer rejects); a malicious verdict
+    // quarantines (owner ruling OQ-31, story 3.1). Neither is ever served
+    // or listed.
     for (name, verdict, state, reason, status) in [
         (
             "found",
             "findings",
-            "rejected",
-            "lifecycle.policy_denied",
-            StatusCode::NOT_FOUND,
+            "awaiting_review",
+            Value::Null,
+            StatusCode::FORBIDDEN,
         ),
         (
             "evil",
             "malicious",
             "quarantined",
-            "policy.malicious",
+            json!("policy.malicious"),
             StatusCode::FORBIDDEN,
         ),
     ] {

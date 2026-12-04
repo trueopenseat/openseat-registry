@@ -956,20 +956,26 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             )
             .digest(artifact.digest),
         );
-        if blocked.is_none() {
-            let at = self.epochs().await?;
-            // Required and advisory adapters alike, when the repository may
-            // send them the file; an advisory one never gates (R1).
-            // A verdict on these bytes at the adapter's epoch is shared:
-            // no second scan of them (E03 R2).
-            for s in self.covering(&artifact.media_type) {
-                if eligible(s, repo)
-                    && let Some(job) = self
-                        .scan_needed(artifact, s, scan_priority, &at, &verdicts)
-                        .await?
-                {
-                    ob.job(job);
-                }
+        // Required and advisory adapters alike, when the repository may
+        // send them the file; an advisory one never gates (R1). A file
+        // that fails closed below for a required content adapter it may
+        // not reach is still scanned by the others (story 3.4 crit 3: the
+        // static SkillSpector stage scans a private skill whose semantic
+        // stage never sees it). That decision is quarantined below
+        // (`scan_unavailable`, cause `egress_not_permitted`) in this same
+        // call, and their verdicts never release it: only the jobs run.
+        // A content adapter still gets nothing it may not (`eligible`), a
+        // metadata one what AD-60 allows it ("they receive private jobs").
+        // A verdict on these bytes at the adapter's epoch is shared: no
+        // second scan of them (E03 R2).
+        let at = self.epochs().await?;
+        for s in self.covering(&artifact.media_type) {
+            if eligible(s, repo)
+                && let Some(job) = self
+                    .scan_needed(artifact, s, scan_priority, &at, &verdicts)
+                    .await?
+            {
+                ob.job(job);
             }
         }
         let enqueued = !ob.jobs.is_empty();
@@ -3818,7 +3824,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     &r.db_epoch,
                     "rescan",
                 );
-                job.not_before = Some(start.saturating_add(n.saturating_mul(60_000) / rate));
+                let slot = start.saturating_add(n.saturating_mul(60_000) / rate);
+                job.not_before = Some(slot);
+                // The slot, kept: a job's `not_before` is rewritten when it
+                // ends, so the kit's epoch scenario reads the spacing here
+                // (story 3.4: concurrent answers end in the same ms).
+                job.payload["rescan_slot"] = json!(registry_types::time::rfc3339(slot));
                 ob.job(job);
                 n += 1;
             }

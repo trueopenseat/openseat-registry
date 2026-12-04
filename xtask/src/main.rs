@@ -113,6 +113,20 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "registry-adapter-kit",
         &["registry-worker-kit", "registry-types", "openseat-error"],
     ),
+    // Story 3.4 (AD-70, AD-71): GuardDog, SkillSpector and the push bridge
+    // are separate binaries on the worker kit, never linked by the server.
+    (
+        "registry-adapter-guarddog",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    (
+        "registry-adapter-skillspector",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
+    (
+        "registry-adapter-push-bridge",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
     // E05 story 5.1: native ecosystem types sit on the RepoType contract
     // alone (ADR-003), as the stub does.
     ("registry-eco-r", &["registry-repo", "registry-types"]),
@@ -139,16 +153,30 @@ const EXTERNAL_ONLY: &[(&str, &[&str])] = &[("starlark", &["openseat-starlark-ho
 /// Workspace crates a crate's tests may use beyond [`ALLOWED`]: an
 /// adapter's tests start a registry in process to drive it, and run the
 /// conformance kit over it (E03 AD-72). Never a normal dependency.
-const DEV_ALLOWED: &[(&str, &[&str])] = &[(
-    "registry-adapter-osv",
-    &[
-        "registry-server",
-        "registry-testkit",
-        "registry-adapter-kit",
-        "registry-store",
-        "registry-blob",
-    ],
-)];
+const DEV_ALLOWED: &[(&str, &[&str])] = &[
+    (
+        "registry-adapter-osv",
+        &[
+            "registry-server",
+            "registry-testkit",
+            "registry-adapter-kit",
+            "registry-store",
+            "registry-blob",
+        ],
+    ),
+    (
+        "registry-adapter-guarddog",
+        &["registry-server", "registry-adapter-kit"],
+    ),
+    (
+        "registry-adapter-skillspector",
+        &["registry-server", "registry-adapter-kit"],
+    ),
+    (
+        "registry-adapter-push-bridge",
+        &["registry-server", "registry-adapter-kit"],
+    ),
+];
 
 /// Crates that may depend on a workspace crate only optionally (behind a
 /// feature). Whether that feature may be a default one is
@@ -218,10 +246,204 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("adapter-matrix") => {
+            let dir = target_dir().join("conformance/adapter");
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let passable = match args.as_slice() {
+                [] => false,
+                [flag] if flag == "--require-passable" => true,
+                _ => {
+                    eprintln!("usage: cargo xtask adapter-matrix [--require-passable]");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match adapter_matrix(&dir, passable) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(problems) => {
+                    for p in problems {
+                        eprintln!("adapter-matrix: {p}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-deps");
+            eprintln!("usage: cargo xtask check-deps | adapter-matrix [--require-passable]");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `CARGO_TARGET_DIR` (relative to the workspace root) or `target/`.
+fn target_dir() -> PathBuf {
+    let root = workspace_root();
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map_or_else(|| root.join("target"), |t| root.join(t))
+}
+
+/// The kit reports every reference adapter must have (story 3.4 crit 5;
+/// E03 R11, OKR-5): `(report label, counts toward OKR-5 as)`. The
+/// push-bridged fixture proves the bridge; it is no adapter of its own.
+const MATRIX: &[(&str, Option<&str>)] = &[
+    ("osv-binary", Some("osv")),
+    ("osv-embedded", Some("osv")),
+    ("guarddog", Some("guarddog")),
+    ("skillspector-static", Some("skillspector")),
+    ("skillspector-semantic", Some("skillspector")),
+    ("push-bridge-harbor-fixture", None),
+];
+
+/// OKR-5 Passable: these adapters pass the kit.
+const PASSABLE: &[&str] = &["osv", "guarddog"];
+
+/// How a run counts toward OKR-5 (story 3.4 review F38, decided
+/// 2026-12-04): only on the adapter's own scanner (`native`) or the real
+/// tool (`real`); a `replay` or `synthesised` run is labelled and never
+/// counts. An adapter counts when every report of it passed so.
+fn counts(r: &serde_json::Value) -> bool {
+    report_passed(r) && (r["tool"] == "native" || r["tool"] == "real")
+}
+
+/// Whether a kit report passed: every scenario `pass`.
+fn report_passed(r: &serde_json::Value) -> bool {
+    r["scenarios"]
+        .as_object()
+        .is_some_and(|s| !s.is_empty() && s.values().all(|o| o["result"] == "pass"))
+}
+
+/// The breadth matrix of the kit reports (crit 5): every reference
+/// adapter's label with pass or fail per scenario and how its tool ran,
+/// and which OKR-5 adapters pass on real runs. The problems are missing
+/// or failing reports (OKR-5 Passable is enforced by
+/// [`require_passable`], where the real tools run).
+fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
+    use serde_json::json;
+    let mut rows = Vec::new();
+    let mut problems = Vec::new();
+    let mut okr: BTreeMap<&str, bool> = BTreeMap::new();
+    for (label, counts) in MATRIX {
+        let Some(r) = reports.iter().find(|r| r["label"] == *label) else {
+            problems.push(format!("no kit report for `{label}`"));
+            if let Some(a) = counts {
+                okr.insert(a, false);
+            }
+            continue;
+        };
+        let passed = report_passed(r);
+        if !passed {
+            problems.push(format!("`{label}` did not pass the kit"));
+        }
+        if let Some(a) = counts {
+            let e = okr.entry(a).or_insert(true);
+            *e = *e && self::counts(r);
+        }
+        let scenarios: BTreeMap<String, serde_json::Value> = r["scenarios"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(n, o)| (n.clone(), o["result"].clone()))
+            .collect();
+        rows.push(json!({
+            "label": label, "adapter": r["adapter"], "egress": r["egress"],
+            "embedded": r["embedded"], "version": r["version"], "passed": passed,
+            // How the tool ran: native, real, replay or synthesised.
+            "tool": r["tool"].as_str().unwrap_or("unknown"),
+            "counts_for_okr5": self::counts(r),
+            "scenarios": scenarios,
+        }));
+    }
+    let passing: Vec<&str> = okr.iter().filter(|(_, p)| **p).map(|(a, _)| *a).collect();
+    let passable = PASSABLE.iter().all(|a| passing.contains(a));
+    let m = json!({
+        "reports": rows,
+        "okr5": { "adapters_passing": passing, "passable": passable },
+    });
+    (m, problems)
+}
+
+/// Problems unless OKR-5 Passable holds on real runs: every report of
+/// the [`PASSABLE`] adapters is there, passed, and ran natively or on the
+/// real tool (story 3.4 review F38; the real-tools CI job).
+fn require_passable(reports: &[serde_json::Value]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (label, adapter) in MATRIX {
+        if !adapter.is_some_and(|a| PASSABLE.contains(&a)) {
+            continue;
+        }
+        match reports.iter().find(|r| r["label"] == *label) {
+            None => problems.push(format!("OKR-5 Passable: no kit report for `{label}`")),
+            Some(r) if !report_passed(r) => {
+                problems.push(format!("OKR-5 Passable: `{label}` did not pass the kit"));
+            }
+            Some(r) if !counts(r) => problems.push(format!(
+                "OKR-5 Passable: `{label}` passed on a {} run, which does not count",
+                r["tool"].as_str().unwrap_or("unknown")
+            )),
+            Some(_) => {}
+        }
+    }
+    problems
+}
+
+/// Reads `<dir>/*.json` (the kit's reports), writes `<dir>/matrix.json`
+/// and prints one line per report. With `passable` it only checks OKR-5
+/// Passable on real runs (and writes `matrix-real.json`).
+fn adapter_matrix(dir: &Path, passable: bool) -> Result<(), Vec<String>> {
+    let mut reports = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| vec![format!("{}: {e} (run the kit tests first)", dir.display())])?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "json")
+            && p.file_name()
+                .is_some_and(|n| n != "matrix.json" && n != "matrix-real.json")
+        {
+            let text =
+                std::fs::read_to_string(&p).map_err(|e| vec![format!("{}: {e}", p.display())])?;
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => reports.push(v),
+                Err(e) => return Err(vec![format!("{}: {e}", p.display())]),
+            }
+        }
+    }
+    let (m, mut problems) = matrix(&reports);
+    if passable {
+        problems = require_passable(&reports);
+    }
+    for r in m["reports"].as_array().into_iter().flatten() {
+        let failing: Vec<&String> = r["scenarios"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| *v != "pass")
+            .map(|(n, _)| n)
+            .collect();
+        println!(
+            "{:<28} {:<8} {:<12} {}",
+            r["label"].as_str().unwrap_or_default(),
+            if r["passed"] == true { "pass" } else { "FAIL" },
+            r["tool"].as_str().unwrap_or_default(),
+            if failing.is_empty() {
+                String::new()
+            } else {
+                format!("failing: {failing:?}")
+            }
+        );
+    }
+    println!("OKR-5 adapters passing: {}", m["okr5"]["adapters_passing"]);
+    println!("OKR-5 Passable on real runs: {}", m["okr5"]["passable"]);
+    let out = dir.join(if passable {
+        "matrix-real.json"
+    } else {
+        "matrix.json"
+    });
+    std::fs::write(&out, serde_json::to_vec_pretty(&m).unwrap_or_default())
+        .map_err(|e| vec![format!("{}: {e}", out.display())])?;
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
     }
 }
 
@@ -467,6 +689,94 @@ mod tests {
             ("registry-worker-kit", &["registry-types", "openseat-error"]),
         ]);
         assert!(violations(&g).is_empty());
+    }
+
+    /// Story 3.4 crit 5: the matrix lists every reference adapter and
+    /// fails while one is missing or failing; OSV and GuardDog passing is
+    /// OKR-5 Passable.
+    #[test]
+    fn the_adapter_matrix_needs_every_reference_adapter() {
+        use serde_json::json;
+        let report = |label: &str, adapter: &str, result: &str| {
+            json!({ "label": label, "adapter": adapter, "egress": "none", "embedded": false,
+                    "version": "1", "tool": "real",
+                    "scenarios": { "envelope": { "result": "pass" }, "outage": { "result": result } } })
+        };
+        let all: Vec<_> = super::MATRIX
+            .iter()
+            .map(|(l, a)| report(l, a.unwrap_or("bridged"), "pass"))
+            .collect();
+        let (m, problems) = super::matrix(&all);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(m["okr5"]["passable"], true);
+        assert_eq!(
+            m["okr5"]["adapters_passing"],
+            json!(["guarddog", "osv", "skillspector"])
+        );
+        assert_eq!(m["reports"].as_array().unwrap().len(), super::MATRIX.len());
+
+        let mut failing = all.clone();
+        failing[2] = report("guarddog", "guarddog", "fail");
+        let (m, problems) = super::matrix(&failing);
+        assert_eq!(m["okr5"]["passable"], false);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("`guarddog` did not pass")),
+            "{problems:?}"
+        );
+        let (_, problems) = super::matrix(&all[1..]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("no kit report for `osv-binary`")),
+            "{problems:?}"
+        );
+    }
+
+    /// Story 3.4 review G1, F38: OKR-5 counts only native and real runs;
+    /// replayed and synthesised ones are labelled and do not count (so
+    /// SkillSpector counts only once its semantic stage runs for real);
+    /// the real-tools gate refuses Passable on a replay.
+    #[test]
+    fn okr5_counts_only_real_runs() {
+        use serde_json::json;
+        let report = |label: &str, tool: &str| {
+            json!({ "label": label, "adapter": label, "egress": "none", "embedded": false,
+                    "version": "1", "tool": tool, "scenarios": { "envelope": { "result": "pass" } } })
+        };
+        let real = vec![
+            report("osv-binary", "native"),
+            report("osv-embedded", "native"),
+            report("guarddog", "real"),
+            report("skillspector-static", "real"),
+            report("skillspector-semantic", "synthesised"),
+            report("push-bridge-harbor-fixture", "native"),
+        ];
+        let (m, problems) = super::matrix(&real);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(m["okr5"]["adapters_passing"], json!(["guarddog", "osv"]));
+        assert_eq!(m["okr5"]["passable"], true);
+        assert!(super::require_passable(&real).is_empty());
+        let mut replayed = real.clone();
+        replayed[2] = report("guarddog", "replay");
+        let (m, problems) = super::matrix(&replayed);
+        assert!(
+            problems.is_empty(),
+            "a replay passes the matrix: {problems:?}"
+        );
+        assert_eq!(m["okr5"]["adapters_passing"], json!(["osv"]));
+        assert_eq!(m["okr5"]["passable"], false);
+        assert_eq!(m["reports"][2]["tool"], "replay");
+        assert_eq!(m["reports"][2]["counts_for_okr5"], false);
+        let p = super::require_passable(&replayed);
+        assert!(p.iter().any(|p| p.contains("replay run")), "{p:?}");
+        let p = super::require_passable(&real[2..]);
+        assert!(
+            p.iter()
+                .any(|p| p.contains("no kit report for `osv-binary`")),
+            "{p:?}"
+        );
     }
 
     /// E03: an adapter reaches the server only through the lease API; its

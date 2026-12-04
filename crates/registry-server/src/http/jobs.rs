@@ -2,7 +2,8 @@
 //! for external workers (E03 adapters, E06 runners). A worker token
 //! granted `(jobs:lease, pool/<name>)` sees only its pools' jobs, and
 //! posts a scan job's result only with `(jobs:lease, scanner/<adapter>)`
-//! for its adapter (story 3.3 review F11); the
+//! for its adapter (story 3.3 review F11), and leases only those
+//! adapters' scan jobs (story 3.4); the
 //! bootstrap admin and `admin` on `*` see every job (E02 AD-56). Any other
 //! caller is refused: `401` without a valid credential, else `403`.
 
@@ -33,10 +34,6 @@ fn body<T: serde::de::DeserializeOwned>(raw: &Bytes) -> Result<T, Error> {
 }
 
 /// The pools the caller may lease from, or why it may not lease.
-async fn pools(state: &State, headers: &HeaderMap) -> Result<Pools, Error> {
-    pools_of(&caller(state, headers).await?)
-}
-
 fn pools_of(c: &registry_auth::Caller) -> Result<Pools, Error> {
     if c.is_anonymous() {
         return Err(super::unauthorized());
@@ -48,10 +45,45 @@ fn pools_of(c: &registry_auth::Caller) -> Result<Pools, Error> {
 }
 
 pub(super) async fn lease(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
-    let pools = pools(&state, &headers).await?;
-    let req: LeaseRequest = body(&raw)?;
+    let c = caller(&state, &headers).await?;
+    let pools = pools_of(&c)?;
+    let mut req: LeaseRequest = body(&raw)?;
+    // A worker leases scan jobs only of the adapters it answers for
+    // (`(jobs:lease, scanner/<name>)`; story 3.4): a capability
+    // `adapter:<name>` it holds no grant for is dropped, so a push bridge
+    // or adapter never takes a job whose result it could not post.
+    // Review F19 (decided 2026-12-04): when every `adapter:` capability
+    // it asked for is dropped the worker is refused (403, naming the
+    // first), never left to starve on `[]`; each one dropped while others
+    // remain is logged.
+    if let Some(scanners) = c.lease_scanners() {
+        let (kept, dropped) = granted(req.capabilities, &scanners);
+        let asked = dropped.len() + kept.iter().filter(|c| c.starts_with("adapter:")).count();
+        if asked > 0 && asked == dropped.len() {
+            let name = dropped[0].strip_prefix("adapter:").unwrap_or_default();
+            return Err(forbidden(Action::JobsLease, &Target::Scanner(name)).into());
+        }
+        for cap in &dropped {
+            tracing::warn!(
+                worker = %req.worker,
+                capability = %cap,
+                "a lease capability was dropped: the token holds no scanner/<adapter> grant for it"
+            );
+        }
+        req.capabilities = kept;
+    }
     let jobs = state.lease.lease_in(req, pools).await?;
     Ok((StatusCode::OK, axum::Json(json!({ "jobs": jobs }))).into_response())
+}
+
+/// The lease capabilities kept for a caller granted `scanners` (every
+/// `adapter:<name>` it holds `scanner/<name>` for, and every capability
+/// that names no adapter: E06 runners' own), and those dropped.
+fn granted(capabilities: Vec<String>, scanners: &[String]) -> (Vec<String>, Vec<String>) {
+    capabilities.into_iter().partition(|cap| {
+        cap.strip_prefix("adapter:")
+            .is_none_or(|name| scanners.iter().any(|s| s == name))
+    })
 }
 
 #[derive(Deserialize)]
@@ -66,9 +98,13 @@ pub(super) async fn heartbeat(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> ApiResult {
-    let pools = pools(&state, &headers).await?;
+    let c = caller(&state, &headers).await?;
+    let pools = pools_of(&c)?;
     let b: Beat = body(&raw)?;
-    let h = state.lease.heartbeat_in(&id, b.fencing, &pools).await?;
+    let h = state
+        .lease
+        .heartbeat_for(&id, b.fencing, &pools, &c.lease_scanners())
+        .await?;
     Ok((StatusCode::OK, axum::Json(h)).into_response())
 }
 
@@ -86,4 +122,24 @@ pub(super) async fn result(
         .result_in(&id, r, &pools, &c.lease_scanners())
         .await?;
     Ok((StatusCode::OK, axum::Json(json!({ "status": status }))).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::granted;
+
+    /// Review G11: adapter capabilities need their grant, even with none
+    /// granted at all; other capabilities are kept.
+    #[test]
+    fn only_granted_adapters_are_leased() {
+        let caps = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            granted(caps(&["adapter:a", "adapter:b", "os:linux"]), &caps(&["a"])),
+            (caps(&["adapter:a", "os:linux"]), caps(&["adapter:b"]))
+        );
+        assert_eq!(
+            granted(caps(&["adapter:a", "os:linux"]), &[]),
+            (caps(&["os:linux"]), caps(&["adapter:a"]))
+        );
+    }
 }

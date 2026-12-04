@@ -379,6 +379,16 @@ impl LeaseBackend {
     /// timeout plus `blob_urls.margin` from this grant.
     fn with_blob_url(&self, j: &Job) -> serde_json::Value {
         let mut payload = j.payload.clone();
+        // The registration's egress as it is now (story 3.4 review F15):
+        // the adapter checks where it sends content against these.
+        if j.kind == kind::SCAN
+            && let Some(s) = payload["adapter"]
+                .as_str()
+                .and_then(|a| self.lifecycle.scanner(a))
+        {
+            payload["egress"] = serde_json::Value::from(s.egress.as_str());
+            payload["egress_hosts"] = serde_json::json!(s.egress_hosts);
+        }
         if let (Some(signer), Some(digest)) = (self.repos.signer(), j.subject_digest)
             && j.kind == kind::SCAN
         {
@@ -585,8 +595,23 @@ impl LeaseBackend {
 
     /// A heartbeat by a caller limited to `pools`.
     pub async fn heartbeat_in(&self, job: &str, fencing: i64, pools: &Pools) -> Result<Heartbeat> {
+        self.heartbeat_for(job, fencing, pools, &None).await
+    }
+
+    /// A heartbeat by a caller limited to `pools` and, for a scan job, to
+    /// the adapters `scanners` names (`None`: any): as for results (story
+    /// 3.3 review F11), a worker keeps alive only the leases of the
+    /// adapters its token answers for (story 3.4 review F18).
+    pub async fn heartbeat_for(
+        &self,
+        job: &str,
+        fencing: i64,
+        pools: &Pools,
+        scanners: &Option<Vec<String>>,
+    ) -> Result<Heartbeat> {
         let id = job_id(job)?;
-        self.visible_job(id, pools).await?;
+        let v = self.visible_job(id, pools).await?;
+        Self::answers_for(&v, scanners)?;
         let j = self.jobs.heartbeat(id, fencing).await?;
         Ok(Heartbeat {
             lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
@@ -606,6 +631,13 @@ impl LeaseBackend {
         scanners: &Option<Vec<String>>,
     ) -> Result<ResultStatus> {
         let j = self.visible_job(job_id(job)?, pools).await?;
+        Self::answers_for(&j, scanners)?;
+        self.post_result(job, r).await
+    }
+
+    /// `403` unless a scan job's adapter is one of `scanners` (`None`:
+    /// any).
+    fn answers_for(j: &Job, scanners: &Option<Vec<String>>) -> Result<()> {
         if j.kind == kind::SCAN
             && let Some(s) = scanners
         {
@@ -617,7 +649,7 @@ impl LeaseBackend {
                 ));
             }
         }
-        self.post_result(job, r).await
+        Ok(())
     }
 }
 

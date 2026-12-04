@@ -19,9 +19,12 @@ futures-channel.workspace = true
 tempfile.workspace = true
 base64.workspace = true
 serde_path_to_error.workspace = true
+# The scan worker of tool adapters (scan_worker.rs): runs tools, hashes blobs.
+tokio = { workspace = true, features = ["process", "io-util"] }
+sha2.workspace = true
+hex.workspace = true
+nix.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true
 
 [lints]
 workspace = true

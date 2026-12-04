@@ -527,6 +527,24 @@ async fn crit6_content_never_leaves_a_private_repository_without_opt_in() {
             json!({ "adapter": "content-test", "cause": "egress_not_permitted" })
         );
         assert!(scans(&reg, &priv_c_digest, "content-test").await.is_empty());
+        // The adapters it may reach still scan it (story 3.4 crit 3: the
+        // static stage scans a private skill its semantic stage never
+        // sees; AD-60: a metadata adapter receives private jobs), and
+        // their verdicts never release it (story 3.4 review O5: proved on
+        // every backend).
+        let mut osv_done = false;
+        for _ in 0..400 {
+            let j = scans(&reg, &priv_c_digest, "osv").await;
+            if j.first().is_some_and(|j| j["state"] == "done") {
+                osv_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(osv_done, "the eligible metadata adapter scanned it");
+        let d = reg.decision(&priv_c).await;
+        assert_eq!(d["state"], "quarantined", "{d}");
+        assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
         let (pub_d, _) = upload(&reg, "pub", "d", "1.0").await;
         let d = reg.wait_state(&pub_d, "published").await;
         assert!(verdict(&d, "content-test").is_some(), "required and leased");

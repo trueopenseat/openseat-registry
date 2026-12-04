@@ -111,6 +111,46 @@ pub struct Subject {
     pub embedded_tables: String,
     /// The job pool it leases from.
     pub pool: String,
+    /// The artifacts it is judged on (story 3.4): the first type is used
+    /// by every scenario; the `envelope` scenario uploads a clean and a
+    /// bad archive of each. The registration covers all their media
+    /// types (and the `kitx` type it cannot scan).
+    pub fixtures: Vec<fixtures::FixtureType>,
+    /// How long the kit waits for one decision or job to settle: longer
+    /// for an adapter that runs a slow tool.
+    pub wait: Duration,
+    /// How the adapter's tool ran (story 3.4 review G1): `native` (the
+    /// adapter is the scanner: OSV, the stubs, a bridged fixture),
+    /// `real` (the real third-party tool), `replay` (its recorded
+    /// outputs), or `synthesised` (outputs made up in its shape). The
+    /// report carries it, so "passes the kit" says on what.
+    pub tool: String,
+}
+
+impl Subject {
+    /// An adapter judged on stub archives, with the default wait.
+    pub fn new(label: &str, name: &str, egress: &str, embedded: bool) -> Self {
+        Self {
+            label: label.to_owned(),
+            name: name.to_owned(),
+            egress: egress.to_owned(),
+            embedded,
+            registration: String::new(),
+            embedded_tables: String::new(),
+            pool: "scanners".to_owned(),
+            fixtures: vec![fixtures::FixtureType::stub()],
+            wait: WAIT,
+            tool: NATIVE.to_owned(),
+        }
+    }
+
+    fn primary(&self) -> &fixtures::FixtureType {
+        self.fixtures.first().expect("a subject has a fixture type")
+    }
+
+    fn clean(&self, name: &str, version: &str) -> Vec<u8> {
+        (self.primary().clean)(name, version)
+    }
 }
 
 /// One scenario's outcome.
@@ -156,8 +196,19 @@ pub struct Report {
     pub version: String,
     pub egress: String,
     pub embedded: bool,
+    /// [`Subject::tool`].
+    pub tool: String,
     pub scenarios: BTreeMap<&'static str, Outcome>,
 }
+
+/// [`Subject::tool`]: the adapter is the scanner.
+pub const NATIVE: &str = "native";
+/// [`Subject::tool`]: the real third-party tool ran.
+pub const REAL: &str = "real";
+/// [`Subject::tool`]: the tool's recorded outputs were replayed.
+pub const REPLAY: &str = "replay";
+/// [`Subject::tool`]: outputs made up in the tool's shape.
+pub const SYNTHESISED: &str = "synthesised";
 
 impl Report {
     /// Every scenario passed, or is skipped and listed in [`DEFERRED`]
@@ -195,16 +246,41 @@ renew_every = "200ms"
 tick = "300ms"
 "#;
 
-const WAIT: Duration = Duration::from_secs(20);
+/// The default of [`Subject::wait`].
+pub const WAIT: Duration = Duration::from_secs(20);
 
-fn config(s: &Subject, kitx_script: &Path, running: bool) -> String {
+/// Writes the kit's Starlark repository types into `work`: `kitx` and
+/// each fixture type that is not the native stub.
+fn write_types(s: &Subject, work: &Path) {
+    std::fs::write(work.join("kitx.star"), fixtures::kitx_star()).expect("writing kitx.star");
+    for t in s.fixtures.iter().filter(|t| !t.star.is_empty()) {
+        std::fs::write(work.join(format!("{}.star", t.repo_type)), &t.star)
+            .expect("writing a fixture type");
+    }
+}
+
+fn config(s: &Subject, work: &Path, running: bool) -> String {
     let embedded = s.embedded && running;
+    let mut types = format!(
+        "[extensions.repo_types.kitx]\nscript = \"{}\"\n",
+        work.join("kitx.star").display()
+    );
+    let mut media: Vec<String> = Vec::new();
+    for t in &s.fixtures {
+        if !t.star.is_empty() {
+            types.push_str(&format!(
+                "[extensions.repo_types.{}]\nscript = \"{}\"\n",
+                t.repo_type,
+                work.join(format!("{}.star", t.repo_type)).display()
+            ));
+        }
+        media.push(format!("\"{}\"", t.media_type));
+    }
+    media.push(format!("\"{}\"", fixtures::KITX_MEDIA_TYPE));
     let mut c = format!(
-        "{TIMINGS}\n[extensions.repo_types.kitx]\nscript = \"{}\"\n\n[scanners.{}]\nrequired = true\nmedia_types = [\"{}\", \"{}\"]\negress = \"{}\"\npool = \"{}\"\nembedded = {embedded}\n{}\n",
-        kitx_script.display(),
+        "{TIMINGS}\n{types}\n[scanners.{}]\nrequired = true\nmedia_types = [{}]\negress = \"{}\"\npool = \"{}\"\nembedded = {embedded}\n{}\n",
         s.name,
-        fixtures::STUB_MEDIA_TYPE,
-        fixtures::KITX_MEDIA_TYPE,
+        media.join(", "),
         s.egress,
         s.pool,
         s.registration
@@ -216,11 +292,11 @@ fn config(s: &Subject, kitx_script: &Path, running: bool) -> String {
     c
 }
 
-/// Waits up to [`WAIT`] for `adapter`'s scan job of `digest` to reach
+/// Waits up to `wait` for `adapter`'s scan job of `digest` to reach
 /// `state` (a verdict is recorded before its job completes); returns the
 /// job as last seen.
-async fn wait_job(c: &Client, digest: &str, adapter: &str, state: &str) -> Value {
-    let end = tokio::time::Instant::now() + WAIT;
+async fn wait_job(c: &Client, digest: &str, adapter: &str, state: &str, wait: Duration) -> Value {
+    let end = tokio::time::Instant::now() + wait;
     loop {
         let job = c
             .scans_of(digest, adapter)
@@ -248,97 +324,119 @@ fn verdicts_by(d: &Value, adapter: &str) -> Vec<Value> {
 
 /// Runs every scenario on `subject` and writes `<out>/<label>.json`.
 pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path) -> Report {
-    let kitx = work.join("kitx.star");
+    let wait = subject.wait;
     std::fs::create_dir_all(work).expect("the kit's work directory");
-    std::fs::write(&kitx, fixtures::kitx_star()).expect("writing kitx.star");
+    write_types(subject, work);
     let mut scenarios = BTreeMap::new();
 
-    let ep = h.start(config(subject, &kitx, true)).await;
+    let ep = h.start(config(subject, work, true)).await;
     let c = Client::new(&ep.base, &ep.admin_token);
-    c.hosted("kit-pub", "stub", false).await;
-    c.hosted("kit-priv", "stub", true).await;
+    let primary = subject.primary().repo_type.clone();
+    c.hosted("kit-pub", &primary, false).await;
+    c.hosted("kit-priv", &primary, true).await;
     c.hosted("kit-x", "kitx", false).await;
+    for t in subject.fixtures.iter().skip(1) {
+        c.hosted(&format!("kit-pub-{}", t.repo_type), &t.repo_type, false)
+            .await;
+    }
     let token = c.worker_token(&subject.pool, &subject.name).await;
     h.start_adapter(ep.clone(), token.clone()).await;
 
-    // envelope
-    let (clean_id, clean_digest) = c
-        .upload(
-            "kit-pub",
-            "kit-clean",
-            "1.0",
-            fixtures::stub_archive("kit-clean", "1.0", "clean"),
-        )
-        .await;
-    let (evil_id, _) = c
-        .upload(
-            "kit-pub",
-            fixtures::MALICIOUS_PACKAGE,
-            "1.0",
-            fixtures::stub_archive(fixtures::MALICIOUS_PACKAGE, "1.0", "malicious"),
-        )
-        .await;
-    let clean = c.wait_state(&clean_id, "published", WAIT).await;
-    let evil = c
-        .wait_decision(&evil_id, WAIT, |d| {
-            d["state"] != "scanning" && d["state"] != "staged"
-        })
-        .await;
+    // envelope: a clean and a bad archive of every fixture type.
+    let mut uploads = Vec::new();
+    for (i, t) in subject.fixtures.iter().enumerate() {
+        let repo = if i == 0 {
+            "kit-pub".to_owned()
+        } else {
+            format!("kit-pub-{}", t.repo_type)
+        };
+        let clean = c
+            .upload(&repo, "kit-clean", "1.0", (t.clean)("kit-clean", "1.0"))
+            .await;
+        let bad = c
+            .upload(
+                &repo,
+                fixtures::MALICIOUS_PACKAGE,
+                "1.0",
+                (t.bad)(fixtures::MALICIOUS_PACKAGE, "1.0"),
+            )
+            .await;
+        uploads.push((t.repo_type.clone(), t.bad_verdict, clean, bad));
+    }
+    let (clean_id, clean_digest) = uploads[0].2.clone();
     let mut version = String::new();
-    let envelope = match (&clean, &evil) {
-        (Ok(cd), Ok(ed)) => {
-            let mut problems = Vec::new();
-            for (what, d, want) in [("clean", cd, "clean"), ("malicious", ed, "malicious")] {
-                let vs = verdicts_by(d, &subject.name);
-                let Some(v) = vs.first() else {
-                    problems.push(format!("{what}: no verdict"));
-                    continue;
-                };
-                let env = &v["envelope"];
-                if let Err(e) = validate_envelope(env) {
-                    problems.push(format!("{what}: {}", e.join("; ")));
-                }
-                for f in ["name", "version", "db_version"] {
-                    if env["scanner"][f].as_str().is_none_or(str::is_empty) {
-                        problems.push(format!("{what}: scanner.{f} missing"));
+    let mut problems = Vec::new();
+    let mut settled = Vec::new();
+    for (ty, bad_verdict, (clean_id, _), (evil_id, _)) in &uploads {
+        let clean = c.wait_state(clean_id, "published", wait).await;
+        let evil = c
+            .wait_decision(evil_id, wait, |d| {
+                d["state"] != "scanning" && d["state"] != "staged"
+            })
+            .await;
+        match (&clean, &evil) {
+            (Ok(cd), Ok(ed)) => {
+                for (what, d, want) in [("clean", cd, "clean"), ("bad", ed, *bad_verdict)] {
+                    let what = format!("{ty} {what}");
+                    let vs = verdicts_by(d, &subject.name);
+                    let Some(v) = vs.first() else {
+                        problems.push(format!("{what}: no verdict"));
+                        continue;
+                    };
+                    let env = &v["envelope"];
+                    if let Err(e) = validate_envelope(env) {
+                        problems.push(format!("{what}: {}", e.join("; ")));
                     }
+                    for f in ["name", "version", "db_version"] {
+                        if env["scanner"][f].as_str().is_none_or(str::is_empty) {
+                            problems.push(format!("{what}: scanner.{f} missing"));
+                        }
+                    }
+                    if env["scanner"]["name"] != subject.name.as_str() {
+                        problems.push(format!("{what}: scanner.name is not {}", subject.name));
+                    }
+                    if v["verdict"] != want {
+                        problems.push(format!(
+                            "{what}: verdict {} (expected {want})",
+                            v["verdict"]
+                        ));
+                    }
+                    version = env["scanner"]["version"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
                 }
-                if env["scanner"]["name"] != subject.name.as_str() {
-                    problems.push(format!("{what}: scanner.name is not {}", subject.name));
+                if ed["state"] == "published" {
+                    problems.push(format!("the bad {ty} fixture was published"));
                 }
-                if v["verdict"] != want {
-                    problems.push(format!(
-                        "{what}: verdict {} (expected {want})",
-                        v["verdict"]
-                    ));
-                }
-                version = env["scanner"]["version"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-            }
-            if ed["state"] == "published" {
-                problems.push("the malicious fixture was published".to_owned());
-            }
-            if problems.is_empty() {
-                pass(format!(
-                    "clean published; malicious {} ({}); both envelopes valid",
+                // The verdict the adapter gave, not the one expected
+                // (review O3: a test reading this detail checks what was
+                // judged).
+                let judged = verdicts_by(ed, &subject.name)
+                    .first()
+                    .and_then(|v| v["verdict"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "none".to_owned());
+                settled.push(format!(
+                    "{ty}: clean published, bad {judged} {} ({})",
                     ed["state"], ed["reason"]
-                ))
-            } else {
-                fail(problems.join("; "))
+                ));
             }
+            (c1, c2) => problems.push(format!(
+                "{ty}: decisions did not settle: clean {:?}, bad {:?}",
+                c1.as_ref().err().map(|d| d["state"].clone()),
+                c2.as_ref().err().map(|d| d["state"].clone())
+            )),
         }
-        (c1, c2) => fail(format!(
-            "decisions did not settle: clean {:?}, malicious {:?}",
-            c1.as_ref().err().map(|d| d["state"].clone()),
-            c2.as_ref().err().map(|d| d["state"].clone())
-        )),
+    }
+    let envelope = if problems.is_empty() {
+        pass(format!("{}; every envelope valid", settled.join("; ")))
+    } else {
+        fail(problems.join("; "))
     };
     scenarios.insert("envelope", envelope);
 
     // idempotency
-    let done = wait_job(&c, &clean_digest, &subject.name, "done").await;
+    let done = wait_job(&c, &clean_digest, &subject.name, "done", wait).await;
     let idempotency = match Some(&done).filter(|j| j["state"] == "done") {
         None => fail(format!("no done scan job for the clean fixture: {done}")),
         Some(j) => {
@@ -366,7 +464,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     // fencing and timeout: the adapter stopped, the kit holds the job.
     h.stop_adapter().await;
     let ep = if subject.embedded {
-        h.start(config(subject, &kitx, false)).await
+        h.start(config(subject, work, false)).await
     } else {
         ep
     };
@@ -376,7 +474,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             "kit-pub",
             "kit-late",
             "1.0",
-            fixtures::stub_archive("kit-late", "1.0", "clean"),
+            subject.clean("kit-late", "1.0"),
         )
         .await;
     let first = c.lease(&subject.name, "5s").await;
@@ -419,7 +517,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     // must take the retried job, and the late result must not count.
     tokio::time::sleep(Duration::from_millis(1600)).await;
     let ep = if subject.embedded {
-        h.start(config(subject, &kitx, true)).await
+        h.start(config(subject, work, true)).await
     } else {
         ep
     };
@@ -427,7 +525,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     h.start_adapter(ep.clone(), token.clone()).await;
     let timeout = match (
         timeout_held,
-        c.wait_state(&late_id, "published", WAIT).await,
+        c.wait_state(&late_id, "published", wait).await,
     ) {
         (Some(held), Ok(d)) => {
             let late = c
@@ -463,18 +561,13 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
 
     // unsupported
     let (x_id, x_digest) = c
-        .upload(
-            "kit-x",
-            "kit-x",
-            "1.0",
-            fixtures::stub_archive("kit-x", "1.0", "clean"),
-        )
+        .upload("kit-x", "kit-x", "1.0", subject.clean("kit-x", "1.0"))
         .await;
-    let unsupported = match c.wait_state(&x_id, "quarantined", WAIT).await {
+    let unsupported = match c.wait_state(&x_id, "quarantined", wait).await {
         Ok(d) => {
             // The decision fails closed before the job completes (a crash
             // in between repeats both): wait for the job too.
-            let job = wait_job(&c, &x_digest, &subject.name, "done").await;
+            let job = wait_job(&c, &x_digest, &subject.name, "done", wait).await;
             let n = verdicts_by(&d, &subject.name).len();
             let status = job["result"]["status"].clone();
             if d["reason"] == "lifecycle.scanner_unavailable"
@@ -504,11 +597,11 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             "kit-priv",
             "kit-private",
             "1.0",
-            fixtures::stub_archive("kit-private", "1.0", "clean"),
+            subject.clean("kit-private", "1.0"),
         )
         .await;
     let egress = if subject.egress == "content" {
-        let held = c.wait_state(&p_id, "quarantined", WAIT).await;
+        let held = c.wait_state(&p_id, "quarantined", wait).await;
         let leased = c.scans_of(&p_digest, &subject.name).await;
         let opt = c
             .set_config(
@@ -521,10 +614,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
                 "kit-priv",
                 "kit-private",
                 "2.0",
-                fixtures::stub_archive("kit-private", "2.0", "clean"),
+                subject.clean("kit-private", "2.0"),
             )
             .await;
-        let after = c.wait_state(&after_id, "published", WAIT).await;
+        let after = c.wait_state(&after_id, "published", wait).await;
         match (held, after) {
             (Ok(d), Ok(_))
                 if leased.is_empty()
@@ -542,7 +635,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             )),
         }
     } else {
-        match c.wait_state(&p_id, "published", WAIT).await {
+        match c.wait_state(&p_id, "published", wait).await {
             Ok(_) => pass(format!(
                 "egress {}: leased the private repository's job as well as public ones",
                 subject.egress
@@ -555,7 +648,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     // outage
     h.stop_adapter().await;
     let ep = if subject.embedded {
-        h.start(config(subject, &kitx, false)).await
+        h.start(config(subject, work, false)).await
     } else {
         ep
     };
@@ -565,7 +658,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             "kit-pub",
             "kit-down",
             "1.0",
-            fixtures::stub_archive("kit-down", "1.0", "clean"),
+            subject.clean("kit-down", "1.0"),
         )
         .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -581,9 +674,9 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
         )
         .await;
     }
-    let dead = c.wait_state(&down_id, "quarantined", WAIT).await;
+    let dead = c.wait_state(&down_id, "quarantined", wait).await;
     let ep = if subject.embedded {
-        h.start(config(subject, &kitx, true)).await
+        h.start(config(subject, work, true)).await
     } else {
         ep
     };
@@ -619,12 +712,12 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             "kit-pub",
             "kit-slow",
             "1.0",
-            fixtures::stub_archive("kit-slow", "1.0", "clean"),
+            subject.clean("kit-slow", "1.0"),
         )
         .await;
-    let slow = c.wait_state(&slow_id, "published", WAIT).await;
+    let slow = c.wait_state(&slow_id, "published", wait).await;
     h.slow_blob_reads(None).await;
-    let job = wait_job(&c, &slow_digest, &subject.name, "done").await;
+    let job = wait_job(&c, &slow_digest, &subject.name, "done", wait).await;
     let heartbeat = match slow {
         Ok(_) if job["state"] == "done" && job["attempts"] == 1 => pass(
             "a scan longer than two leases heartbeated, kept its lease and completed on its first attempt",
@@ -640,15 +733,10 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     // blob_url: the first lease carries an expired URL.
     h.expire_blob_urls(1).await;
     let (url_id, url_digest) = c
-        .upload(
-            "kit-pub",
-            "kit-url",
-            "1.0",
-            fixtures::stub_archive("kit-url", "1.0", "clean"),
-        )
+        .upload("kit-pub", "kit-url", "1.0", subject.clean("kit-url", "1.0"))
         .await;
-    let read = c.wait_state(&url_id, "published", WAIT).await;
-    let job = wait_job(&c, &url_digest, &subject.name, "done").await;
+    let read = c.wait_state(&url_id, "published", wait).await;
+    let job = wait_job(&c, &url_digest, &subject.name, "done", wait).await;
     let blob_url = match read {
         Ok(d)
             if job["attempts"].as_i64().is_some_and(|a| a >= 2)
@@ -700,7 +788,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
     // announced (`scan:<digest>:<adapter>:<version>:<epoch>`); a rescan
     // of an earlier run at the same epoch, done long ago, is not one.
     let key_end = format!(":{}:{kit_version}:{epoch}", subject.name);
-    let end = tokio::time::Instant::now() + WAIT;
+    let end = tokio::time::Instant::now() + wait;
     let rescans = loop {
         let jobs: Vec<Value> = c
             .scan_jobs()
@@ -743,8 +831,12 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             rescans
                 .iter()
                 .map(|j| format!(
-                    "{} {}:{}:{}",
-                    j["idempotency_key"], j["priority"], j["state"], j["not_before"]
+                    "{} {}:{}:{}:attempts {}",
+                    j["idempotency_key"],
+                    j["priority"],
+                    j["state"],
+                    j["payload"]["rescan_slot"],
+                    j["attempts"]
                 ))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -760,6 +852,7 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
         version,
         egress: subject.egress.clone(),
         embedded: subject.embedded,
+        tool: subject.tool.clone(),
         scenarios,
     };
     std::fs::create_dir_all(out).expect("the report directory");
@@ -795,9 +888,17 @@ fn rescans_answered(rescans: &[Value]) -> bool {
 /// Whether the rescans start one after another (each `1 / rescan.max_rate`
 /// after the one before): no two at the same moment.
 fn rescans_spaced(rescans: &[Value]) -> bool {
+    // The slot the fan-out gave each job (its payload's `rescan_slot`;
+    // `not_before` is rewritten when a job ends, so two answered together
+    // would share it).
     let mut starts: Vec<String> = rescans
         .iter()
-        .filter_map(|j| j["not_before"].as_str().map(str::to_owned))
+        .filter_map(|j| {
+            j["payload"]["rescan_slot"]
+                .as_str()
+                .or_else(|| j["not_before"].as_str())
+                .map(str::to_owned)
+        })
         .collect();
     starts.sort();
     starts.len() == rescans.len() && starts.windows(2).all(|w| w[0] < w[1])
@@ -835,6 +936,13 @@ mod tests {
             job("2026-12-03T00:00:00.100Z", Value::Null),
         ];
         assert!(!rescans_spaced(&together));
+        // Answered in the same ms (their `not_before` rewritten alike),
+        // judged by the slots the fan-out gave them.
+        let slotted = [
+            json!({ "not_before": "2026-12-03T00:00:01.000Z", "payload": { "rescan_slot": "2026-12-03T00:00:00.000Z" } }),
+            json!({ "not_before": "2026-12-03T00:00:01.000Z", "payload": { "rescan_slot": "2026-12-03T00:00:00.100Z" } }),
+        ];
+        assert!(rescans_spaced(&slotted));
     }
 
     #[test]
@@ -865,6 +973,7 @@ mod tests {
             version: "1".into(),
             egress: "metadata".into(),
             embedded: false,
+            tool: NATIVE.into(),
             scenarios: scenarios.iter().cloned().collect(),
         }
     }
