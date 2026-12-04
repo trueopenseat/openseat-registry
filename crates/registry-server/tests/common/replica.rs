@@ -177,6 +177,9 @@ log_format = "text"
     /// The scheduler lease: (holder, fencing, expires_at).
     pub async fn scheduler_lease(&self) -> Option<(String, i64, i64)> {
         use sqlx::{Connection, Row};
+        // Idempotent; the harness no longer registers the Any drivers as a
+        // side effect of creating the schema.
+        sqlx::any::install_default_drivers();
         let mut conn = sqlx::AnyConnection::connect(&self.db_url).await.unwrap();
         let row =
             sqlx::query("SELECT holder, fencing, expires_at FROM leases WHERE name = 'scheduler'")
