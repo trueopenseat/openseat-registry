@@ -31,6 +31,7 @@ registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
+registry-eco-r = { path = "crates/registry-eco-r" }
 registry-adapter-kit = { path = "conformance/adapter" }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
@@ -39,6 +40,8 @@ object_store = { version = "=0.14.2", default-features = false, features = ["fs"
 sha2 = "=0.11.3"
 # Git object ids for `archive.git_tree_hash` (E04 story 4.2).
 sha1 = "=0.11.0"
+# MD5sum of CRAN `PACKAGES` stanzas (E05 story 5.1); not a security digest.
+md-5 = "=0.11.0"
 semver = "=1.0.28"
 hmac = "=0.13.0"
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }

@@ -316,6 +316,14 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<&str>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
+    /// A package of the repository, open or not, whose name equals
+    /// `package` ignoring ASCII case but differs from it (story 5.1
+    /// review F24).
+    fn package_case_twin(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Every membership row of a decision, open or closed, by `added_seq`.
     fn memberships_of_decision(
         &self,
@@ -369,6 +377,14 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<&str>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+    /// For a derived file's decision (E06 writes the link; OQ-21: binaries
+    /// inherit the decision), the state of its source's current decision
+    /// in the source's repository; `None` when the decision is not
+    /// derived. A source whose decision is gone reads as `rejected`.
+    fn derived_source_state(
+        &self,
+        decision: DecisionId,
+    ) -> impl Future<Output = StoreResult<Option<DecisionState>>> + Send;
     /// The current decision of a file: the one holding its claim, or else
     /// the most recently changed `rejected` one; `None` when the
     /// repository never staged the file.
@@ -391,6 +407,17 @@ pub trait UpstreamRepo: Send + Sync {
     /// to today's UTC date if it has none and files were listed. The
     /// outbox commits with it.
     fn observe_upstream(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::observe_upstream`], from a whole upstream index (story
+    /// 5.1): the package's own last check is left as it was, since its
+    /// own documents (a CRAN package's `Archive/` listing) were not read.
+    fn observe_upstream_listed(
         &self,
         repo: RepoId,
         package: &str,
@@ -426,6 +453,13 @@ pub trait UpstreamRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Every observed file of the repository, by package, version and
+    /// filename (an index sync compares a whole upstream index with it;
+    /// story 5.1).
+    fn all_upstream_files(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
     /// Packages with at least one observed file, by name, names after
     /// `after`.
     fn upstream_packages(
@@ -503,6 +537,18 @@ pub trait IndexDocRepo: Send + Sync {
     fn list_index_docs(
         &self,
         repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// Every doc whose variant starts `part:`: the packages' parts of the
+    /// repository's aggregate root docs (story 5.1).
+    fn index_doc_parts(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// One package's parts (variant `part:<package>`), by key.
+    fn package_parts(
+        &self,
+        repo: RepoId,
+        package: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// The variants stored under one doc key, by name.
     fn index_doc_variants(

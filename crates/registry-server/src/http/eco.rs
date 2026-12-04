@@ -131,12 +131,12 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         }
         Err(false) => return refuse(&no_route()),
     };
-    if !matches!(matched.kind, RouteKind::Upload)
+    if !matched.is_upload()
         && let Err(e) = &readable
     {
         return envelope_response(e, None);
     }
-    if date.is_some() && matches!(matched.kind, RouteKind::Upload) {
+    if date.is_some() && matched.is_upload() {
         // Dated paths are read-only: upload routes are not matched.
         return refuse(&no_route());
     }
@@ -150,7 +150,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let head = req.method() == HttpMethod::HEAD;
     let out = match matched.kind.clone() {
         RouteKind::IndexDoc { .. } => index(&state, &r, &view, &matched, req.headers(), head).await,
-        RouteKind::Blob => {
+        RouteKind::Blob | RouteKind::BlobAt { .. } => {
             let who = Downloader {
                 caller: &c,
                 org: &o,
@@ -160,7 +160,9 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             };
             download(&state, &r, &view, &matched, req.headers(), head, &who).await
         }
-        RouteKind::Upload => upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await,
+        RouteKind::Upload | RouteKind::UploadAt { .. } => {
+            upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
+        }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
@@ -218,6 +220,17 @@ async fn index(
     let proxied = (r.kind == RepoKind::Proxy && *view == View::Live)
         .then(|| m.params.get("package").cloned())
         .flatten();
+    if r.kind == RepoKind::Proxy && *view == View::Live && !m.params.contains_key("package") {
+        // A root read of a proxy whose upstream has one index (CRAN
+        // `PACKAGES`): sync it first when it is older than the
+        // repository's metadata refresh (story 5.1).
+        state.repos.prepare_proxy_root(r).await?;
+    }
+    if r.kind == RepoKind::Virtual && *view == View::Live && !m.params.contains_key("package") {
+        // A virtual's root follows its proxy members' indexes: each one due
+        // a sync gets one, and its renders reach the virtual (story 5.1).
+        state.repos.refresh_member_indexes(r);
+    }
     if let Some(package) = proxied {
         // Observe the upstream (and render) before the first read.
         state.repos.prepare_proxy_index(r, &package).await?;
@@ -233,11 +246,18 @@ async fn index(
         });
     }
     let served = state.repos.serve_view_index(r, view, m, inm).await?;
+    // A private repository's documents (its aggregate root docs among
+    // them) are never kept by a shared cache.
+    let cache = if r.visibility == Visibility::Public {
+        "no-cache"
+    } else {
+        "private, no-cache"
+    };
     match served {
         IndexResponse::NotModified { etag } => Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, cache)
             .body(Body::empty())
             .unwrap_or_default()),
         IndexResponse::Body {
@@ -248,7 +268,7 @@ async fn index(
             let b = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::ETAG, etag)
-                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CACHE_CONTROL, cache)
                 .header(header::CONTENT_TYPE, media_type)
                 .header(header::CONTENT_LENGTH, body.total);
             let body = if head {
@@ -438,7 +458,7 @@ async fn download(
             view,
             m.param("package"),
             m.param("version"),
-            m.param("filename"),
+            &m.filename(),
             range(headers),
             head,
         )
@@ -617,7 +637,7 @@ async fn upload(
         .upload(
             p,
             r,
-            (m.param("package"), m.param("version"), m.param("filename")),
+            (m.param("package"), m.param("version"), &m.filename()),
             stream,
             declared,
             publish_allowed,

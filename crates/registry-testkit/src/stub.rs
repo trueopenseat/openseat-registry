@@ -51,6 +51,7 @@ impl StubType {
                 media_types: vec![STUB_MEDIA_TYPE.to_owned()],
                 default_hold: default_hold(name),
                 purl_type: "generic".to_owned(),
+                aggregates: Vec::new(),
             },
             routes: vec![
                 route(
@@ -362,6 +363,7 @@ impl UpstreamCodec for StubCodec {
                 filename: f.filename,
                 url: f.url,
                 sha256: f.sha256,
+                meta: serde_json::Value::Null,
             })
             .collect();
         out.sort_by(|a, b| compare_versions(&a.version, &b.version));

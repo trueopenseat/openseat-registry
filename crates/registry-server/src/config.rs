@@ -395,6 +395,45 @@ impl Default for FirstFetchCfg {
     }
 }
 
+/// `[cran]` (E05 story 5.1; config-schema.json `cran`).
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CranCfg {
+    /// `[cran.proxy]`: defaults of every `cran` proxy, each overridable by
+    /// the repository's `proxy.metadata_refresh` and `proxy.sync`.
+    pub proxy: CranProxyCfg,
+}
+
+/// The `cran` proxies' timings (epic assumption: 1 h and daily).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CranProxyCfg {
+    /// Upstream metadata (`PACKAGES`, a package's archive listing) older
+    /// than this is read again when a request needs it.
+    pub metadata_refresh: Dur,
+    /// How often the scheduler reads the whole upstream index with nobody
+    /// asking, so a proxy's `PACKAGES` follows its upstream between reads.
+    /// (Dated views list membership only, AD-17: the sync records no
+    /// upstream history.)
+    pub sync: Dur,
+    /// A file the operator keeps of the most installed CRAN packages, one
+    /// name per line (`#` comments), most installed first: `seed top N`
+    /// of a cran proxy seeds its first N names (review F27; CRAN's
+    /// mirrors publish no such list). Unset: a cran proxy has no top list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_list: Option<std::path::PathBuf>,
+}
+
+impl Default for CranProxyCfg {
+    fn default() -> Self {
+        Self {
+            metadata_refresh: Dur::secs(3600),
+            sync: Dur::secs(86_400),
+            top_list: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsCfg {
@@ -532,6 +571,8 @@ pub struct Config {
     pub scheduler: SchedulerCfg,
     pub events: EventsCfg,
     pub first_fetch: FirstFetchCfg,
+    /// `[cran]` (E05 story 5.1): the `cran` type's installation settings.
+    pub cran: CranCfg,
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
@@ -985,6 +1026,11 @@ impl Config {
             ("scheduler.tick", self.scheduler.tick),
             ("events.follow_interval", self.events.follow_interval),
             ("first_fetch.retry_after", self.first_fetch.retry_after),
+            (
+                "cran.proxy.metadata_refresh",
+                self.cran.proxy.metadata_refresh,
+            ),
+            ("cran.proxy.sync", self.cran.proxy.sync),
         ] {
             if d.0.is_zero() {
                 return Err(invalid(key, "must be longer than 0"));
@@ -1531,6 +1577,12 @@ mod tests {
             refused_key("[scheduler]\nrenew_every = \"0ms\"\n"),
             "scheduler.renew_every"
         );
+        for field in ["metadata_refresh", "sync"] {
+            assert_eq!(
+                refused_key(&format!("[cran.proxy]\n{field} = \"0s\"\n")),
+                format!("cran.proxy.{field}")
+            );
+        }
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
             "limits.max_upload"

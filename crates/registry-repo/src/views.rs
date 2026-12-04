@@ -87,7 +87,8 @@ struct VirtualAt {
 /// What one document of a view is rendered from.
 enum Input {
     Package(String, Vec<MemberFileView>),
-    Root(Vec<String>),
+    /// The names, and the parts of the type's aggregate docs (story 5.1).
+    Root(Vec<String>, crate::Parts),
 }
 
 /// A short hash of the render context, for dated view keys: a document
@@ -253,6 +254,33 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Queues `jobs` and wakes this process's workers.
+    /// Syncs, in the background, the upstream index of each proxy member
+    /// of a virtual that is due one (story 5.1): a member's renders queue
+    /// the virtual's, so its root follows.
+    pub fn refresh_member_indexes(&self, repo: &Repository) {
+        let this = self.clone();
+        let repo = repo.clone();
+        tokio::spawn(async move {
+            let members = match this.members(&repo).await {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(repo = %repo.id, error = %e, "listing virtual members failed");
+                    return;
+                }
+            };
+            for m in members {
+                if m.repo.kind != RepoKind::Proxy {
+                    continue;
+                }
+                if let Err(e) = this.prepare_proxy_root(&m.repo).await
+                    && e.code != RegistryCode::ProxyFirstFetchPending
+                {
+                    tracing::warn!(repo = %m.repo.id, error = %e, "member index sync failed");
+                }
+            }
+        });
+    }
+
     pub(crate) async fn enqueue(&self, jobs: Vec<NewJob>) -> Result<()> {
         let mut ob = Outbox::new();
         for j in jobs {
@@ -355,7 +383,31 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }
                 Input::Package(p.to_owned(), files)
             }
-            None => Input::Root(self.dated_names(repo, day.last_seq).await?),
+            None => {
+                let names = self.dated_names(repo, day.last_seq).await?;
+                // A day's aggregate docs are rendered once: every listed
+                // package's parts, from the day's files (story 5.1).
+                let mut parts = crate::Parts::new();
+                if !t.manifest().aggregates.is_empty() {
+                    for p in &names {
+                        let files = self.dated_files(repo, p, day.last_seq).await?;
+                        if files.is_empty() {
+                            continue;
+                        }
+                        let (c, pkg) = (ctx.clone(), p.clone());
+                        let docs = self
+                            .with_type(&t, move |t| t.render_package(&c, &pkg, &files))
+                            .await
+                            .map_err(crate::types::TypeError::into_render_error)?;
+                        for d in docs {
+                            if d.variant == crate::types::PART_VARIANT {
+                                parts.entry(d.key).or_default().insert(p.clone(), d.bytes);
+                            }
+                        }
+                    }
+                }
+                Input::Root(names, parts)
+            }
         };
         self.render_view(repo, &t, &ctx, &key, input).await?;
         Ok(ob)
@@ -372,13 +424,27 @@ impl<S: Store + Send + Sync> Repos<S> {
         input: Input,
     ) -> Result<()> {
         let call_ctx = ctx.clone();
-        let docs = self
-            .with_type(t, move |t| match &input {
+        let (call, parts) = match input {
+            Input::Package(p, files) => (Input::Package(p, files), None),
+            Input::Root(names, parts) => (Input::Root(names, crate::Parts::new()), Some(parts)),
+        };
+        let package = match &call {
+            Input::Package(p, _) => Some(p.clone()),
+            Input::Root(..) => None,
+        };
+        let mut docs = self
+            .with_type(t, move |t| match &call {
                 Input::Package(p, files) => t.render_package(&call_ctx, p, files),
-                Input::Root(names) => t.render_root(&call_ctx, names),
+                Input::Root(names, _) => t.render_root(&call_ctx, names),
             })
             .await
             .map_err(crate::types::TypeError::into_render_error)?;
+        if let Some(p) = &package {
+            docs = crate::qualify_parts(t.as_ref(), p, docs)?;
+        }
+        if let Some(parts) = parts {
+            docs.extend(crate::assemble(&t.manifest().aggregates, &parts));
+        }
         self.view_renders.fetch_add(1, Ordering::Relaxed);
         for doc in docs {
             let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
@@ -450,6 +516,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             })
             .collect();
         let mut out = BTreeSet::new();
+        for doc in self.store.index_doc_parts(repo.id).await? {
+            if let Some(p) = doc.variant.strip_prefix("part:") {
+                out.insert(p.to_owned());
+            }
+        }
         for doc in self.store.list_index_docs(repo.id).await? {
             for tpl in &templates {
                 if let Some(p) = crate::types::match_pattern(tpl, &doc.doc_key)

@@ -71,6 +71,18 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
+/// `proxy.sync` (story 5.1): a proxy's whole upstream index.
+struct SyncHandler(Repos<SqlStore>);
+
+impl InternalHandler for SyncHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.sync_job(job))
+    }
+}
+
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -269,8 +281,26 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
         sweep_federation_jti(state).await;
+        queue_upstream_syncs(state).await;
     }
     Ok(())
+}
+
+/// Queues `proxy.sync` for each proxy whose upstream index was last read
+/// longer ago than its `proxy.sync` cadence (story 5.1).
+async fn queue_upstream_syncs(state: &AppState) {
+    match state.repos.due_syncs().await {
+        Ok(ob) if ob.jobs.is_empty() => {}
+        Ok(ob) => {
+            match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+                .await
+            {
+                Ok(_) => state.jobs.notify_enqueued(),
+                Err(e) => tracing::warn!(error = %e, "queueing upstream syncs failed"),
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "listing due upstream syncs failed"),
+    }
 }
 
 /// Quarantines what still waits on a scan that went dead when the
@@ -433,6 +463,7 @@ fn start_workers(
     let seed: Arc<dyn InternalHandler> = Arc::new(SeedPlanHandler(state.repos.clone()));
     let seed_package: Arc<dyn InternalHandler> = Arc::new(SeedPackageHandler(state.repos.clone()));
     let reevaluate: Arc<dyn InternalHandler> = Arc::new(ReevaluateHandler(state.clone()));
+    let sync: Arc<dyn InternalHandler> = Arc::new(SyncHandler(state.repos.clone()));
     let fanout: Arc<dyn InternalHandler> = Arc::new(FanoutHandler(state.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
@@ -441,6 +472,7 @@ fn start_workers(
         (kind::PROXY_SEED, "seed", seed),
         (kind::PROXY_SEED_PACKAGE, "seed-package", seed_package),
         (kind::POLICY_REEVALUATE, "reevaluate", reevaluate),
+        (kind::PROXY_SYNC, "sync", sync),
         (kind::RESCAN_FANOUT, "fanout", fanout),
     ] {
         for i in 0..n.max(1) {

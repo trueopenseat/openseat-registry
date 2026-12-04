@@ -1,6 +1,6 @@
 //! `upstream_files`: what proxy repositories observed upstream (AD-38).
 
-use super::{SqlStore, get, map_error, parsed, write_outbox};
+use super::{SqlStore, get, json_opt, map_error, parsed, write_outbox};
 use crate::model::{ObservedFile, Outbox, UpstreamFile};
 use crate::repo::{StoreResult, UpstreamRepo};
 use registry_types::Millis;
@@ -9,7 +9,7 @@ use registry_types::time::utc_date;
 use sqlx::any::AnyRow;
 
 const UPSTREAM_COLS: &str = "id, repo_id, package, version, filename, url, upstream_sha256, \
-    observed_at, refreshed_at";
+    observed_at, refreshed_at, meta";
 
 fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
     Ok(UpstreamFile {
@@ -22,17 +22,21 @@ fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
         upstream_sha256: get(r, "upstream_sha256")?,
         observed_at: get(r, "observed_at")?,
         refreshed_at: get(r, "refreshed_at")?,
+        meta: json_opt(r, "meta")?.unwrap_or(serde_json::Value::Null),
     })
 }
 
-impl UpstreamRepo for SqlStore {
-    async fn observe_upstream(
+impl SqlStore {
+    /// Records one package's observed files; with `checked`, also the
+    /// package's check time.
+    async fn observe(
         &self,
         repo: RepoId,
         package: &str,
         files: &[ObservedFile],
         outbox: Outbox,
         now: Millis,
+        checked: bool,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         // Files the upstream no longer lists are gone (yanked, deleted).
@@ -65,7 +69,8 @@ impl UpstreamRepo for SqlStore {
             .await
             .map_err(map_error)?;
         }
-        sqlx::query(
+        if checked {
+            sqlx::query(
             "INSERT INTO upstream_checks (repo_id, package, checked_at, found) VALUES ($1, $2, $3, $4)
              ON CONFLICT (repo_id, package) DO UPDATE
                 SET checked_at = excluded.checked_at, found = excluded.found",
@@ -77,14 +82,15 @@ impl UpstreamRepo for SqlStore {
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+        }
         for f in files {
             sqlx::query(
                 "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
-                    upstream_sha256, observed_at, refreshed_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+                    upstream_sha256, observed_at, refreshed_at, meta)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
                  ON CONFLICT (repo_id, package, version, filename) DO UPDATE
                     SET url = excluded.url, upstream_sha256 = excluded.upstream_sha256,
-                        refreshed_at = excluded.refreshed_at",
+                        refreshed_at = excluded.refreshed_at, meta = excluded.meta",
             )
             .bind(RowId::new().to_string())
             .bind(repo.to_string())
@@ -94,6 +100,7 @@ impl UpstreamRepo for SqlStore {
             .bind(f.url.clone())
             .bind(f.upstream_sha256.clone())
             .bind(now)
+            .bind((!f.meta.is_null()).then(|| f.meta.to_string()))
             .execute(&mut *tx)
             .await
             .map_err(map_error)?;
@@ -111,6 +118,30 @@ impl UpstreamRepo for SqlStore {
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())
+    }
+}
+
+impl UpstreamRepo for SqlStore {
+    async fn observe_upstream(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<()> {
+        self.observe(repo, package, files, outbox, now, true).await
+    }
+
+    async fn observe_upstream_listed(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<()> {
+        self.observe(repo, package, files, outbox, now, false).await
     }
 
     async fn upstream_file(
@@ -141,6 +172,18 @@ impl UpstreamRepo for SqlStore {
         )))
         .bind(repo.to_string())
         .bind(package.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(upstream_from).collect()
+    }
+
+    async fn all_upstream_files(&self, repo: RepoId) -> StoreResult<Vec<UpstreamFile>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {UPSTREAM_COLS} FROM upstream_files WHERE repo_id = $1
+             ORDER BY package, version, filename"
+        )))
+        .bind(repo.to_string())
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
