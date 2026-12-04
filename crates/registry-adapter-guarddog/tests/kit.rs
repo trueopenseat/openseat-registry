@@ -24,7 +24,9 @@ fn spawn_guarddog(tool: &Path) -> harness::Spawn {
             .arg(token_file)
             .arg("--guarddog")
             .arg(&tool)
-            .args(["--worker", "test-guarddog"]);
+            // GuardDog's sandbox, else a namespace, isolate the scans; a CI
+            // host with neither is allowed explicitly (review F12).
+            .args(["--worker", "test-guarddog", "--allow-unisolated"]);
         if std::env::var_os("REGISTRY_TEST_GUARDDOG_NO_SANDBOX").is_some() {
             c.arg("--no-sandbox");
         }
@@ -44,7 +46,11 @@ async fn guarddog_passes_the_kit_out_of_process() {
     );
     let mut h = ProcessHarness::new(root.path(), spawn_guarddog(&tool));
     let mut s = Subject::new("guarddog", "guarddog", "none", false);
-    s.fixtures = vec![FixtureType::pypi(), FixtureType::npm()];
+    s.fixtures = vec![
+        FixtureType::pypi(),
+        FixtureType::pypi_wheel(),
+        FixtureType::npm(),
+    ];
     s.tool = if real {
         registry_adapter_kit::REAL
     } else {
@@ -67,6 +73,12 @@ async fn guarddog_passes_the_kit_out_of_process() {
     );
     assert!(
         detail.contains("kitnpm: clean published, bad malicious"),
+        "{}",
+        show(&r)
+    );
+    // Review F38: and the malicious wheel.
+    assert!(
+        detail.contains("kitwheel: clean published, bad malicious"),
         "{}",
         show(&r)
     );
@@ -152,4 +164,94 @@ fn an_embedded_guarddog_is_refused_by_check() {
     let ok = text.replace("embedded = true\n", "");
     let c = registry_server::config::parse(&ok).unwrap();
     registry_server::app::check_config(&c).expect("an external guarddog is fine");
+}
+
+/// Starts the adapter binary on the replay against an unreachable
+/// registry, `GUARDDOG_REPLAY_NO_SANDBOX` making GuardDog's sandbox
+/// unavailable when `no_sandbox`, and returns its stderr lines until it
+/// exits or prints a line containing `until`.
+fn startup_lines(no_sandbox: bool, args: &[&str], until: &str) -> (Option<i32>, Vec<String>) {
+    let root = tempfile::tempdir().unwrap();
+    let tool = fixtures::replay("guarddog", &root.path().join("tool"));
+    let token = root.path().join("t");
+    std::fs::write(&token, "osr_x").unwrap();
+    let mut c =
+        std::process::Command::new(env!("CARGO_BIN_EXE_openseat-registry-adapter-guarddog"));
+    c.args(["--registry", "http://127.0.0.1:9", "--token-file"])
+        .arg(&token)
+        .arg("--guarddog")
+        .arg(&tool)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    if no_sandbox {
+        c.env("GUARDDOG_REPLAY_NO_SANDBOX", "1");
+    }
+    let mut child = c.spawn().unwrap();
+    let lines = read_until(&mut child, until);
+    let status = child.wait().unwrap();
+    (status.code(), lines)
+}
+
+/// Review F12 (decided 2026-12-04): scans run in GuardDog's sandbox when
+/// it works; without it and without a network namespace the adapter does
+/// not start unless the operator passes `--allow-unisolated`, and then it
+/// says that scans run without egress isolation.
+#[test]
+fn guarddog_scans_run_isolated_or_the_operator_says_so() {
+    let (_, lines) = startup_lines(false, &[], "scans run isolated");
+    assert!(
+        lines.iter().any(|l| l.contains("isolated: ToolSandbox")),
+        "{lines:?}"
+    );
+    let no_ns = ["--unshare", "/nonexistent/unshare"];
+    // Read to the end: the process exits by itself.
+    let (code, lines) = startup_lines(true, &no_ns, "\u{0}");
+    assert_eq!(code, Some(2), "refused to start: {lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("pass --allow-unisolated")),
+        "{lines:?}"
+    );
+    let mut allowed = no_ns.to_vec();
+    allowed.push("--allow-unisolated");
+    let (_, lines) = startup_lines(true, &allowed, "without egress isolation");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("runs without egress isolation")),
+        "{lines:?}"
+    );
+}
+
+/// The child's stderr lines until it exits, prints a line containing
+/// `until`, or 60 s pass (then it is killed): a test fails, never hangs.
+fn read_until(child: &mut std::process::Child, until: &str) -> Vec<String> {
+    use std::io::BufRead;
+    let err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in err.lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut lines = Vec::new();
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(l) => {
+                let done = l.contains(until);
+                lines.push(l);
+                if done {
+                    break;
+                }
+            }
+            // Exited (stderr closed), or out of time.
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    lines
 }

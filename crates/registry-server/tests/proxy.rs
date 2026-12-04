@@ -845,7 +845,19 @@ async fn proxy_configuration_and_upstream_failures() {
         up.set_down(false);
 
         // scanned_only lists published files only; a denied file leaves an
-        // upstream-mode listing.
+        // upstream-mode listing. Policy findings are held for review by
+        // default (story 3.4 review F33, owner decision); px denies them,
+        // as a repository may.
+        let r = reg
+            .send(
+                reg.http
+                    .put(format!("{}/api/v1/orgs/default/repos/px/policy", reg.base))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/toml")
+                    .body("api = 1\n[other_findings]\npolicy = \"deny\"\n"),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.json());
         up.add_stub("mixed", "1.0", None, 0);
         up.add_stub("mixed", "2.0", Some("findings"), 0);
         reg.proxy(
@@ -860,8 +872,11 @@ async fn proxy_configuration_and_upstream_failures() {
             reg.get(&file_path("strict", "mixed", "1.0")).await.status,
             StatusCode::OK
         );
+        // Its finding (kind policy) holds it for review (story 3.4 review
+        // F33): never served.
         let r = reg.get(&file_path("strict", "mixed", "2.0")).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.json());
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+        assert_eq!(r.json()["code"], "artifact.awaiting_review");
         let listed = reg
             .wait_json("/default/strict/simple/mixed/", |v| v["files"].is_array())
             .await;

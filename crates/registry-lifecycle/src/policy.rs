@@ -72,8 +72,13 @@ fn default_of(key: &str) -> Value {
         "vulnerabilities.deny_at" => json!("never"),
         "vulnerabilities.on_published" => json!("flag"),
         "vulnerabilities.flag_at" => json!("low"),
-        "other_findings.secret" | "other_findings.ai-risk" => json!("review"),
-        "other_findings.policy" => json!("deny"),
+        // Story 3.4 review F33 (owner decision, 2026-12-04): a `policy`
+        // finding (GuardDog's low and suspicious risk chains among them)
+        // holds the file for a reviewer by default, never rejects it; a
+        // repository can still set `deny`.
+        "other_findings.secret" | "other_findings.ai-risk" | "other_findings.policy" => {
+            json!("review")
+        }
         "allow.packages" => Value::Null,
         "min_age" => json!("0h"),
         "review.two_person" => json!(false),
@@ -798,7 +803,7 @@ impl PolicySet {
             }
             if v.verdict == "findings" && listed.is_empty() {
                 // A finding the adapter did not describe: fail closed as
-                // a policy finding (denied by default).
+                // a policy finding (held for review by default).
                 findings.push(FindingRef {
                     adapter: v.adapter.clone(),
                     id: format!("{}:findings", v.adapter),
@@ -1676,7 +1681,8 @@ mod tests {
             pkgs.decide(&input(&req, &clean, "goodpkg"), false),
             Outcome::Allow { .. }
         ));
-        // other_findings: policy denies by default, secret reviews.
+        // other_findings: policy and secret review by default (story 3.4
+        // review F33, owner decision); a set can still deny policy.
         let pol = [verdict(
             "osv",
             "findings",
@@ -1684,7 +1690,11 @@ mod tests {
             1,
         )];
         assert!(
-            matches!(PolicySet::builtin().decide(&input(&req, &pol, "p"), false), Outcome::Deny { rule, .. } if rule == "other_findings.policy")
+            matches!(PolicySet::builtin().decide(&input(&req, &pol, "p"), false), Outcome::NeedsReview { rule, .. } if rule == "other_findings.policy")
+        );
+        let strict = set("api = 1\n[other_findings]\npolicy = \"deny\"");
+        assert!(
+            matches!(strict.decide(&input(&req, &pol, "p"), false), Outcome::Deny { rule, .. } if rule == "other_findings.policy")
         );
         let sec = [verdict(
             "osv",
@@ -1695,10 +1705,15 @@ mod tests {
         assert!(
             matches!(PolicySet::builtin().decide(&input(&req, &sec, "p"), false), Outcome::NeedsReview { rule, .. } if rule == "other_findings.secret")
         );
-        // An undescribed `findings` verdict fails closed.
+        // An undescribed `findings` verdict fails closed: a policy
+        // finding, held for review by default, denied where policy is.
         let bare = [verdict("osv", "findings", json!([]), 1)];
         assert!(matches!(
             PolicySet::builtin().decide(&input(&req, &bare, "p"), false),
+            Outcome::NeedsReview { .. }
+        ));
+        assert!(matches!(
+            strict.decide(&input(&req, &bare, "p"), false),
             Outcome::Deny { .. }
         ));
         // 6. Minimum age before review; 7. review scopes.

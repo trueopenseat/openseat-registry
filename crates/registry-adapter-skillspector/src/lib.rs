@@ -12,7 +12,11 @@
 //!   (`SKILLSPECTOR_PROVIDER`, `SKILLSPECTOR_MODEL` and the provider's
 //!   credentials, in this process's environment, never the registry's).
 //!   A run whose model was unavailable is a failed attempt: the semantic
-//!   stage never answers with a static-only scan.
+//!   stage never answers with a static-only scan. Its report repeats the
+//!   static analyses' issues, so its verdict holds the static findings too
+//!   (same ids, `stage: semantic`): an exemption naming no adapter must
+//!   name both stages' findings (story 3.4 review F34, decided 2026-12-04;
+//!   keeping only the model's issues waits for a real-model run, E10).
 //!
 //! The registry decides who may see which bytes: a private repository's
 //! skill reaches the semantic stage only with `scanning.content_opt_in`
@@ -21,6 +25,7 @@
 //! quarantines by itself) unless SkillSpector names malware.
 
 use registry_worker_kit::envelope::{Envelope, Finding, FindingKind, Report, Severity};
+use registry_worker_kit::isolation::Isolation;
 use registry_worker_kit::scan_worker::{Failure, Scan, Stage, run_tool, short_hash, truncate};
 use registry_worker_kit::{BoxFuture, LeasedJob};
 use serde_json::{Map, Value};
@@ -75,10 +80,30 @@ pub struct SkillSpector {
     pub stages: BTreeMap<String, StageKind>,
     /// The semantic stage's model (`SKILLSPECTOR_MODEL` for its runs).
     pub model: Option<String>,
-    /// The hosts the semantic stage may reach besides loopback: its
-    /// registration's `egress_hosts` (none for a local model, egress
-    /// `none`).
-    pub egress_hosts: Vec<String>,
+    /// How the static stage is shut off from the network (review F12): a
+    /// network namespace, or nothing but the proxy variables when the
+    /// operator allowed it. The semantic stage is never put in a namespace
+    /// (it would cut off a loopback model): the proxy variables and
+    /// `NO_PROXY` hold it to loopback and its registration's hosts.
+    pub isolation: Isolation,
+}
+
+/// The hosts a job's registration lets the semantic stage reach besides
+/// loopback (story 3.4 review F15: the registry puts them in the payload
+/// beside `egress`): its `egress_hosts` when the egress is `content`,
+/// none otherwise.
+pub fn job_hosts(job: &LeasedJob) -> Vec<String> {
+    if job.payload["egress"] != "content" {
+        return Vec::new();
+    }
+    job.payload["egress_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|h| !h.is_empty() && !h.contains([',', '/', ' ', ':', '@']))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The data epoch of a stage: SkillSpector's rules ship with it; the
@@ -105,8 +130,16 @@ pub fn parse_version(text: &str) -> Option<String> {
 /// started without `--egress-host` cannot send a skill to a remote model,
 /// whatever `SKILLSPECTOR_PROVIDER` or its default names (INV-10). The
 /// registry's own variables are removed.
-fn command(tool: &Path, kind: StageKind, egress_hosts: &[String]) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(tool);
+fn command(
+    tool: &Path,
+    kind: StageKind,
+    egress_hosts: &[String],
+    isolation: &Isolation,
+) -> tokio::process::Command {
+    let mut c = match kind {
+        StageKind::Static => isolation.command(tool),
+        StageKind::Semantic => tokio::process::Command::new(tool),
+    };
     c.env_remove("OPENSEAT_REGISTRY_URL")
         .env_remove("OPENSEAT_WORKER_TOKEN_FILE");
     for v in [
@@ -134,7 +167,7 @@ fn command(tool: &Path, kind: StageKind, egress_hosts: &[String]) -> tokio::proc
 
 /// The tool's version, run without network.
 pub async fn tool_version(tool: &Path) -> Result<String, Failure> {
-    let mut c = command(tool, StageKind::Static, &[]);
+    let mut c = command(tool, StageKind::Static, &[], &Isolation::Unisolated);
     c.arg("--version");
     let r = run_tool(c, 64 * 1024).await?;
     match parse_version(&String::from_utf8_lossy(&r.stdout)) {
@@ -381,7 +414,7 @@ impl SkillSpector {
             media_types: [DEFAULT_MEDIA_TYPE.to_owned()].into(),
             stages: BTreeMap::new(),
             model: None,
-            egress_hosts: Vec::new(),
+            isolation: Isolation::Unisolated,
         }
     }
 
@@ -393,8 +426,9 @@ impl SkillSpector {
         kind: StageKind,
         target: &Path,
         dir: &Path,
+        hosts: &[String],
     ) -> tokio::process::Command {
-        let mut c = command(&self.tool, kind, &self.egress_hosts);
+        let mut c = command(&self.tool, kind, hosts, &self.isolation);
         c.arg("scan").arg(target).args(["--format", "json"]);
         match kind {
             StageKind::Static => {
@@ -470,7 +504,7 @@ impl SkillSpector {
                 return Err(Failure::new("skillspector.io", "cancelled while unpacking"));
             }
         };
-        let c = self.scan_command(kind, &target, dir.path());
+        let c = self.scan_command(kind, &target, dir.path(), &job_hosts(job));
         // SkillSpector exits non-zero when it recommends against a skill;
         // the report, not the exit code, is the answer. A run killed by a
         // signal is no answer at all.
@@ -715,8 +749,8 @@ mod tests {
         let mut s = SkillSpector::new("skillspector".into());
         s.model = Some("fixture/model".into());
         let dir = Path::new("/tmp/job");
-        let st = envs(&s.scan_command(StageKind::Static, &dir.join("skill"), dir));
-        let sem = envs(&s.scan_command(StageKind::Semantic, &dir.join("skill"), dir));
+        let st = envs(&s.scan_command(StageKind::Static, &dir.join("skill"), dir, &[]));
+        let sem = envs(&s.scan_command(StageKind::Semantic, &dir.join("skill"), dir, &[]));
         for e in [&st, &sem] {
             for v in [
                 "HTTP_PROXY",
@@ -735,14 +769,14 @@ mod tests {
         // A local model (egress none): loopback only.
         assert_eq!(sem["NO_PROXY"].as_deref(), Some("localhost,127.0.0.1,::1"));
         assert_eq!(sem["SKILLSPECTOR_MODEL"].as_deref(), Some("fixture/model"));
-        s.egress_hosts = vec!["llm.example".into()];
-        let sem = envs(&s.scan_command(StageKind::Semantic, &dir.join("skill"), dir));
+        let hosts = vec!["llm.example".to_owned()];
+        let sem = envs(&s.scan_command(StageKind::Semantic, &dir.join("skill"), dir, &hosts));
         assert_eq!(
             sem["no_proxy"].as_deref(),
             Some("localhost,127.0.0.1,::1,llm.example")
         );
         let args: Vec<String> = s
-            .scan_command(StageKind::Static, &dir.join("skill"), dir)
+            .scan_command(StageKind::Static, &dir.join("skill"), dir, &[])
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -965,5 +999,47 @@ mod tests {
             Err(Unpack::Cancelled)
         ));
         assert!(!d.path().join("s").exists());
+    }
+
+    fn payload_job(payload: serde_json::Value) -> LeasedJob {
+        LeasedJob {
+            id: "01890a5d-ac96-774b-bcce-b302099a8057".into(),
+            kind: "scan".into(),
+            pool: "scanners".into(),
+            fencing: 1,
+            attempt: 1,
+            lease_expires_at: String::new(),
+            lease_ttl_ms: 1000,
+            timeout_ms: 1000,
+            idempotency_key: "k".into(),
+            payload,
+        }
+    }
+
+    /// Review F15: the semantic stage reaches the hosts the registry names
+    /// in the job (egress `content`), and none for any other egress.
+    #[test]
+    fn the_registry_names_the_hosts() {
+        let content = payload_job(serde_json::json!({
+            "egress": "content", "egress_hosts": ["llm.example", "bad host", "a,b"]
+        }));
+        assert_eq!(job_hosts(&content), ["llm.example"]);
+        let none =
+            payload_job(serde_json::json!({ "egress": "none", "egress_hosts": ["llm.example"] }));
+        assert!(job_hosts(&none).is_empty());
+        assert!(job_hosts(&payload_job(serde_json::json!({}))).is_empty());
+    }
+
+    /// Review F12: the static stage runs in its namespace; the semantic
+    /// stage never does (a loopback model must stay reachable).
+    #[test]
+    fn only_the_static_stage_is_namespaced() {
+        let mut s = SkillSpector::new("skillspector".into());
+        s.isolation = Isolation::Namespace("/usr/bin/unshare".into());
+        let dir = Path::new("/tmp/job");
+        let st = s.scan_command(StageKind::Static, &dir.join("skill"), dir, &[]);
+        assert_eq!(st.as_std().get_program(), "/usr/bin/unshare");
+        let sem = s.scan_command(StageKind::Semantic, &dir.join("skill"), dir, &[]);
+        assert_eq!(sem.as_std().get_program(), "skillspector");
     }
 }

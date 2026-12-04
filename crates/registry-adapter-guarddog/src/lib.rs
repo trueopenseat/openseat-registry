@@ -8,16 +8,23 @@
 //! Egress is `none`: GuardDog is started with every proxy variable
 //! pointing at a closed local port, so the typosquatting cache it tries to
 //! refresh at start never leaves the host, and no `--metadata` is given
-//! (its metadata heuristics would need `metadata` egress).
+//! (its metadata heuristics would need `metadata` egress). Beyond that the
+//! scan runs isolated (review F12, defence in depth; INV-10 is enforced by
+//! the registry's scheduling): in GuardDog's kernel sandbox when it works,
+//! else in a network namespace when one can be had, else only with the
+//! operator's `--allow-unisolated` ([`registry_worker_kit::isolation`]).
 //!
 //! Verdicts: GuardDog's risk score labels a package `high_risk` when its
 //! source rules form an attack chain; that is `malicious`, every risk a
-//! `malware` finding. Lower-scored risks are `findings` of kind `policy`
-//! (policy denies them by default; `other_findings.policy` can hold them
-//! for review instead). Capability-only matches (a package that may use
-//! the network) are no finding.
+//! `malware` finding. Lower-scored risks (`low`, `suspicious`) are
+//! `findings` of kind `policy`, which policy holds for review by default
+//! (story 3.4 review F33, owner decision 2026-12-04: a heuristic signal
+//! never rejects by itself; a repository can set `other_findings.policy =
+//! "deny"`). Capability-only matches (a package that may use the network)
+//! are no finding.
 
 use registry_worker_kit::envelope::{Envelope, Finding, FindingKind, Report, Severity};
+use registry_worker_kit::isolation::Isolation;
 use registry_worker_kit::scan_worker::{Failure, Scan, Stage, run_tool, short_hash, truncate};
 use registry_worker_kit::{BoxFuture, LeasedJob};
 use serde_json::{Map, Value};
@@ -69,14 +76,16 @@ pub struct GuardDog {
     pub tool: PathBuf,
     /// Registry media type → ecosystem.
     pub media_types: BTreeMap<String, String>,
-    /// Pass `--no-sandbox` (hosts without GuardDog's kernel sandbox).
-    pub no_sandbox: bool,
+    /// How scans are shut off from the network: GuardDog's own sandbox,
+    /// a namespace (GuardDog then runs `--no-sandbox` inside it), or
+    /// nothing but the proxy variables.
+    pub isolation: Isolation,
 }
 
 /// The tool command with the network shut off (egress none) and the
 /// registry's own variables removed.
-fn command(tool: &PathBuf) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(tool);
+fn command(tool: &Path, isolation: &Isolation) -> tokio::process::Command {
+    let mut c = isolation.command(tool);
     c.env_remove("OPENSEAT_REGISTRY_URL")
         .env_remove("OPENSEAT_WORKER_TOKEN_FILE");
     for v in [
@@ -242,8 +251,8 @@ pub fn findings(report: &Value) -> Result<Vec<Finding>, Failure> {
 
 /// The tool's version (`guarddog --version`, its last line), run without
 /// network.
-pub async fn tool_version(tool: &PathBuf) -> Result<String, Failure> {
-    let mut c = command(tool);
+pub async fn tool_version(tool: &Path) -> Result<String, Failure> {
+    let mut c = command(tool, &Isolation::Unisolated);
     c.arg("--version");
     let r = run_tool(c, 64 * 1024).await?;
     let text = String::from_utf8_lossy(&r.stdout);
@@ -274,7 +283,31 @@ impl GuardDog {
                 .iter()
                 .map(|(m, e)| ((*m).to_owned(), (*e).to_owned()))
                 .collect(),
-            no_sandbox: false,
+            isolation: Isolation::Unisolated,
+        }
+    }
+
+    /// Whether GuardDog's kernel sandbox works here: a sandboxed scan of
+    /// an empty directory succeeds (GuardDog exits 1 when the sandbox is
+    /// unavailable and `--no-sandbox` is not given).
+    pub async fn sandbox_works(&self) -> bool {
+        let Ok(dir) = tempfile::tempdir() else {
+            return false;
+        };
+        let empty = dir.path().join("empty");
+        if std::fs::create_dir(&empty).is_err() {
+            return false;
+        }
+        let probe = Self {
+            isolation: Isolation::ToolSandbox,
+            ..self.clone()
+        };
+        let c = probe.scan_command("pypi", &empty, dir.path());
+        match tokio::time::timeout(std::time::Duration::from_secs(120), run_tool(c, MAX_OUTPUT))
+            .await
+        {
+            Ok(Ok(r)) => r.status.success() && serde_json::from_slice::<Value>(&r.stdout).is_ok(),
+            _ => false,
         }
     }
 
@@ -303,7 +336,7 @@ impl GuardDog {
     /// tool's temporary files go in `dir` too (`TMPDIR`), so the package
     /// it extracts goes when the job's directory does, even after a kill.
     pub fn scan_command(&self, eco: &str, path: &Path, dir: &Path) -> tokio::process::Command {
-        let mut c = command(&self.tool);
+        let mut c = command(&self.tool, &self.isolation);
         c.arg(eco)
             .arg("scan")
             .arg(path)
@@ -312,7 +345,7 @@ impl GuardDog {
             .env("TMPDIR", dir)
             .env("TEMP", dir)
             .env("TMP", dir);
-        if self.no_sandbox {
+        if self.isolation != Isolation::ToolSandbox {
             c.arg("--no-sandbox");
         }
         c
@@ -594,7 +627,8 @@ mod tests {
     /// job's directory.
     #[test]
     fn the_scan_has_no_network_and_a_private_temp_dir() {
-        let g = GuardDog::new("guarddog".into());
+        let mut g = GuardDog::new("guarddog".into());
+        g.isolation = Isolation::ToolSandbox;
         let dir = Path::new("/tmp/job-dir");
         let c = g.scan_command("pypi", &dir.join("package.tar.gz"), dir);
         let envs: BTreeMap<String, Option<String>> = c
@@ -664,5 +698,30 @@ mod tests {
         let e = g.scan(&stage, &j, f).await.unwrap_err();
         assert_eq!(e.code, "guarddog.tool_failed");
         assert!(e.message.contains("out of memory"), "{}", e.message);
+    }
+
+    /// Review F12: in a namespace GuardDog runs through `unshare` and
+    /// without its own sandbox; unisolated it runs without its sandbox.
+    #[test]
+    fn the_scan_runs_under_its_isolation() {
+        let mut g = GuardDog::new("guarddog".into());
+        g.isolation = Isolation::Namespace("/usr/bin/unshare".into());
+        let dir = Path::new("/tmp/job-dir");
+        let c = g.scan_command("npm", &dir.join("package.tgz"), dir);
+        assert_eq!(c.as_std().get_program(), "/usr/bin/unshare");
+        let args: Vec<String> = c
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..5],
+            ["--user", "--map-root-user", "--net", "--", "guarddog"]
+        );
+        assert_eq!(args.last().map(String::as_str), Some("--no-sandbox"));
+        g.isolation = Isolation::Unisolated;
+        let c = g.scan_command("npm", &dir.join("package.tgz"), dir);
+        assert_eq!(c.as_std().get_program(), "guarddog");
+        assert!(c.as_std().get_args().any(|a| a == "--no-sandbox"));
     }
 }

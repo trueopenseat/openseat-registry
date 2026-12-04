@@ -379,6 +379,16 @@ impl LeaseBackend {
     /// timeout plus `blob_urls.margin` from this grant.
     fn with_blob_url(&self, j: &Job) -> serde_json::Value {
         let mut payload = j.payload.clone();
+        // The registration's egress as it is now (story 3.4 review F15):
+        // the adapter checks where it sends content against these.
+        if j.kind == kind::SCAN
+            && let Some(s) = payload["adapter"]
+                .as_str()
+                .and_then(|a| self.lifecycle.scanner(a))
+        {
+            payload["egress"] = serde_json::Value::from(s.egress.as_str());
+            payload["egress_hosts"] = serde_json::json!(s.egress_hosts);
+        }
         if let (Some(signer), Some(digest)) = (self.repos.signer(), j.subject_digest)
             && j.kind == kind::SCAN
         {

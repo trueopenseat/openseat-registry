@@ -52,24 +52,38 @@ pub(super) async fn lease(St(state): St<State>, headers: HeaderMap, raw: Bytes) 
     // (`(jobs:lease, scanner/<name>)`; story 3.4): a capability
     // `adapter:<name>` it holds no grant for is dropped, so a push bridge
     // or adapter never takes a job whose result it could not post.
+    // Review F19 (decided 2026-12-04): when every `adapter:` capability
+    // it asked for is dropped the worker is refused (403, naming the
+    // first), never left to starve on `[]`; each one dropped while others
+    // remain is logged.
     if let Some(scanners) = c.lease_scanners() {
-        req.capabilities = granted(req.capabilities, &scanners);
+        let (kept, dropped) = granted(req.capabilities, &scanners);
+        let asked = dropped.len() + kept.iter().filter(|c| c.starts_with("adapter:")).count();
+        if asked > 0 && asked == dropped.len() {
+            let name = dropped[0].strip_prefix("adapter:").unwrap_or_default();
+            return Err(forbidden(Action::JobsLease, &Target::Scanner(name)).into());
+        }
+        for cap in &dropped {
+            tracing::warn!(
+                worker = %req.worker,
+                capability = %cap,
+                "a lease capability was dropped: the token holds no scanner/<adapter> grant for it"
+            );
+        }
+        req.capabilities = kept;
     }
     let jobs = state.lease.lease_in(req, pools).await?;
     Ok((StatusCode::OK, axum::Json(json!({ "jobs": jobs }))).into_response())
 }
 
-/// The lease capabilities kept for a caller granted `scanners`: every
+/// The lease capabilities kept for a caller granted `scanners` (every
 /// `adapter:<name>` it holds `scanner/<name>` for, and every capability
-/// that names no adapter (E06 runners' own).
-fn granted(capabilities: Vec<String>, scanners: &[String]) -> Vec<String> {
-    capabilities
-        .into_iter()
-        .filter(|cap| {
-            cap.strip_prefix("adapter:")
-                .is_none_or(|name| scanners.iter().any(|s| s == name))
-        })
-        .collect()
+/// that names no adapter: E06 runners' own), and those dropped.
+fn granted(capabilities: Vec<String>, scanners: &[String]) -> (Vec<String>, Vec<String>) {
+    capabilities.into_iter().partition(|cap| {
+        cap.strip_prefix("adapter:")
+            .is_none_or(|name| scanners.iter().any(|s| s == name))
+    })
 }
 
 #[derive(Deserialize)]
@@ -121,11 +135,11 @@ mod tests {
         let caps = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(
             granted(caps(&["adapter:a", "adapter:b", "os:linux"]), &caps(&["a"])),
-            caps(&["adapter:a", "os:linux"])
+            (caps(&["adapter:a", "os:linux"]), caps(&["adapter:b"]))
         );
         assert_eq!(
             granted(caps(&["adapter:a", "os:linux"]), &[]),
-            caps(&["os:linux"])
+            (caps(&["os:linux"]), caps(&["adapter:a"]))
         );
     }
 }

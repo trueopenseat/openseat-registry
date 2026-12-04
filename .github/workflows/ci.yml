@@ -88,8 +88,10 @@ jobs:
       # fixture scanner (the adapters-real-tools job runs the real tools).
       # Each report says how its tool ran (`tool`: native, real, replay or
       # synthesised). The matrix lists every reference adapter with pass or
-      # fail per scenario and fails unless OSV and GuardDog pass; the
-      # real-tools job checks GuardDog passed on the real tool.
+      # fail per scenario and fails unless every one passes. Only native and
+      # real runs count toward OKR-5 (story 3.4 review F38): here GuardDog
+      # is a replay, so the adapters-real-tools job is what proves OKR-5
+      # Passable.
       - name: Adapter breadth matrix
         run: cargo xtask adapter-matrix
       # Publish the kit's matrix.
@@ -125,12 +127,15 @@ jobs:
           "$RUNNER_TEMP/scanners/bin/pip" install --quiet --require-hashes -r .github/scanners/requirements.txt
           echo "REGISTRY_TEST_GUARDDOG=$RUNNER_TEMP/scanners/bin/guarddog" >>"$GITHUB_ENV"
           echo "REGISTRY_TEST_SKILLSPECTOR=$RUNNER_TEMP/scanners/bin/skillspector" >>"$GITHUB_ENV"
+      # OSV runs natively; GuardDog (sdist, wheel, npm) and SkillSpector's
+      # static stage on the real tools.
       - name: Kit over the real tools
-        run: cargo test -p registry-adapter-guarddog -p registry-adapter-skillspector --locked -- --nocapture
-      # OKR-5 evidence (story 3.4 review G1): GuardDog and SkillSpector's
-      # static stage passed the kit on the real tools, not on a replay.
-      - name: Real-tool reports passed
-        run: cargo xtask adapter-matrix --require-real guarddog,skillspector-static
+        run: cargo test -p registry-adapter-osv -p registry-adapter-guarddog -p registry-adapter-skillspector --locked -- --nocapture
+      # OKR-5 Passable on real runs only (story 3.4 review F38): OSV and
+      # GuardDog passed the kit natively or on the real tool. SkillSpector
+      # counts once its semantic stage runs on a real model.
+      - name: OKR-5 Passable on real runs
+        run: cargo xtask adapter-matrix --require-passable
       - name: Real-tool kit reports
         if: always()
         uses: actions/upload-artifact@v4

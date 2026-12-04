@@ -366,8 +366,11 @@ fn verdict(digest: registry_types::Digest, word: &str) -> NewVerdict {
     }
 }
 
+/// A `findings` verdict that describes no finding is a `policy` finding:
+/// held for a reviewer by default (story 3.4 review F33, owner decision
+/// 2026-12-04), never published or served.
 #[tokio::test]
-async fn a_findings_verdict_rejects_with_policy_denied() {
+async fn an_undescribed_findings_verdict_is_held_for_review() {
     let (_dir, lc, blobs, repo) = setup().await;
     let p = Principal::bootstrap_admin();
     let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"bad-1").await;
@@ -376,25 +379,17 @@ async fn a_findings_verdict_rejects_with_policy_denied() {
         .record_verdict(None, verdict(a.digest, "findings"))
         .await
         .unwrap();
-    assert_eq!(out[0].state, DecisionState::Rejected);
-    assert_eq!(out[0].reason.as_deref(), Some("lifecycle.policy_denied"));
+    assert_eq!(out[0].state, DecisionState::AwaitingReview);
     let e = lc
         .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
         .await
         .err()
         .unwrap();
-    assert_eq!(e.code, RegistryCode::ArtifactNotFound, "never served");
-    let rejected = lc
-        .store()
-        .events_after(0, 100, None, Some("decision.rejected"))
-        .await
-        .unwrap();
-    assert_eq!(rejected.len(), 1);
     assert_eq!(
-        rejected[0].reason.as_deref(),
-        Some("lifecycle.policy_denied")
+        e.code,
+        RegistryCode::ArtifactAwaitingReview,
+        "held, never served"
     );
-    assert_eq!(rejected[0].payload["detail"]["adapters"][0], "stub");
 }
 
 /// Owner ruling OQ-31 (story 3.1): a malicious first scan ends

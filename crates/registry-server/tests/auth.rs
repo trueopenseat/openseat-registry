@@ -1100,12 +1100,10 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
             Some(lease_body.clone()),
         )
         .await;
-        assert_eq!(r.status, StatusCode::OK);
-        assert_eq!(
-            r.json()["jobs"],
-            json!([]),
-            "another pool's job is invisible"
-        );
+        // It holds no grant on the adapter it asks for: refused (review
+        // F19), and another pool's job stays invisible either way.
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["detail"]["resource"], "scanner/stub");
         let scan = reg.jobs("scan").await;
         assert_eq!(scan[0]["pool"], "scanners");
         let job = scan[0]["id"].as_str().unwrap().to_owned();
@@ -1145,8 +1143,11 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
             Some(lease_body.clone()),
         )
         .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        assert_eq!(r.json()["jobs"], json!([]), "not its adapter's job");
+        // Review F19 (decided 2026-12-04): asking only for adapters it
+        // holds no grant for is refused, naming the adapter.
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(r.json()["code"], "auth.forbidden");
+        assert_eq!(r.json()["detail"]["resource"], "scanner/stub");
         assert_eq!(reg.jobs("scan").await[0]["attempts"], scan[0]["attempts"]);
         // Nor a worker of the pool granted no adapter at all (review G11).
         let r = call(
@@ -1157,12 +1158,21 @@ async fn crit6_worker_tokens_lease_their_pool_only() {
             Some(lease_body.clone()),
         )
         .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+        assert_eq!(reg.jobs("scan").await[0]["attempts"], scan[0]["attempts"]);
+        // Asking for its own adapter and another, it leases (the other is
+        // dropped and logged): nothing of osv's is queued here.
+        let mixed = json!({ "kinds": ["scan"], "capabilities": ["adapter:stub", "adapter:osv"], "max": 1, "wait": "100ms", "worker": "w" });
+        let r = call(
+            &reg,
+            Method::POST,
+            "/api/v1/jobs/lease",
+            Auth::Bearer(&other_adapter),
+            Some(mixed),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        assert_eq!(
-            r.json()["jobs"],
-            json!([]),
-            "a pool-only worker leases no scan"
-        );
+        assert_eq!(r.json()["jobs"], json!([]), "not its adapter's job");
         assert_eq!(reg.jobs("scan").await[0]["attempts"], scan[0]["attempts"]);
         // Nor does it keep another adapter's lease alive (review F18): a
         // heartbeat is refused like a result.

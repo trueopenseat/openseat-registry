@@ -218,19 +218,19 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
 
         // The script's facts reach the scanner: a `findings` verdict is
         // seen (the stub scanner reads a missing verdict as clean) and the
-        // upload ends rejected, as the native one does.
+        // upload is held for review (its finding is of kind policy; story
+        // 3.4 review F33), as the native one is, never served.
         let found = stub_archive("demo", "3.0", Some("findings"), None);
         for repo in ["stubs", "stars"] {
             let r = reg.upload(repo, "demo", "3.0", found.clone()).await;
             assert_eq!(r.status, StatusCode::CREATED, "{repo}: {}", r.json());
             let id = r.json()["decision_id"].as_str().unwrap().to_owned();
-            let d = reg.wait_state(&id, "rejected").await;
-            assert_eq!(d["reason"], "lifecycle.policy_denied", "{repo}: {d}");
+            let d = reg.wait_state(&id, "awaiting_review").await;
             assert_eq!(d["verdicts"][0]["verdict"], "findings", "{repo}: {d}");
             let r = reg
                 .get(&format!("/default/{repo}/files/demo/3.0/demo-3.0.tar.gz"))
                 .await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "{repo}");
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{repo}");
         }
 
         // A deterministic breach is fatal: rejected, never listed, never

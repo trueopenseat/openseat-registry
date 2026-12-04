@@ -76,8 +76,10 @@ pub fn fixture_star(name: &str, media_type: &str, purl_type: &str) -> String {
         .replace("pkg:generic/", &format!("pkg:{purl_type}/"))
 }
 
-/// PyPI distributions (registry media type, spine "Media types").
+/// PyPI sdists (registry media type, api-v1 "Media types").
 pub const PYPI_MEDIA_TYPE: &str = "application/vnd.openseat.pypi.sdist";
+/// PyPI wheels (api-v1 "Media types").
+pub const PYPI_WHEEL_MEDIA_TYPE: &str = "application/vnd.openseat.pypi.wheel";
 /// npm package tarballs.
 pub const NPM_MEDIA_TYPE: &str = "application/vnd.openseat.npm.tarball";
 /// Agent skill archives (E10 owns the repository type; the media type is
@@ -134,6 +136,20 @@ impl FixtureType {
         }
     }
 
+    /// PyPI wheels (zip): a clean module, and one whose `__init__.py`
+    /// sends the environment away and runs decoded code when imported
+    /// (story 3.4 review F38: OKR-5 asks for wheels as well as sdists).
+    pub fn pypi_wheel() -> Self {
+        Self {
+            repo_type: "kitwheel".into(),
+            media_type: PYPI_WHEEL_MEDIA_TYPE.into(),
+            star: fixture_star_zip("kitwheel", PYPI_WHEEL_MEDIA_TYPE, "pypi"),
+            clean: |n, v| pypi_wheel(n, v, false),
+            bad: |n, v| pypi_wheel(n, v, true),
+            bad_verdict: "malicious",
+        }
+    }
+
     /// npm tarballs: a clean module, and one whose `preinstall` sends the
     /// environment away.
     pub fn npm() -> Self {
@@ -168,6 +184,8 @@ fn manifest(name: &str, version: &str, verdict: &str) -> String {
 /// The malicious `setup.py` (also the input of the recorded GuardDog
 /// outputs in `fixtures/recorded/`).
 pub const EVIL_SETUP_PY: &str = include_str!("../fixtures/packages/evil-setup.py");
+/// The malicious wheel module (`<module>/__init__.py`).
+pub const EVIL_WHEEL_INIT: &str = include_str!("../fixtures/packages/evil-wheel-init.py");
 /// The malicious npm `index.js`.
 pub const EVIL_INDEX_JS: &str = include_str!("../fixtures/packages/evil-index.js");
 /// The network-calling skill script.
@@ -197,6 +215,99 @@ pub fn pypi_sdist(name: &str, version: &str, evil: bool) -> Vec<u8> {
         (&format!("{root}/PKG-INFO"), pkg_info.as_bytes()),
         (&format!("{root}/setup.py"), setup.as_bytes()),
         (&format!("{root}/{module}.py"), code.as_bytes()),
+    ])
+}
+
+/// [`fixture_star`] for zip archives too (a wheel): the Starlark stub reads
+/// `STUB.toml` from either.
+pub fn fixture_star_zip(name: &str, media_type: &str, purl_type: &str) -> String {
+    let star = fixture_star(name, media_type, purl_type);
+    let check = "if archive.format() != \"tar.gz\":";
+    assert!(star.contains(check), "the stub's format check");
+    star.replace(check, "if archive.format() not in (\"tar.gz\", \"zip\"):")
+}
+
+/// A `.zip` of entries, stored (not deflated: a replay finds
+/// [`EXFIL_HOST`] in its bytes), with a fixed time.
+pub fn zip_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (path, data) in entries {
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let offset = u32::try_from(out.len()).expect("a small zip");
+        let name = path.as_bytes();
+        let size = u32::try_from(data.len()).expect("a small member");
+        let common = |b: &mut Vec<u8>| {
+            b.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            b.extend_from_slice(&0u16.to_le_bytes()); // flags
+            b.extend_from_slice(&0u16.to_le_bytes()); // stored
+            b.extend_from_slice(&0u16.to_le_bytes()); // time
+            b.extend_from_slice(&0x21u16.to_le_bytes()); // date
+            b.extend_from_slice(&crc.sum().to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(
+                &u16::try_from(name.len())
+                    .expect("a short name")
+                    .to_le_bytes(),
+            );
+            b.extend_from_slice(&0u16.to_le_bytes()); // extra
+        };
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        common(&mut out);
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by unix
+        common(&mut central);
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal
+        central.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_offset = u32::try_from(out.len()).expect("a small zip");
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    let n = u16::try_from(entries.len()).expect("few members");
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(central.len())
+            .expect("a small zip")
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A PyPI wheel: `STUB.toml` (read by the kit's repository type only),
+/// `<module>/__init__.py` and the `.dist-info` files (the layout the
+/// recorded GuardDog runs scanned).
+pub fn pypi_wheel(name: &str, version: &str, evil: bool) -> Vec<u8> {
+    let module = name.replace('-', "_");
+    let info = format!("{module}-{version}.dist-info");
+    let init = if evil {
+        EVIL_WHEEL_INIT.to_owned()
+    } else {
+        "def add(a, b):\n    return a + b\n".to_owned()
+    };
+    let metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+    let wheel =
+        "Wheel-Version: 1.0\nGenerator: openseat-kit\nRoot-Is-Purelib: true\nTag: py3-none-any\n";
+    zip_stored(&[
+        (
+            "STUB.toml",
+            manifest(name, version, if evil { "malicious" } else { "clean" }).as_bytes(),
+        ),
+        (&format!("{module}/__init__.py"), init.as_bytes()),
+        (&format!("{info}/METADATA"), metadata.as_bytes()),
+        (&format!("{info}/WHEEL"), wheel.as_bytes()),
+        (&format!("{info}/RECORD"), b""),
     ])
 }
 
@@ -299,6 +410,14 @@ const RECORDED: &[(&str, &str)] = &[
         include_str!("../fixtures/recorded/guarddog-pypi-clean.json"),
     ),
     (
+        "guarddog-pypi-wheel-evil.json",
+        include_str!("../fixtures/recorded/guarddog-pypi-wheel-evil.json"),
+    ),
+    (
+        "guarddog-pypi-wheel-clean.json",
+        include_str!("../fixtures/recorded/guarddog-pypi-wheel-clean.json"),
+    ),
+    (
         "guarddog-npm-evil.json",
         include_str!("../fixtures/recorded/guarddog-npm-evil.json"),
     ),
@@ -358,9 +477,21 @@ fi
 if [ -z "$TMPDIR" ] || [ "$(dirname "$file")" != "$TMPDIR" ]; then
   echo "replay: TMPDIR is not the job's directory" >&2; exit 2
 fi
+# GuardDog's kernel sandbox: a host without it (GUARDDOG_REPLAY_NO_SANDBOX)
+# refuses every scan not run --no-sandbox, as GuardDog 3.2.0 does.
+if [ -n "$GUARDDOG_REPLAY_NO_SANDBOX" ] && [ "$6" != --no-sandbox ]; then
+  echo "Kernel-level sandbox is not available on this platform. Use --no-sandbox to scan without it." >&2; exit 1
+fi
+# The adapter's start-up probe of the sandbox: a scan of an empty directory.
+if [ -d "$file" ]; then cat "$here/guarddog-$eco-clean.json"; exit 0; fi
 if [ ! -f "$file" ]; then echo "no such archive: $file" >&2; exit 2; fi
-if gzip -dc "$file" 2>/dev/null | grep -q 198.51.100.7; then kind=evil; else kind=clean; fi
-cat "$here/guarddog-$eco-$kind.json"
+case "$file" in
+  *.whl) shape=-wheel
+         if grep -aq 198.51.100.7 "$file"; then kind=evil; else kind=clean; fi ;;
+  *) shape=
+     if gzip -dc "$file" 2>/dev/null | grep -q 198.51.100.7; then kind=evil; else kind=clean; fi ;;
+esac
+cat "$here/guarddog-$eco$shape-$kind.json"
 "#;
 
 /// Replays SkillSpector: `skillspector --version`, and `skillspector scan
@@ -485,5 +616,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Review F38: the wheel fixture is a zip, `STUB.toml` first, the bad
+    /// one naming the exfiltration host in its stored bytes; its kit type
+    /// reads zip archives.
+    #[test]
+    fn the_wheel_fixture_is_a_zip_with_the_manifest_first() {
+        let t = FixtureType::pypi_wheel();
+        for (bytes, bad) in [
+            ((t.clean)("kit-a", "1.0"), false),
+            ((t.bad)("kit-a", "1.0"), true),
+        ] {
+            assert_eq!(&bytes[..4], b"PK\x03\x04");
+            assert_eq!(&bytes[30..39], b"STUB.toml");
+            let has = bytes
+                .windows(EXFIL_HOST.len())
+                .any(|w| w == EXFIL_HOST.as_bytes());
+            assert_eq!(has, bad);
+        }
+        assert!(t.star.contains("not in (\"tar.gz\", \"zip\")"));
+        assert!(t.star.contains(PYPI_WHEEL_MEDIA_TYPE));
     }
 }

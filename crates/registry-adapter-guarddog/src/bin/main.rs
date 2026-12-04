@@ -17,6 +17,7 @@
 use clap::Parser;
 use registry_adapter_guarddog::{GuardDog, PINNED_GUARDDOG, VERSION, epoch, tool_version};
 use registry_worker_kit::HttpLeaseClient;
+use registry_worker_kit::isolation::{self, Isolation};
 use registry_worker_kit::scan_worker::{ScanWorker, Stage};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,9 +48,18 @@ struct Cli {
     /// media-type=pypi|npm, over the defaults (repeat).
     #[arg(long = "media-type")]
     media_types: Vec<String>,
-    /// Run GuardDog without its kernel sandbox (hosts that lack it).
+    /// Do not use GuardDog's kernel sandbox (a network namespace, or
+    /// `--allow-unisolated`, then isolates the scans).
     #[arg(long)]
     no_sandbox: bool,
+    /// The `unshare` command probed for a network namespace when
+    /// GuardDog's sandbox is not used.
+    #[arg(long, default_value = "unshare")]
+    unshare: PathBuf,
+    /// Start even when neither GuardDog's sandbox nor a network namespace
+    /// is available: scans then run without egress isolation (logged).
+    #[arg(long)]
+    allow_unisolated: bool,
     /// Jobs scanned at once.
     #[arg(long, default_value_t = 2)]
     max_concurrent: u32,
@@ -66,7 +76,6 @@ fn main() -> ExitCode {
         Err(e) => return fail(format!("{}: {e}", cli.token_file.display())),
     };
     let mut g = GuardDog::new(cli.guarddog.clone());
-    g.no_sandbox = cli.no_sandbox;
     for pair in &cli.media_types {
         let set = pair
             .split_once('=')
@@ -100,6 +109,24 @@ fn main() -> ExitCode {
         };
         if version != PINNED_GUARDDOG {
             eprintln!("warn: guarddog {version} is not the pinned {PINNED_GUARDDOG}");
+        }
+        // Egress isolation (review F12): GuardDog's sandbox, else a
+        // network namespace, else only when the operator allows none.
+        let sandbox = !cli.no_sandbox && g.sandbox_works().await;
+        let namespace = if sandbox {
+            None
+        } else if isolation::namespace_works(&cli.unshare).await {
+            Some(cli.unshare.clone())
+        } else {
+            None
+        };
+        g.isolation = match isolation::choose(sandbox, namespace, cli.allow_unisolated) {
+            Ok(i) => i,
+            Err(e) => return fail(e),
+        };
+        match &g.isolation {
+            Isolation::Unisolated => eprintln!("{}", isolation::unisolated_warning("guarddog")),
+            i => eprintln!("info: guarddog scans run isolated: {i:?}"),
         }
         let stage = Stage {
             name: cli.name.clone(),

@@ -245,19 +245,15 @@ fn main() -> ExitCode {
         Some("adapter-matrix") => {
             let dir = target_dir().join("conformance/adapter");
             let args: Vec<String> = std::env::args().skip(2).collect();
-            let real: Vec<String> = match args.as_slice() {
-                [] => Vec::new(),
-                [flag, labels] if flag == "--require-real" => labels
-                    .split(',')
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
+            let passable = match args.as_slice() {
+                [] => false,
+                [flag] if flag == "--require-passable" => true,
                 _ => {
-                    eprintln!("usage: cargo xtask adapter-matrix [--require-real <label,…>]");
+                    eprintln!("usage: cargo xtask adapter-matrix [--require-passable]");
                     return ExitCode::FAILURE;
                 }
             };
-            match adapter_matrix(&dir, &real) {
+            match adapter_matrix(&dir, passable) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(problems) => {
                     for p in problems {
@@ -268,7 +264,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: cargo xtask check-deps | adapter-matrix [--require-real <label,…>]");
+            eprintln!("usage: cargo xtask check-deps | adapter-matrix [--require-passable]");
             ExitCode::FAILURE
         }
     }
@@ -297,6 +293,14 @@ const MATRIX: &[(&str, Option<&str>)] = &[
 /// OKR-5 Passable: these adapters pass the kit.
 const PASSABLE: &[&str] = &["osv", "guarddog"];
 
+/// How a run counts toward OKR-5 (story 3.4 review F38, decided
+/// 2026-12-04): only on the adapter's own scanner (`native`) or the real
+/// tool (`real`); a `replay` or `synthesised` run is labelled and never
+/// counts. An adapter counts when every report of it passed so.
+fn counts(r: &serde_json::Value) -> bool {
+    report_passed(r) && (r["tool"] == "native" || r["tool"] == "real")
+}
+
 /// Whether a kit report passed: every scenario `pass`.
 fn report_passed(r: &serde_json::Value) -> bool {
     r["scenarios"]
@@ -305,8 +309,10 @@ fn report_passed(r: &serde_json::Value) -> bool {
 }
 
 /// The breadth matrix of the kit reports (crit 5): every reference
-/// adapter's label with pass or fail per scenario, and which OKR-5
-/// adapters pass. `Err` lists missing or failing reports.
+/// adapter's label with pass or fail per scenario and how its tool ran,
+/// and which OKR-5 adapters pass on real runs. The problems are missing
+/// or failing reports (OKR-5 Passable is enforced by
+/// [`require_passable`], where the real tools run).
 fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
     use serde_json::json;
     let mut rows = Vec::new();
@@ -326,7 +332,7 @@ fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
         }
         if let Some(a) = counts {
             let e = okr.entry(a).or_insert(true);
-            *e = *e && passed;
+            *e = *e && self::counts(r);
         }
         let scenarios: BTreeMap<String, serde_json::Value> = r["scenarios"]
             .as_object()
@@ -339,17 +345,12 @@ fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
             "embedded": r["embedded"], "version": r["version"], "passed": passed,
             // How the tool ran: native, real, replay or synthesised.
             "tool": r["tool"].as_str().unwrap_or("unknown"),
+            "counts_for_okr5": self::counts(r),
             "scenarios": scenarios,
         }));
     }
     let passing: Vec<&str> = okr.iter().filter(|(_, p)| **p).map(|(a, _)| *a).collect();
     let passable = PASSABLE.iter().all(|a| passing.contains(a));
-    if !passable {
-        problems.push(format!(
-            "OKR-5 Passable needs {} to pass",
-            PASSABLE.join(" and ")
-        ));
-    }
     let m = json!({
         "reports": rows,
         "okr5": { "adapters_passing": passing, "passable": passable },
@@ -357,19 +358,22 @@ fn matrix(reports: &[serde_json::Value]) -> (serde_json::Value, Vec<String>) {
     (m, problems)
 }
 
-/// Problems unless every report labelled in `labels` is there, passed,
-/// and ran the real tool (story 3.4 review G1: OKR-5 evidence is never a
-/// replay).
-fn require_real(reports: &[serde_json::Value], labels: &[String]) -> Vec<String> {
+/// Problems unless OKR-5 Passable holds on real runs: every report of
+/// the [`PASSABLE`] adapters is there, passed, and ran natively or on the
+/// real tool (story 3.4 review F38; the real-tools CI job).
+fn require_passable(reports: &[serde_json::Value]) -> Vec<String> {
     let mut problems = Vec::new();
-    for label in labels {
-        match reports.iter().find(|r| r["label"] == label.as_str()) {
-            None => problems.push(format!("no kit report for `{label}`")),
+    for (label, adapter) in MATRIX {
+        if !adapter.is_some_and(|a| PASSABLE.contains(&a)) {
+            continue;
+        }
+        match reports.iter().find(|r| r["label"] == *label) {
+            None => problems.push(format!("OKR-5 Passable: no kit report for `{label}`")),
             Some(r) if !report_passed(r) => {
-                problems.push(format!("`{label}` did not pass the kit"));
+                problems.push(format!("OKR-5 Passable: `{label}` did not pass the kit"));
             }
-            Some(r) if r["tool"] != "real" => problems.push(format!(
-                "`{label}` passed on a {} run, not the real tool",
+            Some(r) if !counts(r) => problems.push(format!(
+                "OKR-5 Passable: `{label}` passed on a {} run, which does not count",
                 r["tool"].as_str().unwrap_or("unknown")
             )),
             Some(_) => {}
@@ -379,10 +383,9 @@ fn require_real(reports: &[serde_json::Value], labels: &[String]) -> Vec<String>
 }
 
 /// Reads `<dir>/*.json` (the kit's reports), writes `<dir>/matrix.json`
-/// and prints one line per report. With `real` labels, it only checks
-/// that those reports passed on the real tool (and writes
-/// `matrix-real.json`).
-fn adapter_matrix(dir: &Path, real: &[String]) -> Result<(), Vec<String>> {
+/// and prints one line per report. With `passable` it only checks OKR-5
+/// Passable on real runs (and writes `matrix-real.json`).
+fn adapter_matrix(dir: &Path, passable: bool) -> Result<(), Vec<String>> {
     let mut reports = Vec::new();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| vec![format!("{}: {e} (run the kit tests first)", dir.display())])?;
@@ -401,8 +404,8 @@ fn adapter_matrix(dir: &Path, real: &[String]) -> Result<(), Vec<String>> {
         }
     }
     let (m, mut problems) = matrix(&reports);
-    if !real.is_empty() {
-        problems = require_real(&reports, real);
+    if passable {
+        problems = require_passable(&reports);
     }
     for r in m["reports"].as_array().into_iter().flatten() {
         let failing: Vec<&String> = r["scenarios"]
@@ -425,10 +428,11 @@ fn adapter_matrix(dir: &Path, real: &[String]) -> Result<(), Vec<String>> {
         );
     }
     println!("OKR-5 adapters passing: {}", m["okr5"]["adapters_passing"]);
-    let out = dir.join(if real.is_empty() {
-        "matrix.json"
-    } else {
+    println!("OKR-5 Passable on real runs: {}", m["okr5"]["passable"]);
+    let out = dir.join(if passable {
         "matrix-real.json"
+    } else {
+        "matrix.json"
     });
     std::fs::write(&out, serde_json::to_vec_pretty(&m).unwrap_or_default())
         .map_err(|e| vec![format!("{}: {e}", out.display())])?;
@@ -691,7 +695,8 @@ mod tests {
         use serde_json::json;
         let report = |label: &str, adapter: &str, result: &str| {
             json!({ "label": label, "adapter": adapter, "egress": "none", "embedded": false,
-                    "version": "1", "scenarios": { "envelope": { "result": "pass" }, "outage": { "result": result } } })
+                    "version": "1", "tool": "real",
+                    "scenarios": { "envelope": { "result": "pass" }, "outage": { "result": result } } })
         };
         let all: Vec<_> = super::MATRIX
             .iter()
@@ -725,23 +730,49 @@ mod tests {
         );
     }
 
-    /// Story 3.4 review G1: the real-tools gate refuses a replayed or
-    /// missing GuardDog report; the matrix shows how each tool ran.
+    /// Story 3.4 review G1, F38: OKR-5 counts only native and real runs;
+    /// replayed and synthesised ones are labelled and do not count (so
+    /// SkillSpector counts only once its semantic stage runs for real);
+    /// the real-tools gate refuses Passable on a replay.
     #[test]
-    fn okr5_evidence_needs_the_real_tool() {
+    fn okr5_counts_only_real_runs() {
         use serde_json::json;
         let report = |label: &str, tool: &str| {
             json!({ "label": label, "adapter": label, "egress": "none", "embedded": false,
                     "version": "1", "tool": tool, "scenarios": { "envelope": { "result": "pass" } } })
         };
-        let need = vec!["guarddog".to_owned()];
-        assert!(super::require_real(&[report("guarddog", "real")], &need).is_empty());
-        let p = super::require_real(&[report("guarddog", "replay")], &need);
+        let real = vec![
+            report("osv-binary", "native"),
+            report("osv-embedded", "native"),
+            report("guarddog", "real"),
+            report("skillspector-static", "real"),
+            report("skillspector-semantic", "synthesised"),
+            report("push-bridge-harbor-fixture", "native"),
+        ];
+        let (m, problems) = super::matrix(&real);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(m["okr5"]["adapters_passing"], json!(["guarddog", "osv"]));
+        assert_eq!(m["okr5"]["passable"], true);
+        assert!(super::require_passable(&real).is_empty());
+        let mut replayed = real.clone();
+        replayed[2] = report("guarddog", "replay");
+        let (m, problems) = super::matrix(&replayed);
+        assert!(
+            problems.is_empty(),
+            "a replay passes the matrix: {problems:?}"
+        );
+        assert_eq!(m["okr5"]["adapters_passing"], json!(["osv"]));
+        assert_eq!(m["okr5"]["passable"], false);
+        assert_eq!(m["reports"][2]["tool"], "replay");
+        assert_eq!(m["reports"][2]["counts_for_okr5"], false);
+        let p = super::require_passable(&replayed);
         assert!(p.iter().any(|p| p.contains("replay run")), "{p:?}");
-        let p = super::require_real(&[], &need);
-        assert!(p.iter().any(|p| p.contains("no kit report")), "{p:?}");
-        let (m, _) = super::matrix(&[report("guarddog", "replay")]);
-        assert_eq!(m["reports"][0]["tool"], "replay");
+        let p = super::require_passable(&real[2..]);
+        assert!(
+            p.iter()
+                .any(|p| p.contains("no kit report for `osv-binary`")),
+            "{p:?}"
+        );
     }
 
     /// E03: an adapter reaches the server only through the lease API; its

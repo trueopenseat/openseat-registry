@@ -45,6 +45,10 @@ fn spawn(tool: &Path, stage: &'static str) -> harness::Spawn {
                 "test-skillspector",
                 "--model",
                 "fixture/model",
+                // A namespace isolates the static stage where one can be
+                // had; hosts without (CI runners' AppArmor) are allowed
+                // explicitly (review F12).
+                "--allow-unisolated",
             ])
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -127,6 +131,8 @@ struct Both {
     root: tempfile::TempDir,
     semantic: harness::Spawn,
     semantic_child: Option<std::process::Child>,
+    /// How long a decision may take: longer on the real tool.
+    wait: Duration,
 }
 
 fn both_config(root: &Path, semantic: &str) -> String {
@@ -147,7 +153,7 @@ impl Both {
     async fn start(semantic: &str) -> (Self, Client) {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("kitskill.star"), FixtureType::skill().star).unwrap();
-        let (static_tool, _) = fixtures::tool_or_replay(
+        let (static_tool, real) = fixtures::tool_or_replay(
             "skillspector",
             "REGISTRY_TEST_SKILLSPECTOR",
             &root.path().join("tool-static"),
@@ -159,6 +165,11 @@ impl Both {
             root,
             semantic: spawn(&semantic_tool, "semantic"),
             semantic_child: None,
+            wait: if real {
+                Duration::from_secs(120)
+            } else {
+                registry_adapter_kit::WAIT
+            },
         };
         let c = both.start_all(semantic).await;
         (both, c)
@@ -173,6 +184,29 @@ impl Both {
         self.h.start_adapter(ep.clone(), token).await;
         let token_file = self.h.work.join("worker.token");
         self.semantic_child = Some((self.semantic)(&ep.base, &token_file, &self.h.work));
+        // Both stages announced their epochs before anything is uploaded,
+        // so every scan is keyed at them (the real tool takes seconds to
+        // start; a scan keyed before an announcement is another story's
+        // case, story 3.3).
+        let end = tokio::time::Instant::now() + self.wait;
+        loop {
+            let items = c.get("/api/v1/scanners").await.body;
+            let announced = |n: &str| {
+                items["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|i| i["name"] == n && i["state"]["db_epoch"].is_string())
+            };
+            if announced(STATIC) && announced(SEMANTIC) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "the stages never announced: {items}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         c
     }
 
@@ -244,7 +278,7 @@ async fn both_stages_judge_a_public_skill() {
         )
         .await;
     let d = c
-        .wait_decision(&id, registry_adapter_kit::WAIT, |d| {
+        .wait_decision(&id, both.wait, |d| {
             d["state"] != "scanning" && d["state"] != "staged"
         })
         .await
@@ -300,27 +334,42 @@ async fn private_skills_reach_a_model_only_with_consent() {
         )
         .await;
     let d = c
-        .wait_state(&id, "quarantined", registry_adapter_kit::WAIT)
+        .wait_state(&id, "quarantined", both.wait)
         .await
         .expect("the required semantic stage cannot see the file: fail closed");
     assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{d}");
-    // The static stage scanned it; the semantic stage got no job at all.
-    let static_job = c
-        .wait_decision(&id, registry_adapter_kit::WAIT, |d| {
-            verdict_of(d, STATIC).is_some()
-        })
-        .await
-        .expect("a static verdict");
-    assert_eq!(verdict_of(&static_job, STATIC).unwrap()["verdict"], "clean");
+    // The static stage is leased its job; the semantic stage gets no job
+    // at all. The static job ends either answered (a fast tool) or
+    // cancelled by the registry on a heartbeat, the decision being
+    // quarantined already (story 3.3: a scan no decision waits for is
+    // cancelled); a static verdict never releases the file.
+    let end = tokio::time::Instant::now() + both.wait;
+    let static_job = loop {
+        let jobs = c.scans_of(&digest, STATIC).await;
+        if jobs.first().is_some_and(|j| j["state"] == "done") || tokio::time::Instant::now() >= end
+        {
+            break jobs.first().cloned().unwrap_or_default();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(static_job["state"], "done", "{static_job}");
+    assert!(
+        static_job["attempts"].as_i64().is_some_and(|a| a >= 1),
+        "the static stage was leased the job: {static_job}"
+    );
+    let d = c.decision(&id).await;
+    if let Some(v) = verdict_of(&d, STATIC) {
+        assert_eq!(v["verdict"], "clean", "{d}");
+    }
     assert_eq!(
-        static_job["state"], "quarantined",
+        d["state"], "quarantined",
         "a clean static verdict never releases it while the semantic one is missing"
     );
     assert!(
         c.scans_of(&digest, SEMANTIC).await.is_empty(),
         "never leased: no job exists"
     );
-    assert!(verdict_of(&static_job, SEMANTIC).is_none());
+    assert!(verdict_of(&d, SEMANTIC).is_none());
 
     // The model made local (egress none): leased normally.
     let c = both.restart(SEMANTIC_LOCAL).await;
@@ -333,12 +382,12 @@ async fn private_skills_reach_a_model_only_with_consent() {
         )
         .await;
     let d = c
-        .wait_state(&id2, "published", registry_adapter_kit::WAIT)
+        .wait_state(&id2, "published", both.wait)
         .await
         .expect("both stages answer a local model's job");
     assert_eq!(verdict_of(&d, SEMANTIC).unwrap()["verdict"], "clean", "{d}");
     // The verdict is recorded before its job completes: wait for the job.
-    let end = tokio::time::Instant::now() + registry_adapter_kit::WAIT;
+    let end = tokio::time::Instant::now() + both.wait;
     let jobs = loop {
         let jobs = c.scans_of(&digest2, SEMANTIC).await;
         if jobs.first().is_some_and(|j| j["state"] == "done") || tokio::time::Instant::now() >= end
@@ -368,7 +417,7 @@ async fn private_skills_reach_a_model_only_with_consent() {
         )
         .await;
     let d = c
-        .wait_state(&id3, "published", registry_adapter_kit::WAIT)
+        .wait_state(&id3, "published", both.wait)
         .await
         .expect("opted in: the semantic stage is leased");
     assert!(verdict_of(&d, SEMANTIC).is_some(), "{d}");
@@ -392,7 +441,7 @@ async fn an_advisory_semantic_stage_never_holds_a_private_skill() {
         )
         .await;
     let d = c
-        .wait_state(&id, "published", registry_adapter_kit::WAIT)
+        .wait_state(&id, "published", both.wait)
         .await
         .expect("published on the static stage");
     assert!(verdict_of(&d, SEMANTIC).is_none(), "{d}");
@@ -438,4 +487,90 @@ fn the_adapter_refuses_an_unnamed_model_and_one_name_for_two_stages() {
     ]);
     assert_eq!(code, Some(2));
     assert!(err.contains("are both `x`"), "{err}");
+}
+
+/// Review F12 (decided 2026-12-04): without a network namespace the
+/// static stage does not start unless the operator passes
+/// `--allow-unisolated`, and then it says so; the semantic stage alone
+/// needs neither (a namespace would cut off a loopback model).
+#[test]
+fn the_static_stage_runs_isolated_or_the_operator_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fixtures::replay("skillspector", &dir.path().join("tool"));
+    let token = dir.path().join("t");
+    std::fs::write(&token, "osr_x").unwrap();
+    // stderr lines until the process exits or a line contains `until`.
+    let run = |args: &[&str], until: &str| {
+        let mut child = std::process::Command::new(env!(
+            "CARGO_BIN_EXE_openseat-registry-adapter-skillspector"
+        ))
+        .args(["--registry", "http://127.0.0.1:9", "--token-file"])
+        .arg(&token)
+        .arg("--skillspector")
+        .arg(&tool)
+        .args(["--unshare", "/nonexistent/unshare", "--model", "m"])
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+        let lines = read_until(&mut child, until);
+        (child.wait().unwrap().code(), lines)
+    };
+    let (code, lines) = run(&["--stage", "static"], "\u{0}");
+    assert_eq!(code, Some(2), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("pass --allow-unisolated")),
+        "{lines:?}"
+    );
+    let (_, lines) = run(
+        &["--stage", "static", "--allow-unisolated"],
+        "without egress isolation",
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("runs without egress isolation")),
+        "{lines:?}"
+    );
+    // The semantic stage alone starts without either: it leases (and
+    // here fails to reach the registry, which it says).
+    let (_, lines) = run(&["--stage", "semantic"], "could not announce");
+    assert!(
+        !lines.iter().any(|l| l.contains("egress isolation")),
+        "{lines:?}"
+    );
+}
+
+/// The child's stderr lines until it exits, prints a line containing
+/// `until`, or 60 s pass (then it is killed): a test fails, never hangs.
+fn read_until(child: &mut std::process::Child, until: &str) -> Vec<String> {
+    use std::io::BufRead;
+    let err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in err.lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut lines = Vec::new();
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(l) => {
+                let done = l.contains(until);
+                lines.push(l);
+                if done {
+                    break;
+                }
+            }
+            // Exited (stderr closed), or out of time.
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    lines
 }

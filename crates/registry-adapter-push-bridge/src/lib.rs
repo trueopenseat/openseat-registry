@@ -304,6 +304,38 @@ impl ScannerClient {
         .map_err(|e| scanner_error(e.to_string()))?
     }
 
+    /// Why this scanner may not be sent `payload`'s job: its host is not
+    /// loopback and not among the registration's `egress_hosts` the
+    /// registry put in the job (none for egress `none` or `metadata`).
+    pub fn host_refused(&self, payload: &Value) -> Option<String> {
+        let host = url_host(&self.base).map(|(_, h)| h).unwrap_or_default();
+        let named: Vec<&str> = if payload["egress"] == "content" {
+            payload["egress_hosts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if loopback(host) || named.iter().any(|n| n.eq_ignore_ascii_case(host)) {
+            return None;
+        }
+        Some(truncate(
+            &format!(
+                "the scanner at `{host}` is not a host the registration may send content to ({}, egress {})",
+                if named.is_empty() {
+                    "none named".to_owned()
+                } else {
+                    named.join(", ")
+                },
+                payload["egress"].as_str().unwrap_or("unknown")
+            ),
+            2000,
+        ))
+    }
+
     /// `GET /metadata`.
     pub async fn metadata(&self) -> Result<Value, Failure> {
         let a = self
@@ -603,6 +635,13 @@ impl Bridge {
             )
         };
         let p = &job.payload;
+        // The registry names the hosts this adapter's registration may
+        // send content to (`egress_hosts`, story 3.4 review F15): a
+        // scanner elsewhere never gets the signed URL. A scanner on
+        // loopback stays on this host.
+        if let Some(why) = self.client.host_refused(p) {
+            return Err(Failure::new("push_bridge.egress_refused", why));
+        }
         if !p["blob_url"].is_string() {
             return Err(Failure::new(
                 "push_bridge.blob_unreadable",
@@ -1288,5 +1327,49 @@ mod tests {
         )
         .await;
         assert_eq!(ended, Ended::NewEpoch);
+    }
+
+    /// Review F15 (decided 2026-12-04): the job carries the hosts its
+    /// registration may send content to; a scanner elsewhere fails the
+    /// job before anything is sent, a loopback scanner is on this host.
+    #[tokio::test]
+    async fn a_scanner_outside_the_registrations_hosts_gets_nothing() {
+        let m = meta();
+        let bridge = |base: &str| Bridge {
+            adapter: "hb".into(),
+            client: ScannerClient::new(base, None),
+            report_media_type: NATIVE.into(),
+            poll_interval: Duration::from_millis(100),
+            meta: m.clone(),
+        };
+        let mut j = job();
+        j.payload["blob_url"] = json!("https://r.example/-/blobs/sha256/x?sig=y");
+        j.payload["egress"] = json!("content");
+        j.payload["egress_hosts"] = json!(["scanner.example"]);
+        let e = bridge("https://elsewhere.example/api/v1")
+            .run(&m.stage("hb"), &j)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "push_bridge.egress_refused");
+        assert!(e.message.contains("elsewhere.example"), "{}", e.message);
+        // Named: it is called (here unreachable: a scanner error).
+        let e = bridge("https://scanner.example:9/api/v1")
+            .run(&m.stage("hb"), &j)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "jobs.scanner_error");
+        // A registration without content egress names no remote host.
+        j.payload["egress"] = json!("metadata");
+        let e = bridge("https://scanner.example/api/v1")
+            .run(&m.stage("hb"), &j)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "push_bridge.egress_refused");
+        assert!(
+            bridge("http://127.0.0.1:9/api/v1")
+                .client
+                .host_refused(&j.payload)
+                .is_none()
+        );
     }
 }
