@@ -94,6 +94,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-worker-kit",
             "registry-cli",
             "registry-ext",
+            "registry-eco-r",
             "registry-testkit",
             "registry-auth",
             "openseat-token",
@@ -126,6 +127,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "registry-adapter-push-bridge",
         &["registry-worker-kit", "registry-types", "openseat-error"],
     ),
+    // E05 story 5.1: native ecosystem types sit on the RepoType contract
+    // alone (ADR-003), as the stub does.
+    ("registry-eco-r", &["registry-repo", "registry-types"]),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",

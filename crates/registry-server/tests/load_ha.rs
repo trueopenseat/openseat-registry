@@ -111,7 +111,9 @@ async fn first_fetches(
     let mut runs = Vec::new();
     let mut served_at = BTreeMap::new();
     for file in load_files() {
-        if types.get(&file.repo_type).is_none() {
+        // v2 runs the stub's files: an ecosystem type's first fetch is
+        // load suite v1's (load.rs), over its own upstream fixture.
+        if file.repo_type != "stub" || types.get(&file.repo_type).is_none() {
             continue;
         }
         for (i, run) in file.runs.iter().enumerate() {

@@ -181,12 +181,18 @@ pub struct Repos<S> {
     /// Upstream metadata reads in progress, shared by the requests that
     /// wait on them.
     refreshes: proxy::Refreshes,
+    /// Root pre-scan rounds (story 5.1 review F28).
+    root_prescans: proxy::RootPrescans,
     signer: Option<Signer>,
     /// Wakes this process's job workers after an enqueue.
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// How long a root render with aggregates waits after a package render
+/// asked for it, so the package renders meanwhile share it (review F17).
+pub const ROOT_RENDER_DEBOUNCE_MS: i64 = 500;
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
 pub const UPLOAD_RETRY_AFTER_SECS: u64 = 1;
@@ -222,6 +228,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             ext_pool: ext_pool::ExtPool::new(ext_pool::DEFAULT_THREADS),
             upstream: upstream::Upstream::new(),
             refreshes: proxy::Refreshes::default(),
+            root_prescans: proxy::RootPrescans::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -347,6 +354,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t
             .normalise_name(up.0)
             .map_err(types::TypeError::into_error)?;
+        if let Some(code) = t.case_twin_code()
+            && let Some(twin) = self.store.package_case_twin(repo.id, &package).await?
+        {
+            return Err(types::TypeError::new(
+                code,
+                format!("`{package}` differs from the existing package `{twin}` only by case"),
+            )
+            .into_error());
+        }
         // Held until the upload is decided; over the limit the caller is
         // told to come back (503 + Retry-After).
         let _permit = self.uploads.clone().try_acquire_owned().map_err(|_| {
@@ -775,6 +791,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         self.render_docs(&repo, package).await?;
         let mut ob = Outbox::new();
+        // A type whose root lists every package's fields (aggregates,
+        // story 5.1) renders its root again after its packages' renders,
+        // debounced (review F17, AD-13): the package renders of a window
+        // share one root render, which reads every part once.
+        if package.is_some() && !self.repo_type(&repo)?.manifest().aggregates.is_empty() {
+            let mut root = registry_store::kinds::render_job(repo.id, None);
+            root.not_before = Some(self.clock.now() + ROOT_RENDER_DEBOUNCE_MS);
+            ob.job(root);
+        }
         if repo.kind != RepoKind::Virtual {
             for v in self.store.virtuals_with_member(repo.id).await? {
                 ob.job(registry_store::kinds::render_job(v, package));
@@ -856,13 +881,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .ok_or(StoreError::NotFound)?;
         let t = self.repo_type(repo)?;
-        let mode = if repo.kind == RepoKind::Proxy {
-            settings::RepoSettings::parse(repo.kind, &repo.config)
-                .map(|s| s.index_mode)
-                .unwrap_or_default()
-        } else {
-            settings::IndexMode::ScannedOnly
-        };
         // Read the seq first: everything read after it is at least as new.
         let seq = self.store.last_seq().await?;
         let ctx = RenderCtx {
@@ -870,45 +888,115 @@ impl<S: Store + Send + Sync> Repos<S> {
             public_url: self.public_url.clone(),
         };
         let docs = match package {
-            Some(pkg) => {
-                let files = match (repo.kind, mode) {
-                    (RepoKind::Virtual, _) => {
-                        // From what members record: a job never waits on
-                        // an upstream.
-                        self.virtual_live_files(repo, pkg, views::Upstream::Recorded, &mut false)
-                            .await?
-                            .0
-                    }
-                    (_, settings::IndexMode::ScannedOnly) => self.member_views(repo, pkg).await?,
-                    (_, settings::IndexMode::Upstream) => self.upstream_views(repo, pkg).await?,
-                };
-                if files.is_empty() {
-                    // Every variant stored under the package's keys goes
-                    // (host-api-v1 Route table).
-                    for (key, _) in t.package_doc_keys(pkg) {
-                        for variant in self.store.index_doc_variants(repo.id, &key).await? {
-                            self.store
-                                .delete_index_doc(repo.id, &key, &variant, seq)
-                                .await?;
-                        }
-                    }
-                    return Ok(());
-                }
-                let pkg = pkg.to_owned();
-                self.with_type(&t, move |t| t.render_package(&ctx, &pkg, &files))
-                    .await
-            }
+            Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
             None => {
                 let names = self.package_names(repo).await?;
-                self.with_type(&t, move |t| t.render_root(&ctx, &names))
+                let call_names = names.clone();
+                let call_ctx = ctx.clone();
+                let mut docs = self
+                    .with_type(&t, move |t| t.render_root(&call_ctx, &call_names))
                     .await
+                    .map_err(types::TypeError::into_render_error)?;
+                docs.extend(self.assemble_live(repo, &t, &ctx, &names, seq).await?);
+                docs
             }
-        }
-        .map_err(types::TypeError::into_render_error)?;
+        };
         if repo.kind == RepoKind::Virtual {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        self.store_docs(repo, &t, docs, seq).await
+    }
+
+    /// The files one package's documents are rendered from.
+    async fn package_files(&self, repo: &Repository, pkg: &str) -> Result<Vec<MemberFileView>> {
+        let mode = if repo.kind == RepoKind::Proxy {
+            settings::RepoSettings::parse(repo.kind, &repo.config)
+                .map(|s| s.index_mode)
+                .unwrap_or_default()
+        } else {
+            settings::IndexMode::ScannedOnly
+        };
+        match (repo.kind, mode) {
+            // From what members record: a job never waits on an upstream.
+            (RepoKind::Virtual, _) => Ok(self
+                .virtual_live_files(repo, pkg, views::Upstream::Recorded, &mut false)
+                .await?
+                .0),
+            (_, settings::IndexMode::ScannedOnly) => self.member_views(repo, pkg).await,
+            (_, settings::IndexMode::Upstream) => self.upstream_views(repo, pkg).await,
+        }
+    }
+
+    /// Renders and stores one package's docs, and its parts of the
+    /// aggregate root docs (story 5.1); a part it no longer has goes.
+    async fn render_package_docs(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        ctx: &RenderCtx,
+        pkg: &str,
+        seq: i64,
+    ) -> Result<()> {
+        let files = self.package_files(repo, pkg).await?;
+        let part_variant = format!("part:{pkg}");
+        let old_parts: Vec<String> = if t.manifest().aggregates.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .package_parts(repo.id, pkg)
+                .await?
+                .into_iter()
+                .map(|d| d.doc_key)
+                .collect()
+        };
+        if files.is_empty() {
+            // Every variant stored under the package's keys goes
+            // (host-api-v1 Route table), and its parts.
+            for (key, _) in t.package_doc_keys(pkg) {
+                for variant in self.store.index_doc_variants(repo.id, &key).await? {
+                    self.store
+                        .delete_index_doc(repo.id, &key, &variant, seq)
+                        .await?;
+                }
+            }
+            for key in old_parts {
+                self.store
+                    .delete_index_doc(repo.id, &key, &part_variant, seq)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
+        let docs = self
+            .with_type(t, move |t| t.render_package(&call_ctx, &call_pkg, &files))
+            .await
+            .map_err(types::TypeError::into_render_error)?;
+        let docs = qualify_parts(t.as_ref(), pkg, docs)?;
+        for key in old_parts {
+            if !docs
+                .iter()
+                .any(|d| d.key == key && d.variant == part_variant)
+            {
+                self.store
+                    .delete_index_doc(repo.id, &key, &part_variant, seq)
+                    .await?;
+            }
+        }
+        if repo.kind == RepoKind::Virtual {
+            self.view_renders
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.store_docs(repo, t, docs, seq).await
+    }
+
+    async fn store_docs(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        docs: Vec<types::Doc>,
+        seq: i64,
+    ) -> Result<()> {
         let script_digest = t.script_digest().map(str::to_owned);
         for doc in docs {
             let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
@@ -937,25 +1025,133 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
+    /// A stored document's bytes.
+    pub(crate) async fn doc_bytes(&self, digest: Digest) -> Result<Vec<u8>> {
+        use futures_util::StreamExt;
+        let mut body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = body.stream.next().await {
+            let chunk = chunk.map_err(|e| {
+                Error::new(
+                    RegistryCode::BlobUnavailable,
+                    format!("reading an index document: {e}"),
+                )
+            })?;
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    /// A live root render's aggregate docs (story 5.1): the listed
+    /// packages' stored parts, a package with none rendered first; and the
+    /// removal of a placeholder aggregate's docs no part names any more.
+    async fn assemble_live(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        ctx: &RenderCtx,
+        names: &[String],
+        seq: i64,
+    ) -> Result<Vec<types::Doc>> {
+        let aggregates = &t.manifest().aggregates;
+        if aggregates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listed: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let mut stored = self.store.index_doc_parts(repo.id).await?;
+        let with_part: std::collections::BTreeSet<String> = stored
+            .iter()
+            .filter_map(|d| d.variant.strip_prefix("part:").map(str::to_owned))
+            .collect();
+        // A listed package with no part and none of its own docs was never
+        // rendered: render it now. One whose render gave no part (every
+        // source yanked) has its docs, and is not rendered again.
+        let doc_keys: std::collections::HashSet<String> = self
+            .store
+            .list_index_docs(repo.id)
+            .await?
+            .into_iter()
+            .map(|d| d.doc_key)
+            .collect();
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|n| !with_part.contains(*n))
+            .filter(|n| {
+                !t.package_doc_keys(n)
+                    .iter()
+                    .any(|(k, _)| doc_keys.contains(k))
+            })
+            .collect();
+        if !missing.is_empty() {
+            for pkg in missing {
+                self.render_package_docs(repo, t, ctx, pkg, seq).await?;
+            }
+            stored = self.store.index_doc_parts(repo.id).await?;
+        }
+        let mut parts: Parts = BTreeMap::new();
+        for d in stored {
+            let Some(pkg) = d.variant.strip_prefix("part:") else {
+                continue;
+            };
+            if !listed.contains(pkg) {
+                continue;
+            }
+            let bytes = self.doc_bytes(d.digest).await?;
+            parts
+                .entry(d.doc_key)
+                .or_default()
+                .insert(pkg.to_owned(), bytes);
+        }
+        let docs = assemble(aggregates, &parts);
+        // A placeholder aggregate (one per binary target) whose parts are
+        // all gone takes its documents with it.
+        for d in self.store.list_index_docs(repo.id).await? {
+            if d.variant != DEFAULT_VARIANT || docs.iter().any(|n| n.key == d.doc_key) {
+                continue;
+            }
+            let ours = aggregates.iter().any(|a| {
+                a.key.contains('{')
+                    && (a.matches(&d.doc_key).is_some()
+                        || a.gzip_key
+                            .as_ref()
+                            .is_some_and(|g| types::match_pattern(g, &d.doc_key).is_some()))
+            });
+            if ours {
+                self.store
+                    .delete_index_doc(repo.id, &d.doc_key, DEFAULT_VARIANT, seq)
+                    .await?;
+            }
+        }
+        Ok(docs)
+    }
+
     pub(crate) async fn member_views(
         &self,
         repo: &Repository,
         pkg: &str,
     ) -> Result<Vec<MemberFileView>> {
-        Ok(self
-            .store
-            .open_member_files(repo.id, pkg)
-            .await?
-            .into_iter()
-            .map(|f| MemberFileView {
+        let mut out = Vec::new();
+        for f in self.store.open_member_files(repo.id, pkg).await? {
+            // A derived file (an E06 binary) is listed only while its
+            // source would serve: the gate refuses it otherwise (OQ-21).
+            if let Some(state) = self
+                .store
+                .derived_source_state(f.membership.decision_id)
+                .await?
+                && !matches!(state, DecisionState::Published | DecisionState::Yanked)
+            {
+                continue;
+            }
+            out.push(MemberFileView {
                 version: f.membership.version,
                 filename: f.membership.filename,
                 digest: Some(f.digest),
                 size: f.size,
                 yanked: f.membership.yanked,
                 facts: f.facts,
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
@@ -977,7 +1173,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect();
         for u in self.store.upstream_files(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
-            if out.contains_key(&key) {
+            if let Some(member) = out.get_mut(&key) {
+                // A fetched file keeps what the upstream says of it now
+                // (story 5.1 review F16: whether the upstream still lists
+                // it), beside its own facts.
+                if !u.meta.is_null()
+                    && let Some(facts) = member.facts.as_object_mut()
+                    && !facts.contains_key("upstream")
+                {
+                    facts.insert("upstream".to_owned(), u.meta.clone());
+                }
                 continue;
             }
             let refused = self
@@ -1002,12 +1207,108 @@ impl<S: Store + Send + Sync> Repos<S> {
                     digest,
                     size: 0,
                     yanked: false,
-                    facts: serde_json::json!({}),
+                    // What the upstream's index said about it (story
+                    // 5.1), under `upstream`, until it is fetched.
+                    facts: if u.meta.is_null() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::json!({ "upstream": u.meta })
+                    },
                 },
             );
         }
         Ok(out.into_values().collect())
     }
+}
+
+/// Parts of aggregate docs: concrete aggregate key → package → bytes.
+pub(crate) type Parts = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+
+/// Checks a package render's parts (story 5.1) and stores each under the
+/// package's own part variant: a part must belong to one of the type's
+/// aggregates.
+pub(crate) fn qualify_parts(
+    t: &dyn RepoType,
+    pkg: &str,
+    docs: Vec<types::Doc>,
+) -> Result<Vec<types::Doc>> {
+    docs.into_iter()
+        .map(|mut d| {
+            if d.variant == types::PART_VARIANT {
+                if !t
+                    .manifest()
+                    .aggregates
+                    .iter()
+                    .any(|a| a.matches(&d.key).is_some())
+                {
+                    return Err(Error::new(
+                        RegistryCode::ExtBadResult,
+                        "a package's part names no aggregate document of its type",
+                    )
+                    .with_detail(serde_json::json!({ "key": d.key })));
+                }
+                d.variant = format!("part:{pkg}");
+            }
+            Ok(d)
+        })
+        .collect()
+}
+
+/// The aggregate docs of `parts` (story 5.1): each concrete key's parts
+/// in package order (bytes), joined by the aggregate's separator, and its
+/// gzip without a timestamp, so the same parts give the same bytes. A key
+/// without placeholders is always written, empty when nothing is listed.
+pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<types::Doc> {
+    let mut out = Vec::new();
+    for a in aggregates {
+        let mut keys: Vec<&String> = parts.keys().filter(|k| a.matches(k).is_some()).collect();
+        let fixed = (!a.key.contains('{')).then(|| a.key.clone());
+        if let Some(k) = &fixed
+            && !keys.contains(&k)
+        {
+            keys.push(k);
+        }
+        for key in keys {
+            let mut body = Vec::new();
+            for (i, part) in parts
+                .get(key)
+                .into_iter()
+                .flat_map(|p| p.values())
+                .enumerate()
+            {
+                if i > 0 {
+                    body.extend_from_slice(a.separator.as_bytes());
+                }
+                body.extend_from_slice(part);
+            }
+            if let Some(gz) = a.gzip_for(key) {
+                out.push(types::Doc {
+                    key: gz,
+                    variant: DEFAULT_VARIANT.to_owned(),
+                    media_type: "application/gzip".to_owned(),
+                    bytes: gzip(&body),
+                });
+            }
+            out.push(types::Doc {
+                key: key.clone(),
+                variant: DEFAULT_VARIANT.to_owned(),
+                media_type: a.media_type.clone(),
+                bytes: body,
+            });
+        }
+    }
+    out
+}
+
+/// A gzip of `bytes` with no name and mtime 0: deterministic.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::default());
+    // Writing to memory does not fail.
+    let _ = e.write_all(bytes);
+    e.finish().unwrap_or_default()
 }
 
 /// What a download serves.

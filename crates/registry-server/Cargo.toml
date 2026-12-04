@@ -20,7 +20,11 @@ default = ["embedded-osv"]
 embedded-osv = ["dep:registry-adapter-osv"]
 # The stub repository type and the embedded stub adapter (registry-testkit).
 # Never on in a release build (AD-23, AD-36).
-test-fixtures = ["dep:registry-testkit", "registry-ext/test-fixtures"]
+test-fixtures = [
+    "dep:registry-testkit",
+    "registry-ext/test-fixtures",
+    "registry-eco-r/test-fixtures",
+]
 
 [dependencies]
 openseat-error.workspace = true
@@ -37,6 +41,8 @@ registry-repo.workspace = true
 registry-worker-kit.workspace = true
 registry-cli.workspace = true
 registry-ext.workspace = true
+# E05 story 5.1: the native `cran` repository type.
+registry-eco-r.workspace = true
 registry-testkit = { workspace = true, optional = true }
 registry-adapter-osv = { workspace = true, optional = true }
 axum.workspace = true
@@ -63,6 +69,9 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true
 sqlx.workspace = true
 registry-testkit.workspace = true
+registry-eco-r = { workspace = true, features = ["test-fixtures"] }
+flate2.workspace = true
+md-5.workspace = true
 
 [lints]
 workspace = true

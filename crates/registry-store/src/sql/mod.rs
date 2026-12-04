@@ -76,6 +76,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         12,
         include_str!("../../migrations/sqlite/0012_feed_quarantine.sql"),
     ),
+    // 0013 was left to story 4.3, 0015 is story 7.1's (E07).
+    (
+        14,
+        include_str!("../../migrations/sqlite/0014_upstream_meta.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -112,6 +117,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         12,
         include_str!("../../migrations/postgres/0012_feed_quarantine.sql"),
+    ),
+    // 0013 was left to story 4.3, 0015 is story 7.1's (E07).
+    (
+        14,
+        include_str!("../../migrations/postgres/0014_upstream_meta.sql"),
     ),
 ];
 

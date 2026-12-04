@@ -4,6 +4,7 @@
 use super::*;
 use crate::kinds::render_job;
 use registry_types::RepoKind;
+use registry_types::id::RowId;
 
 fn seen(version: &str, filename: &str, sha: Option<&str>) -> ObservedFile {
     ObservedFile {
@@ -11,6 +12,7 @@ fn seen(version: &str, filename: &str, sha: Option<&str>) -> ObservedFile {
         filename: filename.to_owned(),
         url: format!("http://upstream.invalid/{filename}"),
         upstream_sha256: sha.map(str::to_owned),
+        meta: serde_json::Value::Null,
     }
 }
 
@@ -334,4 +336,104 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(got.id, d2.id);
+}
+
+/// Story 5.1: an observation keeps what the upstream index said about the
+/// file (`meta`), a whole repository's observations read in one call, the
+/// packages' parts of aggregate docs are listed apart from served docs,
+/// and a decision that is not derived has no source state.
+pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
+    let o = org("acme");
+    s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+    let mut r = repo(&o, "cran-proxy");
+    r.kind = RepoKind::Proxy;
+    s.insert_repository(&r, Outbox::new(), T0).await.unwrap();
+    let meta = serde_json::json!({ "Imports": "R6, glue (>= 1.0)", "MD5sum": "ab" });
+    let mut f = seen("1.0.0", "praise_1.0.0.tar.gz", None);
+    f.meta = meta.clone();
+    s.observe_upstream(r.id, "praise", &[f], Outbox::new(), T0)
+        .await
+        .unwrap();
+    s.observe_upstream(
+        r.id,
+        "Rcpp",
+        &[seen("1.0.12", "Rcpp_1.0.12.tar.gz", None)],
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    let all = s.all_upstream_files(r.id).await.unwrap();
+    assert_eq!(all.len(), 2);
+    let praise = all.iter().find(|f| f.package == "praise").unwrap();
+    assert_eq!(praise.meta, meta, "meta round-trips");
+    let rcpp = all.iter().find(|f| f.package == "Rcpp").unwrap();
+    assert_eq!(rcpp.meta, serde_json::Value::Null, "no meta reads as null");
+
+    let doc = |key: &str, variant: &str, d: Digest| IndexDoc {
+        id: RowId::new(),
+        repo_id: r.id,
+        doc_key: key.to_owned(),
+        variant: variant.to_owned(),
+        digest: d,
+        media_type: "text/plain".to_owned(),
+        rendered_seq: 1,
+        script_digest: None,
+        updated_at: T0,
+    };
+    let blob = |d: Digest| Blob {
+        digest: d,
+        size: 2,
+        created_at: T0,
+    };
+    for (key, variant, n) in [
+        ("src/contrib/PACKAGES", "default", 40),
+        ("src/contrib/PACKAGES", "part:praise", 41),
+        ("src/contrib/PACKAGES", "part:Rcpp", 42),
+        ("bin/linux/t/4.5/src/contrib/PACKAGES", "part:praise", 43),
+        ("src/contrib/Archive/praise/", "default", 44),
+    ] {
+        s.put_index_doc(&doc(key, variant, digest(n)), &blob(digest(n)))
+            .await
+            .unwrap();
+    }
+    let parts = s.index_doc_parts(r.id).await.unwrap();
+    let mut got: Vec<(String, String)> = parts
+        .iter()
+        .map(|d| (d.doc_key.clone(), d.variant.clone()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            (
+                "bin/linux/t/4.5/src/contrib/PACKAGES".to_owned(),
+                "part:praise".to_owned()
+            ),
+            ("src/contrib/PACKAGES".to_owned(), "part:Rcpp".to_owned()),
+            ("src/contrib/PACKAGES".to_owned(), "part:praise".to_owned()),
+        ]
+    );
+    let mine: Vec<String> = s
+        .package_parts(r.id, "praise")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.doc_key)
+        .collect();
+    assert_eq!(
+        mine,
+        [
+            "bin/linux/t/4.5/src/contrib/PACKAGES",
+            "src/contrib/PACKAGES"
+        ],
+        "one package's parts only"
+    );
+
+    let (_, h) = org_and_repo(s, "hosted-r").await;
+    let w = stage_write(&h, "pkg", "1.0", digest(45));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("staged");
+    };
+    assert_eq!(s.derived_source_state(d.id).await.unwrap(), None);
 }

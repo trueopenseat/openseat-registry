@@ -1,0 +1,25 @@
+[package]
+name = "registry-eco-r"
+description = "The native `cran` repository type: CRAN-layout hosted, proxy and virtual repositories for pak and install.packages (E05 story 5.1; ADR-003: R is native)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-repo.workspace = true
+registry-types.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+tar.workspace = true
+md-5.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Source and binary package tarballs for tests (never in a release build).
+test-fixtures = []

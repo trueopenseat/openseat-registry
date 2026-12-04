@@ -89,6 +89,7 @@
         ]
       },
       "manifest": [
+        "aggregates",
         "api",
         "media_types",
         "name",
@@ -103,6 +104,7 @@
         "max_len"
       ],
       "route_keys": [
+        "filename",
         "key",
         "kind",
         "method",
@@ -194,7 +196,13 @@
           "ticks": 1000000,
           "wall_ms": 2000
         }
-      }
+      },
+      "aggregate_keys": [
+        "gzip_key",
+        "key",
+        "media_type",
+        "separator"
+      ]
     }
   ],
   "policy": [
