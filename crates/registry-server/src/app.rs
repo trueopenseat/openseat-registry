@@ -773,6 +773,7 @@ pub async fn start_with_clock(
                 registry_repo::proxy::TypeTimings {
                     metadata_refresh: config.cran.proxy.metadata_refresh.0,
                     sync: config.cran.proxy.sync.0,
+                    top_list: config.cran.proxy.top_list.clone(),
                 },
             )]
             .into_iter()

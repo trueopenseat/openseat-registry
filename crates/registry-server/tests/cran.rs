@@ -275,6 +275,25 @@ async fn crit1_a_hosted_repository_publishes_and_serves_source_packages() {
         reg.settle().await;
         let after = reg.get("/default/internal-r/src/contrib/PACKAGES").await;
         assert_eq!(text(&after), index, "a refused upload lists nothing");
+        // A name that differs from an existing one only by case is refused
+        // (review F24), naming the existing package.
+        let r = put(
+            &reg,
+            "internal-r",
+            "AcmeUtils",
+            "1.0.0",
+            source_package("AcmeUtils", "1.0.0", ""),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", text(&r));
+        assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
+        assert!(
+            text(&r).contains(
+                "cran.name_collision: `AcmeUtils` differs from the existing package `acmeutils`"
+            ),
+            "{}",
+            text(&r)
+        );
         // Each refusal is recorded as a rejected decision.
         let decided = reg.files("internal-r", "acmeutils").await;
         for v in ["2.0.0", "2.0.1", "2.0.2", "2.0.3"] {
@@ -1219,4 +1238,274 @@ async fn wait_synced(reg: &Reg, created: &Value) {
         !mine.is_empty() && mine.iter().all(|j| j["state"] == "done")
     })
     .await;
+}
+
+/// Starts a cran registry (OSV required) with `extra` config text.
+async fn start_r_with(b: Backend, extra: &str) -> (Reg, Arc<OffsetClock>) {
+    let clock = Arc::new(OffsetClock::at(midnight() + 22 * HOUR));
+    let dir = tempfile::tempdir().unwrap();
+    osv_db(&dir.path().join("osv-db"));
+    let text = config_text_timed(
+        b,
+        dir.path(),
+        &osv_scanner(&dir.path().join("osv-db")),
+        &format!("{FAST}\n{extra}"),
+    )
+    .await;
+    let reg = start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    (reg, clock)
+}
+
+/// Review F10: a fetched file whose bytes differ from its stanza's
+/// `MD5sum` fails the fetch (an integrity check): no decision, nothing
+/// served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_is_checked_against_the_upstream_md5sum() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("praise", "1.0.0", "");
+        up.swap_file(
+            "praise",
+            "1.0.0",
+            source_package("praise", "1.0.0", "Suggests: testthat\n"),
+        );
+        let reg = start_r(b).await;
+        proxy(
+            &reg,
+            "cran-proxy",
+            &up.url,
+            json!({ "first_fetch": { "hold": "1s" } }),
+        )
+        .await;
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise")
+        })
+        .await;
+        let r = reg
+            .get("/default/cran-proxy/src/contrib/praise_1.0.0.tar.gz")
+            .await;
+        assert_ne!(r.status, StatusCode::OK, "{}", text(&r));
+        let jobs = reg
+            .wait_jobs("proxy.fetch", |jobs| {
+                jobs.iter().any(|j| j["state"] == "dead")
+            })
+            .await;
+        let dead = jobs.iter().find(|j| j["state"] == "dead").unwrap();
+        assert_eq!(
+            dead["last_error"], "proxy.upstream_digest_mismatch",
+            "{dead}"
+        );
+        assert!(reg.files("cran-proxy", "praise").await.is_empty());
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F16 (INV-4): a package its upstream removed leaves the proxy's
+/// `PACKAGES`, fetched versions included, and stays reachable by its
+/// `Archive/` and exact paths and in the day's dated view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_the_upstream_removed_leaves_packages() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let praise = up.add_package("praise", "1.0.0", "");
+        up.add_package("glue", "1.7.0", "");
+        let (reg, clock) = start_r_at_day(b).await;
+        let cp = proxy(&reg, "cran-proxy", &up.url, json!({})).await;
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise")
+        })
+        .await;
+        let r = reg
+            .get("/default/cran-proxy/src/contrib/praise_1.0.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        reg.wait_file_state("cran-proxy", "praise", "1.0.0", "published")
+            .await;
+        wait_synced(&reg, &cp).await;
+
+        up.delist("praise");
+        clock.set(midnight() + 22 * HOUR + 2 * HOUR);
+        let index = reg
+            .wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+                !t.contains("Package: praise") && t.contains("Package: glue")
+            })
+            .await;
+        assert!(!index.contains("praise"), "{index}");
+        reg.wait_text("/default/cran-proxy/src/contrib/Archive/praise/", |t| {
+            t.contains("praise_1.0.0.tar.gz")
+        })
+        .await;
+        for path in [
+            "/default/cran-proxy/src/contrib/praise_1.0.0.tar.gz",
+            "/default/cran-proxy/src/contrib/Archive/praise/praise_1.0.0.tar.gz",
+        ] {
+            let r = reg.get(path).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}: {}", text(&r));
+            assert_eq!(r.body, praise, "{path}");
+        }
+        reg.wait_closed(DAY).await;
+        let dated = reg
+            .get(&format!("/default/cran-proxy@{DAY}/src/contrib/PACKAGES"))
+            .await;
+        assert!(
+            text(&dated).contains("Package: praise\nVersion: 1.0.0\n"),
+            "the day's view: {}",
+            text(&dated)
+        );
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F17 (AD-13): a package render asks for its repository's root
+/// render debounced, so the package renders of a window (a sync, a burst
+/// of publishes) share one root render, which reads every part once.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_renders_after_package_renders_are_debounced() {
+    use registry_store::{JobRepo, OrgRepo, RepositoryRepo};
+    for b in backends() {
+        let reg = start_r(b).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
+        reg.settle().await;
+        let state = reg.state();
+        let org = state.store.org_by_name("default").await.unwrap().unwrap();
+        let repo = state
+            .store
+            .repository_by_name(org.id, "internal-r")
+            .await
+            .unwrap()
+            .unwrap();
+        let job = state
+            .store
+            .job_by_key("index.render", &format!("render:{}:acmeutils", repo.id))
+            .await
+            .unwrap()
+            .expect("the package's render job");
+        let before = state.clock.now();
+        let ob = state.repos.render(&job).await.unwrap();
+        let root = ob
+            .jobs
+            .iter()
+            .find(|j| j.idempotency_key == format!("render:{}:/", repo.id))
+            .expect("a root render");
+        let not_before = root.not_before.expect("debounced");
+        assert!(
+            not_before >= before + registry_repo::ROOT_RENDER_DEBOUNCE_MS,
+            "{not_before} vs {before}"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Review F27: `seed top N` of a cran proxy takes the first N names of the
+/// operator's top list file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cran_proxy_seeds_from_the_operator_top_list() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("praise", "1.0.0", "");
+        up.add_package("glue", "1.7.0", "");
+        up.add_package("R6", "2.5.1", "");
+        let list = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            list.path(),
+            "# most installed first\nglue\n\nnot a name\nR6\nglue\npraise\n",
+        )
+        .unwrap();
+        let (reg, _clock) = start_r_with(
+            b,
+            &format!("[cran.proxy]\ntop_list = \"{}\"\n", list.path().display()),
+        )
+        .await;
+        proxy(&reg, "cran-proxy", &up.url, json!({})).await;
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: R6")
+        })
+        .await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/cran-proxy/seeds",
+                json!({ "top": 2 }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+        reg.wait_file_state("cran-proxy", "glue", "1.7.0", "published")
+            .await;
+        reg.wait_file_state("cran-proxy", "R6", "2.5.1", "published")
+            .await;
+        assert!(
+            reg.files("cran-proxy", "praise").await.is_empty(),
+            "third on the list"
+        );
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F29 and F28: a proxy that has synced serves its root at once
+/// from what it knows and syncs in the background; the sync is followed by
+/// a bounded pre-scan of names it fetched before, and of no others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_proxy_serves_its_root_at_once_and_prescans_known_names() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("praise", "1.0.0", "");
+        up.add_package("R6", "2.5.1", "");
+        let (reg, clock) = start_r_at_day(b).await;
+        let cp = proxy(&reg, "cran-proxy", &up.url, json!({})).await;
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise")
+        })
+        .await;
+        let r = reg
+            .get("/default/cran-proxy/src/contrib/praise_1.0.0.tar.gz")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        reg.wait_file_state("cran-proxy", "praise", "1.0.0", "published")
+            .await;
+        wait_synced(&reg, &cp).await;
+        reg.settle().await;
+
+        up.add_package("praise", "1.1.0", "");
+        up.add_package("R6", "2.6.0", "");
+        up.set_index_delay(5_000);
+        clock.set(midnight() + 22 * HOUR + 2 * HOUR);
+        let t0 = std::time::Instant::now();
+        let r = reg.get("/default/cran-proxy/src/contrib/PACKAGES").await;
+        let took = t0.elapsed();
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        assert!(
+            took < std::time::Duration::from_millis(2_500),
+            "served at once, not after the 5 s sync ({took:?})"
+        );
+        assert!(
+            text(&r).contains("Package: praise\nVersion: 1.0.0"),
+            "what is known: {}",
+            text(&r)
+        );
+        // The background sync, then its pre-scan of praise (fetched
+        // before); never R6 (never fetched).
+        reg.wait_file_state("cran-proxy", "praise", "1.1.0", "published")
+            .await;
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: praise\nVersion: 1.1.0")
+        })
+        .await;
+        assert!(
+            reg.files("cran-proxy", "R6").await.is_empty(),
+            "{:?}",
+            reg.files("cran-proxy", "R6").await
+        );
+        reg.stop().await;
+        up.stop();
+    }
 }

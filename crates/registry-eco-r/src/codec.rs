@@ -4,7 +4,7 @@
 
 use crate::dcf;
 use crate::{compare_r_versions, is_name, is_version, source_filename};
-use registry_repo::types::{TypeError, UpstreamCodec, UpstreamEntry, UpstreamIndex};
+use registry_repo::types::{FetchCheck, TypeError, UpstreamCodec, UpstreamEntry, UpstreamIndex};
 use serde_json::{Map, Value};
 use std::io::Read;
 
@@ -132,6 +132,22 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
     ))
 }
 
+/// The key under an observation's meta that says the upstream's index no
+/// longer lists the file (review F16): it is downloadable under `Archive/`
+/// only, and a proxy in `upstream` index mode lists in `PACKAGES` exactly
+/// what the upstream lists (INV-4).
+pub const ARCHIVED: &str = "archived";
+
+/// `meta` marked as an archived observation.
+fn archived_meta(meta: Value) -> Value {
+    let mut m = match meta {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    m.insert(ARCHIVED.to_owned(), Value::Bool(true));
+    Value::Object(m)
+}
+
 /// The `{package}_{version}.tar.gz` links of an `Archive/<package>/`
 /// listing (an HTTP server's directory index).
 fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
@@ -161,10 +177,34 @@ fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
             filename: file.to_owned(),
             url: file.to_owned(),
             sha256: None,
-            meta: Value::Null,
+            meta: archived_meta(Value::Null),
         });
     }
     out
+}
+
+/// A fetched file's MD5 against its stanza's `MD5sum` (review F10): an
+/// integrity check, not a security pin (the same upstream writes both).
+struct Md5Check {
+    expected: String,
+    md5: md5::Md5,
+}
+
+impl FetchCheck for Md5Check {
+    fn update(&mut self, chunk: &[u8]) {
+        use md5::Digest as _;
+        self.md5.update(chunk);
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), String> {
+        use md5::Digest as _;
+        let got = hex::encode(self.md5.finalize());
+        if got == self.expected {
+            Ok(())
+        } else {
+            Err(format!("MD5 {got}, the index says {}", self.expected))
+        }
+    }
 }
 
 impl UpstreamCodec for CranCodec {
@@ -210,6 +250,17 @@ impl UpstreamCodec for CranCodec {
         compare_r_versions(a, b)
     }
 
+    fn fetch_check(&self, meta: &Value) -> Option<Box<dyn FetchCheck>> {
+        use md5::Digest as _;
+        let expected = meta["MD5sum"].as_str()?.trim().to_ascii_lowercase();
+        (expected.len() == 32 && expected.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+            Box::new(Md5Check {
+                expected,
+                md5: md5::Md5::new(),
+            }) as Box<dyn FetchCheck>
+        })
+    }
+
     fn index_url(&self, base: &str) -> Option<String> {
         Some(self.package_url(base, ""))
     }
@@ -231,7 +282,8 @@ impl UpstreamCodec for CranCodec {
     /// A version the index no longer lists stays downloadable under
     /// `Archive/` (CRAN moves superseded and removed versions there):
     /// one known at its index location moves to its Archive URL, one known
-    /// there already stays, its recorded digest with it.
+    /// there already stays, its recorded digest with it; either is marked
+    /// archived, so it leaves `PACKAGES`.
     fn sync_merge(
         &self,
         base: &str,
@@ -252,6 +304,7 @@ impl UpstreamCodec for CranCodec {
             if !k.url.starts_with(&archive) {
                 k.url = format!("{archive}{}", k.filename);
             }
+            k.meta = archived_meta(k.meta);
             out.push(k);
         }
         out.sort_by(|a, b| compare_r_versions(&a.version, &b.version));
@@ -358,6 +411,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_is_checked_against_the_md5sum() {
+        let meta = serde_json::json!({ "MD5sum": "9E107D9D372BB6826BD81D3542A419D6" });
+        let mut c = CranCodec.fetch_check(&meta).unwrap();
+        c.update(b"The quick brown fox ");
+        c.update(b"jumps over the lazy dog");
+        assert_eq!(c.finish(), Ok(()));
+        let mut c = CranCodec.fetch_check(&meta).unwrap();
+        c.update(b"other bytes");
+        assert!(c.finish().unwrap_err().contains("the index says"));
+        assert!(
+            CranCodec
+                .fetch_check(&serde_json::json!({ "MD5sum": "xyz" }))
+                .is_none()
+        );
+        assert!(CranCodec.fetch_check(&Value::Null).is_none());
+    }
+
+    #[test]
     fn archive_listings_give_older_versions() {
         let html = r#"<html><body><a href="?C=N;O=D">Name</a>
 <a href="praise_0.9.tar.gz">praise_0.9.tar.gz</a> 2015
@@ -403,6 +474,9 @@ mod tests {
         let mut known = known;
         known[1].sha256 = Some("ab".repeat(32));
         let got = CranCodec.sync_merge(base, "praise", current, known);
+        assert_eq!(got[0].meta[ARCHIVED], true, "carried over: archived");
+        assert_eq!(got[1].meta[ARCHIVED], true);
+        assert_eq!(got[2].meta[ARCHIVED], Value::Null, "listed now");
         assert_eq!(
             got[1].sha256.as_deref(),
             Some("ab".repeat(32).as_str()),

@@ -316,6 +316,14 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<&str>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
+    /// A package of the repository, open or not, whose name equals
+    /// `package` ignoring ASCII case but differs from it (story 5.1
+    /// review F24).
+    fn package_case_twin(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Every membership row of a decision, open or closed, by `added_seq`.
     fn memberships_of_decision(
         &self,

@@ -466,11 +466,18 @@ fn stanza(package: &str, f: &MemberFileView) -> BTreeMap<String, String> {
     out
 }
 
-/// The newest file that is not yanked.
+/// Whether the upstream's index no longer lists the file (a proxy's
+/// observation, review F16): `Archive/` only.
+fn archived_upstream(f: &MemberFileView) -> bool {
+    f.facts["upstream"][codec::ARCHIVED] == true
+}
+
+/// The newest file that is not yanked and that the upstream (if any)
+/// still lists.
 fn current<'a>(files: &[&'a MemberFileView]) -> Option<&'a MemberFileView> {
     files
         .iter()
-        .filter(|f| !f.yanked)
+        .filter(|f| !f.yanked && !archived_upstream(f))
         .max_by(|a, b| compare_r_versions(&a.version, &b.version))
         .copied()
 }
@@ -719,6 +726,12 @@ impl RepoType for CranType {
 
     fn upstream(&self) -> Option<&dyn UpstreamCodec> {
         Some(&CranCodec)
+    }
+
+    /// `Rcpp` and `rcpp` are distinct names to R, but CRAN refuses a new
+    /// name that differs from an existing one only by case (review F24).
+    fn case_twin_code(&self) -> Option<&str> {
+        Some("cran.name_collision")
     }
 }
 

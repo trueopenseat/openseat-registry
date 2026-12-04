@@ -22,6 +22,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const CRAN_SRC: &str = "application/vnd.openseat.cran.source";
+
+/// A fixture OSV database with one CRAN advisory (an empty one pauses the
+/// adapter), as cran.rs writes it.
+fn osv_db(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("MAL-2030-0001.json"),
+        serde_json::to_vec(&json!({
+            "id": "MAL-2030-0001",
+            "summary": "Malicious code in evilr",
+            "affected": [{ "package": { "ecosystem": "CRAN", "name": "evilr" },
+                "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoadFile {
@@ -146,13 +165,18 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         let up = StubUpstream::start().await;
         let cran_up = CranUpstream::start().await;
         let reg = if cran {
-            // Story 5.1: a required adapter for R source packages, run
-            // per run below with the run's scan delay.
+            // Story 5.1 crit 3 and 7 (review F30): the OSV adapter, required
+            // and embedded, scans R source packages, as cran.rs runs it.
             let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("osv-db");
+            osv_db(&db);
             let text = common::config_text_timed(
                 common::Backend::Sqlite,
                 dir.path(),
-                "[scanners.stub]\nrequired = true\nmedia_types = [\"application/vnd.openseat.cran.source\"]\negress = \"none\"\n",
+                &format!(
+                    "[scanners.osv]\nrequired = true\nmedia_types = [\"{CRAN_SRC}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\n",
+                    db.display()
+                ),
                 &format!("{}\n[first_fetch]\nretry_after = \"1s\"\n", common::TIMINGS),
             )
             .await;
@@ -170,7 +194,6 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         for (i, run) in file.runs.iter().enumerate() {
             let repo = format!("load-{i}");
             let delay = u64::try_from(dur(&run.scan_delay).as_millis()).unwrap();
-            let mut stop_adapter = None;
             if cran {
                 // Upstream before the proxy exists: its create-time sync
                 // lists them (a per-package read never reads the index).
@@ -188,19 +211,9 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     )
                     .await;
                 assert_eq!(r.status.as_u16(), 201, "{}", r.json());
-                let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
-                    &reg.base, &reg.token,
-                ));
-                let adapter =
-                    registry_testkit::StubAdapter::new(client, "stub", "1", &format!("load-{i}"))
-                        .scripted(registry_testkit::Script {
-                            verdict: Some("clean".into()),
-                            delay: Some(Duration::from_millis(delay)),
-                            fail: false,
-                        });
-                let (tx, rx) = tokio::sync::watch::channel(false);
-                tokio::spawn(adapter.run(rx));
-                stop_adapter = Some(tx);
+                // The embedded OSV adapter scans as fast as it can: no
+                // scripted delay (the run's `scan_delay` must be 0s).
+                assert_eq!(delay, 0, "{}: cran runs scan with OSV", run.name);
             } else {
                 reg.proxy(
                     &repo,
@@ -247,9 +260,6 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     .or_default()
                     .push(ms);
             }
-            if let Some(tx) = stop_adapter {
-                let _ = tx.send(true);
-            }
             // A run whose scans end within the hold serves every file, none
             // answered 503 (story 5.1 crit 7: installs succeed).
             if run.name == "first-fetch-within-hold" {
@@ -271,6 +281,23 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                 "outcomes": counts,
                 "wall_ms": u64::try_from(started.elapsed().as_millis()).unwrap(),
             }));
+        }
+        if cran {
+            // The OSV adapter decided them (review F30), not a stub.
+            let d = reg
+                .files("load-0", "l0f0")
+                .await
+                .into_iter()
+                .find(|d| d["state"] == "published")
+                .expect("l0f0 published");
+            let d = reg.decision(d["id"].as_str().unwrap()).await;
+            let adapters: Vec<&str> = d["verdicts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["adapter"].as_str())
+                .collect();
+            assert_eq!(adapters, ["osv"], "{d}");
         }
         let reg = Arc::try_unwrap(reg).ok().unwrap();
         reg.stop().await;
@@ -324,9 +351,9 @@ fn check_type(p95s: &[Value], t: &str) {
     assert!(served["server_samples"].as_u64().unwrap() >= served["samples"].as_u64().unwrap());
     assert!(pending["server_samples"].as_u64().unwrap() >= pending["samples"].as_u64().unwrap());
     // Within its hold, a served first fetch takes far less than the 30 s
-    // hold, by either clock (OKR-6 Good: 10 s; the scripted scans take
-    // 200 ms), so a slower path fails the check; the server's bucket bound
-    // is never below its samples.
+    // hold, by either clock (OKR-6 Good: 10 s; stub scans take 200 ms,
+    // cran's OSV scans what OSV takes), so a slower path fails the check;
+    // the server's bucket bound is never below its samples.
     assert!(served["p95_ms"].as_u64().unwrap() < 10_000, "{served}");
     let server_p95 = served["server_p95_ms"].as_u64().expect("a bounded bucket");
     assert!(server_p95 <= 10_000, "{served}");

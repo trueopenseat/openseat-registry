@@ -416,6 +416,12 @@ pub struct CranProxyCfg {
     /// (Dated views list membership only, AD-17: the sync records no
     /// upstream history.)
     pub sync: Dur,
+    /// A file the operator keeps of the most installed CRAN packages, one
+    /// name per line (`#` comments), most installed first: `seed top N`
+    /// of a cran proxy seeds its first N names (review F27; CRAN's
+    /// mirrors publish no such list). Unset: a cran proxy has no top list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_list: Option<std::path::PathBuf>,
 }
 
 impl Default for CranProxyCfg {
@@ -423,6 +429,7 @@ impl Default for CranProxyCfg {
         Self {
             metadata_refresh: Dur::secs(3600),
             sync: Dur::secs(86_400),
+            top_list: None,
         }
     }
 }

@@ -34,7 +34,7 @@ use tokio::time::Instant;
 /// A repository type's proxy timings (story 5.1; config-schema.json
 /// `[<type>.proxy]`), which its repositories may override
 /// (`config.proxy.metadata_refresh`, `config.proxy.sync`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeTimings {
     /// Upstream metadata older than this is read again when a request
     /// needs it.
@@ -42,6 +42,9 @@ pub struct TypeTimings {
     /// How often the scheduler reads the upstream's index with nobody
     /// asking (types whose upstream has one).
     pub sync: Duration,
+    /// The operator's top list (one name per line, most installed first)
+    /// for an upstream that publishes none (story 5.1 review F27: cran).
+    pub top_list: Option<std::path::PathBuf>,
 }
 
 /// Proxy limits and timings (config-schema.json `[first_fetch]`,
@@ -89,6 +92,14 @@ const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
 /// package): every request that needs one waits on the same read.
 pub(crate) type Refreshes =
     Arc<Mutex<HashMap<(RepoId, String), watch::Receiver<Option<Result<bool>>>>>>;
+
+/// Per repository on this process: the sync a root pre-scan round last
+/// ran for, and the name it stopped at (review F28).
+pub(crate) type RootPrescans = Arc<Mutex<HashMap<RepoId, (Option<Millis>, Option<String>)>>>;
+
+/// The most packages one root pre-scan round looks at (review F28): a hard
+/// cap on what a `PACKAGES` read can queue.
+pub const ROOT_PRESCAN_CAP: usize = 32;
 
 /// `registry.first_fetch.duration` outcomes.
 pub mod outcome {
@@ -168,6 +179,34 @@ const SYNC_KEY: &str = "";
 /// for (story 5.1 review F3): new upstream packages show up within a
 /// minute, and requests for unknown names cost one index read a minute.
 const UNLISTED_RESYNC: Duration = Duration::from_secs(60);
+
+/// The names of an operator's top list file, most installed first: one
+/// per line, blank lines and `#` comments skipped, a line that is not a
+/// name of the type skipped, each name once.
+async fn read_top_list(path: &std::path::Path, t: &dyn RepoType) -> Result<Vec<String>> {
+    let text = tokio::fs::read_to_string(path).await.map_err(|e| {
+        tracing::warn!(path = %path.display(), error = %e, "the top list cannot be read");
+        Error::new(
+            RegistryCode::RequestInvalid,
+            "the configured top list cannot be read",
+        )
+        .with_detail(json!({ "field": "top", "problem": "top list unreadable" }))
+    })?;
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Ok(name) = t.normalise_name(line)
+            && seen.insert(name.clone())
+        {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
 
 /// An upstream entry as recorded, its URL resolved against `doc_url`.
 fn observed(doc_url: &str, e: UpstreamEntry) -> ObservedFile {
@@ -306,6 +345,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?;
         (self.notify_jobs)();
         Ok(found)
+    }
+
+    /// The operator's top list of the repository's type, if configured.
+    fn top_list(&self, repo: &Repository) -> Option<std::path::PathBuf> {
+        self.proxy
+            .type_timings
+            .get(&repo.repo_type)
+            .and_then(|t| t.top_list.clone())
     }
 
     /// How old a proxy's upstream metadata may be before a read asks
@@ -477,52 +524,101 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Before a proxy's root document is served, for a type whose upstream
-    /// has an index: sync it when the last sync is older than the
-    /// repository's metadata refresh, waiting up to the first-fetch hold
-    /// (one sync per process, shared by every request that needs it), and
-    /// render the root when anything changed. A sync still running at the
-    /// hold leaves the documents as they are; with no sync done yet the
-    /// answer is `proxy.first_fetch_pending`. A failed sync serves what is
-    /// known, or, with no sync done yet, answers its error.
+    /// has an index (story 5.1; review F29). A proxy that has never synced
+    /// holds the read for its first sync, up to the first-fetch hold
+    /// (OQ-7): past it the answer is `proxy.first_fetch_pending`, and a
+    /// failed sync answers its error, never an empty index. Once it has
+    /// synced, the read is served at once from what is known, and a sync
+    /// older than the repository's metadata refresh runs in the background
+    /// (one per process, shared). Each sync is followed by one bounded
+    /// pre-scan of names the proxy fetched before (review F28).
     pub async fn prepare_proxy_root(&self, repo: &Repository) -> Result<()> {
         if self.upstream_sync(repo).is_none() {
             return Ok(());
         }
         let s = self.settings(repo)?;
-        if s.index_mode != crate::settings::IndexMode::Upstream {
-            return Ok(());
-        }
-        if self
-            .checked_within(repo, SYNC_KEY, self.metadata_refresh(repo))
-            .await?
-        {
-            return Ok(());
-        }
-        let t = self.repo_type(repo)?;
-        let deadline = Instant::now() + s.effective_hold(t.as_ref());
-        let read = self.sync_shared(repo);
-        let outcome = Self::await_refresh(read, Some(deadline)).await;
-        if let Some(Ok(_)) = outcome {
-            return Ok(());
-        }
-        // The root a create-time render wrote lists nothing the upstream
-        // has until a sync succeeds once: until then a client learns that
-        // the sync is pending or failed, never that the upstream is empty.
         let synced = self
             .store
             .upstream_checked_at(repo.id, SYNC_KEY)
             .await?
             .is_some();
-        match outcome {
-            // A failed sync serves what is known.
-            Some(Err(e)) if synced => {
-                tracing::warn!(repo = %repo.id, error = %e, "upstream index sync failed; serving what is known");
-                Ok(())
-            }
-            Some(Err(e)) => Err(e),
-            _ if synced => Ok(()),
-            _ => Err(pending(false, None)),
+        if synced {
+            let stale = s.index_mode == crate::settings::IndexMode::Upstream
+                && !self
+                    .checked_within(repo, SYNC_KEY, self.metadata_refresh(repo))
+                    .await?;
+            let read = stale.then(|| self.sync_shared(repo));
+            let this = self.clone();
+            let repo = repo.clone();
+            tokio::spawn(async move {
+                if let Some(read) = read
+                    && let Some(Err(e)) = Self::await_refresh(read, None).await
+                {
+                    tracing::warn!(repo = %repo.id, error = %e, "upstream index sync failed; serving what is known");
+                }
+                if let Err(e) = this.prescan_root(&repo).await {
+                    tracing::warn!(repo = %repo.id, error = %e, "root pre-scan failed");
+                }
+            });
+            return Ok(());
         }
+        if s.index_mode != crate::settings::IndexMode::Upstream {
+            return Ok(());
+        }
+        let t = self.repo_type(repo)?;
+        let deadline = Instant::now() + s.effective_hold(t.as_ref());
+        match Self::await_refresh(self.sync_shared(repo), Some(deadline)).await {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+            None => Err(pending(false, None)),
+        }
+    }
+
+    /// One pre-scan round after a sync (review F28): the newest versions of
+    /// at most [`ROOT_PRESCAN_CAP`] packages the proxy fetched before (an
+    /// open membership: fetched on request, by a seed or a pre-scan),
+    /// taken in name order from where the last round stopped. Once per
+    /// sync per process: a round already run for the last sync does
+    /// nothing. How many fetches it queued.
+    pub async fn prescan_root(&self, repo: &Repository) -> Result<u64> {
+        let Some(synced) = self.store.upstream_checked_at(repo.id, SYNC_KEY).await? else {
+            return Ok(0);
+        };
+        let cursor = {
+            let mut rounds = self.root_prescans.lock().unwrap_or_else(|e| e.into_inner());
+            let round = rounds.entry(repo.id).or_default();
+            if round.0 == Some(synced) {
+                return Ok(0);
+            }
+            round.0 = Some(synced);
+            round.1.clone()
+        };
+        let cap = i64::try_from(ROOT_PRESCAN_CAP).unwrap_or(i64::MAX);
+        let mut names: Vec<String> = self
+            .store
+            .open_packages(repo.id, cursor.as_deref(), cap)
+            .await?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        if names.len() < ROOT_PRESCAN_CAP && cursor.is_some() {
+            // Wrap around to the start, up to the cap.
+            for (n, _) in self.store.open_packages(repo.id, None, cap).await? {
+                if names.len() >= ROOT_PRESCAN_CAP || names.contains(&n) {
+                    break;
+                }
+                names.push(n);
+            }
+        }
+        {
+            let mut rounds = self.root_prescans.lock().unwrap_or_else(|e| e.into_inner());
+            rounds.entry(repo.id).or_default().1 = names.last().cloned();
+        }
+        let mut queued = 0;
+        for name in &names {
+            queued += self.prescan(repo, name).await?;
+        }
+        Ok(queued)
     }
 
     /// The repository's index sync, with a root render when anything
@@ -781,7 +877,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .upstream_url
                 .as_deref()
                 .ok_or_else(|| kind_mismatch(repo))?;
-            if codec(&t)?.top_url(base, n).is_none() {
+            if codec(&t)?.top_url(base, n).is_none() && self.top_list(repo).is_none() {
                 return Err(Error::new(
                     RegistryCode::RequestInvalid,
                     "this repository type's upstream has no top list",
@@ -853,20 +949,25 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .upstream_url
                 .as_deref()
                 .ok_or_else(|| kind_mismatch(&repo))?;
-            let url = codec.top_url(base, n).ok_or_else(|| {
-                Error::new(
-                    RegistryCode::RequestInvalid,
-                    "this repository type's upstream has no top list",
-                )
-            })?;
-            let body = self
-                .upstream
-                .get_doc(&url, self.proxy.max_doc)
-                .await?
-                .ok_or_else(|| unreachable(&url, "no top list"))?;
-            let names = codec
-                .parse_top(&body)
-                .map_err(|e| unreachable(&url, e.message))?;
+            let names = match (codec.top_url(base, n), self.top_list(&repo)) {
+                (Some(url), _) => {
+                    let body = self
+                        .upstream
+                        .get_doc(&url, self.proxy.max_doc)
+                        .await?
+                        .ok_or_else(|| unreachable(&url, "no top list"))?;
+                    codec
+                        .parse_top(&body)
+                        .map_err(|e| unreachable(&url, e.message))?
+                }
+                (None, Some(path)) => read_top_list(&path, t.as_ref()).await?,
+                (None, None) => {
+                    return Err(Error::new(
+                        RegistryCode::RequestInvalid,
+                        "this repository type's upstream has no top list",
+                    ));
+                }
+            };
             list.extend(
                 names
                     .into_iter()
@@ -1071,7 +1172,40 @@ impl<S: Store + Send + Sync> Repos<S> {
             .ok_or_else(not_found)?;
         let t = self.repo_type(&repo)?;
         let (body, _) = self.upstream.get_stream(&file.url).await?;
+        // The type's own check of the bytes (CRAN `MD5sum`), run as they
+        // stream into staging.
+        let check = t
+            .upstream()
+            .and_then(|c| c.fetch_check(&file.meta))
+            .map(|c| Arc::new(Mutex::new(Some(c))));
+        let body: registry_blob::ByteStream = match &check {
+            Some(state) => {
+                use futures_util::StreamExt;
+                let state = state.clone();
+                Box::pin(body.map(move |chunk| {
+                    if let Ok(b) = &chunk
+                        && let Some(c) = state.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    {
+                        c.update(b);
+                    }
+                    chunk
+                }))
+            }
+            None => body,
+        };
         let staged = self.blobs.stage(body, self.max_upload).await?;
+        if let Some(c) = check.and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
+            && let Err(why) = c.finish()
+        {
+            self.blobs.discard(staged).await;
+            return Err(Error::new(
+                RegistryCode::ProxyUpstreamDigestMismatch,
+                "the upstream bytes differ from what its index says",
+            )
+            .with_detail(
+                json!({ "upstream": crate::upstream::redact(&file.url), "problem": why }),
+            ));
+        }
         let expect = file.upstream_sha256.as_deref().and_then(Digest::from_hex);
         let blob = match self.blobs.promote(staged, expect).await {
             Ok(b) => b,

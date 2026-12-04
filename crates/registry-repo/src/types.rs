@@ -69,6 +69,16 @@ pub struct UpstreamEntry {
     pub meta: Value,
 }
 
+/// A check of a fetched file's bytes against what the upstream's index
+/// said about them (story 5.1 review F10: CRAN `MD5sum`). An integrity
+/// check (a mirror serving bytes its own index does not describe), not a
+/// security pin: the same upstream writes both.
+pub trait FetchCheck: Send {
+    fn update(&mut self, chunk: &[u8]);
+    /// `Err` names what differs.
+    fn finish(self: Box<Self>) -> Result<(), String>;
+}
+
 /// One package's entries in an upstream's whole index.
 pub type UpstreamIndex = BTreeMap<String, Vec<UpstreamEntry>>;
 
@@ -102,6 +112,11 @@ pub trait UpstreamCodec: Send + Sync {
     /// Parses [`Self::index_url`]'s document.
     fn parse_index(&self, _body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         Ok(UpstreamIndex::new())
+    }
+    /// The check a fetch of a file observed with `meta` runs over its
+    /// bytes before they are kept; `None`: none.
+    fn fetch_check(&self, _meta: &Value) -> Option<Box<dyn FetchCheck>> {
+        None
     }
     /// What one package's observations become after an index sync:
     /// `current` from the index, `known` as recorded before. The default
@@ -729,6 +744,12 @@ pub trait RepoType: Send + Sync + 'static {
     fn shape_error(&self, e: &Error) -> ShapedError;
     /// Proxy metadata; `None` for a type that cannot be proxied.
     fn upstream(&self) -> Option<&dyn UpstreamCodec> {
+        None
+    }
+    /// The refusal code of a hosted upload whose name equals an existing
+    /// package's ignoring ASCII case (story 5.1 review F24: CRAN refuses
+    /// such names); `None`: names that differ by case are distinct.
+    fn case_twin_code(&self) -> Option<&str> {
         None
     }
     /// `sha256:<hex>` of the script behind a scripted type; `None` for a

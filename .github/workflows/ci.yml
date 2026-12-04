@@ -233,9 +233,16 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: R and pak
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
+          # Pinned (story 5.1 crit 7, review F25): exactly R 4.3.3 (Ubuntu
+          # 24.04's build) and pak 0.11.2 from CRAN's source archive; the
+          # scenarios refuse other versions (r_clients.rs PINNED_R/PINNED_PAK).
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core=4.3.3-2build2 r-base-dev=4.3.3-2build2 libcurl4-openssl-dev
           mkdir -p "$REGISTRY_TEST_R_LIBS"
-          Rscript -e 'install.packages("pak", lib = Sys.getenv("REGISTRY_TEST_R_LIBS"), repos = sprintf("https://r-lib.github.io/p/pak/stable/%s/%s/%s", .Platform$pkgType, R.Version()$os, R.Version()$arch))'
+          for u in https://cloud.r-project.org/src/contrib/pak_0.11.2.tar.gz https://cloud.r-project.org/src/contrib/Archive/pak/pak_0.11.2.tar.gz; do
+            curl -fsSL -o pak_0.11.2.tar.gz "$u" && break
+          done
+          R CMD INSTALL --library="$REGISTRY_TEST_R_LIBS" pak_0.11.2.tar.gz
+          Rscript -e 'stopifnot(R.version.string == "R version 4.3.3 (2024-02-29)", format(packageVersion("pak", lib.loc = Sys.getenv("REGISTRY_TEST_R_LIBS"))) == "0.11.2")'
       - name: R client scenarios on SQLite and Postgres 18
         run: cargo test -p registry-server --features test-fixtures --test r_clients --locked -- --nocapture
       - name: R client report

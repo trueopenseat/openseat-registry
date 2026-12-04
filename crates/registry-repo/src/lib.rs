@@ -181,12 +181,18 @@ pub struct Repos<S> {
     /// Upstream metadata reads in progress, shared by the requests that
     /// wait on them.
     refreshes: proxy::Refreshes,
+    /// Root pre-scan rounds (story 5.1 review F28).
+    root_prescans: proxy::RootPrescans,
     signer: Option<Signer>,
     /// Wakes this process's job workers after an enqueue.
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// How long a root render with aggregates waits after a package render
+/// asked for it, so the package renders meanwhile share it (review F17).
+pub const ROOT_RENDER_DEBOUNCE_MS: i64 = 500;
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
 pub const UPLOAD_RETRY_AFTER_SECS: u64 = 1;
@@ -222,6 +228,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             ext_pool: ext_pool::ExtPool::new(ext_pool::DEFAULT_THREADS),
             upstream: upstream::Upstream::new(),
             refreshes: proxy::Refreshes::default(),
+            root_prescans: proxy::RootPrescans::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -347,6 +354,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t
             .normalise_name(up.0)
             .map_err(types::TypeError::into_error)?;
+        if let Some(code) = t.case_twin_code()
+            && let Some(twin) = self.store.package_case_twin(repo.id, &package).await?
+        {
+            return Err(types::TypeError::new(
+                code,
+                format!("`{package}` differs from the existing package `{twin}` only by case"),
+            )
+            .into_error());
+        }
         // Held until the upload is decided; over the limit the caller is
         // told to come back (503 + Retry-After).
         let _permit = self.uploads.clone().try_acquire_owned().map_err(|_| {
@@ -776,9 +792,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.render_docs(&repo, package).await?;
         let mut ob = Outbox::new();
         // A type whose root lists every package's fields (aggregates,
-        // story 5.1) renders its root again after any package's render.
+        // story 5.1) renders its root again after its packages' renders,
+        // debounced (review F17, AD-13): the package renders of a window
+        // share one root render, which reads every part once.
         if package.is_some() && !self.repo_type(&repo)?.manifest().aggregates.is_empty() {
-            ob.job(registry_store::kinds::render_job(repo.id, None));
+            let mut root = registry_store::kinds::render_job(repo.id, None);
+            root.not_before = Some(self.clock.now() + ROOT_RENDER_DEBOUNCE_MS);
+            ob.job(root);
         }
         if repo.kind != RepoKind::Virtual {
             for v in self.store.virtuals_with_member(repo.id).await? {
@@ -1153,7 +1173,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect();
         for u in self.store.upstream_files(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
-            if out.contains_key(&key) {
+            if let Some(member) = out.get_mut(&key) {
+                // A fetched file keeps what the upstream says of it now
+                // (story 5.1 review F16: whether the upstream still lists
+                // it), beside its own facts.
+                if !u.meta.is_null()
+                    && let Some(facts) = member.facts.as_object_mut()
+                    && !facts.contains_key("upstream")
+                {
+                    facts.insert("upstream".to_owned(), u.meta.clone());
+                }
                 continue;
             }
             let refused = self

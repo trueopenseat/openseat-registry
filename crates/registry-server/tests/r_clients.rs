@@ -29,9 +29,35 @@ use std::time::{Duration, Instant};
 const SRC: &str = "application/vnd.openseat.cran.source";
 const DAY: &str = "2030-05-20";
 const HOUR: i64 = 3_600_000;
-/// The oldest pak the scenarios are pinned to; the run records the exact
-/// versions of R and pak it used.
-const MIN_PAK: (u32, u32) = (0, 9);
+/// The exact R and pak the scenarios are pinned to (story 5.1 crit 7,
+/// review F25): CI installs these (ci.yml `r-clients`), and a runner with
+/// others does not run the scenarios (fails them with
+/// `REGISTRY_TEST_REQUIRE_R=1`). The run records them.
+const PINNED_R: &str = "4.3.3";
+const PINNED_PAK: &str = "0.11.2";
+
+/// Whether `r` and `pak` are the pinned versions.
+fn pinned(r: &str, pak: &str) -> Result<(), String> {
+    if r != PINNED_R {
+        return Err(format!("R {r} is not the pinned {PINNED_R}"));
+    }
+    if pak != PINNED_PAK {
+        return Err(format!("pak {pak} is not the pinned {PINNED_PAK}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_clients_are_pinned_exactly() {
+    assert_eq!(pinned("4.3.3", "0.11.2"), Ok(()));
+    for (r, pak) in [
+        ("4.3.3", "0.12.0"),
+        ("4.3.3", "0.11.1"),
+        ("4.4.1", "0.11.2"),
+    ] {
+        assert!(pinned(r, pak).is_err(), "{r} {pak}");
+    }
+}
 /// R's download timeout in the scenarios (`options(timeout)`), above the
 /// 30 s default hold.
 const R_TIMEOUT_S: u64 = 60;
@@ -65,17 +91,7 @@ fn clients() -> Result<(String, String), String> {
     let mut lines = out.1.lines().map(str::trim).filter(|l| !l.is_empty());
     let r = lines.next().unwrap_or("").to_owned();
     let pak = lines.next().unwrap_or("").to_owned();
-    let v: Vec<u32> = pak.split('.').filter_map(|p| p.parse().ok()).collect();
-    if (
-        v.first().copied().unwrap_or(0),
-        v.get(1).copied().unwrap_or(0),
-    ) < MIN_PAK
-    {
-        return Err(format!(
-            "pak {pak} is older than {}.{}",
-            MIN_PAK.0, MIN_PAK.1
-        ));
-    }
+    pinned(&r, &pak)?;
     Ok((r, pak))
 }
 

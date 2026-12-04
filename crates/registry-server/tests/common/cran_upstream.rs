@@ -27,6 +27,11 @@ struct Inner {
     index_delay_ms: AtomicU64,
     /// `Archive/<pkg>/` listings answer 404 (a mirror that lost them).
     archive_down: std::sync::atomic::AtomicBool,
+    /// Packages CRAN removed: no longer in `PACKAGES`, every version under
+    /// `Archive/` only.
+    delisted: Mutex<std::collections::BTreeSet<String>>,
+    /// Files served with other bytes than their index's `MD5sum` says.
+    swapped: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 #[derive(Clone)]
@@ -103,6 +108,21 @@ impl CranUpstream {
         self.inner.index_delay_ms.store(ms, Ordering::SeqCst);
     }
 
+    /// Removes `name` from the index; its versions move to `Archive/`.
+    pub fn delist(&self, name: &str) {
+        self.inner.delisted.lock().unwrap().insert(name.to_owned());
+    }
+
+    /// Serves `bytes` for `<name>_<version>.tar.gz` while the index keeps
+    /// the MD5sum of the original.
+    pub fn swap_file(&self, name: &str, version: &str, bytes: Vec<u8>) {
+        self.inner
+            .swapped
+            .lock()
+            .unwrap()
+            .insert(format!("{name}_{version}"), bytes);
+    }
+
     /// Makes every `Archive/<pkg>/` listing answer 404.
     pub fn set_archive_down(&self, down: bool) {
         self.inner.archive_down.store(down, Ordering::SeqCst);
@@ -131,8 +151,12 @@ impl CranUpstream {
 fn index_text(s: &Inner) -> String {
     let packages = s.packages.lock().unwrap();
     let fields = s.fields.lock().unwrap();
+    let delisted = s.delisted.lock().unwrap();
     let mut out = String::new();
     for (name, versions) in packages.iter() {
+        if delisted.contains(name) {
+            continue;
+        }
         let Some((v, bytes)) = versions.iter().max_by_key(|(v, _)| version_key(v)) else {
             continue;
         };
@@ -198,9 +222,13 @@ async fn serve_file(s: &Inner, name: &str, version: &str, archived: bool) -> Res
         .cloned()
         .unwrap_or_default();
     // As on CRAN: the current version under src/contrib/, the others under
-    // Archive/ only.
-    if (newest == version) == archived {
+    // Archive/ only (every version of a removed package).
+    let current = newest == version && !s.delisted.lock().unwrap().contains(name);
+    if current == archived {
         return (StatusCode::NOT_FOUND, "not here").into_response();
+    }
+    if let Some(b) = s.swapped.lock().unwrap().get(&format!("{name}_{version}")) {
+        return b.clone().into_response();
     }
     match versions.get(version) {
         Some(b) => b.clone().into_response(),
@@ -238,7 +266,11 @@ async fn archive_listing(State(s): State<Arc<Inner>>, Path(package): Path<String
         .max_by_key(|v| version_key(v))
         .cloned()
         .unwrap_or_default();
-    let older: Vec<&String> = versions.keys().filter(|v| **v != newest).collect();
+    let removed = s.delisted.lock().unwrap().contains(&package);
+    let older: Vec<&String> = versions
+        .keys()
+        .filter(|v| removed || **v != newest)
+        .collect();
     if older.is_empty() {
         return (StatusCode::NOT_FOUND, "never archived").into_response();
     }
