@@ -465,12 +465,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     ) -> Result<()> {
         let mut ob = Outbox::new();
         let at = self.epochs().await?;
+        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
         // Raising a job's priority enqueues it if it is missing, so a
         // content adapter's scan is lifted only for a repository that may
         // send it the file (AD-60).
         for s in self.covering(&artifact.media_type) {
-            if eligible(s, repo) {
-                ob.job(self.scan_for(artifact, s, prio, &at));
+            if eligible(s, repo)
+                && let Some(job) = self.scan_needed(artifact, s, prio, &at, &verdicts).await?
+            {
+                ob.job(job);
             }
         }
         if ob.jobs.is_empty() {
@@ -517,6 +520,42 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .cloned()
             .unwrap_or_else(|| (s.version.clone(), UNANNOUNCED_EPOCH.to_owned()));
         self.scan_at(artifact, s, prio, &version, &epoch, priority_band(prio))
+    }
+
+    /// The scan of `artifact` by `s` a repository taking the file in
+    /// enqueues (or lifts to `prio`): none when `s` has a verdict on these
+    /// bytes at its announced epoch already (shared across repositories;
+    /// a scan keyed at that epoch would scan the file again), the scan
+    /// keyed at [`UNANNOUNCED_EPOCH`] while it is still to run (it is the
+    /// scan at the announced epoch: a result to it is taken only there,
+    /// story 3.3 review F4), else [`Self::scan_for`].
+    async fn scan_needed(
+        &self,
+        artifact: &Artifact,
+        s: &ScannerReg,
+        prio: i64,
+        at: &Epochs,
+        verdicts: &[Verdict],
+    ) -> Result<Option<registry_store::NewJob>> {
+        if answered_now(verdicts, &s.name, at) {
+            return Ok(None);
+        }
+        if at.contains_key(&s.name)
+            && self
+                .unannounced_scan(artifact.digest, s)
+                .await?
+                .is_some_and(|j| !finished(&j))
+        {
+            return Ok(Some(self.scan_at(
+                artifact,
+                s,
+                prio,
+                &s.version,
+                UNANNOUNCED_EPOCH,
+                priority_band(prio),
+            )));
+        }
+        Ok(Some(self.scan_for(artifact, s, prio, at)))
     }
 
     /// A scan of `artifact` by `s` keyed at (`version`, `epoch`), enqueued
@@ -895,8 +934,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // these bytes is already in (scanned for a repository that could
         // send them): no byte leaves again (review F20).
         let mut blocked = None;
+        let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
         if required.iter().any(|s| !eligible(s, repo)) {
-            let verdicts = self.store.verdicts_for_digest(artifact.digest).await?;
             blocked = required
                 .iter()
                 .find(|s| !eligible(s, repo) && !answered(&verdicts, &s.name))
@@ -927,10 +966,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // call, and their verdicts never release it: only the jobs run.
         // A content adapter still gets nothing it may not (`eligible`), a
         // metadata one what AD-60 allows it ("they receive private jobs").
+        // A verdict on these bytes at the adapter's epoch is shared: no
+        // second scan of them (E03 R2).
         let at = self.epochs().await?;
         for s in self.covering(&artifact.media_type) {
-            if eligible(s, repo) {
-                ob.job(self.scan_for(artifact, s, scan_priority, &at));
+            if eligible(s, repo)
+                && let Some(job) = self
+                    .scan_needed(artifact, s, scan_priority, &at, &verdicts)
+                    .await?
+            {
+                ob.job(job);
             }
         }
         let enqueued = !ob.jobs.is_empty();

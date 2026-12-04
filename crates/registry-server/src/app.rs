@@ -646,8 +646,20 @@ pub async fn start_with_clock(
     types: TypeRegistry,
     clock: SharedClock,
 ) -> Result<Running, Error> {
+    start_with_apis(config, types, clock, registry_ext::Apis::HOST).await
+}
+
+/// As [`start_with_clock`], running the Host API range `apis` for its
+/// Starlark types: [`registry_ext::Apis::HOST`] in a release; tests run
+/// the test-only N/N−1 pair to serve an api-N and an api-N−1 type at once.
+pub async fn start_with_apis(
+    config: Config,
+    types: TypeRegistry,
+    clock: SharedClock,
+    apis: registry_ext::Apis,
+) -> Result<Running, Error> {
     check_config(&config)?;
-    let extensions = Arc::new(crate::extensions::Extensions::new(&config, &types));
+    let extensions = Arc::new(crate::extensions::Extensions::new(&config, &types, apis));
     extensions.load_config(&config, &types)?;
     registry_blob::install_crypto_provider();
     let fresh = !config.data.dir.exists();

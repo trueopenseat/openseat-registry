@@ -313,40 +313,81 @@ async fn crit1_registration_changes_are_recorded_when_they_take_effect() {
 async fn crit4_a_verdict_is_shared_with_a_proxy_first_fetch() {
     for b in backends() {
         let (reg, _) = start_with(b, &osv_embedded(Path::new("{DB}"))).await;
-        hosted(&reg, "hosted", false).await;
-        let (id, digest) = upload(&reg, "hosted", "shared", "1.0").await;
-        let d = reg.wait_state(&id, "published").await;
-        assert_eq!(verdict(&d, "osv").unwrap()["verdict"], "clean");
-        let jobs_before = reg.jobs("scan").await.len();
-        assert_eq!(scans(&reg, &digest, "osv").await.len(), 1);
-
-        let up = StubUpstream::start().await;
-        up.add("shared", "1.0", stub_archive("shared", "1.0", None, None));
-        reg.proxy("px", &up.url, json!({ "first_fetch": { "hold": "12s" } }))
-            .await;
-        let t0 = Instant::now();
-        let r = reg
-            .get("/default/px/files/shared/1.0/shared-1.0.tar.gz")
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
-        assert!(t0.elapsed() < Duration::from_secs(12), "within the hold");
-        assert_eq!(format!("sha256:{}", common::sha256_hex(&r.body)), digest);
-        assert_eq!(reg.jobs("scan").await.len(), jobs_before, "no new scan job");
-        let px = reg
-            .wait_file_state("px", "shared", "1.0", "published")
-            .await;
-        let px = reg.decision(px["id"].as_str().unwrap()).await;
-        let osv: Vec<&Value> = px["verdicts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|v| v["adapter"] == "osv")
-            .collect();
-        assert_eq!(osv.len(), 1, "the one shared verdict");
-        assert_eq!(osv[0]["job_id"], verdict(&d, "osv").unwrap()["job_id"]);
-        up.stop();
-        reg.stop().await;
+        verdict_shared_by_a_first_fetch(reg).await;
     }
+}
+
+/// Crit 4 for a file uploaded before the adapter's first epoch (its data
+/// still loading; the race CI met on a slow runner): its one scan, keyed
+/// at epoch "0", is answered at the epoch then announced, and a proxy
+/// first fetch shares that verdict without a scan of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit4_a_verdict_is_shared_when_uploaded_before_the_first_epoch() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("osv-db");
+        std::fs::create_dir_all(&db).unwrap();
+        let text = config_text_timed(b, dir.path(), &osv_embedded(&db), FAST).await;
+        let reg = start_text(b, dir, &text).await;
+        verdict_shared_by_a_first_fetch(reg).await;
+    }
+}
+
+/// Uploads `shared` 1.0 to a hosted repository, waits for its `osv`
+/// verdict, then fetches the same file through a proxy: no new scan job,
+/// and the proxy publishes from the one shared verdict. While `osv` has
+/// no data (an empty fixture directory), the upload is made first and
+/// the data written and loaded after it.
+async fn verdict_shared_by_a_first_fetch(reg: Reg) {
+    let db = reg.dir.path().join("osv-db");
+    let late = !db.join("MAL-2026-0042.json").exists();
+    hosted(&reg, "hosted", false).await;
+    let (id, digest) = upload(&reg, "hosted", "shared", "1.0").await;
+    if late {
+        assert!(
+            scans(&reg, &digest, "osv").await[0]["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .ends_with(":0"),
+            "keyed before any epoch"
+        );
+        osv_db(&db);
+        let adapters = reg.state().embedded_osv.lock().unwrap().clone();
+        for a in adapters {
+            a.refresh().unwrap();
+        }
+    }
+    let d = reg.wait_state(&id, "published").await;
+    assert_eq!(verdict(&d, "osv").unwrap()["verdict"], "clean");
+    let jobs_before = reg.jobs("scan").await.len();
+    assert_eq!(scans(&reg, &digest, "osv").await.len(), 1);
+
+    let up = StubUpstream::start().await;
+    up.add("shared", "1.0", stub_archive("shared", "1.0", None, None));
+    reg.proxy("px", &up.url, json!({ "first_fetch": { "hold": "12s" } }))
+        .await;
+    let t0 = Instant::now();
+    let r = reg
+        .get("/default/px/files/shared/1.0/shared-1.0.tar.gz")
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert!(t0.elapsed() < Duration::from_secs(12), "within the hold");
+    assert_eq!(format!("sha256:{}", common::sha256_hex(&r.body)), digest);
+    assert_eq!(reg.jobs("scan").await.len(), jobs_before, "no new scan job");
+    let px = reg
+        .wait_file_state("px", "shared", "1.0", "published")
+        .await;
+    let px = reg.decision(px["id"].as_str().unwrap()).await;
+    let osv: Vec<&Value> = px["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["adapter"] == "osv")
+        .collect();
+    assert_eq!(osv.len(), 1, "the one shared verdict");
+    assert_eq!(osv[0]["job_id"], verdict(&d, "osv").unwrap()["job_id"]);
+    up.stop();
+    reg.stop().await;
 }
 
 /// Crit 5: an advisory adapter answering slowly, or failing, never holds

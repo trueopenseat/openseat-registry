@@ -1,0 +1,54 @@
+[
+  {"name": "normalise-lowercases", "function": "normalise_name", "input": {"raw": "Weather-Daily"}},
+  {"name": "normalise-refuses-dot", "function": "normalise_name", "input": {"raw": "weather.daily"}},
+  {"name": "validate-ok", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"entries": [
+      ["datapack.toml", "name = \"Weather\"\nversion = \"1.2.0\"\nlicence = \"CC-BY-4.0\"\ndescription = \"daily readings\"\n"],
+      ["data", "", "dir"],
+      ["data/2026.csv", "day,temp\n1,3\n"]]}}},
+  {"name": "validate-not-semver", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2", "filename": "weather-1.2.tar.gz", "size": 0},
+    "archive": {"entries": [["datapack.toml", "name = \"weather\"\nversion = \"1.2\"\nlicence = \"MIT\"\n"]]}}},
+  {"name": "validate-wrong-filename", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather.tar.gz", "size": 0},
+    "archive": {"entries": [["datapack.toml", "name = \"weather\"\nversion = \"1.2.0\"\nlicence = \"MIT\"\n"]]}}},
+  {"name": "validate-missing-meta", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"entries": [["data/2026.csv", "day,temp\n"]]}}},
+  {"name": "validate-unknown-field", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"entries": [["datapack.toml", "name = \"weather\"\nversion = \"1.2.0\"\nlicence = \"MIT\"\nrun = \"make\"\n"]]}}},
+  {"name": "validate-no-licence", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"entries": [["datapack.toml", "name = \"weather\"\nversion = \"1.2.0\"\n"]]}}},
+  {"name": "validate-meta-mismatch", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"entries": [["datapack.toml", "name = \"climate\"\nversion = \"1.2.0\"\nlicence = \"MIT\"\n"]]}}},
+  {"name": "validate-zip-refused", "function": "validate", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"zip": [["datapack.toml", "name = \"weather\"\nversion = \"1.2.0\"\nlicence = \"MIT\"\n"]]}}},
+  {"name": "facts-licence-and-files", "function": "facts", "input": {
+    "upload": {"package": "weather", "version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "size": 0},
+    "archive": {"entries": [
+      ["datapack.toml", "name = \"weather\"\nversion = \"1.2.0\"\nlicence = \"CC-BY-4.0\"\n"],
+      ["data", "", "dir"],
+      ["data/2025.csv", "day,temp\n1,2\n"],
+      ["data/2026.csv", "day,temp\n1,3\n"]]}}},
+  {"name": "render-package-versions", "function": "render_package", "input": {
+    "ctx": {"base_path": "/default/packs", "public_url": "http://registry.test"},
+    "package": "weather",
+    "files": [
+      {"version": "1.1.0", "filename": "weather-1.1.0.tar.gz", "sha256": "0101010101010101010101010101010101010101010101010101010101010101", "size": 310, "yanked": true, "facts": {"licence": "MIT"}},
+      {"version": "1.2.0", "filename": "weather-1.2.0.tar.gz", "sha256": "abababababababababababababababababababababababababababababababab", "size": 412, "yanked": false, "facts": {"licence": "CC-BY-4.0"}}]}},
+  {"name": "render-package-proxy-no-digest", "function": "render_package", "input": {
+    "ctx": {"base_path": "/default/packs", "public_url": "http://registry.test"},
+    "package": "weather",
+    "files": [{"version": "1.0.0", "filename": "weather-1.0.0.tar.gz", "size": 0, "yanked": false, "facts": {}}]}},
+  {"name": "render-root-two-packs", "function": "render_root", "input": {
+    "ctx": {"base_path": "/default/packs", "public_url": "http://registry.test"},
+    "names": ["climate", "weather"]}},
+  {"name": "render-root-empty", "function": "render_root", "input": {
+    "ctx": {"base_path": "/default/packs", "public_url": "http://registry.test"},
+    "names": []}}
+]

@@ -54,7 +54,14 @@ fn the_api_is_declared_and_only_n_runs() {
             "policy(api = {api})\ndef decide(ctx):\n    return allow\n"
         ))
         .unwrap_err();
-        assert_eq!(e, PolicyLoadError::Unsupported { api }, "{api}");
+        assert_eq!(
+            e,
+            PolicyLoadError::Unsupported {
+                api,
+                supported: vec![1]
+            },
+            "{api}"
+        );
     }
     for (text, why) in [
         ("def decide(ctx):\n    return allow\n", "policy(api"),

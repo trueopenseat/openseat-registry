@@ -1,0 +1,101 @@
+[
+  {
+    "name": "decide-permissive-allowed",
+    "function": "decide",
+    "input": {
+      "ctx": {
+        "api": 1,
+        "verdicts": [
+          {
+            "adapter": "osv",
+            "verdict": "clean",
+            "findings": []
+          }
+        ],
+        "facts": {
+          "purl": "pkg:generic/demo@1.0",
+          "name": "demo",
+          "version": "1.0",
+          "licence": "MIT",
+          "extra": {}
+        },
+        "exemptions": []
+      }
+    }
+  },
+  {
+    "name": "decide-copyleft-needs-review",
+    "function": "decide",
+    "input": {
+      "ctx": {
+        "api": 1,
+        "verdicts": [
+          {
+            "adapter": "osv",
+            "verdict": "clean",
+            "findings": []
+          }
+        ],
+        "facts": {
+          "purl": "pkg:generic/demo@1.0",
+          "name": "demo",
+          "version": "1.0",
+          "licence": "GPL-3.0-only",
+          "extra": {}
+        },
+        "exemptions": []
+      }
+    }
+  },
+  {
+    "name": "decide-malicious-denied",
+    "function": "decide",
+    "input": {
+      "ctx": {
+        "api": 1,
+        "verdicts": [
+          {
+            "adapter": "stub",
+            "verdict": "findings",
+            "findings": [
+              {
+                "id": "MAL-1",
+                "aliases": [],
+                "kind": "malicious",
+                "severity": "critical"
+              }
+            ]
+          }
+        ],
+        "facts": {
+          "purl": "pkg:generic/demo@1.0",
+          "name": "demo",
+          "version": "1.0",
+          "licence": "MIT",
+          "extra": {}
+        },
+        "exemptions": []
+      }
+    }
+  },
+  {
+    "name": "decide-no-licence-allowed",
+    "function": "decide",
+    "input": {
+      "ctx": {
+        "api": 1,
+        "verdicts": [
+          {
+            "adapter": "osv",
+            "verdict": "clean",
+            "findings": []
+          }
+        ],
+        "facts": {
+          "purl": "pkg:generic/demo@1.0"
+        },
+        "exemptions": []
+      }
+    }
+  }
+]

@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"packages\":[\"alpha\",\"beta\"]}",
+      "key": "index/",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

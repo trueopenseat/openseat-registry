@@ -1792,3 +1792,114 @@ async fn a_scan_enqueued_before_the_first_announcement_is_not_doubled() {
         "a later epoch rescans as before"
     );
 }
+
+/// Trust crit 4 on a slow runner: a file uploaded before its adapter's
+/// first announcement is scanned once, keyed at epoch "0", and answered
+/// at the announced epoch. The same bytes reaching another repository
+/// (a proxy first fetch: `validated`, then `lift_scans`) publish from
+/// that verdict and enqueue no scan keyed at the announced epoch; while
+/// the first scan is still to run, the fetch lifts that one.
+#[tokio::test]
+async fn a_verdict_answered_for_an_unannounced_scan_is_shared_without_a_scan() {
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let mut other = repo.clone();
+    other.id = RepoId::new();
+    other.name = "proxied".into();
+    lc.store()
+        .insert_repository(&other, Outbox::new(), 1)
+        .await
+        .unwrap();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"shared early").await;
+    lc.validated(&p, &repo, &d, &a, 50).await.unwrap();
+    let (_, run) = lc.announce(&p, "stub", "1", "e1").await.unwrap();
+    lc.fanout(run.unwrap()).await.unwrap();
+    let scans = || async {
+        lc.store()
+            .list_jobs(None, Some("scan"), None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.subject_digest == Some(a.digest))
+            .map(|j| (j.idempotency_key, j.priority))
+            .collect::<Vec<_>>()
+    };
+    let key0 = format!("scan:{}:stub:1:0", a.digest);
+    assert_eq!(scans().await, vec![(key0.clone(), 50)]);
+
+    // Still to run: the other repository's fetch lifts that scan.
+    let (d2, a2) = staged(&lc, &blobs, &other, "1.0", b"shared early").await;
+    assert_eq!(a2.digest, a.digest);
+    lc.validated(&p, &other, &d2, &a2, 0).await.unwrap();
+    lc.lift_scans(&other, &a2, 0).await.unwrap();
+    assert_eq!(
+        scans().await,
+        vec![(key0.clone(), 0)],
+        "lifted, not doubled"
+    );
+
+    // Answered at e1: both publish, and a third repository's fetch
+    // enqueues nothing.
+    let now = registry_types::time::now_ms();
+    let j = lc
+        .store()
+        .lease_jobs(
+            &registry_store::LeaseQuery {
+                kinds: vec!["scan".into()],
+                capabilities: vec!["adapter:stub".into()],
+                max: 1,
+                holder: "t".into(),
+                ttl: 60_000,
+                pools: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(j.idempotency_key, key0);
+    let out = lc
+        .record_verdict(
+            Some(j.id),
+            at_epoch(a.digest, "stub", "e1", "clean", serde_json::json!([])),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.iter().all(|d| d.state == DecisionState::Published),
+        "{out:?}"
+    );
+    assert_eq!(out.len(), 2);
+    lc.store()
+        .complete_job(
+            j.id,
+            j.fencing,
+            &j.idempotency_key,
+            None,
+            Outbox::new(),
+            now,
+        )
+        .await
+        .unwrap();
+    let mut third = repo.clone();
+    third.id = RepoId::new();
+    third.name = "proxied-later".into();
+    lc.store()
+        .insert_repository(&third, Outbox::new(), 1)
+        .await
+        .unwrap();
+    let (d3, a3) = staged(&lc, &blobs, &third, "1.0", b"shared early").await;
+    let d3 = lc.validated(&p, &third, &d3, &a3, 0).await.unwrap();
+    lc.lift_scans(&third, &a3, 0).await.unwrap();
+    assert_eq!(
+        d3.state,
+        DecisionState::Published,
+        "from the shared verdict"
+    );
+    assert_eq!(
+        scans().await.len(),
+        1,
+        "no new scan job: {:?}",
+        scans().await
+    );
+}

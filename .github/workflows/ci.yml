@@ -148,8 +148,9 @@ jobs:
   # trust suite, the client harness's auth scenarios, the load suite's auth
   # lookup run, the sign-in suite, the audit and download-log suite, the
   # download-log load run, the policies suite (story 3.2), the decide()
-  # policies suite (story 4.4), the trusted publishing suite (story 2.3)
-  # and the feed quarantine suite (story 3.3). They are
+  # policies suite (story 4.4), the extension SDK suite (story 4.3), the
+  # trusted publishing suite (story 2.3) and the feed quarantine suite
+  # (story 3.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -191,6 +192,10 @@ jobs:
       # config and through the admin API, on Postgres.
       - name: Starlark repository types on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test ext_stub --locked
+      # Story 4.3 crit 1 and 3: the third-party sample loaded from config
+      # serves an upload end to end; an unsupported api is refused.
+      - name: Extension SDK and third-party type (story 4.3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test ext_sdk --locked
       - name: Virtual repositories and snapshots on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test virtual_snapshots --locked
       - name: Scheduler housekeeping and fence on Postgres ${{ matrix.postgres }}
@@ -247,6 +252,80 @@ jobs:
             target/tmp/conformance/load-auth-report.json
             target/tmp/conformance/load-download-log-report.json
           if-no-files-found: warn
+
+  # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,
+  # "Extension golden-file kit (N and N−1)"): the kit over the Starlark
+  # stub, E01's native stub through the RepoType adapter, the third-party
+  # sample and the decide() sample; N and N−1 side by side; the API-surface
+  # check; the SDK run from directories outside the checkout, as an author
+  # runs it; and the timing mode on this reference runner. release.yml runs
+  # this workflow on each release candidate, so each candidate's run keeps
+  # the reports below as workflow artefacts (default retention; not a
+  # release-notes record, deferred-work story 4.3).
+  extension-kit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Golden files, N and N−1, API surface
+        run: cargo test -p registry-ext --locked --test golden --test api_versions --test api_surface
+      # Review F9: the recorded surface cannot be edited in the same change
+      # to hide a removal. Pull requests only: on main the merge base is
+      # HEAD itself. (Once releases exist, the base becomes the file at the
+      # last release tag.)
+      - name: API surface only grows from the merge base
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          git fetch --no-tags --deepen=500 origin
+          base="$(git merge-base HEAD "origin/${GITHUB_BASE_REF}")"
+          file=conformance/extension-kit/api-surface.json
+          if git cat-file -e "$base:$file" 2>/dev/null; then
+            git show "$base:$file" >"$RUNNER_TEMP/api-surface-base.json"
+            cargo run -p registry-ext --locked --example surface_baseline -- "$RUNNER_TEMP/api-surface-base.json" "$file"
+          else
+            echo "the merge base $base records no API surface yet; nothing to compare"
+          fi
+      - name: SDK from outside the checkout
+        run: |
+          cargo build -p registry-server --bin openseat-registry --locked
+          bin="$PWD/target/debug/openseat-registry"
+          reports="$PWD/target/conformance/extension-kit"
+          mkdir -p "$reports"
+          for kit in stub policy-sample sample; do
+            cp -r "conformance/extension-kit/$kit" "$RUNNER_TEMP/$kit"
+            (cd "$RUNNER_TEMP/$kit" && "$bin" ext check . --report "$reports/$kit.json")
+          done
+          # The template against its committed golden files (not against
+          # golden files it just wrote), then the author's golden step.
+          mkdir "$RUNNER_TEMP/new-type"
+          template="$PWD/conformance/extension-kit/template/golden"
+          cd "$RUNNER_TEMP/new-type"
+          "$bin" ext new . --name mytype
+          mkdir golden
+          for f in "$template"/*.json; do sed 's/__TYPE__/mytype/g' "$f" >"golden/$(basename "$f")"; done
+          "$bin" ext check . --report "$reports/template.json"
+          "$bin" ext golden .
+          "$bin" ext check .
+      - name: Timing mode (Starlark versus native render p99)
+        run: |
+          cargo test -p registry-ext --release --locked --test measure -- --ignored --nocapture
+          # The record is complete: a ratio per render and scale, and the
+          # runner it was measured on.
+          jq -e '(.render_p99 | length) >= 6
+            and all(.render_p99[]; (.ratio | type) == "number" and .ratio > 0 and .runs > 0)
+            and (.runner.commit | type) == "string" and (.runner.rustc | type) == "string"' \
+            target/tmp/conformance/ext-measure.json
+      - name: Extension kit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-kit-reports
+          path: |
+            target/conformance/extension-kit/
+            target/tmp/conformance/ext-measure.json
+          if-no-files-found: error
 
   # Story 2.3 crit 7 (E02 R6): the real GitHub path. The job starts
   # openseat-registry, saves a ci rule for GitHub's issuer, exchanges its
@@ -416,6 +495,11 @@ jobs:
           for i in $(seq 1 50); do curl -fsS http://127.0.0.1:18470/readyz && break; sleep 0.2; done
           curl -fsS http://127.0.0.1:18470/readyz
           kill %1
+          # The SDK in the archive: the guide beside the binary, and the
+          # binary's own `ext check` on the third-party sample.
+          test -s "$(dirname "$bin")/AUTHORING-EXTENSIONS.md"
+          cp -r conformance/extension-kit/sample "$RUNNER_TEMP/static-sample"
+          (cd "$RUNNER_TEMP/static-sample" && "$bin" ext check .)
       - name: .deb on Ubuntu 22.04 and 24.04 (non-root)
         run: |
           for v in 22.04 24.04; do
