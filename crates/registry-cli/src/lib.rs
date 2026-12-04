@@ -106,12 +106,13 @@ pub fn parse_lockfile(text: &str) -> Result<Vec<Value>> {
 
 /// Parses a lockfile for a repository of `repo_type` (one parser per
 /// type): for `pypi`, `uv.lock` as a uv lockfile and anything else as pip
-/// requirements; for every other type, the stub format.
+/// requirements; for every other type, an `renv.lock` or the stub format
+/// ([`parse_any_lockfile`]).
 pub fn parse_lockfile_for(repo_type: &str, file_name: &str, text: &str) -> Result<Vec<Value>> {
     match repo_type {
         "pypi" if file_name == "uv.lock" => parse_uv_lock(text),
         "pypi" => parse_requirements(text),
-        _ => parse_lockfile(text),
+        _ => parse_any_lockfile(std::path::Path::new(file_name), text),
     }
 }
 
@@ -249,6 +250,47 @@ pub fn parse_uv_lock(text: &str) -> Result<Vec<Value>> {
         }
     }
     Ok(out)
+}
+
+/// Parses an `renv.lock` (E05 story 5.1): every package it pins from a
+/// CRAN-like repository (`Source` `Repository`, or none given), with its
+/// version. Packages from elsewhere (GitHub, Bioconductor, a local path)
+/// are not this proxy's to seed and are left out.
+pub fn parse_renv_lock(text: &str) -> Result<Vec<Value>> {
+    let bad = |why: &str| Error::new(RegistryCode::RequestInvalid, format!("renv.lock: {why}"));
+    let doc: Value = serde_json::from_str(text).map_err(|e| bad(&e.to_string()))?;
+    let packages = doc
+        .get("Packages")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("no `Packages` object"))?;
+    let mut out = Vec::new();
+    for (key, p) in packages {
+        let name = p.get("Package").and_then(Value::as_str).unwrap_or(key);
+        let source = p.get("Source").and_then(Value::as_str);
+        if !matches!(source, None | Some("Repository" | "CRAN")) {
+            continue;
+        }
+        let version = p
+            .get("Version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(&format!("package `{name}` has no Version")))?;
+        out.push(json!({ "name": name, "version": version }));
+    }
+    Ok(out)
+}
+
+/// Parses a lockfile by its format: an `renv.lock` (JSON), else the stub
+/// format.
+pub fn parse_any_lockfile(path: &std::path::Path, text: &str) -> Result<Vec<Value>> {
+    let renv = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with("renv.lock"))
+        || text.trim_start().starts_with('{');
+    if renv {
+        parse_renv_lock(text)
+    } else {
+        parse_lockfile(text)
+    }
 }
 
 /// Runs `seed`; returns what to print.
@@ -551,6 +593,33 @@ source = { git = "https://example/v.git" }
         );
         assert!(parse_uv_lock("[[package]\n").is_err());
         assert!(parse_uv_lock("[[package]]\nversion = \"1\"\n").is_err());
+    }
+
+    #[test]
+    fn renv_lockfiles_pin_cran_packages() {
+        let text = r#"{
+          "R": { "Version": "4.4.1", "Repositories": [{ "Name": "CRAN", "URL": "https://cran.example" }] },
+          "Packages": {
+            "praise": { "Package": "praise", "Version": "1.0.0", "Source": "Repository", "Repository": "CRAN" },
+            "R6": { "Package": "R6", "Version": "2.5.1", "Source": "Repository" },
+            "mine": { "Package": "mine", "Version": "0.1", "Source": "GitHub", "RemoteRepo": "mine" },
+            "Biobase": { "Package": "Biobase", "Version": "2.66.0", "Source": "Bioconductor" }
+          }
+        }"#;
+        let got = parse_renv_lock(text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                json!({ "name": "R6", "version": "2.5.1" }),
+                json!({ "name": "praise", "version": "1.0.0" }),
+            ]
+        );
+        assert!(parse_renv_lock("{}").is_err());
+        assert!(parse_renv_lock(r#"{"Packages": {"a": {"Source": "Repository"}}}"#).is_err());
+        let p = std::path::Path::new("renv.lock");
+        assert_eq!(parse_any_lockfile(p, text).unwrap().len(), 2);
+        let stub = std::path::Path::new("pins.lock");
+        assert_eq!(parse_any_lockfile(stub, "alpha==1.0\n").unwrap().len(), 1);
     }
 
     #[test]

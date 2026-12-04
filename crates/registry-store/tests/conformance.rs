@@ -61,7 +61,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(applied[0].applied_at, T0, "0001 is not applied again");
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 15, 99],
+        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 99],
         "an additive newer migration is compatible"
     );
     s.record_fake_migration(100, 100, T0).await.unwrap();

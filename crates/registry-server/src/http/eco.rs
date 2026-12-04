@@ -132,11 +132,12 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         }
         Err(false) => return refuse(&no_route()),
     };
-    let uploading = matches!(matched.kind, RouteKind::Upload | RouteKind::FormUpload(_));
-    if !uploading && let Err(e) = &readable {
+    if !matched.is_upload()
+        && let Err(e) = &readable
+    {
         return envelope_response(e, None);
     }
-    if date.is_some() && uploading {
+    if date.is_some() && matched.is_upload() {
         // Dated paths are read-only: upload routes are not matched.
         return refuse(&no_route());
     }
@@ -190,7 +191,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::Blob if t.manifest().sidecar_of(matched.param("filename")).is_some() => {
             sidecar(&state, &r, t.as_ref(), &view, &matched, req.headers(), head).await
         }
-        RouteKind::Blob => {
+        RouteKind::Blob | RouteKind::BlobAt { .. } => {
             let who = Downloader {
                 caller: &c,
                 org: &o,
@@ -200,7 +201,9 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             };
             download(&state, &r, &view, &matched, req.headers(), head, &who).await
         }
-        RouteKind::Upload => upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await,
+        RouteKind::Upload | RouteKind::UploadAt { .. } => {
+            upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
+        }
         RouteKind::FormUpload(fields) => {
             form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
         }
@@ -275,6 +278,17 @@ async fn index(
     let proxied = (r.kind == RepoKind::Proxy && *view == View::Live)
         .then(|| m.params.get("package").cloned())
         .flatten();
+    if r.kind == RepoKind::Proxy && *view == View::Live && !m.params.contains_key("package") {
+        // A root read of a proxy whose upstream has one index (CRAN
+        // `PACKAGES`): sync it first when it is older than the
+        // repository's metadata refresh (story 5.1).
+        state.repos.prepare_proxy_root(r).await?;
+    }
+    if r.kind == RepoKind::Virtual && *view == View::Live && !m.params.contains_key("package") {
+        // A virtual's root follows its proxy members' indexes: each one due
+        // a sync gets one, and its renders reach the virtual (story 5.1).
+        state.repos.refresh_member_indexes(r);
+    }
     if let Some(package) = proxied {
         // Observe the upstream (and render) before the first read.
         state.repos.prepare_proxy_index(r, &package).await?;
@@ -293,7 +307,7 @@ async fn index(
         .repos
         .serve_view_index(r, view, m, &variant, inm)
         .await?;
-    let mut resp = stored_response(served, head);
+    let mut resp = stored_response(r, served, head);
     if negotiated {
         resp.headers_mut()
             .insert(header::VARY, HeaderValue::from_static("Accept"));
@@ -302,12 +316,19 @@ async fn index(
 }
 
 /// A stored document's response: `304` or its bytes, strong ETag.
-fn stored_response(served: IndexResponse, head: bool) -> Response {
+fn stored_response(r: &Repository, served: IndexResponse, head: bool) -> Response {
+    // A private repository's documents (its aggregate root docs among
+    // them) are never kept by a shared cache.
+    let cache = if r.visibility == Visibility::Public {
+        "no-cache"
+    } else {
+        "private, no-cache"
+    };
     match served {
         IndexResponse::NotModified { etag } => Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, cache)
             .body(Body::empty())
             .unwrap_or_default(),
         IndexResponse::Body {
@@ -318,7 +339,7 @@ fn stored_response(served: IndexResponse, head: bool) -> Response {
             let b = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::ETAG, etag)
-                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CACHE_CONTROL, cache)
                 .header(header::CONTENT_TYPE, media_type)
                 .header(header::CONTENT_LENGTH, body.total);
             let body = if head {
@@ -361,7 +382,7 @@ async fn sidecar(
             inm,
         )
         .await?;
-    Ok(stored_response(served, head))
+    Ok(stored_response(r, served, head))
 }
 
 /// `Range: bytes=a-b` or `bytes=a-` (one range); anything else is ignored.
@@ -541,7 +562,7 @@ async fn download(
             view,
             m.param("package"),
             m.param("version"),
-            m.param("filename"),
+            &m.filename(),
             range(headers),
             head,
         )
@@ -720,7 +741,7 @@ async fn upload(
         .upload(
             p,
             r,
-            (m.param("package"), m.param("version"), m.param("filename")),
+            (m.param("package"), m.param("version"), &m.filename()),
             stream,
             declared,
             publish_allowed,

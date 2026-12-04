@@ -2796,6 +2796,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "registry-eco-r"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "md-5",
+ "registry-repo",
+ "registry-types",
+ "serde_json",
+ "tar",
+]
+
+[[package]]
 name = "registry-ext"
 version = "0.1.0"
 dependencies = [
@@ -2854,6 +2867,7 @@ name = "registry-repo"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "futures-util",
  "openseat-error",
  "openseat-telemetry",
@@ -2878,10 +2892,12 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
  "http",
+ "md-5",
  "openseat-error",
  "openseat-oidc",
  "openseat-telemetry",
@@ -2893,6 +2909,7 @@ dependencies = [
  "registry-blob",
  "registry-cli",
  "registry-eco-pypi",
+ "registry-eco-r",
  "registry-ext",
  "registry-jobs",
  "registry-lifecycle",

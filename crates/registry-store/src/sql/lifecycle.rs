@@ -785,6 +785,55 @@ impl LifecycleRepo for SqlStore {
             .collect()
     }
 
+    async fn package_case_twin(&self, repo: RepoId, package: &str) -> StoreResult<Option<String>> {
+        let row = sqlx::query(
+            "SELECT package FROM membership
+             WHERE repo_id = $1 AND LOWER(package) = LOWER($2) AND package <> $2
+             ORDER BY package LIMIT 1",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        row.as_ref().map(|r| get(r, "package")).transpose()
+    }
+
+    async fn derived_source_state(
+        &self,
+        decision: DecisionId,
+    ) -> StoreResult<Option<DecisionState>> {
+        let row = sqlx::query("SELECT derived_from_decision_id FROM decisions WHERE id = $1")
+            .bind(decision.to_string())
+            .fetch_optional(&self.readers)
+            .await
+            .map_err(map_error)?;
+        let Some(source) = row
+            .as_ref()
+            .map(|r| get::<Option<String>>(r, "derived_from_decision_id"))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        // The source's current decision in its repository: a later policy
+        // revision's decision of the same artifact is the one that counts.
+        let row = sqlx::query(
+            "SELECT c.state FROM decisions s
+             JOIN decisions c ON c.repo_id = s.repo_id AND c.artifact_id = s.artifact_id
+                AND c.current = 1
+             WHERE s.id = $1",
+        )
+        .bind(source)
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        Ok(Some(match row {
+            Some(r) => super::word(&r, "state", DecisionState::parse)?,
+            None => DecisionState::Rejected,
+        }))
+    }
+
     async fn current_decision_for_file(
         &self,
         repo: RepoId,

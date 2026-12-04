@@ -180,6 +180,8 @@ url = "text"
 upstream_sha256 = "text?"
 observed_at = "int"
 refreshed_at = "int"
+# 0014 (story 5.1)
+meta = "text?"
 # 0015 (story 7.1 code review F4): what the upstream says of the file.
 size = "int?"
 yanked = "int?"

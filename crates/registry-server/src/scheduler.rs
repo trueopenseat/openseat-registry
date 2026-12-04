@@ -71,7 +71,8 @@ impl InternalHandler for SeedPackageHandler {
     }
 }
 
-/// `proxy.sync` (E07 R4): a proxy's observed packages, read again.
+/// `proxy.sync`: a proxy's whole upstream index (story 5.1), or its
+/// observed packages read again (E07 R4).
 struct SyncHandler(Repos<SqlStore>);
 
 impl InternalHandler for SyncHandler {
@@ -79,10 +80,9 @@ impl InternalHandler for SyncHandler {
         &'a self,
         job: &'a Job,
     ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
-        Box::pin(self.0.sync_repo(job))
+        Box::pin(self.0.sync_job(job))
     }
 }
-
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -286,8 +286,8 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
     Ok(())
 }
 
-/// Queues a `proxy.sync` for each proxy whose sync cadence came round
-/// (E07 R4).
+/// Queues a `proxy.sync` for each proxy whose sync came due (story 5.1;
+/// E07 R4).
 async fn queue_proxy_syncs(state: &AppState) {
     let due = match state.repos.due_syncs().await {
         Ok(d) => d,

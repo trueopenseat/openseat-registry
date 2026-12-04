@@ -102,6 +102,7 @@ fn entry(
             .map(|r| ("requires_python".to_owned(), r))
             .into_iter()
             .collect(),
+        meta: serde_json::Value::Null,
     })
 }
 

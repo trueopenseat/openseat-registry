@@ -81,6 +81,8 @@ pub fn check_config(config: &Config) -> Result<(), Error> {
 pub fn type_registry() -> TypeRegistry {
     let mut types = TypeRegistry::new();
     types.register(Arc::new(registry_eco_pypi::PypiType::new()));
+    // E05 story 5.1: R (native; ADR-003).
+    types.register(Arc::new(registry_eco_r::CranType::new()));
     #[cfg(feature = "test-fixtures")]
     types.register(Arc::new(registry_testkit::StubType::new()));
     types
@@ -781,6 +783,26 @@ pub async fn start_with_apis(
             follow_interval: config.events.follow_interval.0,
             min_metadata_refresh: config.proxy.min_metadata_refresh.0,
             min_sync: config.proxy.min_sync.0,
+            type_timings: [
+                (
+                    "cran".to_owned(),
+                    registry_repo::proxy::TypeTimings {
+                        metadata_refresh: config.cran.proxy.metadata_refresh.0,
+                        sync: config.cran.proxy.sync.0,
+                        top_list: config.cran.proxy.top_list.clone(),
+                    },
+                ),
+                (
+                    "pypi".to_owned(),
+                    registry_repo::proxy::TypeTimings {
+                        metadata_refresh: config.pypi.proxy.metadata_refresh.0,
+                        sync: config.pypi.proxy.sync.0,
+                        top_list: None,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
             ..ProxyConfig::default()
         },
         wake,
@@ -788,16 +810,6 @@ pub async fn start_with_apis(
             let jobs = jobs.clone();
             Arc::new(move || jobs.notify_enqueued())
         },
-    )
-    .with_type_proxy_timings(
-        [(
-            "pypi".to_owned(),
-            registry_repo::proxy::TypeProxyTimings {
-                metadata_refresh: config.pypi.proxy.metadata_refresh.0,
-                sync: config.pypi.proxy.sync.0,
-            },
-        )]
-        .into(),
     )
     .with_signer(signer)
     .with_ext_pool(ext_pool);

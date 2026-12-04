@@ -4,7 +4,8 @@
 
 use openseat_starlark_host::Json;
 use registry_repo::types::{
-    FormFields, Manifest, Method, Route, RouteKind, SidecarDecl, Variant, default_hold,
+    Aggregate, FormFields, Manifest, Method, Route, RouteKind, SidecarDecl, Variant, default_hold,
+    segment_is_valid,
 };
 
 /// The api versions a host runs: N and N−1 (AD-11; host-api-v1
@@ -83,6 +84,7 @@ pub const MANIFEST_KEYS: &[&str] = &[
     "purl_type",
     "names",
     "routes",
+    "aggregates",
     "variants",
     "redirect_unnormalised",
     "sidecars",
@@ -90,8 +92,13 @@ pub const MANIFEST_KEYS: &[&str] = &[
 /// The keys of `names = {...}`.
 pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code"];
 /// The keys a route may have (`key` with `index_doc`, `name` with
-/// `json_api`, `form` with `form_upload`).
-pub const ROUTE_KEYS: &[&str] = &["method", "pattern", "kind", "key", "name", "form"];
+/// `json_api`, `filename` with `blob` and `upload`: story 5.1, `form` with
+/// `form_upload`).
+pub const ROUTE_KEYS: &[&str] = &[
+    "method", "pattern", "kind", "key", "name", "filename", "form",
+];
+/// The keys of an aggregate root document (story 5.1, `aggregates = [...]`).
+pub const AGGREGATE_KEYS: &[&str] = &["key", "gzip_key", "media_type", "separator"];
 /// The route kinds.
 pub const ROUTE_KINDS: &[&str] = &["index_doc", "blob", "upload", "json_api", "form_upload"];
 /// The route methods.
@@ -191,16 +198,64 @@ fn known_keys(d: &serde_json::Map<String, Json>, what: &str, keys: &[&str]) -> R
 /// The placeholders a route may use.
 const PLACEHOLDERS: &[&str] = &["{package}", "{version}", "{filename}"];
 
-/// Checks a route pattern: relative, and each `{…}` a whole segment naming
-/// a known placeholder.
+/// Checks a route pattern: relative, and each placeholder a lowercase name
+/// (story 5.1: the native `cran` type's `{target}` and `{rminor}`), alone
+/// in its segment or with text between it and the next.
 fn check_pattern(pattern: &str) -> Result<(), String> {
+    check_template(pattern, true)
+}
+
+/// Checks a `blob` or `upload` route's `filename` template: relative, its
+/// segments neither empty nor `.` or `..`, each a valid template over the
+/// route's own placeholders. A stored file name never climbs out of, or
+/// lands beside, another package's names.
+fn check_filename(pattern: &str, f: &str) -> Result<(), String> {
+    let declared = holes(pattern);
+    let refuse = |why: &str| Err(format!("repo_type(): route `{pattern}`: `filename` {why}"));
+    if f.is_empty() || f.starts_with('/') {
+        return refuse("must be a relative template");
+    }
+    for seg in f.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            return refuse("may not hold an empty, `.` or `..` segment");
+        }
+        if !segment_is_valid(seg) {
+            return refuse("must separate its placeholders by text");
+        }
+    }
+    if holes(f).iter().any(|h| !declared.contains(h)) {
+        return refuse("may use only the route's placeholders");
+    }
+    if !declared.contains(&"package") || !declared.contains(&"version") {
+        return Err(format!(
+            "repo_type(): route `{pattern}` with a `filename` needs {{package}} and {{version}}"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a route pattern or an aggregate key: relative, and every
+/// placeholder one of [`PLACEHOLDERS`] (any lowercase name with `any_name`:
+/// an aggregate key's own, filled from its parts), alone in its segment or
+/// with text between it and the next (story 5.1:
+/// `{package}_{version}.tar.gz`).
+fn check_template(pattern: &str, any_name: bool) -> Result<(), String> {
     if pattern.starts_with('/') || pattern.split('/').any(|s| s == "..") {
         return Err(format!("repo_type(): route `{pattern}` must be relative"));
     }
     for seg in pattern.split('/') {
-        if (seg.contains('{') || seg.contains('}')) && !PLACEHOLDERS.contains(&seg) {
+        if !(seg.contains('{') || seg.contains('}')) || PLACEHOLDERS.contains(&seg) {
+            continue;
+        }
+        let names_ok = holes(seg).iter().all(|n| {
+            PLACEHOLDERS.contains(&format!("{{{n}}}").as_str())
+                || (any_name
+                    && !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        });
+        if !segment_is_valid(seg) || !names_ok {
             return Err(format!(
-                "repo_type(): route `{pattern}`: `{seg}` is not one of {}",
+                "repo_type(): route `{pattern}`: `{seg}` is not a lowercase placeholder such as {}, nor text with them separated by text",
                 PLACEHOLDERS.join(", ")
             ));
         }
@@ -208,20 +263,93 @@ fn check_pattern(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks a doc key: relative, not empty, and `{package}` its only
-/// placeholder (the only one the host fills in).
-fn check_key(key: &str) -> Result<(), String> {
+/// The placeholder names of a template, in order.
+fn holes(template: &str) -> Vec<&str> {
+    template
+        .split('{')
+        .skip(1)
+        .filter_map(|p| p.split_once('}').map(|(n, _)| n))
+        .collect()
+}
+
+/// Checks `aggregates = [...]` (story 5.1, host-api-v1 `aggregates`).
+fn aggregates(list: Option<&Json>) -> Result<Vec<Aggregate>, String> {
+    let Some(list) = list else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or("repo_type(): `aggregates` must be a list of dicts")?;
+    let mut out = Vec::new();
+    for a in list {
+        let a = a
+            .as_object()
+            .ok_or("repo_type(): each aggregate is a dict")?;
+        known_keys(a, "an aggregate", AGGREGATE_KEYS)?;
+        let key = str_of(a, "key")?.to_owned();
+        check_template(&key, true)?;
+        if key.is_empty() || key.contains("{package}") {
+            return Err(format!(
+                "repo_type(): aggregate `{key}` must be a root key (no {{package}})"
+            ));
+        }
+        let gzip_key = match a.get("gzip_key") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(g)) => {
+                check_template(g, true)?;
+                if holes(g) != holes(&key) || *g == key {
+                    return Err(format!(
+                        "repo_type(): aggregate `{key}`: `gzip_key` must be another key with the same placeholders"
+                    ));
+                }
+                Some(g.clone())
+            }
+            Some(_) => return Err("repo_type(): `gzip_key` must be a string".to_owned()),
+        };
+        let separator = match a.get("separator") {
+            None | Some(Json::Null) => String::new(),
+            Some(Json::String(s)) => s.clone(),
+            Some(_) => return Err("repo_type(): `separator` must be a string".to_owned()),
+        };
+        out.push(Aggregate {
+            key,
+            gzip_key,
+            media_type: str_of(a, "media_type")?.to_owned(),
+            separator,
+        });
+    }
+    Ok(out)
+}
+
+/// Checks a doc key: relative and not empty. `{package}` is the
+/// placeholder a render fills in; any other must be the route's own, and
+/// the key an aggregate's (or its `gzip_key`), which the host fills from
+/// its parts (story 5.1: `bin/linux/{target}/{rminor}/src/contrib/PACKAGES`).
+fn check_key(key: &str, pattern: &str, aggregates: &[Aggregate]) -> Result<(), String> {
     if key.is_empty() || key.starts_with('/') || key.split('/').any(|s| s == "..") {
         return Err(format!(
             "repo_type(): doc key `{key}` must be relative and not empty"
         ));
     }
-    if key.replace("{package}", "").contains(['{', '}']) {
+    let others: Vec<&str> = holes(key).into_iter().filter(|h| *h != "package").collect();
+    if others.is_empty() {
+        if key.replace("{package}", "").contains(['{', '}']) {
+            return Err(format!(
+                "repo_type(): doc key `{key}` may hold no placeholder but {{package}}"
+            ));
+        }
+        return Ok(());
+    }
+    let declared = holes(pattern);
+    let aggregate = aggregates
+        .iter()
+        .any(|a| a.key == key || a.gzip_key.as_deref() == Some(key));
+    if !aggregate || others.iter().any(|h| !declared.contains(h)) || key.contains("{package}") {
         return Err(format!(
-            "repo_type(): doc key `{key}` may hold no placeholder but {{package}}"
+            "repo_type(): doc key `{key}` may hold no placeholder but {{package}}, unless it is an aggregate's key over the route's own placeholders"
         ));
     }
-    Ok(())
+    check_template(key, true)
 }
 
 /// The punctuation a name rule may allow besides letters and digits: the
@@ -480,6 +608,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
         Some(_) => return Err("repo_type(): `names` must be a dict".to_owned()),
     };
 
+    let aggregates = aggregates(d.get("aggregates"))?;
     let mut routes = Vec::new();
     for r in d
         .get("routes")
@@ -491,6 +620,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             Some("index_doc") => Some("key"),
             Some("json_api") => Some("name"),
             Some("form_upload") => Some("form"),
+            Some("blob" | "upload") => Some("filename"),
             _ => None,
         };
         let keys: Vec<&str> = ROUTE_KEYS[..3].iter().copied().chain(extra_key).collect();
@@ -515,11 +645,48 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
         let kind = match str_of(r, "kind")? {
             "index_doc" => {
                 let key = str_of(r, "key")?.to_owned();
-                check_key(&key)?;
+                check_key(&key, &pattern, &aggregates)?;
+                let in_key = holes(&key);
+                if let Some(h) = holes(&pattern).into_iter().find(|h| {
+                    !PLACEHOLDERS.contains(&format!("{{{h}}}").as_str()) && !in_key.contains(h)
+                }) {
+                    return Err(format!(
+                        "repo_type(): route `{pattern}`: `{{{h}}}` must be filled into the doc key"
+                    ));
+                }
                 RouteKind::IndexDoc { key }
             }
-            "blob" => RouteKind::Blob,
-            "upload" => RouteKind::Upload,
+            // Story 5.1: a `filename` template names the stored file when
+            // the path does not hold it whole.
+            k @ ("blob" | "upload") => match r.get("filename") {
+                None | Some(Json::Null) => {
+                    // Without a template the path names the file: only
+                    // the host's own placeholders.
+                    if let Some(h) = holes(&pattern)
+                        .into_iter()
+                        .find(|h| !PLACEHOLDERS.contains(&format!("{{{h}}}").as_str()))
+                    {
+                        return Err(format!(
+                            "repo_type(): route `{pattern}`: `{{{h}}}` needs a `filename` template"
+                        ));
+                    }
+                    if k == "blob" {
+                        RouteKind::Blob
+                    } else {
+                        RouteKind::Upload
+                    }
+                }
+                Some(Json::String(f)) => {
+                    check_filename(&pattern, f)?;
+                    let filename = f.clone();
+                    if k == "blob" {
+                        RouteKind::BlobAt { filename }
+                    } else {
+                        RouteKind::UploadAt { filename }
+                    }
+                }
+                Some(_) => return Err("repo_type(): `filename` must be a string".to_owned()),
+            },
             "form_upload" => RouteKind::FormUpload(form_fields(r.get("form"))?),
             "json_api" => RouteKind::JsonApi {
                 name: str_of(r, "name")?.to_owned(),
@@ -539,6 +706,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             media_types,
             default_hold: default_hold(name),
             purl_type,
+            aggregates,
             variants: match d.get("variants") {
                 None | Some(Json::Null) => Vec::new(),
                 Some(v) => variants(v)?,
@@ -612,12 +780,24 @@ mod tests {
         parse(&declared(json!({ "names": names })), &Apis::HOST).unwrap();
         let all = declared(json!({
             "names": {},
+            "aggregates": [],
             "variants": [{"name": "a", "media_types": ["text/html"], "default": true}],
             "redirect_unnormalised": false,
             "sidecars": [],
         }));
         assert_eq!(all.len(), MANIFEST_KEYS.len());
         parse(&all, &Apis::HOST).unwrap();
+        // Story 5.1: a blob route's `filename`, an aggregate's every key.
+        let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n"});
+        assert_eq!(agg.as_object().unwrap().len(), AGGREGATE_KEYS.len());
+        let blob = json!({"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
+                          "filename": "{package}_{version}.tgz"});
+        parse(
+            &declared(json!({ "routes": [blob], "aggregates": [agg] })),
+            &Apis::HOST,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(ROUTE_KEYS.contains(&"filename"));
     }
 
     #[test]
@@ -798,8 +978,22 @@ mod tests {
     fn routes_are_checked() {
         let route = |pattern: &str, key: &str| json!({"routes": [{"method": "GET", "pattern": pattern, "kind": "index_doc", "key": key}]});
         for (patch, why) in [
-            (route("simple/{name}/", "simple/x/"), "not one of"),
-            (route("simple/x{package}/", "simple/x/"), "not one of"),
+            (
+                route("simple/{name}/", "simple/x/"),
+                "filled into the doc key",
+            ),
+            (
+                route("simple/x{name}/", "simple/x/"),
+                "filled into the doc key",
+            ),
+            (
+                route("simple/{Name}/", "simple/x/"),
+                "lowercase placeholder",
+            ),
+            (
+                route("simple/{package}{version}/", "simple/x/"),
+                "lowercase placeholder",
+            ),
             (route("/simple/", "simple/"), "relative"),
             (route("simple/", "/simple/"), "relative"),
             (route("simple/", "simple/../x"), "relative"),
@@ -822,5 +1016,100 @@ mod tests {
             {"method": "PUT", "pattern": "simple/", "kind": "upload"},
         ]});
         assert!(parse(&declared(both), &Apis::HOST).is_ok());
+    }
+
+    /// Story 5.1: text around placeholders in a segment, a blob or upload
+    /// `filename` template, and aggregate root documents, as the native
+    /// `cran` type declares them.
+    #[test]
+    fn templates_and_aggregates_parse() {
+        let d = parse(&declared(json!({
+            "routes": [
+                {"method": "GET", "pattern": "src/contrib/{package}_{version}.tar.gz", "kind": "blob",
+                 "filename": "{package}_{version}.tar.gz"},
+                {"method": "PUT", "pattern": "src/contrib/{package}_{version}.tar.gz", "kind": "upload",
+                 "filename": "{package}_{version}.tar.gz"},
+            ],
+            "aggregates": [{"key": "bin/{target}/PACKAGES", "gzip_key": "bin/{target}/PACKAGES.gz",
+                            "media_type": "text/plain", "separator": "\n"}],
+        })), &Apis::HOST)
+        .unwrap();
+        assert_eq!(
+            d.routes[0].kind,
+            RouteKind::BlobAt {
+                filename: "{package}_{version}.tar.gz".into()
+            }
+        );
+        assert!(matches!(d.routes[1].kind, RouteKind::UploadAt { .. }));
+        assert_eq!(
+            d.manifest.aggregates[0].gzip_key.as_deref(),
+            Some("bin/{target}/PACKAGES.gz")
+        );
+        // The cran binary layout (story 5.1): route placeholders past the
+        // host's own, and an aggregate key as an index doc.
+        let d = parse(&declared(json!({
+            "routes": [
+                {"method": "GET", "pattern": "bin/{target}/{rminor}/PACKAGES", "kind": "index_doc",
+                 "key": "bin/{target}/{rminor}/PACKAGES"},
+                {"method": "GET", "pattern": "bin/{target}/{rminor}/{package}_{version}.tar.gz", "kind": "blob",
+                 "filename": "{target}/{rminor}/{package}_{version}.tar.gz"},
+            ],
+            "aggregates": [{"key": "bin/{target}/{rminor}/PACKAGES", "media_type": "text/plain"}],
+        })), &Apis::HOST)
+        .unwrap();
+        assert_eq!(d.routes.len(), 2);
+        for (patch, why) in [
+            (
+                json!({"routes": [{"method": "GET", "pattern": "f/{package}", "kind": "blob", "filename": "{other}"}]}),
+                "only the route's placeholders",
+            ),
+            (
+                json!({"routes": [{"method": "GET", "pattern": "f/{filename}", "kind": "blob", "filename": "{filename}"}]}),
+                "needs {package} and {version}",
+            ),
+            (
+                json!({"aggregates": [{"key": "simple/{package}", "media_type": "t"}]}),
+                "root key",
+            ),
+            (
+                json!({"aggregates": [{"key": "a/{t}", "gzip_key": "a.gz", "media_type": "t"}]}),
+                "same placeholders",
+            ),
+            // A stored file name stays inside its own names.
+            (
+                json!({"routes": [{"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
+                                   "filename": "../{package}_{version}.tgz"}]}),
+                "`..` segment",
+            ),
+            (
+                json!({"routes": [{"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
+                                   "filename": "/{package}_{version}.tgz"}]}),
+                "relative template",
+            ),
+            (
+                json!({"routes": [{"method": "PUT", "pattern": "f/{package}_{version}.tgz", "kind": "upload",
+                                   "filename": "a//{package}_{version}.tgz"}]}),
+                "`..` segment",
+            ),
+            (
+                json!({"routes": [{"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
+                                   "filename": "{package}{version}.tgz"}]}),
+                "separate its placeholders",
+            ),
+            // Placeholders past the host's own need a template or an
+            // aggregate key.
+            (
+                json!({"routes": [{"method": "GET", "pattern": "b/{target}/{filename}", "kind": "blob"}]}),
+                "needs a `filename` template",
+            ),
+            (
+                json!({"routes": [{"method": "GET", "pattern": "b/{target}/PACKAGES", "kind": "index_doc",
+                                   "key": "b/{target}/PACKAGES"}]}),
+                "aggregate's key",
+            ),
+        ] {
+            let e = refused(patch.clone());
+            assert!(e.contains(why), "{patch}: {e}");
+        }
     }
 }

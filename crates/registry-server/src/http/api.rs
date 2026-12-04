@@ -150,13 +150,14 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
     let mut effective = RepoSettings::parse(r.kind, &r.config)
         .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
-    if r.kind == RepoKind::Proxy {
-        // E07 R4: the repository's own timings, else its type's defaults.
-        let (refresh, sync) = state.repos.proxy_timings(r);
-        effective["metadata_refresh"] = json!(format_duration(refresh));
-        effective["sync"] = json!(sync.map(format_duration));
-    }
     effective["observed_from"] = json!(r.observed_from);
+    if let Value::Object(t) = state.repos.effective_timings(r) {
+        // The proxy's metadata refresh and sync: the repository's own,
+        // else its type's defaults (story 5.1; E07 R4).
+        for (k, v) in t {
+            effective[k] = v;
+        }
+    }
     effective["base_url"] = json!(format!(
         "{}/{}/{}",
         state.public_url.trim_end_matches('/'),
@@ -781,6 +782,11 @@ async fn create_repo(
             // packages, below, before the creation is acknowledged. The
             // job is the backstop if that render fails.
             ob.job(registry_store::kinds::render_job(r.id, None));
+            // A proxy whose upstream has one index reads it now, so its
+            // first client finds it listed (story 5.1).
+            if state.repos.has_index(&r) {
+                ob.job(registry_store::kinds::proxy_sync_job(r.id));
+            }
             state.store.insert_repository(&r, ob, now).await
         }
     };

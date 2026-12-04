@@ -332,25 +332,6 @@ pub fn seed_job(repo: RepoId, seed: RowId) -> NewJob {
     }
 }
 
-/// Re-reads a proxy's observed packages whose metadata is older than its
-/// sync cadence (key `sync:<repo>`; E07 R4).
-pub fn proxy_sync_job(repo: RepoId) -> NewJob {
-    NewJob {
-        kind: kind::PROXY_SYNC.to_owned(),
-        idempotency_key: format!("sync:{repo}"),
-        priority: priority::HOUSEKEEPING,
-        max_attempts: spec(kind::PROXY_SYNC).map_or(3, |s| s.max_attempts),
-        dedupe: Dedupe::Rearm,
-        capabilities_required: vec![],
-        payload: serde_json::json!({ "repo_id": repo.to_string() }),
-        repo_id: Some(repo),
-        subject_digest: None,
-        timeout_ms: 3_600_000,
-        pool: None,
-        not_before: None,
-    }
-}
-
 /// Handles package `idx` of a seed (key `seed:<seed_id>:<idx>`).
 pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
     NewJob {
@@ -368,6 +349,26 @@ pub fn seed_package_job(repo: RepoId, seed: RowId, idx: i64) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// A proxy's scheduled upstream read (key `sync:<repo>`): its whole
+/// upstream index (story 5.1), or, without one, its observed packages
+/// whose metadata is older than its sync cadence (E07 R4).
+pub fn proxy_sync_job(repo: RepoId) -> NewJob {
+    NewJob {
+        kind: kind::PROXY_SYNC.to_owned(),
+        idempotency_key: format!("sync:{repo}"),
+        priority: priority::PRESCAN,
+        max_attempts: spec(kind::PROXY_SYNC).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string() }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 3_600_000,
         pool: None,
         not_before: None,
     }

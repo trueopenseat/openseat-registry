@@ -11,6 +11,7 @@
 
 mod common;
 
+use common::cran_upstream::CranUpstream;
 use common::upstream::StubUpstream;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
@@ -20,6 +21,25 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const CRAN_SRC: &str = "application/vnd.openseat.cran.source";
+
+/// A fixture OSV database with one CRAN advisory (an empty one pauses the
+/// adapter), as cran.rs writes it.
+fn osv_db(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("MAL-2030-0001.json"),
+        serde_json::to_vec(&json!({
+            "id": "MAL-2030-0001",
+            "summary": "Malicious code in evilr",
+            "affected": [{ "package": { "ecosystem": "CRAN", "name": "evilr" },
+                "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,26 +171,69 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             runs.extend(pypi_runs(&file, &mut samples).await);
             continue;
         }
+        let cran = file.repo_type == "cran";
         let up = StubUpstream::start().await;
-        let reg = Arc::new(
-            common::start_external(
+        let cran_up = CranUpstream::start().await;
+        let reg = if cran {
+            // Story 5.1 crit 3 and 7 (review F30): the OSV adapter, required
+            // and embedded, scans R source packages, as cran.rs runs it.
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("osv-db");
+            osv_db(&db);
+            let text = common::config_text_timed(
                 common::Backend::Sqlite,
-                "[first_fetch]\nretry_after = \"1s\"\n",
-            )
-            .await,
-        );
-        let _adapter = reg.spawn_adapter();
-        for (i, run) in file.runs.iter().enumerate() {
-            let repo = format!("load-{i}");
-            reg.proxy(
-                &repo,
-                &up.url,
-                json!({ "first_fetch": { "hold": run.hold } }),
+                dir.path(),
+                &format!(
+                    "[scanners.osv]\nrequired = true\nmedia_types = [\"{CRAN_SRC}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\n",
+                    db.display()
+                ),
+                &format!("{}\n[first_fetch]\nretry_after = \"1s\"\n", common::TIMINGS),
             )
             .await;
+            Arc::new(common::start_text(common::Backend::Sqlite, dir, &text).await)
+        } else {
+            Arc::new(
+                common::start_external(
+                    common::Backend::Sqlite,
+                    "[first_fetch]\nretry_after = \"1s\"\n",
+                )
+                .await,
+            )
+        };
+        let _adapter = (!cran).then(|| reg.spawn_adapter());
+        for (i, run) in file.runs.iter().enumerate() {
+            let repo = format!("load-{i}");
             let delay = u64::try_from(dur(&run.scan_delay).as_millis()).unwrap();
-            for f in 0..run.files {
-                up.add_stub(&format!("l{i}f{f}"), "1.0", None, delay);
+            if cran {
+                // Upstream before the proxy exists: its create-time sync
+                // lists them (a per-package read never reads the index).
+                for f in 0..run.files {
+                    cran_up.add_package(&format!("l{i}f{f}"), "1.0", "");
+                }
+                let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+                assert!(r.status.is_success() || r.status.as_u16() == 409);
+                let r = reg
+                    .post(
+                        "/api/v1/orgs/default/repos",
+                        json!({ "name": repo, "kind": "proxy", "repo_type": "cran",
+                                "config": { "upstream": { "url": cran_up.url },
+                                            "first_fetch": { "hold": run.hold } } }),
+                    )
+                    .await;
+                assert_eq!(r.status.as_u16(), 201, "{}", r.json());
+                // The embedded OSV adapter scans as fast as it can: no
+                // scripted delay (the run's `scan_delay` must be 0s).
+                assert_eq!(delay, 0, "{}: cran runs scan with OSV", run.name);
+            } else {
+                reg.proxy(
+                    &repo,
+                    &up.url,
+                    json!({ "first_fetch": { "hold": run.hold } }),
+                )
+                .await;
+                for f in 0..run.files {
+                    up.add_stub(&format!("l{i}f{f}"), "1.0", None, delay);
+                }
             }
             let sem = Arc::new(tokio::sync::Semaphore::new(run.concurrency.max(1)));
             let started = Instant::now();
@@ -180,16 +243,19 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     tokio::spawn(async move {
                         let _p = sem.acquire_owned().await.unwrap();
                         let name = format!("l{i}f{f}");
+                        let path = if cran {
+                            format!("/default/{repo}/src/contrib/{name}_1.0.tar.gz")
+                        } else {
+                            format!("/default/{repo}/files/{name}/1.0/{name}-1.0.tar.gz")
+                        };
                         let t0 = Instant::now();
-                        let r = reg
-                            .get(&format!(
-                                "/default/{repo}/files/{name}/1.0/{name}-1.0.tar.gz"
-                            ))
-                            .await;
+                        let r = reg.get(&path).await;
                         let outcome = match r.status.as_u16() {
                             200 => "served",
                             503 => "pending_503",
-                            other => panic!("unexpected {other}: {:?}", r.json()),
+                            other => {
+                                panic!("unexpected {other}: {}", String::from_utf8_lossy(&r.body))
+                            }
                         };
                         (outcome, u64::try_from(t0.elapsed().as_millis()).unwrap())
                     })
@@ -204,6 +270,17 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                     .or_default()
                     .push(ms);
             }
+            // A run whose scans end within the hold serves every file, none
+            // answered 503 (story 5.1 crit 7: installs succeed).
+            if run.name == "first-fetch-within-hold" {
+                assert_eq!(
+                    counts.get("served").copied().unwrap_or(0),
+                    run.files,
+                    "{} {}: {counts:?}",
+                    file.repo_type,
+                    run.name
+                );
+            }
             runs.push(json!({
                 "repo_type": file.repo_type,
                 "run": run.name,
@@ -215,9 +292,27 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
                 "wall_ms": u64::try_from(started.elapsed().as_millis()).unwrap(),
             }));
         }
+        if cran {
+            // The OSV adapter decided them (review F30), not a stub.
+            let d = reg
+                .files("load-0", "l0f0")
+                .await
+                .into_iter()
+                .find(|d| d["state"] == "published")
+                .expect("l0f0 published");
+            let d = reg.decision(d["id"].as_str().unwrap()).await;
+            let adapters: Vec<&str> = d["verdicts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["adapter"].as_str())
+                .collect();
+            assert_eq!(adapters, ["osv"], "{d}");
+        }
         let reg = Arc::try_unwrap(reg).ok().unwrap();
         reg.stop().await;
         up.stop();
+        cran_up.stop();
     }
     provider.force_flush().unwrap();
     let server = server_hists(&exporter);
@@ -246,23 +341,9 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         serde_json::to_string_pretty(&doc["first_fetch_p95"]).unwrap()
     );
 
-    // Both outcomes measured, by the client and by the server.
-    let row = |outcome: &str| -> Value {
-        p95s.iter()
-            .find(|r| r["repo_type"] == "stub" && r["outcome"] == outcome)
-            .cloned()
-            .unwrap_or_else(|| panic!("no {outcome} samples: {p95s:?}"))
-    };
-    let served = row("served");
-    let pending = row("pending_503");
-    assert!(served["server_samples"].as_u64().unwrap() >= served["samples"].as_u64().unwrap());
-    assert!(pending["server_samples"].as_u64().unwrap() >= pending["samples"].as_u64().unwrap());
-    // Within its hold, a served first fetch takes less than the hold, by
-    // either clock; the server's bucket bound is never below its samples.
-    assert!(served["p95_ms"].as_u64().unwrap() < 30_000);
-    let server_p95 = served["server_p95_ms"].as_u64().expect("a bounded bucket");
-    assert!(server_p95 <= 30_000, "{served}");
-    assert!(pending["server_p95_ms"].as_u64().is_some(), "{pending}");
+    for t in ["stub", "cran"] {
+        check_type(&p95s, t);
+    }
     // E07 story 7.1 crit 7 (OKR-6): PyPI first fetches served within the
     // 12 s hold, p95 at most 12 s by either clock.
     let pypi = p95s
@@ -281,6 +362,30 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             .any(|r| r["repo_type"] == "pypi" && r["outcome"] == "pending_503"),
         "{p95s:?}"
     );
+}
+
+/// Both outcomes measured for `t`, by the client and by the server; a
+/// first fetch served within its hold took less than the 30 s hold (story
+/// 5.1 crit 7: `cran` installs succeed at or under 30 s).
+fn check_type(p95s: &[Value], t: &str) {
+    let row = |outcome: &str| -> Value {
+        p95s.iter()
+            .find(|r| r["repo_type"] == t && r["outcome"] == outcome)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {t} {outcome} samples: {p95s:?}"))
+    };
+    let served = row("served");
+    let pending = row("pending_503");
+    assert!(served["server_samples"].as_u64().unwrap() >= served["samples"].as_u64().unwrap());
+    assert!(pending["server_samples"].as_u64().unwrap() >= pending["samples"].as_u64().unwrap());
+    // Within its hold, a served first fetch takes far less than the 30 s
+    // hold, by either clock (OKR-6 Good: 10 s; stub scans take 200 ms,
+    // cran's OSV scans what OSV takes), so a slower path fails the check;
+    // the server's bucket bound is never below its samples.
+    assert!(served["p95_ms"].as_u64().unwrap() < 10_000, "{served}");
+    let server_p95 = served["server_p95_ms"].as_u64().expect("a bounded bucket");
+    assert!(server_p95 <= 10_000, "{served}");
+    assert!(pending["server_p95_ms"].as_u64().is_some(), "{pending}");
 }
 
 /// The runs of the `pypi` file: each on a registry of its own over a

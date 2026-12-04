@@ -667,7 +667,16 @@ impl StarlarkType {
             .map(|d| {
                 let key =
                     string_field(d, "key").ok_or_else(|| bad(function, "a doc needs a key"))?;
-                if !allowed.contains(&key) {
+                // A package's part of an aggregate root document (story
+                // 5.1) is keyed by the aggregate, variant `part`.
+                let part = package.is_some()
+                    && d.get("variant").and_then(Json::as_str) == Some(PART_VARIANT)
+                    && self
+                        .manifest
+                        .aggregates
+                        .iter()
+                        .any(|a| a.matches(&key).is_some());
+                if !allowed.contains(&key) && !part {
                     return Err(bad(
                         function,
                         format!("the route table declares no doc `{key}` for this render"),

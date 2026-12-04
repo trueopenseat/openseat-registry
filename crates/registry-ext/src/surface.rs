@@ -6,7 +6,9 @@
 //! [`compare`] fails when a recorded name is gone or renamed, and asks for
 //! an addition to be recorded so the next removal is caught too.
 
-use crate::manifest::{Apis, MANIFEST_KEYS, NAME_KEYS, ROUTE_KEYS, ROUTE_KINDS, ROUTE_METHODS};
+use crate::manifest::{
+    AGGREGATE_KEYS, Apis, MANIFEST_KEYS, NAME_KEYS, ROUTE_KEYS, ROUTE_KINDS, ROUTE_METHODS,
+};
 use crate::{FACT_KEYS, FUNCTIONS, PRELUDE, policy};
 use serde_json::{Map, Value, json};
 
@@ -170,6 +172,7 @@ pub fn current_at(host: Apis, policy: Apis) -> Value {
                 "route_keys": strings(ROUTE_KEYS),
                 "route_kinds": strings(ROUTE_KINDS),
                 "route_methods": strings(ROUTE_METHODS),
+                "aggregate_keys": strings(AGGREGATE_KEYS),
                 "facts": strings(FACT_KEYS),
             })
         })

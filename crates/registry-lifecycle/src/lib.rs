@@ -3447,6 +3447,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             DecisionState::Quarantined => return Err(quarantined(file.digest, &d)),
             _ => return Err(not_found()),
         }
+        // A derived file (an E06 binary) inherits its source's decision
+        // (OQ-21): it serves only while the source would, and a source
+        // quarantined since answers as the file's own quarantine would.
+        match self.store.derived_source_state(d.id).await? {
+            None | Some(DecisionState::Published | DecisionState::Yanked) => {}
+            Some(DecisionState::Quarantined) => {
+                return Err(quarantined(file.digest, &d).with_detail(json!({
+                    "digest": file.digest.to_string(),
+                    "reason": "source_quarantined",
+                })));
+            }
+            Some(_) => return Err(not_found()),
+        }
         // An unsatisfiable range is ignored: the whole file is served.
         let range = range.filter(|r| {
             i64::try_from(r.start).is_ok_and(|s| s < file.size)

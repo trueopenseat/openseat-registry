@@ -200,6 +200,9 @@ jobs:
       # enforce switch and revocation.
       - name: Trusted publishing on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test trusted_publishing --locked
+      # Story 5.1 crit 1-6 (E05 R1-R4): the cran repository type.
+      - name: CRAN repositories (story 5.1) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test cran --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}
@@ -221,6 +224,57 @@ jobs:
             target/tmp/conformance/load-auth-report.json
             target/tmp/conformance/load-download-log-report.json
             target/tmp/conformance/python-clients-report.json
+          if-no-files-found: warn
+
+  # Story 5.1 crit 7 (E05 R9, OKR-1): the R client scenarios with real
+  # clients, pinned (review F25): R 4.3.3 (Ubuntu 24.04's build) and pak
+  # 0.11.2 from CRAN's source (the report records both versions): install, auth, dated
+  # snapshot, yank by exact pin, hold against the client's timeout, on
+  # SQLite and Postgres. REGISTRY_TEST_REQUIRE_R makes a missing client a
+  # failure rather than a run not made.
+  r-clients:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      REGISTRY_TEST_REQUIRE_R: "1"
+      REGISTRY_TEST_R_LIBS: ${{ github.workspace }}/../r-libs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: R and pak
+        run: |
+          # Pinned (story 5.1 crit 7, review F25): exactly R 4.3.3 (Ubuntu
+          # 24.04's build) and pak 0.11.2 from CRAN's source archive; the
+          # scenarios refuse other versions (r_clients.rs PINNED_R/PINNED_PAK).
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core=4.3.3-2build2 r-base-dev=4.3.3-2build2 libcurl4-openssl-dev
+          mkdir -p "$REGISTRY_TEST_R_LIBS"
+          for u in https://cloud.r-project.org/src/contrib/pak_0.11.2.tar.gz https://cloud.r-project.org/src/contrib/Archive/pak/pak_0.11.2.tar.gz; do
+            curl -fsSL -o pak_0.11.2.tar.gz "$u" && break
+          done
+          R CMD INSTALL --library="$REGISTRY_TEST_R_LIBS" pak_0.11.2.tar.gz
+          Rscript -e 'stopifnot(R.version.string == "R version 4.3.3 (2024-02-29)", format(packageVersion("pak", lib.loc = Sys.getenv("REGISTRY_TEST_R_LIBS"))) == "0.11.2")'
+      - name: R client scenarios on SQLite and Postgres 18
+        run: cargo test -p registry-server --features test-fixtures --test r_clients --locked -- --nocapture
+      - name: R client report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r-client-report
+          path: target/tmp/conformance/r-client-report.json
           if-no-files-found: warn
 
   # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,

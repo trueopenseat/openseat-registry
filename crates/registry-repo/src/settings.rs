@@ -50,8 +50,12 @@ struct FirstFetch {
 struct Proxy {
     #[serde(default)]
     index_mode: Option<IndexMode>,
+    /// Story 5.1: how old the upstream's metadata may be before a read
+    /// asks the upstream again.
     #[serde(default)]
     metadata_refresh: Option<String>,
+    /// Story 5.1: how often the scheduler reads an index upstream (CRAN
+    /// `PACKAGES`) with nobody asking (the key story 7.1 names `sync`).
     #[serde(default)]
     sync: Option<String>,
 }
@@ -104,12 +108,10 @@ pub struct RepoSettings {
     /// fail-open).
     pub serve_then_scan: bool,
     pub index_mode: IndexMode,
-    /// Proxy: how old upstream package metadata may be before a read
-    /// fetches it again, when the repository sets it (else the type's
-    /// installation default).
+    /// Proxy: `proxy.metadata_refresh`, when the repository sets one
+    /// (story 5.1; else the type's default in `[<type>.proxy]`).
     pub metadata_refresh: Option<Duration>,
-    /// Proxy: how often every observed package is read again upstream
-    /// without a request, when the repository sets it.
+    /// Proxy: `proxy.sync`, when the repository sets one.
     pub sync: Option<Duration>,
     /// Publish without a scan when no required adapter covers a file
     /// (OQ-28; audited fail-open).
@@ -139,6 +141,10 @@ fn upstream_invalid(url: &str) -> Error {
     )
     .with_detail(json!({ "url": url }))
 }
+
+/// The shortest `proxy.metadata_refresh` or `proxy.sync` a
+/// repository may set.
+pub const MIN_PROXY_TIMING: Duration = Duration::from_secs(1);
 
 /// The longest first-fetch hold a repository may set: a held request
 /// keeps a `max_held` permit, and clients rarely wait longer.
@@ -240,21 +246,23 @@ impl RepoSettings {
                 (hold, f.serve_then_scan.unwrap_or(false))
             }
         };
-        let timing = |field: &str, v: Option<&String>| -> Result<Option<Duration>, Error> {
+        let timing = |field: &str, v: Option<&str>| -> Result<Option<Duration>, Error> {
             v.map(|t| match parse_duration(t) {
-                Some(d) if !d.is_zero() => Ok(d),
+                Some(d) if d >= MIN_PROXY_TIMING => Ok(d),
                 _ => Err(invalid(
                     &format!("config.proxy.{field}"),
-                    "a duration longer than 0, like 10m or 24h",
+                    "a duration of at least 1s, like 30m, 1h or 24h",
                 )),
             })
             .transpose()
         };
         let metadata_refresh = timing(
             "metadata_refresh",
-            raw.proxy.as_ref().and_then(|p| p.metadata_refresh.as_ref()),
+            raw.proxy
+                .as_ref()
+                .and_then(|p| p.metadata_refresh.as_deref()),
         )?;
-        let sync = timing("sync", raw.proxy.as_ref().and_then(|p| p.sync.as_ref()))?;
+        let sync = timing("sync", raw.proxy.as_ref().and_then(|p| p.sync.as_deref()))?;
         if let Some(list) = &raw.allowlist
             && list.iter().any(|p| p.is_empty())
         {

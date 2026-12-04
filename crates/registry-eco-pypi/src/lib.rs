@@ -62,6 +62,7 @@ impl PypiType {
                 media_types: vec![WHEEL_MEDIA_TYPE.to_owned(), SDIST_MEDIA_TYPE.to_owned()],
                 default_hold: default_hold(TYPE_NAME),
                 purl_type: "pypi".to_owned(),
+                aggregates: Vec::new(),
                 // PEP 691: JSON is preferred on a tie; no `Accept` (a
                 // browser, a legacy client) reads HTML.
                 variants: vec![

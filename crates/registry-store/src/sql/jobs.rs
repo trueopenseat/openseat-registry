@@ -124,9 +124,12 @@ pub(crate) async fn enqueue(
         Dedupe::Rearm => &["done", "dead"],
         Dedupe::RearmOnDead => &["dead"],
     };
+    // A re-armed job keeps the delay it asks for (story 5.1: a debounced
+    // root render), never less than now.
+    let not_before = job.not_before.map_or(now, |t| t.max(now));
     for from in requeue_from {
         sqlx::query(
-            "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $1, payload = $2,
+            "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $6, payload = $2,
                 lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
                 last_error = NULL, updated_at = $1, revision = revision + 1
              WHERE kind = $3 AND idempotency_key = $4 AND state = $5",
@@ -136,6 +139,7 @@ pub(crate) async fn enqueue(
         .bind(job.kind.clone())
         .bind(job.idempotency_key.clone())
         .bind(*from)
+        .bind(not_before)
         .execute(&mut **tx)
         .await
         .map_err(map_error)?;

@@ -1204,6 +1204,7 @@ async fn review_fresh_observations_without_a_document_are_rendered() {
                     url: format!("{}/files/{}", up.url, d.wheel_name()),
                     upstream_sha256: Some(sha256_hex(&d.wheel())),
                     meta: Default::default(),
+                    announced: Default::default(),
                 }],
                 registry_store::Outbox::new(),
                 registry_types::time::now_ms(),

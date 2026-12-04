@@ -54,6 +54,7 @@ impl StubType {
                 variants: Vec::new(),
                 redirect_unnormalised: false,
                 sidecars: Vec::new(),
+                aggregates: Vec::new(),
             },
             routes: vec![
                 route(
