@@ -82,12 +82,22 @@ def render_root(ctx, names):              # -> [doc(...), ...]
   `version`, `licence`, `publisher` (strings), `dependencies` (a list of
   dicts with a string `name`), `entry_points`, `declared_permissions`
   (lists of strings) and `extra` (a free dict). Policies read facts.
-- `render_package(ctx, package, files)` gets `ctx{base_path, public_url}`
-  and the package's files `[{version, filename, sha256, size, yanked,
-  facts, uploaded_at, yank_reason, provenance}]` (`sha256` may be `None`
-  for a proxied file not fetched yet; `provenance` is `True` when a
-  verified attestation is stored for the file, so a `provenance` route
-  serves it);
+- `params = [{"name": "release", "form": "minor_version"}]` (optional)
+  declares repository parameters: every repository of the type sets them
+  in its config (`params = {release = "3.22"}`), checked at save and
+  fixed afterwards. A route placeholder named after one (`{release}`)
+  matches only the repository's own value, and an `index_doc` key need
+  not hold it unless the type sets `redirect_unnormalised`. Names are
+  lowercase, start with a letter, and are not `package`, `version` or
+  `filename`; `minor_version` values look like `3.22` (no leading
+  zeros).
+- `render_package(ctx, package, files)` gets
+  `ctx{base_path, public_url, params}` (`params` the repository's
+  values, `{}` without any) and the package's files `[{version, filename,
+  sha256, size, yanked, facts, uploaded_at, yank_reason, provenance}]`
+  (`sha256` may be `None` for a proxied file not fetched yet; `provenance`
+  is `True` when a verified attestation is stored for the file, so a
+  `provenance` route serves it);
   `render_root(ctx, names)` gets the sorted package names. Both return
   `doc(key, media_type, json = …)` or `doc(key, media_type, text = …)`.
   JSON is encoded with sorted keys and no spaces, so output is
@@ -131,7 +141,7 @@ them one golden file).
 |---|---|
 | `normalise_name` | `{raw}` |
 | `validate`, `facts` | `{upload: {package, version, filename, size}, archive}` (`facts` runs `validate` first) |
-| `render_package` | `{ctx: {base_path, public_url}, package, files: [{version, filename, sha256, size, yanked, facts}]}` |
+| `render_package` | `{ctx: {base_path, public_url, params}, package, files: [{version, filename, sha256, size, yanked, facts}]}` |
 | `render_root` | `{ctx, names}` |
 | `decide` | `{ctx}` (policy scripts) |
 

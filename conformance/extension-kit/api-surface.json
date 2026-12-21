@@ -95,6 +95,7 @@
         "media_types",
         "name",
         "names",
+        "params",
         "purl_type",
         "redirect_unnormalised",
         "routes",
@@ -156,6 +157,7 @@
         ],
         "render_ctx": [
           "base_path",
+          "params",
           "public_url"
         ],
         "upload": [
@@ -213,6 +215,10 @@
         "key",
         "media_type",
         "separator"
+      ],
+      "param_keys": [
+        "form",
+        "name"
       ]
     }
   ],

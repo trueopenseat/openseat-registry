@@ -96,6 +96,7 @@ fn ctx() -> RenderCtx {
     RenderCtx {
         base_path: "/o/r".into(),
         public_url: "http://x".into(),
+        params: Default::default(),
     }
 }
 
@@ -191,12 +192,46 @@ fn inputs_carry_no_principal_and_no_other_package() {
     );
     assert_eq!(
         refusal(&t, "render_package").message,
-        "base_path,public_url|demo|0"
+        "base_path,params,public_url|demo|0"
     );
     assert_eq!(
         refusal(&t, "render_root").message,
-        "base_path,public_url|demo"
+        "base_path,params,public_url|demo"
     );
+}
+
+/// Review F14 (story 5.2, ADR-003 parity): a Starlark render sees the
+/// repository's parameter values in `ctx["params"]`, through the host and
+/// through the conformance kit.
+#[test]
+fn renders_see_the_repository_params() {
+    let body = "def validate(u):\n    return _art(u)\n\
+                def facts(a):\n    return _facts(a)\n\
+                def render_package(ctx, package, files):\n    fail('release', ctx['params']['release'])\n\
+                def render_root(ctx, names):\n    \
+                return [doc(key = 'simple/', media_type = 'text/plain', \
+                text = ctx['params']['release'] + '/' + ctx['params']['r_minor'])]\n";
+    let t = probe(1, body, ExtLimits::default()).unwrap();
+    let with = RenderCtx {
+        params: [
+            ("release".to_owned(), "3.22".to_owned()),
+            ("r_minor".to_owned(), "4.5".to_owned()),
+        ]
+        .into(),
+        ..ctx()
+    };
+    let e = t.render_package(&with, "demo", &[]).unwrap_err();
+    assert_eq!(e.message, "3.22");
+    let docs = t.render_root(&with, &["demo".into()]).unwrap();
+    assert_eq!(docs[0].bytes, b"3.22/4.5");
+    let got = kit::run(
+        &t,
+        &json!({ "function": "render_root", "input": {
+            "ctx": { "base_path": "/o/r", "public_url": "http://x",
+                     "params": { "release": "3.21", "r_minor": "4.4" } },
+            "names": ["demo"] } }),
+    );
+    assert_eq!(got["ok"][0]["body"], "3.21/4.4", "{got}");
 }
 
 #[test]

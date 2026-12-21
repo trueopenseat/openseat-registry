@@ -281,6 +281,7 @@ mod tests {
         RenderCtx {
             base_path: "/default/py".into(),
             public_url: "http://r".into(),
+            params: Default::default(),
         }
     }
 

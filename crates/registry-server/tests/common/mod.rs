@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod attest;
+pub mod bioc_upstream;
 pub mod ci_issuer;
 pub mod cran_upstream;
 pub mod idp;

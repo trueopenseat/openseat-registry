@@ -15,6 +15,7 @@
 //! `PACKAGES.rds` is not rendered (R serialisation); R falls back to
 //! `PACKAGES.gz`. Errors are plain text, the code in `X-OpenSeat-Error`.
 
+pub mod bioc;
 pub mod codec;
 pub mod dcf;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -27,6 +28,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
 
+pub use bioc::BioconductorType;
 pub use codec::CranCodec;
 
 /// The media type of a source package.
@@ -391,6 +393,7 @@ impl CranType {
                         separator: "\n".to_owned(),
                     },
                 ],
+                params: Vec::new(),
                 variants: Vec::new(),
                 redirect_unnormalised: false,
                 sidecars: Vec::new(),

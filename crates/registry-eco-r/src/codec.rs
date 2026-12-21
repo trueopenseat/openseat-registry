@@ -22,24 +22,55 @@ fn bad(message: impl Into<String>) -> TypeError {
 
 /// The text of an index document: gunzipped when it is gzip.
 fn index_text(body: &[u8]) -> Result<String, TypeError> {
+    index_text_within(body, MAX_INDEX)
+}
+
+/// [`index_text`] within `limit` bytes of text (story 5.2 review F2: a
+/// Bioconductor release's trees share one [`MAX_INDEX`]).
+fn index_text_within(body: &[u8], limit: u64) -> Result<String, TypeError> {
     let bytes = if body.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
         flate2::read::MultiGzDecoder::new(body)
-            .take(MAX_INDEX + 1)
+            .take(limit + 1)
             .read_to_end(&mut out)
             .map_err(|e| bad(format!("the index is not gzip: {e}")))?;
-        if out.len() as u64 > MAX_INDEX {
+        if out.len() as u64 > limit {
             return Err(bad("the index is too large"));
         }
         out
     } else {
-        if body.len() as u64 > MAX_INDEX {
+        if body.len() as u64 > limit {
             return Err(bad("the index is too large"));
         }
         body.to_vec()
     };
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
+
+impl CranCodec {
+    /// The index's text bound to `limit` bytes; [`MAX_INDEX`] for CRAN's
+    /// one index, a share of it for one of several (story 5.2 review F2).
+    pub(crate) fn parse_index_within(
+        &self,
+        body: &[u8],
+        limit: u64,
+    ) -> Result<UpstreamIndex, TypeError> {
+        let text = index_text_within(body, limit)?;
+        let mut out = UpstreamIndex::new();
+        for p in index_paragraphs(&text)? {
+            if let Some((name, e)) = entry(&p) {
+                let files = out.entry(name).or_default();
+                if !files.iter().any(|f| f.filename == e.filename) {
+                    files.push(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The text a whole upstream's indexes may hold together.
+pub(crate) const INDEX_BUDGET: u64 = MAX_INDEX;
 
 /// Whether `path` is a `Path` field the proxy may follow: relative to the
 /// repository's `src/contrib/`, of plain segments (letters, digits, `.`,
@@ -140,7 +171,7 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
 pub const ARCHIVED: &str = "archived";
 
 /// `meta` marked as an archived observation.
-fn archived_meta(meta: Value) -> Value {
+pub(crate) fn archived_meta(meta: Value) -> Value {
     let mut m = match meta {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -268,17 +299,7 @@ impl UpstreamCodec for CranCodec {
     }
 
     fn parse_index(&self, body: &[u8]) -> Result<UpstreamIndex, TypeError> {
-        let text = index_text(body)?;
-        let mut out = UpstreamIndex::new();
-        for p in index_paragraphs(&text)? {
-            if let Some((name, e)) = entry(&p) {
-                let files = out.entry(name).or_default();
-                if !files.iter().any(|f| f.filename == e.filename) {
-                    files.push(e);
-                }
-            }
-        }
-        Ok(out)
+        self.parse_index_within(body, MAX_INDEX)
     }
 
     /// A version the index no longer lists stays downloadable under

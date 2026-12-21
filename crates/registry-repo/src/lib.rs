@@ -429,6 +429,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             )
             .into_error());
         }
+        // A file the type will not place beside the package's others
+        // (story 5.2 review F25: one tree per Bioconductor package).
+        if let Some(e) = t.placement_conflict(
+            &package,
+            up.2,
+            &self.store.claimed_filenames(repo.id, &package).await?,
+        ) {
+            return Err(e.into_error());
+        }
         // Held until the upload is decided; over the limit the caller is
         // told to come back (503 + Retry-After).
         let _permit = self.uploads.clone().try_acquire_owned().map_err(|_| {
@@ -1215,6 +1224,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let ctx = RenderCtx {
             base_path: format!("/{}/{}", org.name, repo.name),
             public_url: self.public_url.clone(),
+            params: repo_params(repo),
         };
         let docs = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
@@ -1718,6 +1728,13 @@ pub(crate) fn qualify_parts(
             Ok(d)
         })
         .collect()
+}
+
+/// A repository's parameters (story 5.2), as its renders see them.
+pub(crate) fn repo_params(repo: &Repository) -> std::collections::BTreeMap<String, String> {
+    settings::RepoSettings::parse(repo.kind, &repo.config)
+        .map(|s| s.params)
+        .unwrap_or_default()
 }
 
 /// The aggregate docs of `parts` (story 5.1): each concrete key's parts

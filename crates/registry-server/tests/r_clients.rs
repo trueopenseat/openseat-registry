@@ -17,6 +17,7 @@
 
 mod common;
 
+use common::bioc_upstream::BiocUpstream;
 use common::cran_upstream::CranUpstream;
 use common::{Backend, Reg, backends, config_text_timed, start_text, start_text_clocked};
 use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
@@ -35,6 +36,14 @@ const HOUR: i64 = 3_600_000;
 /// `REGISTRY_TEST_REQUIRE_R=1`). The run records them.
 const PINNED_R: &str = "4.3.3";
 const PINNED_PAK: &str = "0.11.2";
+/// Story 5.2: the exact BiocManager the Bioconductor scenarios run (CRAN's
+/// source archive; ci.yml `r-clients`). 1.30.28 is newer than the stack's
+/// two-week rule allowed when the story was built.
+const PINNED_BIOCMANAGER: &str = "1.30.27";
+/// The Bioconductor release of the pinned R 4.3 (bioconductor.org
+/// `r_ver_for_bioc_ver`: 3.18 → 4.3), which the client scenarios serve.
+const BIOC_RELEASE: &str = "3.18";
+const BIOC_R_MINOR: &str = "4.3";
 
 /// Whether `r` and `pak` are the pinned versions.
 fn pinned(r: &str, pak: &str) -> Result<(), String> {
@@ -602,6 +611,584 @@ async fn r_clients_pass_the_cran_scenarios() {
         serde_json::to_vec_pretty(&json!({
             "repo_type": "cran",
             "clients": { "R": r_version, "pak": pak_version },
+            "results": report.rows,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+// Story 5.2 (E05 R6, R9): the Bioconductor scenarios with the same pinned
+// R and pak, plus BiocManager: a release proxy beside a CRAN proxy in
+// `repos` installs a software package with its annotation-data and CRAN
+// dependencies; a hosted release repository serves an internal package
+// in its software tree; auth, snapshot and the hold against the client's
+// timeout as for CRAN; and BiocManager installs through `BioC_mirror` and
+// the repository's `config.yaml`, refusing a release its R does not match.
+
+/// The pinned BiocManager's version on this runner, or why not.
+fn biocmanager() -> Result<String, String> {
+    let out = r_raw(
+        r#"if (!requireNamespace("BiocManager", quietly = TRUE)) stop("BiocManager is not installed")
+           cat(format(packageVersion("BiocManager")), "\n")"#,
+        &[],
+        &std::env::temp_dir(),
+    )
+    .map_err(|e| format!("Rscript did not run: {e}"))?;
+    let v = out.1.lines().next().unwrap_or("").trim().to_owned();
+    if !out.0 {
+        return Err(format!("R without BiocManager: {}", out.1));
+    }
+    if v != PINNED_BIOCMANAGER {
+        return Err(format!(
+            "BiocManager {v} is not the pinned {PINNED_BIOCMANAGER}"
+        ));
+    }
+    Ok(v)
+}
+
+/// R code setting `repos` to a release repository's trees (named as
+/// `BiocManager::repositories()` names them), then CRAN.
+fn bioc_repos(release_repo: &str, cran: &str) -> String {
+    format!(
+        r#"b <- "{release_repo}/packages/{BIOC_RELEASE}"
+           options(repos = c(BioCsoft = paste0(b, "/bioc"), BioCann = paste0(b, "/data/annotation"),
+                             BioCexp = paste0(b, "/data/experiment"), BioCworkflows = paste0(b, "/workflows"),
+                             BioCbooks = paste0(b, "/books"), CRAN = "{cran}"))
+"#
+    )
+}
+
+/// Prints `VERSION.<pkg>=` for each of `pkgs`.
+fn versions_of(pkgs: &[&str]) -> String {
+    pkgs.iter()
+        .map(|p| {
+            format!(
+                r#"cat("VERSION.{p}=", format(packageVersion("{p}", lib.loc = lib)), "\n", sep = "")
+"#
+            )
+        })
+        .collect()
+}
+
+fn has(out: &(bool, String), pkg: &str, version: &str) -> bool {
+    out.0 && out.1.contains(&format!("VERSION.{pkg}={version}\n"))
+}
+
+async fn create_bioc(reg: &Reg, name: &str, kind: &str, visibility: &str, mut config: Value) {
+    let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+    assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+    config["params"] = json!({ "release": BIOC_RELEASE, "r_minor": BIOC_R_MINOR });
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": kind, "repo_type": "bioconductor",
+                    "visibility": visibility, "config": config }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+}
+
+async fn publish_bioc(reg: &Reg, repo: &str, tree: &str, name: &str, version: &str) -> String {
+    let bytes = registry_eco_r::fixture::source_package(name, version, "");
+    let r = reg
+        .put(
+            &format!(
+                "/default/{repo}/packages/{BIOC_RELEASE}/{tree}/src/contrib/{name}_{version}.tar.gz"
+            ),
+            bytes,
+            &[],
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+    reg.wait_state(&id, "published").await;
+    id
+}
+
+/// The synthetic release: BiocVersion (which BiocManager installs first),
+/// a software package importing an annotation package and a CRAN one.
+fn bioc_fixture(up: &BiocUpstream) {
+    up.add_package(BIOC_RELEASE, "bioc", "BiocVersion", "3.18.0", "");
+    up.add_package(
+        BIOC_RELEASE,
+        "bioc",
+        "acmeBio",
+        "1.2.0",
+        "Imports: acmeAnno, praise\n",
+    );
+    up.add_package(BIOC_RELEASE, "data/annotation", "acmeAnno", "3.18.0", "");
+    up.add_package(BIOC_RELEASE, "data/experiment", "acmeExp", "1.0.0", "");
+}
+
+async fn bioc_scenarios(b: Backend, work: &Path, report: &mut Report) {
+    let cran_up = CranUpstream::start().await;
+    cran_up.add_package("praise", "1.0.0", "");
+    let up = BiocUpstream::start().await;
+    bioc_fixture(&up);
+    let clock = Arc::new(OffsetClock::at(parse_utc_date(DAY).unwrap() + 22 * HOUR));
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
+    let reg = start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    let base = reg.base.clone();
+    create(
+        &reg,
+        "cran-proxy",
+        "proxy",
+        "public",
+        json!({ "upstream": { "url": cran_up.url } }),
+    )
+    .await;
+    let rel = format!("bioc-{}", BIOC_RELEASE.replace('.', "-"));
+    create_bioc(
+        &reg,
+        &rel,
+        "proxy",
+        "public",
+        json!({ "upstream": { "url": up.release_url(BIOC_RELEASE) } }),
+    )
+    .await;
+    let internal = format!("{rel}-internal");
+    create_bioc(&reg, &internal, "hosted", "public", json!({})).await;
+    create_bioc(&reg, "bioc-private", "hosted", "private", json!({})).await;
+    publish_bioc(&reg, &internal, "bioc", "acmeInternal", "0.1.0").await;
+    publish_bioc(&reg, "bioc-private", "bioc", "acmeSecret", "0.1.0").await;
+    clock.set(parse_utc_date(DAY).unwrap() + DAY_MS + HOUR);
+    publish_bioc(&reg, &internal, "bioc", "acmeInternal", "0.2.0").await;
+    reg.wait_closed(DAY).await;
+    reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+        t.contains("praise")
+    })
+    .await;
+    reg.wait_text(
+        &format!("/default/{rel}/packages/{BIOC_RELEASE}/data/annotation/src/contrib/PACKAGES"),
+        |t| t.contains("acmeAnno"),
+    )
+    .await;
+    reg.settle().await;
+    let cran = format!("{base}/default/cran-proxy");
+    let release = format!("{base}/default/{rel}");
+
+    // Install: the software package, its annotation-data dependency from
+    // its own tree, its CRAN dependency from the CRAN proxy.
+    let deps = versions_of(&["acmeBio", "acmeAnno", "praise"]);
+    for (client, install) in [
+        (
+            "install.packages",
+            r#"install.packages("acmeBio", lib = lib, type = "source", quiet = FALSE)"#,
+        ),
+        (
+            "pak",
+            r#"pak::pkg_install("acmeBio", lib = lib, ask = FALSE, upgrade = FALSE)"#,
+        ),
+    ] {
+        let body = format!("{}{install}\n{deps}", bioc_repos(&release, &cran));
+        let out = r_run(work, &format!("{b:?}-bioc-install-{client}"), &cran, &body).await;
+        let ok = has(&out, "acmeBio", "1.2.0")
+            && has(&out, "acmeAnno", "3.18.0")
+            && has(&out, "praise", "1.0.0");
+        report.record(
+            b,
+            client,
+            "bioc_install_with_data_dependency",
+            ok,
+            &out.1,
+            json!({}),
+        );
+        assert!(ok, "{client} Bioconductor install: {}", out.1);
+    }
+    // Each file came from its own tree of the release proxy: stored under
+    // it, and fetched from that tree upstream (review F20).
+    let asked = up.requests();
+    for (pkg, version, tree) in [
+        ("acmeBio", "1.2.0", "bioc"),
+        ("acmeAnno", "3.18.0", "data/annotation"),
+    ] {
+        let files = reg.files(&rel, pkg).await;
+        assert!(
+            files.iter().any(|f| f["artifact"]["filename"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with(&format!("{tree}/"))),
+            "{pkg}: {files:?}"
+        );
+        let path = format!("/packages/{BIOC_RELEASE}/{tree}/src/contrib/{pkg}_{version}.tar.gz");
+        assert!(asked.contains(&path), "{path}: {asked:?}");
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.ends_with(&format!("/{pkg}_{version}.tar.gz")) && *p != path),
+            "{pkg} fetched from another tree: {asked:?}"
+        );
+    }
+    // The hosted release repository's software tree.
+    let hosted = format!("{base}/default/{internal}");
+    for (client, install) in [
+        (
+            "install.packages",
+            r#"install.packages("acmeInternal", lib = lib, type = "source", quiet = FALSE)"#,
+        ),
+        (
+            "pak",
+            r#"pak::pkg_install("acmeInternal", lib = lib, ask = FALSE, upgrade = FALSE)"#,
+        ),
+    ] {
+        let body = format!(
+            "{}{install}\n{}",
+            bioc_repos(&hosted, &cran),
+            versions_of(&["acmeInternal"])
+        );
+        let out = r_run(work, &format!("{b:?}-bioc-hosted-{client}"), &cran, &body).await;
+        let ok = has(&out, "acmeInternal", "0.2.0");
+        report.record(b, client, "bioc_hosted_install", ok, &out.1, json!({}));
+        assert!(ok, "{client} hosted Bioconductor install: {}", out.1);
+    }
+
+    // Auth: the token as the Basic password (URL credentials; ~/.netrc).
+    let token = reg.token.clone();
+    let host = base.trim_start_matches("http://").to_owned();
+    let (hostname, _) = host.split_once(':').unwrap();
+    let netrc = format!(
+        "writeLines(\"machine {hostname} login whoever password {token}\", file.path(Sys.getenv(\"HOME\"), \".netrc\"))\n"
+    );
+    for (client, label, repo, install) in [
+        (
+            "install.packages",
+            "url-credentials",
+            format!("http://any-user:{token}@{host}/default/bioc-private"),
+            r#"install.packages("acmeSecret", lib = lib, type = "source", quiet = FALSE)"#
+                .to_owned(),
+        ),
+        (
+            "pak",
+            "netrc",
+            format!("http://whoever@{host}/default/bioc-private"),
+            format!(
+                r#"{netrc}pak::pkg_install("acmeSecret", lib = lib, ask = FALSE, upgrade = FALSE)"#
+            ),
+        ),
+    ] {
+        let body = format!(
+            "{}{install}\n{}",
+            bioc_repos(&repo, &cran),
+            versions_of(&["acmeSecret"])
+        );
+        let out = r_run(work, &format!("{b:?}-bioc-auth-{client}"), &cran, &body).await;
+        let ok = has(&out, "acmeSecret", "0.1.0");
+        report.record(
+            b,
+            client,
+            "bioc_auth",
+            ok,
+            &out.1,
+            json!({ "credential": label }),
+        );
+        assert!(ok, "{client} Bioconductor auth ({label}): {}", out.1);
+    }
+    for (client, install) in [
+        (
+            "install.packages",
+            r#"install.packages("acmeSecret", lib = lib, type = "source", quiet = FALSE)"#,
+        ),
+        (
+            "pak",
+            r#"pak::pkg_install("acmeSecret", lib = lib, ask = FALSE, upgrade = FALSE)"#,
+        ),
+    ] {
+        let body = format!(
+            "{}{install}\n{}",
+            bioc_repos(&format!("{base}/default/bioc-private"), &cran),
+            versions_of(&["acmeSecret"])
+        );
+        let out = r_run(work, &format!("{b:?}-bioc-anon-{client}"), &cran, &body).await;
+        let ok = !out.0 && !out.1.contains("VERSION.");
+        report.record(b, client, "bioc_auth_uniform_401", ok, &out.1, json!({}));
+        assert!(ok, "{client} Bioconductor without a credential: {}", out.1);
+    }
+
+    // Snapshot: the dated view of the hosted release installs the day's.
+    let dated = format!("{base}/default/{internal}@{DAY}");
+    for (client, install) in [
+        (
+            "install.packages",
+            r#"install.packages("acmeInternal", lib = lib, type = "source", quiet = FALSE)"#,
+        ),
+        (
+            "pak",
+            r#"pak::pkg_install("acmeInternal", lib = lib, ask = FALSE, upgrade = FALSE)"#,
+        ),
+    ] {
+        let body = format!(
+            "{}{install}\n{}",
+            bioc_repos(&dated, &cran),
+            versions_of(&["acmeInternal"])
+        );
+        let out = r_run(work, &format!("{b:?}-bioc-snapshot-{client}"), &cran, &body).await;
+        let ok = has(&out, "acmeInternal", "0.1.0");
+        report.record(
+            b,
+            client,
+            "bioc_snapshot",
+            ok,
+            &out.1,
+            json!({ "view": DAY }),
+        );
+        assert!(ok, "{client} Bioconductor snapshot: {}", out.1);
+    }
+
+    // BiocManager through the release repository as its mirror: its
+    // repositories() are the repository's trees, its version check reads
+    // the repository's config.yaml, and it installs BiocVersion and the
+    // package with its dependencies.
+    let biocm = format!(
+        r#"options(BioC_mirror = "{release}", BIOCONDUCTOR_CONFIG_FILE = "{release}/config.yaml",
+                   repos = c(CRAN = "{cran}"))
+           r <- BiocManager::repositories(version = "{BIOC_RELEASE}")
+           cat("REPOS=", paste(r[c("BioCsoft", "BioCann")], collapse = ","), "\n", sep = "")
+           cat("VALID=", isTRUE(BiocManager:::.version_validity("{BIOC_RELEASE}")), "\n", sep = "")
+           BiocManager::install("acmeBio", version = "{BIOC_RELEASE}", ask = FALSE, update = FALSE,
+                                type = "source")
+           {}"#,
+        versions_of(&["BiocVersion", "acmeBio", "acmeAnno", "praise"])
+    );
+    let out = r_run(work, &format!("{b:?}-bioc-biocmanager"), &cran, &biocm).await;
+    let ok = out.1.contains(&format!(
+        "REPOS={release}/packages/{BIOC_RELEASE}/bioc,{release}/packages/{BIOC_RELEASE}/data/annotation\n"
+    )) && out.1.contains("VALID=TRUE\n")
+        && has(&out, "BiocVersion", "3.18.0")
+        && has(&out, "acmeBio", "1.2.0")
+        && has(&out, "acmeAnno", "3.18.0")
+        && has(&out, "praise", "1.0.0");
+    report.record(
+        b,
+        "BiocManager",
+        "bioc_biocmanager_install",
+        ok,
+        &out.1,
+        json!({}),
+    );
+    assert!(ok, "BiocManager install: {}", out.1);
+    // A release whose R is not this one: BiocManager refuses it from the
+    // repository's own version map.
+    let other = "bioc-3-22";
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": other, "kind": "hosted", "repo_type": "bioconductor",
+                    "config": { "params": { "release": "3.22", "r_minor": "4.5" } } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    reg.wait_text(&format!("/default/{other}/config.yaml"), |t| {
+        t.contains("3.22")
+    })
+    .await;
+    // Review F11: the package is there, so only the version check can stop
+    // the install, and the map printed is the one the registry served.
+    let bytes = registry_eco_r::fixture::source_package("acmeBio", "1.2.0", "");
+    let r = reg
+        .put(
+            &format!("/default/{other}/packages/3.22/bioc/src/contrib/acmeBio_1.2.0.tar.gz"),
+            bytes,
+            &[],
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+        .await;
+    let mirror = format!("{base}/default/{other}");
+    let wrong = format!(
+        r#"options(BioC_mirror = "{mirror}", BIOCONDUCTOR_CONFIG_FILE = "{mirror}/config.yaml",
+                   repos = c(CRAN = "{cran}"))
+           m <- BiocManager:::.version_map()
+           cat("MAP=", paste(m$Bioc, m$R, m$BiocStatus, collapse = ";"), "\n", sep = "")
+           cat("VALID=", isTRUE(BiocManager:::.version_validity("3.22")), "\n", sep = "")
+           BiocManager::install("acmeBio", version = "3.22", ask = FALSE, update = FALSE)
+           {}"#,
+        versions_of(&["acmeBio"])
+    );
+    let out = r_run(
+        work,
+        &format!("{b:?}-bioc-biocmanager-wrong-r"),
+        &cran,
+        &wrong,
+    )
+    .await;
+    // BiocManager 1.30.27 words the refusal from the whole bioconductor.org
+    // map; with only this release's minors in the map its message is
+    // empty, so the check is read from its validity test and the failure.
+    let ok = !out.0
+        && out
+            .1
+            .contains("MAP=3.21 4.5 out-of-date;3.22 4.5 release;3.23 4.5 devel")
+        && out.1.contains("VALID=FALSE\n")
+        && !out.1.contains("cannot be validated")
+        && !out.1.contains("not available")
+        && !out.1.contains("VERSION.");
+    report.record(
+        b,
+        "BiocManager",
+        "bioc_version_check_refuses_other_r",
+        ok,
+        &out.1,
+        json!({}),
+    );
+    assert!(ok, "BiocManager version check: {}", out.1);
+    reg.stop().await;
+    up.stop();
+    cran_up.stop();
+
+    bioc_hold_scenarios(b, work, report).await;
+}
+
+/// As for CRAN: a release proxy whose scans take 3 s behind a 1 s hold
+/// answers install.packages' first request `503` (it does not retry; a
+/// rerun installs) and pak retries by itself.
+async fn bioc_hold_scenarios(b: Backend, work: &Path, report: &mut Report) {
+    let up = BiocUpstream::start().await;
+    up.add_package(BIOC_RELEASE, "bioc", "slowBio", "1.0.0", "");
+    up.add_package(BIOC_RELEASE, "bioc", "slowPak", "1.0.0", "");
+    let dir = tempfile::tempdir().unwrap();
+    let scanner =
+        format!("[scanners.stub]\nrequired = true\nmedia_types = [\"{SRC}\"]\negress = \"none\"\n");
+    let text = config_text_timed(b, dir.path(), &scanner, FAST).await;
+    let reg = start_text(b, dir, &text).await;
+    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
+        &reg.base, &reg.token,
+    ));
+    let adapter = registry_testkit::StubAdapter::new(client, "stub", "1", "bioc-hold").scripted(
+        registry_testkit::Script {
+            verdict: Some("clean".into()),
+            delay: Some(Duration::from_secs(3)),
+            delays: Default::default(),
+            fail: false,
+        },
+    );
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(adapter.run(rx));
+    create_bioc(
+        &reg,
+        "short",
+        "proxy",
+        "public",
+        json!({ "upstream": { "url": up.release_url(BIOC_RELEASE) }, "first_fetch": { "hold": "1s" } }),
+    )
+    .await;
+    reg.wait_text(
+        &format!("/default/short/packages/{BIOC_RELEASE}/bioc/src/contrib/PACKAGES"),
+        |t| t.contains("slowBio"),
+    )
+    .await;
+    let short = format!("{}/default/short", reg.base);
+    // No CRAN in these runs: the release's trees only.
+    let repos = bioc_repos(
+        &short,
+        &format!("{}/default/short/packages/{BIOC_RELEASE}/bioc", reg.base),
+    );
+    let body = format!(
+        r#"{repos}install.packages("slowBio", lib = lib, type = "source", quiet = FALSE)
+           {}"#,
+        versions_of(&["slowBio"])
+    );
+    let first = r_run(
+        work,
+        &format!("{b:?}-bioc-hold-503-install.packages"),
+        &short,
+        &body,
+    )
+    .await;
+    let refused = !first.0 && first.1.contains("503") && !first.1.contains("VERSION.");
+    reg.wait_file_state("short", "slowBio", "1.0.0", "published")
+        .await;
+    let second = r_run(
+        work,
+        &format!("{b:?}-bioc-hold-retry-install.packages"),
+        &short,
+        &body,
+    )
+    .await;
+    let ok = refused && has(&second, "slowBio", "1.0.0");
+    report.record(
+        b,
+        "install.packages",
+        "bioc_hold_past_timeout_then_rerun",
+        ok,
+        &format!("{}\n---\n{}", first.1, second.1),
+        json!({ "hold_s": 1, "scan_s": 3, "client_timeout_s": R_TIMEOUT_S, "client_retries_503": false }),
+    );
+    assert!(
+        ok,
+        "install.packages Bioconductor hold: first {} / second {}",
+        first.1, second.1
+    );
+    let started = Instant::now();
+    let body = format!(
+        r#"{repos}pak::pkg_install("slowPak", lib = lib, ask = FALSE, upgrade = FALSE)
+           {}"#,
+        versions_of(&["slowPak"])
+    );
+    let out = r_run(work, &format!("{b:?}-bioc-hold-503-pak"), &short, &body).await;
+    let elapsed = started.elapsed();
+    let ok = has(&out, "slowPak", "1.0.0") && elapsed >= Duration::from_secs(3);
+    report.record(
+        b,
+        "pak",
+        "bioc_hold_past_timeout_retried",
+        ok,
+        &out.1,
+        json!({ "hold_s": 1, "scan_s": 3, "client_timeout_s": R_TIMEOUT_S, "client_retries_503": true,
+                "elapsed_ms": elapsed.as_millis() as u64 }),
+    );
+    assert!(ok, "pak Bioconductor hold ({elapsed:?}): {}", out.1);
+    let _ = stop.send(true);
+    reg.stop().await;
+    up.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r_clients_pass_the_bioconductor_scenarios() {
+    let required = std::env::var("REGISTRY_TEST_REQUIRE_R").is_ok_and(|v| v == "1");
+    let found = clients().and_then(|(r, pak)| biocmanager().map(|bm| (r, pak, bm)));
+    let (r_version, pak_version, bm_version) = match found {
+        Ok(v) => v,
+        Err(why) if required => panic!("REGISTRY_TEST_REQUIRE_R=1 but {why}"),
+        Err(why) => {
+            eprintln!(
+                "R clients are not on this runner ({why}): Bioconductor client scenarios not run"
+            );
+            return;
+        }
+    };
+    let work = tempfile::tempdir().unwrap();
+    let mut report = Report::default();
+    for b in backends() {
+        bioc_scenarios(b, work.path(), &mut report).await;
+    }
+    let out: PathBuf = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("r-client-report-bioconductor.json"),
+        serde_json::to_vec_pretty(&json!({
+            "repo_type": "bioconductor",
+            "release": BIOC_RELEASE,
+            "clients": { "R": r_version, "pak": pak_version, "BiocManager": bm_version },
             "results": report.rows,
         }))
         .unwrap(),

@@ -63,6 +63,7 @@ impl PypiType {
                 default_hold: default_hold(TYPE_NAME),
                 purl_type: "pypi".to_owned(),
                 aggregates: Vec::new(),
+                params: Vec::new(),
                 // PEP 691: JSON is preferred on a tie; no `Accept` (a
                 // browser, a legacy client) reads HTML.
                 variants: vec![

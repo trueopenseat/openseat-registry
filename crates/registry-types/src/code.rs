@@ -22,6 +22,7 @@ openseat_error::codes! {
         RepoKindMismatch => "repo.kind_mismatch", Some(409), Caller;
         RepoReadOnly => "repo.read_only", Some(409), Caller;
         RepoMemberTypeMismatch => "repo.member_type_mismatch", Some(400), Caller;
+        RepoMemberParamsMismatch => "repo.member_params_mismatch", Some(400), Caller;
         RepoMemberNotFound => "repo.member_not_found", Some(400), Caller;
         RepoNestedVirtual => "repo.nested_virtual", Some(400), Caller;
         RepoPrivateMemberInPublicVirtual => "repo.private_member_in_public_virtual", Some(400), Caller;
@@ -113,7 +114,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(87));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(88));
     }
 
     #[test]
@@ -146,5 +147,8 @@ mod tests {
         // E07 story 7.1: Simple API content negotiation.
         assert_eq!(RequestNotAcceptable.http_status(), Some(406));
         assert_eq!(RequestNotAcceptable.fault(), Fault::Caller);
+        // E05 story 5.2: a virtual mixing Bioconductor releases.
+        assert_eq!(RepoMemberParamsMismatch.http_status(), Some(400));
+        assert_eq!(RepoMemberParamsMismatch.fault(), Fault::Caller);
     }
 }

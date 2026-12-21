@@ -132,6 +132,16 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         }
         Err(false) => return refuse(&no_route()),
     };
+    // Story 5.2: a placeholder naming a repository parameter (a
+    // Bioconductor release) matches only this repository's value.
+    if !t.manifest().params.is_empty() {
+        let values = registry_repo::settings::RepoSettings::parse(r.kind, &r.config)
+            .map(|s| s.params)
+            .unwrap_or_default();
+        if !registry_repo::types::params_bound(&t.manifest().params, &values, &matched.params) {
+            return refuse(&no_route());
+        }
+    }
     if !matched.is_upload()
         && let Err(e) = &readable
     {

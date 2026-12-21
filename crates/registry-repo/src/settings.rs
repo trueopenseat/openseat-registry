@@ -95,6 +95,9 @@ struct Raw {
     scanning: Option<Scanning>,
     #[serde(default)]
     trusted_publishing: Option<TrustedPublishing>,
+    /// Story 5.2: the repository parameters its type declares.
+    #[serde(default)]
+    params: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// A repository's settings, checked.
@@ -127,6 +130,10 @@ pub struct RepoSettings {
     /// With enforcement on, a caller holding `admin` on the repository may
     /// still stage and publish with any token (OQ-36; default off).
     pub trusted_publishing_admins_exempt: bool,
+    /// Story 5.2: `config.params`, the values of the parameters the
+    /// repository's type declares (a Bioconductor release and its R
+    /// minor). Checked against the type by [`RepoSettings::check_params`].
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 fn invalid(field: &str, problem: &str) -> Error {
@@ -301,7 +308,42 @@ impl RepoSettings {
                 .as_ref()
                 .and_then(|t| t.admins_exempt)
                 .unwrap_or(false),
+            params: raw.params.unwrap_or_default(),
         })
+    }
+
+    /// Checks `config.params` against the parameters `t` declares (story
+    /// 5.2): each declared one set, in its form; no other.
+    pub fn check_params(&self, t: &dyn RepoType) -> Result<(), Error> {
+        let decls = &t.manifest().params;
+        if let Some(k) = self
+            .params
+            .keys()
+            .find(|k| !decls.iter().any(|d| &d.name == *k))
+        {
+            return Err(invalid(
+                &format!("config.params.{k}"),
+                &format!("not a parameter of the {} type", t.manifest().name),
+            ));
+        }
+        for d in decls {
+            match self.params.get(&d.name) {
+                None => {
+                    return Err(invalid(
+                        &format!("config.params.{}", d.name),
+                        &format!("required by the {} type", t.manifest().name),
+                    ));
+                }
+                Some(v) if !d.form.accepts(v) => {
+                    return Err(invalid(
+                        &format!("config.params.{}", d.name),
+                        &format!("a {} like 3.22", d.form.as_str()),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Whether the allowlist lets `package` (a normalised name) through:

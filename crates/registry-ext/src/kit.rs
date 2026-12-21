@@ -272,6 +272,12 @@ fn ctx(input: &Value) -> RenderCtx {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        params: input["ctx"]["params"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+            .collect(),
     }
 }
 
