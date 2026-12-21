@@ -115,6 +115,19 @@ pub fn form(
     bytes: &[u8],
     sha256: Option<&str>,
 ) -> (String, Vec<u8>) {
+    form_with(name, version, filename, bytes, sha256, &[])
+}
+
+/// [`form`] with `extra` fields after the metadata, before `content`
+/// (twine sends `attestations` there; story 7.2).
+pub fn form_with(
+    name: &str,
+    version: &str,
+    filename: &str,
+    bytes: &[u8],
+    sha256: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (String, Vec<u8>) {
     let boundary = "osr-test-boundary-7f3a";
     let mut body = Vec::new();
     let mut field = |k: &str, v: &str| {
@@ -148,6 +161,9 @@ pub fn form(
     field("classifiers", "License :: OSI Approved");
     if let Some(h) = sha256 {
         field("sha256_digest", h);
+    }
+    for (k, v) in extra {
+        field(k, v);
     }
     body.extend_from_slice(
         format!(

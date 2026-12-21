@@ -682,3 +682,78 @@ pub async fn announced_runs_keep_their_history<S: Store>(s: &S) {
         .unwrap();
     assert!(page.contains(&digest(41)), "{page:?}");
 }
+
+/// E07 story 7.2 (AD-22): an attestation is stored once per (subject
+/// digest, predicate type), the first standing; SBOMs once per (subject,
+/// document); both read by digest, and `attested` answers for many.
+pub async fn attestations_and_sboms_are_keyed_by_digest<S: Store>(s: &S) {
+    let att = |pt: &str, bundle: u8, at: i64| Attestation {
+        id: RowId::new(),
+        created_at: at,
+        subject_digest: digest(41),
+        predicate_type: pt.into(),
+        bundle_digest: digest(bundle),
+        publisher: serde_json::json!({ "kind": "GitHub", "repository": "acme/acmeutils" }),
+        verified_at: at,
+        integrated_time: 1_730_932_628,
+        log_index: 147_137_144,
+        created_by_kind: "federated".into(),
+        created_by_id: Some("rule".into()),
+    };
+    let first = att("https://docs.pypi.org/attestations/publish/v1", 42, T0);
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(first.clone()));
+    s.write_outbox(ob, T0).await.unwrap();
+    // Another for the same digest and type: the first stands.
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(att(
+        "https://docs.pypi.org/attestations/publish/v1",
+        43,
+        T0 + 1,
+    )));
+    s.write_outbox(ob, T0 + 1).await.unwrap();
+    let slsa = att("https://slsa.dev/provenance/v1", 44, T0 + 2);
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(slsa.clone()));
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    assert_eq!(s.attestations(digest(41)).await.unwrap(), vec![first, slsa]);
+    assert!(s.attestations(digest(45)).await.unwrap().is_empty());
+    let many: Vec<_> = (40..=46).map(digest).collect();
+    assert_eq!(
+        s.attested(&many)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![digest(41)]
+    );
+    assert!(s.attested(&[]).await.unwrap().is_empty());
+
+    let sbom = Sbom {
+        id: RowId::new(),
+        created_at: T0,
+        subject_digest: digest(41),
+        digest: digest(47),
+        format: "cyclonedx".into(),
+        spec_version: "1.6".into(),
+        media_type: "application/vnd.cyclonedx+json".into(),
+        size: 120,
+        created_by_kind: "user".into(),
+        created_by_id: Some("u1".into()),
+    };
+    for _ in 0..2 {
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Sbom(Sbom {
+            id: RowId::new(),
+            ..sbom.clone()
+        }));
+        s.write_outbox(ob, T0).await.unwrap();
+    }
+    let got = s.sboms(digest(41)).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].digest, got[0].format.as_str()),
+        (digest(47), "cyclonedx")
+    );
+    assert!(s.sboms(digest(47)).await.unwrap().is_empty());
+}

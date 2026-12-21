@@ -83,6 +83,7 @@ def render_root(ctx, names):
         facts: serde_json::json!({}),
         uploaded_at: Some(1),
         yank_reason: None,
+        provenance: false,
     };
     let upload = keys(t.validate(&up, &a).map(|_| ()));
     let artifact = keys(t.facts(&art, &a).map(|_| ()));

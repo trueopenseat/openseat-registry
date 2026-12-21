@@ -18,6 +18,7 @@ openseat-telemetry = { path = "crates/openseat-telemetry" }
 openseat-starlark-host = { path = "crates/openseat-starlark-host" }
 openseat-token = { path = "crates/openseat-token" }
 openseat-oidc = { path = "crates/openseat-oidc" }
+openseat-sigstore = { path = "crates/openseat-sigstore" }
 registry-auth = { path = "crates/registry-auth" }
 registry-types = { path = "crates/registry-types" }
 registry-store = { path = "crates/registry-store" }

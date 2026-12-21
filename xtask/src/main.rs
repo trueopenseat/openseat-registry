@@ -19,6 +19,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // E02 (arch-epic-e02 Crate boundaries; AD-24 in-workspace shared crate).
     ("openseat-token", &["openseat-error"]),
     ("openseat-oidc", &["openseat-error", "openseat-token"]),
+    // E07 story 7.2: Sigstore verification, a leaf with no workspace
+    // dependencies (E08 reuses it for npm provenance).
+    ("openseat-sigstore", &[]),
     ("registry-types", &["openseat-error"]),
     (
         "registry-store",
@@ -100,6 +103,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-auth",
             "openseat-token",
             "openseat-oidc",
+            // E07 story 7.2 (AD-22): offline attestation verification.
+            "openseat-sigstore",
             // E03 AD-71: the embedded OSV adapter (feature embedded-osv).
             "registry-adapter-osv",
         ],

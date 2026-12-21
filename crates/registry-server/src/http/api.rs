@@ -41,6 +41,17 @@ pub fn router() -> Router<State> {
         .route("/orgs/{org}/repos/{repo}", get(get_repo).patch(update_repo))
         .route("/orgs/{org}/repos/{repo}/packages", get(list_packages))
         .route("/orgs/{org}/repos/{repo}/files", get(list_files))
+        // E07 story 7.2 (R7): SBOM sidecars of a published file.
+        .route(
+            "/orgs/{org}/repos/{repo}/packages/{package}/versions/{version}/files/{filename}/sboms",
+            get(list_sboms).post(attach_sbom).layer(axum::extract::DefaultBodyLimit::max(
+                registry_repo::sbom::MAX_SBOM + 1,
+            )),
+        )
+        .route(
+            "/orgs/{org}/repos/{repo}/packages/{package}/versions/{version}/files/{filename}/sboms/{digest}",
+            get(get_sbom),
+        )
         .route("/decisions/{id}", get(get_decision))
         .route("/decisions/{id}/transitions", post(transition))
         .route("/events", get(list_events))
@@ -1038,7 +1049,33 @@ async fn list_files(
     let last = rows.last().map(|d| d.id.to_string());
     let mut items = Vec::with_capacity(rows.len());
     for d in &rows {
-        items.push(decision_json(&state, d, false).await?);
+        let mut v = decision_json(&state, d, false).await?;
+        // Story 7.2: the file's SBOMs and attestations with its metadata.
+        if let Some(digest) = v["artifact"]["digest"]
+            .as_str()
+            .and_then(|x| x.parse().ok())
+        {
+            let sboms = state.repos.sboms_of(digest).await?;
+            v["sboms"] = Value::from(
+                sboms
+                    .iter()
+                    .map(registry_repo::sbom::sbom_json)
+                    .collect::<Vec<_>>(),
+            );
+            let atts = registry_store::TrustRepo::attestations(&state.store, digest).await?;
+            v["attestations"] = Value::from(
+                atts.iter()
+                    .map(|a| {
+                        json!({
+                            "predicate_type": a.predicate_type,
+                            "publisher": a.publisher,
+                            "verified_at": rfc3339(a.verified_at),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        items.push(v);
     }
     Ok(json_response(StatusCode::OK, page(items, more, last)))
 }
@@ -1620,4 +1657,116 @@ async fn get_seed(
         StatusCode::OK,
         seed_json(&o.name, &r.name, &status),
     ))
+}
+
+/// The repository and the package target of an SBOM route. Attaching
+/// needs `publish` on the package; reading needs `read`. A caller who may
+/// neither publish nor read gets the uniform `401` (INV-7).
+async fn sbom_target(
+    state: &State,
+    c: &Caller,
+    (org, repo): (&str, &str),
+    package: &str,
+    write: bool,
+) -> Result<(Organisation, Repository, String), Error> {
+    let o = state.store.org_by_name(org).await?;
+    let r = match &o {
+        Some(o) => state.store.repository_by_name(o.id, repo).await?,
+        None => None,
+    };
+    let (Some(o), Some(r)) = (o, r) else {
+        if c.kind != CallerKind::Worker && c.can(Action::Read, &Target::Org(org)) {
+            return Err(not_found("repository"));
+        }
+        return Err(super::unauthorized());
+    };
+    let t = state.repos.repo_type(&r)?;
+    let pkg = t.normalise_name(package).map_err(|e| e.into_error())?;
+    let target = Target::Package {
+        org: &o.name,
+        repo: &r.name,
+        public: r.visibility == Visibility::Public,
+        package: &pkg,
+    };
+    let action = if write { Action::Publish } else { Action::Read };
+    if !c.can(action, &target) {
+        c.read_gate(&repo_target(&o, &r))?;
+        c.require(action, &target)?;
+    }
+    if write && o.state == OrgState::Disabled {
+        return Err(Error::new(
+            RegistryCode::OrgDisabled,
+            "the organisation is disabled; its repositories take no writes",
+        ));
+    }
+    Ok((o, r, pkg))
+}
+
+type FilePath = Path<(String, String, String, String, String)>;
+
+async fn attach_sbom(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo, package, version, filename)): FilePath,
+    raw: Bytes,
+) -> ApiResult {
+    let c = caller(&state, &headers).await?;
+    if c.is_anonymous() {
+        return Err(super::unauthorized().into());
+    }
+    let (_, r, pkg) = sbom_target(&state, &c, (&org, &repo), &package, true).await?;
+    let (s, created) = state
+        .repos
+        .attach_sbom(&c.principal, &r, (&pkg, &version, &filename), raw)
+        .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(json_response(status, registry_repo::sbom::sbom_json(&s)))
+}
+
+async fn list_sboms(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo, package, version, filename)): FilePath,
+) -> ApiResult {
+    let c = caller(&state, &headers).await?;
+    let (_, r, pkg) = sbom_target(&state, &c, (&org, &repo), &package, false).await?;
+    let items: Vec<Value> = state
+        .repos
+        .file_sboms(&r, (&pkg, &version, &filename))
+        .await?
+        .iter()
+        .map(registry_repo::sbom::sbom_json)
+        .collect();
+    Ok(json_response(StatusCode::OK, json!({ "items": items })))
+}
+
+async fn get_sbom(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path((org, repo, package, version, filename, digest)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> ApiResult {
+    let c = caller(&state, &headers).await?;
+    let (_, r, pkg) = sbom_target(&state, &c, (&org, &repo), &package, false).await?;
+    let digest: registry_types::Digest = digest
+        .parse()
+        .map_err(|_| invalid("digest", "sha256:<64 hex>"))?;
+    let inm = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    let served = state
+        .repos
+        .sbom_document(&r, (&pkg, &version, &filename), digest, inm)
+        .await?;
+    Ok(super::eco::stored_response(&r, served, false))
 }

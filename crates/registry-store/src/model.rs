@@ -471,6 +471,50 @@ pub enum TrustWrite {
         done: bool,
         at: Millis,
     },
+    /// E07 story 7.2: a verified attestation; one already stored for its
+    /// (subject digest, predicate type) stands and this one is dropped.
+    Attestation(Attestation),
+    /// E07 story 7.2: an SBOM attached to a file; the same document for
+    /// the same file again is a no-op.
+    Sbom(Sbom),
+}
+
+/// A verified attestation about a file (spine AD-22): stored once per
+/// (subject digest, predicate type), ecosystem-neutral. The registry
+/// verifies and serves attestations; it never issues one (OQ-8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attestation {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub subject_digest: Digest,
+    pub predicate_type: String,
+    /// The attestation object as uploaded, a content-addressed doc blob.
+    pub bundle_digest: Digest,
+    /// The signer bound to the trusted publisher (JSON object).
+    pub publisher: Value,
+    pub verified_at: Millis,
+    /// When the transparency log integrated the entry (seconds).
+    pub integrated_time: i64,
+    pub log_index: i64,
+    pub created_by_kind: String,
+    pub created_by_id: Option<String>,
+}
+
+/// A software bill of materials attached to a file (spine AD-22, E07
+/// R7): a CycloneDX or SPDX JSON document, a content-addressed doc blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sbom {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub subject_digest: Digest,
+    pub digest: Digest,
+    /// `cyclonedx` or `spdx`.
+    pub format: String,
+    pub spec_version: String,
+    pub media_type: String,
+    pub size: i64,
+    pub created_by_kind: String,
+    pub created_by_id: Option<String>,
 }
 
 /// The result of staging an artifact into a repository (AD-28).

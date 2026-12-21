@@ -304,6 +304,7 @@ fn view(version: &str, filename: &str, yanked: bool, facts: Value) -> MemberFile
         facts,
         uploaded_at: None,
         yank_reason: None,
+        provenance: false,
     }
 }
 

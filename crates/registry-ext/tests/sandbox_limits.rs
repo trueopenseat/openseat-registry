@@ -491,11 +491,12 @@ fn a_file_input_carries_its_upload_time_and_yank_note() {
         facts: serde_json::json!({}),
         uploaded_at: Some(1_764_720_000_123),
         yank_reason: Some("broken".into()),
+        provenance: false,
     };
     let e = t.render_package(&ctx(), "demo", &[f]).unwrap_err();
     assert_eq!(
         e.message,
-        "facts,filename,sha256,size,uploaded_at,version,yank_reason,yanked|1764720000123|broken"
+        "facts,filename,provenance,sha256,size,uploaded_at,version,yank_reason,yanked|1764720000123|broken"
     );
 }
 

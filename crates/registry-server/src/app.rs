@@ -126,6 +126,9 @@ pub struct AppState {
     pub exchange_limit: crate::http::ExchangeLimit,
     /// The download log writer (AD-53).
     pub downloads: registry_auth::download_log::DownloadLog,
+    /// The Sigstore trust root uploaded attestations are verified against
+    /// (story 7.2; `[attestations] trusted_root`, else public good).
+    pub trust_root: Arc<openseat_sigstore::TrustRoot>,
     /// `download_log.trust_forwarded`, parsed.
     pub trusted_proxies: Vec<crate::config::Cidr>,
     /// The embedded OSV adapters running in this process (an operator's
@@ -861,7 +864,9 @@ pub async fn start_with_apis(
         .iter()
         .filter_map(|c| crate::config::Cidr::parse(c))
         .collect();
+    let trust_root = Arc::new(config.attestations.load()?);
     let state = Arc::new(AppState {
+        trust_root,
         config: config.clone(),
         store: store.clone(),
         blobs,

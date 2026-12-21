@@ -207,6 +207,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::FormUpload(fields) => {
             form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
         }
+        RouteKind::Provenance => provenance(&state, &r, &view, &matched, req.headers(), head).await,
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
@@ -316,7 +317,7 @@ async fn index(
 }
 
 /// A stored document's response: `304` or its bytes, strong ETag.
-fn stored_response(r: &Repository, served: IndexResponse, head: bool) -> Response {
+pub(super) fn stored_response(r: &Repository, served: IndexResponse, head: bool) -> Response {
     // A private repository's documents (its aggregate root docs among
     // them) are never kept by a shared cache.
     let cache = if r.visibility == Visibility::Public {
@@ -379,6 +380,33 @@ async fn sidecar(
             m.param("version"),
             &base,
             &suffix,
+            inm,
+        )
+        .await?;
+    Ok(stored_response(r, served, head))
+}
+
+/// The PEP 740 Integrity API (story 7.2): a file's provenance object,
+/// through the file's own live gate; not found without an attestation.
+async fn provenance(
+    state: &State,
+    r: &Repository,
+    view: &View,
+    m: &Matched,
+    headers: &HeaderMap,
+    head: bool,
+) -> Result<Response, Error> {
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    let (served, _) = state
+        .repos
+        .download_provenance(
+            r,
+            view,
+            m.param("package"),
+            m.param("version"),
+            m.param("filename"),
             inm,
         )
         .await?;
@@ -901,6 +929,23 @@ async fn form_upload(
                 .ok_or_else(|| form_invalid(sha_field.unwrap_or_default(), "64 hex characters"))?,
         ),
     };
+    // PEP 740 attestations (story 7.2): verified before any byte is
+    // staged; one that fails refuses the upload, audited.
+    let attestations = match form_fields
+        .attestations
+        .as_deref()
+        .and_then(|f| fields.get(f))
+    {
+        None => Vec::new(),
+        Some(raw) => match super::attest::verify(state, c, raw, &filename, declared).await {
+            Ok(a) => a,
+            Err(f) => {
+                return Err(
+                    attestation_rejected(state, c, r, &package, version, &filename, &f).await,
+                );
+            }
+        },
+    };
     // The file part streams into staging while it is read.
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -926,13 +971,14 @@ async fn form_upload(
     let p = &c.principal;
     let (pumped, up) = tokio::join!(
         pump,
-        state.repos.upload(
+        state.repos.upload_attested(
             p,
             r,
             (raw_name, version, &filename),
             body,
             declared,
             publish_allowed,
+            attestations,
         )
     );
     pumped?;
@@ -953,6 +999,51 @@ async fn form_upload(
         StatusCode::OK
     };
     Ok((status, axum::Json(body)).into_response())
+}
+
+/// Audits a refused attestation and says why (PEP 847 problem: the file
+/// and the reason; story 7.2 crit 2).
+async fn attestation_rejected(
+    state: &State,
+    c: &Caller,
+    r: &Repository,
+    package: &str,
+    version: &str,
+    filename: &str,
+    f: &openseat_sigstore::Failure,
+) -> Error {
+    let detail = serde_json::json!({
+        "filename": filename,
+        "version": version,
+        "reason": f.reason,
+        "problem": f.detail,
+    });
+    let mut ob = registry_store::Outbox::new();
+    ob.event(
+        registry_store::NewEvent::new(
+            registry_types::event::ATTESTATION_REJECTED,
+            &c.principal,
+            registry_types::event::subject::ARTIFACT,
+            filename,
+            detail.clone(),
+        )
+        .repo(r.org_id, r.id)
+        .package(package),
+    );
+    use registry_store::LifecycleRepo as _;
+    if let Err(e) = state.store.write_outbox(ob, state.clock.now()).await {
+        // The refusal stands; its audit could not be written.
+        tracing::error!(error = %e, "an attestation refusal could not be audited");
+        return e.into();
+    }
+    Error::new(
+        RegistryCode::AttestationInvalid,
+        format!(
+            "the attestation of `{filename}` does not verify: {}",
+            f.detail
+        ),
+    )
+    .with_detail(detail)
 }
 
 #[cfg(test)]

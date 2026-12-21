@@ -86,6 +86,15 @@ pub const RESCAN_FINISHED: &str = "rescan.finished";
 /// answers again).
 pub const POLICY_EVALUATION_FAILED: &str = "policy.evaluation_failed";
 
+/// E07 story 7.2 (AD-22): attestations verified at upload and stored for
+/// a file's digest (`subject` = the artifact digest).
+pub const ATTESTATION_RECORDED: &str = "attestation.recorded";
+/// E07 story 7.2: an upload refused because an attestation did not
+/// verify; nothing was staged (INV-9: the refusal is audited).
+pub const ATTESTATION_REJECTED: &str = "attestation.rejected";
+/// E07 story 7.2 (R7): an SBOM attached to a published file.
+pub const SBOM_ATTACHED: &str = "sbom.attached";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";

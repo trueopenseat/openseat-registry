@@ -85,6 +85,7 @@ struct FileRow<'a> {
     sha256: Option<String>,
     requires_python: Option<&'a str>,
     core_metadata: Option<String>,
+    provenance: Option<String>,
 }
 
 fn rows<'a>(ctx: &RenderCtx, package: &str, files: &'a [MemberFileView]) -> Vec<FileRow<'a>> {
@@ -107,6 +108,15 @@ fn rows<'a>(ctx: &RenderCtx, package: &str, files: &'a [MemberFileView]) -> Vec<
             requires_python: f.facts["extra"]["requires_python"]
                 .as_str()
                 .filter(|s| !s.is_empty()),
+            provenance: f.provenance.then(|| {
+                format!(
+                    "{}/integrity/{}/{}/{}/provenance",
+                    ctx.base_path,
+                    segment(package),
+                    segment(&f.version),
+                    segment(&f.filename)
+                )
+            }),
             core_metadata: f.facts["sidecars"][crate::METADATA_SUFFIX]["digest"]
                 .as_str()
                 .map(|d| d.strip_prefix("sha256:").unwrap_or(d).to_owned()),
@@ -156,6 +166,10 @@ pub fn package(ctx: &RenderCtx, package: &str, files: &[MemberFileView]) -> Vec<
             if let Some(at) = r.f.uploaded_at {
                 o["upload-time"] = json!(upload_time(at));
             }
+            // PEP 740: only where an attestation is stored.
+            if let Some(p) = &r.provenance {
+                o["provenance"] = json!(p);
+            }
             o
         })
         .collect();
@@ -190,6 +204,9 @@ pub fn package(ctx: &RenderCtx, package: &str, files: &[MemberFileView]) -> Vec<
             attrs.push_str(&format!(
                 " data-core-metadata=\"sha256={h}\" data-dist-info-metadata=\"sha256={h}\""
             ));
+        }
+        if let Some(p) = &r.provenance {
+            attrs.push_str(&format!(" data-provenance=\"{}\"", escape(p)));
         }
         if r.f.yanked {
             attrs.push_str(&format!(
@@ -280,6 +297,7 @@ mod tests {
             }),
             uploaded_at: Some(1_764_720_000_123),
             yank_reason: yanked.flatten().map(str::to_owned),
+            provenance: false,
         }
     }
 

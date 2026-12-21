@@ -55,6 +55,7 @@ fn files(n: usize) -> Vec<MemberFileView> {
             facts: json!({ "extra": { "verdict": "clean" } }),
             uploaded_at: None,
             yank_reason: None,
+            provenance: false,
         })
         .collect()
 }

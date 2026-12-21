@@ -100,7 +100,14 @@ pub const ROUTE_KEYS: &[&str] = &[
 /// The keys of an aggregate root document (story 5.1, `aggregates = [...]`).
 pub const AGGREGATE_KEYS: &[&str] = &["key", "gzip_key", "media_type", "separator"];
 /// The route kinds.
-pub const ROUTE_KINDS: &[&str] = &["index_doc", "blob", "upload", "json_api", "form_upload"];
+pub const ROUTE_KINDS: &[&str] = &[
+    "index_doc",
+    "blob",
+    "upload",
+    "json_api",
+    "form_upload",
+    "provenance",
+];
 /// The route methods.
 pub const ROUTE_METHODS: &[&str] = &["GET", "PUT", "POST"];
 
@@ -506,7 +513,8 @@ fn sidecars(v: &Json) -> Result<Vec<SidecarDecl>, String> {
 }
 
 /// A `form_upload` route's `form = {file, package, version, sha256?,
-/// action?: {field, value}}`: the names of the form's fields.
+/// action?: {field, value}, attestations?}`: the names of the form's
+/// fields (`attestations`: PEP 740 objects the host verifies; story 7.2).
 fn form_fields(v: Option<&Json>) -> Result<FormFields, String> {
     let f = v
         .and_then(Json::as_object)
@@ -514,7 +522,14 @@ fn form_fields(v: Option<&Json>) -> Result<FormFields, String> {
     known_keys(
         f,
         "`form`",
-        &["file", "package", "version", "sha256", "action"],
+        &[
+            "file",
+            "package",
+            "version",
+            "sha256",
+            "action",
+            "attestations",
+        ],
     )?;
     let field = |k: &str| -> Result<String, String> {
         let s = str_of(f, k)?;
@@ -538,12 +553,23 @@ fn form_fields(v: Option<&Json>) -> Result<FormFields, String> {
         }
         Some(_) => return Err("repo_type(): `form.action` must be a dict".to_owned()),
     };
+    let attestations = match f.get("attestations") {
+        None | Some(Json::Null) => None,
+        Some(_) => Some(field("attestations")?),
+    };
+    if attestations.is_some() && sha256.is_none() {
+        return Err(
+            "repo_type(): `form.attestations` needs `form.sha256` (attestations are verified against the declared digest)"
+                .to_owned(),
+        );
+    }
     let out = FormFields {
         file: field("file")?,
         package: field("package")?,
         version: field("version")?,
         sha256,
         action,
+        attestations,
     };
     let mut names = out.single();
     names.push(&out.file);
@@ -688,6 +714,26 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
                 Some(_) => return Err("repo_type(): `filename` must be a string".to_owned()),
             },
             "form_upload" => RouteKind::FormUpload(form_fields(r.get("form"))?),
+            // Story 7.2: the PEP 740 provenance of the file the path names
+            // (the host renders it from the stored attestations).
+            "provenance" => {
+                for want in ["package", "version", "filename"] {
+                    if !holes(&pattern).contains(&want) {
+                        return Err(format!(
+                            "repo_type(): route `{pattern}`: a provenance route names `{{{want}}}`"
+                        ));
+                    }
+                }
+                if let Some(h) = holes(&pattern)
+                    .into_iter()
+                    .find(|h| !PLACEHOLDERS.contains(&format!("{{{h}}}").as_str()))
+                {
+                    return Err(format!(
+                        "repo_type(): route `{pattern}`: `{{{h}}}` is not a placeholder of a provenance route"
+                    ));
+                }
+                RouteKind::Provenance
+            }
             "json_api" => RouteKind::JsonApi {
                 name: str_of(r, "name")?.to_owned(),
             },
@@ -768,7 +814,12 @@ mod tests {
                     "index_doc" => json!({"method": m, "pattern": "x/", "kind": k, "key": "x/"}),
                     "json_api" => json!({"method": m, "pattern": "x/", "kind": k, "name": "x"}),
                     "form_upload" => json!({"method": m, "pattern": "x/", "kind": k,
-                        "form": {"file": "f", "package": "p", "version": "v"}}),
+                        "form": {"file": "f", "package": "p", "version": "v",
+                                 "sha256": "s", "attestations": "a"}}),
+                    "provenance" => {
+                        json!({"method": m, "pattern": "i/{package}/{version}/{filename}/p",
+                        "kind": k})
+                    }
                     _ => json!({"method": m, "pattern": "x/", "kind": k}),
                 };
                 parse(&declared(json!({ "routes": [route] })), &Apis::HOST)

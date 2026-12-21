@@ -65,6 +65,13 @@ def render_root(ctx, names):              # -> [doc(...), ...]
   renders return under its `key`; a render may return only the keys its
   routes declare (`render_package` the `{package}` ones, `render_root` the
   others).
+- A `provenance` route (`{package}`, `{version}` and `{filename}` in its
+  pattern) serves the PEP 740 provenance object of that file, which the
+  host renders from the attestations stored for its digest, through the
+  file's own gate; a file without one is not found. A `form_upload`
+  route's `form` may name an `attestations` field (with `sha256`): the
+  host verifies the PEP 740 attestations it holds before staging the
+  file and refuses the upload if one fails.
 - `validate(upload)` gets `{package, version, filename, size}` (`package`
   already normalised) and returns
   `artifact(package, version, filename, media_type, purl)`, or refuses
@@ -77,7 +84,10 @@ def render_root(ctx, names):              # -> [doc(...), ...]
   (lists of strings) and `extra` (a free dict). Policies read facts.
 - `render_package(ctx, package, files)` gets `ctx{base_path, public_url}`
   and the package's files `[{version, filename, sha256, size, yanked,
-  facts}]` (`sha256` may be `None` for a proxied file not fetched yet);
+  facts, uploaded_at, yank_reason, provenance}]` (`sha256` may be `None`
+  for a proxied file not fetched yet; `provenance` is `True` when a
+  verified attestation is stored for the file, so a `provenance` route
+  serves it);
   `render_root(ctx, names)` gets the sorted package names. Both return
   `doc(key, media_type, json = …)` or `doc(key, media_type, text = …)`.
   JSON is encoded with sorted keys and no spaces, so output is

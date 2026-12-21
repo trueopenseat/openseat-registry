@@ -878,6 +878,18 @@ pub trait TrustRepo: Send + Sync {
     /// still waiting to run: where the installation-wide rescan schedule
     /// continues (story 3.3 review F13).
     fn last_rescan_slot(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// E07 story 7.2: the attestations about `digest`, oldest first.
+    fn attestations(
+        &self,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Vec<Attestation>>> + Send;
+    /// Which of `digests` have at least one attestation.
+    fn attested(
+        &self,
+        digests: &[Digest],
+    ) -> impl Future<Output = StoreResult<std::collections::BTreeSet<Digest>>> + Send;
+    /// The SBOMs attached to `digest`, oldest first.
+    fn sboms(&self, digest: Digest) -> impl Future<Output = StoreResult<Vec<Sbom>>> + Send;
     /// One page of a run (AD-62): digests after `after`, in digest order,
     /// with a current decision in `scanning` (a held or still-scanned file
     /// would otherwise publish on older data; story 3.3 review F2),

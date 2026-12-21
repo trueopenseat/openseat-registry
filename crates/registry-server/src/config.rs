@@ -442,6 +442,37 @@ impl Default for ProxyTimingCfg {
     }
 }
 
+/// `[attestations]` (E07 story 7.2; config-schema.json `attestations`).
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AttestationsCfg {
+    /// A Sigstore `trusted_root.json` that replaces the public-good trust
+    /// root pinned in this release (a private Sigstore, or a newer root
+    /// after a key rotation). Verification never contacts Sigstore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_root: Option<PathBuf>,
+}
+
+impl AttestationsCfg {
+    /// The trust root uploads are verified against.
+    pub fn load(&self) -> Result<openseat_sigstore::TrustRoot, Error> {
+        match &self.trusted_root {
+            None => Ok(openseat_sigstore::TrustRoot::public_good()),
+            Some(p) => {
+                let bytes = std::fs::read(p).map_err(|e| {
+                    invalid("attestations.trusted_root", format!("cannot be read: {e}"))
+                })?;
+                openseat_sigstore::TrustRoot::from_json(&bytes).map_err(|e| {
+                    invalid(
+                        "attestations.trusted_root",
+                        format!("is not a Sigstore trust root: {e}"),
+                    )
+                })
+            }
+        }
+    }
+}
+
 /// `[cran]` (E05 story 5.1; config-schema.json `cran`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -625,6 +656,9 @@ pub struct Config {
     pub proxy: ProxyCfg,
     /// `[cran]` (E05 story 5.1): the `cran` type's installation settings.
     pub cran: CranCfg,
+    /// `[attestations]` (E07 story 7.2; AD-22): what verifies uploaded
+    /// attestations.
+    pub attestations: AttestationsCfg,
     pub limits: LimitsCfg,
     pub telemetry: TelemetryCfg,
     pub scanners: BTreeMap<String, ScannerCfg>,
@@ -1093,6 +1127,8 @@ impl Config {
                 return Err(invalid(key, "must be longer than 0"));
             }
         }
+        // A trust root that does not load stops the start (story 7.2).
+        self.attestations.load()?;
         if self.limits.max_upload.0 == 0 {
             return Err(invalid("limits.max_upload", "must be larger than 0B"));
         }
