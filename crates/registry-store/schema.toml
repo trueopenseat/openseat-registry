@@ -512,3 +512,27 @@ updated_at = "int"
 import_id = "text"
 package = "text"
 version = "text"
+
+# 0019 (E06 story 6.1): R binary build keys and job outputs.
+[tables.build_keys]
+cache_key = "text"
+source_digest = "text"
+package = "text"
+version = "text"
+target = "text"
+r_minor = "text"
+image_digest = "text"
+state = "text"
+binary_digest = "text?"
+binary_size = "int?"
+provenance = "text?"
+failure = "text?"
+job_id = "text?"
+created_at = "int"
+updated_at = "int"
+
+[tables.job_outputs]
+job_id = "text"
+digest = "text"
+size = "int"
+created_at = "int"
