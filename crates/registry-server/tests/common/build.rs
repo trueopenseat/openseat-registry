@@ -1,0 +1,288 @@
+//! E06 story 6.1: the build farm in tests. A registry with `[build]`
+//! targets, a worker token for the target's pool, and
+//! `openseat-registry-runner` (its library, over HTTP) with one of:
+//!
+//! - the deterministic fake engine (default);
+//! - podman (`REGISTRY_TEST_CONTAINER_ENGINE=podman`, rootless; the CI
+//!   `runner-podman` job, where `REGISTRY_TEST_REQUIRE_PODMAN=1` makes a
+//!   missing or rootful podman a failure);
+//! - docker (`REGISTRY_TEST_CONTAINER_ENGINE=docker`, rootless waived: a
+//!   developer host without podman).
+//!
+//! The images are Posit's R builds for Ubuntu 24.04, pinned by digest.
+
+use super::{Reg, Resp};
+use registry_runner::Runner;
+use registry_runner::config::RunnerConfig;
+use registry_runner::engine::{CliEngine, Engine};
+use registry_runner::fake::FakeEngine;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const TARGET: &str = "ubuntu-24.04-x86_64";
+pub const POOL: &str = "build-ubuntu-24.04-x86_64";
+
+/// `rstudio/r-base:<minor>-noble`, pinned (resolved 2026-12-21).
+pub const IMAGES: &[(&str, &str)] = &[
+    (
+        "4.3",
+        "docker.io/rstudio/r-base@sha256:422c63402d426349304a7b9d38f42687ec8ab92b8ee427e805f8d931bd77b781",
+    ),
+    (
+        "4.4",
+        "docker.io/rstudio/r-base@sha256:dd0753f50198214a321e5f7a16dc9be87225672f3fb45d1406f362baf7cc488d",
+    ),
+    (
+        "4.5",
+        "docker.io/rstudio/r-base@sha256:74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae",
+    ),
+    (
+        "4.6",
+        "docker.io/rstudio/r-base@sha256:1cf551bf5e2ac4995e57355a4899191d9e958d481630a9ef5927fef922b2142e",
+    ),
+];
+
+pub fn image(minor: &str) -> &'static str {
+    IMAGES
+        .iter()
+        .find(|(m, _)| *m == minor)
+        .map(|(_, i)| *i)
+        .unwrap_or_else(|| panic!("no test image for R {minor}"))
+}
+
+/// Which engine the tests build with.
+#[derive(Clone)]
+pub enum TestEngine {
+    Fake(FakeEngine),
+    Real(Arc<CliEngine>, &'static str),
+}
+
+impl TestEngine {
+    /// From `REGISTRY_TEST_CONTAINER_ENGINE` (unset: the fake).
+    pub fn from_env() -> Self {
+        let require_podman = std::env::var("REGISTRY_TEST_REQUIRE_PODMAN").as_deref() == Ok("1");
+        match std::env::var("REGISTRY_TEST_CONTAINER_ENGINE").as_deref() {
+            Ok("podman") => {
+                let e = CliEngine::podman("podman");
+                match e.info() {
+                    Ok(i) if i.rootless => {}
+                    Ok(i) => panic!("podman is not rootless here: {}", i.describe()),
+                    Err(e) => panic!("REGISTRY_TEST_CONTAINER_ENGINE=podman, but podman: {e}"),
+                }
+                TestEngine::Real(Arc::new(e), "podman")
+            }
+            _ if require_podman => {
+                panic!("REGISTRY_TEST_REQUIRE_PODMAN=1 needs REGISTRY_TEST_CONTAINER_ENGINE=podman")
+            }
+            Ok("docker") => TestEngine::Real(Arc::new(CliEngine::docker_for_tests()), "docker"),
+            Ok("") | Err(_) => TestEngine::Fake(FakeEngine::new().r_version("4.5", "4.5.1")),
+            Ok(other) => panic!("REGISTRY_TEST_CONTAINER_ENGINE={other}: podman or docker"),
+        }
+    }
+
+    pub fn is_real(&self) -> bool {
+        matches!(self, TestEngine::Real(..))
+    }
+
+    pub fn engine(&self) -> Arc<dyn Engine> {
+        match self {
+            TestEngine::Fake(f) => Arc::new(f.clone()),
+            TestEngine::Real(e, _) => e.clone(),
+        }
+    }
+
+    pub fn fake(&self) -> Option<&FakeEngine> {
+        match self {
+            TestEngine::Fake(f) => Some(f),
+            TestEngine::Real(..) => None,
+        }
+    }
+
+    /// The CLI of a real engine.
+    pub fn program(&self) -> Option<&'static str> {
+        match self {
+            TestEngine::Real(_, p) => Some(p),
+            TestEngine::Fake(_) => None,
+        }
+    }
+}
+
+/// A `[build]` section enabling the target with these R minors' images
+/// (and `extra` lines in `[build]`).
+pub fn build_section(minors: &[&str], extra: &str) -> String {
+    let images: String = minors
+        .iter()
+        .map(|m| format!("\"{m}\" = \"{}\"\n", image(m)))
+        .collect();
+    format!(
+        "\n[build]\ntimeout = \"20m\"\n{extra}\n[[build.targets]]\nname = \"{TARGET}\"\n[build.targets.images]\n{images}"
+    )
+}
+
+/// A worker token granted `(jobs:lease, pool/<POOL>)`.
+pub async fn worker_token(reg: &Reg, name: &str) -> String {
+    let r = reg
+        .post(
+            "/api/v1/tokens",
+            json!({ "kind": "worker", "name": name,
+                    "grants": [{ "action": "jobs:lease", "resource": format!("pool/{POOL}") }] }),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "a worker token: {}",
+        r.json()
+    );
+    r.json()["token"].as_str().unwrap().to_owned()
+}
+
+/// A runner of `minors` with `engine`, leasing from `reg` over HTTP as
+/// `worker`, working under `work`.
+pub fn runner(
+    reg: &Reg,
+    token: &str,
+    engine: Arc<dyn Engine>,
+    minors: &[&str],
+    worker: &str,
+    work: &Path,
+) -> Runner {
+    let images: String = minors
+        .iter()
+        .map(|m| format!("\"{m}\" = \"{}\"\n", image(m)))
+        .collect();
+    let cfg = RunnerConfig::parse(&format!(
+        "registry = \"{}\"\nworker = \"{worker}\"\nwork_dir = \"{}\"\npoll_seconds = 1\n[[targets]]\nname = \"{TARGET}\"\n[targets.images]\n{images}",
+        reg.base,
+        work.display()
+    ))
+    .unwrap();
+    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(&reg.base, token));
+    Runner::new(client, engine, cfg).expect("a runner")
+}
+
+/// Runs `runner` until the returned sender is sent `true` or dropped.
+pub fn spawn(
+    runner: Runner,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let h = tokio::spawn(async move { runner.run(rx).await });
+    (tx, h)
+}
+
+/// Waits (up to `secs`) until `check` holds for the text an admin reads
+/// at `path`; real builds take minutes.
+pub async fn wait_text(reg: &Reg, path: &str, secs: u64, check: impl Fn(&str) -> bool) -> String {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let r = reg.admin_get(path).await;
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        if r.status == StatusCode::OK && check(&text) {
+            return text;
+        }
+        if std::time::Instant::now() > until {
+            panic!("{path} never held: {} {text}", r.status);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The build jobs, waiting (up to `secs`) until `check` holds.
+pub async fn wait_builds(reg: &Reg, secs: u64, check: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let jobs = reg.jobs("build").await;
+        if check(&jobs) {
+            return jobs;
+        }
+        if std::time::Instant::now() > until {
+            panic!("build jobs never held: {jobs:#?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The canonical binary directory of a repository and R minor.
+pub fn bin_base(repo: &str, minor: &str) -> String {
+    format!("/default/{repo}/bin/linux/{TARGET}/{minor}/src/contrib")
+}
+
+/// The current decisions of `package` in `repo` whose file is a binary.
+pub async fn binaries(reg: &Reg, repo: &str, package: &str) -> Vec<Value> {
+    reg.files(repo, package)
+        .await
+        .into_iter()
+        .filter(|f| {
+            f["artifact"]["filename"]
+                .as_str()
+                .is_some_and(|n| n.contains('/'))
+        })
+        .collect()
+}
+
+/// Installs `package` with `install.packages` from `repos` in a container
+/// of the R minor's image (host network, to reach the test registry), and
+/// returns its `Built` field and whether `library()` loaded it.
+pub fn install_in_image(program: &str, minor: &str, repos: &str, package: &str) -> (String, bool) {
+    let script = format!(
+        r#"lib <- file.path(tempdir(), "lib"); dir.create(lib)
+install.packages("{package}", repos = "{repos}", lib = lib)
+cat("BUILT=", packageDescription("{package}", lib.loc = lib)$Built, "\n", sep = "")
+ok <- requireNamespace("{package}", lib.loc = lib, quietly = TRUE)
+cat("LOADED=", ok, "\n", sep = "")"#
+    );
+    let out = std::process::Command::new(program)
+        .args([
+            "run",
+            "--rm",
+            "--network=host",
+            "--pull=never",
+            image(minor),
+            "Rscript",
+            "-e",
+        ])
+        .arg(&script)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built = text
+        .lines()
+        .find_map(|l| l.strip_prefix("BUILT="))
+        .unwrap_or_else(|| panic!("install.packages on R {minor}: {text}"))
+        .to_owned();
+    let loaded = text.lines().any(|l| l == "LOADED=TRUE");
+    (built, loaded)
+}
+
+/// A source package with R code run when it is installed (`code` in
+/// `R/zzz.R`), for the offline and read-only checks.
+pub fn source_with_code(name: &str, version: &str, code: &str) -> Vec<u8> {
+    let desc = format!(
+        "{}Packaged: 2026-12-01 00:00:00 UTC; test\n",
+        registry_eco_r::fixture::description(name, version, "")
+    );
+    registry_eco_r::fixture::raw_package(&[
+        (&format!("{name}/DESCRIPTION"), desc.as_bytes()),
+        (&format!("{name}/NAMESPACE"), b"\n"),
+        (
+            &format!("{name}/LICENSE"),
+            b"YEAR: 2026\nCOPYRIGHT HOLDER: Test\n",
+        ),
+        (&format!("{name}/R/zzz.R"), code.as_bytes()),
+    ])
+}
+
+/// The response body as text.
+pub fn text(r: &Resp) -> String {
+    String::from_utf8_lossy(&r.body).into_owned()
+}
