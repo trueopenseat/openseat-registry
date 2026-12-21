@@ -1232,8 +1232,11 @@ fn build_binary(work: &Path, pkg: &str, version: &str, source: &[u8]) -> Vec<u8>
     let tarball = dir.join(format!("{pkg}_{version}.tar.gz"));
     std::fs::write(&tarball, source).unwrap();
     let out = std::process::Command::new("R")
-        .args(["CMD", "INSTALL", "--build", "--library"])
-        .arg(&lib)
+        .args(["CMD", "INSTALL", "--build"])
+        // `R CMD INSTALL` only takes `--library=DIR` (or `-l DIR`): a bare
+        // `--library DIR` is ignored with a warning and falls back to the
+        // site library.
+        .arg(format!("--library={}", lib.display()))
         .arg(&tarball)
         .current_dir(&dir)
         .env("R_LIBS_USER", "")
@@ -1242,6 +1245,14 @@ fn build_binary(work: &Path, pkg: &str, version: &str, source: &[u8]) -> Vec<u8>
     assert!(
         out.status.success(),
         "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The package must land in our library, not wherever R falls back to
+    // (as root the site library is writable, so a misread flag would pass).
+    assert!(
+        lib.join(pkg).join("DESCRIPTION").is_file(),
+        "{pkg} was not installed into {}: {}",
+        lib.display(),
         String::from_utf8_lossy(&out.stderr)
     );
     let built = std::fs::read_dir(&dir)
