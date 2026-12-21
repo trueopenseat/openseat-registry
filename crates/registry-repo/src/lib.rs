@@ -939,6 +939,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let ctx = RenderCtx {
             base_path: format!("/{}/{}", org.name, repo.name),
             public_url: self.public_url.clone(),
+            params: repo_params(repo),
         };
         let docs = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
@@ -1419,6 +1420,13 @@ pub(crate) fn qualify_parts(
 /// in package order (bytes), joined by the aggregate's separator, and its
 /// gzip without a timestamp, so the same parts give the same bytes. A key
 /// without placeholders is always written, empty when nothing is listed.
+/// A repository's parameters (story 5.2), as its renders see them.
+pub(crate) fn repo_params(repo: &Repository) -> std::collections::BTreeMap<String, String> {
+    settings::RepoSettings::parse(repo.kind, &repo.config)
+        .map(|s| s.params)
+        .unwrap_or_default()
+}
+
 pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<types::Doc> {
     let mut out = Vec::new();
     for a in aggregates {

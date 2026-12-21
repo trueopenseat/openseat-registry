@@ -430,8 +430,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         // package: a package's current files are what the sync recorded.
         // A package the last sync did not list (published upstream since)
         // asks for a sync sooner, at most once a minute per repository.
-        let index_url = codec.index_url(base);
-        if index_url.is_some() {
+        let index_urls = codec.index_urls(base);
+        if !index_urls.is_empty() {
             let mut gap = self.metadata_refresh(repo);
             if self
                 .store
@@ -451,7 +451,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // keeps its first listing.
         let mut files: Vec<ObservedFile> = Vec::new();
         for url in codec.package_urls(base, package) {
-            if index_url.as_deref() == Some(url.as_str()) {
+            if index_urls.contains(&url) {
                 continue;
             }
             let Some(body) = self
@@ -483,7 +483,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 files.push(observed(&url, e));
             }
         }
-        if index_url.is_some() {
+        if !index_urls.is_empty() {
             // What the sync recorded, read after the listings so a sync
             // that ran meanwhile is kept; a listing the upstream lost (a
             // 404 or an error page) takes nothing away.
@@ -560,8 +560,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         t.upstream()
             .zip(s.upstream_url.as_deref())
-            .and_then(|(c, base)| c.index_url(base))
-            .is_some()
+            .is_some_and(|(c, base)| !c.index_urls(base).is_empty())
     }
 
     /// The proxy timings the API reports as `effective` (story 5.1).
@@ -588,20 +587,43 @@ impl<S: Store + Send + Sync> Repos<S> {
             .upstream_url
             .as_deref()
             .ok_or_else(|| kind_mismatch(repo))?;
-        let url = codec.index_url(base).ok_or_else(|| {
-            Error::new(
+        let urls = codec.index_urls(base);
+        if urls.is_empty() {
+            return Err(Error::new(
                 RegistryCode::RequestInvalid,
                 "this repository type's upstream has no index",
-            )
-        })?;
-        let body = self
-            .upstream
-            .get_doc(base, &url, self.proxy.max_doc, codec.accept())
-            .await?
-            .ok_or_else(|| unreachable(&url, "no index"))?;
-        let index = codec
-            .parse_index(&body)
-            .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
+            ));
+        }
+        // Each index's entries, their URLs resolved against it (story 5.2:
+        // a Bioconductor release has one per tree). An index the upstream
+        // does not have adds nothing, unless it has none of them.
+        let mut index: std::collections::BTreeMap<String, Vec<(String, UpstreamEntry)>> =
+            Default::default();
+        let mut found = false;
+        for url in &urls {
+            let Some(body) = self
+                .upstream
+                .get_doc(base, url, self.proxy.max_doc, codec.accept())
+                .await?
+            else {
+                continue;
+            };
+            found = true;
+            let parsed = codec
+                .parse_index_at(url, &body)
+                .map_err(|e| unreachable(url, format!("{}: {}", e.code, e.message)))?;
+            for (name, entries) in parsed {
+                let files = index.entry(name).or_default();
+                for e in entries {
+                    if !files.iter().any(|(_, f)| f.filename == e.filename) {
+                        files.push((url.clone(), e));
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err(unreachable(&urls[0], "no index"));
+        }
         let entry = |f: registry_store::UpstreamFile| UpstreamEntry {
             version: f.version,
             filename: f.filename,
@@ -630,7 +652,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|mut e| {
+                .map(|(url, mut e)| {
                     e.url = resolve(&url, &e.url);
                     e
                 })
@@ -659,7 +681,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .map(entry)
                 .collect();
             let after = merge(now);
-            let files: Vec<ObservedFile> = after.into_iter().map(|e| observed(&url, e)).collect();
+            let files: Vec<ObservedFile> =
+                after.into_iter().map(|e| observed(&urls[0], e)).collect();
             let mut ob = Outbox::new();
             ob.job(registry_store::kinds::render_job(repo.id, Some(&name)));
             self.store

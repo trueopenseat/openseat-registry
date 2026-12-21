@@ -140,7 +140,7 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
 pub const ARCHIVED: &str = "archived";
 
 /// `meta` marked as an archived observation.
-fn archived_meta(meta: Value) -> Value {
+pub(crate) fn archived_meta(meta: Value) -> Value {
     let mut m = match meta {
         Value::Object(m) => m,
         _ => Map::new(),

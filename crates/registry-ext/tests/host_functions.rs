@@ -172,6 +172,7 @@ fn archive_functions_exist_only_where_an_archive_does() {
         &RenderCtx {
             base_path: "/o/r".into(),
             public_url: "http://x".into(),
+            params: Default::default(),
         },
         &[],
     );
@@ -186,6 +187,7 @@ fn archive_functions_exist_only_where_an_archive_does() {
             &RenderCtx {
                 base_path: "/o/r".into(),
                 public_url: "http://x".into(),
+                params: Default::default(),
             },
             &[],
         )

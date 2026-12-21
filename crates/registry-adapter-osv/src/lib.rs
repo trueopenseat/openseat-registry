@@ -41,6 +41,7 @@ pub const DEFAULT_ECOSYSTEMS: &[(&str, &str)] = &[
     ("pub", "Pub"),
     ("hex", "Hex"),
     ("cran", "CRAN"),
+    ("bioconductor", "Bioconductor"),
 ];
 
 /// The adapter's settings: `[scanners.osv.settings]` when embedded, flags

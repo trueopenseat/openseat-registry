@@ -96,6 +96,7 @@ fn ctx() -> RenderCtx {
     RenderCtx {
         base_path: "/o/r".into(),
         public_url: "http://x".into(),
+        params: Default::default(),
     }
 }
 
@@ -191,11 +192,11 @@ fn inputs_carry_no_principal_and_no_other_package() {
     );
     assert_eq!(
         refusal(&t, "render_package").message,
-        "base_path,public_url|demo|0"
+        "base_path,params,public_url|demo|0"
     );
     assert_eq!(
         refusal(&t, "render_root").message,
-        "base_path,public_url|demo"
+        "base_path,params,public_url|demo"
     );
 }
 
