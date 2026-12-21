@@ -113,17 +113,114 @@ impl Query {
     }
 }
 
+/// One corpus line, parsed once: the fields a query reads, lowercased,
+/// and the object the answer carries.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    name: String,
+    name_lc: String,
+    description_lc: String,
+    keywords_lc: Vec<String>,
+    object: Value,
+}
+
+/// The entries of a corpus (one JSON object with a string `name` per
+/// line; any other line is skipped).
+pub fn parse_corpus(corpus: &[u8]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for line in corpus.split(|b| *b == b'\n') {
+        let Ok(e) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let Some(name) = e["name"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        out.push(Entry {
+            name_lc: name.to_lowercase(),
+            name,
+            description_lc: e["description"].as_str().unwrap_or("").to_lowercase(),
+            keywords_lc: e["keywords"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| k.as_str().map(str::to_lowercase))
+                .collect(),
+            object: e,
+        });
+    }
+    out
+}
+
+/// Corpora parsed per request at most (code review 8.1 F49): an LRU of
+/// parsed corpora by digest, at most [`CACHE_ENTRIES`] of them and
+/// [`CACHE_BYTES`] of corpus text; one larger than [`CACHE_MAX_ONE`] is
+/// parsed for its request and not kept.
+pub const CACHE_ENTRIES: usize = 16;
+pub const CACHE_BYTES: usize = 256 << 20;
+pub const CACHE_MAX_ONE: usize = 64 << 20;
+
+/// A cached corpus: its digest, its size in bytes, its entries.
+type Cached = (registry_types::Digest, usize, std::sync::Arc<Vec<Entry>>);
+
+/// See [`CACHE_ENTRIES`].
+#[derive(Default)]
+pub struct CorpusCache {
+    /// Most recently used last: (digest, corpus bytes, entries).
+    lru: std::sync::Mutex<Vec<Cached>>,
+    parses: std::sync::atomic::AtomicU64,
+}
+
+impl CorpusCache {
+    /// The parsed corpus of `digest`, reading its bytes with `load` (and
+    /// parsing them) only when it is not cached.
+    pub async fn get<F, Fut, E>(
+        &self,
+        digest: registry_types::Digest,
+        load: F,
+    ) -> Result<std::sync::Arc<Vec<Entry>>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>, E>>,
+    {
+        {
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = lru.iter().position(|(d, _, _)| *d == digest) {
+                let hit = lru.remove(i);
+                let entries = hit.2.clone();
+                lru.push(hit);
+                return Ok(entries);
+            }
+        }
+        let bytes = load().await?;
+        self.parses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entries = std::sync::Arc::new(parse_corpus(&bytes));
+        if bytes.len() <= CACHE_MAX_ONE {
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            if !lru.iter().any(|(d, _, _)| *d == digest) {
+                lru.push((digest, bytes.len(), entries.clone()));
+            }
+            while lru.len() > CACHE_ENTRIES
+                || lru.iter().map(|(_, n, _)| n).sum::<usize>() > CACHE_BYTES
+            {
+                lru.remove(0);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// How many corpora were parsed (cache misses).
+    pub fn parses(&self) -> u64 {
+        self.parses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// How well an entry matches: 3 its name is the text, 2 its name holds
 /// every word, 1 the words are found in its description or keywords too;
 /// `None`: no match.
-fn rank(q: &Query, e: &Value) -> Option<u8> {
-    let name = e["name"].as_str()?.to_lowercase();
-    let keywords: Vec<String> = e["keywords"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|k| k.as_str().map(str::to_lowercase))
-        .collect();
+fn rank(q: &Query, e: &Entry) -> Option<u8> {
+    let name = &e.name_lc;
+    let keywords = &e.keywords_lc;
     if !q.keywords.is_empty() && !q.keywords.iter().any(|k| keywords.contains(k)) {
         return None;
     }
@@ -136,8 +233,8 @@ fn rank(q: &Query, e: &Value) -> Option<u8> {
             return None;
         }
     }
-    let description = e["description"].as_str().unwrap_or("").to_lowercase();
-    if !q.text.is_empty() && name == q.text {
+    let description = &e.description_lc;
+    if !q.text.is_empty() && *name == q.text {
         return Some(3);
     }
     if q.words.iter().all(|w| name.contains(w.as_str())) {
@@ -151,33 +248,23 @@ fn rank(q: &Query, e: &Value) -> Option<u8> {
     q.words.iter().all(found).then_some(1)
 }
 
-/// The answer to `q` over `corpus` (one JSON object per line; a line that
-/// is not one is skipped): matches by rank, then name; the page `from`,
-/// `size` long; `total` counts every match. Scores are 0: the registry
-/// keeps no quality, popularity or maintenance measures.
-pub fn search(corpus: &[u8], q: &Query) -> Value {
-    let mut hits: Vec<(u8, String, Value)> = Vec::new();
-    for line in corpus.split(|b| *b == b'\n') {
-        let Ok(e) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if !e.is_object() {
-            continue;
-        }
-        if let Some(r) = rank(q, &e) {
-            let name = e["name"].as_str().unwrap_or("").to_owned();
-            hits.push((r, name, e));
-        }
-    }
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+/// The answer to `q` over a parsed corpus: matches by rank, then name;
+/// the page `from`, `size` long; `total` counts every match. Scores are
+/// 0: the registry keeps no quality, popularity or maintenance measures.
+pub fn search(entries: &[Entry], q: &Query) -> Value {
+    let mut hits: Vec<(u8, &Entry)> = entries
+        .iter()
+        .filter_map(|e| rank(q, e).map(|r| (r, e)))
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     let total = hits.len();
     let objects: Vec<Value> = hits
         .into_iter()
         .skip(q.from)
         .take(q.size)
-        .map(|(r, _, e)| {
+        .map(|(r, e)| {
             json!({
-                "package": e,
+                "package": e.object,
                 "score": {"final": 0, "detail": {"quality": 0, "popularity": 0, "maintenance": 0}},
                 "searchScore": r,
             })
@@ -215,29 +302,72 @@ mod tests {
 
     #[test]
     fn names_rank_before_descriptions() {
-        let r = search(&corpus(), &Query::parse(Some("text=acme&size=20")));
+        let r = search(
+            &parse_corpus(&corpus()),
+            &Query::parse(Some("text=acme&size=20")),
+        );
         assert_eq!(names(&r), ["acme", "@acme/utils", "left-pad"]);
         assert_eq!(r["total"], 3);
         assert_eq!(r["objects"][0]["score"]["final"], 0);
-        let page = search(&corpus(), &Query::parse(Some("text=acme&from=1&size=1")));
+        let page = search(
+            &parse_corpus(&corpus()),
+            &Query::parse(Some("text=acme&from=1&size=1")),
+        );
         assert_eq!(
             (names(&page), page["total"].as_u64()),
             (vec!["@acme/utils"], Some(3))
         );
-        let r = search(&corpus(), &Query::parse(Some("text=ACME+helpers")));
+        let r = search(
+            &parse_corpus(&corpus()),
+            &Query::parse(Some("text=ACME+helpers")),
+        );
         assert_eq!(names(&r), ["@acme/utils"]);
-        let r = search(&corpus(), &Query::parse(Some("text=keywords%3Astring")));
+        let r = search(
+            &parse_corpus(&corpus()),
+            &Query::parse(Some("text=keywords%3Astring")),
+        );
         assert_eq!(names(&r), ["left-pad"]);
-        let r = search(&corpus(), &Query::parse(Some("text=acme%20scope:acme")));
+        let r = search(
+            &parse_corpus(&corpus()),
+            &Query::parse(Some("text=acme%20scope:acme")),
+        );
         assert_eq!(names(&r), ["@acme/utils"]);
         assert_eq!(
-            search(&corpus(), &Query::parse(Some("text=zzz")))["total"],
+            search(&parse_corpus(&corpus()), &Query::parse(Some("text=zzz")))["total"],
             0
         );
         assert_eq!(Query::parse(Some("size=9999")).size, MAX_SIZE);
         assert_eq!(Query::parse(Some("size=0")).size, 1);
         assert_eq!(Query::parse(None).size, DEFAULT_SIZE);
         assert_eq!(decode("a%2Fb+c%zz%4"), "a/b c%zz%4");
+    }
+
+    #[tokio::test]
+    async fn a_corpus_is_parsed_once_per_digest() {
+        let cache = CorpusCache::default();
+        let one = registry_types::Digest::from_bytes([1; 32]);
+        let two = registry_types::Digest::from_bytes([2; 32]);
+        let load = || async { Ok::<_, ()>(corpus()) };
+        let q = Query::parse(Some("text=acme"));
+        for _ in 0..3 {
+            let e = cache.get(one, load).await.unwrap();
+            assert_eq!(search(&e, &q)["total"], 3);
+        }
+        assert_eq!(cache.parses(), 1, "one digest, one parse");
+        cache.get(two, load).await.unwrap();
+        assert_eq!(cache.parses(), 2, "a new digest is parsed");
+        cache.get(one, load).await.unwrap();
+        assert_eq!(cache.parses(), 2);
+        // Past the entry limit the least recently used goes.
+        for i in 3..(3 + CACHE_ENTRIES as u8) {
+            cache
+                .get(registry_types::Digest::from_bytes([i; 32]), load)
+                .await
+                .unwrap();
+        }
+        let before = cache.parses();
+        cache.get(two, load).await.unwrap();
+        assert_eq!(cache.parses(), before + 1, "evicted, parsed again");
     }
 
     #[test]
@@ -247,7 +377,7 @@ mod tests {
         for q in ["text=acme+scope:", "text=acme+scope:@"] {
             let q = Query::parse(Some(q));
             assert_eq!(q.scope, None);
-            assert_eq!(search(&corpus(), &q)["total"], 3);
+            assert_eq!(search(&parse_corpus(&corpus()), &q)["total"], 3);
         }
     }
 }

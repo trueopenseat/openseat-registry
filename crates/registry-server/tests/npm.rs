@@ -122,6 +122,22 @@ async fn crit1_full_and_abbreviated_packuments_are_both_served() {
             .await;
         npm_error(&r, StatusCode::BAD_REQUEST, "artifact.invalid");
         assert_eq!(r.json()["openseat"]["type_code"], "npm.metadata_mismatch");
+        // F51: build metadata is refused, npm-shaped.
+        let r = npm::upload(
+            &reg,
+            "js",
+            &reg.token,
+            &Pkg::new("left-pad-utils", "1.0.0+a"),
+        )
+        .await;
+        npm_error(&r, StatusCode::BAD_REQUEST, "artifact.invalid");
+        assert_eq!(r.json()["openseat"]["type_code"], "npm.invalid_version");
+        assert!(
+            r.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains("build metadata")
+        );
         // Immutable: other bytes for a published version are refused.
         let r = npm::upload(&reg, "js", &reg.token, &p.clone().payload("other")).await;
         assert_eq!(
@@ -315,6 +331,16 @@ async fn crit3_the_npmjs_proxy_holds_and_serves() {
         assert_eq!(
             d["versions"]["2.0.0"]["dist"]["integrity"],
             integrity(&newest.tarball())
+        );
+        // F45: the registry never invents a publish time. The upstream's
+        // abbreviated packument gives none, so the fetched 2.0.0 has no
+        // `time` entry (not the time this registry fetched it).
+        let full = packument(&reg, "/default/npm-proxy/fast-lib", "application/json").await;
+        let fj = full.json();
+        assert!(
+            fj["time"].get("2.0.0").is_none() && fj["time"].get("created").is_none(),
+            "{}",
+            fj["time"]
         );
         // A proxy's search lists what it holds: the fetched 2.0.0, never
         // the pre-release its upstream also lists.
@@ -529,6 +555,37 @@ async fn crit4_virtuals_and_dated_views_work_for_npm() {
                 "{path}: {got}"
             );
         }
+        // F47: a dated corpus not rendered (here: lost) while the day
+        // lists packages is pending, npm-shaped with Retry-After, and its
+        // render is queued; the next read finds it.
+        {
+            use sqlx::Connection as _;
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("DELETE FROM view_cache WHERE doc_key = $1 AND view_key LIKE 'd:%'")
+                .bind("-/v1/search/corpus".to_owned())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let path = format!("/default/npm@{DAY}/-/v1/search?text=acme");
+        let r = reg.get(&path).await;
+        npm_error(
+            &r,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "snapshot.render_pending",
+        );
+        assert_eq!(r.header("retry-after"), Some("5"));
+        let mut got = Value::Null;
+        for _ in 0..400 {
+            let r = reg.get(&path).await;
+            if r.status == StatusCode::OK {
+                got = r.json();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(got["objects"][0]["package"]["version"], "1.0.0", "{got}");
         // Quarantined later: every path refuses it, npm-shaped; the dated
         // listing stays history.
         let r = reg.transition(&id, "quarantine").await;
@@ -557,6 +614,58 @@ async fn crit4_virtuals_and_dated_views_work_for_npm() {
         npm_error(&r, StatusCode::NOT_FOUND, "request.not_found");
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// F47: a closed day that lists no package stores an empty search corpus
+/// with its root, so its search answers 200 with no match, never pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_closed_day_searches_to_no_match() {
+    use registry_store::{IndexDocRepo, OrgRepo, RepositoryRepo, ViewDoc};
+    for b in backends() {
+        let midnight = parse_utc_date(DAY).unwrap();
+        let clock = Arc::new(OffsetClock::at(midnight + 22 * HOUR));
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), &npm::scanner()).await;
+        let reg = common::start_text_clocked(
+            b,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await;
+        npm::repo(&reg, "empty", "hosted", "public", json!({})).await;
+        clock.set(midnight + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        let state = reg.state();
+        let org = state.store.org_by_name("default").await.unwrap().unwrap();
+        let repo = state
+            .store
+            .repository_by_name(org.id, "empty")
+            .await
+            .unwrap()
+            .unwrap();
+        let docs: Vec<ViewDoc> = state.store.list_view_docs(repo.id).await.unwrap();
+        assert!(
+            docs.iter()
+                .any(|d| d.view_key.starts_with("d:") && d.doc_key == "-/v1/search/corpus"),
+            "the empty day's corpus is stored: {:?}",
+            docs.iter()
+                .map(|d| (&d.view_key, &d.doc_key))
+                .collect::<Vec<_>>()
+        );
+        let r = reg
+            .get(&format!("/default/empty@{DAY}/-/v1/search?text=acme"))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(r.json(), json!({"objects": [], "total": 0}));
+        reg.stop().await;
     }
 }
 
@@ -651,6 +760,12 @@ async fn crit5_search_finds_published_packages() {
             json!({"final": 0, "detail": {"quality": 0, "popularity": 0, "maintenance": 0}})
         );
         assert_eq!(names(&search("keywords:util").await), ["@acme/utils"]);
+        // F49: an unchanged corpus is parsed once, not per request.
+        let parses = reg.state().repos.search_parses();
+        for _ in 0..3 {
+            search("acme").await;
+        }
+        assert_eq!(reg.state().repos.search_parses(), parses);
         assert_eq!(names(&search("held").await), Vec::<String>::new());
         assert_eq!(names(&search("quarantined").await), Vec::<String>::new());
         // A yank shows as npm's `deprecated`, keeps the pin and moves

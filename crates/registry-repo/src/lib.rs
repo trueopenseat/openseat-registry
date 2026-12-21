@@ -210,6 +210,8 @@ pub struct Repos<S> {
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
+    /// Parsed search corpora by digest (code review 8.1 F49).
+    search_cache: Arc<search::CorpusCache>,
     /// When this process last queued each proxy's `proxy.sync`.
     last_sync: Arc<std::sync::Mutex<std::collections::HashMap<RepoId, Instant>>>,
     /// Story 7.2 (preview, owner decision D1): whether stored attestations
@@ -260,6 +262,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            search_cache: Arc::default(),
             last_sync: Arc::default(),
             provenance: true,
         }
@@ -1569,7 +1572,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await?
                     .map(|d| d.created_at),
             };
-            let uploaded_at = up.and_then(|u| u.upload_time).or(decided);
+            // Code review 8.1 F45: the registry never invents a publish
+            // time. A proxied file's is the upstream's, or none (the
+            // decision time says when this registry fetched it); a hosted
+            // file's is its decision's.
+            let uploaded_at = if proxies.contains(&f.membership.repo_id) {
+                up.and_then(|u| u.upload_time)
+            } else {
+                up.and_then(|u| u.upload_time).or(decided)
+            };
             let mut yanked = f.membership.yanked;
             let mut yank_reason = if yanked {
                 self.yank_reason(f.membership.decision_id, upto).await?
@@ -1846,6 +1857,10 @@ pub enum Served {
         digest: Option<Digest>,
     },
 }
+
+/// `Retry-After` of `snapshot.render_pending`: a dated view's search
+/// corpus is queued for its render (code review 8.1 F47).
+pub const RENDER_PENDING_RETRY_AFTER_SECS: u64 = 5;
 
 /// Decisions read per page by [`Repos::package_decisions`].
 const DECISION_PAGE: usize = 1000;

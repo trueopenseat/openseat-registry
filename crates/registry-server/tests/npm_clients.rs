@@ -15,272 +15,16 @@
 
 mod common;
 
+use common::backends;
 use common::npm::{self, FakeNpm, wait_packument};
-use common::{Backend, Reg, backends};
+use common::npm_clients::*;
 use registry_eco_npm::fixture::Pkg;
 use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-const CLIENTS: [&str; 3] = ["npm", "pnpm", "yarn"];
-
-fn pins() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conformance/client/npm/package.json")
-}
-
-/// The directory holding the pinned clients, installed once per pin file
-/// (its text is the stamp).
-fn clients() -> PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let text = std::fs::read_to_string(pins()).unwrap();
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("npm-clients");
-        let stamp = dir.join("osr-pins.json");
-        if std::fs::read_to_string(&stamp).ok().as_deref() == Some(text.as_str()) {
-            return dir;
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("package.json"), &text).unwrap();
-        let npm = std::env::var("NPM").unwrap_or_else(|_| "npm".to_owned());
-        let out = Command::new(&npm)
-            .args([
-                "install",
-                "--no-package-lock",
-                "--ignore-scripts",
-                "--no-audit",
-                "--no-fund",
-                "--registry",
-                "https://registry.npmjs.org/",
-            ])
-            .current_dir(&dir)
-            .output()
-            .unwrap_or_else(|e| panic!("running {npm} (Node and npm are needed): {e}"));
-        assert!(
-            out.status.success(),
-            "installing the pinned clients (needs registry.npmjs.org): {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        std::fs::write(&stamp, text).unwrap();
-        dir
-    })
-    .clone()
-}
-
-/// The pinned version of a client, from its own package.json.
-fn version_of(client: &str) -> String {
-    let pkg = match client {
-        "yarn" => "@yarnpkg/cli-dist",
-        c => c,
-    };
-    let p: Value = serde_json::from_slice(
-        &std::fs::read(
-            clients()
-                .join("node_modules")
-                .join(pkg)
-                .join("package.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    p["version"].as_str().unwrap().to_owned()
-}
-
-/// What one client run did.
-struct Run {
-    ok: bool,
-    stdout: String,
-    stderr: String,
-    ms: u128,
-}
-
-/// Runs a pinned client in `project` with an environment of its own: no
-/// proxies, no user config but `home`'s, no CI immutability.
-async fn client(home: &Path, project: &Path, program: &str, args: Vec<String>) -> Run {
-    // Each through its entry point: npm and yarn are Node scripts; pnpm 12
-    // is a native binary behind a shebang-less `sh` placeholder (installs
-    // without lifecycle scripts keep it).
-    let modules = clients().join("node_modules");
-    let (runner, entry) = match program {
-        "npm" => ("node", modules.join("npm/bin/npm-cli.js")),
-        "pnpm" => ("sh", modules.join("pnpm/pnpm")),
-        "yarn" => ("node", modules.join("@yarnpkg/cli-dist/bin/yarn.js")),
-        other => panic!("no client {other}"),
-    };
-    let (home, project) = (home.to_path_buf(), project.to_path_buf());
-    tokio::task::spawn_blocking(move || {
-        let started = Instant::now();
-        let mut cmd = Command::new(runner);
-        cmd.arg(&entry).args(&args).current_dir(&project);
-        for (k, _) in std::env::vars() {
-            let upper = k.to_ascii_uppercase();
-            if upper.ends_with("_PROXY")
-                || upper.starts_with("NPM_CONFIG_")
-                || upper.starts_with("PNPM_")
-                || upper.starts_with("YARN_")
-                || upper == "CI"
-                || upper == "COREPACK_ENABLE_STRICT"
-            {
-                cmd.env_remove(&k);
-            }
-        }
-        cmd.env("HOME", &home)
-            .env("NO_PROXY", "*")
-            .env("npm_config_userconfig", home.join(".npmrc"))
-            .env("npm_config_cache", home.join("npm-cache"))
-            .env("npm_config_update_notifier", "false")
-            .env("npm_config_audit", "false")
-            .env("npm_config_fund", "false")
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("YARN_GLOBAL_FOLDER", home.join("yarn-global"))
-            .env("YARN_ENABLE_TELEMETRY", "0")
-            .env("COREPACK_ENABLE_STRICT", "0");
-        let out: Output = cmd.output().unwrap();
-        Run {
-            ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            ms: started.elapsed().as_millis(),
-        }
-    })
-    .await
-    .unwrap()
-}
-
-/// The scenario results, written once all tests of this binary are done.
-fn report() -> &'static Mutex<Vec<Value>> {
-    static R: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
-    R.get_or_init(Mutex::default)
-}
-
-fn record(b: Backend, client: &str, scenario: &str, run: &Run, ok: bool) {
-    let mut r = report().lock().unwrap();
-    r.push(json!({
-        "backend": format!("{b:?}"), "client": client, "version": version_of(client),
-        "scenario": scenario, "passed": ok, "ms": run.ms,
-    }));
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
-    std::fs::create_dir_all(&out).unwrap();
-    std::fs::write(
-        out.join("npm-clients-report.json"),
-        serde_json::to_vec_pretty(&json!({ "results": *r })).unwrap(),
-    )
-    .unwrap();
-}
-
-/// Asserts a run went as `expect` and records it.
-fn check(b: Backend, client: &str, scenario: &str, run: &Run, expect: bool) {
-    record(b, client, scenario, run, run.ok == expect);
-    assert_eq!(
-        run.ok, expect,
-        "{client} {scenario}\nstdout:\n{}\nstderr:\n{}",
-        run.stdout, run.stderr
-    );
-}
-
-/// The registry URL of `repo` (`…/default/npm@2030-03-10/` for a view).
-fn registry_url(reg: &Reg, repo: &str) -> String {
-    format!("{}/default/{repo}/", reg.base)
-}
-
-/// A new project for `client` installing from `url`, with `token` as its
-/// `_authToken` when given; its directory.
-fn project(home: &Path, client: &str, url: &str, token: Option<&str>) -> PathBuf {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = home.join(format!("{client}-{n}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("package.json"),
-        r#"{"name": "app", "version": "1.0.0", "private": true}"#,
-    )
-    .unwrap();
-    // `//host/path/:_authToken`: the token npm and pnpm send as Bearer to
-    // that registry, tarballs included.
-    let nerf = url.trim_start_matches("http:");
-    let mut npmrc = format!(
-        "registry={url}\nstore-dir={}\nfetch-retry-mintimeout=2000\n",
-        home.join("pnpm-store").display()
-    );
-    if let Some(t) = token {
-        npmrc.push_str(&format!("{nerf}:_authToken={t}\n"));
-    }
-    std::fs::write(dir.join(".npmrc"), npmrc).unwrap();
-    if client == "yarn" {
-        let mut yml = format!(
-            "npmRegistryServer: \"{url}\"\nunsafeHttpWhitelist:\n  - \"127.0.0.1\"\nnodeLinker: node-modules\nenableGlobalCache: false\nenableTelemetry: false\nenableImmutableInstalls: false\nenableScripts: false\nhttpRetry: 3\nnpmMinimalAgeGate: 0\n"
-        );
-        if let Some(t) = token {
-            yml.push_str(&format!("npmAuthToken: \"{t}\"\nnpmAlwaysAuth: true\n"));
-        }
-        std::fs::write(dir.join(".yarnrc.yml"), yml).unwrap();
-        std::fs::write(dir.join("yarn.lock"), "").unwrap();
-    }
-    dir
-}
-
-/// Takes the test tuning of retries out of `project`: each client then
-/// retries a 503 as it does out of the box.
-fn default_retries(project: &Path) {
-    for (file, line) in [
-        (".npmrc", "fetch-retry-mintimeout=2000\n"),
-        (".yarnrc.yml", "httpRetry: 3\n"),
-    ] {
-        let path = project.join(file);
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            std::fs::write(&path, text.replace(line, "")).unwrap();
-        }
-    }
-}
-
-/// `npm install <spec>`, `pnpm add <spec>` or `yarn add <spec>`.
-async fn install(home: &Path, project: &Path, client: &str, spec: &str) -> Run {
-    let args: Vec<String> = match client {
-        "npm" => vec![
-            "install".into(),
-            "--no-audit".into(),
-            "--no-fund".into(),
-            spec.into(),
-        ],
-        _ => vec!["add".into(), spec.into()],
-    };
-    client_run(home, project, client, args).await
-}
-
-async fn client_run(home: &Path, project: &Path, program: &str, args: Vec<String>) -> Run {
-    client(home, project, program, args).await
-}
-
-/// The version of `package` the project installed (`node_modules`).
-fn installed(project: &Path, package: &str) -> Option<String> {
-    let p: Value = serde_json::from_slice(
-        &std::fs::read(
-            project
-                .join("node_modules")
-                .join(package)
-                .join("package.json"),
-        )
-        .ok()?,
-    )
-    .ok()?;
-    p["version"].as_str().map(str::to_owned)
-}
-
-/// The client's lockfile text.
-fn lockfile(project: &Path, client: &str) -> String {
-    let name = match client {
-        "npm" => "package-lock.json",
-        "pnpm" => "pnpm-lock.yaml",
-        _ => "yarn.lock",
-    };
-    std::fs::read_to_string(project.join(name)).unwrap_or_default()
-}
 
 /// Packages for the install scenarios: `@acme/utils` 1.0.0 depending on
 /// `left-pad-x` `^1.0.0`, which has 1.0.0 and a later pre-release.
@@ -488,17 +232,6 @@ async fn virtual_and_snapshot_with_real_clients() {
     }
 }
 
-/// Waits until `n` requests are held for a first fetch on `reg`.
-async fn wait_held(reg: &Reg, n: usize) {
-    for _ in 0..4800 {
-        if reg.state().repos.held_now() == n {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("never {n} held requests: {}", reg.state().repos.held_now());
-}
-
 /// A never-seen package through the npm proxy at the 30 s default hold:
 /// with an upstream slower than the hold each client's tarball request is
 /// held for the hold and answered 503 (inside its own timeout), and the
@@ -558,6 +291,104 @@ async fn proxy_hold_versus_timeout_with_real_clients() {
             check(b, c, "served-within-hold", &r, true);
             assert!(r.ms < 30_000, "{c}: {} ms", r.ms);
             assert_eq!(installed(&dir, &name).as_deref(), Some("1.0.0"), "{c}");
+        }
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Code review 8.1 F45: a proxied version whose upstream gave no publish
+/// time has no `time` entry. Each client at its own age-gate default
+/// (yarn's `npmMinimalAgeGate`, npm's none), and pnpm with
+/// `minimum-release-age` set, against such a fetched version.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeless_proxied_versions_with_real_clients() {
+    clients();
+    for b in backends() {
+        let up = FakeNpm::start().await;
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::proxy(&reg, "npm-proxy", &up, json!({})).await;
+        let url = registry_url(&reg, "npm-proxy");
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        for c in CLIENTS {
+            let name = format!("timeless-{c}");
+            up.add(&Pkg::new(&name, "1.0.0"));
+            // Fetched (pre-scan of the packument read), then read again.
+            wait_packument(&reg, &format!("/default/npm-proxy/{name}"), |d| {
+                npm::versions(d) == ["1.0.0"]
+            })
+            .await;
+            reg.wait_file_state("npm-proxy", &name, "1.0.0", "published")
+                .await;
+            let full: Value = reg
+                .get_with(
+                    &format!("/default/npm-proxy/{name}"),
+                    &[("accept", "application/json")],
+                )
+                .await
+                .json();
+            assert!(full["time"].get("1.0.0").is_none(), "{}", full["time"]);
+            let dir = project(home, c, &url, None);
+            match c {
+                "yarn" => {
+                    let y = dir.join(".yarnrc.yml");
+                    let t = std::fs::read_to_string(&y).unwrap();
+                    std::fs::write(&y, t.replace("npmMinimalAgeGate: 0\n", "")).unwrap();
+                }
+                "pnpm" => {
+                    let n = dir.join(".npmrc");
+                    let t = std::fs::read_to_string(&n).unwrap();
+                    std::fs::write(&n, format!("{t}minimum-release-age=1440\n")).unwrap();
+                }
+                _ => {}
+            }
+            let r = install(home, &dir, c, &name).await;
+            // Observed (npm 12.2.3, pnpm 12.25.1, yarn 4.19.0): npm has no
+            // age gate; pnpm gates only versions with a known time, so it
+            // installs this one with no `minimumReleaseAgeExclude` entry;
+            // yarn's default `npmMinimalAgeGate` refuses a version with no
+            // time for good (YN0016 "quarantined"). That makes reading the
+            // upstream's publish times (F45 a) release-blocking.
+            let refused = c == "yarn";
+            check(b, c, "timeless-proxied-default-age-gate", &r, !refused);
+            let out = format!("{}{}", r.stdout, r.stderr);
+            if refused {
+                assert!(out.contains("YN0016"), "{c}: {out}");
+            } else {
+                assert_eq!(installed(&dir, &name).as_deref(), Some("1.0.0"), "{c}");
+                assert!(!out.contains("minimumReleaseAgeExclude"), "{c}: {out}");
+            }
+        }
+        // Control: a hosted version published moments ago (its `time` is
+        // now), under the same gates.
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        for c in CLIENTS {
+            let name = format!("fresh-{c}");
+            npm::publish(&reg, "js", &Pkg::new(&name, "1.0.0")).await;
+            let dir = project(home, c, &registry_url(&reg, "js"), None);
+            match c {
+                "yarn" => {
+                    let y = dir.join(".yarnrc.yml");
+                    let t = std::fs::read_to_string(&y).unwrap();
+                    std::fs::write(&y, t.replace("npmMinimalAgeGate: 0\n", "")).unwrap();
+                }
+                "pnpm" => {
+                    let n = dir.join(".npmrc");
+                    let t = std::fs::read_to_string(&n).unwrap();
+                    std::fs::write(&n, format!("{t}minimum-release-age=1440\n")).unwrap();
+                }
+                _ => {}
+            }
+            let r = install(home, &dir, c, &name).await;
+            // yarn refuses a version younger than its default gate too;
+            // pnpm, not strict, installs it and records an exclusion.
+            let refused = c == "yarn";
+            check(b, c, "fresh-hosted-default-age-gate", &r, !refused);
+            let out = format!("{}{}", r.stdout, r.stderr);
+            if c == "pnpm" {
+                assert!(out.contains("minimumReleaseAgeExclude"), "{out}");
+            }
         }
         reg.stop().await;
         up.stop();

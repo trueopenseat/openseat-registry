@@ -295,6 +295,8 @@ jobs:
           node-version: "22.23.5"
       - name: npm, pnpm and yarn (story 8.1) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
+      - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
       - name: Auth reports
         if: always()
         uses: actions/upload-artifact@v4

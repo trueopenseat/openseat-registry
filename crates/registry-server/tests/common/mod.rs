@@ -9,6 +9,7 @@ pub mod ci_issuer;
 pub mod cran_upstream;
 pub mod idp;
 pub mod npm;
+pub mod npm_clients;
 pub mod pypi;
 pub mod replica;
 pub mod upstream;

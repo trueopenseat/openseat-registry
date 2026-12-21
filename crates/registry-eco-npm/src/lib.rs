@@ -227,6 +227,14 @@ impl RepoType for NpmType {
                 format!("`{}` is not a SemVer 2.0 version", up.version),
             ));
         }
+        // npm treats `1.0.0+a` and `1.0.0+b` as one version (npm publish
+        // strips build metadata): refused, never stripped (F51).
+        if up.version.contains('+') {
+            return Err(TypeError::new(
+                "npm.invalid_version",
+                format!("`{}`: the version may not carry build metadata", up.version),
+            ));
+        }
         let want = name::tarball_name(&package, &up.version);
         if up.filename != want {
             return Err(TypeError::new(
@@ -502,6 +510,12 @@ mod tests {
         assert_eq!(
             refuse("@acme/utils", "1.0.1", "utils-1.0.1.tgz", tb.clone()),
             "npm.metadata_mismatch"
+        );
+        let plus = Pkg::new("@acme/utils", "1.0.0+a");
+        assert_eq!(
+            refuse("@acme/utils", "1.0.0+a", &plus.filename(), plus.tarball()),
+            "npm.invalid_version",
+            "build metadata is refused, not stripped"
         );
         assert_eq!(
             refuse("@acme/other", "1.0.0", "other-1.0.0.tgz", tb.clone()),

@@ -81,6 +81,10 @@ impl NpmCodec {
         time: Option<registry_types::Millis>,
     ) -> Option<UpstreamEntry> {
         version::parse(v)?;
+        // Build metadata: one npm version under two keys (F51).
+        if v.contains('+') {
+            return None;
+        }
         // A manifest names its package and version: one that names
         // neither is no evidence of what it is.
         if m.get("name").and_then(Value::as_str) != Some(package) {
@@ -429,6 +433,17 @@ mod tests {
         let versions: Vec<&str> = e.iter().map(|e| e.version.as_str()).collect();
         assert_eq!(versions, ["1.0.4"], "only a version some digest checks");
         assert!(Integrity::parse("").is_err() && Integrity::parse(" \t").is_err());
+    }
+
+    #[test]
+    fn versions_with_build_metadata_are_not_listed() {
+        let sha = "a".repeat(40);
+        let e = listed(json!({
+            "1.0.0+a": {"name": "lodash", "version": "1.0.0+a", "dist": {"shasum": sha}},
+            "1.0.0": {"name": "lodash", "version": "1.0.0", "dist": {"shasum": sha}},
+        }));
+        let versions: Vec<&str> = e.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["1.0.0"]);
     }
 
     #[test]

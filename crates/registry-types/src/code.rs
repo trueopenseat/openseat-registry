@@ -66,6 +66,7 @@ openseat_error::codes! {
         SnapshotBeforeObservation => "snapshot.before_observation", Some(404), Caller;
         SnapshotNotClosed => "snapshot.not_closed", Some(404), Caller;
         SnapshotInvalidDate => "snapshot.invalid_date", Some(400), Caller;
+        SnapshotRenderPending => "snapshot.render_pending", Some(503), Registry;
         AuthUnauthorized => "auth.unauthorized", Some(401), Caller;
         AuthForbidden => "auth.forbidden", Some(403), Caller;
         AuthInvalidGrant => "auth.invalid_grant", Some(400), Caller;
