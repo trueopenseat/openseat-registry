@@ -303,6 +303,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 View::Dated(d) => format!("/{}/{}@{}", org.name, repo.name, d.date),
             },
             public_url: self.public_url.clone(),
+            params: crate::repo_params(repo),
         })
     }
 

@@ -55,6 +55,7 @@ impl StubType {
                 redirect_unnormalised: false,
                 sidecars: Vec::new(),
                 aggregates: Vec::new(),
+                params: Vec::new(),
             },
             routes: vec![
                 route(
@@ -550,6 +551,7 @@ mod tests {
         let ctx = RenderCtx {
             base_path: "/default/stubs".into(),
             public_url: "http://a".into(),
+            params: Default::default(),
         };
         let f = MemberFileView {
             version: "1.0".into(),

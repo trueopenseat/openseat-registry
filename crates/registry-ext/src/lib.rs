@@ -634,7 +634,7 @@ impl StarlarkType {
     }
 
     fn render_ctx(ctx: &RenderCtx) -> Json {
-        json!({ "base_path": ctx.base_path, "public_url": ctx.public_url })
+        json!({ "base_path": ctx.base_path, "public_url": ctx.public_url, "params": ctx.params })
     }
 
     /// The doc keys a render may write: the package's own, or the root's

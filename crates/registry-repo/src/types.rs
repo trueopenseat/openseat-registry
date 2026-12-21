@@ -131,6 +131,24 @@ pub trait UpstreamCodec: Send + Sync {
     fn parse_index(&self, _body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         Ok(UpstreamIndex::new())
     }
+    /// Every whole index of the upstream, read in order and merged (story
+    /// 5.2: a Bioconductor release has one `PACKAGES` per tree). The
+    /// default is [`Self::index_url`] alone.
+    fn index_urls(&self, base: &str) -> Vec<String> {
+        self.index_url(base).into_iter().collect()
+    }
+    /// Parses one of [`Self::index_urls`]' documents, read from `url`
+    /// (the type may name its files after the index that lists them).
+    fn parse_index_at(&self, _url: &str, body: &[u8]) -> Result<UpstreamIndex, TypeError> {
+        self.parse_index(body)
+    }
+    /// Whether `base` (the proxy's upstream URL, without a trailing `/`)
+    /// suits a repository with parameters `params`, checked when the
+    /// repository is saved (story 5.2 review F1: a release repository's
+    /// upstream is that release's). `Err` names the problem.
+    fn check_base(&self, _base: &str, _params: &BTreeMap<String, String>) -> Result<(), String> {
+        Ok(())
+    }
     /// The check a fetch of a file observed with `meta` runs over its
     /// bytes before they are kept; `None`: none.
     fn fetch_check(&self, _meta: &Value) -> Option<Box<dyn FetchCheck>> {
@@ -179,6 +197,72 @@ pub struct Manifest {
     /// 5.1): an index that lists every package with its fields in one
     /// file, which `render_root` (names only) cannot write.
     pub aggregates: Vec<Aggregate>,
+    /// The repository parameters of the type (story 5.2; host-api-v1
+    /// `params`): values every repository of the type sets in
+    /// `config.params`, fixed at creation, handed to renders in
+    /// [`RenderCtx::params`], equal across a virtual and its members. A
+    /// route placeholder with a parameter's name matches only the
+    /// repository's own value.
+    pub params: Vec<ParamDecl>,
+}
+
+/// A repository parameter a type declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamDecl {
+    pub name: String,
+    pub form: ParamForm,
+}
+
+/// The values a repository parameter takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamForm {
+    /// Two non-negative integers joined by `.` (`3.22`, `4.5`), each at
+    /// most four digits, written without leading zeros (review F6: the
+    /// value is matched against paths as text).
+    MinorVersion,
+}
+
+impl ParamForm {
+    /// The form's name in a Starlark manifest and in refusals.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParamForm::MinorVersion => "minor_version",
+        }
+    }
+
+    /// The form named `name`.
+    pub fn parse(name: &str) -> Option<Self> {
+        (name == "minor_version").then_some(ParamForm::MinorVersion)
+    }
+
+    /// Whether `value` has this form.
+    pub fn accepts(self, value: &str) -> bool {
+        match self {
+            ParamForm::MinorVersion => value.split_once('.').is_some_and(|(a, b)| {
+                [a, b].iter().all(|p| {
+                    !p.is_empty()
+                        && p.len() <= 4
+                        && p.bytes().all(|c| c.is_ascii_digit())
+                        && (p.len() == 1 || !p.starts_with('0'))
+                })
+            }),
+        }
+    }
+}
+
+/// Whether every route placeholder `matched` holds that names one of
+/// `decls` equals the repository's value in `values` (story 5.2): a path
+/// naming another release is no route of this repository.
+pub fn params_bound(
+    decls: &[ParamDecl],
+    values: &BTreeMap<String, String>,
+    matched: &BTreeMap<String, String>,
+) -> bool {
+    decls.iter().all(|d| {
+        matched
+            .get(&d.name)
+            .is_none_or(|v| values.get(&d.name) == Some(v))
+    })
 }
 
 /// A variant of every index document of a type.
@@ -929,6 +1013,9 @@ pub struct RenderCtx {
     /// `/{org}/{repo}` (or `…@date` in story 1.3).
     pub base_path: String,
     pub public_url: String,
+    /// The repository's parameters (story 5.2; [`Manifest::params`]);
+    /// empty for a type that declares none.
+    pub params: BTreeMap<String, String>,
 }
 
 /// A file as a render sees it.
@@ -1013,6 +1100,18 @@ pub trait RepoType: Send + Sync + 'static {
     /// package's ignoring ASCII case (story 5.1 review F24: CRAN refuses
     /// such names); `None`: names that differ by case are distinct.
     fn case_twin_code(&self) -> Option<&str> {
+        None
+    }
+    /// Why a hosted upload of `package` named `filename` may not join the
+    /// files of the package the repository claims (`claimed`), if it may
+    /// not (story 5.2 review F25: a Bioconductor package lives in one
+    /// tree of a release). `None`: it may.
+    fn placement_conflict(
+        &self,
+        _package: &str,
+        _filename: &str,
+        _claimed: &[String],
+    ) -> Option<TypeError> {
         None
     }
     /// `sha256:<hex>` of the script behind a scripted type; `None` for a
