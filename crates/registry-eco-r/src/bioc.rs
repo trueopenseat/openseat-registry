@@ -73,6 +73,7 @@ impl BioconductorType {
             method,
             pattern,
             kind,
+            package: None,
         };
         let doc = |key: String| RouteKind::IndexDoc { key };
         let src = "{package}_{version}.tar.gz";

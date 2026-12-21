@@ -209,7 +209,13 @@ async fn crit2_project_pages_carry_what_installers_read() {
                 .iter()
                 .any(|f| f["yanked"] == false)
         );
-        let html = String::from_utf8(reg.get("/default/py/simple/acme-utils/").await.body).unwrap();
+        // The HTML variant is its own document, stored after the JSON one
+        // by the same render: wait for it too.
+        let html = reg
+            .wait_text("/default/py/simple/acme-utils/", |t| {
+                t.contains("data-yanked=\"broken build\"")
+            })
+            .await;
         assert!(html.contains("data-yanked=\"broken build\""), "{html}");
         let wheel = file_url("py", "acme-utils", "1.0", &d.wheel_name());
         assert_eq!(

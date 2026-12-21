@@ -1,0 +1,467 @@
+//! Packuments (the npm registry's package documents), pre-rendered in two
+//! variants (AD-13): the full document `npm view` reads, and the
+//! abbreviated one installers ask for with
+//! `Accept: application/vnd.npm.install-v1+json`. Each version renders
+//! from its own tarball's `package.json` once the registry holds the
+//! file, so what installers read is what the bytes say; a proxy's file not
+//! fetched yet renders from what its upstream said of it.
+
+use crate::{name, version};
+use registry_repo::types::{Doc, MemberFileView, PART_VARIANT, RenderCtx};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+pub const VARIANT_FULL: &str = "full";
+pub const VARIANT_ABBREVIATED: &str = "abbreviated";
+pub const FULL_TYPE: &str = "application/json";
+pub const ABBREVIATED_TYPE: &str = "application/vnd.npm.install-v1+json";
+/// The root document (`npm ping` reads `/-/ping`).
+pub const PING_KEY: &str = "-/ping";
+/// The search corpus: one JSON line per package (story 8.1 R3).
+pub const SEARCH_CORPUS_KEY: &str = registry_repo::search::CORPUS_KEY;
+pub const SEARCH_CORPUS_TYPE: &str = "application/x-ndjson";
+/// What `meta` carries of the upstream's dist-tags: the tags naming the
+/// version (the codec writes it; renders read it and never list it).
+pub const UPSTREAM_TAGS: &str = "osr_dist_tags";
+
+/// The fields of a version an installer reads (npm's abbreviated
+/// metadata, registry/docs/responses/package-metadata.md).
+const ABBREVIATED_FIELDS: &[&str] = &[
+    "name",
+    "version",
+    "deprecated",
+    "dependencies",
+    "optionalDependencies",
+    "devDependencies",
+    "bundleDependencies",
+    "bundledDependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "acceptDependencies",
+    "bin",
+    "directories",
+    "dist",
+    "engines",
+    "cpu",
+    "os",
+    "libc",
+    "funding",
+    "license",
+    "_hasShrinkwrap",
+    "hasInstallScript",
+];
+
+/// The doc key of a package's packument: its name.
+pub fn package_key(package: &str) -> String {
+    package.to_owned()
+}
+
+/// A tarball's URL: the registry's own, conventional path
+/// (`/{org}/{repo}/@scope/name/-/name-1.0.0.tgz`), so a lockfile written
+/// against npmjs resolves here with `replace-registry-host`.
+pub fn tarball_url(ctx: &RenderCtx, package: &str, filename: &str) -> String {
+    format!(
+        "{}{}/{package}/-/{filename}",
+        ctx.public_url.trim_end_matches('/'),
+        ctx.base_path
+    )
+}
+
+/// `YYYY-MM-DDThh:mm:ss.sssZ` of ms since the epoch (the packument's
+/// `time` values, as npmjs writes them).
+pub fn iso(ms: i64) -> String {
+    registry_types::time::rfc3339(ms)
+}
+
+/// One version as the packument lists it.
+struct Row<'a> {
+    f: &'a MemberFileView,
+    /// Its manifest, `dist` included.
+    manifest: Map<String, Value>,
+    /// Dist-tags the upstream points at this version.
+    upstream_tags: Vec<String>,
+}
+
+/// The version's manifest: its tarball's `package.json` when the registry
+/// holds the file (facts), else the upstream's (`facts.upstream`); with
+/// `dist` pointing at this registry. `None` when neither is known.
+fn row<'a>(ctx: &RenderCtx, package: &str, f: &'a MemberFileView) -> Option<Row<'a>> {
+    let extra = &f.facts["extra"];
+    let upstream = &f.facts["upstream"];
+    let upstream_tags: Vec<String> = upstream[UPSTREAM_TAGS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_owned))
+        .collect();
+    let (mut manifest, mut dist) = if let Some(m) = extra["manifest"].as_object() {
+        let mut dist = Map::new();
+        for (k, from) in [
+            ("shasum", "shasum"),
+            ("integrity", "integrity"),
+            ("fileCount", "file_count"),
+            ("unpackedSize", "unpacked_size"),
+        ] {
+            if !extra[from].is_null() {
+                dist.insert(k.to_owned(), extra[from].clone());
+            }
+        }
+        let mut m = m.clone();
+        if extra["has_install_script"] == true {
+            m.insert("hasInstallScript".to_owned(), json!(true));
+        }
+        (m, dist)
+    } else {
+        let mut m = upstream.as_object()?.clone();
+        m.remove(UPSTREAM_TAGS);
+        let dist = match m.remove("dist") {
+            Some(Value::Object(d)) => d
+                .into_iter()
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "shasum" | "integrity" | "fileCount" | "unpackedSize"
+                    )
+                })
+                .collect(),
+            _ => Map::new(),
+        };
+        (m, dist)
+    };
+    dist.insert(
+        "tarball".to_owned(),
+        json!(tarball_url(ctx, package, &f.filename)),
+    );
+    manifest.insert("name".to_owned(), json!(package));
+    manifest.insert("version".to_owned(), json!(f.version));
+    manifest.insert("_id".to_owned(), json!(format!("{package}@{}", f.version)));
+    manifest.insert("dist".to_owned(), Value::Object(dist));
+    // A yank keeps exact pins installable and steers ranges away, as an
+    // npm deprecation does.
+    if f.yanked {
+        let why = f
+            .yank_reason
+            .clone()
+            .unwrap_or_else(|| "this version was yanked".to_owned());
+        manifest.insert("deprecated".to_owned(), json!(why));
+    }
+    Some(Row {
+        f,
+        manifest,
+        upstream_tags,
+    })
+}
+
+/// The rows of a package, oldest first, one per version (the stored
+/// tarball of a version, when a proxy also lists it otherwise).
+fn rows<'a>(ctx: &RenderCtx, package: &str, files: &'a [MemberFileView]) -> Vec<Row<'a>> {
+    let mut by_version: BTreeMap<&str, &MemberFileView> = BTreeMap::new();
+    let want = |f: &MemberFileView| name::tarball_name(package, &f.version) == f.filename;
+    for f in files {
+        if version::parse(&f.version).is_none() {
+            continue;
+        }
+        match by_version.get(f.version.as_str()) {
+            Some(prev) if want(prev) && !want(f) => {}
+            _ => {
+                by_version.insert(&f.version, f);
+            }
+        }
+    }
+    let mut out: Vec<Row<'a>> = by_version
+        .into_values()
+        .filter_map(|f| row(ctx, package, f))
+        .collect();
+    out.sort_by(|a, b| version::compare(&a.f.version, &b.f.version));
+    out
+}
+
+/// `dist-tags`: the upstream's tags whose version is listed, and
+/// `latest` otherwise the newest listed version that is neither a
+/// pre-release nor yanked (else the newest listed).
+fn dist_tags(rows: &[Row<'_>]) -> Map<String, Value> {
+    let mut tags: BTreeMap<String, &str> = BTreeMap::new();
+    for r in rows {
+        for t in &r.upstream_tags {
+            // Rows are oldest first: a tag two versions claim (an
+            // observation from before the upstream moved it) names the
+            // newer.
+            tags.insert(t.clone(), &r.f.version);
+        }
+    }
+    if !tags.contains_key("latest") {
+        let pick = rows
+            .iter()
+            .rev()
+            .find(|r| !r.f.yanked && !version::is_prerelease(&r.f.version))
+            .or_else(|| rows.last());
+        if let Some(r) = pick {
+            tags.insert("latest".to_owned(), &r.f.version);
+        }
+    }
+    tags.into_iter().map(|(k, v)| (k, json!(v))).collect()
+}
+
+fn abbreviated(m: &Map<String, Value>) -> Value {
+    Value::Object(
+        ABBREVIATED_FIELDS
+            .iter()
+            .filter_map(|k| m.get(*k).map(|v| ((*k).to_owned(), v.clone())))
+            .collect(),
+    )
+}
+
+/// A package's docs: its packument in both variants, and its line of the
+/// search corpus when it has a version installers would pick.
+pub fn package(ctx: &RenderCtx, package: &str, files: &[MemberFileView]) -> Vec<Doc> {
+    let rows = rows(ctx, package, files);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let tags = dist_tags(&rows);
+    let latest = tags
+        .get("latest")
+        .and_then(Value::as_str)
+        .and_then(|v| rows.iter().find(|r| r.f.version == v))
+        .unwrap_or_else(|| &rows[rows.len() - 1]);
+    let times: Vec<i64> = rows.iter().filter_map(|r| r.f.uploaded_at).collect();
+    let modified = times.iter().max().map(|t| iso(*t));
+    let mut abbreviated_doc = json!({
+        "name": package,
+        "dist-tags": tags,
+        "versions": rows
+            .iter()
+            .map(|r| (r.f.version.clone(), abbreviated(&r.manifest)))
+            .collect::<Map<String, Value>>(),
+    });
+    let mut time = Map::new();
+    if let (Some(c), Some(m)) = (times.iter().min(), &modified) {
+        time.insert("created".to_owned(), json!(iso(*c)));
+        time.insert("modified".to_owned(), json!(m));
+    }
+    for r in &rows {
+        if let Some(t) = r.f.uploaded_at {
+            time.insert(r.f.version.clone(), json!(iso(t)));
+        }
+    }
+    let mut full = json!({
+        "_id": package,
+        "name": package,
+        "dist-tags": abbreviated_doc["dist-tags"].clone(),
+        "versions": rows
+            .iter()
+            .map(|r| (r.f.version.clone(), Value::Object(r.manifest.clone())))
+            .collect::<Map<String, Value>>(),
+        "time": time,
+    });
+    if let Some(m) = &modified {
+        abbreviated_doc["modified"] = json!(m);
+    }
+    for k in [
+        "description",
+        "keywords",
+        "license",
+        "homepage",
+        "repository",
+        "bugs",
+        "author",
+    ] {
+        if let Some(v) = latest.manifest.get(k) {
+            full[k] = v.clone();
+        }
+    }
+    let key = package_key(package);
+    let mut docs = vec![
+        Doc {
+            key: key.clone(),
+            variant: VARIANT_FULL.to_owned(),
+            media_type: FULL_TYPE.to_owned(),
+            bytes: serde_json::to_vec(&full).unwrap_or_default(),
+        },
+        Doc {
+            key,
+            variant: VARIANT_ABBREVIATED.to_owned(),
+            media_type: ABBREVIATED_TYPE.to_owned(),
+            bytes: serde_json::to_vec(&abbreviated_doc).unwrap_or_default(),
+        },
+    ];
+    if let Some(line) = search_line(&rows, package, latest) {
+        docs.push(Doc {
+            key: SEARCH_CORPUS_KEY.to_owned(),
+            variant: PART_VARIANT.to_owned(),
+            media_type: SEARCH_CORPUS_TYPE.to_owned(),
+            bytes: line,
+        });
+    }
+    docs
+}
+
+/// The package's search line (npm's `/-/v1/search` `package` object):
+/// the latest version when the registry holds its file, else the newest
+/// held version that is not yanked. A package with no such file (a proxy
+/// listing upstream versions only) is not searchable.
+fn search_line(rows: &[Row<'_>], package: &str, latest: &Row<'_>) -> Option<Vec<u8>> {
+    let held = |r: &Row<'_>| r.f.digest.is_some() && !r.f.yanked;
+    let r = if held(latest) {
+        latest
+    } else {
+        rows.iter().rev().find(|r| held(r))?
+    };
+    let m = &r.manifest;
+    let mut line = json!({
+        "name": package,
+        "version": r.f.version,
+        "description": m.get("description").filter(|v| v.is_string()).cloned().unwrap_or(json!("")),
+        "keywords": m.get("keywords").filter(|v| v.is_array()).cloned().unwrap_or(json!([])),
+        "links": {},
+        "maintainers": [],
+    });
+    if let Some(t) = r.f.uploaded_at {
+        line["date"] = json!(iso(t));
+    }
+    if let Some(s) = name::split(package).0 {
+        line["scope"] = json!(s);
+    } else {
+        line["scope"] = json!("unscoped");
+    }
+    serde_json::to_vec(&line).ok()
+}
+
+/// The root document: `/-/ping`'s `{}`. npm has no package list.
+pub fn root() -> Vec<Doc> {
+    vec![Doc {
+        key: PING_KEY.to_owned(),
+        variant: VARIANT_FULL.to_owned(),
+        media_type: FULL_TYPE.to_owned(),
+        bytes: b"{}".to_vec(),
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn ctx() -> RenderCtx {
+        RenderCtx {
+            base_path: "/default/npm".into(),
+            public_url: "http://reg.test".into(),
+            params: Default::default(),
+        }
+    }
+
+    fn file(version: &str, manifest: Value) -> MemberFileView {
+        MemberFileView {
+            version: version.into(),
+            filename: format!("utils-{version}.tgz"),
+            digest: Some(registry_types::Digest::from_bytes([7; 32])),
+            size: 10,
+            yanked: false,
+            facts: json!({ "extra": {
+                "manifest": manifest,
+                "integrity": "sha512-AAAA",
+                "shasum": "ab",
+                "file_count": 2,
+                "unpacked_size": 30,
+            }}),
+            uploaded_at: Some(1_765_000_000_000),
+            yank_reason: None,
+            provenance: false,
+        }
+    }
+
+    fn json_of(docs: &[Doc], variant: &str) -> Value {
+        serde_json::from_slice(&docs.iter().find(|d| d.variant == variant).unwrap().bytes).unwrap()
+    }
+
+    #[test]
+    fn packuments_have_both_variants_and_rewritten_tarballs() {
+        let files = vec![
+            file(
+                "1.0.0",
+                json!({"name":"@acme/utils","version":"1.0.0","description":"old",
+                       "dependencies":{"a":"^1"},"scripts":{"test":"t"}}),
+            ),
+            file(
+                "1.1.0-rc.1",
+                json!({"name":"@acme/utils","version":"1.1.0-rc.1"}),
+            ),
+            file(
+                "1.0.1",
+                json!({"name":"@acme/utils","version":"1.0.1","description":"new","keywords":["acme"]}),
+            ),
+        ];
+        let docs = package(&ctx(), "@acme/utils", &files);
+        assert_eq!(docs.len(), 3);
+        let a = json_of(&docs, VARIANT_ABBREVIATED);
+        assert_eq!(a["name"], "@acme/utils");
+        assert_eq!(a["dist-tags"], json!({"latest": "1.0.1"}));
+        let v = &a["versions"]["1.0.0"];
+        assert_eq!(
+            v["dist"],
+            json!({"tarball": "http://reg.test/default/npm/@acme/utils/-/utils-1.0.0.tgz",
+                   "shasum": "ab", "integrity": "sha512-AAAA", "fileCount": 2, "unpackedSize": 30})
+        );
+        assert_eq!(v["dependencies"], json!({"a": "^1"}));
+        assert!(v.get("description").is_none() && v.get("scripts").is_none());
+        assert!(a.get("modified").is_some());
+        let f = json_of(&docs, VARIANT_FULL);
+        assert_eq!(f["description"], "new");
+        assert_eq!(f["versions"]["1.0.0"]["scripts"], json!({"test": "t"}));
+        assert_eq!(f["versions"]["1.0.0"]["_id"], "@acme/utils@1.0.0");
+        assert!(f["time"]["1.0.0"].as_str().unwrap().ends_with('Z'));
+        let line: Value = serde_json::from_slice(
+            &docs
+                .iter()
+                .find(|d| d.variant == PART_VARIANT)
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                line["name"].as_str(),
+                line["version"].as_str(),
+                line["scope"].as_str()
+            ),
+            (Some("@acme/utils"), Some("1.0.1"), Some("acme"))
+        );
+    }
+
+    #[test]
+    fn yanks_deprecate_and_upstream_tags_win_when_listed() {
+        let mut y = file("2.0.0", json!({}));
+        y.yanked = true;
+        y.yank_reason = Some("broken".into());
+        let mut up = file("1.5.0", json!({}));
+        up.facts = json!({ "upstream": {
+            "name": "@acme/utils", "version": "1.5.0", "dependencies": {"b": "1"},
+            "dist": {"tarball": "https://registry.npmjs.org/@acme/utils/-/utils-1.5.0.tgz",
+                     "integrity": "sha512-UP", "shasum": "cd", "signatures": []},
+            UPSTREAM_TAGS: ["next"],
+        }});
+        up.digest = None;
+        let docs = package(&ctx(), "@acme/utils", &[file("1.0.0", json!({})), up, y]);
+        let a = json_of(&docs, VARIANT_ABBREVIATED);
+        assert_eq!(a["dist-tags"], json!({"latest": "1.5.0", "next": "1.5.0"}));
+        assert_eq!(a["versions"]["2.0.0"]["deprecated"], "broken");
+        let up = &a["versions"]["1.5.0"];
+        assert_eq!(up["dependencies"], json!({"b": "1"}));
+        assert_eq!(
+            up["dist"],
+            json!({"integrity": "sha512-UP", "shasum": "cd",
+                   "tarball": "http://reg.test/default/npm/@acme/utils/-/utils-1.5.0.tgz"})
+        );
+        // Not held: no search line from it; 1.0.0 is.
+        let part = docs.iter().find(|d| d.variant == PART_VARIANT).unwrap();
+        assert!(String::from_utf8_lossy(&part.bytes).contains("\"1.0.0\""));
+        // Nothing held at all: no search line.
+        let mut only = file("3.0.0", json!({}));
+        only.digest = None;
+        assert!(
+            package(&ctx(), "p", &[only])
+                .iter()
+                .all(|d| d.variant != PART_VARIANT)
+        );
+        assert!(package(&ctx(), "p", &[]).is_empty());
+    }
+}

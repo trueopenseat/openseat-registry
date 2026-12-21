@@ -537,6 +537,50 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(out)
     }
 
+    /// The host's `json_api` `search` (story 8.1 R3): `q` over the view's
+    /// search corpus ([`crate::search::CORPUS_KEY`]), as last rendered: a
+    /// view whose corpus is not rendered yet answers no match (a dated
+    /// one queues its render, as its documents do).
+    pub async fn search_view(
+        &self,
+        repo: &Repository,
+        view: &View,
+        q: &crate::search::Query,
+    ) -> Result<serde_json::Value> {
+        let key = crate::search::CORPUS_KEY;
+        let digest = match view {
+            View::Live => self
+                .store
+                .index_doc(repo.id, key, crate::DEFAULT_VARIANT)
+                .await?
+                .map(|d| d.digest),
+            View::Dated(d) => {
+                let ctx = self.view_ctx(repo, view).await?;
+                let dated = self.dated_key(repo, d, &ctx).await?;
+                match self
+                    .store
+                    .view_doc(repo.id, &dated, key, crate::DEFAULT_VARIANT)
+                    .await?
+                {
+                    Some(hit) => {
+                        self.touch(&hit).await;
+                        Some(hit.digest)
+                    }
+                    None => {
+                        self.enqueue(vec![kinds::dated_render_job(repo.id, &d.date, None)])
+                            .await?;
+                        None
+                    }
+                }
+            }
+        };
+        let corpus = match digest {
+            Some(d) => self.doc_bytes(d).await?,
+            None => Vec::new(),
+        };
+        Ok(crate::search::search(&corpus, q))
+    }
+
     /// Downloads a file through a view: a dated path reads the membership
     /// open at the day's `last_seq`, a virtual path resolves the member
     /// first; both end at the member's live gate (AD-30).

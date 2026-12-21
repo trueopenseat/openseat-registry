@@ -115,6 +115,7 @@
         "kind",
         "method",
         "name",
+        "package",
         "pattern"
       ],
       "route_kinds": [

@@ -1,0 +1,233 @@
+//! npm package tarballs: a gzipped tar whose single top-level directory
+//! (`package/` from every current npm) holds `package.json`. Read without
+//! extracting or running anything (INV-2); every read is bounded.
+
+use flate2::read::MultiGzDecoder;
+use registry_repo::types::{ArchiveReader, TypeError};
+use serde_json::{Map, Value};
+use std::io::Read;
+
+/// The largest `package.json` read.
+pub const MAX_MANIFEST: u64 = 1 << 20;
+/// Most entries walked.
+const MAX_ENTRIES: usize = 200_000;
+/// Most bytes inflated while walking a tarball.
+const MAX_UNPACKED: u64 = 2 << 30;
+/// A tarball may always inflate to this much, whatever its ratio.
+const MIN_UNPACKED: u64 = 256 << 20;
+/// Above [`MIN_UNPACKED`], a tarball inflates to at most this many times
+/// its size (a gzip bomb is refused before it costs gigabytes).
+const MAX_RATIO: u64 = 200;
+
+/// What a tarball holds, as the registry renders it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Package {
+    /// `package.json`, a JSON object.
+    pub manifest: Map<String, Value>,
+    /// Regular files in the package.
+    pub file_count: u64,
+    /// Their bytes, unpacked.
+    pub unpacked_size: u64,
+    /// A top-level `binding.gyp`: npm runs `node-gyp rebuild` at install
+    /// when the package names no install script of its own.
+    pub binding_gyp: bool,
+}
+
+fn unreadable(e: impl std::fmt::Display) -> TypeError {
+    TypeError::new(
+        "npm.not_a_tarball",
+        format!("the file is not a gzipped tar: {e}"),
+    )
+}
+
+/// The entry's path below its top-level directory, with that directory:
+/// `("package", "package.json")`. `./` and a trailing `/` are tolerated.
+fn split_top(path: &str) -> Option<(&str, &str)> {
+    let p = path.strip_prefix("./").unwrap_or(path);
+    let p = p.strip_suffix('/').unwrap_or(p);
+    p.split_once('/').filter(|(top, _)| !top.is_empty())
+}
+
+/// Reads a tarball's `package.json` and counts its files.
+pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
+    let limit = a
+        .size()
+        .saturating_mul(MAX_RATIO)
+        .clamp(MIN_UNPACKED, MAX_UNPACKED);
+    let gz = MultiGzDecoder::new(a.stream()).take(limit + 1);
+    let mut tar = tar::Archive::new(gz);
+    // (top directory, bytes) of each `<top>/package.json`.
+    let mut manifests: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut gyp_tops: Vec<String> = Vec::new();
+    let (mut file_count, mut unpacked_size) = (0u64, 0u64);
+    {
+        let entries = tar.entries().map_err(unreadable)?;
+        for (i, entry) in entries.enumerate() {
+            if i >= MAX_ENTRIES {
+                return Err(unreadable("the tarball has too many entries"));
+            }
+            let entry = entry.map_err(unreadable)?;
+            let is_file = entry.header().entry_type().is_file();
+            if is_file {
+                file_count += 1;
+                unpacked_size = unpacked_size.saturating_add(entry.size());
+            }
+            let path = entry
+                .path()
+                .map_err(unreadable)?
+                .to_string_lossy()
+                .into_owned();
+            let Some((top, rest)) = split_top(&path) else {
+                continue;
+            };
+            match rest {
+                "binding.gyp" if is_file => gyp_tops.push(top.to_owned()),
+                "package.json" => {
+                    if !is_file {
+                        return Err(TypeError::new(
+                            "npm.bad_manifest",
+                            "package.json is not a regular file",
+                        ));
+                    }
+                    if entry.size() > MAX_MANIFEST {
+                        return Err(TypeError::new(
+                            "npm.manifest_too_large",
+                            format!("package.json is larger than {MAX_MANIFEST} bytes"),
+                        ));
+                    }
+                    let top = top.to_owned();
+                    let mut out = Vec::new();
+                    entry
+                        .take(MAX_MANIFEST)
+                        .read_to_end(&mut out)
+                        .map_err(unreadable)?;
+                    manifests.push((top, out));
+                }
+                _ => {}
+            }
+        }
+    }
+    if tar.into_inner().limit() == 0 {
+        return Err(unreadable(format!(
+            "the tarball inflates to more than {limit} bytes"
+        )));
+    }
+    // `package/` wins (every npm since 2012 packs there); else the one
+    // top-level package.json there is. Two elsewhere are ambiguous, as is
+    // the same path twice.
+    let pick = |tops: &[&(String, Vec<u8>)]| -> Result<(String, Vec<u8>), TypeError> {
+        match tops {
+            [one] => Ok((*one).clone()),
+            [] => Err(TypeError::new(
+                "npm.missing_manifest",
+                "the tarball has no package/package.json",
+            )),
+            _ => Err(TypeError::new(
+                "npm.ambiguous_manifest",
+                "the tarball has more than one top-level package.json",
+            )),
+        }
+    };
+    let under_package: Vec<&(String, Vec<u8>)> =
+        manifests.iter().filter(|(t, _)| t == "package").collect();
+    let (top, bytes) = if under_package.is_empty() {
+        pick(&manifests.iter().collect::<Vec<_>>())?
+    } else {
+        pick(&under_package)?
+    };
+    let manifest: Map<String, Value> = match serde_json::from_slice(strip_bom(&bytes)) {
+        Ok(Value::Object(m)) => m,
+        Ok(_) => {
+            return Err(TypeError::new(
+                "npm.bad_manifest",
+                "package.json is not a JSON object",
+            ));
+        }
+        Err(e) => {
+            return Err(TypeError::new(
+                "npm.bad_manifest",
+                format!("package.json is not JSON: {e}"),
+            ));
+        }
+    };
+    Ok(Package {
+        manifest,
+        file_count,
+        unpacked_size,
+        binding_gyp: gyp_tops.contains(&top),
+    })
+}
+
+fn strip_bom(b: &[u8]) -> &[u8] {
+    b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)
+}
+
+#[cfg(all(test, feature = "fixtures"))]
+mod tests {
+    use super::*;
+    use crate::fixture::{tgz, tgz_zeros};
+
+    #[test]
+    fn package_json_is_read_from_the_top_directory() {
+        let manifest = br#"{"name":"a","version":"1.0.0"}"#.to_vec();
+        let index = b"module.exports = 1;\n".to_vec();
+        let size = (manifest.len() + index.len() + 2) as u64;
+        let bytes = tgz(&[
+            ("package/package.json", manifest),
+            ("package/index.js", index),
+            ("package/binding.gyp", b"{}".to_vec()),
+        ]);
+        let p = read(&ArchiveReader::from_bytes(bytes)).unwrap();
+        assert_eq!(p.manifest["name"], "a");
+        assert_eq!((p.file_count, p.unpacked_size), (3, size));
+        assert!(p.binding_gyp);
+        // Another top directory is read when it is the only one.
+        let legacy = tgz(&[("node-a/package.json", br#"{"name":"a"}"#.to_vec())]);
+        assert!(
+            !read(&ArchiveReader::from_bytes(legacy))
+                .unwrap()
+                .binding_gyp
+        );
+    }
+
+    #[test]
+    fn bad_tarballs_are_refused() {
+        let code = |b: Vec<u8>| read(&ArchiveReader::from_bytes(b)).unwrap_err().code;
+        assert_eq!(code(b"not gzip".to_vec()), "npm.not_a_tarball");
+        assert_eq!(
+            code(tgz(&[("package/index.js", b"x".to_vec())])),
+            "npm.missing_manifest"
+        );
+        assert_eq!(
+            code(tgz(&[
+                ("a/package.json", b"{}".to_vec()),
+                ("b/package.json", b"{}".to_vec())
+            ])),
+            "npm.ambiguous_manifest"
+        );
+        assert_eq!(
+            code(tgz(&[
+                ("package/package.json", b"{}".to_vec()),
+                ("package/package.json", b"{}".to_vec())
+            ])),
+            "npm.ambiguous_manifest"
+        );
+        assert_eq!(
+            code(tgz(&[("package/package.json", b"[1]".to_vec())])),
+            "npm.bad_manifest"
+        );
+        assert_eq!(
+            code(tgz(&[("package/package.json", b"{".to_vec())])),
+            "npm.bad_manifest"
+        );
+        let big = vec![b' '; (MAX_MANIFEST + 1) as usize];
+        assert_eq!(
+            code(tgz(&[("package/package.json", big)])),
+            "npm.manifest_too_large"
+        );
+        // A gzip bomb stops at the inflate limit.
+        let bomb = tgz_zeros("package/zero", MIN_UNPACKED + (16 << 20));
+        assert!((bomb.len() as u64) * MAX_RATIO < MIN_UNPACKED);
+        assert_eq!(code(bomb), "npm.not_a_tarball");
+    }
+}

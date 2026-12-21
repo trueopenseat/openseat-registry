@@ -7,6 +7,7 @@
 pub mod ext_pool;
 pub mod proxy;
 pub mod sbom;
+pub mod search;
 pub mod settings;
 pub mod types;
 pub mod upstream;
@@ -1544,16 +1545,30 @@ impl<S: Store + Send + Sync> Repos<S> {
             .into_iter()
             .map(|a| a.file)
             .collect();
+        // Decision times, one listing per (repository, package) rather
+        // than a query per file (story 8.1: packuments of thousands of
+        // versions; 7.1 code review F21).
+        let mut created: std::collections::HashMap<registry_types::id::DecisionId, i64> =
+            std::collections::HashMap::new();
+        for (repo_id, pkg) in &seen {
+            for d in self.package_decisions(*repo_id, pkg).await? {
+                created.insert(d.id, d.created_at);
+            }
+        }
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             let provenance =
                 !proxies.contains(&f.membership.repo_id) && attested.contains(&key(&f));
             let up = upstream.get(&(f.membership.version.clone(), f.membership.filename.clone()));
-            let decided = self
-                .store
-                .decision(f.membership.decision_id)
-                .await?
-                .map(|d| d.created_at);
+            let decided = match created.get(&f.membership.decision_id) {
+                Some(t) => Some(*t),
+                // A membership under an earlier policy revision's decision.
+                None => self
+                    .store
+                    .decision(f.membership.decision_id)
+                    .await?
+                    .map(|d| d.created_at),
+            };
             let uploaded_at = up.and_then(|u| u.upload_time).or(decided);
             let mut yanked = f.membership.yanked;
             let mut yank_reason = if yanked {
@@ -1618,6 +1633,22 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(note)
     }
 
+    /// Every current decision of one package of a repository, in pages.
+    async fn package_decisions(&self, repo: RepoId, pkg: &str) -> Result<Vec<Decision>> {
+        let mut out: Vec<Decision> = Vec::new();
+        loop {
+            let page = self
+                .store
+                .list_decisions(repo, Some(pkg), None, out.last().map(|d| d.id), 1000)
+                .await?;
+            let full = page.len() == 1000;
+            out.extend(page);
+            if !full {
+                return Ok(out);
+            }
+        }
+    }
+
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
     /// observed upstream or held, minus those whose current decision is
     /// rejected or quarantined. An observed file not yet fetched is listed
@@ -1635,6 +1666,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             .into_iter()
             .map(|f| ((f.version.clone(), f.filename.clone()), f))
             .collect();
+        // The current decisions of the package's files, listed once
+        // (story 8.1; 7.1 code review F21): for each file, the one holding
+        // its claim, else whether a rejected one exists, as
+        // `current_decision_for_file` answers.
+        let mut claim: BTreeMap<(String, String), DecisionState> = BTreeMap::new();
+        let mut rejected: std::collections::BTreeSet<(String, String)> = Default::default();
+        for d in self.package_decisions(repo.id, pkg).await? {
+            let k = (d.version, d.filename);
+            if d.state == DecisionState::Rejected {
+                rejected.insert(k);
+            } else {
+                claim.insert(k, d.state);
+            }
+        }
         for u in self.store.upstream_files(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
             if let Some(member) = out.get_mut(&key) {
@@ -1649,16 +1694,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }
                 continue;
             }
-            let refused = self
-                .store
-                .current_decision_for_file(repo.id, pkg, &u.version, &u.filename)
-                .await?
-                .is_some_and(|d| {
-                    matches!(
-                        d.state,
-                        DecisionState::Rejected | DecisionState::Quarantined
-                    )
-                });
+            let refused = match claim.get(&key) {
+                Some(state) => *state == DecisionState::Quarantined,
+                None => rejected.contains(&key),
+            };
             let digest = u.upstream_sha256.as_deref().and_then(Digest::from_hex);
             if refused {
                 continue;

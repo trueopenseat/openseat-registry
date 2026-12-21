@@ -1,0 +1,32 @@
+[package]
+name = "registry-eco-npm"
+description = "The native `npm` repository type (E08; spine AD-11): full and abbreviated packuments as pre-rendered documents, scoped packages, tarball validation with sha512 integrity, search parts, and the npm registry upstream codec."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-repo.workspace = true
+registry-types.workspace = true
+base64.workspace = true
+flate2.workspace = true
+hex.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tar.workspace = true
+
+[features]
+# Tarball builders for tests (this crate's and the server's).
+fixtures = []
+
+[dev-dependencies]
+registry-eco-npm = { path = ".", features = ["fixtures"] }
+
+[lints]
+workspace = true

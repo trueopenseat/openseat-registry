@@ -94,9 +94,10 @@ pub const MANIFEST_KEYS: &[&str] = &[
 pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code"];
 /// The keys a route may have (`key` with `index_doc`, `name` with
 /// `json_api`, `filename` with `blob` and `upload`: story 5.1, `form` with
-/// `form_upload`).
+/// `form_upload`; `package` with `index_doc`, `blob` and `upload`: E08
+/// story 8.1).
 pub const ROUTE_KEYS: &[&str] = &[
-    "method", "pattern", "kind", "key", "name", "filename", "form",
+    "method", "pattern", "kind", "key", "name", "filename", "form", "package",
 ];
 /// The keys of a repository parameter (story 5.2, `params = [...]`).
 pub const PARAM_KEYS: &[&str] = &["name", "form"];
@@ -219,8 +220,11 @@ fn check_pattern(pattern: &str) -> Result<(), String> {
 /// segments neither empty nor `.` or `..`, each a valid template over the
 /// route's own placeholders. A stored file name never climbs out of, or
 /// lands beside, another package's names.
-fn check_filename(pattern: &str, f: &str) -> Result<(), String> {
-    let declared = holes(pattern);
+fn check_filename(pattern: &str, f: &str, package_template: bool) -> Result<(), String> {
+    let mut declared = holes(pattern);
+    if package_template {
+        declared.push("package");
+    }
     let refuse = |why: &str| Err(format!("repo_type(): route `{pattern}`: `filename` {why}"));
     if f.is_empty() || f.starts_with('/') {
         return refuse("must be a relative template");
@@ -242,6 +246,29 @@ fn check_filename(pattern: &str, f: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A route's `package` template (E08 story 8.1): a template over the
+/// pattern's own placeholders, for a pattern that does not hold
+/// `{package}` itself. The host fills it into the `package` parameter.
+fn package_template(pattern: &str, v: Option<&Json>) -> Result<Option<String>, String> {
+    let t = match v {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::String(t)) => t,
+        Some(_) => return Err("repo_type(): `package` must be a string".to_owned()),
+    };
+    let declared = holes(pattern);
+    let refuse = |why: &str| Err(format!("repo_type(): route `{pattern}`: `package` {why}"));
+    if declared.contains(&"package") {
+        return refuse("is the pattern's own `{package}` already");
+    }
+    if t.is_empty() || holes(t).is_empty() || !t.split('/').all(segment_is_valid) {
+        return refuse("must be a template over the route's placeholders");
+    }
+    if holes(t).iter().any(|h| !declared.contains(h)) {
+        return refuse("may use only the route's placeholders");
+    }
+    Ok(Some(t.clone()))
 }
 
 /// Checks a route pattern or an aggregate key: relative, and every
@@ -693,7 +720,19 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             Some("blob" | "upload") => Some("filename"),
             _ => None,
         };
-        let keys: Vec<&str> = ROUTE_KEYS[..3].iter().copied().chain(extra_key).collect();
+        // E08 story 8.1: a `package` template names the package of a path
+        // that spells it in parts (npm's `@{scope}/{name}`).
+        let package_key = matches!(
+            r.get("kind").and_then(Json::as_str),
+            Some("index_doc" | "blob" | "upload")
+        )
+        .then_some("package");
+        let keys: Vec<&str> = ROUTE_KEYS[..3]
+            .iter()
+            .copied()
+            .chain(extra_key)
+            .chain(package_key)
+            .collect();
         known_keys(r, "a route", &keys)?;
         let method = match str_of(r, "method")? {
             "GET" => Method::Get,
@@ -703,6 +742,13 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
         };
         let pattern = str_of(r, "pattern")?.to_owned();
         check_pattern(&pattern)?;
+        let package_template = package_template(&pattern, r.get("package"))?;
+        // The holes a package template uses count as the package.
+        let named_package = |h: &str| {
+            package_template
+                .as_deref()
+                .is_some_and(|t| holes(t).contains(&h))
+        };
         if routes
             .iter()
             .any(|x: &Route| x.method == method && x.pattern == pattern)
@@ -723,6 +769,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
                 if let Some(h) = holes(&pattern).into_iter().find(|h| {
                     !PLACEHOLDERS.contains(&format!("{{{h}}}").as_str())
                         && !in_key.contains(h)
+                        && !(named_package(h) && in_key.contains(&"package"))
                         && (redirects || !params.iter().any(|p| p.name == *h))
                 }) {
                     return Err(format!(
@@ -752,7 +799,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
                     }
                 }
                 Some(Json::String(f)) => {
-                    check_filename(&pattern, f)?;
+                    check_filename(&pattern, f, package_template.is_some())?;
                     let filename = f.clone();
                     if k == "blob" {
                         RouteKind::BlobAt { filename }
@@ -799,6 +846,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             method,
             pattern,
             kind,
+            package: package_template,
         });
     }
     Ok(Declared {
@@ -936,6 +984,52 @@ mod tests {
         };
         assert!(redirecting(true).is_err());
         redirecting(false).unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    /// E08 story 8.1: a route's `package` template names a package its
+    /// path spells in parts.
+    #[test]
+    fn package_templates_are_checked() {
+        let routes = json!([
+            {"method": "GET", "pattern": "@{scope}/{name}", "kind": "index_doc",
+             "key": "{package}", "package": "@{scope}/{name}"},
+            {"method": "GET", "pattern": "@{scope}/{name}/-/{name}-{version}.tgz", "kind": "blob",
+             "filename": "{name}-{version}.tgz", "package": "@{scope}/{name}"},
+        ]);
+        let got = parse(&declared(json!({ "routes": routes })), &Apis::HOST)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(got.routes[1].package.as_deref(), Some("@{scope}/{name}"));
+        let m = registry_repo::types::match_route(
+            &got.routes,
+            Method::Get,
+            "@acme/utils/-/utils-1.0.0.tgz",
+        )
+        .unwrap();
+        assert_eq!(
+            (m.param("package"), m.filename().as_str()),
+            ("@acme/utils", "utils-1.0.0.tgz")
+        );
+        let refused = |route: Json| {
+            parse(&declared(json!({ "routes": [route] })), &Apis::HOST)
+                .err()
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default()
+        };
+        let e = refused(
+            json!({"method": "GET", "pattern": "@{scope}/{name}", "kind": "index_doc",
+                               "key": "{package}", "package": "@{scope}/{other}"}),
+        );
+        assert!(e.contains("only the route's placeholders"), "{e}");
+        let e = refused(
+            json!({"method": "GET", "pattern": "{package}", "kind": "index_doc",
+                               "key": "{package}", "package": "{package}"}),
+        );
+        assert!(e.contains("own `{package}`"), "{e}");
+        let e = refused(
+            json!({"method": "GET", "pattern": "x/{a}", "kind": "json_api",
+                               "name": "search", "package": "{a}"}),
+        );
+        assert!(e.contains("package"), "{e}");
     }
 
     #[test]

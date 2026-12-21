@@ -218,6 +218,15 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
         }
         RouteKind::Provenance => provenance(&state, &r, &view, &matched, req.headers(), head).await,
+        // E08 story 8.1: the host's search over the type's corpus.
+        RouteKind::JsonApi { name } if name == "search" && method == Method::Get => {
+            let q = registry_repo::search::Query::parse(req.uri().query());
+            state
+                .repos
+                .search_view(&r, &view, &q)
+                .await
+                .map(|v| (StatusCode::OK, axum::Json(v)).into_response())
+        }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
