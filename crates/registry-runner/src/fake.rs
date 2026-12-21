@@ -33,6 +33,10 @@ pub struct FakeEngine {
     failing: Arc<BTreeSet<String>>,
     /// The full R version of each minor (default `<minor>.0`).
     versions: Arc<BTreeMap<String, String>>,
+    /// Build with the host's `R CMD INSTALL --build` instead of writing a
+    /// binary-shaped tarball (a test whose clients load the binary, on a
+    /// host with no container engine; never isolated).
+    host_r: bool,
 }
 
 /// The packages every R image has.
@@ -86,6 +90,13 @@ impl FakeEngine {
         let mut v = (*self.versions).clone();
         v.insert(minor.to_owned(), version.to_owned());
         self.versions = Arc::new(v);
+        self
+    }
+
+    /// Builds with the host's R (see the field).
+    #[must_use]
+    pub fn host_r(mut self) -> Self {
+        self.host_r = true;
         self
     }
 
@@ -189,6 +200,9 @@ impl FakeEngine {
                 &format!("fake: {name}.c:1: error: expected ';' (compile error)"),
             );
         }
+        if self.host_r {
+            return host_build(&dir, &name, &mut log);
+        }
         let version = field(&desc, "Version").unwrap_or_default();
         let built = format!(
             "{}\nBuilt: R {r_version}; x86_64-pc-linux-gnu; 2026-12-01 00:00:00 UTC; unix\n",
@@ -225,6 +239,59 @@ impl FakeEngine {
             timed_out: false,
         })
     }
+}
+
+/// `R CMD INSTALL` on the host: each fetched dependency into the job's
+/// library, then the source as a binary into `out` (as the build script
+/// does in a container), checking every install landed in that library.
+fn host_build(dir: &Path, name: &str, log: &mut std::fs::File) -> Result<RunOutcome, String> {
+    let lib = dir.join("lib");
+    let install = |args: &[String], cwd: &Path, log: &mut std::fs::File| -> Result<bool, String> {
+        let out = std::process::Command::new("R")
+            .args(["CMD", "INSTALL"])
+            .args(args)
+            // `--library=DIR`: a bare `--library DIR` falls back to the
+            // site library.
+            .arg(format!("--library={}", lib.display()))
+            .current_dir(cwd)
+            .env("R_LIBS_USER", &lib)
+            .env("TMPDIR", dir.join("tmp"))
+            .output()
+            .map_err(|e| format!("cannot run R: {e}"))?;
+        let _ = log.write_all(&out.stdout);
+        let _ = log.write_all(&out.stderr);
+        Ok(out.status.success())
+    };
+    let mut deps: Vec<_> = std::fs::read_dir(dir.join("in/deps"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    deps.sort();
+    for d in deps {
+        let Some((dep, _)) = description(&d) else {
+            continue;
+        };
+        if !install(&[d.display().to_string()], dir, log)?
+            || !lib.join(&dep).join("DESCRIPTION").is_file()
+        {
+            let _ = writeln!(log, "fake: {dep} was not installed into {}", lib.display());
+            return Ok(RunOutcome {
+                exit: Some(1),
+                timed_out: false,
+            });
+        }
+    }
+    let src = dir.join("in/source.tar.gz").display().to_string();
+    let ok = install(&["--build".to_owned(), src], &dir.join("out"), log)?;
+    let landed = lib.join(name).join("DESCRIPTION").is_file();
+    if !landed {
+        let _ = writeln!(log, "fake: {name} was not installed into {}", lib.display());
+    }
+    Ok(RunOutcome {
+        exit: Some(if ok && landed { 0 } else { 1 }),
+        timed_out: false,
+    })
 }
 
 /// A package tarball's name and `DESCRIPTION`.
