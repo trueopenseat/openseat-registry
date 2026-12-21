@@ -75,6 +75,25 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("registry-worker-kit", &["registry-types", "openseat-error"]),
+    // E06 (spine capability map): the server plans builds and publishes
+    // their binaries; it never builds (INV-2).
+    (
+        "registry-build",
+        &[
+            "registry-store",
+            "registry-repo",
+            "registry-eco-r",
+            "registry-worker-kit",
+            "registry-types",
+            "openseat-error",
+        ],
+    ),
+    // E06 story 6.1: the only build executor, a separate binary on the
+    // worker kit; never in the server's graph (only its tests run it).
+    (
+        "registry-runner",
+        &["registry-worker-kit", "registry-types", "openseat-error"],
+    ),
     ("registry-cli", &["registry-types", "openseat-error"]),
     (
         "registry-testkit",

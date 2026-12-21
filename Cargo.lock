@@ -2933,6 +2933,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "registry-build"
+version = "0.1.0"
+dependencies = [
+ "registry-eco-r",
+ "registry-repo",
+ "registry-store",
+ "registry-types",
+ "registry-worker-kit",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "registry-cli"
 version = "0.1.0"
 dependencies = [

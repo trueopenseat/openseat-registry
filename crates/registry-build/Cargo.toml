@@ -1,0 +1,26 @@
+[package]
+name = "registry-build"
+description = "Server-side planning of R binary builds (E06, spine AD-18): the R-minor window, cache keys, dependency closure and system requirements of a published hosted source, and the publication of built binaries as derived artifacts. It never builds: openseat-registry-runner does."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+registry-types.workspace = true
+registry-store.workspace = true
+registry-repo.workspace = true
+registry-eco-r.workspace = true
+registry-worker-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

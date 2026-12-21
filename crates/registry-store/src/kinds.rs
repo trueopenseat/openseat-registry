@@ -82,6 +82,21 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Rearm,
         max_attempts: 5,
     },
+    // E06 (build-job.yaml): a build of one cache key, leased by
+    // `openseat-registry-runner`; a dead build (its infrastructure failed
+    // every attempt) is queued again when the key is planned again.
+    KindSpec {
+        name: kind::BUILD,
+        executor: Executor::External,
+        dedupe: Dedupe::RearmOnDead,
+        max_attempts: 3,
+    },
+    KindSpec {
+        name: kind::BUILD_PLAN,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Forever,
+        max_attempts: 5,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -385,6 +400,55 @@ pub fn proxy_sync_job(repo: RepoId) -> NewJob {
         subject_digest: None,
         timeout_ms: 3_600_000,
         pool: None,
+        not_before: None,
+    }
+}
+
+/// Plans the builds of a hosted R source decision just published (key
+/// `build.plan:<decision_id>`, once ever; E06 build-job.yaml).
+pub fn build_plan_job(repo: RepoId, decision: registry_types::id::DecisionId) -> NewJob {
+    NewJob {
+        kind: kind::BUILD_PLAN.to_owned(),
+        idempotency_key: format!("build.plan:{decision}"),
+        priority: priority::BUILD,
+        max_attempts: spec(kind::BUILD_PLAN).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Forever,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "decision_id": decision.to_string(),
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// A build of one cache key (E06 build-job.yaml): keyed by the cache key
+/// itself, so a key is built once installation-wide; leased from `pool`
+/// by a runner offering `capability` (its target, R minor and image).
+pub fn build_job(
+    cache_key: &str,
+    source: Digest,
+    pool: &str,
+    capability: &str,
+    payload: Value,
+    timeout_ms: i64,
+) -> NewJob {
+    NewJob {
+        kind: kind::BUILD.to_owned(),
+        idempotency_key: cache_key.to_owned(),
+        priority: priority::BUILD,
+        max_attempts: spec(kind::BUILD).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::RearmOnDead,
+        capabilities_required: vec![capability.to_owned()],
+        payload,
+        repo_id: None,
+        subject_digest: Some(source),
+        timeout_ms,
+        pool: Some(pool.to_owned()),
         not_before: None,
     }
 }

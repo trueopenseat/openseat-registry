@@ -29,6 +29,8 @@ registry-jobs = { path = "crates/registry-jobs" }
 registry-lifecycle = { path = "crates/registry-lifecycle" }
 registry-repo = { path = "crates/registry-repo" }
 registry-worker-kit = { path = "crates/registry-worker-kit" }
+registry-build = { path = "crates/registry-build" }
+registry-runner = { path = "crates/registry-runner" }
 registry-testkit = { path = "crates/registry-testkit" }
 registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }

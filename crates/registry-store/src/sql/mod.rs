@@ -11,6 +11,7 @@
 //! its turn here, never `SQLITE_BUSY`), a read-only pool, WAL, and a lock
 //! file that keeps a second process off the database.
 
+mod build;
 mod downloads;
 mod federation;
 mod identity;
@@ -94,6 +95,8 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         17,
         include_str!("../../migrations/sqlite/0017_ppm_demand_and_imports.sql"),
     ),
+    // 0018 is reserved for E08 story 8.1; 0019 is E06 story 6.1's.
+    (19, include_str!("../../migrations/sqlite/0019_builds.sql")),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -148,6 +151,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         17,
         include_str!("../../migrations/postgres/0017_ppm_demand_and_imports.sql"),
+    ),
+    // 0018 is reserved for E08 story 8.1; 0019 is E06 story 6.1's.
+    (
+        19,
+        include_str!("../../migrations/postgres/0019_builds.sql"),
     ),
 ];
 
