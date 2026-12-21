@@ -603,6 +603,16 @@ fn check_repo_config(
         // Story 5.2: the parameters the type declares (a Bioconductor
         // release and its R minor), each set, nothing else.
         settings.check_params(t.as_ref())?;
+        // Review F1: the upstream suits the parameters (a release
+        // repository proxies that release's base), on create and update.
+        if let (Some(codec), Some(base)) = (t.upstream(), settings.upstream_url.as_deref())
+            && let Err(problem) = codec.check_base(base, &settings.params)
+        {
+            return Err(
+                Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+                    .with_detail(json!({ "field": "config.upstream.url", "problem": problem })),
+            );
+        }
         if kind == RepoKind::Proxy && t.upstream().is_none() {
             return Err(Error::new(
                 RegistryCode::RepoKindMismatch,
@@ -878,7 +888,22 @@ async fn update_repo(
         let saved = RepoSettings::parse(r.kind, &r.config)
             .map(|s| s.params)
             .unwrap_or_default();
-        if settings.params != saved {
+        // A parameter its type declares that the saved config lacks (the
+        // type gained it since) may be set once (review F5); a set one
+        // keeps its value.
+        let declared = |k: &str| {
+            state
+                .repos
+                .types()
+                .get(&r.repo_type)
+                .is_some_and(|t| t.manifest().params.iter().any(|d| d.name == k))
+        };
+        let changed = saved.iter().any(|(k, v)| settings.params.get(k) != Some(v))
+            || settings
+                .params
+                .keys()
+                .any(|k| !saved.contains_key(k) && !declared(k));
+        if changed {
             return Err(
                 Error::new(RegistryCode::RequestInvalid, "the request is not valid")
                     .with_detail(json!({

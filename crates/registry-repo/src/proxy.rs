@@ -600,12 +600,17 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut index: std::collections::BTreeMap<String, Vec<(String, UpstreamEntry)>> =
             Default::default();
         let mut found = false;
+        // The directories of the indexes the upstream lacks this time
+        // (review F3): what is known under one stays as it is, as a
+        // per-package listing the upstream lost takes nothing away.
+        let mut missing: Vec<&str> = Vec::new();
         for url in &urls {
             let Some(body) = self
                 .upstream
                 .get_doc(base, url, self.proxy.max_doc, codec.accept())
                 .await?
             else {
+                missing.push(url.rsplit_once('/').map_or(url.as_str(), |(dir, _)| dir));
                 continue;
             };
             found = true;
@@ -660,7 +665,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             let before = known.remove(&name).unwrap_or_default();
             let key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
             let merge = |known: Vec<UpstreamEntry>| {
+                let (kept, known): (Vec<UpstreamEntry>, Vec<UpstreamEntry>) =
+                    known.into_iter().partition(|e| {
+                        missing.iter().any(|dir| {
+                            e.url
+                                .strip_prefix(dir)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    });
                 let mut after = codec.sync_merge(base, &name, current.clone(), known);
+                after.extend(kept);
                 after.sort_by_key(key);
                 after.dedup_by_key(|e| key(e));
                 after

@@ -412,6 +412,23 @@ impl UpstreamCodec for BiocCodec {
         TREES.iter().map(|t| tree_index(base, t)).collect()
     }
 
+    /// A release repository proxies that release only: its base ends in
+    /// `/packages/<release>` (the layout `BioC_mirror` mirrors share).
+    fn check_base(&self, base: &str, params: &BTreeMap<String, String>) -> Result<(), String> {
+        let release = params.get(RELEASE).map_or("", String::as_str);
+        let path = base.split(['?', '#']).next().unwrap_or(base);
+        if path
+            .trim_end_matches('/')
+            .ends_with(&format!("/packages/{release}"))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "must be the base of release {release} (…/packages/{release})"
+            ))
+        }
+    }
+
     /// A tree's `PACKAGES`: each file named after its tree.
     fn parse_index_at(&self, url: &str, body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         let tree = TREES
@@ -423,7 +440,10 @@ impl UpstreamCodec for BiocCodec {
                     format!("`{url}` is no Bioconductor tree's index"),
                 )
             })?;
-        let mut index = CranCodec.parse_index(body)?;
+        // The trees share one index's bound (review F2): five indexes at
+        // the single-index limit each would hold five times its text.
+        let share = crate::codec::INDEX_BUDGET / TREES.len() as u64;
+        let mut index = CranCodec.parse_index_within(body, share)?;
         for entries in index.values_mut() {
             for e in entries {
                 e.filename = format!("{tree}/{}", e.filename);
@@ -444,10 +464,9 @@ impl UpstreamCodec for BiocCodec {
         let base = base.trim_end_matches('/');
         let mut out = current;
         for mut k in known {
-            if out
-                .iter()
-                .any(|c| c.version == k.version && c.filename == k.filename)
-            {
+            // By version alone (review F7): a version the upstream moved to
+            // another tree is listed there, not also archived in the old.
+            if out.iter().any(|c| c.version == k.version) {
                 continue;
             }
             let (tree, file) = k.filename.rsplit_once('/').unwrap_or(("bioc", &k.filename));
@@ -596,6 +615,81 @@ mod tests {
             format!("{base}/data/annotation/src/contrib/Archive/acmeAnno/acmeAnno_0.9.0.tar.gz")
         );
         assert_eq!(merged[0].meta[crate::codec::ARCHIVED], true);
+    }
+
+    /// Review F1: a release repository's upstream is that release's base.
+    #[test]
+    fn the_upstream_base_names_the_release() {
+        let p: BTreeMap<String, String> = [(RELEASE.to_owned(), "3.22".to_owned())].into();
+        for ok in [
+            "https://bioconductor.org/packages/3.22",
+            "https://mirror.example/bioc/packages/3.22/",
+        ] {
+            assert!(BiocCodec.check_base(ok, &p).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://bioconductor.org/packages/3.21",
+            "https://bioconductor.org/packages/3.222",
+            "https://bioconductor.org/packages/13.22",
+            "https://bioconductor.org",
+        ] {
+            assert!(BiocCodec.check_base(bad, &p).is_err(), "{bad}");
+        }
+        // CRAN's codec takes any base.
+        assert!(CranCodec.check_base("https://cran.example", &p).is_ok());
+    }
+
+    /// Review F2: the five trees share one index's bound, so a tree index
+    /// CRAN would take whole is refused past its share.
+    #[test]
+    fn the_trees_share_one_index_bound() {
+        let share = crate::codec::INDEX_BUDGET / TREES.len() as u64;
+        let stanza =
+            "Package: acmeAnno\nVersion: 1.0.0\nMD5sum: 00000000000000000000000000000000\n\n";
+        let text = stanza.repeat(usize::try_from(share).unwrap() / stanza.len() + 1);
+        assert!(text.len() as u64 > share);
+        let body = gz(&text);
+        assert!(
+            CranCodec.parse_index(&body).is_ok(),
+            "within one index's bound"
+        );
+        let url = tree_index("https://b.example/packages/3.22", "data/annotation");
+        let err = BiocCodec.parse_index_at(&url, &body).unwrap_err();
+        assert!(err.message.contains("too large"), "{}", err.message);
+    }
+
+    /// Review F6: a minor version is written canonically.
+    #[test]
+    fn minor_versions_have_no_leading_zeros() {
+        let f = ParamForm::MinorVersion;
+        for ok in ["3.22", "0.0", "4.10", "10.0"] {
+            assert!(f.accepts(ok), "{ok}");
+        }
+        for bad in ["03.22", "3.022", "00.0", "0000.0000", "3.", ".22", "3.22.1"] {
+            assert!(!f.accepts(bad), "{bad}");
+        }
+    }
+
+    /// Review F7: a version the upstream moved to another tree is listed
+    /// there only, not also archived in the tree it left.
+    #[test]
+    fn a_version_moved_between_trees_lives_in_one() {
+        let base = "https://bioconductor.example/packages/3.22";
+        let current = vec![UpstreamEntry {
+            version: "1.0.0".into(),
+            filename: "workflows/acmeFlow_1.0.0.tar.gz".into(),
+            url: format!("{base}/workflows/src/contrib/acmeFlow_1.0.0.tar.gz"),
+            ..UpstreamEntry::default()
+        }];
+        let known = vec![UpstreamEntry {
+            version: "1.0.0".into(),
+            filename: "bioc/acmeFlow_1.0.0.tar.gz".into(),
+            url: format!("{base}/bioc/src/contrib/acmeFlow_1.0.0.tar.gz"),
+            ..UpstreamEntry::default()
+        }];
+        let merged = BiocCodec.sync_merge(base, "acmeFlow", current, known);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].filename, "workflows/acmeFlow_1.0.0.tar.gz");
     }
 
     #[test]

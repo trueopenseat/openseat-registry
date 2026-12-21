@@ -142,6 +142,13 @@ pub trait UpstreamCodec: Send + Sync {
     fn parse_index_at(&self, _url: &str, body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         self.parse_index(body)
     }
+    /// Whether `base` (the proxy's upstream URL, without a trailing `/`)
+    /// suits a repository with parameters `params`, checked when the
+    /// repository is saved (story 5.2 review F1: a release repository's
+    /// upstream is that release's). `Err` names the problem.
+    fn check_base(&self, _base: &str, _params: &BTreeMap<String, String>) -> Result<(), String> {
+        Ok(())
+    }
     /// The check a fetch of a file observed with `meta` runs over its
     /// bytes before they are kept; `None`: none.
     fn fetch_check(&self, _meta: &Value) -> Option<Box<dyn FetchCheck>> {
@@ -210,7 +217,8 @@ pub struct ParamDecl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamForm {
     /// Two non-negative integers joined by `.` (`3.22`, `4.5`), each at
-    /// most four digits.
+    /// most four digits, written without leading zeros (review F6: the
+    /// value is matched against paths as text).
     MinorVersion,
 }
 
@@ -231,9 +239,12 @@ impl ParamForm {
     pub fn accepts(self, value: &str) -> bool {
         match self {
             ParamForm::MinorVersion => value.split_once('.').is_some_and(|(a, b)| {
-                [a, b]
-                    .iter()
-                    .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|c| c.is_ascii_digit()))
+                [a, b].iter().all(|p| {
+                    !p.is_empty()
+                        && p.len() <= 4
+                        && p.bytes().all(|c| c.is_ascii_digit())
+                        && (p.len() == 1 || !p.starts_with('0'))
+                })
             }),
         }
     }

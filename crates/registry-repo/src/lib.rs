@@ -1416,10 +1416,6 @@ pub(crate) fn qualify_parts(
         .collect()
 }
 
-/// The aggregate docs of `parts` (story 5.1): each concrete key's parts
-/// in package order (bytes), joined by the aggregate's separator, and its
-/// gzip without a timestamp, so the same parts give the same bytes. A key
-/// without placeholders is always written, empty when nothing is listed.
 /// A repository's parameters (story 5.2), as its renders see them.
 pub(crate) fn repo_params(repo: &Repository) -> std::collections::BTreeMap<String, String> {
     settings::RepoSettings::parse(repo.kind, &repo.config)
@@ -1427,6 +1423,10 @@ pub(crate) fn repo_params(repo: &Repository) -> std::collections::BTreeMap<Strin
         .unwrap_or_default()
 }
 
+/// The aggregate docs of `parts` (story 5.1): each concrete key's parts
+/// in package order (bytes), joined by the aggregate's separator, and its
+/// gzip without a timestamp, so the same parts give the same bytes. A key
+/// without placeholders is always written, empty when nothing is listed.
 pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<types::Doc> {
     let mut out = Vec::new();
     for a in aggregates {

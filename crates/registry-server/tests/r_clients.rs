@@ -809,8 +809,13 @@ async fn bioc_scenarios(b: Backend, work: &Path, report: &mut Report) {
         );
         assert!(ok, "{client} Bioconductor install: {}", out.1);
     }
-    // Each file came from its own tree of the release proxy.
-    for (pkg, tree) in [("acmeBio", "bioc"), ("acmeAnno", "data/annotation")] {
+    // Each file came from its own tree of the release proxy: stored under
+    // it, and fetched from that tree upstream (review F20).
+    let asked = up.requests();
+    for (pkg, version, tree) in [
+        ("acmeBio", "1.2.0", "bioc"),
+        ("acmeAnno", "3.18.0", "data/annotation"),
+    ] {
         let files = reg.files(&rel, pkg).await;
         assert!(
             files.iter().any(|f| f["artifact"]["filename"]
@@ -818,6 +823,14 @@ async fn bioc_scenarios(b: Backend, work: &Path, report: &mut Report) {
                 .unwrap_or("")
                 .starts_with(&format!("{tree}/"))),
             "{pkg}: {files:?}"
+        );
+        let path = format!("/packages/{BIOC_RELEASE}/{tree}/src/contrib/{pkg}_{version}.tar.gz");
+        assert!(asked.contains(&path), "{path}: {asked:?}");
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.ends_with(&format!("/{pkg}_{version}.tar.gz")) && *p != path),
+            "{pkg} fetched from another tree: {asked:?}"
         );
     }
     // The hosted release repository's software tree.
@@ -982,10 +995,30 @@ async fn bioc_scenarios(b: Backend, work: &Path, report: &mut Report) {
         t.contains("3.22")
     })
     .await;
+    // Review F11: the package is there, so only the version check can stop
+    // the install, and the map printed is the one the registry served.
+    let bytes = registry_eco_r::fixture::source_package("acmeBio", "1.2.0", "");
+    let r = reg
+        .put(
+            &format!("/default/{other}/packages/3.22/bioc/src/contrib/acmeBio_1.2.0.tar.gz"),
+            bytes,
+            &[],
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+        .await;
     let mirror = format!("{base}/default/{other}");
     let wrong = format!(
         r#"options(BioC_mirror = "{mirror}", BIOCONDUCTOR_CONFIG_FILE = "{mirror}/config.yaml",
                    repos = c(CRAN = "{cran}"))
+           m <- BiocManager:::.version_map()
+           cat("MAP=", paste(m$Bioc, m$R, m$BiocStatus, collapse = ";"), "\n", sep = "")
            cat("VALID=", isTRUE(BiocManager:::.version_validity("3.22")), "\n", sep = "")
            BiocManager::install("acmeBio", version = "3.22", ask = FALSE, update = FALSE)
            {}"#,
@@ -1001,7 +1034,14 @@ async fn bioc_scenarios(b: Backend, work: &Path, report: &mut Report) {
     // BiocManager 1.30.27 words the refusal from the whole bioconductor.org
     // map; with only this release's minors in the map its message is
     // empty, so the check is read from its validity test and the failure.
-    let ok = !out.0 && out.1.contains("VALID=FALSE\n") && !out.1.contains("VERSION.");
+    let ok = !out.0
+        && out
+            .1
+            .contains("MAP=3.21 4.5 out-of-date;3.22 4.5 release;3.23 4.5 devel")
+        && out.1.contains("VALID=FALSE\n")
+        && !out.1.contains("cannot be validated")
+        && !out.1.contains("not available")
+        && !out.1.contains("VERSION.");
     report.record(
         b,
         "BiocManager",

@@ -14,7 +14,7 @@ mod common;
 use common::bioc_upstream::BiocUpstream;
 use common::{Backend, Reg, Resp, backends, config_text_timed, start_text, start_text_clocked};
 use registry_eco_r::fixture::{binary_package, raw_package, source_package};
-use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
+use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date, utc_date};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -431,6 +431,8 @@ async fn crit2_a_hosted_release_takes_internal_packages_into_their_tree() {
             })
             .await;
         assert_ne!(d["state"], "published", "{d}");
+        // Review F19: OSV matched the Bioconductor advisory.
+        assert!(osv_found(&d), "{d}");
 
         // Parameters: required, in their form, only the type's, fixed.
         for (repo_type, config, field) in [
@@ -473,8 +475,54 @@ async fn crit2_a_hosted_release_takes_internal_packages_into_their_tree() {
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
         assert_eq!(r.json()["detail"]["field"], "config.params");
+
+        // Review F5: a repository saved before its type declared the
+        // parameters (its config holds none) may set them once.
+        hosted(&reg, "bioc-legacy", "3.22").await;
+        {
+            use sqlx::Connection as _;
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("UPDATE repositories SET config = $1 WHERE name = $2")
+                .bind("{}".to_owned())
+                .bind("bioc-legacy".to_owned())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let legacy = "/api/v1/orgs/default/repos/bioc-legacy";
+        let saved = reg.admin_get(legacy).await.json();
+        let r = reg
+            .send_patch(
+                legacy,
+                json!({ "revision": saved["revision"], "config": { "params": params("3.22", "4.5") } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let saved = reg.admin_get(legacy).await.json();
+        let r = reg
+            .send_patch(
+                legacy,
+                json!({ "revision": saved["revision"], "config": { "params": params("3.21", "4.5") } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "set once: {}", r.json());
+        publish(&reg, "bioc-legacy", "bioc", "acmeLegacy", "1.0.0").await;
         reg.stop().await;
     }
+}
+
+/// Whether decision `d` is the default policy's answer to the OSV
+/// adapter's Bioconductor advisory: quarantined as malicious, with the
+/// finding (a scanner that failed would quarantine too, without it).
+fn osv_found(d: &Value) -> bool {
+    d["state"] == "quarantined"
+        && d["reason"] == "policy.malicious"
+        && d["verdicts"].as_array().into_iter().flatten().any(|v| {
+            v["adapter"] == "osv"
+                && v["verdict"] == "malicious"
+                && v["envelope"]["findings"][0]["id"] == "MAL-2030-0052"
+        })
 }
 
 /// Crit 3 (R6): repositories of 3.21 and 3.22 holding different versions
@@ -536,6 +584,27 @@ async fn crit3_releases_stay_separate() {
             "{}",
             r.json()
         );
+        // Review F1: a release proxy's upstream is that release's base, at
+        // creation and on update.
+        let r = create(
+            &reg,
+            "bioc-3-22-wrong",
+            "proxy",
+            "bioconductor",
+            json!({ "upstream": { "url": up.release_url("3.21") }, "params": params("3.22", "4.5") }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["detail"]["field"], "config.upstream.url");
+        let at = "/api/v1/orgs/default/repos/bioc-3-22";
+        let saved = reg.admin_get(at).await.json();
+        let mut c = saved["config"].clone();
+        c["upstream"]["url"] = json!(up.release_url("3.21"));
+        let r = reg
+            .send_patch(at, json!({ "revision": saved["revision"], "config": c }))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["detail"]["field"], "config.upstream.url");
 
         hosted(&reg, "bioc-3-22-internal", "3.22").await;
         publish(&reg, "bioc-3-22-internal", "bioc", "acmeInternal", "0.1.0").await;
@@ -548,6 +617,24 @@ async fn crit3_releases_stay_separate() {
         )
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        // Review F17: an update cannot mix releases either.
+        let at = "/api/v1/orgs/default/repos/bioc";
+        let saved = reg.admin_get(at).await.json();
+        let r = reg
+            .send_patch(
+                at,
+                json!({ "revision": saved["revision"], "config": {
+                    "members": ["bioc-3-22-internal", "bioc-3-22", "bioc-3-21"],
+                    "params": params("3.22", "4.5") } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "repo.member_params_mismatch");
+        assert_eq!(r.json()["detail"]["member"], "bioc-3-21");
+        assert_eq!(
+            reg.admin_get(at).await.json()["revision"],
+            saved["revision"]
+        );
         let index = reg
             .wait_text(&tree("bioc", "3.22", "bioc", "PACKAGES"), |t| {
                 t.contains("Package: acmeInternal\n") && t.contains("Package: acmeBio\n")
@@ -621,6 +708,25 @@ async fn crit4_dated_views_and_quarantine_reach_bioconductor() {
                 StatusCode::NOT_FOUND,
                 "request.not_found",
             );
+            // Review F18: dated renders take the repository's parameters.
+            let y = reg.get(&format!("/default/{view}/config.yaml")).await;
+            assert_eq!(y.status, StatusCode::OK, "{view}: {}", text(&y));
+            assert!(
+                text(&y).contains("release_version: \"3.22\"\n"),
+                "{}",
+                text(&y)
+            );
+            let listing = reg
+                .get(&tree(&view, "3.22", "bioc", "Archive/acmeBio/"))
+                .await;
+            assert_eq!(listing.status, StatusCode::OK, "{view}: {}", text(&listing));
+            assert!(
+                text(&listing).contains(&format!(
+                    "/default/{view}/packages/3.22/bioc/src/contrib/Archive/acmeBio/"
+                )),
+                "{}",
+                text(&listing)
+            );
         }
         // Quarantined after the day: still listed, refused everywhere.
         let r = reg.transition(&bio_id, "quarantine").await;
@@ -649,6 +755,341 @@ async fn crit4_dated_views_and_quarantine_reach_bioconductor() {
             }
         }
         reg.stop().await;
+    }
+}
+
+/// Review F9, F3, F16: upstream changes reach each tree. A version the
+/// upstream supersedes moves to its tree's `Archive/` and downloads from
+/// the upstream's tree Archive; a tree whose index is missing keeps what
+/// was known of it while the others update; a tree that fails fails the
+/// sync, keeping everything known; an upstream with no tree at all is
+/// unreachable, never an empty release.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_upstream_changes_reach_their_tree() {
+    for b in backends() {
+        let up = BiocUpstream::start().await;
+        let files = fixture(&up);
+        let reg = start(b).await;
+        let fast = json!({ "proxy": { "sync": "1s", "metadata_refresh": "1s" } });
+        proxy(&reg, "bioc-3-22", &up, "3.22", fast.clone()).await;
+        let anno = tree("bioc-3-22", "3.22", "data/annotation", "PACKAGES");
+        let soft = tree("bioc-3-22", "3.22", "bioc", "PACKAGES");
+        reg.wait_text(&anno, |t| t.contains("Version: 3.22.0\n"))
+            .await;
+
+        // Superseded upstream: listed in its tree's Archive, fetched there.
+        up.add_package("3.22", "data/annotation", "acmeAnno", "3.22.1", "");
+        reg.wait_text(&anno, |t| t.contains("Version: 3.22.1\n"))
+            .await;
+        reg.wait_text(
+            &tree("bioc-3-22", "3.22", "data/annotation", "Archive/acmeAnno/"),
+            |t| t.contains("acmeAnno_3.22.0.tar.gz"),
+        )
+        .await;
+        let old = reg
+            .get(&tree(
+                "bioc-3-22",
+                "3.22",
+                "data/annotation",
+                "Archive/acmeAnno/acmeAnno_3.22.0.tar.gz",
+            ))
+            .await;
+        assert_eq!(old.status, StatusCode::OK, "{}", text(&old));
+        assert_eq!(old.body, files["acmeAnno"]);
+        assert!(
+            up.requests().contains(
+                &"/packages/3.22/data/annotation/src/contrib/Archive/acmeAnno/acmeAnno_3.22.0.tar.gz"
+                    .to_owned()
+            ),
+            "{:?}",
+            up.requests()
+        );
+
+        // A tree missing upstream: the others update, it keeps its own,
+        // the packages no one fetched (listed from the upstream) included.
+        let exp = tree("bioc-3-22", "3.22", "data/experiment", "PACKAGES");
+        reg.wait_text(&exp, |t| t.contains("Package: acmeExp\n"))
+            .await;
+        up.set_tree_status("3.22", "data/experiment", Some(404));
+        up.add_package("3.22", "bioc", "acmeBio", "1.3.0", "Imports: acmeAnno\n");
+        reg.wait_text(&soft, |t| t.contains("Version: 1.3.0\n"))
+            .await;
+        reg.settle().await;
+        let s = stanzas(&text(&reg.get(&exp).await));
+        assert_eq!(s["acmeExp"]["Version"], "1.0.0", "{s:?}");
+        up.set_tree_status("3.22", "data/experiment", None);
+
+        // A tree failing: the sync fails whole, what is known stays.
+        let index = "/packages/3.22/data/annotation/src/contrib/PACKAGES.gz";
+        let asked = |up: &BiocUpstream| up.requests().iter().filter(|p| *p == index).count();
+        up.set_tree_status("3.22", "data/annotation", Some(500));
+        up.add_package("3.22", "bioc", "acmeBio", "1.4.0", "Imports: acmeAnno\n");
+        let before = asked(&up);
+        for _ in 0..200 {
+            if asked(&up) >= before + 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(asked(&up) >= before + 2, "two syncs ran");
+        reg.settle().await;
+        let now = text(&reg.get(&soft).await);
+        assert_eq!(stanzas(&now)["acmeBio"]["Version"], "1.3.0", "{now}");
+        assert_eq!(
+            stanzas(&text(&reg.get(&anno).await))["acmeAnno"]["Version"],
+            "3.22.1"
+        );
+        up.set_tree_status("3.22", "data/annotation", None);
+        reg.wait_text(&soft, |t| t.contains("Version: 1.4.0\n"))
+            .await;
+
+        // No tree at all: unreachable, not an empty release.
+        proxy(&reg, "bioc-3-30", &up, "3.30", json!({})).await;
+        for at in ["bioc", "books"] {
+            let r = reg.get(&tree("bioc-3-30", "3.30", at, "PACKAGES")).await;
+            assert_ne!(r.status, StatusCode::OK, "{at}: {}", text(&r));
+            assert_eq!(
+                r.header("x-openseat-error"),
+                Some("proxy.upstream_unreachable"),
+                "{at}: {}",
+                text(&r)
+            );
+        }
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F10 (INV-7): a private release repository answers the paths
+/// this story adds — another release's, `config.yaml`, a tree's index,
+/// an upload to another release by a stage-only token — exactly as a
+/// repository that does not exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_private_release_paths_answer_the_uniform_401() {
+    for b in backends() {
+        let reg = start(b).await;
+        let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+        assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "bioc-private", "kind": "hosted", "repo_type": "bioconductor",
+                        "visibility": "private", "config": { "params": params("3.22", "4.5") } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        publish(&reg, "bioc-private", "bioc", "acmeSecret", "0.1.0").await;
+        let same = |a: &Resp, b: &Resp, what: &str| {
+            assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{what}: {}", text(a));
+            assert_eq!(a.status, b.status, "{what}");
+            assert_eq!(
+                a.header("www-authenticate"),
+                b.header("www-authenticate"),
+                "{what}"
+            );
+            assert_eq!(a.header("content-type"), b.header("content-type"), "{what}");
+            assert_eq!(a.body, b.body, "{what}");
+        };
+        for rest in [
+            "packages/3.21/bioc/src/contrib/PACKAGES",
+            "packages/3.22/bioc/src/contrib/PACKAGES",
+            "packages/3.22/books/src/contrib/PACKAGES",
+            "packages/3.22/bioc/src/contrib/acmeSecret_0.1.0.tar.gz",
+            "config.yaml",
+        ] {
+            let private = reg.get(&format!("/default/bioc-private/{rest}")).await;
+            let missing = reg.get(&format!("/default/no-such-repo/{rest}")).await;
+            same(&private, &missing, rest);
+        }
+        // A stage-only token: an upload to another release learns nothing.
+        let u = reg.post("/api/v1/users", json!({ "login": "ci" })).await;
+        assert_eq!(u.status, StatusCode::CREATED, "{}", u.json());
+        let id = u.json()["id"].as_str().unwrap().to_owned();
+        let role = reg
+            .post(
+                &format!("/api/v1/users/{id}/roles"),
+                json!({ "role": "package_maintainer", "resource": "default/bioc-private/*" }),
+            )
+            .await;
+        assert!(role.status.is_success(), "{}", role.json());
+        let t = reg
+            .post(
+                "/api/v1/tokens",
+                json!({ "kind": "personal", "name": "ci", "owner": id, "grants": [
+                    { "action": "stage", "resource": "default/bioc-private/*" } ] }),
+            )
+            .await;
+        assert!(t.status.is_success(), "{}", t.json());
+        let token = t.json()["token"].as_str().unwrap().to_owned();
+        let wrong = reg
+            .send(
+                reg.http
+                    .put(format!(
+                        "{}/default/bioc-private/packages/3.21/bioc/src/contrib/acmeCi_1.0.0.tar.gz",
+                        reg.base
+                    ))
+                    .bearer_auth(&token)
+                    .body(source_package("acmeCi", "1.0.0", "")),
+            )
+            .await;
+        let read = reg
+            .send(
+                reg.http
+                    .get(format!("{}/default/bioc-private/config.yaml", reg.base))
+                    .bearer_auth(&token),
+            )
+            .await;
+        let anon = reg.get("/default/no-such-repo/config.yaml").await;
+        same(&wrong, &read, "stage-only upload to another release");
+        same(&read, &anon, "stage-only read");
+        reg.stop().await;
+    }
+}
+
+/// Review F12 (crit 4 on the proxy of crit 1): a closed day of a release
+/// proxy lists, in each tree, what it fetched by then (an open
+/// membership: the software tree, never fetched from, lists nothing); a
+/// day before its first observation is `snapshot.before_observation`.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_release_proxy_has_dated_views() {
+    for b in backends() {
+        let up = BiocUpstream::start().await;
+        let files = fixture(&up);
+        let (reg, clock) = start_at_day(b).await;
+        proxy(&reg, "bioc-3-22", &up, "3.22", json!({})).await;
+        reg.wait_text(
+            &tree("bioc-3-22", "3.22", "data/annotation", "PACKAGES"),
+            |t| t.contains("acmeAnno"),
+        )
+        .await;
+        let r = reg
+            .get(&tree(
+                "bioc-3-22",
+                "3.22",
+                "data/annotation",
+                "acmeAnno_3.22.0.tar.gz",
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        reg.wait_file_state("bioc-3-22", "acmeAnno", "3.22.0", "published")
+            .await;
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        let view = format!("bioc-3-22@{DAY}");
+        for (at, names) in [("bioc", vec![]), ("data/annotation", vec!["acmeAnno"])] {
+            let r = reg.get(&tree(&view, "3.22", at, "PACKAGES")).await;
+            assert_eq!(r.status, StatusCode::OK, "{at}: {}", text(&r));
+            let got = stanzas(&text(&r));
+            assert_eq!(
+                got.keys().map(String::as_str).collect::<Vec<_>>(),
+                names,
+                "{at}"
+            );
+        }
+        let r = reg
+            .get(&tree(
+                &view,
+                "3.22",
+                "data/annotation",
+                "acmeAnno_3.22.0.tar.gz",
+            ))
+            .await;
+        assert_eq!(r.body, files["acmeAnno"]);
+        let before = format!("bioc-3-22@{}", utc_date(midnight() - DAY_MS));
+        refused(
+            &reg.get(&tree(&before, "3.22", "bioc", "PACKAGES")).await,
+            StatusCode::NOT_FOUND,
+            "snapshot.before_observation",
+        );
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F13, F19: a malicious upstream file's first fetch is refused
+/// and never served, its decision carries the OSV Bioconductor advisory,
+/// and a `scanned_only` release proxy does not list it.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_proxied_malicious_file_is_refused() {
+    for b in backends() {
+        let up = BiocUpstream::start().await;
+        fixture(&up);
+        let evil = up.add_package("3.22", "bioc", "evilBio", "1.0.0", "");
+        let reg = start(b).await;
+        proxy(
+            &reg,
+            "bioc-3-22",
+            &up,
+            "3.22",
+            json!({ "proxy": { "index_mode": "scanned_only" } }),
+        )
+        .await;
+        let ok = reg
+            .get(&tree("bioc-3-22", "3.22", "bioc", "acmeBio_1.2.0.tar.gz"))
+            .await;
+        assert_eq!(ok.status, StatusCode::OK, "{}", text(&ok));
+        let path = tree("bioc-3-22", "3.22", "bioc", "evilBio_1.0.0.tar.gz");
+        let mut r = reg.get(&path).await;
+        for _ in 0..120 {
+            if r.status != StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            r = reg.get(&path).await;
+        }
+        assert!(r.status.is_client_error(), "{}: {}", r.status, text(&r));
+        assert_ne!(r.body, evil);
+        let id = reg
+            .wait_json_admin(
+                "/api/v1/orgs/default/repos/bioc-3-22/files?package=evilBio",
+                |l| l["items"][0]["id"].is_string(),
+            )
+            .await["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let d = reg
+            .wait_json_admin(&format!("/api/v1/decisions/{id}"), |d| {
+                ["rejected", "quarantined", "awaiting_review"]
+                    .contains(&d["state"].as_str().unwrap_or(""))
+            })
+            .await;
+        assert!(osv_found(&d), "{d}");
+        assert_eq!(
+            d["artifact"]["purl"], "pkg:bioconductor/evilBio@1.0.0",
+            "{d}"
+        );
+        let listed = reg
+            .wait_text(&tree("bioc-3-22", "3.22", "bioc", "PACKAGES"), |t| {
+                t.contains("Package: acmeBio\n")
+            })
+            .await;
+        assert!(!listed.contains("evilBio"), "{listed}");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F15: Bioconductor proxies take `[cran.proxy]`'s timings.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_bioconductor_proxies_take_the_cran_proxy_timings() {
+    for b in backends() {
+        let up = BiocUpstream::start().await;
+        fixture(&up);
+        let dir = tempfile::tempdir().unwrap();
+        osv_db(&dir.path().join("osv-db"));
+        let scanner = format!(
+            "[scanners.osv]\nrequired = true\nmedia_types = [\"{SRC}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\n",
+            dir.path().join("osv-db").display()
+        );
+        let timed = format!("{FAST}[cran.proxy]\nmetadata_refresh = \"2h\"\nsync = \"6h\"\n");
+        let text = config_text_timed(b, dir.path(), &scanner, &timed).await;
+        let reg = start_text(b, dir, &text).await;
+        let c = proxy(&reg, "bioc-3-22", &up, "3.22", json!({})).await;
+        assert_eq!(c["effective"]["metadata_refresh"], "2h", "{c}");
+        assert_eq!(c["effective"]["sync"], "6h", "{c}");
+        reg.stop().await;
+        up.stop();
     }
 }
 

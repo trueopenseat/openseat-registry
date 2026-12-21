@@ -290,12 +290,12 @@ fn params(list: Option<&Json>) -> Result<Vec<ParamDecl>, String> {
         let p = p.as_object().ok_or("repo_type(): each param is a dict")?;
         known_keys(p, "a param", PARAM_KEYS)?;
         let name = str_of(p, "name")?;
-        let lowercase = !name.is_empty()
-            && name.len() <= 32
+        let lowercase = name.len() <= 32
+            && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
         if !lowercase || PLACEHOLDERS.contains(&format!("{{{name}}}").as_str()) {
             return Err(format!(
-                "repo_type(): param `{name}` must be a lowercase name other than package, version and filename"
+                "repo_type(): param `{name}` must be a lowercase name, starting with a letter, other than package, version and filename"
             ));
         }
         if out.iter().any(|d| d.name == name) {
@@ -650,6 +650,9 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
 
     let aggregates = aggregates(d.get("aggregates"))?;
     let params = params(d.get("params"))?;
+    // A type that redirects unnormalised names rebuilds the path from the
+    // doc key, so the key must hold every hole (review F4).
+    let redirects = matches!(d.get("redirect_unnormalised"), Some(Json::Bool(true)));
     let mut routes = Vec::new();
     for r in d
         .get("routes")
@@ -689,11 +692,12 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
                 check_key(&key, &pattern, &aggregates)?;
                 let in_key = holes(&key);
                 // A repository parameter's placeholder is bound by the host
-                // (story 5.2): the key need not hold it.
+                // (story 5.2): the key need not hold it, unless the type
+                // redirects (the redirect is built from the key).
                 if let Some(h) = holes(&pattern).into_iter().find(|h| {
                     !PLACEHOLDERS.contains(&format!("{{{h}}}").as_str())
                         && !in_key.contains(h)
-                        && !params.iter().any(|p| p.name == *h)
+                        && (redirects || !params.iter().any(|p| p.name == *h))
                 }) {
                     return Err(format!(
                         "repo_type(): route `{pattern}`: `{{{h}}}` must be filled into the doc key"
@@ -857,6 +861,21 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(got.manifest.params[0].name, "release");
+        // Review F4: a type that redirects builds the path from the key,
+        // which then holds the parameter too.
+        let redirecting = |redirect: bool| {
+            parse(
+                &declared(json!({
+                    "routes": [{"method": "GET", "pattern": "packages/{release}/{package}/",
+                                "kind": "index_doc", "key": "{package}/"}],
+                    "params": [{"name": "release", "form": "minor_version"}],
+                    "redirect_unnormalised": redirect,
+                })),
+                &Apis::HOST,
+            )
+        };
+        assert!(redirecting(true).is_err());
+        redirecting(false).unwrap_or_else(|e| panic!("{e:?}"));
     }
 
     #[test]
@@ -879,6 +898,10 @@ mod tests {
             (
                 json!([{"name": "r", "form": "minor_version", "x": 1}]),
                 "an unknown key",
+            ),
+            (
+                json!([{"name": "_", "form": "minor_version"}]),
+                "no leading letter",
             ),
         ] {
             assert!(

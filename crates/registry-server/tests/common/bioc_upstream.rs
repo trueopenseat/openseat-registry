@@ -1,9 +1,10 @@
 //! A local bioconductor.org for `bioconductor` proxy tests (story 5.2):
 //! serves `/packages/<release>/<tree>/src/contrib/PACKAGES` (and `.gz`)
 //! listing each package's newest version in that release's tree, and the
-//! source tarballs, from memory on 127.0.0.1, laid out as
+//! source tarballs (the newest at the tree, older ones under
+//! `Archive/<package>/`), from memory on 127.0.0.1, laid out as
 //! bioconductor.org is. A small synthetic release (story 5.2 assumption):
-//! CI stays offline. It counts file requests.
+//! CI stays offline. It counts file requests and records every path asked.
 
 #![allow(dead_code)]
 
@@ -24,6 +25,10 @@ struct Inner {
     trees: Mutex<Trees>,
     file_hits: Mutex<BTreeMap<String, usize>>,
     file_delay_ms: AtomicU64,
+    /// (release, tree) → the status its index answers instead.
+    tree_status: Mutex<BTreeMap<(String, String), u16>>,
+    /// Every path asked, in order.
+    requests: Mutex<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -87,6 +92,21 @@ impl BiocUpstream {
         bytes
     }
 
+    /// Makes `release`'s `tree` index answer `status` (`None`: as usual).
+    pub fn set_tree_status(&self, release: &str, tree: &str, status: Option<u16>) {
+        let mut m = self.inner.tree_status.lock().unwrap();
+        let k = (release.to_owned(), tree.to_owned());
+        match status {
+            Some(s) => m.insert(k, s),
+            None => m.remove(&k),
+        };
+    }
+
+    /// Every path asked so far (`/packages/<release>/…`).
+    pub fn requests(&self) -> Vec<String> {
+        self.inner.requests.lock().unwrap().clone()
+    }
+
     pub fn set_file_delay(&self, ms: u64) {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
     }
@@ -134,11 +154,24 @@ async fn serve(
     State(s): State<Arc<Inner>>,
     Path((release, rest)): Path<(String, String)>,
 ) -> Response {
+    s.requests
+        .lock()
+        .unwrap()
+        .push(format!("/packages/{release}/{rest}"));
     let Some((tree, doc)) = rest.split_once("/src/contrib/") else {
         return (StatusCode::NOT_FOUND, "no such path").into_response();
     };
     match doc {
         "PACKAGES" | "PACKAGES.gz" => {
+            let status = s
+                .tree_status
+                .lock()
+                .unwrap()
+                .get(&(release.clone(), tree.to_owned()))
+                .copied();
+            if let Some(code) = status {
+                return (StatusCode::from_u16(code).unwrap(), "set by the test").into_response();
+            }
             let Some(text) = index_text(&s, &release, tree) else {
                 return (StatusCode::NOT_FOUND, "no such tree").into_response();
             };
@@ -151,6 +184,14 @@ async fn serve(
             e.finish().unwrap().into_response()
         }
         file => {
+            // `Archive/<package>/<file>`: a version older than the newest.
+            let (archived, file) = match file.strip_prefix("Archive/") {
+                Some(rest) => match rest.split_once('/') {
+                    Some((_, f)) => (true, f),
+                    None => return (StatusCode::NOT_FOUND, "no such file").into_response(),
+                },
+                None => (false, file),
+            };
             let Some((name, version)) = file
                 .strip_suffix(".tar.gz")
                 .and_then(|stem| stem.split_once('_'))
@@ -167,13 +208,18 @@ async fn serve(
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
             let trees = s.trees.lock().unwrap();
-            match trees
+            let versions = trees
                 .get(&(release.clone(), tree.to_owned()))
-                .and_then(|p| p.get(name))
-                .and_then(|v| v.get(version))
-            {
-                Some((bytes, _)) => bytes.clone().into_response(),
-                None => (StatusCode::NOT_FOUND, "no such file").into_response(),
+                .and_then(|p| p.get(name));
+            let newest = versions
+                .and_then(|v| v.keys().max_by_key(|v| version_key(v)))
+                .map(String::as_str);
+            // The newest at the tree, every other under its Archive.
+            match versions.and_then(|v| v.get(version)) {
+                Some((bytes, _)) if archived != (newest == Some(version)) => {
+                    bytes.clone().into_response()
+                }
+                _ => (StatusCode::NOT_FOUND, "no such file").into_response(),
             }
         }
     }
