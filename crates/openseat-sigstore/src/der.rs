@@ -101,6 +101,11 @@ pub fn oid(dotted: &str) -> Vec<u8> {
     if arcs.len() < 2 {
         return out;
     }
+    // Arcs that do not fit (no OID constant has them) give no OID rather
+    // than an overflow (fuzzing, ADR-006).
+    let Some(first) = arcs[0].checked_mul(40).and_then(|a| a.checked_add(arcs[1])) else {
+        return out;
+    };
     let mut push = |mut v: u64| {
         let mut tmp = vec![(v & 0x7f) as u8];
         v >>= 7;
@@ -111,7 +116,7 @@ pub fn oid(dotted: &str) -> Vec<u8> {
         tmp.reverse();
         out.extend(tmp);
     };
-    push(arcs[0] * 40 + arcs[1]);
+    push(first);
     for a in &arcs[2..] {
         push(*a);
     }
@@ -308,6 +313,12 @@ mod tests {
         ] {
             assert_eq!(rfc3339(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn oids_that_do_not_fit_give_none() {
+        assert!(oid("18446744073709551615.1").is_empty());
+        assert!(oid("2.18446744073709551615").is_empty());
     }
 
     #[test]

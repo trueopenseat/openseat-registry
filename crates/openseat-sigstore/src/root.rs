@@ -77,6 +77,10 @@ pub struct TrustRoot {
 /// `[attestations] trusted_root`.
 pub const PUBLIC_GOOD: &str = include_str!("../data/trusted_root.json");
 
+/// When [`PUBLIC_GOOD`] was read (2026-12-21T00:00:00Z), in seconds since
+/// the epoch: the start of its age (decision D5, the root-age gauge).
+pub const PUBLIC_GOOD_PINNED_AT: i64 = 1_797_811_200;
+
 fn validity(v: &Value) -> Result<Validity, String> {
     let start = v["start"]
         .as_str()

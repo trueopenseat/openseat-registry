@@ -818,7 +818,9 @@ pub async fn start_with_apis(
         },
     )
     .with_signer(signer)
-    .with_ext_pool(ext_pool);
+    .with_ext_pool(ext_pool)
+    // Story 7.2 (preview): provenance listed and served only when on.
+    .with_provenance(config.attestations.enabled);
     extensions.start(&repos, &store, &clock).await?;
     let lease = Arc::new(crate::lease::LeaseBackend {
         store: store.clone(),
@@ -941,6 +943,27 @@ pub async fn start_with_apis(
                 }
                 if let Err(e) = s.extensions.follow(&s.repos, &s.store).await {
                     tracing::warn!(code = %e.code, error = %e.message, "following repository type loads failed");
+                }
+            }
+        }));
+    }
+
+    // Story 7.2 (decision D5): the trust root's age, once a minute; the
+    // ops guide alerts on it (packaging/README.md).
+    {
+        let s = state.clone();
+        let mut rx = stop_rx.clone();
+        let pinned_at = config.attestations.pinned_at();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let now = s.clock.now() / 1000;
+                let age = u64::try_from(now.saturating_sub(pinned_at)).unwrap_or_default();
+                s.lease
+                    .metrics
+                    .attestations_root_age(std::time::Duration::from_secs(age));
+                tokio::select! {
+                    _ = rx.wait_for(|s| *s) => return,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
                 }
             }
         }));

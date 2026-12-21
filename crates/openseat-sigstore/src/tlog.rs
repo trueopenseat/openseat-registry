@@ -95,6 +95,24 @@ pub fn verify_checkpoint(
         .decode(lines.next()?)
         .ok()?;
     let hint = key_id.get(..4)?;
+    // Every line after the note is a well-formed signature line, ended by
+    // `\n`: nothing unsigned rides along (fuzzing found trailing bytes
+    // accepted and served; ADR-006).
+    if !sigs.ends_with('\n')
+        || !sigs.split_terminator('\n').all(|l| {
+            l.strip_prefix("\u{2014} ")
+                .and_then(|r| r.rsplit_once(' '))
+                .is_some_and(|(n, b)| {
+                    !n.is_empty()
+                        && !n.contains(char::is_whitespace)
+                        && base64::engine::general_purpose::STANDARD
+                            .decode(b)
+                            .is_ok_and(|raw| raw.len() > 4)
+                })
+        })
+    {
+        return None;
+    }
     let signed = sigs.split_terminator('\n').any(|l| {
         let Some(rest) = l.strip_prefix("\u{2014} ") else {
             return false;

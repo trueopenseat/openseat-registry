@@ -415,6 +415,34 @@ jobs:
   # own id-token (audience openseat-registry) for a 15-minute token,
   # uploads with it, and checks a request after the expiry gets 401. The
   # test fails here if the job has no id-token.
+  # ADR-006 (story 7.2, decision D1): the Sigstore verifier's fuzz targets
+  # (DER reader, certificate reader, transparency-log checks, `verify` over
+  # mutants of the real sampleproject attestation), 60 s each from the
+  # committed seeds (crash regressions among them). A crash fails the job
+  # and uploads its input.
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nightly and cargo-fuzz 0.13.2
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz der, cert, tlog and verify for 60 s each
+        working-directory: crates/openseat-sigstore
+        run: |
+          for t in der cert tlog verify; do
+            mkdir -p "$RUNNER_TEMP/corpus/$t"
+            cargo +nightly fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=60
+          done
+      - name: Crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: crates/openseat-sigstore/fuzz/artifacts
+          if-no-files-found: ignore
+
   trusted-publishing-github:
     runs-on: ubuntu-24.04
     permissions:

@@ -139,24 +139,30 @@ impl<'a> Cert<'a> {
         let [tbs, outer_alg, sig] = outer.as_slice() else {
             return None;
         };
-        if tbs.tag != der::SEQUENCE || outer_alg.tag != der::SEQUENCE || sig.tag != der::BIT_STRING
+        if tbs.tag != der::SEQUENCE
+            || outer_alg.tag != der::SEQUENCE
+            || sig.tag != der::BIT_STRING
+            || sig.value.first() != Some(&0)
         {
             return None;
         }
         let tbs = *tbs;
-        let mut parts = der::children(tbs.value)?.into_iter().peekable();
-        if parts.peek().is_some_and(|t| t.tag == 0xa0) {
-            parts.next();
+        let mut parts = der::children(tbs.value)?.into_iter();
+        // Exactly X.509 v3 (`[0] INTEGER 2`): extensions need it, and an
+        // unread version is where readers differ (ADR-006 parser
+        // agreement found it).
+        if parts.next()?.raw != [0xa0, 0x03, der::INTEGER, 0x01, 0x02] {
+            return None;
         }
         let _serial = parts.next().filter(|t| t.tag == der::INTEGER)?;
         let alg = parts.next().filter(|t| t.tag == der::SEQUENCE)?;
         if alg.raw != outer_alg.raw {
             return None;
         }
-        let issuer = parts.next().filter(|t| t.tag == der::SEQUENCE)?;
+        let issuer = parts.next().filter(|t| name_ok(t))?;
         let validity = parts.next().filter(|t| t.tag == der::SEQUENCE)?;
-        let subject = parts.next().filter(|t| t.tag == der::SEQUENCE)?;
-        let spki = parts.next().filter(|t| t.tag == der::SEQUENCE)?;
+        let subject = parts.next().filter(|t| name_ok(t))?;
+        let spki = parts.next().filter(|t| spki_ok(t))?;
         let times = der::children(validity.value)?;
         let (not_before, not_after) = match times.as_slice() {
             [a, b] => (der::time(a)?, der::time(b)?),
@@ -280,6 +286,47 @@ impl<'a> Cert<'a> {
         }
         Some(der::encode(der::SEQUENCE, &body))
     }
+}
+
+/// Whether `t` is an RFC 5280 `Name`: a SEQUENCE of non-empty SETs of
+/// `SEQUENCE { OID, value }` (ADR-006 parser agreement: an issuer is
+/// compared by its bytes, so it must be read as every reader reads it).
+fn name_ok(t: &Tlv<'_>) -> bool {
+    if t.tag != der::SEQUENCE {
+        return false;
+    }
+    let Some(rdns) = der::children(t.value) else {
+        return false;
+    };
+    rdns.iter().all(|rdn| {
+        rdn.tag == der::SET
+            && der::children(rdn.value).is_some_and(|atvs| {
+                !atvs.is_empty()
+                    && atvs.iter().all(|a| {
+                        a.tag == der::SEQUENCE
+                            && der::children(a.value).is_some_and(
+                                |f| matches!(f.as_slice(), [oid, _] if oid.tag == der::OID),
+                            )
+                    })
+            })
+    })
+}
+
+/// Whether `t` is a `SubjectPublicKeyInfo`: `SEQUENCE { SEQUENCE { OID,
+/// params? }, BIT STRING }` (ADR-006 parser agreement).
+fn spki_ok(t: &Tlv<'_>) -> bool {
+    t.tag == der::SEQUENCE
+        && der::children(t.value).is_some_and(|f| match f.as_slice() {
+            [alg, key] => {
+                alg.tag == der::SEQUENCE
+                    && key.tag == der::BIT_STRING
+                    && key.value.first() == Some(&0)
+                    && der::children(alg.value).is_some_and(
+                        |a| matches!(a.as_slice(), [oid] | [oid, _] if oid.tag == der::OID),
+                    )
+            }
+            _ => false,
+        })
 }
 
 /// The key of a DER SubjectPublicKeyInfo, with nothing after any of its

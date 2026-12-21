@@ -26,6 +26,8 @@ test-signer = ["dep:rcgen", "dep:time"]
 
 [dev-dependencies]
 openseat-sigstore = { path = ".", features = ["test-signer"] }
+# ADR-006: parser agreement (tests/parser_agreement.rs).
+x509-parser.workspace = true
 
 [lints]
 workspace = true

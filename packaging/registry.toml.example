@@ -65,3 +65,11 @@ roles = ["serve", "scheduler"]
 #   "https://github.com/ossf/malicious-packages/archive/refs/heads/main.tar.gz",
 # ]
 # refresh = "6h"
+
+# --- PEP 740 attestations (preview; packaging/README.md, "Attestations") ----
+# [attestations]
+# # Preview in 1.0 (ADR-006). On by default; off refuses uploads carrying
+# # attestations and serves no provenance.
+# enabled = true
+# # A newer Sigstore trust root after a key rotation (see the README).
+# # trusted_root = "/etc/openseat-registry/sigstore-trusted-root.json"

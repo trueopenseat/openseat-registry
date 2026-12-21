@@ -65,8 +65,8 @@ def render_root(ctx, names):              # -> [doc(...), ...]
   renders return under its `key`; a render may return only the keys its
   routes declare (`render_package` the `{package}` ones, `render_root` the
   others).
-- A `provenance` route (`{package}`, `{version}` and `{filename}` in its
-  pattern) serves the PEP 740 provenance object of that file, which the
+- A `provenance` route (**preview** in 1.0, ADR-006; GET only, with
+  `{package}`, `{version}` and `{filename}` in its pattern) serves the PEP 740 provenance object of that file, which the
   host renders from the attestations stored for its digest, through the
   file's own gate; a file without one is not found. A `form_upload`
   route's `form` may name an `attestations` field (with `sha256`): the

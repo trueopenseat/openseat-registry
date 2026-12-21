@@ -443,9 +443,18 @@ impl Default for ProxyTimingCfg {
 }
 
 /// `[attestations]` (E07 story 7.2; config-schema.json `attestations`).
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+/// **Preview** in 1.0 (owner decision 2026-12-21, ADR-006): PEP 740
+/// verification ships, labelled preview until an external security review.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AttestationsCfg {
+    /// Whether uploads may carry PEP 740 attestations and the Integrity API
+    /// and `provenance` keys serve them (preview). On by default: PEP 740
+    /// is in the PRD's 1.0 scope (E07). Off, an upload with attestations is
+    /// refused (`attestation.invalid`, reason `disabled`) and none are
+    /// listed or served.
+    #[serde(skip_serializing_if = "is_true")]
+    pub enabled: bool,
     /// A Sigstore `trusted_root.json` that replaces the public-good trust
     /// root pinned in this release (a private Sigstore, or a newer root
     /// after a key rotation). Verification never contacts Sigstore.
@@ -453,7 +462,35 @@ pub struct AttestationsCfg {
     pub trusted_root: Option<PathBuf>,
 }
 
+impl Default for AttestationsCfg {
+    fn default() -> Self {
+        AttestationsCfg {
+            enabled: true,
+            trusted_root: None,
+        }
+    }
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 impl AttestationsCfg {
+    /// When the trust root in use was pinned, in seconds since the epoch:
+    /// the embedded root's pin date, or the `trusted_root` file's
+    /// modification time (decision D5: the `registry.attestations.root_age`
+    /// gauge counts from it).
+    pub fn pinned_at(&self) -> i64 {
+        let mtime = self.trusted_root.as_ref().and_then(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+        });
+        mtime.unwrap_or(openseat_sigstore::root::PUBLIC_GOOD_PINNED_AT)
+    }
+
     /// The trust root uploads are verified against.
     pub fn load(&self) -> Result<openseat_sigstore::TrustRoot, Error> {
         match &self.trusted_root {
@@ -1477,6 +1514,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 7.2 (owner decision D1, D5): attestations are a preview that is
+    /// on unless turned off; the trust root's age counts from the embedded
+    /// pin date, or from a replacement file's modification time.
+    #[test]
+    fn attestations_default_on_and_the_roots_pin_date() {
+        let c = parse("").unwrap();
+        assert!(c.attestations.enabled);
+        assert_eq!(
+            c.attestations.pinned_at(),
+            openseat_sigstore::root::PUBLIC_GOOD_PINNED_AT
+        );
+        let off = parse("[attestations]\nenabled = false\n").unwrap();
+        assert!(!off.attestations.enabled);
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let file = AttestationsCfg {
+            enabled: true,
+            trusted_root: Some(f.path().to_path_buf()),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((now - file.pinned_at()).abs() < 60, "{}", file.pinned_at());
+    }
 
     /// E07 story 7.1 crit 6: without proxy timing keys, `check` prints
     /// the PyPI proxy's metadata refresh interval and sync cadence at their

@@ -25,6 +25,13 @@ pub(super) const PREDICATE_TYPES: &[&str] = &[PYPI_PUBLISH_V1, SLSA_PROVENANCE_V
 /// trusted-publishing one (as on PyPI, only trusted publishers attest).
 pub(super) const NOT_TRUSTED_PUBLISHING: &str = "not_trusted_publishing";
 
+/// The reason of an attestation uploaded while `[attestations] enabled`
+/// is off (story 7.2, preview).
+pub(super) const DISABLED: &str = "disabled";
+
+/// The header that marks a preview surface (story 7.2: the Integrity API).
+pub(super) const PREVIEW_HEADER: &str = "x-openseat-preview";
+
 /// More attestations than predicate types cannot be one each.
 const MAX_ATTESTATIONS: usize = 8;
 
@@ -280,6 +287,14 @@ pub(super) async fn verify(
 ) -> Result<Vec<PendingAttestation>, Refusal> {
     if is_none(raw) {
         return Ok(Vec::new());
+    }
+    // Preview (owner decision D1): an operator may turn it off.
+    if !state.config.attestations.enabled {
+        return Err(fail(
+            DISABLED,
+            "this registry does not take PEP 740 attestations (`[attestations] enabled = false`)",
+        )
+        .into());
     }
     // Review F31: who may attest is decided before the field is parsed.
     if c.kind != CallerKind::Federated {

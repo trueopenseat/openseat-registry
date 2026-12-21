@@ -410,7 +410,13 @@ async fn provenance(
             inm,
         )
         .await?;
-    Ok(stored_response(r, served, head))
+    let mut resp = stored_response(r, served, head);
+    // A preview surface in 1.0 (owner decision D1, ADR-006).
+    resp.headers_mut().insert(
+        super::attest::PREVIEW_HEADER,
+        HeaderValue::from_static("pep740-attestations"),
+    );
+    Ok(resp)
 }
 
 /// `Range: bytes=a-b` or `bytes=a-` (one range); anything else is ignored.

@@ -541,7 +541,14 @@ fn check_deps() -> Result<(), Vec<String>> {
 /// F17), so `cargo update` cannot move them unreviewed.
 const PINNED: &[(&str, &[&str])] = &[(
     "openseat-sigstore",
-    &["rustls-webpki", "rustls-pki-types", "rcgen", "time", "sha2"],
+    &[
+        "rustls-webpki",
+        "rustls-pki-types",
+        "rcgen",
+        "time",
+        "sha2",
+        "x509-parser",
+    ],
 )];
 
 /// One message per dependency of `name` that [`PINNED`] requires exact

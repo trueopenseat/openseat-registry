@@ -52,6 +52,11 @@ pub struct Setup {
 }
 
 pub async fn start(b: Backend) -> Setup {
+    start_cfg(b, "").await
+}
+
+/// [`start`] with `attestations` more lines of `[attestations]`.
+pub async fn start_cfg(b: Backend, attestations: &str) -> Setup {
     let ci = CiIssuer::start().await;
     let sig = TestSigstore::new();
     let root = tempfile::NamedTempFile::new()
@@ -61,7 +66,7 @@ pub async fn start(b: Backend) -> Setup {
         .unwrap();
     std::fs::write(&root, combined_root(&sig)).unwrap();
     let extra = format!(
-        "[attestations]\ntrusted_root = \"{}\"\n[auth.federation]\njwks_min_refresh = \"0s\"\n[[auth.federation.issuers]]\nissuer = \"{}\"\nsubject_claims = [\"repository\", \"repository_owner\", \"sub\"]\n",
+        "[attestations]\ntrusted_root = \"{}\"\n{attestations}\n[auth.federation]\njwks_min_refresh = \"0s\"\n[[auth.federation.issuers]]\nissuer = \"{}\"\nsubject_claims = [\"repository\", \"repository_owner\", \"sub\"]\n",
         root.display(),
         ci.issuer
     );

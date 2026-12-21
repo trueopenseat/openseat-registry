@@ -211,6 +211,10 @@ pub struct Repos<S> {
     view_renders: Arc<std::sync::atomic::AtomicU64>,
     /// When this process last queued each proxy's `proxy.sync`.
     last_sync: Arc<std::sync::Mutex<std::collections::HashMap<RepoId, Instant>>>,
+    /// Story 7.2 (preview, owner decision D1): whether stored attestations
+    /// are listed (`provenance`) and served (Integrity API). Off, pages
+    /// list none and the Integrity API answers not found.
+    provenance: bool,
 }
 
 /// How long a root render with aggregates waits after a package render
@@ -256,7 +260,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
+            provenance: true,
         }
+    }
+
+    /// Whether provenance is listed and served (`[attestations] enabled`;
+    /// story 7.2, preview).
+    #[must_use]
+    pub fn with_provenance(mut self, enabled: bool) -> Self {
+        self.provenance = enabled;
+        self
     }
 
     /// Proxy behaviour: first-fetch limits, the wake-up shared with the
@@ -529,6 +542,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Served::Blob(dl) = served else {
             return Err(no_provenance());
         };
+        if !self.provenance {
+            return Err(no_provenance());
+        }
         let m = &dl.file.membership;
         // A proxied file has none in 1.0 (E07 note); a member repository
         // that is gone has none either.
@@ -1507,6 +1523,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let hosted: Vec<registry_store::FileKey> = files
             .iter()
+            .filter(|_| self.provenance)
             .filter(|f| !proxies.contains(&f.membership.repo_id))
             .map(key)
             .collect();

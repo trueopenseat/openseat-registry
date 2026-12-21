@@ -116,6 +116,8 @@ async fn crit1_a_valid_attestation_publishes_with_provenance() {
                 r.header("content-type"),
                 Some("application/vnd.pypi.integrity.v1+json")
             );
+            // A preview surface in 1.0 (owner decision D1).
+            assert_eq!(r.header("x-openseat-preview"), Some("pep740-attestations"));
             let prov = r.json();
             assert_eq!(prov["version"], 1);
             let bundles = prov["attestation_bundles"].as_array().unwrap();
@@ -1187,6 +1189,75 @@ async fn a_refusal_whose_audit_fails_still_refuses() {
         );
         assert!(reg.files("py", "acmeutils").await.is_empty());
         assert!(events_of(reg, before, "artifact.staged").await.is_empty());
+        s.reg.stop().await;
+    }
+}
+
+/// Owner decision D1: attestations are a preview an operator may turn off
+/// (`[attestations] enabled = false`): uploads carrying them are refused
+/// (`disabled`), and stored ones are neither listed nor served.
+#[tokio::test(flavor = "multi_thread")]
+async fn attestations_are_a_preview_an_operator_can_turn_off() {
+    use registry_store::{Attestation, FileKey, LifecycleRepo, Outbox, TrustWrite};
+    for b in backends() {
+        let s = attest::start_cfg(b, "enabled = false").await;
+        let reg = &s.reg;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        let tok = attest::tp_token(reg, &s.ci, json!({})).await;
+        let d = Dist::new("acmeutils", "1.0");
+        let (wn, wheel) = (d.wheel_name(), d.wheel());
+        let att = attest::attest(&s.sig, &attest::acme_signer(&s.ci), &wn, &wheel);
+        let r = attest::upload(
+            reg,
+            "py",
+            &tok,
+            ("acmeutils", "1.0", &wn),
+            &wheel,
+            &json!([att]),
+        )
+        .await;
+        let p = problem(&r, StatusCode::BAD_REQUEST, "attestation.invalid");
+        assert_eq!(p["openseat"]["reason"], "disabled", "{p}");
+        // A record stored for a published file (as one taken while the
+        // preview was on) is not served, and a later render lists none.
+        pypi::publish(reg, "py", &d, false).await;
+        let files = reg.files("py", "acmeutils").await;
+        let f = files
+            .iter()
+            .find(|f| f["filename"] == wn.as_str() || f["artifact"]["filename"] == wn.as_str())
+            .unwrap_or_else(|| panic!("{files:?}"));
+        let repo = reg.admin_get("/api/v1/orgs/default/repos/py").await.json();
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Attestation(Attestation {
+            id: registry_types::id::RowId::new(),
+            created_at: 1,
+            file: FileKey {
+                repo_id: repo["id"].as_str().unwrap().parse().unwrap(),
+                package: "acmeutils".into(),
+                version: "1.0".into(),
+                filename: wn.clone(),
+                digest: f["artifact"]["digest"].as_str().unwrap().parse().unwrap(),
+            },
+            predicate_type: PYPI_PUBLISH_V1.into(),
+            bundle_digest: f["artifact"]["digest"].as_str().unwrap().parse().unwrap(),
+            publisher: json!({ "kind": "GitHub" }),
+            verified_at: 1,
+            integrated_time: 1,
+            log_index: 1,
+            created_by_kind: "system".into(),
+            created_by_id: None,
+        }));
+        reg.state().store.write_outbox(ob, 1).await.unwrap();
+        let r = reg.get(&integrity("py", "acmeutils", "1.0", &wn)).await;
+        problem(&r, StatusCode::NOT_FOUND, "request.not_found");
+        pypi::publish(reg, "py", &Dist::new("acmeutils", "2.0"), false).await;
+        let page = wait_page(reg, "/default/py/simple/acmeutils/", |p| {
+            filenames(p).len() == 2
+        })
+        .await;
+        for f in page["files"].as_array().unwrap() {
+            assert!(f.get("provenance").is_none(), "{f}");
+        }
         s.reg.stop().await;
     }
 }

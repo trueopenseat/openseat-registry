@@ -413,6 +413,21 @@ fn a_checkpoint_of_another_origin_or_signer_is_refused() {
         refused(&crlf, &public_good(), &expect(WHEEL, sha)),
         reason::TRANSPARENCY_LOG
     );
+    // Bytes after the signature line (found by fuzzing): not signed, so
+    // never stored or served.
+    for tail in ["junk", "\u{2014} \n", "\n", "\u{2014} other !!!!\n"] {
+        let mut a = att.clone();
+        let env = at(
+            &mut a,
+            &entry_path(&["inclusionProof", "checkpoint", "envelope"]),
+        );
+        *env = Value::from(format!("{}{tail}", env.as_str().unwrap()));
+        assert_eq!(
+            refused(&a, &public_good(), &expect(WHEEL, sha)),
+            reason::TRANSPARENCY_LOG,
+            "{tail:?}"
+        );
+    }
 }
 
 /// G5: a checkpoint the log signed for another tree than the proof's, or
