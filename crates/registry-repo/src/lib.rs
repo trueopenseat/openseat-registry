@@ -8,6 +8,7 @@ pub mod ext_pool;
 pub mod proxy;
 pub mod sbom;
 pub mod settings;
+pub mod sysreqs;
 pub mod types;
 pub mod upstream;
 pub mod views;
@@ -209,6 +210,10 @@ pub struct Repos<S> {
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
+    /// Aggregate parts root renders read from the blob store, and copied
+    /// from the previous document (story 5.3 splice).
+    parts_read: Arc<std::sync::atomic::AtomicU64>,
+    parts_spliced: Arc<std::sync::atomic::AtomicU64>,
     /// When this process last queued each proxy's `proxy.sync`.
     last_sync: Arc<std::sync::Mutex<std::collections::HashMap<RepoId, Instant>>>,
     /// Story 7.2 (preview, owner decision D1): whether stored attestations
@@ -259,6 +264,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
             provenance: true,
         }
@@ -1083,6 +1090,57 @@ impl<S: Store + Send + Sync> Repos<S> {
             .map(|d| Served::Blob(Box::new(d)))
     }
 
+    /// Records that a download of `package` `version` wanted `wanted` (a
+    /// blob preference's demand, story 5.3) and got another file: one
+    /// `binary.requested` event per key and UTC day (E06 reads them by
+    /// cursor), against `repo`, the repository whose file was served (a
+    /// virtual's member). Returns whether this was the day's first.
+    pub async fn record_binary_demand(
+        &self,
+        repo: &Repository,
+        package: &str,
+        version: &str,
+        filename: &str,
+        wanted: &BTreeMap<String, String>,
+        requested: Option<&str>,
+    ) -> Result<bool> {
+        let now = self.clock.now();
+        let mut payload = serde_json::json!({
+            "package": package,
+            "version": version,
+            "filename": filename,
+        });
+        // Review F42: the virtual the client asked through, when `repo` is
+        // its member (in `repo`'s organisation).
+        if let Some(name) = requested {
+            payload["requested_repo"] = serde_json::json!(name);
+        }
+        for (k, v) in wanted {
+            payload[k] = serde_json::json!(v);
+        }
+        let event = registry_store::NewEvent::new(
+            registry_types::event::BINARY_REQUESTED,
+            &Principal::system(),
+            registry_types::event::subject::PACKAGE,
+            package,
+            payload,
+        )
+        .repo(repo.org_id, repo.id)
+        .package(package);
+        let demand = registry_store::BinaryDemand {
+            repo_id: repo.id,
+            package: package.to_owned(),
+            version: version.to_owned(),
+            // A BTreeMap serialises with its keys sorted: canonical.
+            wanted: serde_json::to_string(wanted).unwrap_or_default(),
+            day: registry_types::time::utc_date(now),
+        };
+        Ok(self
+            .store
+            .record_binary_demand(&demand, event, MAX_DEMAND_KEYS_PER_DAY, now)
+            .await?)
+    }
+
     /// Renders and stores `repo`'s root docs now, in the caller's task
     /// rather than through an `index.render` job: a new repository's root
     /// answers as soon as its creation is acknowledged, without waiting
@@ -1121,6 +1179,14 @@ impl<S: Store + Send + Sync> Repos<S> {
         if let Some(date) = date {
             return self.render_dated(repo.as_ref(), date, package, all).await;
         }
+        if let Some(import) = job
+            .payload
+            .get("import_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+        {
+            return self.render_import(import).await;
+        }
         let repo = repo.ok_or_else(|| {
             Error::new(RegistryCode::RequestInvalid, "render job without repo_id")
         })?;
@@ -1141,6 +1207,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         if repo.kind != RepoKind::Virtual {
             for v in self.store.virtuals_with_member(repo.id).await? {
                 ob.job(registry_store::kinds::render_job(v, package));
+            }
+        }
+        // A proxy package an import picked (story 5.3): the import's view
+        // follows its files (fetched, published, quarantined).
+        if repo.kind == RepoKind::Proxy
+            && let Some(p) = package
+        {
+            for i in self.store.imports_with_package(repo.id, p).await? {
+                ob.job(import_render_job(repo.id, i, self.clock.now()));
             }
         }
         Ok(ob)
@@ -1248,7 +1323,11 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// The files one package's documents are rendered from.
-    async fn package_files(&self, repo: &Repository, pkg: &str) -> Result<Vec<MemberFileView>> {
+    pub(crate) async fn package_files(
+        &self,
+        repo: &Repository,
+        pkg: &str,
+    ) -> Result<Vec<MemberFileView>> {
         let mode = if repo.kind == RepoKind::Proxy {
             settings::RepoSettings::parse(repo.kind, &repo.config)
                 .map(|s| s.index_mode)
@@ -1364,6 +1443,57 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
+    /// How many aggregate parts root renders read from the blob store,
+    /// and how many they copied from the previous document (story 5.3).
+    pub fn aggregate_parts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.parts_read.load(Relaxed),
+            self.parts_spliced.load(Relaxed),
+        )
+    }
+
+    /// The previous assembled doc under `key` and its layout, when the
+    /// layout describes that doc (else `None`: every part is read).
+    async fn previous_layout(
+        &self,
+        repo: &Repository,
+        key: &str,
+    ) -> Result<Option<(BTreeMap<String, PartAt>, Vec<u8>)>> {
+        let (Some(doc), Some(layout)) = (
+            self.store.index_doc(repo.id, key, DEFAULT_VARIANT).await?,
+            self.store.index_doc(repo.id, key, LAYOUT_VARIANT).await?,
+        ) else {
+            return Ok(None);
+        };
+        let layout: serde_json::Value =
+            serde_json::from_slice(&self.doc_bytes(layout.digest).await?).unwrap_or_default();
+        if layout["doc"].as_str() != Some(doc.digest.hex().as_str()) {
+            return Ok(None);
+        }
+        let body = self.doc_bytes(doc.digest).await?;
+        let mut out = BTreeMap::new();
+        for row in layout["parts"].as_array().into_iter().flatten() {
+            let (Some(pkg), Some(d), Some(offset), Some(len)) = (
+                row[0].as_str(),
+                row[1].as_str().and_then(Digest::from_hex),
+                row[2].as_u64().and_then(|n| usize::try_from(n).ok()),
+                row[3].as_u64().and_then(|n| usize::try_from(n).ok()),
+            ) else {
+                return Ok(None);
+            };
+            out.insert(
+                pkg.to_owned(),
+                PartAt {
+                    digest: d,
+                    offset,
+                    len,
+                },
+            );
+        }
+        Ok(Some((out, body)))
+    }
+
     /// A stored document's bytes.
     pub(crate) async fn doc_bytes(&self, digest: Digest) -> Result<Vec<u8>> {
         use futures_util::StreamExt;
@@ -1427,7 +1557,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             stored = self.store.index_doc_parts(repo.id).await?;
         }
-        let mut parts: Parts = BTreeMap::new();
+        // Story 5.3 (story 5.1 review F17): splice. Each aggregate doc is
+        // stored with its layout (every part's package, digest and place);
+        // a part whose digest is unchanged is copied out of the previous
+        // doc, and only changed or new parts are read.
+        let mut digests: BTreeMap<String, BTreeMap<String, Digest>> = BTreeMap::new();
         for d in stored {
             let Some(pkg) = d.variant.strip_prefix("part:") else {
                 continue;
@@ -1435,13 +1569,36 @@ impl<S: Store + Send + Sync> Repos<S> {
             if !listed.contains(pkg) {
                 continue;
             }
-            let bytes = self.doc_bytes(d.digest).await?;
-            parts
+            digests
                 .entry(d.doc_key)
                 .or_default()
-                .insert(pkg.to_owned(), bytes);
+                .insert(pkg.to_owned(), d.digest);
         }
-        let docs = assemble(aggregates, &parts);
+        let mut parts: Parts = BTreeMap::new();
+        for (key, wanted) in &digests {
+            let previous = self.previous_layout(repo, key).await?;
+            let mut out = BTreeMap::new();
+            for (pkg, digest) in wanted {
+                let reused = previous.as_ref().and_then(|(layout, body)| {
+                    let at = layout.get(pkg).filter(|p| p.digest == *digest)?;
+                    part_bytes(body, at)
+                });
+                let counter = if reused.is_some() {
+                    &self.parts_spliced
+                } else {
+                    &self.parts_read
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let bytes = match reused {
+                    Some(b) => b,
+                    None => self.doc_bytes(*digest).await?,
+                };
+                out.insert(pkg.clone(), bytes);
+            }
+            parts.insert(key.clone(), out);
+        }
+        let mut docs = assemble(aggregates, &parts);
+        docs.extend(layouts(aggregates, &parts, &digests));
         // A placeholder aggregate (one per binary target) whose parts are
         // all gone takes its documents with it.
         for d in self.store.list_index_docs(repo.id).await? {
@@ -1456,9 +1613,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                             .is_some_and(|g| types::match_pattern(g, &d.doc_key).is_some()))
             });
             if ours {
-                self.store
-                    .delete_index_doc(repo.id, &d.doc_key, DEFAULT_VARIANT, seq)
-                    .await?;
+                for variant in [DEFAULT_VARIANT, LAYOUT_VARIANT] {
+                    self.store
+                        .delete_index_doc(repo.id, &d.doc_key, variant, seq)
+                        .await?;
+                }
             }
         }
         Ok(docs)
@@ -1697,6 +1856,22 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 }
 
+/// The most binary-demand keys one repository records a UTC day (review
+/// F6): past it, fallbacks that day are served and not recorded.
+pub const MAX_DEMAND_KEYS_PER_DAY: u32 = 10_000;
+
+/// Renders an import's view (story 5.3), debounced as root renders are:
+/// the renders a seed's fetches cause share one.
+pub(crate) fn import_render_job(
+    repo: RepoId,
+    import: RowId,
+    now: registry_types::Millis,
+) -> registry_store::NewJob {
+    let mut job = registry_store::kinds::import_render_job(repo, import);
+    job.not_before = Some(now + ROOT_RENDER_DEBOUNCE_MS);
+    job
+}
+
 /// Parts of aggregate docs: concrete aggregate key → package → bytes.
 pub(crate) type Parts = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
 
@@ -1752,18 +1927,10 @@ pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<ty
             keys.push(k);
         }
         for key in keys {
-            let mut body = Vec::new();
-            for (i, part) in parts
+            let body = parts
                 .get(key)
-                .into_iter()
-                .flat_map(|p| p.values())
-                .enumerate()
-            {
-                if i > 0 {
-                    body.extend_from_slice(a.separator.as_bytes());
-                }
-                body.extend_from_slice(part);
-            }
+                .map(|p| assemble_one(a, p))
+                .unwrap_or_default();
             if let Some(gz) = a.gzip_for(key) {
                 out.push(types::Doc {
                     key: gz,
@@ -1781,6 +1948,76 @@ pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<ty
         }
     }
     out
+}
+
+/// The variant an aggregate doc's layout is stored under (story 5.3):
+/// never negotiated, never served.
+pub(crate) const LAYOUT_VARIANT: &str = "layout";
+
+/// Where one part sits in an assembled aggregate doc.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartAt {
+    pub digest: Digest,
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// The layout docs of `parts` (story 5.3): for each concrete aggregate
+/// key, the assembled body's digest and each part's package, digest,
+/// offset and length, as JSON.
+pub(crate) fn layouts(
+    aggregates: &[types::Aggregate],
+    parts: &Parts,
+    digests: &BTreeMap<String, BTreeMap<String, Digest>>,
+) -> Vec<types::Doc> {
+    let mut out = Vec::new();
+    for (key, ps) in parts {
+        let Some(a) = aggregates.iter().find(|a| a.matches(key).is_some()) else {
+            continue;
+        };
+        let mut offset = 0usize;
+        let mut rows = Vec::new();
+        for (i, (pkg, bytes)) in ps.iter().enumerate() {
+            if i > 0 {
+                offset += a.separator.len();
+            }
+            if let Some(d) = digests.get(key).and_then(|m| m.get(pkg)) {
+                rows.push(serde_json::json!([pkg, d.hex(), offset, bytes.len()]));
+            }
+            offset += bytes.len();
+        }
+        let body = assemble_one(a, ps);
+        let doc = serde_json::json!({
+            "doc": registry_blob::digest_of(&body).hex(),
+            "parts": rows,
+        });
+        out.push(types::Doc {
+            key: key.clone(),
+            variant: LAYOUT_VARIANT.to_owned(),
+            media_type: "application/json".to_owned(),
+            bytes: doc.to_string().into_bytes(),
+        });
+    }
+    out
+}
+
+/// The bytes `at` names in a previous body; `None` when they are not
+/// there (review F17: a corrupt layout is a miss, never a panic).
+fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
+    let end = at.offset.checked_add(at.len)?;
+    body.get(at.offset..end).map(<[u8]>::to_vec)
+}
+
+/// One aggregate doc's body: its parts in package order, joined.
+fn assemble_one(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (i, part) in ps.values().enumerate() {
+        if i > 0 {
+            body.extend_from_slice(a.separator.as_bytes());
+        }
+        body.extend_from_slice(part);
+    }
+    body
 }
 
 /// A gzip of `bytes` with no name and mtime 0: deterministic.
@@ -1862,5 +2099,19 @@ mod tests {
         assert!(if_none_match_hits(&format!("\"x\", {tag}"), &tag));
         assert!(if_none_match_hits("*", &tag));
         assert!(!if_none_match_hits("\"sha256:00\"", &tag));
+    }
+
+    #[test]
+    fn a_corrupt_layout_reuses_nothing() {
+        let d = registry_blob::digest_of(b"x");
+        let body = b"Package: a\n\nPackage: b\n";
+        let at = |offset, len| PartAt {
+            digest: d,
+            offset,
+            len,
+        };
+        assert_eq!(part_bytes(body, &at(0, 11)).as_deref(), Some(&body[..11]));
+        assert_eq!(part_bytes(body, &at(12, 99)), None);
+        assert_eq!(part_bytes(body, &at(usize::MAX, 2)), None);
     }
 }

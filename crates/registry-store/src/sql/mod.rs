@@ -90,6 +90,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         16,
         include_str!("../../migrations/sqlite/0016_attestations_and_sboms.sql"),
     ),
+    (
+        17,
+        include_str!("../../migrations/sqlite/0017_ppm_demand_and_imports.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -140,6 +144,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         16,
         include_str!("../../migrations/postgres/0016_attestations_and_sboms.sql"),
+    ),
+    (
+        17,
+        include_str!("../../migrations/postgres/0017_ppm_demand_and_imports.sql"),
     ),
 ];
 

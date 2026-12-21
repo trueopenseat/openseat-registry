@@ -227,6 +227,8 @@ if [ "$oci" -eq 1 ]; then
     [ -r "$certs" ] || die "no CA bundle at $certs for the image"
     install -m 0644 "$certs" "$ctx/ca-certificates.crt"
     install -m 0644 packaging/oci/Containerfile "$ctx/Containerfile"
+    # Review F12: the image carries the notices, as the packages do.
+    install -m 0644 LICENSE NOTICE "$ctx/"
     image="openseat-registry-${version}-oci.tar"
     docker buildx build --quiet --platform linux/amd64 \
         --build-arg SOURCE_DATE_EPOCH="$epoch" \

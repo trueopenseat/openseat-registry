@@ -4,8 +4,8 @@
 
 use openseat_starlark_host::Json;
 use registry_repo::types::{
-    Aggregate, FormFields, Manifest, Method, ParamDecl, ParamForm, Route, RouteKind, SidecarDecl,
-    Variant, default_hold, segment_is_valid,
+    Aggregate, BlobChoice, FormFields, Manifest, Method, ParamDecl, ParamForm, Preference, Route,
+    RouteKind, SidecarDecl, UaRule, Variant, default_hold, segment_is_valid,
 };
 
 /// The api versions a host runs: N and N−1 (AD-11; host-api-v1
@@ -96,8 +96,11 @@ pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code"];
 /// `json_api`, `filename` with `blob` and `upload`: story 5.1, `form` with
 /// `form_upload`).
 pub const ROUTE_KEYS: &[&str] = &[
-    "method", "pattern", "kind", "key", "name", "filename", "form",
+    "method", "pattern", "kind", "key", "name", "filename", "form", "headers", "prefer",
 ];
+/// The keys of one preference of a `blob` route's `prefer` list (story
+/// 5.3): a `User-Agent` rule and the file, headers and demand it names.
+pub const PREFER_KEYS: &[&str] = &["user_agent", "filename", "headers", "demand"];
 /// The keys of a repository parameter (story 5.2, `params = [...]`).
 pub const PARAM_KEYS: &[&str] = &["name", "form"];
 /// The keys of an aggregate root document (story 5.1, `aggregates = [...]`).
@@ -206,7 +209,9 @@ fn known_keys(d: &serde_json::Map<String, Json>, what: &str, keys: &[&str]) -> R
 }
 
 /// The placeholders a route may use.
-const PLACEHOLDERS: &[&str] = &["{package}", "{version}", "{filename}"];
+/// `{snapshot}` (story 5.3) is the host's: `latest` or a date names the
+/// view, as `@date` does.
+const PLACEHOLDERS: &[&str] = &["{package}", "{version}", "{filename}", "{snapshot}"];
 
 /// Checks a route pattern: relative, and each placeholder a lowercase name
 /// (story 5.1: the native `cran` type's `{target}` and `{rminor}`), alone
@@ -271,6 +276,68 @@ fn check_template(pattern: &str, any_name: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A dict of text to text (`headers`, `demand`), in key order.
+fn text_pairs(v: Option<&Json>, what: &str) -> Result<Vec<(String, String)>, String> {
+    match v {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Object(m)) => m
+            .iter()
+            .map(|(k, v)| match v {
+                Json::String(t) => Ok((k.clone(), t.clone())),
+                _ => Err(format!("repo_type(): `{what}` values must be strings")),
+            })
+            .collect(),
+        Some(_) => Err(format!("repo_type(): `{what}` must be a dict")),
+    }
+}
+
+/// A `blob` route with `prefer` (story 5.3; host-api-v1 blob
+/// preferences): its `filename` (needed) is the file served when no
+/// preference applies or its file is missing; each preference names a
+/// `User-Agent` rule, a file template over the pattern's placeholders and
+/// the rule's captures, response headers and the demand recorded when it
+/// falls back.
+fn blob_choice(pattern: &str, r: &serde_json::Map<String, Json>) -> Result<BlobChoice, String> {
+    let filename = match r.get("filename") {
+        Some(Json::String(f)) => f.clone(),
+        _ => {
+            return Err(format!(
+                "repo_type(): route `{pattern}`: `prefer` needs a `filename` template"
+            ));
+        }
+    };
+    check_filename(pattern, &filename)?;
+    let list = r
+        .get("prefer")
+        .and_then(Json::as_array)
+        .ok_or("repo_type(): `prefer` must be a list of dicts")?;
+    if list.len() > 16 {
+        return Err("repo_type(): `prefer` holds at most 16 preferences".to_owned());
+    }
+    let mut prefer = Vec::new();
+    for p in list {
+        let p = p
+            .as_object()
+            .ok_or("repo_type(): each preference is a dict")?;
+        known_keys(p, "a preference", PREFER_KEYS)?;
+        let user_agent = UaRule::new(str_of(p, "user_agent")?)
+            .map_err(|e| format!("repo_type(): route `{pattern}`: {e}"))?;
+        prefer.push(Preference {
+            user_agent,
+            filename: str_of(p, "filename")?.to_owned(),
+            headers: text_pairs(p.get("headers"), "headers")?,
+            demand: text_pairs(p.get("demand"), "demand")?,
+        });
+    }
+    let c = BlobChoice {
+        filename,
+        headers: text_pairs(r.get("headers"), "headers")?,
+        prefer,
+    };
+    c.check(pattern).map_err(|e| format!("repo_type(): {e}"))?;
+    Ok(c)
 }
 
 /// The placeholder names of a template, in order.
@@ -388,9 +455,7 @@ fn check_key(key: &str, pattern: &str, aggregates: &[Aggregate]) -> Result<(), S
         return Ok(());
     }
     let declared = holes(pattern);
-    let aggregate = aggregates
-        .iter()
-        .any(|a| a.key == key || a.gzip_key.as_deref() == Some(key));
+    let aggregate = aggregates.iter().any(|a| a.covers(key));
     if !aggregate || others.iter().any(|h| !declared.contains(h)) || key.contains("{package}") {
         return Err(format!(
             "repo_type(): doc key `{key}` may hold no placeholder but {{package}}, unless it is an aggregate's key over the route's own placeholders"
@@ -686,14 +751,16 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
         .ok_or("repo_type(): `routes` must be a list of dicts")?
     {
         let r = r.as_object().ok_or("repo_type(): each route is a dict")?;
-        let extra_key = match r.get("kind").and_then(Json::as_str) {
-            Some("index_doc") => Some("key"),
-            Some("json_api") => Some("name"),
-            Some("form_upload") => Some("form"),
-            Some("blob" | "upload") => Some("filename"),
-            _ => None,
+        let extra_keys: &[&str] = match r.get("kind").and_then(Json::as_str) {
+            Some("index_doc") => &["key"],
+            Some("json_api") => &["name"],
+            Some("form_upload") => &["form"],
+            // Story 5.3: a blob route may prefer a file by User-Agent.
+            Some("blob") => &["filename", "headers", "prefer"],
+            Some("upload") => &["filename"],
+            _ => &[],
         };
-        let keys: Vec<&str> = ROUTE_KEYS[..3].iter().copied().chain(extra_key).collect();
+        let keys: Vec<&str> = ROUTE_KEYS[..3].iter().chain(extra_keys).copied().collect();
         known_keys(r, "a route", &keys)?;
         let method = match str_of(r, "method")? {
             "GET" => Method::Get,
@@ -733,6 +800,14 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             }
             // Story 5.1: a `filename` template names the stored file when
             // the path does not hold it whole.
+            "blob" if r.get("prefer").is_some_and(|p| !p.is_null()) => {
+                RouteKind::BlobChoice(Box::new(blob_choice(&pattern, r)?))
+            }
+            "blob" if r.get("headers").is_some_and(|h| !h.is_null()) => {
+                return Err(format!(
+                    "repo_type(): route `{pattern}`: `headers` needs `prefer`"
+                ));
+            }
             k @ ("blob" | "upload") => match r.get("filename") {
                 None | Some(Json::Null) => {
                     // Without a template the path names the file: only
@@ -1305,6 +1380,100 @@ mod tests {
                 json!({"routes": [{"method": "GET", "pattern": "b/{target}/PACKAGES", "kind": "index_doc",
                                    "key": "b/{target}/PACKAGES"}]}),
                 "aggregate's key",
+            ),
+        ] {
+            let e = refused(patch.clone());
+            assert!(e.contains(why), "{patch}: {e}");
+        }
+    }
+
+    /// Story 5.3: a `blob` route's `prefer` list is the native `cran`
+    /// type's PPM selection, as data; `{snapshot}` is the host's.
+    #[test]
+    fn blob_preferences_and_the_snapshot_placeholder_parse() {
+        let pref = json!({
+            "user_agent": "R \\((?P<rminor>[0-9]+\\.[0-9]+)\\.[0-9]+ [^ ]+ x86_64",
+            "filename": "t-x86_64/{rminor}/{package}_{version}.tgz",
+            "headers": {"X-Package-Type": "binary"},
+            "demand": {"target": "t-x86_64", "r_minor": "{rminor}"},
+        });
+        assert_eq!(pref.as_object().unwrap().len(), PREFER_KEYS.len());
+        let route = json!({"method": "GET", "pattern": "l/{snapshot}/{package}_{version}.tgz",
+            "kind": "blob", "filename": "{package}_{version}.tgz",
+            "headers": {"X-Package-Type": "source"}, "prefer": [pref]});
+        let got = parse(&declared(json!({ "routes": [route] })), &Apis::HOST).unwrap();
+        let RouteKind::BlobChoice(c) = &got.routes[0].kind else {
+            panic!("{:?}", got.routes[0].kind);
+        };
+        let params: std::collections::BTreeMap<String, String> =
+            [("package", "p"), ("version", "1.0"), ("snapshot", "latest")]
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+        let (p, f) = c.candidates(
+            &params,
+            Some("R (4.5.1 x86_64-pc-linux-gnu x86_64 linux-gnu)"),
+        );
+        assert_eq!(p.unwrap().filename, "t-x86_64/4.5/p_1.0.tgz");
+        assert_eq!(f.filename, "p_1.0.tgz");
+        let index = json!({"method": "GET", "pattern": "l/{snapshot}/PACKAGES", "kind": "index_doc", "key": "PACKAGES"});
+        parse(&declared(json!({ "routes": [index] })), &Apis::HOST).unwrap();
+        let base = |p: Json| {
+            json!({"routes": [{"method": "GET", "pattern": "l/{package}_{version}.tgz", "kind": "blob",
+                "filename": "{package}_{version}.tgz", "prefer": [p]}]})
+        };
+        for (patch, why) in [
+            (
+                base(json!({"user_agent": "(", "filename": "x/{package}_{version}.tgz"})),
+                "user_agent",
+            ),
+            (
+                base(
+                    json!({"user_agent": "(?P<package>x)", "filename": "x/{package}_{version}.tgz"}),
+                ),
+                "shadows a placeholder",
+            ),
+            (
+                base(json!({"user_agent": "x", "filename": "{other}/{package}_{version}.tgz"})),
+                "neither the pattern nor the rule",
+            ),
+            (
+                base(json!({"user_agent": "x", "filename": "../{package}_{version}.tgz"})),
+                "not a relative file name",
+            ),
+            (
+                base(
+                    json!({"user_agent": "x", "filename": "x/{package}_{version}.tgz",
+                            "headers": {"Content-Type": "x"}}),
+                ),
+                "`x-` name",
+            ),
+            (
+                base(
+                    json!({"user_agent": "x", "filename": "x/{package}_{version}.tgz",
+                            "demand": {"package": "x"}}),
+                ),
+                "demand key",
+            ),
+            (
+                base(
+                    json!({"user_agent": "x", "filename": "x/{package}_{version}.tgz", "other": 1}),
+                ),
+                "has no key `other`",
+            ),
+            (
+                json!({"routes": [{"method": "GET", "pattern": "l/{package}_{version}.tgz", "kind": "blob",
+                    "prefer": [{"user_agent": "x", "filename": "x/{package}_{version}.tgz"}]}]}),
+                "needs a `filename` template",
+            ),
+            (
+                json!({"routes": [{"method": "GET", "pattern": "l/{package}_{version}.tgz", "kind": "blob",
+                    "filename": "{package}_{version}.tgz", "headers": {"X-A": "b"}}]}),
+                "`headers` needs `prefer`",
+            ),
+            (
+                json!({"params": [{"name": "snapshot", "form": "minor_version"}]}),
+                "other than package",
             ),
         ] {
             let e = refused(patch.clone());

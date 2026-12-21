@@ -1310,3 +1310,162 @@ fn a_bad_extension_config_is_refused_at_start() {
     let c = config::parse("[extensions.pool]\nthreads = 0\n").unwrap();
     assert_eq!(c.check(&[]).unwrap_err().code.as_str(), "config.invalid");
 }
+
+/// Review G12: a Starlark type's `prefer` blob route and `{snapshot}`
+/// placeholder are served by the host as `cran`'s are (host-api-v1
+/// "Blob preferences"): the manifest's headers, `Vary: User-Agent`,
+/// `Cache-Control: private`, the demand record on a fallback (a capture
+/// that is not a plain token never applies), and `latest` or a date
+/// naming the view; the script is never run for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starlark_types_preferences_and_snapshot_paths_are_served() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let script = stub_text()
+            .replace("name = \"stubstar\"", "name = \"prefstar\"")
+            .replace(
+                "    routes = [\n",
+                r#"    routes = [
+        {"method": "GET", "pattern": "l/{snapshot}/simple/", "kind": "index_doc", "key": "simple/"},
+        {"method": "GET", "pattern": "l/{snapshot}/get/{package}/{version}", "kind": "blob",
+         "filename": "{package}-{version}.tar.gz", "headers": {"X-Kind": "plain"},
+         "prefer": [{"user_agent": "agent/(?P<flavour>[^ ]+)",
+                     "filename": "{flavour}/{package}-{version}.tar.gz",
+                     "headers": {"X-Kind": "{flavour}"},
+                     "demand": {"flavour": "{flavour}"}}]},
+"#,
+            );
+        let r = load_type(&reg, "prefstar", &script).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg, "prefs", "prefstar").await;
+        let r = reg
+            .upload(
+                "prefs",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", Some("clean"), None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        reg.settle().await;
+        assert_eq!(
+            doc(&reg, "prefs", "l/latest/simple/").await,
+            doc(&reg, "prefs", "simple/").await
+        );
+        let dated = reg.get("/default/prefs/l/2000-01-01/simple/").await;
+        let at = reg.get("/default/prefs@2000-01-01/simple/").await;
+        assert_eq!(dated.status, at.status);
+        assert_eq!(
+            dated.header("x-openseat-error"),
+            Some("snapshot.before_observation")
+        );
+        let start = reg.last_seq().await;
+        let file = "/default/prefs/l/latest/get/demo/1.0";
+        let bytes = stub_archive("demo", "1.0", Some("clean"), None);
+        for ua in [
+            Some("agent/fast"),
+            Some("agent/../x"),
+            Some("other/1"),
+            None,
+        ] {
+            let mut rb = reg.http.get(format!("{}{file}", reg.base));
+            if let Some(ua) = ua {
+                rb = rb.header("user-agent", ua);
+            }
+            let got = reg.send(rb).await;
+            assert_eq!(got.status, StatusCode::OK, "{ua:?}");
+            assert_eq!(got.body, bytes, "{ua:?}");
+            assert_eq!(got.header("x-kind"), Some("plain"), "{ua:?}");
+            assert_eq!(got.header("vary"), Some("User-Agent"), "{ua:?}");
+            assert_eq!(got.header("cache-control"), Some("private"), "{ua:?}");
+        }
+        // Only the plain capture records demand (written off the request).
+        for _ in 0..400 {
+            if reg
+                .events(start)
+                .await
+                .iter()
+                .any(|e| e["type"] == "binary.requested")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let found: Vec<Value> = reg
+            .events(start)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "binary.requested")
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["payload"]["flavour"], "fast");
+        assert_eq!(found[0]["payload"]["filename"], "fast/demo-1.0.tar.gz");
+        reg.stop().await;
+    }
+}
+
+/// Review F36: the system-requirements API is a host `json_api` route any
+/// type may declare: a Starlark type that records
+/// `facts.extra.system_requirements` gets PPM's answers for its packages,
+/// and its script is not run for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starlark_type_gets_the_hosts_sysreqs_api() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let script = stub_text()
+            .replace("name = \"stubstar\"", "name = \"reqstar\"")
+            .replace(
+                "    routes = [\n",
+                "    routes = [\n        {\"method\": \"GET\", \"pattern\": \"__api__/repos/{repo_id}/sysreqs\", \"kind\": \"json_api\", \"name\": \"sysreqs\"},\n",
+            )
+            .replace(
+                "            \"scan_delay_ms\": m.get(\"scan_delay_ms\", 0),\n",
+                "            \"scan_delay_ms\": m.get(\"scan_delay_ms\", 0),\n            \"system_requirements\": \"libxml2\",\n",
+            );
+        assert!(script.contains("system_requirements"));
+        let r = load_type(&reg, "reqstar", &script).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg, "reqs", "reqstar").await;
+        let r = reg
+            .upload(
+                "reqs",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", Some("clean"), None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        let r = reg
+            .get("/default/reqs/__api__/repos/1/sysreqs?pkgname=demo&distribution=ubuntu&release=24.04")
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let j = r.json();
+        assert_eq!(j["description_read"], true, "{j}");
+        assert_eq!(
+            j["requirements"][0]["requirements"]["packages"],
+            json!(["libxml2-dev"]),
+            "{j}"
+        );
+        let r = reg
+            .get("/default/reqs/__api__/repos/1/sysreqs?pkgname=nosuch&distribution=ubuntu&release=24.04")
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        reg.stop().await;
+    }
+}

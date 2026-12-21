@@ -91,6 +91,20 @@ def render_root(ctx, names):              # -> [doc(...), ...]
   lowercase, start with a letter, and are not `package`, `version` or
   `filename`; `minor_version` values look like `3.22` (no leading
   zeros).
+- A `blob` route may prefer a file by the request's `User-Agent`
+  (`"filename"` is the file otherwise, `"prefer"` a list of
+  `{"user_agent": <regex>, "filename", "headers", "demand"}`; story 5.3):
+  the host tries the first matching preference's file (templates over
+  the pattern's placeholders and the regex's named captures) and serves
+  the route's own `filename` when the repository has none, adding the
+  chosen `headers` (`x-` names only) and `Vary: User-Agent`, and recording
+  `demand` (`binary.requested`) once a day when it fell back. The script
+  is never run for it.
+- `{snapshot}` in a pattern is the host's: `latest` or a `YYYY-MM-DD`
+  names the live or dated view, as `@date` does.
+- A `json_api` route named `sysreqs` is answered by the host from the
+  vendored r-hub system-requirement rules over `facts.extra.system_requirements`
+  (PPM's `__api__/repos/{id}/sysreqs` shapes); other names are not served.
 - `render_package(ctx, package, files)` gets
   `ctx{base_path, public_url, params}` (`params` the repository's
   values, `{}` without any) and the package's files `[{version, filename,

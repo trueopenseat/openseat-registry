@@ -70,6 +70,7 @@ where
     upstream::current_decision_of_a_file(&open().await).await;
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
+    upstream::imports_and_binary_demand(&open().await).await;
     views::virtual_members(&open().await).await;
     views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::virtual_config_history(&open().await).await;

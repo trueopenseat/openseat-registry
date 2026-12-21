@@ -1054,6 +1054,26 @@ fn the_starlark_manifest_takes_the_cran_layout() {
                 RouteKind::UploadAt { filename } => {
                     json!({ "method": method, "pattern": r.pattern, "kind": "upload", "filename": filename })
                 }
+                // Story 5.3: PPM's paths prefer a binary by User-Agent, as
+                // data; the sysreqs API is the host's `json_api`.
+                RouteKind::BlobChoice(c) => {
+                    let pairs = |v: &[(String, String)]| -> serde_json::Map<String, Value> {
+                        v.iter().map(|(k, v)| (k.clone(), json!(v))).collect()
+                    };
+                    let prefer: Vec<Value> = c
+                        .prefer
+                        .iter()
+                        .map(|p| {
+                            json!({ "user_agent": p.user_agent.as_str(), "filename": p.filename,
+                                    "headers": pairs(&p.headers), "demand": pairs(&p.demand) })
+                        })
+                        .collect();
+                    json!({ "method": method, "pattern": r.pattern, "kind": "blob",
+                            "filename": c.filename, "headers": pairs(&c.headers), "prefer": prefer })
+                }
+                RouteKind::JsonApi { name } => {
+                    json!({ "method": method, "pattern": r.pattern, "kind": "json_api", "name": name })
+                }
                 other => panic!("cran has no {other:?} route"),
             }
         })

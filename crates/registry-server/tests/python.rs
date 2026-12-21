@@ -513,6 +513,7 @@ async fn crit4_the_pypi_proxy_holds_within_pips_timeout() {
                         repo: "pypi-proxy".into(),
                         from: "lockfile".into(),
                         file: Some(lock),
+                        as_of: None,
                     },
                 )
             })

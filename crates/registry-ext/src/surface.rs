@@ -7,8 +7,8 @@
 //! an addition to be recorded so the next removal is caught too.
 
 use crate::manifest::{
-    AGGREGATE_KEYS, Apis, MANIFEST_KEYS, NAME_KEYS, PARAM_KEYS, ROUTE_KEYS, ROUTE_KINDS,
-    ROUTE_METHODS,
+    AGGREGATE_KEYS, Apis, MANIFEST_KEYS, NAME_KEYS, PARAM_KEYS, PREFER_KEYS, ROUTE_KEYS,
+    ROUTE_KINDS, ROUTE_METHODS,
 };
 use crate::{FACT_KEYS, FUNCTIONS, PRELUDE, policy};
 use serde_json::{Map, Value, json};
@@ -175,6 +175,7 @@ pub fn current_at(host: Apis, policy: Apis) -> Value {
                 "route_methods": strings(ROUTE_METHODS),
                 "aggregate_keys": strings(AGGREGATE_KEYS),
                 "param_keys": strings(PARAM_KEYS),
+                "prefer_keys": strings(PREFER_KEYS),
                 "facts": strings(FACT_KEYS),
             })
         })
