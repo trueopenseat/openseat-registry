@@ -514,11 +514,46 @@ fn check_deps() -> Result<(), Vec<String>> {
         deps.insert(name, on);
     }
     problems.extend(violations(&deps));
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let name = package["name"].as_str().unwrap_or_default();
+        let reqs: Vec<(String, String)> = package["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                Some((
+                    d["name"].as_str()?.to_owned(),
+                    d["req"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        problems.extend(unpinned(name, &reqs));
+    }
     if problems.is_empty() {
         Ok(())
     } else {
         Err(problems)
     }
+}
+
+/// Crates whose external dependencies on these must be exact (`=x.y.z`):
+/// the Sigstore verifier's X.509 and test-CA stack (story 7.2 code review
+/// F17), so `cargo update` cannot move them unreviewed.
+const PINNED: &[(&str, &[&str])] = &[(
+    "openseat-sigstore",
+    &["rustls-webpki", "rustls-pki-types", "rcgen", "time", "sha2"],
+)];
+
+/// One message per dependency of `name` that [`PINNED`] requires exact
+/// and `reqs` (dependency, version requirement) does not pin.
+fn unpinned(name: &str, reqs: &[(String, String)]) -> Vec<String> {
+    let Some((_, pinned)) = PINNED.iter().find(|(n, _)| *n == name) else {
+        return Vec::new();
+    };
+    reqs.iter()
+        .filter(|(d, req)| pinned.contains(&d.as_str()) && !req.starts_with('='))
+        .map(|(d, req)| format!("crate `{name}` must pin `{d}` exactly (`={req}`?), not `{req}`"))
+        .collect()
 }
 
 /// Returns one message per breach of the rule. `deps` maps each workspace
@@ -646,6 +681,34 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 7.2 review F17: the Sigstore verifier's X.509 crates are
+    /// pinned exactly; a caret requirement is a breach.
+    #[test]
+    fn sigstore_crypto_dependencies_are_pinned_exactly() {
+        let reqs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        assert!(
+            unpinned(
+                "openseat-sigstore",
+                &reqs(&[("rustls-webpki", "=0.103.17")])
+            )
+            .is_empty()
+        );
+        let loose = unpinned(
+            "openseat-sigstore",
+            &reqs(&[
+                ("rustls-pki-types", "^1"),
+                ("time", "^0.3"),
+                ("hex", "^0.4"),
+            ]),
+        );
+        assert_eq!(loose.len(), 2, "{loose:?}");
+        assert!(unpinned("registry-server", &reqs(&[("time", "^0.3")])).is_empty());
+    }
 
     /// Review F36: a default feature that turns on an optional dependency,
     /// directly or through another feature, is found.

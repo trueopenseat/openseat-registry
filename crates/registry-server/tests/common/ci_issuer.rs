@@ -140,6 +140,12 @@ impl CiIssuer {
             "repository_owner": "acme",
             "ref": "refs/heads/main",
             "workflow": "release",
+            // GitHub's binding claims (story 7.2 review F5, F6), as the
+            // test Sigstore's `Signer::github` records them.
+            "job_workflow_ref": "acme/acmeutils/.github/workflows/release.yml@refs/heads/main",
+            "workflow_ref": "acme/acmeutils/.github/workflows/release.yml@refs/heads/main",
+            "repository_id": "1001",
+            "repository_owner_id": "1000",
             "event_name": "push",
             "jti": format!("jti-{n}-{}", std::process::id()),
             "iat": now_s,

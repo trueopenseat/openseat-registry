@@ -717,6 +717,13 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             // Story 7.2: the PEP 740 provenance of the file the path names
             // (the host renders it from the stored attestations).
             "provenance" => {
+                // A read (code review F39): the host serves it as a file's
+                // download, never as a write.
+                if method != Method::Get {
+                    return Err(format!(
+                        "repo_type(): route `{pattern}`: a provenance route is GET"
+                    ));
+                }
                 for want in ["package", "version", "filename"] {
                     if !holes(&pattern).contains(&want) {
                         return Err(format!(
@@ -816,6 +823,8 @@ mod tests {
                     "form_upload" => json!({"method": m, "pattern": "x/", "kind": k,
                         "form": {"file": "f", "package": "p", "version": "v",
                                  "sha256": "s", "attestations": "a"}}),
+                    // A provenance route is GET only (review F39).
+                    "provenance" if *m != "GET" => continue,
                     "provenance" => {
                         json!({"method": m, "pattern": "i/{package}/{version}/{filename}/p",
                         "kind": k})
@@ -849,6 +858,34 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e:?}"));
         assert!(ROUTE_KEYS.contains(&"filename"));
+    }
+
+    /// Story 7.2 (code review F39, G14): a provenance route is GET and
+    /// names the file; a form's attestations need its declared digest.
+    #[test]
+    fn provenance_routes_and_attested_forms_are_checked() {
+        let refused = |route: Json| {
+            parse(&declared(json!({ "routes": [route] })), &Apis::HOST)
+                .err()
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default()
+        };
+        for m in ["PUT", "POST"] {
+            let e = refused(json!({"method": m, "kind": "provenance",
+                                   "pattern": "i/{package}/{version}/{filename}/p"}));
+            assert!(e.contains("a provenance route is GET"), "{m}: {e}");
+        }
+        let e = refused(json!({"method": "GET", "kind": "provenance",
+                               "pattern": "i/{package}/{filename}/p"}));
+        assert!(e.contains("a provenance route names `{version}`"), "{e}");
+        let e = refused(json!({"method": "GET", "kind": "provenance",
+                               "pattern": "i/{package}/{version}/{filename}/{other}"}));
+        assert!(e.contains("not a placeholder of a provenance route"), "{e}");
+        let e = refused(
+            json!({"method": "POST", "pattern": "x/", "kind": "form_upload",
+            "form": {"file": "f", "package": "p", "version": "v", "attestations": "a"}}),
+        );
+        assert!(e.contains("`form.attestations` needs `form.sha256`"), "{e}");
     }
 
     #[test]

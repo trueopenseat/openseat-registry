@@ -1,13 +1,14 @@
 //! SBOM sidecars (E07 story 7.2, R7; spine AD-22): a CycloneDX or SPDX
 //! JSON document attached to a published file, stored as a
-//! content-addressed blob linked to the file's digest (shared with every
-//! ecosystem: E08 reuses it). Attached by a principal with `publish` on
+//! content-addressed blob linked to that file of that repository and its
+//! digest, never to the bytes alone (code review F2; the table is shared
+//! with every ecosystem: E08 reuses it). Attached by a principal with `publish` on
 //! the package through `/api/v1`; read by those who may read the package,
 //! while the file itself is served (a quarantined file's SBOMs are not).
 
 use crate::{IndexResponse, Repos, Result};
 use bytes::Bytes;
-use registry_store::{Repository, Sbom, Store};
+use registry_store::{FileKey, Repository, Sbom, Store, StoreError};
 use registry_types::id::RowId;
 use registry_types::{DecisionState, Digest, Error, Principal, RegistryCode};
 use serde_json::{Value, json};
@@ -116,15 +117,15 @@ fn no_file() -> Error {
 }
 
 impl<S: Store + Send + Sync> Repos<S> {
-    /// The digest of a file this repository serves now (published or
-    /// yanked); anything else is not found.
-    async fn served_digest(
+    /// The file this repository serves now (published or yanked), with
+    /// its digest; anything else is not found.
+    async fn served_file(
         &self,
         repo: &Repository,
         package: &str,
         version: &str,
         filename: &str,
-    ) -> Result<Digest> {
+    ) -> Result<FileKey> {
         let t = self.repo_type(repo)?;
         let package = t
             .normalise_name(package)
@@ -140,11 +141,18 @@ impl<S: Store + Send + Sync> Repos<S> {
             .artifact(d.artifact_id)
             .await?
             .ok_or_else(no_file)?;
-        Ok(a.digest)
+        Ok(FileKey {
+            repo_id: repo.id,
+            package: d.package,
+            version: d.version,
+            filename: d.filename,
+            digest: a.digest,
+        })
     }
 
     /// Attaches an SBOM to a served file; `true` when it is new (the same
-    /// document again for the same file changes nothing).
+    /// document again for the same file changes nothing, and is not
+    /// audited again even when two attaches race: code review F38).
     pub async fn attach_sbom(
         &self,
         p: &Principal,
@@ -153,22 +161,25 @@ impl<S: Store + Send + Sync> Repos<S> {
         doc: Bytes,
     ) -> Result<(Sbom, bool)> {
         let (format, spec_version, media_type) = classify(&doc)?;
-        let subject = self.served_digest(repo, package, version, filename).await?;
+        let file = self.served_file(repo, package, version, filename).await?;
         let blob = self.blobs.put_doc(doc).await?;
-        if let Some(s) = self
-            .store
-            .sboms(subject)
-            .await?
-            .into_iter()
-            .find(|s| s.digest == blob.digest())
-        {
+        let stored = |file: FileKey, digest: Digest| async move {
+            Ok::<_, Error>(
+                self.store
+                    .sboms(std::slice::from_ref(&file))
+                    .await?
+                    .into_iter()
+                    .find(|s| s.digest == digest),
+            )
+        };
+        if let Some(s) = stored(file.clone(), blob.digest()).await? {
             return Ok((s, false));
         }
         let now = self.clock.now();
         let s = Sbom {
             id: RowId::new(),
             created_at: now,
-            subject_digest: subject,
+            file: file.clone(),
             digest: blob.digest(),
             format: format.to_owned(),
             spec_version,
@@ -177,10 +188,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             created_by_kind: p.kind.as_str().to_owned(),
             created_by_id: p.id.clone(),
         };
-        let pkg = self
-            .repo_type(repo)?
-            .normalise_name(package)
-            .map_err(crate::types::TypeError::into_error)?;
         let mut ob = registry_store::Outbox::new();
         ob.trust(registry_store::TrustWrite::Sbom(s.clone()));
         ob.event(
@@ -188,21 +195,28 @@ impl<S: Store + Send + Sync> Repos<S> {
                 registry_types::event::SBOM_ATTACHED,
                 p,
                 registry_types::event::subject::ARTIFACT,
-                subject,
+                file.digest,
                 json!({
-                    "package": pkg,
-                    "version": version,
-                    "filename": filename,
-                    "digest": subject.to_string(),
+                    "package": file.package,
+                    "version": file.version,
+                    "filename": file.filename,
+                    "digest": file.digest.to_string(),
                     "sbom": sbom_json(&s),
                 }),
             )
             .repo(repo.org_id, repo.id)
-            .digest(subject)
-            .package(&pkg),
+            .digest(file.digest)
+            .package(&file.package),
         );
-        self.store.write_outbox(ob, now).await?;
-        Ok((s, true))
+        match self.store.write_outbox(ob, now).await {
+            Ok(_) => Ok((s, true)),
+            // Another attach of the same document won: its row stands.
+            Err(StoreError::Conflict) => match stored(file, blob.digest()).await? {
+                Some(s) => Ok((s, false)),
+                None => Err(StoreError::Conflict.into()),
+            },
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The SBOMs attached to a served file.
@@ -211,13 +225,22 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         (package, version, filename): (&str, &str, &str),
     ) -> Result<Vec<Sbom>> {
-        let subject = self.served_digest(repo, package, version, filename).await?;
-        Ok(self.store.sboms(subject).await?)
+        let file = self.served_file(repo, package, version, filename).await?;
+        Ok(self.store.sboms(std::slice::from_ref(&file)).await?)
     }
 
-    /// The SBOMs attached to a digest (listings of files).
-    pub async fn sboms_of(&self, digest: Digest) -> Result<Vec<Sbom>> {
-        Ok(self.store.sboms(digest).await?)
+    /// The SBOMs attached to `files` (listings of files; one query per
+    /// 500 files, never another repository's: code review F1, F2).
+    pub async fn sboms_of(&self, files: &[FileKey]) -> Result<Vec<Sbom>> {
+        Ok(self.store.sboms(files).await?)
+    }
+
+    /// The attestations about `files` (listings of files).
+    pub async fn attestations_of(
+        &self,
+        files: &[FileKey],
+    ) -> Result<Vec<registry_store::Attestation>> {
+        Ok(self.store.attestations(files).await?)
     }
 
     /// One SBOM of a served file, by its digest.

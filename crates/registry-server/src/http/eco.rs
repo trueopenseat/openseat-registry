@@ -939,13 +939,22 @@ async fn form_upload(
         None => Vec::new(),
         Some(raw) => match super::attest::verify(state, c, raw, &filename, declared).await {
             Ok(a) => a,
-            Err(f) => {
-                return Err(
-                    attestation_rejected(state, c, r, &package, version, &filename, &f).await,
-                );
+            Err(super::attest::Refusal::Attestation(f)) => {
+                return Err(attestation_rejected(
+                    state, c, r, &package, version, &filename, declared, &f,
+                )
+                .await);
             }
+            // The registry's fault (a store that failed): not audited as
+            // the publisher's (code review F18).
+            Err(super::attest::Refusal::Unavailable(e)) => return Err(e),
         },
     };
+    // An `attestations` part after the content would go unread and the
+    // upload would publish unattested (code review F20): the parts after
+    // the content are read, and one naming the field refuses the upload
+    // before the staged bytes are taken.
+    let late_field = form_fields.attestations.clone();
     // The file part streams into staging while it is read.
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -960,10 +969,54 @@ async fn form_upload(
                         return Ok(());
                     }
                 }
-                Ok(None) => return Ok(()),
+                Ok(None) => break,
                 Err(e) => {
                     let _ = tx.send(Err(std::io::Error::other(e.message.clone()))).await;
                     return Err(e);
+                }
+            }
+        }
+        let Some(field) = late_field else {
+            return Ok(());
+        };
+        // The content is read but not yet ended: the parts after it are
+        // read first, bounded as the ones before it are.
+        let refuse = |e: Error| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(Err(std::io::Error::other(e.message.clone()))).await;
+                Err(e)
+            }
+        };
+        let mut after = 0usize;
+        let mut read = 0usize;
+        loop {
+            let part = match form.next_part().await {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(()),
+                Err(e) => return refuse(e).await,
+            };
+            after += 1;
+            if part.name == field {
+                return refuse(form_invalid(&field, "before the file's content part")).await;
+            }
+            if after > MAX_FORM_PARTS {
+                return refuse(form_invalid("body", "the form has too many parts")).await;
+            }
+            loop {
+                match form.chunk().await {
+                    Ok(Some(b)) => {
+                        read += b.len();
+                        if read > MAX_FORM_BEFORE_CONTENT {
+                            return refuse(form_invalid(
+                                "body",
+                                "the parts after content are too large",
+                            ))
+                            .await;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return refuse(e).await,
                 }
             }
         }
@@ -1003,6 +1056,7 @@ async fn form_upload(
 
 /// Audits a refused attestation and says why (PEP 847 problem: the file
 /// and the reason; story 7.2 crit 2).
+#[allow(clippy::too_many_arguments)]
 async fn attestation_rejected(
     state: &State,
     c: &Caller,
@@ -1010,6 +1064,7 @@ async fn attestation_rejected(
     package: &str,
     version: &str,
     filename: &str,
+    declared: Option<Digest>,
     f: &openseat_sigstore::Failure,
 ) -> Error {
     let detail = serde_json::json!({
@@ -1018,18 +1073,28 @@ async fn attestation_rejected(
         "reason": f.reason,
         "problem": f.detail,
     });
-    let mut ob = registry_store::Outbox::new();
-    ob.event(
-        registry_store::NewEvent::new(
+    // The subject is the artifact's declared digest, as
+    // `attestation.recorded`'s is; without one, the repository (code
+    // review F32).
+    let event = match declared {
+        Some(d) => registry_store::NewEvent::new(
             registry_types::event::ATTESTATION_REJECTED,
             &c.principal,
             registry_types::event::subject::ARTIFACT,
-            filename,
+            d,
             detail.clone(),
         )
-        .repo(r.org_id, r.id)
-        .package(package),
-    );
+        .digest(d),
+        None => registry_store::NewEvent::new(
+            registry_types::event::ATTESTATION_REJECTED,
+            &c.principal,
+            registry_types::event::subject::REPOSITORY,
+            r.id,
+            detail.clone(),
+        ),
+    };
+    let mut ob = registry_store::Outbox::new();
+    ob.event(event.repo(r.org_id, r.id).package(package));
     use registry_store::LifecycleRepo as _;
     if let Err(e) = state.store.write_outbox(ob, state.clock.now()).await {
         // The refusal stands; its audit could not be written.

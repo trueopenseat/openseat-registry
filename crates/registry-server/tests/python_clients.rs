@@ -852,6 +852,86 @@ async fn provenance_with_real_clients() {
     }
 }
 
+/// sigstore-python's own verification, over the pinned trust config
+/// `root`, of attestation `att` for `dist` signed by `identity` with tokens
+/// from `issuer` (code review G6: the test Sigstore is checked by a
+/// verifier other than the one under test).
+const SIGSTORE_XCHECK: &str = r#"
+import json, sys
+from pathlib import Path
+from pypi_attestations import Attestation, Distribution
+from sigstore.models import TrustedRoot
+from sigstore.verify import Verifier, policy
+att_path, root_path, dist_path, identity, issuer = sys.argv[1:6]
+att = Attestation.model_validate_json(Path(att_path).read_text())
+dist = Distribution.from_file(Path(dist_path))
+verifier = Verifier(trusted_root=TrustedRoot.from_file(root_path))
+ptype, payload = verifier.verify_dsse(att.to_bundle(), policy.Identity(identity=identity, issuer=issuer))
+st = json.loads(payload)
+assert ptype == "application/vnd.in-toto+json", ptype
+assert st["subject"][0]["name"] == dist.name, st
+assert st["subject"][0]["digest"]["sha256"] == dist.digest, st
+print("OK", st["predicateType"])
+"#;
+
+/// G6: attestations of the test Sigstore (as every `attestations.rs`
+/// upload is signed) verify with sigstore-python, the reference
+/// implementation, from its chain, SCT, inclusion proof, checkpoint and
+/// SET; one with its SET altered does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_test_sigstore_verifies_with_sigstore_python() {
+    use openseat_sigstore::testsigner::{Sign, Signer, TestSigstore};
+    use sha2::Digest as _;
+    for b in backends() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let sig = TestSigstore::new();
+        let issuer = "https://token.actions.githubusercontent.com";
+        let who = Signer::github(issuer, "acme/acmeutils", "release.yml", "refs/heads/main");
+        let d = Dist::new("acmeutils", "1.0");
+        let (name, bytes) = (d.wheel_name(), d.wheel());
+        let att = sig.attest(&Sign {
+            filename: &name,
+            sha256: sha2::Sha256::digest(&bytes).into(),
+            predicate_type: openseat_sigstore::PYPI_PUBLISH_V1,
+            signer: &who,
+            integrated_time: None,
+            statement: None,
+            knobs: Default::default(),
+        });
+        let mut bad = att.clone();
+        let set = &mut bad["verification_material"]["transparency_entries"][0]["inclusionPromise"]
+            ["signedEntryTimestamp"];
+        *set = json!(base64_flip(set.as_str().unwrap()));
+        std::fs::write(home.join("xcheck.py"), SIGSTORE_XCHECK).unwrap();
+        std::fs::write(home.join("root.json"), sig.trusted_root_json()).unwrap();
+        std::fs::write(home.join(&name), &bytes).unwrap();
+        for (file, a, expect) in [("good.json", &att, true), ("bad.json", &bad, false)] {
+            std::fs::write(home.join(file), a.to_string()).unwrap();
+            let r = client(
+                home,
+                "python",
+                vec![
+                    "-I".into(),
+                    home.join("xcheck.py").display().to_string(),
+                    home.join(file).display().to_string(),
+                    home.join("root.json").display().to_string(),
+                    home.join(&name).display().to_string(),
+                    who.san.clone(),
+                    issuer.into(),
+                ],
+            )
+            .await;
+            let scenario = if expect {
+                "sigstore-python-verifies-test-sigstore"
+            } else {
+                "sigstore-python-refuses-tampered-set"
+            };
+            check(b, "sigstore-python", scenario, &r, expect);
+        }
+    }
+}
+
 fn s_args(v: &[&str]) -> Vec<String> {
     s(v)
 }

@@ -1048,34 +1048,50 @@ async fn list_files(
     rows.truncate(usize::try_from(lim).unwrap_or(0));
     let last = rows.last().map(|d| d.id.to_string());
     let mut items = Vec::with_capacity(rows.len());
+    let mut keys = Vec::with_capacity(rows.len());
     for d in &rows {
-        let mut v = decision_json(&state, d, false).await?;
-        // Story 7.2: the file's SBOMs and attestations with its metadata.
-        if let Some(digest) = v["artifact"]["digest"]
-            .as_str()
-            .and_then(|x| x.parse().ok())
-        {
-            let sboms = state.repos.sboms_of(digest).await?;
-            v["sboms"] = Value::from(
-                sboms
-                    .iter()
-                    .map(registry_repo::sbom::sbom_json)
-                    .collect::<Vec<_>>(),
-            );
-            let atts = registry_store::TrustRepo::attestations(&state.store, digest).await?;
-            v["attestations"] = Value::from(
-                atts.iter()
-                    .map(|a| {
-                        json!({
-                            "predicate_type": a.predicate_type,
-                            "publisher": a.publisher,
-                            "verified_at": rfc3339(a.verified_at),
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
+        let v = decision_json(&state, d, false).await?;
+        keys.push(
+            v["artifact"]["digest"]
+                .as_str()
+                .and_then(|x| x.parse().ok())
+                .map(|digest| registry_store::FileKey {
+                    repo_id: d.repo_id,
+                    package: d.package.clone(),
+                    version: d.version.clone(),
+                    filename: d.filename.clone(),
+                    digest,
+                }),
+        );
         items.push(v);
+    }
+    // Story 7.2: each file's own SBOMs and attestations (this repository's
+    // file, never the same bytes elsewhere: code review F1, F2), in one
+    // query each for the page.
+    let files: Vec<registry_store::FileKey> = keys.iter().flatten().cloned().collect();
+    let sboms = state.repos.sboms_of(&files).await?;
+    let atts = state.repos.attestations_of(&files).await?;
+    for (v, key) in items.iter_mut().zip(&keys) {
+        let Some(key) = key else { continue };
+        v["sboms"] = Value::from(
+            sboms
+                .iter()
+                .filter(|s| &s.file == key)
+                .map(registry_repo::sbom::sbom_json)
+                .collect::<Vec<_>>(),
+        );
+        v["attestations"] = Value::from(
+            atts.iter()
+                .filter(|a| &a.file == key)
+                .map(|a| {
+                    json!({
+                        "predicate_type": a.predicate_type,
+                        "publisher": a.publisher,
+                        "verified_at": rfc3339(a.verified_at),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
     }
     Ok(json_response(StatusCode::OK, page(items, more, last)))
 }

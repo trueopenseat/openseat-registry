@@ -43,6 +43,12 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", 
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
 sha2 = "=0.11.3"
+# Story 7.2 (code review F17): the Sigstore verifier's X.509 and test-CA
+# crates, pinned exactly (xtask check-deps keeps them so).
+webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "=1.16.0"
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
+time = { version = "=0.3.55", default-features = false }
 # Git object ids for `archive.git_tree_hash` (E04 story 4.2).
 sha1 = "=0.11.0"
 # MD5sum of CRAN `PACKAGES` stanzas (E05 story 5.1); not a security digest.

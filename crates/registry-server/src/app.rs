@@ -129,6 +129,9 @@ pub struct AppState {
     /// The Sigstore trust root uploaded attestations are verified against
     /// (story 7.2; `[attestations] trusted_root`, else public good).
     pub trust_root: Arc<openseat_sigstore::TrustRoot>,
+    /// Attestation verifications that may run at once, off the async
+    /// runtime (story 7.2 code review F15): one per core.
+    pub attest_permits: Arc<tokio::sync::Semaphore>,
     /// `download_log.trust_forwarded`, parsed.
     pub trusted_proxies: Vec<crate::config::Cidr>,
     /// The embedded OSV adapters running in this process (an operator's
@@ -865,8 +868,12 @@ pub async fn start_with_apis(
         .filter_map(|c| crate::config::Cidr::parse(c))
         .collect();
     let trust_root = Arc::new(config.attestations.load()?);
+    let attest_permits = Arc::new(tokio::sync::Semaphore::new(
+        std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
+    ));
     let state = Arc::new(AppState {
         trust_root,
+        attest_permits,
         config: config.clone(),
         store: store.clone(),
         blobs,

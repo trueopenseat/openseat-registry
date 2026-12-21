@@ -2,7 +2,7 @@
 //! signed checkpoint (a signed note) it is checked against, and the signed
 //! entry timestamp (SET).
 
-use crate::cert::{self, PublicKey};
+use crate::cert::{self, PublicKey, SigAlg};
 use sha2::{Digest, Sha256};
 
 pub fn leaf_hash(body: &[u8]) -> [u8; 32] {
@@ -63,33 +63,52 @@ pub struct Checkpoint {
     pub root: Vec<u8>,
 }
 
-/// Parses a signed note and verifies the signature whose key hint is the
-/// first 4 bytes of `key_id` with `key` (C2SP signed-note).
-pub fn verify_checkpoint(envelope: &str, key_id: &[u8], key: &PublicKey<'_>) -> Option<Checkpoint> {
+/// Parses a signed note and verifies the signature of `name` whose key
+/// hint is the first 4 bytes of `key_id` with `key` under `alg` (C2SP
+/// signed-note). Lines end in `\n` only: a `\r` would make the parsed
+/// text differ from the signed bytes (review F37). The first line (the
+/// origin) must start `<name> - ` (Rekor v1: `<host> - <tree id>`;
+/// review F24), and any lines after the root hash are extension lines,
+/// signed but not read.
+pub fn verify_checkpoint(
+    envelope: &str,
+    name: &str,
+    key_id: &[u8],
+    key: &PublicKey<'_>,
+    alg: SigAlg,
+) -> Option<Checkpoint> {
     use base64::Engine;
+    if envelope.contains('\r') {
+        return None;
+    }
     let split = envelope.find("\n\n")?;
     let note = &envelope[..=split];
     let sigs = &envelope[split + 2..];
-    let mut lines = note.lines();
+    let mut lines = note.split_terminator('\n');
     let origin = lines.next()?.to_owned();
-    let size: u64 = lines.next()?.parse().ok()?;
+    let rest = origin.strip_prefix(name)?.strip_prefix(" - ")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let size = crate::der::decimal(lines.next()?)?;
     let root = base64::engine::general_purpose::STANDARD
         .decode(lines.next()?)
         .ok()?;
     let hint = key_id.get(..4)?;
-    let signed = sigs.lines().any(|l| {
+    let signed = sigs.split_terminator('\n').any(|l| {
         let Some(rest) = l.strip_prefix("\u{2014} ") else {
             return false;
         };
-        let Some((_name, b)) = rest.rsplit_once(' ') else {
+        let Some((signer, b)) = rest.rsplit_once(' ') else {
             return false;
         };
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b) else {
             return false;
         };
-        raw.len() > 4
+        signer == name
+            && raw.len() > 4
             && &raw[..4] == hint
-            && cert::verify_signature(key, note.as_bytes(), &raw[4..])
+            && cert::verify_with(alg, key, note.as_bytes(), &raw[4..])
     });
     signed.then_some(Checkpoint { origin, size, root })
 }
@@ -97,9 +116,9 @@ pub fn verify_checkpoint(envelope: &str, key_id: &[u8], key: &PublicKey<'_>) -> 
 /// The canonical JSON a Rekor v1 SET signs.
 pub fn set_payload(
     body_b64: &str,
-    integrated_time: i64,
+    integrated_time: u64,
     log_id_hex: &str,
-    log_index: i64,
+    log_index: u64,
 ) -> Vec<u8> {
     // Keys in lexical order, no whitespace (RFC 8785 for these types).
     format!(

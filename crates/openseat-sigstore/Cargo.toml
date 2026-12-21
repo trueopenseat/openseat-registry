@@ -10,15 +10,15 @@ publish.workspace = true
 
 [dependencies]
 ring.workspace = true
-webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "1"
+webpki.workspace = true
+rustls-pki-types.workspace = true
 base64.workspace = true
 sha2.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 # A local Sigstore (Fulcio CA, CT log, Rekor) for tests only.
-rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"], optional = true }
-time = { version = "0.3", default-features = false, optional = true }
+rcgen = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 
 [features]
 # A test Sigstore that signs attestations a test trust root verifies.

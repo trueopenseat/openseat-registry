@@ -118,27 +118,56 @@ pub fn oid(dotted: &str) -> Vec<u8> {
     out
 }
 
-/// Seconds since the epoch of a UTCTime or GeneralizedTime (`Z` only).
+/// Seconds since the epoch of a UTCTime or GeneralizedTime as RFC 5280
+/// 4.1.2.5 allows them: `Z`, no fraction, whole seconds, a real calendar
+/// day; UTCTime for years up to 2049 and GeneralizedTime from 2050 (review
+/// F28: webpki decides validity; these dates must not read otherwise).
 pub fn time(t: &Tlv<'_>) -> Option<i64> {
     let s = std::str::from_utf8(t.value).ok()?;
     let s = s.strip_suffix('Z')?;
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (year, rest) = match t.tag {
         UTC_TIME if s.len() == 12 => {
             let y: i64 = s[..2].parse().ok()?;
             (if y >= 50 { 1900 + y } else { 2000 + y }, &s[2..])
         }
-        GENERALIZED_TIME if s.len() == 14 => (s[..4].parse().ok()?, &s[4..]),
+        GENERALIZED_TIME if s.len() == 14 => {
+            let y: i64 = s[..4].parse().ok()?;
+            if y < 2050 {
+                return None;
+            }
+            (y, &s[4..])
+        }
         _ => return None,
     };
-    if !rest.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
     let n = |i: usize| rest[i..i + 2].parse::<i64>().ok();
-    let (mo, d, h, mi, se) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+    civil_seconds(year, n(0)?, n(2)?, n(4)?, n(6)?, n(8)?)
+}
+
+/// Days in `m` of `y` (proleptic Gregorian).
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Seconds since the epoch of a date and time that exists (no leap
+/// second, no 31 February).
+fn civil_seconds(y: i64, mo: i64, d: i64, h: i64, mi: i64, se: i64) -> Option<i64> {
+    if !(1..=12).contains(&mo)
+        || !(1..=month_days(y, mo)).contains(&d)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=59).contains(&se)
+    {
         return None;
     }
-    Some(days_from_civil(year, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant).
@@ -152,19 +181,54 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Seconds since the epoch of an RFC 3339 time as the trust root writes
-/// it (`2022-04-13T20:06:15Z`, fractions allowed).
+/// Seconds since the epoch of an RFC 3339 UTC time as the trust root
+/// writes it: `2022-04-13T20:06:15Z`, optionally with a fraction of
+/// digits (`.999Z`), which is dropped. Every separator and digit is
+/// checked (review F29).
 pub fn rfc3339(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || !s.ends_with('Z') {
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    if b.len() < 20
+        || !digits(0..4)
+        || b[4] != b'-'
+        || !digits(5..7)
+        || b[7] != b'-'
+        || !digits(8..10)
+        || b[10] != b'T'
+        || !digits(11..13)
+        || b[13] != b':'
+        || !digits(14..16)
+        || b[16] != b':'
+        || !digits(17..19)
+    {
         return None;
     }
+    match &b[19..] {
+        [b'Z'] => {}
+        [b'.', frac @ .., b'Z'] if !frac.is_empty() && frac.iter().all(u8::is_ascii_digit) => {}
+        _ => return None,
+    }
     let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let secs = days_from_civil(n(0..4)?, n(5..7)?, n(8..10)?) * 86_400
-        + n(11..13)? * 3600
-        + n(14..16)? * 60
-        + n(17..19)?;
-    Some(secs)
+    civil_seconds(
+        n(0..4)?,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    )
+}
+
+/// A non-negative decimal integer as protobuf JSON writes an int64 or
+/// uint64: digits only, no sign, no leading zero (review F35: one
+/// encoding per value, as the SET signs it).
+pub fn decimal(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) || (b.len() > 1 && b[0] == b'0') {
+        return None;
+    }
+    s.parse().ok()
 }
 
 #[cfg(test)]
@@ -202,5 +266,66 @@ mod tests {
         assert_eq!(time(&t), Some(1_730_932_627));
         assert_eq!(rfc3339("2024-11-06T22:37:07Z"), Some(1_730_932_627));
         assert_eq!(rfc3339("2022-10-31T23:59:59.999Z"), Some(1_667_260_799));
+    }
+
+    fn at(tag: u8, v: &'static [u8]) -> Option<i64> {
+        time(&Tlv {
+            tag,
+            value: v,
+            raw: b"",
+        })
+    }
+
+    #[test]
+    fn times_outside_rfc_5280_are_refused() {
+        // Review F28: no 31 February, no leap second, GeneralizedTime only
+        // from 2050, digits only.
+        assert_eq!(at(UTC_TIME, b"240229000000Z"), Some(1_709_164_800));
+        assert_eq!(at(UTC_TIME, b"230229000000Z"), None);
+        assert_eq!(at(UTC_TIME, b"240431000000Z"), None);
+        assert_eq!(at(UTC_TIME, b"240101235960Z"), None);
+        assert_eq!(at(UTC_TIME, b"24010123+959Z"), None);
+        assert_eq!(at(GENERALIZED_TIME, b"20240101000000Z"), None);
+        assert_eq!(
+            at(GENERALIZED_TIME, b"20500101000000Z"),
+            Some(2_524_608_000)
+        );
+        assert_eq!(at(UTC_TIME, b"240101000000"), None);
+    }
+
+    #[test]
+    fn malformed_rfc3339_times_are_refused() {
+        // Review F29: every separator, digit and the suffix.
+        for bad in [
+            "2022-10-31T23x59x59Z",
+            "2022-10-31T23:59:59garbageZ",
+            "2022-10-31T23:59:59.Z",
+            "2022-10-31T23:59:59.9a9Z",
+            "2022-10-31 23:59:59Z",
+            "2022-02-30T00:00:00Z",
+            "2022-10-31T23:59:59+00:00",
+            "+022-10-31T23:59:59Z",
+        ] {
+            assert_eq!(rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn decimals_have_one_encoding() {
+        assert_eq!(decimal("0"), Some(0));
+        assert_eq!(decimal("147137144"), Some(147_137_144));
+        assert_eq!(decimal("18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            "",
+            "+5",
+            "-1",
+            "007",
+            " 5",
+            "5 ",
+            "1e3",
+            "18446744073709551616",
+        ] {
+            assert_eq!(decimal(bad), None, "{bad}");
+        }
     }
 }

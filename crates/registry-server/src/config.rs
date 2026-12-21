@@ -457,7 +457,14 @@ impl AttestationsCfg {
     /// The trust root uploads are verified against.
     pub fn load(&self) -> Result<openseat_sigstore::TrustRoot, Error> {
         match &self.trusted_root {
-            None => Ok(openseat_sigstore::TrustRoot::public_good()),
+            // The pinned root fails the start, never loads empty (review
+            // F13).
+            None => openseat_sigstore::TrustRoot::public_good().map_err(|e| {
+                invalid(
+                    "attestations.trusted_root",
+                    format!("the pinned public-good root does not load: {e}"),
+                )
+            }),
             Some(p) => {
                 let bytes = std::fs::read(p).map_err(|e| {
                     invalid("attestations.trusted_root", format!("cannot be read: {e}"))

@@ -1,9 +1,11 @@
 //! E07 story 7.2 (R6, R7; AD-22): PEP 740 attestations are verified at
 //! upload against the trust root (offline), bound to the trusted
-//! publisher, stored once per subject digest and served through the
+//! publisher, stored with the file they are about (its repository, name
+//! and bytes) in the transaction that stages it, and served through the
 //! Integrity API and the Simple API `provenance` key; a failing one
-//! stages nothing; files without one have no provenance; SBOM sidecars
-//! attach to published files. On SQLite and (with
+//! stages nothing; files without one have no provenance, also when other
+//! repositories hold the same bytes attested; SBOM sidecars attach to
+//! published files. On SQLite and (with
 //! `REGISTRY_TEST_POSTGRES_URL`) Postgres.
 //!
 //! The attestations are signed by a local test Sigstore (a Fulcio-like
@@ -151,8 +153,9 @@ async fn crit1_a_valid_attestation_publishes_with_provenance() {
         let recorded = events_of(reg, before, "attestation.recorded").await;
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0]["principal"]["kind"], "federated");
-        // The same wheel, attested again, into another repository: the
-        // record for its digest stays the one stored.
+        // The same wheel, attested again, into another repository: that
+        // file's own record (code review F1, F2: one repository's never
+        // shadows or stands in for another's).
         let (wheel, bytes, _) = &sent[0];
         let again = attest::attest(&s.sig, &who, wheel, bytes);
         let r = attest::upload(
@@ -172,19 +175,47 @@ async fn crit1_a_valid_attestation_publishes_with_provenance() {
         );
         reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
             .await;
-        let prov = reg
-            .get(&integrity("py2", "acmeutils", "1.0", wheel))
-            .await
-            .json();
-        assert_eq!(
-            prov["attestation_bundles"][0]["attestations"],
-            json!([sent[0].2])
-        );
+        let prov_of = async |repo: &str| {
+            reg.get(&integrity(repo, "acmeutils", "1.0", wheel))
+                .await
+                .json()["attestation_bundles"][0]["attestations"]
+                .clone()
+        };
+        assert_eq!(prov_of("py2").await, json!([again]));
+        assert_eq!(prov_of("py").await, json!([sent[0].2]));
         let files = reg.files("py2", "acmeutils").await;
         assert_eq!(files[0]["attestations"].as_array().unwrap().len(), 1);
         assert_eq!(
             files[0]["attestations"][0]["predicate_type"],
             PYPI_PUBLISH_V1
+        );
+        assert_eq!(
+            events_of(reg, before, "attestation.recorded").await.len(),
+            3
+        );
+        // The published wheel uploaded again into `py`, attested anew: the
+        // file exists (200), its provenance is its first upload's, and no
+        // recording is audited (review F3, F8).
+        let anew = attest::attest(&s.sig, &who, wheel, bytes);
+        let r = attest::upload(
+            reg,
+            "py",
+            &tok,
+            ("acmeutils", "1.0", wheel),
+            bytes,
+            &json!([anew]),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(prov_of("py").await, json!([sent[0].2]));
+        assert_eq!(
+            events_of(reg, before, "attestation.recorded").await.len(),
+            3
         );
         s.reg.stop().await;
     }
@@ -234,72 +265,140 @@ async fn crit2_a_failing_attestation_rejects_the_whole_upload() {
             &[("stage", "default/*"), ("publish", "default/*")],
         )
         .await;
+        let with_note = {
+            let mut a = good.clone();
+            a["verification_material"]["note"] = json!("trust me");
+            a
+        };
+        let unpinned = Signer::github(
+            &s.ci.issuer,
+            "acme/acmeutils",
+            "unprotected.yml",
+            "refs/heads/main",
+        );
+        let mut namesake = attest::acme_signer(&s.ci);
+        namesake.source_repository_identifier = "9999".into();
+        let one = |a: Value| json!([a]);
         let cases: Vec<(&str, &str, Value, &str)> = vec![
             (
                 "signature",
                 &tok,
-                flip(&good, &["envelope", "signature"]),
-                "signature",
+                one(flip(&good, &["envelope", "signature"])),
+                "transparency_log",
             ),
             (
                 "statement",
                 &tok,
-                flip(&good, &["envelope", "statement"]),
-                "signature",
+                one(flip(&good, &["envelope", "statement"])),
+                "transparency_log",
             ),
             (
                 "another file's",
                 &tok,
-                attest::attest(&s.sig, &who, &wn, b"other bytes"),
+                one(attest::attest(&s.sig, &who, &wn, b"other bytes")),
                 "subject",
             ),
             (
                 "another name's",
                 &tok,
-                attest::attest(&s.sig, &who, &sn, &wheel),
+                one(attest::attest(&s.sig, &who, &sn, &wheel)),
                 "subject",
             ),
             (
                 "another publisher's",
                 &tok,
-                attest::attest(&s.sig, &other, &wn, &wheel),
+                one(attest::attest(&s.sig, &other, &wn, &wheel)),
+                "publisher",
+            ),
+            // Review F5: another workflow of the same repository.
+            (
+                "another workflow's",
+                &tok,
+                one(attest::attest(&s.sig, &unpinned, &wn, &wheel)),
+                "publisher",
+            ),
+            // Review F6: a namesake repository (other ids).
+            (
+                "a namesake repository's",
+                &tok,
+                one(attest::attest(&s.sig, &namesake, &wn, &wheel)),
                 "publisher",
             ),
             (
                 "a personal token's",
                 &personal,
-                good.clone(),
+                one(good.clone()),
                 "not_trusted_publishing",
             ),
             (
                 "the public-good sampleproject's",
                 &tok,
-                attest::sample(SAMPLE_WHEEL).1,
+                one(attest::sample(SAMPLE_WHEEL).1),
                 "subject",
             ),
             ("not JSON", &tok, Value::from("not an array"), "malformed"),
+            // Review F10: a field no verification covers.
+            ("an unknown field", &tok, one(with_note), "malformed"),
+            // G7: one good and one bad; two of a type; more than eight.
+            (
+                "a good one and a bad one",
+                &tok,
+                json!([good, flip(&good, &["envelope", "signature"])]),
+                "transparency_log",
+            ),
+            (
+                "two of one predicate type",
+                &tok,
+                json!([good, attest::attest(&s.sig, &who, &wn, &wheel)]),
+                "malformed",
+            ),
+            (
+                "nine",
+                &tok,
+                Value::from(vec![good.clone(); 9]),
+                "malformed",
+            ),
         ];
         let before = reg.last_seq().await;
-        for (what, token, att, reason) in &cases {
-            let body = if att.is_string() {
-                att.clone()
-            } else {
-                json!([att])
-            };
-            let r =
-                attest::upload(reg, "py", token, ("acmeutils", "1.0", &wn), &wheel, &body).await;
+        for (what, token, body, reason) in &cases {
+            let r = attest::upload(reg, "py", token, ("acmeutils", "1.0", &wn), &wheel, body).await;
             let p = problem(&r, StatusCode::BAD_REQUEST, "attestation.invalid");
             assert_eq!(p["openseat"]["filename"], wn.as_str(), "{what}: {p}");
             assert_eq!(p["openseat"]["reason"], *reason, "{what}: {p}");
             assert!(p["detail"].as_str().unwrap().contains(&wn), "{what}: {p}");
         }
+        // G7: attestations without the file's declared digest.
+        let (ct, form) = pypi::form_with(
+            "acmeutils",
+            "1.0",
+            &wn,
+            &wheel,
+            None,
+            &[("attestations", &json!([good]).to_string())],
+        );
+        let r = attest::send_form(reg, "py", &tok, ct, form).await;
+        let p = problem(&r, StatusCode::BAD_REQUEST, "attestation.invalid");
+        assert_eq!(p["openseat"]["reason"], "malformed", "{p}");
         // Nothing was staged.
         assert!(reg.files("py", "acmeutils").await.is_empty());
         let rejected = events_of(reg, before, "attestation.rejected").await;
-        assert_eq!(rejected.len(), cases.len());
+        assert_eq!(rejected.len(), cases.len() + 1);
         assert_eq!(rejected[0]["payload"]["filename"], wn.as_str());
-        assert_eq!(rejected[0]["payload"]["reason"], "signature");
+        assert_eq!(rejected[0]["payload"]["reason"], "transparency_log");
+        // Review F32: the subject is the declared digest, as a recording's
+        // is; without one, the repository.
+        let digest = format!("sha256:{}", common::sha256_hex(&wheel));
+        assert_eq!(
+            rejected[0]["subject"],
+            json!({ "kind": "artifact", "id": digest })
+        );
+        assert_eq!(rejected[cases.len()]["subject"]["kind"], "repository");
         assert!(events_of(reg, before, "artifact.staged").await.is_empty());
+        assert!(
+            events_of(reg, before, "attestation.recorded")
+                .await
+                .is_empty()
+        );
         // A publish of two files whose first attestation fails, as twine
         // sends it (one request per file, stopping at the first refusal):
         // neither is staged.
@@ -428,9 +527,12 @@ async fn crit3_attestations_are_served_never_issued() {
             "{}",
             String::from_utf8_lossy(&r.body)
         );
-        // A dated view of today is not closed; the live one answers the
-        // plain file's provenance as not found still.
-        let _ = ids;
+        // The plain file's provenance is still not found.
+        let r = reg
+            .get(&integrity("py", "acmeutils", "1.0", &plain.wheel_name()))
+            .await;
+        problem(&r, StatusCode::NOT_FOUND, "request.not_found");
+        assert_eq!(ids.len(), 2);
         s.reg.stop().await;
     }
 }
@@ -649,6 +751,442 @@ async fn public_good_attestations_verify_and_are_served_as_pypi_serves_them() {
                     "workflow": "release.yml", "environment": null })
         );
         assert_eq!(prov["attestation_bundles"][0]["attestations"], json!([att]));
+        s.reg.stop().await;
+    }
+}
+
+/// Code review F3, F20 (G8): an attested upload that verifies but is then
+/// refused (another file holds the name; the type refuses the bytes)
+/// stores no attestation and audits no recording; an `attestations` part
+/// after the content refuses the upload and stages nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_uploads_store_no_attestation() {
+    for b in backends() {
+        let s = attest::start(b).await;
+        let reg = &s.reg;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        let tok = attest::tp_token(reg, &s.ci, json!({})).await;
+        let who = attest::acme_signer(&s.ci);
+        let d = Dist::new("acmeutils", "1.0");
+        pypi::publish(reg, "py", &d, false).await;
+        let before = reg.last_seq().await;
+        // Other bytes under the published wheel's name, attested.
+        let wn = d.wheel_name();
+        let other = Dist {
+            payload: "other bytes".into(),
+            ..Dist::new("acmeutils", "1.0")
+        }
+        .wheel();
+        assert_ne!(other, d.wheel());
+        let att = attest::attest(&s.sig, &who, &wn, &other);
+        let r = attest::upload(
+            reg,
+            "py",
+            &tok,
+            ("acmeutils", "1.0", &wn),
+            &other,
+            &json!([att]),
+        )
+        .await;
+        assert!(
+            r.status.is_client_error(),
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        // Bytes the type refuses (not a wheel), attested.
+        let junk = b"not a wheel".to_vec();
+        let jn = "acmeutils-2.0-py3-none-any.whl";
+        let att = attest::attest(&s.sig, &who, jn, &junk);
+        let r = attest::upload(
+            reg,
+            "py",
+            &tok,
+            ("acmeutils", "2.0", jn),
+            &junk,
+            &json!([att]),
+        )
+        .await;
+        assert!(
+            r.status.is_client_error(),
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert!(
+            events_of(reg, before, "attestation.recorded")
+                .await
+                .is_empty()
+        );
+        let r = reg.get(&integrity("py", "acmeutils", "1.0", &wn)).await;
+        problem(&r, StatusCode::NOT_FOUND, "request.not_found");
+        // The attestations field after the content part.
+        let v3 = Dist::new("acmeutils", "3.0");
+        let att = attest::attest(&s.sig, &who, &v3.wheel_name(), &v3.wheel());
+        let (ct, form) = attest::form_with_late(
+            ("acmeutils", "3.0", &v3.wheel_name()),
+            &v3.wheel(),
+            &[
+                ("comment", "late"),
+                ("attestations", &json!([att]).to_string()),
+            ],
+        );
+        let late = reg.last_seq().await;
+        let r = attest::send_form(reg, "py", &tok, ct, form).await;
+        let p = problem(&r, StatusCode::BAD_REQUEST, "request.invalid");
+        assert_eq!(p["openseat"]["field"], "attestations", "{p}");
+        assert!(events_of(reg, late, "artifact.staged").await.is_empty());
+        // Another late field does not refuse the upload.
+        let (ct, form) = attest::form_with_late(
+            ("acmeutils", "3.0", &v3.wheel_name()),
+            &v3.wheel(),
+            &[("comment", "late")],
+        );
+        let r = attest::send_form(reg, "py", &tok, ct, form).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        s.reg.stop().await;
+    }
+}
+
+/// Code review F1 (G9, G10, G11): the same bytes elsewhere have no
+/// provenance: uploaded plainly into another repository, or cached by a
+/// proxy; a virtual lists a hosted member's provenance under its own path
+/// and serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn provenance_is_the_files_own_never_the_bytes() {
+    for b in backends() {
+        let s = attest::start(b).await;
+        let reg = &s.reg;
+        let up = pypi::FakePypi::start().await;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        pypi::repo(reg, "py2", "hosted", "public", json!({})).await;
+        pypi::repo(
+            reg,
+            "prox",
+            "proxy",
+            "public",
+            json!({ "upstream": { "url": up.url } }),
+        )
+        .await;
+        for (name, members) in [
+            ("all", json!(["py", "prox"])),
+            ("other", json!(["py2", "prox"])),
+        ] {
+            let r = reg
+                .post(
+                    "/api/v1/orgs/default/repos",
+                    json!({ "name": name, "kind": "virtual", "repo_type": "pypi",
+                            "config": { "members": members } }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        }
+        let tok = attest::tp_token(reg, &s.ci, json!({})).await;
+        let who = attest::acme_signer(&s.ci);
+        let d = Dist::new("acmeutils", "1.0");
+        let (wn, wheel) = (d.wheel_name(), d.wheel());
+        let att = attest::attest(&s.sig, &who, &wn, &wheel);
+        let r = attest::upload(
+            reg,
+            "py",
+            &tok,
+            ("acmeutils", "1.0", &wn),
+            &wheel,
+            &json!([att]),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        // The same bytes, plainly, into py2.
+        pypi::publish(reg, "py2", &d, false).await;
+        let has_key = |p: &Value| {
+            p["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.get("provenance").is_some())
+        };
+        let page = wait_page(reg, "/default/py2/simple/acmeutils/", |p| {
+            filenames(p).len() == 1
+        })
+        .await;
+        assert!(!has_key(&page), "{page}");
+        let r = reg.get(&integrity("py2", "acmeutils", "1.0", &wn)).await;
+        problem(&r, StatusCode::NOT_FOUND, "request.not_found");
+        let files = reg.files("py2", "acmeutils").await;
+        assert!(
+            files[0]["attestations"].as_array().unwrap().is_empty(),
+            "{}",
+            files[0]
+        );
+        // A proxy caching the same bytes from upstream lists none and
+        // serves none; nor does a virtual through it.
+        up.add(&d);
+        let r = reg
+            .get(&format!("/default/prox/files/acmeutils/1.0/{wn}"))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let page = wait_page(reg, "/default/prox/simple/acmeutils/", |p| {
+            !filenames(p).is_empty()
+        })
+        .await;
+        assert!(!has_key(&page), "{page}");
+        let r = reg.get(&integrity("prox", "acmeutils", "1.0", &wn)).await;
+        problem(&r, StatusCode::NOT_FOUND, "request.not_found");
+        let page = wait_page(reg, "/default/other/simple/acmeutils/", |p| {
+            !filenames(p).is_empty()
+        })
+        .await;
+        assert!(!has_key(&page), "{page}");
+        // The virtual over the hosted member: its own path, served.
+        let page = wait_page(reg, "/default/all/simple/acmeutils/", has_key).await;
+        let url = page["files"][0]["provenance"].as_str().unwrap().to_owned();
+        assert_eq!(url, integrity("all", "acmeutils", "1.0", &wn));
+        let via = reg.get(&url).await;
+        assert_eq!(
+            via.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&via.body)
+        );
+        assert_eq!(
+            via.json()["attestation_bundles"][0]["attestations"],
+            json!([att])
+        );
+        // The Integrity API writes nothing to the blob store (review F16):
+        // the same read twice, the same ETag.
+        let again = reg.get(&url).await;
+        assert_eq!(again.header("etag"), via.header("etag"));
+        s.reg.stop().await;
+    }
+}
+
+/// G11 (ADR-005): a dated view lists the provenance its day had: a file
+/// attested on the day lists it under the dated path, which serves it; a
+/// file attested the next day is not on that day's page, and its dated
+/// provenance is not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn dated_views_serve_the_days_provenance() {
+    use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
+    const DAY: &str = "2030-03-10";
+    const HOUR: i64 = 3_600_000;
+    for b in backends() {
+        let midnight = parse_utc_date(DAY).unwrap();
+        let clock = std::sync::Arc::new(OffsetClock::at(midnight + 22 * HOUR));
+        let s = attest::start_clocked(b, clock.clone()).await;
+        let reg = &s.reg;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        let who = attest::acme_signer(&s.ci);
+        let send = async |d: &Dist| {
+            let tok = attest::tp_token_at(
+                reg,
+                &s.ci,
+                json!({}),
+                registry_types::time::Clock::now(&*clock) / 1000,
+            )
+            .await;
+            let (wn, wheel) = (d.wheel_name(), d.wheel());
+            let att = attest::attest(&s.sig, &who, &wn, &wheel);
+            let r = attest::upload(
+                reg,
+                "py",
+                &tok,
+                ("acmeutils", &d.version, &wn),
+                &wheel,
+                &json!([att]),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&r.body)
+            );
+            reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+                .await;
+            att
+        };
+        let v1 = Dist::new("acmeutils", "1.0");
+        let att = send(&v1).await;
+        clock.set(midnight + DAY_MS + HOUR);
+        let v2 = Dist::new("acmeutils", "2.0");
+        send(&v2).await;
+        reg.wait_closed(DAY).await;
+        let page = wait_page(reg, &format!("/default/py@{DAY}/simple/acmeutils/"), |p| {
+            !filenames(p).is_empty()
+        })
+        .await;
+        assert_eq!(filenames(&page), [v1.wheel_name()]);
+        let url = page["files"][0]["provenance"].as_str().unwrap().to_owned();
+        assert_eq!(
+            url,
+            format!(
+                "/default/py@{DAY}/integrity/acmeutils/1.0/{}/provenance",
+                v1.wheel_name()
+            )
+        );
+        let r = reg.get(&url).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(
+            r.json()["attestation_bundles"][0]["attestations"],
+            json!([att])
+        );
+        let r = reg
+            .get(&format!(
+                "/default/py@{DAY}/integrity/acmeutils/2.0/{}/provenance",
+                v2.wheel_name()
+            ))
+            .await;
+        assert!(
+            r.status.is_client_error(),
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        s.reg.stop().await;
+    }
+}
+
+/// G17: an SBOM over 8 MiB is refused; a quarantined file takes and
+/// serves none, like the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn sbom_limits_and_file_state_gate_attachments() {
+    for b in backends() {
+        let s = attest::start(b).await;
+        let reg = &s.reg;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        let d = Dist::new("acmeutils", "1.0");
+        let ids = pypi::publish(reg, "py", &d, false).await;
+        let path = format!(
+            "/api/v1/orgs/default/repos/py/packages/acmeutils/versions/1.0/files/{}/sboms",
+            d.wheel_name()
+        );
+        let send = |body: Vec<u8>| {
+            reg.send(
+                reg.http
+                    .post(format!("{}{path}", reg.base))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/vnd.cyclonedx+json")
+                    .body(body),
+            )
+        };
+        let mut big =
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[],"x":""#
+                .to_vec();
+        big.resize(registry_repo::sbom::MAX_SBOM + 1 - 2, b'a');
+        big.extend_from_slice(b"\"}");
+        let r = send(big).await;
+        assert!(
+            r.status == StatusCode::PAYLOAD_TOO_LARGE || r.status == StatusCode::BAD_REQUEST,
+            "{}",
+            r.status
+        );
+        let cdx = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[]}"#
+            .to_vec();
+        let r = send(cdx.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let digest = r.json()["digest"].as_str().unwrap().to_owned();
+        let r = reg.transition(&ids[0], "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&ids[0], "quarantined").await;
+        let r = send(cdx).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let r = reg.admin_get(&format!("{path}/{digest}")).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        s.reg.stop().await;
+    }
+}
+
+/// G15: when a refusal's audit cannot be written, the upload is still
+/// refused (a 5xx, the store's), and nothing is staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_whose_audit_fails_still_refuses() {
+    use sqlx::Executor;
+    for b in backends() {
+        let s = attest::start(b).await;
+        let reg = &s.reg;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        let tok = attest::tp_token(reg, &s.ci, json!({})).await;
+        // The audit of refusals fails from here on.
+        let mut db = common::writable_db(reg).await;
+        match b {
+            common::Backend::Sqlite => {
+                db.execute(
+                    "CREATE TRIGGER audit_down BEFORE INSERT ON events \
+                     WHEN NEW.type = 'attestation.rejected' \
+                     BEGIN SELECT RAISE(ABORT, 'audit down'); END",
+                )
+                .await
+                .unwrap();
+            }
+            common::Backend::Postgres => {
+                db.execute(
+                    "CREATE FUNCTION audit_down() RETURNS trigger AS $$ \
+                     BEGIN RAISE EXCEPTION 'audit down'; END $$ LANGUAGE plpgsql",
+                )
+                .await
+                .unwrap();
+                db.execute(
+                    "CREATE TRIGGER audit_down BEFORE INSERT ON events FOR EACH ROW \
+                     WHEN (NEW.type = 'attestation.rejected') EXECUTE FUNCTION audit_down()",
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let d = Dist::new("acmeutils", "1.0");
+        let (wn, wheel) = (d.wheel_name(), d.wheel());
+        let bad = attest::attest(&s.sig, &attest::acme_signer(&s.ci), &wn, b"other bytes");
+        let before = reg.last_seq().await;
+        let r = attest::upload(
+            reg,
+            "py",
+            &tok,
+            ("acmeutils", "1.0", &wn),
+            &wheel,
+            &json!([bad]),
+        )
+        .await;
+        assert!(
+            r.status.is_server_error(),
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert!(reg.files("py", "acmeutils").await.is_empty());
+        assert!(events_of(reg, before, "artifact.staged").await.is_empty());
         s.reg.stop().await;
     }
 }

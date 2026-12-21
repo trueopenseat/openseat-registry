@@ -69,6 +69,30 @@ pub async fn start(b: Backend) -> Setup {
     Setup { reg, ci, sig, scan }
 }
 
+/// [`start`] on `clock` (dated views: the test moves the day on).
+pub async fn start_clocked(b: Backend, clock: registry_types::time::SharedClock) -> Setup {
+    let ci = CiIssuer::start().await;
+    let sig = TestSigstore::new();
+    let root = tempfile::NamedTempFile::new()
+        .unwrap()
+        .into_temp_path()
+        .keep()
+        .unwrap();
+    std::fs::write(&root, combined_root(&sig)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{}\n[attestations]\ntrusted_root = \"{}\"\n[auth.federation]\njwks_min_refresh = \"0s\"\n[[auth.federation.issuers]]\nissuer = \"{}\"\nsubject_claims = [\"repository\", \"repository_owner\", \"sub\"]\n",
+        super::config_text_with(b, dir.path(), &super::pypi::scanner()).await,
+        root.display(),
+        ci.issuer
+    );
+    let reg =
+        super::start_text_clocked(b, dir, &text, registry_server::app::type_registry(), clock)
+            .await;
+    let scan = Some(super::pypi::scan(&reg));
+    Setup { reg, ci, sig, scan }
+}
+
 /// `acme/acmeutils`'s release workflow on `main`, as Fulcio records it.
 pub fn acme_signer(ci: &CiIssuer) -> Signer {
     Signer::github(
@@ -88,6 +112,7 @@ pub fn attest(sig: &TestSigstore, who: &Signer, filename: &str, bytes: &[u8]) ->
         signer: who,
         integrated_time: None,
         statement: None,
+        knobs: Default::default(),
     })
 }
 
@@ -95,6 +120,12 @@ pub fn attest(sig: &TestSigstore, who: &Signer, filename: &str, bytes: &[u8]) ->
 /// `publish` on every repository of `default`, and a token exchanged
 /// from `ci`'s id-token (claims `extra` on top of the defaults).
 pub async fn tp_token(reg: &Reg, ci: &CiIssuer, extra: Value) -> String {
+    tp_token_at(reg, ci, extra, registry_types::time::now_ms() / 1000).await
+}
+
+/// [`tp_token`] with an id-token issued at `now_s` (a registry on a test
+/// clock).
+pub async fn tp_token_at(reg: &Reg, ci: &CiIssuer, extra: Value, now_s: i64) -> String {
     let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
     assert!(r.status.is_success() || r.status == StatusCode::CONFLICT);
     let rules = reg.admin_get("/api/v1/federation-rules").await.json();
@@ -121,7 +152,7 @@ pub async fn tp_token(reg: &Reg, ci: &CiIssuer, extra: Value) -> String {
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
     }
-    let id_token = ci.id_token(extra);
+    let id_token = ci.sign("k1", &ci.claims(now_s, extra));
     let body = format!(
         "grant_type={}&subject_token={id_token}&subject_token_type={}",
         "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
@@ -144,10 +175,35 @@ pub async fn tp_token(reg: &Reg, ci: &CiIssuer, extra: Value) -> String {
     r.json()["access_token"].as_str().unwrap().to_owned()
 }
 
+/// The id-token claims GitHub Actions issued to `pypa/sampleproject`'s
+/// release job on `main` that signed the 4.0.0 attestations (the values
+/// its Fulcio certificate records).
+pub fn sampleproject_claims() -> Value {
+    let wf = "pypa/sampleproject/.github/workflows/release.yml@refs/heads/main";
+    json!({
+        "iss": GITHUB_ISSUER,
+        "aud": AUDIENCE,
+        "sub": "repo:pypa/sampleproject:ref:refs/heads/main",
+        "repository": "pypa/sampleproject",
+        "repository_owner": "pypa",
+        "repository_id": "14899596",
+        "repository_owner_id": "647025",
+        "ref": "refs/heads/main",
+        "ref_type": "branch",
+        "workflow": "Release",
+        "workflow_ref": wf,
+        "job_workflow_ref": wf,
+        "event_name": "push",
+        "jti": "jti-sampleproject",
+    })
+}
+
 /// A trusted-publishing token as the exchange records one for a GitHub
-/// Actions job of `pypa/sampleproject` on `main` (issuer GitHub's): the
+/// Actions job of `pypa/sampleproject` on `main` (issuer GitHub's). The
 /// rule and token rows are written to the store directly, as there is no
-/// GitHub id-token outside GitHub Actions. Grants `stage` and `publish`
+/// GitHub id-token outside GitHub Actions, but the token's `claims` and
+/// binding claims are recorded from the job's id-token claims by the
+/// exchange's own functions (review F21). Grants `stage` and `publish`
 /// on `default/*`.
 pub async fn github_token(reg: &Reg) -> String {
     use registry_store::{
@@ -162,6 +218,10 @@ pub async fn github_token(reg: &Reg) -> String {
         { "action": "stage", "resource": "default/*" },
         { "action": "publish", "resource": "default/*" },
     ]);
+    let matchers = json!([{ "claim": "repository", "equals": "pypa/sampleproject" }]);
+    let claims = sampleproject_claims();
+    let matched = registry_auth::federation::matched_claims(&matchers, &claims)
+        .expect("the rule matches the job");
     let rule = FederationRule {
         id: registry_types::id::RowId::new(),
         created_at: now,
@@ -171,7 +231,7 @@ pub async fn github_token(reg: &Reg) -> String {
         kind: "ci".into(),
         issuer: GITHUB_ISSUER.into(),
         audience: AUDIENCE.into(),
-        matchers: json!([{ "claim": "repository", "equals": "pypa/sampleproject" }]),
+        matchers,
         grants: grants.clone(),
         max_ttl_ms: 900_000,
         scope_org_id: Some(org["id"].as_str().unwrap().parse().unwrap()),
@@ -210,9 +270,10 @@ pub async fn github_token(reg: &Reg) -> String {
         created_by_kind: "federated".into(),
         created_by_id: Some(rule.id.to_string()),
         fed_issuer: Some(GITHUB_ISSUER.into()),
-        fed_subject: Some("repo:pypa/sampleproject:ref:refs/heads/main".into()),
+        fed_subject: claims["sub"].as_str().map(str::to_owned),
         fed_jti: Some(format!("jti-{}", rule.id)),
-        fed_claims: Some(json!({ "repository": "pypa/sampleproject" })),
+        fed_claims: Some(Value::Object(matched)),
+        fed_binding: registry_auth::federation::binding_claims(&claims),
     };
     state
         .store
@@ -248,4 +309,44 @@ pub async fn upload(
             .body(body),
     )
     .await
+}
+
+/// POSTs a prepared legacy upload form to `repo` with `token`.
+pub async fn send_form(reg: &Reg, repo: &str, token: &str, ct: String, body: Vec<u8>) -> Resp {
+    reg.send(
+        reg.http
+            .post(format!("{}/default/{repo}/legacy/", reg.base))
+            .basic_auth("__token__", Some(token))
+            .header(header::CONTENT_TYPE, ct)
+            .body(body),
+    )
+    .await
+}
+
+/// A legacy upload form with the `attestations` field (and `extra`) after
+/// the `content` part.
+pub fn form_with_late(
+    (name, version, filename): (&str, &str, &str),
+    bytes: &[u8],
+    late: &[(&str, &str)],
+) -> (String, Vec<u8>) {
+    let (ct, mut body) = super::pypi::form_with(
+        name,
+        version,
+        filename,
+        bytes,
+        Some(&super::sha256_hex(bytes)),
+        &[],
+    );
+    let boundary = "osr-test-boundary-7f3a";
+    let end = format!("--{boundary}--\r\n");
+    body.truncate(body.len() - end.len());
+    for (k, v) in late {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(end.as_bytes());
+    (ct, body)
 }

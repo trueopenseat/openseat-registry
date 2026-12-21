@@ -128,8 +128,9 @@ fn no_provenance() -> Error {
     Error::new(RegistryCode::RequestNotFound, "the file has no provenance")
 }
 
-/// An attestation verified against an upload's declared digest, to be
-/// stored with it (story 7.2): the attestation object as uploaded and the
+/// An attestation verified against an upload's declared digest and file
+/// name, to be stored with the file (story 7.2): the attestation
+/// re-serialised from its verified fields (code review F7) and the
 /// trusted publisher its signer was bound to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingAttestation {
@@ -364,12 +365,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await
     }
 
-    /// [`Repos::upload`] with attestations verified against `declared`
-    /// (story 7.2; AD-22). Once the bytes are promoted (so they are the
-    /// declared ones) and before the decision is staged, the attestations
-    /// are stored for the digest with an `attestation.recorded` event and
-    /// a render of the package, in one transaction: a page that lists the
-    /// file lists its provenance.
+    /// [`Repos::upload`] with attestations verified against `declared` and
+    /// the file name `up.2` (story 7.2; AD-22). They are stored for this
+    /// file of this repository, with an `attestation.recorded` event, in
+    /// the transaction that stages it (code review F1, F3): an upload the
+    /// type refuses, a file another digest holds, or a crash before the
+    /// stage leaves none, and a page that lists the file lists its
+    /// provenance from the start. An upload of a file already staged
+    /// records none (its provenance is its first upload's).
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_attested(
         &self,
@@ -427,11 +430,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         })?;
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let blob = self.blobs.promote(staged, declared).await?;
-        if !attestations.is_empty() {
-            self.record_attestations(p, repo, &package, up.2, blob.digest(), attestations)
-                .await?;
-        }
-        self.ingest(
+        self.ingest_attested(
             p,
             repo,
             &t,
@@ -440,24 +439,31 @@ impl<S: Store + Send + Sync> Repos<S> {
             Source::Upload,
             priority::HOSTED_UPLOAD,
             !publish_allowed,
+            attestations,
         )
         .await
     }
 
-    async fn record_attestations(
+    /// The rows and event of `attestations` about `file`, for the stage's
+    /// transaction (code review F3). The attestation blobs are stored
+    /// first, content-addressed, as sidecars are.
+    async fn attestation_outbox(
         &self,
         p: &Principal,
         repo: &Repository,
-        package: &str,
-        filename: &str,
-        digest: Digest,
+        file: &registry_store::FileKey,
         attestations: Vec<PendingAttestation>,
-    ) -> Result<()> {
+    ) -> Result<Outbox> {
         let now = self.clock.now();
-        let mut ob = registry_store::Outbox::new();
+        let mut ob = Outbox::new();
         let mut recorded = Vec::new();
         for a in attestations {
-            let bytes = serde_json::to_vec(&a.bundle).unwrap_or_default();
+            let bytes = serde_json::to_vec(&a.bundle).map_err(|e| {
+                Error::new(
+                    RegistryCode::RequestInvalid,
+                    format!("an attestation cannot be stored: {e}"),
+                )
+            })?;
             let bundle = self.blobs.put_doc(Bytes::from(bytes)).await?;
             recorded.push(serde_json::json!({
                 "predicate_type": a.predicate_type,
@@ -469,7 +475,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 registry_store::Attestation {
                     id: registry_types::id::RowId::new(),
                     created_at: now,
-                    subject_digest: digest,
+                    file: file.clone(),
                     predicate_type: a.predicate_type,
                     bundle_digest: bundle.digest(),
                     publisher: a.publisher,
@@ -481,27 +487,25 @@ impl<S: Store + Send + Sync> Repos<S> {
                 },
             ));
         }
+        // Written only with the rows (a conflict aborts both: review F8).
         ob.event(
             registry_store::NewEvent::new(
                 registry_types::event::ATTESTATION_RECORDED,
                 p,
                 registry_types::event::subject::ARTIFACT,
-                digest,
+                file.digest,
                 serde_json::json!({
-                    "filename": filename,
-                    "digest": digest.to_string(),
+                    "filename": file.filename,
+                    "version": file.version,
+                    "digest": file.digest.to_string(),
                     "attestations": recorded,
                 }),
             )
             .repo(repo.org_id, repo.id)
-            .digest(digest)
-            .package(package),
+            .digest(file.digest)
+            .package(&file.package),
         );
-        // A page already listing these bytes (a repeated upload) gains
-        // its provenance key.
-        ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
-        self.store.write_outbox(ob, now).await?;
-        Ok(())
+        Ok(ob)
     }
 
     /// The PEP 740 provenance object of a file (story 7.2, the Integrity
@@ -525,15 +529,27 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Served::Blob(dl) = served else {
             return Err(no_provenance());
         };
-        let from_proxy = self
+        let m = &dl.file.membership;
+        // A proxied file has none in 1.0 (E07 note); a member repository
+        // that is gone has none either.
+        let hosted = self
             .store
-            .repository(dl.file.membership.repo_id)
+            .repository(m.repo_id)
             .await?
-            .is_none_or(|r| r.kind == RepoKind::Proxy);
-        let records = if from_proxy {
-            Vec::new()
+            .is_some_and(|r| r.kind != RepoKind::Proxy);
+        // Only this file's own records: its repository, its name, its
+        // bytes (code review F1).
+        let file = registry_store::FileKey {
+            repo_id: m.repo_id,
+            package: m.package.clone(),
+            version: m.version.clone(),
+            filename: m.filename.clone(),
+            digest: dl.file.digest,
+        };
+        let records = if hosted {
+            self.store.attestations(std::slice::from_ref(&file)).await?
         } else {
-            self.store.attestations(dl.file.digest).await?
+            Vec::new()
         };
         if records.is_empty() {
             return Err(no_provenance());
@@ -562,19 +578,30 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }))
                 .collect::<Vec<_>>(),
         });
-        let doc = self
-            .blobs
-            .put_doc(Bytes::from(serde_json::to_vec(&body).unwrap_or_default()))
-            .await?;
-        Ok((
-            self.serve_stored(
-                doc.digest(),
-                PROVENANCE_MEDIA_TYPE.to_owned(),
-                if_none_match,
-            )
-            .await?,
-            dl.file.digest,
-        ))
+        // Rendered in memory, never written: a read writes nothing to the
+        // blob store (code review F16). The ETag is its content digest.
+        let bytes = Bytes::from(
+            serde_json::to_vec(&body)
+                .map_err(|e| Error::new(RegistryCode::BlobUnavailable, e.to_string()))?,
+        );
+        let digest = registry_blob::digest_of(&bytes);
+        let tag = etag(&digest);
+        let served = if if_none_match.is_some_and(|h| if_none_match_hits(h, &tag)) {
+            IndexResponse::NotModified { etag: tag }
+        } else {
+            let total = bytes.len() as u64;
+            IndexResponse::Body {
+                etag: tag,
+                media_type: PROVENANCE_MEDIA_TYPE.to_owned(),
+                body: BlobBody {
+                    digest,
+                    total,
+                    range: 0..total,
+                    stream: Box::pin(futures_util::stream::once(async move { Ok(bytes) })),
+                },
+            }
+        };
+        Ok((served, dl.file.digest))
     }
 
     /// Lets the type validate promoted bytes (it parses, never runs), then
@@ -591,6 +618,26 @@ impl<S: Store + Send + Sync> Repos<S> {
         source: Source,
         prio: i64,
         hold: bool,
+    ) -> Result<Uploaded> {
+        self.ingest_attested(p, repo, t, blob, names, source, prio, hold, Vec::new())
+            .await
+    }
+
+    /// [`Repos::ingest`] with verified attestations of the file `names.2`:
+    /// stored with the new decision when the type accepts the file under
+    /// that name (story 7.2 code review F3).
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_attested(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        blob: &PromotedBlob,
+        names: (&str, &str, &str),
+        source: Source,
+        prio: i64,
+        hold: bool,
+        attestations: Vec<PendingAttestation>,
     ) -> Result<Uploaded> {
         let (package, version, filename) = names;
         let package = package.to_owned();
@@ -717,9 +764,38 @@ impl<S: Store + Send + Sync> Repos<S> {
             ),
         };
         let digest = blob.digest();
+        // The attestations, for a file the type accepts under the name they
+        // were verified for (code review F1, F3).
+        let extra = match &judged {
+            Ok((v, _)) if !attestations.is_empty() => {
+                if v.filename != filename {
+                    return Err(Error::new(
+                        RegistryCode::AttestationInvalid,
+                        format!(
+                            "the attestations name `{filename}`, the type stores the file as `{}`",
+                            v.filename
+                        ),
+                    )
+                    .with_detail(serde_json::json!({
+                        "filename": filename,
+                        "reason": "subject",
+                    })));
+                }
+                let file = registry_store::FileKey {
+                    repo_id: repo.id,
+                    package: v.package.clone(),
+                    version: v.version.clone(),
+                    filename: v.filename.clone(),
+                    digest,
+                };
+                self.attestation_outbox(p, repo, &file, attestations)
+                    .await?
+            }
+            _ => Outbox::new(),
+        };
         let (decision, art, created) = match self
             .lifecycle
-            .stage(p, repo, artifact, blob, facts, source, hold)
+            .stage_with(p, repo, artifact, blob, facts, source, hold, extra)
             .await?
         {
             Staged::New(d, a) => (d, *a, true),
@@ -1420,17 +1496,31 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         // Provenance (story 7.2): files of hosted members with a verified
-        // attestation; a proxy lists none in 1.0 (E07 note).
-        let hosted: Vec<Digest> = files
+        // attestation about that very file (its repository, name and
+        // bytes: code review F1); a proxy lists none in 1.0 (E07 note).
+        let key = |f: &registry_store::MemberFile| registry_store::FileKey {
+            repo_id: f.membership.repo_id,
+            package: f.membership.package.clone(),
+            version: f.membership.version.clone(),
+            filename: f.membership.filename.clone(),
+            digest: f.digest,
+        };
+        let hosted: Vec<registry_store::FileKey> = files
             .iter()
             .filter(|f| !proxies.contains(&f.membership.repo_id))
-            .map(|f| f.digest)
+            .map(key)
             .collect();
-        let attested = self.store.attested(&hosted).await?;
+        let attested: std::collections::BTreeSet<registry_store::FileKey> = self
+            .store
+            .attestations(&hosted)
+            .await?
+            .into_iter()
+            .map(|a| a.file)
+            .collect();
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             let provenance =
-                !proxies.contains(&f.membership.repo_id) && attested.contains(&f.digest);
+                !proxies.contains(&f.membership.repo_id) && attested.contains(&key(&f));
             let up = upstream.get(&(f.membership.version.clone(), f.membership.filename.clone()));
             let decided = self
                 .store
