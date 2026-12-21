@@ -411,6 +411,31 @@ async fn crit2_a_hosted_release_takes_internal_packages_into_their_tree() {
             )
             .await;
         refused(&r, StatusCode::NOT_FOUND, "request.not_found");
+        // Review F25: a package lives in one tree of the release (one purl,
+        // one artifact): another tree's upload of it is refused.
+        for version in ["0.1.0", "0.3.0"] {
+            let r = put(
+                &reg,
+                repo,
+                "data/annotation",
+                "acmeInternal",
+                version,
+                source_package("acmeInternal", version, ""),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", text(&r));
+            assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
+            assert!(
+                text(&r).contains("bioconductor.tree_conflict"),
+                "{}",
+                text(&r)
+            );
+        }
+        let anno = text(
+            &reg.get(&tree(repo, "3.22", "data/annotation", "PACKAGES"))
+                .await,
+        );
+        assert!(!anno.contains("acmeInternal"), "{anno}");
 
         // The OSV adapter reads Bioconductor advisories for these files.
         let r = put(

@@ -366,6 +366,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             )
             .into_error());
         }
+        // A file the type will not place beside the package's others
+        // (story 5.2 review F25: one tree per Bioconductor package).
+        if let Some(e) = t.placement_conflict(
+            &package,
+            up.2,
+            &self.store.claimed_filenames(repo.id, &package).await?,
+        ) {
+            return Err(e.into_error());
+        }
         // Held until the upload is decided; over the limit the caller is
         // told to come back (503 + Retry-After).
         let _permit = self.uploads.clone().try_acquire_owned().map_err(|_| {

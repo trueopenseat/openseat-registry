@@ -799,6 +799,20 @@ impl LifecycleRepo for SqlStore {
         row.as_ref().map(|r| get(r, "package")).transpose()
     }
 
+    async fn claimed_filenames(&self, repo: RepoId, package: &str) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT filename FROM decisions
+             WHERE repo_id = $1 AND package = $2 AND current = 1 AND state <> 'rejected'
+             ORDER BY filename",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(|r| get(r, "filename")).collect()
+    }
+
     async fn derived_source_state(
         &self,
         decision: DecisionId,

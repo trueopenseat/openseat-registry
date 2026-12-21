@@ -175,6 +175,12 @@ fn neighbours(v: &str) -> (Option<String>, String) {
 /// (out-of-date, release, devel) in the map, so the minors on either side
 /// of the release are listed, with the same R; only the release has trees
 /// here. With the release at `x.0`, the out-of-date entry is `x-1.99`.
+///
+/// The map is synthetic (review F26): the out-of-date and devel entries
+/// are placeholders BiocManager's status checks need, not releases this
+/// repository serves (their paths are no route), and every entry names
+/// the repository's R minor, not bioconductor.org's mapping. The file
+/// says so in its header.
 pub fn config_yaml(release: &str, r_minor: &str) -> String {
     let (before, after) = neighbours(release);
     let before = before.unwrap_or_else(|| {
@@ -188,6 +194,8 @@ pub fn config_yaml(release: &str, r_minor: &str) -> String {
     format!(
         "## The Bioconductor version map of one OpenSeat release repository\n\
          ## (BiocManager: options(BIOCONDUCTOR_CONFIG_FILE = <this URL>)).\n\
+         ## Only release_version is served here; the out-of-date and devel\n\
+         ## entries are placeholders BiocManager requires, at this R minor.\n\
          release_version: \"{release}\"\n\
          devel_version: \"{after}\"\n\
          r_version_associated_with_release: \"{r_minor}.0\"\n\
@@ -353,6 +361,29 @@ impl RepoType for BioconductorType {
 
     fn case_twin_code(&self) -> Option<&str> {
         self.cran.case_twin_code()
+    }
+
+    /// A package lives in one tree of a release (review F25), as
+    /// Bioconductor's names are unique across a release's trees: one purl,
+    /// one artifact.
+    fn placement_conflict(
+        &self,
+        package: &str,
+        filename: &str,
+        claimed: &[String],
+    ) -> Option<TypeError> {
+        let tree = |f: &str| f.rsplit_once('/').map(|(t, _)| t.to_owned());
+        let here = tree(filename);
+        let other = claimed
+            .iter()
+            .filter_map(|f| tree(f))
+            .find(|t| Some(t) != here.as_ref())?;
+        Some(refuse(
+            "bioconductor.tree_conflict",
+            format!(
+                "`{package}` is in the `{other}` tree of this release; a package lives in one tree"
+            ),
+        ))
     }
 }
 
@@ -579,6 +610,28 @@ mod tests {
         assert!(y.contains("devel_version: \"3.23\"\n"));
         assert!(y.contains("  \"3.21\": \"4.5\"\n  \"3.22\": \"4.5\"\n  \"3.23\": \"4.5\"\n"));
         assert!(config_yaml("4.0", "4.9").contains("  \"3.99\": \"4.9\"\n"));
+        // Review F26: the file says which entries are placeholders.
+        assert!(y.contains("## Only release_version is served here"), "{y}");
+    }
+
+    /// Review F25: a package lives in one tree of a release.
+    #[test]
+    fn a_package_lives_in_one_tree() {
+        let t = BioconductorType::new();
+        let claimed = ["bioc/acmeBio_1.0.0.tar.gz".to_owned()];
+        assert!(
+            t.placement_conflict("acmeBio", "bioc/acmeBio_1.1.0.tar.gz", &claimed)
+                .is_none()
+        );
+        assert!(
+            t.placement_conflict("acmeBio", "bioc/acmeBio_1.0.0.tar.gz", &[])
+                .is_none()
+        );
+        let e = t
+            .placement_conflict("acmeBio", "data/annotation/acmeBio_1.0.0.tar.gz", &claimed)
+            .unwrap();
+        assert_eq!(e.code, "bioconductor.tree_conflict");
+        assert!(e.message.contains("`bioc` tree"), "{}", e.message);
     }
 
     #[test]

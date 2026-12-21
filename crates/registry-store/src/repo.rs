@@ -324,6 +324,14 @@ pub trait LifecycleRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    /// The file names of `package` the repository claims now (as
+    /// [`Self::claims_package`]: a current decision that is not
+    /// `rejected`), sorted (story 5.2 review F25).
+    fn claimed_filenames(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// Every membership row of a decision, open or closed, by `added_seq`.
     fn memberships_of_decision(
         &self,

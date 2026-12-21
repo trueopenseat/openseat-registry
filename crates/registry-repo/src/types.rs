@@ -1102,6 +1102,18 @@ pub trait RepoType: Send + Sync + 'static {
     fn case_twin_code(&self) -> Option<&str> {
         None
     }
+    /// Why a hosted upload of `package` named `filename` may not join the
+    /// files of the package the repository claims (`claimed`), if it may
+    /// not (story 5.2 review F25: a Bioconductor package lives in one
+    /// tree of a release). `None`: it may.
+    fn placement_conflict(
+        &self,
+        _package: &str,
+        _filename: &str,
+        _claimed: &[String],
+    ) -> Option<TypeError> {
+        None
+    }
     /// `sha256:<hex>` of the script behind a scripted type; `None` for a
     /// native one (AD-36 amended). The host records it with every artifact
     /// and index doc the type produces, and calls a type that has one off
