@@ -52,6 +52,11 @@ cd /build/out
 R CMD INSTALL --build --library=/build/lib /build/in/source.tar.gz
 "#;
 
+/// The part of a job's directory mounted at `/build`: inputs, the build
+/// script, the library and the output. The build log is written beside
+/// it, out of the package's reach.
+const MOUNT: &str = "build";
+
 /// How a job ended for the runner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobEnd {
@@ -426,7 +431,7 @@ impl Runner {
     /// script. A signed URL is never written down (signed-blob-url.md).
     async fn prepare(&self, job: &LeasedJob, p: &BuildPayload, dir: &Path) -> Result<(), String> {
         for d in ["in/deps", "lib", "out", "tmp", "home"] {
-            std::fs::create_dir_all(dir.join(d)).map_err(infra)?;
+            std::fs::create_dir_all(dir.join(MOUNT).join(d)).map_err(infra)?;
         }
         let log = dir.join("build.log");
         append(
@@ -447,11 +452,12 @@ impl Runner {
         );
         let timeout = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(0).max(1000));
         let mut names = Vec::new();
-        let inputs = std::iter::once((&p.source, dir.join("in/source.tar.gz"))).chain(
+        let mount = dir.join(MOUNT);
+        let inputs = std::iter::once((&p.source, mount.join("in/source.tar.gz"))).chain(
             p.deps.iter().enumerate().map(|(i, d)| {
                 let n = format!("dep-{i:04}.tar.gz");
                 names.push(n.clone());
-                (d, dir.join("in/deps").join(n))
+                (d, mount.join("in/deps").join(n))
             }),
         );
         for (input, dest) in inputs.collect::<Vec<_>>() {
@@ -493,12 +499,12 @@ impl Runner {
             d.blob_url = None;
         }
         std::fs::write(
-            dir.join("job.json"),
+            mount.join("job.json"),
             serde_json::to_vec_pretty(&stored).map_err(infra)?,
         )
         .map_err(infra)?;
-        std::fs::write(dir.join("deps.txt"), names.join("\n") + "\n").map_err(infra)?;
-        std::fs::write(dir.join("build.sh"), BUILD_SCRIPT).map_err(infra)?;
+        std::fs::write(mount.join("deps.txt"), names.join("\n") + "\n").map_err(infra)?;
+        std::fs::write(mount.join("build.sh"), BUILD_SCRIPT).map_err(infra)?;
         Ok(())
     }
 }
@@ -635,7 +641,7 @@ fn execute(
         locked_down: true,
         keep: false,
         mounts: vec![Mount {
-            host: dir.to_owned(),
+            host: dir.join(MOUNT),
             container: "/build".into(),
             read_only: false,
         }],
@@ -664,10 +670,15 @@ fn execute(
             ),
         }));
     }
-    let binary = std::fs::read_dir(dir.join("out"))
+    let prefix = format!("{}_{}_R_", p.source.package, p.source.version);
+    let binary = std::fs::read_dir(dir.join(MOUNT).join("out"))
         .map_err(infra)?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|f| f.extension().is_some_and(|x| x == "gz"));
+        .find(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tar.gz"))
+        });
     let Some(binary) = binary else {
         return Ok(Executed::Failed(Failure {
             class: FailureClass::Compile,

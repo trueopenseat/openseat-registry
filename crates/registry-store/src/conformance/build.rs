@@ -48,10 +48,17 @@ pub async fn build_keys_are_written_once<S: Store>(s: &S) {
     assert_eq!(s.builds_of_source(digest(1)).await.unwrap().len(), 2);
     let why = serde_json::json!({ "class": "compile" });
     assert!(s.fail_build_key("build:k1", &why, T0 + 1).await.unwrap());
-    assert!(!s.fail_build_key("build:k1", &why, T0 + 2).await.unwrap(), "once");
+    assert!(
+        !s.fail_build_key("build:k1", &why, T0 + 2).await.unwrap(),
+        "once"
+    );
     let k1 = s.build_key("build:k1").await.unwrap().unwrap();
     assert_eq!((k1.state, k1.failure), (BuildState::Failed, Some(why)));
-    assert_eq!(s.build_by_binary(digest(2)).await.unwrap(), None, "built only");
+    assert_eq!(
+        s.build_by_binary(digest(2)).await.unwrap(),
+        None,
+        "built only"
+    );
 
     let (job, other) = (JobId::new(), JobId::new());
     let blob = Blob {
