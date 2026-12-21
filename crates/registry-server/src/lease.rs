@@ -25,6 +25,8 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub struct LeaseBackend {
+    /// E06: build results and outputs.
+    pub builds: registry_build::Builds<SqlStore>,
     pub store: SqlStore,
     pub jobs: Jobs<SqlStore>,
     pub lifecycle: Lifecycle<SqlStore>,
@@ -110,6 +112,25 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
     }
 }
 
+/// A file as a byte stream, 256 KiB at a time.
+fn tokio_util_stream(
+    file: tokio::fs::File,
+) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send {
+    use tokio::io::AsyncReadExt;
+    futures_util::stream::unfold(Some(file), |state| async move {
+        let mut file = state?;
+        let mut buf = vec![0u8; 256 << 10];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(bytes::Bytes::from(buf)), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    })
+}
+
 /// The job error of a scan result refused for its data epoch (story 3.3
 /// review F4).
 pub const STALE_EPOCH: &str = "scan.stale_epoch";
@@ -163,6 +184,20 @@ impl LeaseBackend {
             }
             JobOutcome::Done if job.kind == registry_types::event::kind::SCAN => {
                 self.scan_result(&job, &r).await
+            }
+            JobOutcome::Done if job.kind == kind::BUILD => {
+                // Checked and published before the completion: a crash in
+                // between re-runs the job, whose result finds the key.
+                let registry_build::Accepted::Complete(stored) =
+                    self.builds.accept(&job, r.result.as_ref()).await?;
+                let done = self
+                    .jobs
+                    .complete(&job, r.fencing, &r.idempotency_key, Some(stored), Outbox::new())
+                    .await?;
+                Ok(match done {
+                    Completion::Recorded => ResultStatus::Recorded,
+                    Completion::AlreadyDone => ResultStatus::AlreadyDone,
+                })
             }
             JobOutcome::Done => {
                 self.jobs
@@ -388,6 +423,32 @@ impl LeaseBackend {
         {
             payload["egress"] = serde_json::Value::from(s.egress.as_str());
             payload["egress_hosts"] = serde_json::json!(s.egress_hosts);
+        }
+        // E06: a build reads its source and each dependency by a URL
+        // issued for this job, valid as long as a scan's.
+        if let Some(signer) = self.repos.signer()
+            && j.kind == kind::BUILD
+        {
+            let margin = i64::try_from(self.url_margin.as_millis()).unwrap_or(0);
+            let exp = self
+                .clock
+                .now()
+                .saturating_add(j.timeout_ms)
+                .saturating_add(margin);
+            let id = j.id.to_string();
+            let sign = |input: &mut Value| {
+                if let Some(digest) = input["digest"]
+                    .as_str()
+                    .and_then(|d| d.parse::<registry_types::Digest>().ok())
+                {
+                    input["blob_url"] =
+                        Value::from(signer.url(self.repos.public_url(), digest, &id, exp));
+                }
+            };
+            sign(&mut payload["source"]);
+            if let Some(deps) = payload["deps"].as_array_mut() {
+                deps.iter_mut().for_each(sign);
+            }
         }
         if let (Some(signer), Some(digest)) = (self.repos.signer(), j.subject_digest)
             && j.kind == kind::SCAN
@@ -635,6 +696,20 @@ impl LeaseBackend {
         self.post_result(job, r).await
     }
 
+    /// A build job's output (`PUT /jobs/{id}/outputs`, build-job.yaml) by
+    /// a caller limited to `pools`: stored and recorded as the job's while
+    /// `fencing` holds its lease.
+    pub async fn put_output_in(
+        &self,
+        job: &str,
+        fencing: i64,
+        pools: &Pools,
+        body: registry_repo::ByteStream,
+    ) -> Result<registry_worker_kit::build::Output> {
+        let j = self.visible_job(job_id(job)?, pools).await?;
+        self.builds.put_output(&j, fencing, body).await
+    }
+
     /// `403` unless a scan job's adapter is one of `scanners` (`None`:
     /// any).
     fn answers_for(j: &Job, scanners: &Option<Vec<String>>) -> Result<()> {
@@ -711,6 +786,21 @@ impl LeaseClient for LeaseBackend {
     fn result(&self, job: &str, result: JobResult) -> BoxFuture<'_, Result<ResultStatus>> {
         let job = job.to_owned();
         Box::pin(async move { self.post_result(&job, result).await })
+    }
+
+    fn put_output(
+        &self,
+        job: &str,
+        fencing: i64,
+        file: std::fs::File,
+    ) -> BoxFuture<'_, Result<registry_worker_kit::build::Output>> {
+        let job = job.to_owned();
+        Box::pin(async move {
+            use futures_util::StreamExt;
+            let file = tokio::fs::File::from_std(file);
+            let stream = tokio_util_stream(file).boxed();
+            self.put_output_in(&job, fencing, &None, stream).await
+        })
     }
 
     /// An embedded adapter's announcement (AD-62), as itself.

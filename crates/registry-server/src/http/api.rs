@@ -64,6 +64,13 @@ pub fn router() -> Router<State> {
         .route("/jobs/lease", post(super::jobs::lease))
         .route("/jobs/{id}/heartbeat", post(super::jobs::heartbeat))
         .route("/jobs/{id}/result", post(super::jobs::result))
+        // E06: build outputs stream to the blob store, bounded by
+        // `build.max_output` there rather than the JSON body limit.
+        .route(
+            "/jobs/{id}/outputs",
+            axum::routing::put(super::jobs::output)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/meta", get(meta))
         .route("/repo-types/{name}", axum::routing::put(load_repo_type))
         .merge(super::identity::router())
@@ -225,7 +232,17 @@ pub(super) async fn decision_json(
         // E03 (story 3.2): the min_age release time and the findings
         // behind the flagged annotation (AD-68).
         "not_before": d.not_before.map(rfc3339),
+        // E06 story 6.1 (OQ-21, AD-69): what the decision rests on, and a
+        // derived file's source decision.
+        "publish_basis": d.publish_basis,
+        "derived_from": d.derived_from.map(|s| s.to_string()),
     });
+    // A built binary's provenance (build-job.yaml `Provenance`).
+    if d.derived_from.is_some()
+        && let Some(p) = state.builds.provenance(a.digest).await?
+    {
+        v["provenance"] = p;
+    }
     let flags = state.store.decision_flags(d.repo_id, d.artifact_id).await?;
     v["flags"] = json!(
         flags

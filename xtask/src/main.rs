@@ -120,6 +120,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-ext",
             "registry-eco-pypi",
             "registry-eco-r",
+            "registry-build",
             "registry-testkit",
             "registry-auth",
             "openseat-token",
