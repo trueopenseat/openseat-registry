@@ -230,6 +230,21 @@ pub fn dated_render_job(repo: RepoId, date: &str, package: Option<&str>) -> NewJ
     }
 }
 
+/// Renders the view of a historical import of `repo` (story 5.3): every
+/// package it picked and the root, under a new view key.
+pub fn import_render_job(repo: RepoId, import: RowId) -> NewJob {
+    NewJob {
+        idempotency_key: format!("render:{repo}~{import}"),
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "import_id": import.to_string(),
+            "package": null,
+        }),
+        timeout_ms: 300_000,
+        ..render_job(repo, None)
+    }
+}
+
 /// Plans the renders of `repo`'s view of a closed day: one
 /// [`dated_render_job`] per package it lists then, and its root.
 pub fn dated_render_all_job(repo: RepoId, date: &str) -> NewJob {

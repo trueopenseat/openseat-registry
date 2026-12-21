@@ -2920,6 +2920,7 @@ dependencies = [
  "futures-util",
  "openseat-error",
  "openseat-telemetry",
+ "regex",
  "registry-blob",
  "registry-lifecycle",
  "registry-store",

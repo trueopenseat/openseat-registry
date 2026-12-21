@@ -13,7 +13,9 @@ use futures_util::StreamExt;
 use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_blob::ByteRange;
 use registry_repo::IndexResponse;
-use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
+use registry_repo::types::{
+    BlobChoice, Matched, Method, RepoType, RouteKind, SNAPSHOT_PLACEHOLDER, match_route,
+};
 use registry_repo::views::View;
 use registry_repo::{Served, etag};
 use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
@@ -73,7 +75,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let rest = parts.next().unwrap_or("").to_owned();
     // `/{org}/{repo}@{YYYY-MM-DD}/…` is the repository's dated view
     // (AD-14); repository names never hold `@`.
-    let (repo, date) = match repo.split_once('@') {
+    let (repo, mut date) = match repo.split_once('@') {
         Some((r, d)) => (r, Some(d.to_owned())),
         None => (repo, None),
     };
@@ -151,10 +153,21 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         // Dated paths are read-only: upload routes are not matched.
         return refuse(&no_route());
     }
+    // Story 5.3: a `{snapshot}` placeholder names the view in the path
+    // (PPM's `__linux__/<distro>/<latest|date>/`); such a route is no
+    // route of an `@date` path.
+    if let Some(snap) = matched.params.get(SNAPSHOT_PLACEHOLDER) {
+        if date.is_some() || matched.is_upload() {
+            return refuse(&no_route());
+        }
+        if snap != "latest" {
+            date = Some(snap.clone());
+        }
+    }
     let view = match &date {
         None => View::Live,
-        Some(d) => match state.repos.dated_day(&r, d).await {
-            Ok(day) => View::Dated(day),
+        Some(d) => match state.repos.dated_view(&r, d).await {
+            Ok(v) => v,
             Err(e) => return shaped(t.as_ref(), &e, None),
         },
     };
@@ -209,13 +222,47 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 date: date.as_deref(),
                 source_ip: source_ip(&state, &req),
             };
-            download(&state, &r, &view, &matched, req.headers(), head, &who).await
+            let filename = matched.filename();
+            download(
+                &state,
+                &r,
+                &view,
+                &matched,
+                &filename,
+                req.headers(),
+                head,
+                &who,
+            )
+            .await
+        }
+        RouteKind::BlobChoice(choice) => {
+            let who = Downloader {
+                caller: &c,
+                org: &o,
+                path: &rest,
+                date: date.as_deref(),
+                source_ip: source_ip(&state, &req),
+            };
+            choice_download(
+                &state,
+                &r,
+                &view,
+                &matched,
+                &choice,
+                req.headers(),
+                head,
+                &who,
+            )
+            .await
         }
         RouteKind::Upload | RouteKind::UploadAt { .. } => {
             upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
         }
         RouteKind::FormUpload(fields) => {
             form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
+        }
+        RouteKind::JsonApi { name } if name == registry_repo::sysreqs::API_NAME => {
+            super::sysreqs::answer(&state, &r, &view, req).await
         }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
@@ -556,11 +603,80 @@ async fn log_download(
     Ok(())
 }
 
+/// A blob route that prefers a file by `User-Agent` (story 5.3): the
+/// preferred file when the repository has it, else the route's own; the
+/// declared headers name which was served, every answer varies by
+/// `User-Agent`, and a GET that fell back records the preference's demand
+/// (`binary.requested`, once a day per key) without waiting on it.
+#[allow(clippy::too_many_arguments)]
+async fn choice_download(
+    state: &State,
+    r: &Repository,
+    view: &View,
+    m: &Matched,
+    choice: &BlobChoice,
+    headers: &HeaderMap,
+    head: bool,
+    who: &Downloader<'_>,
+) -> Result<Response, Error> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let (preferred, fallback) = choice.candidates(&m.params, ua.as_deref());
+    let mut wanted = None;
+    if let Some(p) = preferred {
+        match download(state, r, view, m, &p.filename, headers, head, who).await {
+            Ok(mut resp) => {
+                choice_headers(&mut resp, &p.headers);
+                return Ok(resp);
+            }
+            Err(e) if e.code == RegistryCode::ArtifactNotFound => {
+                if !p.demand.is_empty() {
+                    wanted = Some((p.filename, p.demand));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut resp = download(state, r, view, m, &fallback.filename, headers, head, who).await?;
+    choice_headers(&mut resp, &fallback.headers);
+    if let Some((filename, demand)) = wanted
+        && !head
+    {
+        let (repos, repo) = (state.repos.clone(), r.clone());
+        let (package, version) = (m.param("package").to_owned(), m.param("version").to_owned());
+        tokio::spawn(async move {
+            if let Err(e) = repos
+                .record_binary_demand(&repo, &package, &version, &filename, &demand)
+                .await
+            {
+                tracing::warn!(repo = %repo.id, package, error = %e, "recording binary demand failed");
+            }
+        });
+    }
+    Ok(resp)
+}
+
+fn choice_headers(resp: &mut Response, headers: &[(String, String)]) {
+    for (k, v) in headers {
+        if let (Ok(k), Ok(v)) = (
+            axum::http::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("User-Agent"));
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download(
     state: &State,
     r: &Repository,
     view: &View,
     m: &Matched,
+    filename: &str,
     headers: &HeaderMap,
     head: bool,
     who: &Downloader<'_>,
@@ -572,7 +688,7 @@ async fn download(
             view,
             m.param("package"),
             m.param("version"),
-            &m.filename(),
+            filename,
             range(headers),
             head,
         )

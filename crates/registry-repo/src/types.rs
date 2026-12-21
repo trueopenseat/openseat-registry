@@ -413,6 +413,18 @@ impl Aggregate {
         match_pattern(&self.key, key)
     }
 
+    /// Whether `key` (a doc key template, its own placeholders written as
+    /// text) is this aggregate's key or its gzip's, some of its
+    /// placeholders filled in (story 5.3: PPM's binary repositories read
+    /// `bin/linux/ubuntu-24.04-x86_64/{rminor}/src/contrib/PACKAGES`).
+    pub fn covers(&self, key: &str) -> bool {
+        self.matches(key).is_some()
+            || self
+                .gzip_key
+                .as_deref()
+                .is_some_and(|g| match_pattern(g, key).is_some())
+    }
+
     /// Its gzip's key for the concrete `key`.
     pub fn gzip_for(&self, key: &str) -> Option<String> {
         let params = self.matches(key)?;
@@ -452,6 +464,264 @@ pub enum RouteKind {
     /// parses the form by the field names the route declares (Host API 1
     /// `form_upload`).
     FormUpload(FormFields),
+    /// A file of the repository chosen by the request's `User-Agent`
+    /// (story 5.3: a binary on PPM-compatible paths, else the source),
+    /// declared as data the host evaluates (Host API 1 `prefer`).
+    BlobChoice(Box<BlobChoice>),
+}
+
+/// The path placeholder that selects a view (story 5.3; Host API 1):
+/// `latest` is the live view, a `YYYY-MM-DD` the dated one, as
+/// `/{org}/{repo}@{date}/…` is. A route holding it is not matched on a
+/// dated `@` path.
+pub const SNAPSHOT_PLACEHOLDER: &str = "snapshot";
+
+/// A `User-Agent` rule: a regular expression whose named captures fill a
+/// preference's templates (story 5.3).
+#[derive(Clone, Debug)]
+pub struct UaRule(regex::Regex);
+
+impl UaRule {
+    /// The rule `source`, compiled with a size bound; `Err` says why not.
+    pub fn new(source: &str) -> Result<Self, String> {
+        if source.len() > 1024 {
+            return Err("a user_agent rule is longer than 1024 bytes".to_owned());
+        }
+        regex::RegexBuilder::new(source)
+            .size_limit(1 << 20)
+            .build()
+            .map(Self)
+            .map_err(|e| format!("user_agent `{source}`: {e}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The names of its captures.
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .capture_names()
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Its captures in `ua`, when it matches.
+    pub fn captures(&self, ua: &str) -> Option<BTreeMap<String, String>> {
+        let c = self.0.captures(ua)?;
+        Some(
+            self.0
+                .capture_names()
+                .flatten()
+                .filter_map(|n| c.name(n).map(|m| (n.to_owned(), m.as_str().to_owned())))
+                .collect(),
+        )
+    }
+}
+
+impl PartialEq for UaRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for UaRule {}
+
+/// A file a [`BlobChoice`] prefers when the `User-Agent` matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preference {
+    pub user_agent: UaRule,
+    /// The stored file name: a template over the route's placeholders and
+    /// the rule's captures.
+    pub filename: String,
+    /// Response headers when this file is served (templates).
+    pub headers: Vec<(String, String)>,
+    /// When the file is missing and the route's own file is served
+    /// instead, the host records this as demand (`binary.requested`),
+    /// once per key a UTC day; empty: no record (templates).
+    pub demand: Vec<(String, String)>,
+}
+
+/// A blob route whose file depends on the `User-Agent` (story 5.3): the
+/// first preference whose rule matches names the file tried first; when
+/// the repository has no such file (`artifact.not_found`), `filename` is
+/// served. Any other answer (a quarantine) is final.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobChoice {
+    /// The file served when no preference applies or its file is missing.
+    pub filename: String,
+    /// Response headers with that file (templates).
+    pub headers: Vec<(String, String)>,
+    pub prefer: Vec<Preference>,
+}
+
+/// One file a [`BlobChoice`] may serve, its templates filled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub filename: String,
+    pub headers: Vec<(String, String)>,
+    pub demand: BTreeMap<String, String>,
+}
+
+/// Response headers a preference may not set: the host's own.
+const HOST_HEADERS: &[&str] = &[
+    "x-openseat-error",
+    "x-content-type-options",
+    "x-frame-options",
+    "x-forwarded-for",
+];
+
+/// The placeholders a template names, in order.
+pub fn placeholders(template: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in template.split('/') {
+        for p in pieces(seg).unwrap_or_default() {
+            if let Piece::Hole(h) = p {
+                out.push(h.to_owned());
+            }
+        }
+    }
+    out
+}
+
+impl BlobChoice {
+    /// What the request may get: the preferred file of the first matching
+    /// rule (if any) and the route's own file.
+    pub fn candidates(
+        &self,
+        params: &BTreeMap<String, String>,
+        user_agent: Option<&str>,
+    ) -> (Option<Candidate>, Candidate) {
+        let fill_all = |t: &[(String, String)], p: &BTreeMap<String, String>| {
+            t.iter()
+                .map(|(k, v)| (k.clone(), fill(v, p)))
+                .collect::<Vec<_>>()
+        };
+        let preferred = user_agent.and_then(|ua| {
+            self.prefer.iter().find_map(|pref| {
+                let caps = pref.user_agent.captures(ua)?;
+                let mut p = params.clone();
+                p.extend(caps);
+                Some(Candidate {
+                    filename: fill(&pref.filename, &p),
+                    headers: fill_all(&pref.headers, &p),
+                    demand: fill_all(&pref.demand, &p).into_iter().collect(),
+                })
+            })
+        });
+        let fallback = Candidate {
+            filename: fill(&self.filename, params),
+            headers: fill_all(&self.headers, params),
+            demand: BTreeMap::new(),
+        };
+        (preferred, fallback)
+    }
+
+    /// Checks the declaration against its route `pattern`: every template
+    /// names only the pattern's placeholders and its rule's captures (no
+    /// capture shadows a placeholder), file names are relative, header
+    /// names are `x-` tokens the host does not own, and demand keys are
+    /// lowercase names.
+    pub fn check(&self, pattern: &str) -> Result<(), String> {
+        let holes = placeholders(pattern);
+        let file_ok = |f: &str| {
+            !f.is_empty()
+                && !f.starts_with('/')
+                && f.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+                && f.split('/').all(segment_is_valid)
+        };
+        let header_ok = |h: &str| {
+            let l = h.to_ascii_lowercase();
+            l.starts_with("x-")
+                && l.len() <= 64
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !HOST_HEADERS.contains(&l.as_str())
+        };
+        let check_templates = |names: &[String],
+                               what: &str,
+                               ts: &[(String, String)]|
+         -> Result<(), String> {
+            for (_, v) in ts {
+                if let Some(h) = placeholders(v).into_iter().find(|h| !names.contains(h)) {
+                    return Err(format!(
+                        "route `{pattern}`: {what} names `{{{h}}}`, which neither the pattern nor the rule gives"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if !file_ok(&self.filename) {
+            return Err(format!(
+                "route `{pattern}`: `filename` `{}` is not a relative file name",
+                self.filename
+            ));
+        }
+        if let Some(h) = placeholders(&self.filename)
+            .into_iter()
+            .find(|h| !holes.contains(h))
+        {
+            return Err(format!(
+                "route `{pattern}`: `filename` names `{{{h}}}`, which the pattern does not hold"
+            ));
+        }
+        for (h, _) in &self.headers {
+            if !header_ok(h) {
+                return Err(format!(
+                    "route `{pattern}`: header `{h}` must be an `x-` name the host does not own"
+                ));
+            }
+        }
+        check_templates(&holes, "a header", &self.headers)?;
+        if self.prefer.is_empty() {
+            return Err(format!("route `{pattern}`: `prefer` is empty"));
+        }
+        for pref in &self.prefer {
+            let caps = pref.user_agent.names();
+            if let Some(c) = caps.iter().find(|c| holes.contains(c)) {
+                return Err(format!(
+                    "route `{pattern}`: the capture `{c}` shadows a placeholder"
+                ));
+            }
+            let mut names = holes.clone();
+            names.extend(caps);
+            if !file_ok(&pref.filename) {
+                return Err(format!(
+                    "route `{pattern}`: a preferred `filename` `{}` is not a relative file name",
+                    pref.filename
+                ));
+            }
+            if let Some(h) = placeholders(&pref.filename)
+                .into_iter()
+                .find(|h| !names.contains(h))
+            {
+                return Err(format!(
+                    "route `{pattern}`: a preferred `filename` names `{{{h}}}`, which neither the pattern nor the rule gives"
+                ));
+            }
+            for (h, _) in &pref.headers {
+                if !header_ok(h) {
+                    return Err(format!(
+                        "route `{pattern}`: header `{h}` must be an `x-` name the host does not own"
+                    ));
+                }
+            }
+            check_templates(&names, "a header", &pref.headers)?;
+            for (k, _) in &pref.demand {
+                if k.is_empty()
+                    || k.len() > 32
+                    || !k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    || ["package", "version"].contains(&k.as_str())
+                {
+                    return Err(format!(
+                        "route `{pattern}`: demand key `{k}` must be a lowercase name other than package and version"
+                    ));
+                }
+            }
+            check_templates(&names, "demand", &pref.demand)?;
+        }
+        Ok(())
+    }
 }
 
 /// The fields of a form upload: which part is the file and which name the
@@ -506,13 +776,17 @@ impl Matched {
             RouteKind::BlobAt { filename } | RouteKind::UploadAt { filename } => {
                 fill(filename, &self.params)
             }
+            RouteKind::BlobChoice(c) => fill(&c.filename, &self.params),
             _ => self.param("filename").to_owned(),
         }
     }
 
     /// Whether the route serves a file.
     pub fn is_blob(&self) -> bool {
-        matches!(self.kind, RouteKind::Blob | RouteKind::BlobAt { .. })
+        matches!(
+            self.kind,
+            RouteKind::Blob | RouteKind::BlobAt { .. } | RouteKind::BlobChoice(_)
+        )
     }
 
     /// Whether the route takes an upload.

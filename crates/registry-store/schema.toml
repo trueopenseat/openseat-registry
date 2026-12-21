@@ -454,3 +454,25 @@ state = "text"
 ended_at = "int?"
 ended_by_kind = "text?"
 ended_by_id = "text?"
+
+[tables.binary_demands]
+repo_id = "text"
+package = "text"
+version = "text"
+wanted = "text"
+day = "text"
+created_at = "int"
+
+[tables.snapshot_imports]
+id = "text"
+repo_id = "text"
+date = "text"
+seed_id = "text"
+view_key = "text?"
+created_at = "int"
+updated_at = "int"
+
+[tables.snapshot_import_versions]
+import_id = "text"
+package = "text"
+version = "text"

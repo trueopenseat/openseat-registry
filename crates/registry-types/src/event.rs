@@ -21,6 +21,13 @@ pub const JOB_DEAD: &str = "job.dead";
 pub const SNAPSHOT_CLOSED: &str = "snapshot.closed";
 /// An admin started a background seed of a proxy repository.
 pub const SEED_STARTED: &str = "seed.started";
+/// E05 story 5.3: an admin started importing a historical package set into
+/// a proxy (a seed run `as_of` a date before its first observation; OQ-5).
+pub const SNAPSHOT_IMPORT_STARTED: &str = "snapshot.import_started";
+/// E05 story 5.3: a binary-capable download fell back to another file (a
+/// source package), recorded once per package, version, wanted target and
+/// UTC day; E06's on-demand tier reads it by cursor.
+pub const BINARY_REQUESTED: &str = "binary.requested";
 /// E02: a local user record was created (story 2.1) or signed in (2.2).
 pub const USER_CREATED: &str = "user.created";
 /// E02: a first sign-in attached an IdP subject to a local user (AD-51).
@@ -97,6 +104,10 @@ pub mod subject {
     pub const JOB: &str = "job";
     pub const SEED: &str = "seed";
     pub const SNAPSHOT_DAY: &str = "snapshot_day";
+    /// E05 story 5.3: a historical snapshot import (id = its row id).
+    pub const SNAPSHOT_IMPORT: &str = "snapshot_import";
+    /// E05 story 5.3: a package of a repository (id = its name).
+    pub const PACKAGE: &str = "package";
     pub const USER: &str = "user";
     pub const ROLE_BINDING: &str = "role_binding";
     pub const TOKEN: &str = "token";

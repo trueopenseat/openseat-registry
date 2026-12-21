@@ -74,6 +74,12 @@ pub struct SeedCommand {
     pub from: String,
     /// The lockfile, with `--from lockfile`.
     pub file: Option<PathBuf>,
+    /// Story 5.3 (OQ-5): import the set as a historical snapshot dated
+    /// `YYYY-MM-DD`, before the proxy first observed anything. Pinned
+    /// versions are imported as pinned; a bare name takes the version its
+    /// upstream listed as current that day (a CRAN archive date).
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub as_of: Option<String>,
 }
 
 /// Parses a stub lockfile (E01 ships the stub format only; ecosystem
@@ -325,6 +331,10 @@ pub fn run_seed(client: &Client, cmd: &SeedCommand) -> Result<Value> {
             format!("`{}` is not lockfile or top-<N>", cmd.from),
         ));
     };
+    let mut body = body;
+    if let Some(d) = &cmd.as_of {
+        body["as_of"] = json!(d);
+    }
     run_seed_polling(client, cmd, &body, Duration::from_millis(500))
 }
 

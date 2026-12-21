@@ -111,11 +111,13 @@
       "route_keys": [
         "filename",
         "form",
+        "headers",
         "key",
         "kind",
         "method",
         "name",
-        "pattern"
+        "pattern",
+        "prefer"
       ],
       "route_kinds": [
         "blob",
@@ -217,6 +219,12 @@
       "param_keys": [
         "form",
         "name"
+      ],
+      "prefer_keys": [
+        "demand",
+        "filename",
+        "headers",
+        "user_agent"
       ]
     }
   ],

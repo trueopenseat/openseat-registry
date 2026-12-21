@@ -428,6 +428,7 @@ async fn crit8_prescan_and_seed_decide_files_before_their_first_request() {
                     repo: "px".into(),
                     from: "lockfile".into(),
                     file: Some(lock),
+                    as_of: None,
                 },
             )
         })

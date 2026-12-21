@@ -516,6 +516,61 @@ pub trait SeedRepo: Send + Sync {
     /// The seed's progress; a package whose job is dead counts as
     /// processed and failed.
     fn seed_progress(&self, id: RowId) -> impl Future<Output = StoreResult<SeedProgress>> + Send;
+    /// Records a new seed that imports a historical package set (story
+    /// 5.3) with its import row and outbox, in one commit.
+    fn insert_import_seed(
+        &self,
+        seed: &Seed,
+        import: &SnapshotImport,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn snapshot_import(
+        &self,
+        id: RowId,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotImport>>> + Send;
+    fn snapshot_import_of_seed(
+        &self,
+        seed: RowId,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotImport>>> + Send;
+    /// The repository's latest import dated `date` or earlier.
+    fn snapshot_import_at(
+        &self,
+        repo: RepoId,
+        date: &str,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotImport>>> + Send;
+    /// Adds the (package, version) pairs an import picked; a pair already
+    /// held is kept.
+    fn add_import_versions(
+        &self,
+        import: RowId,
+        versions: &[(String, String)],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// An import's pairs, by package then version.
+    fn import_versions(
+        &self,
+        import: RowId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, String)>>> + Send;
+    /// The imports of `repo` that picked a version of `package`.
+    fn imports_with_package(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<RowId>>> + Send;
+    fn set_import_view_key(
+        &self,
+        import: RowId,
+        view_key: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records `demand` with `event` in one commit when it is the day's
+    /// first of its key; `false`, writing nothing, otherwise.
+    fn record_binary_demand(
+        &self,
+        demand: &BinaryDemand,
+        event: NewEvent,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// Pre-rendered index documents (AD-13, AD-37).

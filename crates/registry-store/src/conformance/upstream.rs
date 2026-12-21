@@ -475,3 +475,150 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
     };
     assert_eq!(s.derived_source_state(d.id).await.unwrap(), None);
 }
+
+/// Story 5.3: a historical import's seed and row are written together;
+/// the latest import on or before a date is found; its versions are kept
+/// once each; and a binary demand counts once per key a day, its event
+/// written only then.
+pub async fn imports_and_binary_demand<S: Store>(s: &S) {
+    let o = org("acme");
+    s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+    let mut r = repo(&o, "cran-proxy");
+    r.kind = RepoKind::Proxy;
+    s.insert_repository(&r, Outbox::new(), T0).await.unwrap();
+    let mut imports = Vec::new();
+    for (i, date) in ["2030-03-01", "2030-03-10", "2030-03-10"]
+        .iter()
+        .enumerate()
+    {
+        let seed = Seed {
+            id: RowId::new(),
+            created_at: T0,
+            updated_at: T0,
+            repo_id: r.id,
+            request: serde_json::json!({ "packages": [], "as_of": date }),
+            planned: false,
+            total: 0,
+        };
+        let at = T0 + i64::try_from(i).unwrap();
+        let imp = SnapshotImport {
+            id: RowId::new(),
+            repo_id: r.id,
+            date: (*date).to_owned(),
+            seed_id: seed.id,
+            view_key: None,
+            created_at: at,
+            updated_at: at,
+        };
+        let mut ob = Outbox::new();
+        ob.event(event("snapshot.import_started", imp.id).repo(o.id, r.id));
+        s.insert_import_seed(&seed, &imp, ob, at).await.unwrap();
+        assert_eq!(s.seed(seed.id).await.unwrap(), Some(seed.clone()));
+        assert_eq!(
+            s.snapshot_import_of_seed(seed.id).await.unwrap(),
+            Some(imp.clone())
+        );
+        imports.push(imp);
+    }
+    assert_eq!(
+        s.snapshot_import(imports[0].id).await.unwrap(),
+        Some(imports[0].clone())
+    );
+    assert_eq!(
+        s.snapshot_import_at(r.id, "2030-02-28").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        s.snapshot_import_at(r.id, "2030-03-09").await.unwrap(),
+        Some(imports[0].clone())
+    );
+    // Two imports of one date: the newer wins.
+    assert_eq!(
+        s.snapshot_import_at(r.id, "2030-04-01").await.unwrap(),
+        Some(imports[2].clone())
+    );
+    let other = repo(&o, "other");
+    s.insert_repository(&other, Outbox::new(), T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.snapshot_import_at(other.id, "2030-04-01").await.unwrap(),
+        None
+    );
+
+    let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    };
+    let id = imports[0].id;
+    s.add_import_versions(id, &pairs(&[("xml2", "1.3.6"), ("Rcpp", "1.0.12")]))
+        .await
+        .unwrap();
+    s.add_import_versions(id, &pairs(&[("xml2", "1.3.6")]))
+        .await
+        .unwrap();
+    s.add_import_versions(id, &[]).await.unwrap();
+    assert_eq!(
+        s.import_versions(id).await.unwrap(),
+        pairs(&[("Rcpp", "1.0.12"), ("xml2", "1.3.6")])
+    );
+    assert_eq!(
+        s.imports_with_package(r.id, "xml2").await.unwrap(),
+        vec![id]
+    );
+    assert!(
+        s.imports_with_package(r.id, "cli")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        s.imports_with_package(other.id, "xml2")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    s.set_import_view_key(id, "i:key:1", T0 + 9).await.unwrap();
+    let got = s.snapshot_import(id).await.unwrap().unwrap();
+    assert_eq!(got.view_key.as_deref(), Some("i:key:1"));
+    assert_eq!(got.updated_at, T0 + 9);
+
+    let demand = |day: &str, wanted: &str| BinaryDemand {
+        repo_id: r.id,
+        package: "xml2".to_owned(),
+        version: "1.3.6".to_owned(),
+        wanted: wanted.to_owned(),
+        day: day.to_owned(),
+    };
+    let ev = || event("binary.requested", "xml2").repo(o.id, r.id);
+    let before = s.last_seq().await.unwrap();
+    let w45 = r#"{"r_minor":"4.5","target":"ubuntu-24.04-x86_64"}"#;
+    let w44 = r#"{"r_minor":"4.4","target":"ubuntu-24.04-x86_64"}"#;
+    assert!(
+        s.record_binary_demand(&demand("2030-03-11", w45), ev(), T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.record_binary_demand(&demand("2030-03-11", w45), ev(), T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.record_binary_demand(&demand("2030-03-11", w44), ev(), T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.record_binary_demand(&demand("2030-03-12", w45), ev(), T0)
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.last_seq().await.unwrap(), before + 3);
+    let events = s
+        .events_after(before, 10, None, Some("binary.requested"))
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 3);
+}

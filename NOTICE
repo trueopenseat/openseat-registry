@@ -2,3 +2,9 @@ OpenSeat Registry
 Copyright 2026 trueseat (https://github.com/trueseat)
 
 Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+This product includes the system-requirement rules of r-hub/r-system-requirements
+(https://github.com/r-hub/r-system-requirements, commit
+6d64c7d983051caf6dee4709a518373bbc2a0c38), MIT License, Copyright (c) 2019
+RStudio, Inc.: crates/registry-repo/data/sysreqs-rules.json, with the licence in
+crates/registry-repo/data/sysreqs-rules.LICENSE.

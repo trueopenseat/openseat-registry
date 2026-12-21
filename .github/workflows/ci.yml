@@ -162,7 +162,8 @@ jobs:
   # download-log load run, the policies suite (story 3.2), the decide()
   # policies suite (story 4.4), the extension SDK suite (story 4.3), the
   # trusted publishing suite (story 2.3), the feed quarantine suite
-  # (story 3.3) and the PyPI suites (story 7.1). They are
+  # (story 3.3), the PyPI suites (story 7.1) and the PPM suite (story
+  # 5.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -260,6 +261,11 @@ jobs:
       # Story 5.2 crit 1-4 (E05 R6, R9): Bioconductor release repositories.
       - name: Bioconductor repositories (story 5.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test bioconductor --locked
+      # Story 5.3 crit 1-4 (E05 R5, R7, R8): PPM-compatible paths, binary
+      # demand, the sysreqs API, historical imports, the aggregate splice
+      # and the recorded PPM session replay.
+      - name: PPM-compatible paths (story 5.3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test ppm --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}

@@ -1195,3 +1195,377 @@ async fn r_clients_pass_the_bioconductor_scenarios() {
     )
     .unwrap();
 }
+
+// Story 5.3 (E05 R5, R7, R8, R9; UJ-7): leaving PPM. The same pinned R
+// and pak change `repos` from a fixture PPM URL to the Registry's
+// PPM-compatible path: binaries install by User-Agent (install.packages
+// with PPM's documented `HTTPUserAgent` option, and pak), a dated
+// snapshot since seeding resolves, an imported earlier date resolves, a
+// date before both answers `snapshot.before_observation`, and pak's PPM
+// system-requirements lookup (`R_PKG_SYSREQS2=false`) answers from the
+// Registry's `__api__`.
+
+const UJ7_DAY: &str = "2030-06-10";
+/// 30 days before the proxy's first observation.
+const UJ7_IMPORTED: &str = "2030-05-11";
+const UJ7_BEFORE: &str = "2030-04-01";
+const BIN_MT: &str = "application/vnd.openseat.cran.binary";
+
+/// PPM's documented setting for `install.packages` on Linux: R's
+/// version and platform in the `User-Agent`.
+const PPM_USER_AGENT: &str = r#"options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(),
+    paste(getRversion(), R.version["platform"], R.version["arch"], R.version["os"])))"#;
+
+/// Builds `pkg` from `source` with the runner's R (`R CMD INSTALL
+/// --build`): a real binary for this platform, as E06 would publish it.
+fn build_binary(work: &Path, pkg: &str, version: &str, source: &[u8]) -> Vec<u8> {
+    let dir = work.join(format!("build-{pkg}"));
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let tarball = dir.join(format!("{pkg}_{version}.tar.gz"));
+    std::fs::write(&tarball, source).unwrap();
+    let out = std::process::Command::new("R")
+        .args(["CMD", "INSTALL", "--build", "--library"])
+        .arg(&lib)
+        .arg(&tarball)
+        .current_dir(&dir)
+        .env("R_LIBS_USER", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name().is_some_and(|n| {
+                n.to_string_lossy()
+                    .starts_with(&format!("{pkg}_{version}_R_"))
+            })
+        })
+        .expect("R CMD INSTALL --build wrote a binary");
+    std::fs::read(built).unwrap()
+}
+
+/// Publishes `bytes` as the derived binary `file` of `source` (E06's
+/// build publishes binaries so; no HTTP route uploads one).
+async fn derived_binary(
+    reg: &Reg,
+    repo: &str,
+    pkg: &str,
+    file: &str,
+    bytes: Vec<u8>,
+    source: &str,
+) {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    use sqlx::Connection;
+    let state = reg.state();
+    let org = state.store.org_by_name("default").await.unwrap().unwrap();
+    let r = state
+        .store
+        .repository_by_name(org.id, repo)
+        .await
+        .unwrap()
+        .unwrap();
+    let version = file
+        .rsplit('_')
+        .next()
+        .unwrap()
+        .trim_end_matches(".tar.gz")
+        .to_owned();
+    let body: registry_blob::ByteStream = Box::pin(futures_util::stream::once(async move {
+        Ok(bytes::Bytes::from(bytes))
+    }));
+    let up = state
+        .repos
+        .upload(
+            &registry_types::Principal::system(),
+            &r,
+            (pkg, &version, file),
+            body,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let id = up.decision.id.to_string();
+    let mut db = common::writable_db(reg).await;
+    sqlx::query("UPDATE decisions SET derived_from_decision_id = $1 WHERE id = $2")
+        .bind(source.to_owned())
+        .bind(id.clone())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    reg.wait_state(&id, "published").await;
+}
+
+async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
+    let clock = Arc::new(OffsetClock::at(
+        parse_utc_date(UJ7_DAY).unwrap() + 20 * HOUR,
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let scanners = osv(dir.path()).replace(
+        &format!("media_types = [\"{SRC}\"]"),
+        &format!("media_types = [\"{SRC}\", \"{BIN_MT}\"]"),
+    );
+    let text = config_text_timed(b, dir.path(), &scanners, FAST).await;
+    let reg = start_text_clocked(
+        b,
+        dir,
+        &text,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    let base = reg.base.clone();
+    // The PPM a team leaves: CRAN content at a `__linux__` URL.
+    let up = CranUpstream::start().await;
+    for (name, version, at) in [
+        ("cranpkg", "1.0", "2030-04-20 09:00"),
+        ("cranpkg", "2.0", "2030-06-01 09:00"),
+    ] {
+        up.add_package(name, version, "");
+        up.set_published(name, version, at);
+    }
+    let old_ppm = format!("{}/cran/__linux__/noble/latest", up.url);
+    let out = r_run(
+        work,
+        &format!("{b:?}-uj7-before"),
+        &old_ppm,
+        &base_install("cranpkg"),
+    )
+    .await;
+    assert!(
+        installed(&out, "2.0"),
+        "the fixture PPM URL works: {}",
+        out.1
+    );
+
+    create(&reg, "internal-r", "hosted", "public", json!({})).await;
+    create(
+        &reg,
+        "cran-proxy",
+        "proxy",
+        "public",
+        json!({ "upstream": { "url": up.url } }),
+    )
+    .await;
+    create(
+        &reg,
+        "r",
+        "virtual",
+        "public",
+        json!({ "members": ["internal-r", "cran-proxy"] }),
+    )
+    .await;
+    let source = registry_eco_r::fixture::source_package("acmeutils", "1.2.0", "");
+    let source_id = publish(&reg, "internal-r", "acmeutils", "1.2.0").await;
+    let binary = build_binary(work, "acmeutils", "1.2.0", &source);
+    derived_binary(
+        &reg,
+        "internal-r",
+        "acmeutils",
+        "ubuntu-24.04-x86_64/4.3/acmeutils_1.2.0.tar.gz",
+        binary,
+        &source_id,
+    )
+    .await;
+    let xml = registry_eco_r::fixture::source_package(
+        "xmltool",
+        "1.0.0",
+        "SystemRequirements: libxml2\n",
+    );
+    let r = reg
+        .put(
+            "/default/internal-r/src/contrib/xmltool_1.0.0.tar.gz",
+            xml,
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+        .await;
+    // Seeding: the proxy observes its upstream and fetches cranpkg today.
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos/cran-proxy/seeds",
+            json!({ "packages": [{ "name": "cranpkg" }] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+    reg.wait_json_admin(r.header("location").unwrap(), |s| s["state"] == "done")
+        .await;
+    reg.wait_file_state("cran-proxy", "cranpkg", "2.0", "published")
+        .await;
+    reg.settle().await;
+    // The day closes; an admin imports the set current 30 days before.
+    clock.set(parse_utc_date(UJ7_DAY).unwrap() + DAY_MS + HOUR);
+    reg.wait_closed(UJ7_DAY).await;
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos/cran-proxy/seeds",
+            json!({ "packages": [{ "name": "cranpkg" }], "as_of": UJ7_IMPORTED }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+    reg.wait_json_admin(r.header("location").unwrap(), |s| s["state"] == "done")
+        .await;
+    reg.wait_text(
+        &format!("/default/cran-proxy@{UJ7_IMPORTED}/src/contrib/PACKAGES"),
+        |t| t.contains("Package: cranpkg\nVersion: 1.0\n"),
+    )
+    .await;
+    reg.settle().await;
+
+    let ppm = |repo: &str, snap: &str| format!("{base}/default/{repo}/__linux__/noble/{snap}");
+    let with_ua = |body: String| format!("{PPM_USER_AGENT}\n{body}");
+    // Binaries by User-Agent.
+    for (client, body, binary) in [
+        ("install.packages", with_ua(base_install("acmeutils")), true),
+        ("install.packages", base_install("acmeutils"), false),
+        ("pak", pak_install("acmeutils", "acmeutils"), true),
+    ] {
+        let label = format!(
+            "{b:?}-uj7-{client}-{}",
+            if binary { "binary" } else { "no-ua" }
+        );
+        let out = r_run(work, &label, &ppm("r", "latest"), &body).await;
+        let got_binary = out.1.contains("*binary*")
+            || out.1.contains("installing *binary*")
+            || (client == "pak" && !out.1.contains("Built acmeutils"));
+        let ok = installed(&out, "1.2.0") && got_binary == binary;
+        report.record(
+            b,
+            client,
+            if binary {
+                "ppm binary by user-agent"
+            } else {
+                "ppm source without an R user-agent"
+            },
+            ok,
+            &out.1,
+            json!({ "repos": ppm("r", "latest") }),
+        );
+        assert!(ok, "{label} (binary expected: {binary}): {}", out.1);
+    }
+    // A dated snapshot since seeding, an imported earlier date.
+    for (label, repo, snap, version) in [
+        ("snapshot since seeding", "r", UJ7_DAY, "2.0"),
+        ("imported earlier date", "cran-proxy", UJ7_IMPORTED, "1.0"),
+    ] {
+        for (client, body) in [
+            ("install.packages", with_ua(base_install("cranpkg"))),
+            ("pak", pak_install("cranpkg", "cranpkg")),
+        ] {
+            let l = format!("{b:?}-uj7-{client}-{}", label.replace(' ', "-"));
+            let out = r_run(work, &l, &ppm(repo, snap), &body).await;
+            let ok = installed(&out, version);
+            report.record(
+                b,
+                client,
+                label,
+                ok,
+                &out.1,
+                json!({ "repos": ppm(repo, snap) }),
+            );
+            assert!(ok, "{l}: {}", out.1);
+        }
+    }
+    // A date before both: refused as such, and no client installs.
+    let r = reg
+        .get(&format!(
+            "/default/cran-proxy/__linux__/noble/{UJ7_BEFORE}/src/contrib/PACKAGES"
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        r.header("x-openseat-error"),
+        Some("snapshot.before_observation")
+    );
+    let out = r_run(
+        work,
+        &format!("{b:?}-uj7-before-observation"),
+        &ppm("cran-proxy", UJ7_BEFORE),
+        &with_ua(base_install("cranpkg")),
+    )
+    .await;
+    let ok = !installed(&out, "1.0") && !installed(&out, "2.0");
+    report.record(
+        b,
+        "install.packages",
+        "date before observation",
+        ok,
+        &out.1,
+        json!({}),
+    );
+    assert!(ok, "{}", out.1);
+    // pak's PPM system-requirements lookup (pkgdepends' RSPM resolver,
+    // `R_PKG_SYSREQS2=false`): it POSTs the requirements text to
+    // `$RSPM_ROOT/__api__/repos/$RSPM_REPO_ID/sysreqs`; the answer is the
+    // Registry's (its install command is written `apt-get install -y`,
+    // pak's own rules write `apt-get -y install`). pak's plan for the
+    // package, from its own copy of the same r-hub rules and the
+    // `SystemRequirements` the PPM index lists, names the same package.
+    let code = r#"r <- pak:::remote(function() pkgdepends:::sysreqs_resolve("libxml2", "ubuntu-24.04"))
+        cat("API=", paste(c(r$url, r$install_scripts), collapse = "|"), "\n", sep = "")
+        p <- pak::pkg_sysreqs("xmltool", sysreqs_platform = "ubuntu-24.04")
+        cat("PLAN=", paste(p$install_scripts, collapse = "|"), "\n", sep = "")"#;
+    let dirp = work.join(format!("{b:?}-uj7-sysreqs"));
+    std::fs::create_dir_all(dirp.join("cache")).unwrap();
+    let env = vec![
+        ("REPO", ppm("r", "latest")),
+        ("LIB", dirp.join("lib").display().to_string()),
+        ("R_TIMEOUT", R_TIMEOUT_S.to_string()),
+        ("R_PKG_SYSREQS2", "false".to_owned()),
+        ("RSPM_ROOT", format!("{base}/default/r")),
+        ("RSPM_REPO_ID", "1".to_owned()),
+    ];
+    let full = format!("{PRELUDE}\n{code}");
+    let out = tokio::task::spawn_blocking(move || r_raw(&full, &env, &dirp).unwrap())
+        .await
+        .unwrap();
+    let api = format!(
+        "API={base}/default/r/__api__/repos/1/sysreqs?distribution=ubuntu&release=24.04|apt-get install -y libxml2-dev\n"
+    );
+    let ok =
+        out.0 && out.1.contains(&api) && out.1.contains("PLAN=apt-get -y install libxml2-dev\n");
+    report.record(b, "pak", "ppm sysreqs api", ok, &out.1, json!({}));
+    assert!(ok, "pak sysreqs (want {api}): {}", out.1);
+    reg.stop().await;
+    up.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r_clients_pass_uj7_leaving_ppm() {
+    let required = std::env::var("REGISTRY_TEST_REQUIRE_R").is_ok_and(|v| v == "1");
+    let (r_version, pak_version) = match clients() {
+        Ok(v) => v,
+        Err(why) if required => panic!("REGISTRY_TEST_REQUIRE_R=1 but {why}"),
+        Err(why) => {
+            eprintln!("R clients are not on this runner ({why}): UJ-7 not run");
+            return;
+        }
+    };
+    let work = tempfile::tempdir().unwrap();
+    let mut report = Report::default();
+    for b in backends() {
+        uj7_scenarios(b, work.path(), &mut report).await;
+    }
+    let out: PathBuf = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("r-client-uj7-report.json"),
+        serde_json::to_vec_pretty(&json!({
+            "repo_type": "cran",
+            "journey": "UJ-7",
+            "clients": { "R": r_version, "pak": pak_version },
+            "results": report.rows,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}

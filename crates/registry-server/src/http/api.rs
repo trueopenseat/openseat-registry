@@ -1567,6 +1567,9 @@ struct SeedReq {
     packages: Option<Vec<SeedEntry>>,
     #[serde(default)]
     top: Option<u32>,
+    /// Story 5.3: import the packages as a historical set dated this day.
+    #[serde(default)]
+    as_of: Option<String>,
 }
 
 fn seed_json(org: &str, repo: &str, st: &SeedStatus) -> Value {
@@ -1582,6 +1585,7 @@ fn seed_json(org: &str, repo: &str, st: &SeedStatus) -> Value {
         "unknown": st.progress.unknown,
         "failed": st.progress.failed,
         "error": st.error,
+        "as_of": st.seed.request.get("as_of"),
         "created_at": rfc3339(st.seed.created_at),
         "updated_at": rfc3339(st.seed.updated_at),
     })
@@ -1633,6 +1637,7 @@ async fn seed(
                 })
                 .collect(),
             req.top,
+            req.as_of.as_deref(),
         )
         .await?;
     let status = state

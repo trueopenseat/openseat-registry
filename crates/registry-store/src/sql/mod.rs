@@ -85,6 +85,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         15,
         include_str!("../../migrations/sqlite/0015_upstream_file_metadata.sql"),
     ),
+    // 0016 is left to story 7.2; 0017 is story 5.3's.
+    (
+        17,
+        include_str!("../../migrations/sqlite/0017_ppm_demand_and_imports.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -130,6 +135,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         15,
         include_str!("../../migrations/postgres/0015_upstream_file_metadata.sql"),
+    ),
+    // 0016 is left to story 7.2; 0017 is story 5.3's.
+    (
+        17,
+        include_str!("../../migrations/postgres/0017_ppm_demand_and_imports.sql"),
     ),
 ];
 

@@ -151,6 +151,9 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
         .get("SHA256")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    // CRAN writes when the current version was published (`Published:
+    // 2026-06-22 15:40:02 UTC`); story 5.3's archive-date imports read it.
+    let upload_time = p.get("Published").and_then(|t| listing_time(t.trim()));
     Some((
         name.to_owned(),
         UpstreamEntry {
@@ -159,9 +162,38 @@ fn entry(p: &dcf::Paragraph) -> Option<(String, UpstreamEntry)> {
             url,
             sha256,
             meta: Value::Object(meta),
+            upload_time,
             ..UpstreamEntry::default()
         },
     ))
+}
+
+/// A time at the start of `text`, UTC, as a CRAN index or an HTTP
+/// server's directory listing writes it: `2015-04-20 20:43`,
+/// `2026-06-22 15:40:02 UTC`, or nginx's `20-Apr-2015 20:43` (story 5.3).
+pub(crate) fn listing_time(text: &str) -> Option<registry_types::Millis> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut words = text.split_whitespace();
+    let date = words.next()?;
+    let clock = words.next().unwrap_or("00:00");
+    let iso = match date.split('-').collect::<Vec<_>>()[..] {
+        [y, m, d] if y.len() == 4 => format!("{y}-{m}-{d}"),
+        [d, mon, y] if y.len() == 4 => {
+            let m = MONTHS.iter().position(|x| *x == mon)? + 1;
+            format!("{y}-{m:02}-{d:0>2}")
+        }
+        _ => return None,
+    };
+    let day = registry_types::time::parse_utc_date(&iso)?;
+    let mut hms = clock.split(':').map(|p| p.parse::<i64>().ok());
+    let (h, m) = (hms.next()??, hms.next()??);
+    let sec = hms.next().flatten().unwrap_or(0);
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..61).contains(&sec) {
+        return None;
+    }
+    Some(day + ((h * 60 + m) * 60 + sec) * 1000)
 }
 
 /// The key under an observation's meta that says the upstream's index no
@@ -194,6 +226,11 @@ fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
         let Some(href) = chunk[1..].split(quote).next() else {
             continue;
         };
+        // The listing's "Last modified" column follows the link (story
+        // 5.3): the file's upload time, which archive-date imports read.
+        let upload_time = chunk
+            .split_once("</a>")
+            .and_then(|(_, rest)| listing_time(rest.trim_start()));
         let file = href.rsplit('/').next().unwrap_or(href);
         let Some(version) = file
             .strip_prefix(&prefix)
@@ -210,6 +247,7 @@ fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
             url: file.to_owned(),
             sha256: None,
             meta: archived_meta(Value::Null),
+            upload_time,
             ..UpstreamEntry::default()
         });
     }
@@ -449,6 +487,39 @@ mod tests {
                 .is_none()
         );
         assert!(CranCodec.fetch_check(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn listings_and_the_index_give_upload_times() {
+        let at = |t: &str| listing_time(t).map(registry_types::time::rfc3339);
+        assert_eq!(
+            at("2015-04-20 20:43   72K").as_deref(),
+            Some("2015-04-20T20:43:00.000Z")
+        );
+        assert_eq!(
+            at("2026-06-22 15:40:02 UTC").as_deref(),
+            Some("2026-06-22T15:40:02.000Z")
+        );
+        assert_eq!(
+            at("20-Apr-2015 20:43    72K").as_deref(),
+            Some("2015-04-20T20:43:00.000Z")
+        );
+        assert_eq!(at("-"), None);
+        assert_eq!(at("2015-13-40 20:43"), None);
+        assert_eq!(at("2015-04-20 25:00"), None);
+        let html = r#"<a href="xml2_0.1.0.tar.gz">xml2_0.1.0.tar.gz</a>       2015-04-20 20:43   72K
+      <a href="xml2_0.1.1.tar.gz">xml2_0.1.1.tar.gz</a>"#;
+        let got = archive_links("xml2", html);
+        assert_eq!(got[0].upload_time, listing_time("2015-04-20 20:43"));
+        assert_eq!(got[1].upload_time, None);
+        let idx = CranCodec
+            .parse_index(b"Package: xml2\nVersion: 1.6.0\nPublished: 2026-06-22 15:40:02 UTC\n\nPackage: cli\nVersion: 3.6.0\n")
+            .unwrap();
+        assert_eq!(
+            idx["xml2"][0].upload_time,
+            listing_time("2026-06-22 15:40:02")
+        );
+        assert_eq!(idx["cli"][0].upload_time, None);
     }
 
     #[test]
