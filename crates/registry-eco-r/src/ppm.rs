@@ -57,14 +57,16 @@ pub const PPM_FIELDS: &[&str] = &[
     "SystemRequirements",
 ];
 
-/// The `User-Agent` rule of R on `arch`: its R minor is the capture
-/// `rminor`. R writes `R (4.5.1 x86_64-pc-linux-gnu x86_64 linux-gnu)`;
-/// clients prefix or suffix their own names (pak, renv), so the rule
-/// matches anywhere in the header.
+/// The `User-Agent` rule of R on Linux on `arch`: its R minor is the
+/// capture `rminor`. R writes `R (4.5.1 x86_64-pc-linux-gnu x86_64
+/// linux-gnu)`; clients prefix or suffix their own names (pak, renv), so
+/// the rule matches anywhere in the header. R on another OS (Windows,
+/// macOS) gets the source, as PPM answers it (review F40, recorded in
+/// `ppm-session.json`).
 fn r_user_agent(arch: &str) -> String {
     // Review F6: an R minor is `<1-9>.<0-99>`, so the demand keys a client
     // can name stay few.
-    format!(r"R \((?P<rminor>[1-9]\.[0-9]{{1,2}})\.[0-9]{{1,4}} [^ ()]+ {arch}[ )]")
+    format!(r"R \((?P<rminor>[1-9]\.[0-9]{{1,2}})\.[0-9]{{1,4}} [^ ()]+ {arch} linux[^ ()]*\)")
 }
 
 /// The download choice of one distro: the binary for the client's arch
@@ -229,6 +231,20 @@ mod tests {
             ("curl/8.5.0", None),
             ("", None),
             ("R (4.5 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),
+            // Review F40: R on Windows and macOS gets the source, as PPM's.
+            ("R (4.3.3 x86_64-w64-mingw32 x86_64 mingw32)", None),
+            ("R (4.5.1 aarch64-apple-darwin20 aarch64 darwin20)", None),
+            (
+                "renv (1.3.1); R (4.5.1 x86_64-apple-darwin20 x86_64 darwin20)",
+                None,
+            ),
+            (
+                "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+                Some((
+                    "ubuntu-24.04-x86_64/4.3/acmeutils_1.2.0.tar.gz",
+                    "4.3-noble",
+                )),
+            ),
             // Review F6: no R minor beyond `<1-9>.<0-99>`.
             ("R (4.123.0 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),
             ("R (12.1.0 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),

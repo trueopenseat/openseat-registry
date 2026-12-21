@@ -35,6 +35,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      # Story 5.3 review F44: the vendored r-hub rules' commands (run as
+      # root by clients) match their committed list and digest.
+      - name: Vendored sysreqs rules
+        run: cargo xtask sysreqs-rules check
       # Licences, advisories, bans and sources by deny.toml. The binary is
       # pinned by version and checksum (Hub ci.yml).
       - name: Licences and advisories

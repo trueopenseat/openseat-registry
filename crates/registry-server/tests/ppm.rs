@@ -552,12 +552,18 @@ async fn crit2_a_fallback_is_a_demand_signal_once_a_day() {
             "{}",
             r.json()
         );
-        // Review G6: a fallback through a virtual is one record, made
-        // against the repository the client asked (the virtual), with the
-        // file it wanted.
+        // Review G6 and F42: a fallback through a virtual is one record,
+        // made against the member that holds the source (E06 builds for
+        // it), naming the public virtual the client asked through.
         let v = create(&reg, "r", "virtual", json!({ "members": ["internal-r"] })).await;
         assert_eq!(v.status, StatusCode::CREATED, "{}", v.json());
-        let virtual_id = v.json()["id"].as_str().unwrap().to_owned();
+        let member_id = reg
+            .admin_get("/api/v1/orgs/default/repos/internal-r")
+            .await
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let r42 = "R (4.2.3 x86_64-pc-linux-gnu x86_64 linux-gnu)";
         let via = "/default/r/__linux__/noble/latest/src/contrib/acmeutils_1.2.0.tar.gz";
         for _ in 0..2 {
@@ -567,14 +573,52 @@ async fn crit2_a_fallback_is_a_demand_signal_once_a_day() {
             );
         }
         let got = wait_demands(&reg, start, 5).await;
-        assert_eq!(got[4]["repo_id"], virtual_id.as_str(), "{}", got[4]);
+        assert_eq!(got[4]["repo_id"], member_id.as_str(), "{}", got[4]);
+        assert_eq!(got[4]["payload"]["requested_repo"], "r", "{}", got[4]);
         assert_eq!(got[4]["payload"]["r_minor"], "4.2");
         assert_eq!(
             got[4]["payload"]["filename"],
             "ubuntu-24.04-x86_64/4.2/acmeutils_1.2.0.tar.gz"
         );
+        // The same key asked of the member directly is the same record.
+        ua_get(
+            &reg,
+            "/default/internal-r/__linux__/noble/latest/src/contrib/acmeutils_1.2.0.tar.gz",
+            Some(r42),
+        )
+        .await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(demands(&reg, start).await.len(), 5, "no double count");
+        // A private virtual is not named to the member's readers.
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "rp", "kind": "virtual", "repo_type": "cran",
+                        "visibility": "private", "config": { "members": ["internal-r"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let r41 = "R (4.1.3 x86_64-pc-linux-gnu x86_64 linux-gnu)";
+        let got = reg
+            .send(
+                reg.http
+                    .get(format!(
+                        "{}/default/rp/__linux__/noble/latest/src/contrib/acmeutils_1.2.0.tar.gz",
+                        reg.base
+                    ))
+                    .bearer_auth(&reg.token)
+                    .header("user-agent", r41),
+            )
+            .await;
+        assert_eq!(got.header("x-package-type"), Some("source"));
+        let got = wait_demands(&reg, start, 6).await;
+        assert_eq!(got[5]["repo_id"], member_id.as_str(), "{}", got[5]);
+        assert_eq!(got[5]["payload"]["r_minor"], "4.1");
+        assert!(
+            got[5]["payload"].get("requested_repo").is_none(),
+            "{}",
+            got[5]
+        );
         reg.stop().await;
     }
 }
@@ -1149,6 +1193,12 @@ async fn review_an_archive_date_resolves_against_crans_layout() {
     for b in backends() {
         let (reg, _clock) = start_at_day(b).await;
         let up = history_upstream().await;
+        // The current version's DESCRIPTION says when CRAN published it.
+        up.add_package(
+            "oldpkg",
+            "2.0",
+            "Date/Publication: 2030-04-10 09:00:00 UTC\n",
+        );
         up.set_like_cran(true);
         let r = create(
             &reg,
@@ -1188,10 +1238,39 @@ async fn review_an_archive_date_resolves_against_crans_layout() {
         )
         .await;
         assert_eq!(stanzas(&index).len(), 1);
-        // On 2030-04-12 the current 2.0 (2030-04-10, untimed here) may
-        // have been current: nothing is picked.
+        // On 2030-04-12 the current 2.0 (2030-04-10, untimed in the
+        // index) may have been current: until its file is fetched, nothing
+        // is picked.
         let done = import("2030-04-12").await;
         assert_eq!(done["unknown"], json!(["oldpkg"]), "{done}");
+        // Review F35: once fetched, its `Date/Publication` dates it.
+        let r = reg
+            .post(seeds, json!({ "packages": [{ "name": "oldpkg" }] }))
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+        wait_seed(&reg, r.header("location").unwrap()).await;
+        reg.wait_file_state("cran-proxy", "oldpkg", "2.0", "published")
+            .await;
+        let done = import("2030-04-12").await;
+        assert_eq!(done["unknown"], json!([]), "{done}");
+        let index = wait_listed(
+            &reg,
+            "/default/cran-proxy@2030-04-12/src/contrib/PACKAGES",
+            "oldpkg",
+            "2.0",
+        )
+        .await;
+        assert_eq!(stanzas(&index).len(), 1);
+        // And 1.1 was current on 2030-03-25, before 2.0's publication.
+        let done = import("2030-03-25").await;
+        assert_eq!(done["unknown"], json!([]), "{done}");
+        wait_listed(
+            &reg,
+            "/default/cran-proxy@2030-03-25/src/contrib/PACKAGES",
+            "oldpkg",
+            "1.1",
+        )
+        .await;
         reg.stop().await;
         up.stop();
     }
@@ -1408,12 +1487,17 @@ async fn ppm_replay_gives_the_package_type_ppm_gave() {
         }
         // Review G1: decoys, so the answer is the User-Agent's, not the
         // files'.
+        // An R on Linux User-Agent: (R minor, arch). R elsewhere gets the
+        // source, as PPM answered (review F40).
         let r_of = |ua: &str| -> Option<(String, String)> {
             let rest = &ua[ua.find("R (")? + 3..];
             let mut w = rest.split(' ');
             let version = w.next()?;
             w.next()?;
-            let arch = w.next()?.trim_end_matches(')');
+            let arch = w.next()?;
+            if !w.next()?.starts_with("linux") {
+                return None;
+            }
             let mut v = version.split('.');
             Some((format!("{}.{}", v.next()?, v.next()?), arch.to_owned()))
         };
@@ -1468,7 +1552,8 @@ async fn ppm_replay_gives_the_package_type_ppm_gave() {
             .await;
             assert_eq!(got.status, StatusCode::OK, "{r}");
             match r_of(ua) {
-                // No R User-Agent: the source, whatever binaries exist.
+                // No R on Linux User-Agent: the source, whatever binaries
+                // exist.
                 None => {
                     assert_eq!(got.header("x-package-type"), Some("source"), "{r}");
                 }
@@ -1484,6 +1569,46 @@ async fn ppm_replay_gives_the_package_type_ppm_gave() {
                 }
             }
         }
+        // Review F43: the index renv read is PPM's shape: no MD5sum, and
+        // no field PPM's stanzas lack.
+        let idx = &recorded["index"];
+        let ours = text(
+            &ua_get(
+                &reg,
+                &format!("/default/cran/{}", idx["path"].as_str().unwrap()),
+                idx["user_agent"].as_str(),
+            )
+            .await,
+        );
+        assert_eq!(ours.contains("MD5sum"), idx["md5sum"].as_bool().unwrap());
+        let ours = stanzas(&ours);
+        for (pkg, theirs) in idx["stanzas"].as_object().unwrap() {
+            let s = &ours[pkg.as_str()];
+            assert_eq!(s["Version"], theirs["version"].as_str().unwrap(), "{pkg}");
+            let fields: Vec<&str> = theirs["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap())
+                .collect();
+            for f in s.keys() {
+                assert!(
+                    fields.contains(&f.as_str()),
+                    "{pkg}: {f} is not in PPM's {fields:?}"
+                );
+            }
+        }
+        // PPM serves PACKAGES.rds, which the Registry does not render: R
+        // falls back to PACKAGES.gz (as renv did against it in UJ-7).
+        let rds = &recorded["rds"];
+        assert_eq!(rds["status"], 200);
+        let got = ua_get(
+            &reg,
+            &format!("/default/cran/{}", rds["path"].as_str().unwrap()),
+            rds["user_agent"].as_str(),
+        )
+        .await;
+        assert_eq!(got.status, StatusCode::NOT_FOUND);
         reg.stop().await;
     }
 }

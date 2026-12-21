@@ -25,7 +25,7 @@ use registry_types::{
     DecisionState, Digest, Error, JobState, Millis, Principal, RegistryCode, RepoKind, Result,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -262,6 +262,11 @@ fn seed_payload(job: &Job) -> Result<(RowId, Option<i64>)> {
         .ok_or_else(bad)?;
     Ok((id, job.payload.get("idx").and_then(Value::as_i64)))
 }
+
+/// The facts key (under `facts.extra`) of when a file's version was
+/// published, in ms since the epoch (review F35): archive-date imports
+/// read it for a version the upstream's index gives no time.
+pub const PUBLISHED_FACT: &str = "published_ms";
 
 impl<S: Store + Send + Sync> Repos<S> {
     /// `Retry-After` seconds of `proxy.first_fetch_pending`.
@@ -1055,6 +1060,25 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect()
     }
 
+    /// When each fetched version of `package` was published, by the facts
+    /// key [`PUBLISHED_FACT`] its type records (review F35: CRAN's
+    /// `Date/Publication`), in ms.
+    async fn published_times(
+        &self,
+        repo: &Repository,
+        package: &str,
+    ) -> Result<BTreeMap<String, i64>> {
+        Ok(self
+            .member_views(repo, package)
+            .await?
+            .into_iter()
+            .filter_map(|f| {
+                let at = f.facts["extra"][PUBLISHED_FACT].as_i64()?;
+                Some((f.version, at))
+            })
+            .collect())
+    }
+
     /// The files of the version the upstream listed as current at the end
     /// of `date` (story 5.3, a CRAN archive date): the newest version,
     /// pre-releases and yanked files aside, whose upload time the upstream
@@ -1063,25 +1087,33 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// picked) when it is newer than that pick, unless a timed version
     /// between them was already uploaded after the date (review F4: CRAN's
     /// `PACKAGES` gives the current version no time, and versions increase
-    /// as they are published).
+    /// as they are published). A version without an announced time takes
+    /// the publication time its fetched file records, if any (`published`;
+    /// review F35).
     fn current_on<'a>(
         &self,
         t: &Arc<dyn RepoType>,
         files: &'a [UpstreamFile],
         date: &str,
+        published: &BTreeMap<String, i64>,
     ) -> Vec<&'a UpstreamFile> {
         let (Some(codec), Some(day)) = (t.upstream(), registry_types::time::parse_utc_date(date))
         else {
             return Vec::new();
         };
         let end = day + registry_types::time::DAY_MS;
+        let time = |f: &UpstreamFile| {
+            f.announced
+                .upload_time
+                .or_else(|| published.get(&f.version).copied())
+        };
         let listed: Vec<&UpstreamFile> = files
             .iter()
             .filter(|f| f.announced.yanked.is_none() && !f.announced.prerelease)
             .collect();
         let Some(version) = listed
             .iter()
-            .filter(|f| f.announced.upload_time.is_some_and(|at| at < end))
+            .filter(|f| time(f).is_some_and(|at| at < end))
             .map(|f| f.version.as_str())
             .max_by(|a, b| codec.version_order(a, b))
         else {
@@ -1093,12 +1125,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         let later = listed
             .iter()
             .filter(newer)
-            .filter(|f| f.announced.upload_time.is_some_and(|at| at >= end))
+            .filter(|f| time(f).is_some_and(|at| at >= end))
             .map(|f| f.version.as_str())
             .min_by(|a, b| codec.version_order(a, b));
         let unresolved = listed.iter().filter(newer).any(|f| {
-            f.announced.upload_time.is_none()
-                && later.is_none_or(|l| codec.version_order(&f.version, l).is_lt())
+            time(f).is_none() && later.is_none_or(|l| codec.version_order(&f.version, l).is_lt())
         });
         if unresolved {
             return Vec::new();
@@ -1489,7 +1520,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }
             }
             (None, None) => self.newest(&t, &files, self.proxy.prescan_versions.max(1)),
-            (None, Some(date)) => self.current_on(&t, &files, date),
+            (None, Some(date)) => {
+                let published = self.published_times(repo, &name).await?;
+                self.current_on(&t, &files, date, &published)
+            }
         };
         if picked.is_empty() {
             return Ok((unknown, Outbox::new()));

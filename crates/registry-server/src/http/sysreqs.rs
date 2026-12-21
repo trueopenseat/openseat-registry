@@ -48,11 +48,11 @@ fn no_package() -> Error {
     Error::new(RegistryCode::RequestNotFound, "no such package")
 }
 
-/// A file's requirements text, when its DESCRIPTION was read.
+/// A file's requirements text, when the type read the file (any type:
+/// review F36): `facts.extra.system_requirements`, empty when absent.
 fn requirements_of(f: &MemberFileView) -> Option<String> {
-    let extra = &f.facts["extra"];
-    // Not read yet: a proxy file that is only observed upstream.
-    extra.get("description")?;
+    // Not read yet (no facts): a proxy file only observed upstream.
+    let extra = f.facts.get("extra").filter(|e| e.is_object())?;
     Some(
         extra[FACTS_KEY]
             .as_str()

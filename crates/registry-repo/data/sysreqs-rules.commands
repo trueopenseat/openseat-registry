@@ -1,0 +1,343 @@
+Abseil	pre_install	dnf install -y epel-release
+Abseil	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+QuantLib	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+QuantLib	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+QuantLib	pre_install	yum install -y epel-release
+berkeleydb	pre_install	dnf install -y epel-release
+berkeleydb	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+blosc	pre_install	rpm -q epel-release || yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+blosc	pre_install	yum install -y epel-release
+chrome	post_install	rm -f /tmp/google-chrome.deb
+chrome	post_install	rm -f /tmp/google-chrome.rpm
+chrome	pre_install	[ $(which google-chrome) ] || DEBIAN_FRONTEND='noninteractive' apt-get install -y /tmp/google-chrome.deb
+chrome	pre_install	[ $(which google-chrome) ] || [ $(which chromium) ] || DEBIAN_FRONTEND='noninteractive' apt-get install -y chromium
+chrome	pre_install	[ $(which google-chrome) ] || [ $(which chromium) ] || add-apt-repository -y ppa:xtradeb/apps
+chrome	pre_install	[ $(which google-chrome) ] || [ $(which chromium) ] || apt-get install -y software-properties-common
+chrome	pre_install	[ $(which google-chrome) ] || [ $(which chromium) ] || apt-get update
+chrome	pre_install	[ $(which google-chrome) ] || apt-get install -y gnupg curl
+chrome	pre_install	[ $(which google-chrome) ] || curl -fsSL -o /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+chrome	pre_install	[ $(which google-chrome) ] || curl -fsSL -o /tmp/google-chrome.rpm https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm
+chrome	pre_install	[ $(which google-chrome) ] || yum install -y /tmp/google-chrome.rpm
+chrome	pre_install	dnf config-manager --set-enabled crb
+chrome	pre_install	dnf config-manager --set-enabled powertools
+chrome	pre_install	dnf install -y dnf-plugins-core
+chrome	pre_install	dnf install -y epel-release
+chrome	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+chrome	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-$(rpm -E %rhel)-$(arch)-rpms
+chrome	pre_install	yum install -y which
+cln	pre_install	rpm -q epel-release || yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+cmake	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+cmake	pre_install	yum install -y epel-release
+dotnet8	pre_install	add-apt-repository -y ppa:dotnet/backports
+dotnet8	pre_install	apt-get install -y software-properties-common
+dotnet8	pre_install	apt-get update
+eigen	pre_install	dnf config-manager --set-enabled crb
+eigen	pre_install	dnf config-manager --set-enabled powertools
+eigen	pre_install	dnf install -y dnf-plugins-core
+eigen	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+eigen	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+eigen	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+eigen	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+eigen	pre_install	yum install -y epel-release
+exiftool	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+exiftool	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+exiftool	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+exiftool	pre_install	yum install -y epel-release
+fluidsynth	pre_install	rpm -q epel-release || yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+fluidsynth	pre_install	yum install -y epel-release
+gdal	pre_install	add-apt-repository -y ppa:ubuntugis/ppa
+gdal	pre_install	apt-get install -y software-properties-common
+gdal	pre_install	apt-get update
+gdal	pre_install	dnf config-manager --set-enabled powertools
+gdal	pre_install	dnf install -y dnf-plugins-core
+gdal	pre_install	dnf install -y epel-release
+gdal	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+gdal	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+gdal	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+gdal	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+gdal	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+gdal	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+gdal	pre_install	yum install -y epel-release
+gdal	pre_install	zypper --gpg-auto-import-keys refresh
+gdal	pre_install	zypper repos openSUSE_Backports_SLE-12 || zypper addrepo https://download.opensuse.org/repositories/openSUSE:/Backports:/SLE-12/standard/openSUSE:Backports:SLE-12.repo
+geos	pre_install	add-apt-repository -y ppa:ubuntugis/ppa
+geos	pre_install	apt-get install -y software-properties-common
+geos	pre_install	apt-get update
+geos	pre_install	dnf config-manager --set-enabled crb
+geos	pre_install	dnf install -y dnf-plugins-core
+geos	pre_install	dnf install -y epel-release
+geos	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+geos	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+geos	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+geos	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+geos	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+geos	pre_install	yum install -y epel-release
+ggobi	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+ggobi	pre_install	yum install -y epel-release
+glpk	pre_install	dnf install -y epel-release
+glpk	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+glpk	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+glpk	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+glpk	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+glpk	pre_install	yum install -y epel-release
+gpgme	pre_install	dnf config-manager --set-enabled crb
+gpgme	pre_install	dnf config-manager --set-enabled powertools
+gpgme	pre_install	dnf install -y dnf-plugins-core
+gpgme	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+gpgme	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+grpcpp	pre_install	dnf config-manager --set-enabled crb
+grpcpp	pre_install	dnf install -y dnf-plugins-core
+grpcpp	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm && dnf copr enable -y ceph/grpc
+grpcpp	pre_install	rpm -q epel-release || yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+grpcpp	pre_install	yum install -y epel-release
+gsl	pre_install	dnf install -y epel-release
+gsl	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+gsl	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+gtk	pre_install	dnf install -y epel-release
+gtk	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+gtkmm2	pre_install	dnf config-manager --set-enabled powertools
+gtkmm2	pre_install	dnf install -y dnf-plugins-core
+gtkmm2	pre_install	rpm -q epel-release || yum install -y epel-release
+gtkmm2	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+haveged	pre_install	dnf install -y epel-release
+haveged	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+haveged	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+haveged	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+haveged	pre_install	yum install -y epel-release
+hdf5	pre_install	dnf config-manager --set-enabled powertools
+hdf5	pre_install	dnf install -y dnf-plugins-core
+hdf5	pre_install	dnf install -y epel-release
+hdf5	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+hdf5	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+hdf5	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+hdf5	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+hdf5	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+hdf5	pre_install	yum install -y epel-release
+hiredis	pre_install	dnf install -y epel-release
+hiredis	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+hiredis	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+hiredis	pre_install	yum install -y epel-release
+imagemagick	pre_install	dnf config-manager --set-enabled powertools
+imagemagick	pre_install	dnf install -y dnf-plugins-core
+imagemagick	pre_install	dnf install -y epel-release
+imagemagick	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+java	post_install	R CMD javareconf
+leptonica	pre_install	dnf config-manager --set-enabled crb
+leptonica	pre_install	dnf config-manager --set-enabled powertools
+leptonica	pre_install	dnf install -y dnf-plugins-core
+leptonica	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+leptonica	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+leptonica	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+leptonica	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+leptonica	pre_install	yum install -y epel-release
+libarchive	pre_install	dnf config-manager --set-enabled crb
+libarchive	pre_install	dnf config-manager --set-enabled powertools
+libarchive	pre_install	dnf install -y dnf-plugins-core
+libarchive	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+libarchive	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+libarchive	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+libarchive	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libavfilter	pre_install	dnf config-manager --set-enabled crb
+libavfilter	pre_install	dnf config-manager --set-enabled powertools
+libavfilter	pre_install	dnf install -y --nogpgcheck https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-$(rpm -E %rhel).noarch.rpm https://mirrors.rpmfusion.org/nonfree/el/rpmfusion-nonfree-release-$(rpm -E %rhel).noarch.rpm
+libavfilter	pre_install	dnf install -y dnf-plugins-core
+libavfilter	pre_install	dnf install -y epel-release
+libavfilter	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+libavfilter	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+libavfilter	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+libavfilter	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+libavfilter	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+libavfilter	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libavfilter	pre_install	yum install -y --nogpgcheck https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-$(rpm -E %rhel).noarch.rpm https://mirrors.rpmfusion.org/nonfree/el/rpmfusion-nonfree-release-$(rpm -E %rhel).noarch.rpm
+libavfilter	pre_install	yum install -y epel-release
+libavif	pre_install	dnf install -y epel-release
+libavif	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libbsd	pre_install	dnf install -y epel-release
+libbsd	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libbsd	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+libbsd	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+libbsd	pre_install	yum install -y epel-release
+libgit2	pre_install	add-apt-repository -y ppa:cran/libgit2
+libgit2	pre_install	apt-get install -y software-properties-common
+libgit2	pre_install	apt-get update
+libgit2	pre_install	dnf install -y epel-release
+libgit2	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libgit2	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+libgit2	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+libgit2	pre_install	yum install -y epel-release
+libjq	pre_install	dnf config-manager --set-enabled crb
+libjq	pre_install	dnf config-manager --set-enabled powertools
+libjq	pre_install	dnf install -y dnf-plugins-core
+libjq	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+libjq	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+libjq	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+libjq	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libjq	pre_install	yum install -y epel-release
+libmagic	pre_install	dnf config-manager --set-enabled crb
+libmagic	pre_install	dnf config-manager --set-enabled powertools
+libmagic	pre_install	dnf install -y dnf-plugins-core
+libmagic	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+libmagic	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libmecab	pre_install	dnf config-manager --set-enabled crb
+libmecab	pre_install	dnf config-manager --set-enabled powertools
+libmecab	pre_install	dnf install -y dnf-plugins-core
+libmecab	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libmecab	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-$(rpm -E %rhel)-$(arch)-rpms
+libmysqlclient	pre_install	dnf config-manager --set-enabled crb
+libmysqlclient	pre_install	dnf install -y dnf-plugins-core
+libmysqlclient	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libprotobuf	pre_install	dnf config-manager --set-enabled crb
+libprotobuf	pre_install	dnf config-manager --set-enabled powertools
+libprotobuf	pre_install	dnf install -y dnf-plugins-core
+libprotobuf	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+libprotobuf	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+libprotobuf	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libprotobuf	pre_install	yum install -y epel-release
+libsndfile	pre_install	dnf config-manager --set-enabled crb
+libsndfile	pre_install	dnf config-manager --set-enabled powertools
+libsndfile	pre_install	dnf install -y dnf-plugins-core
+libsndfile	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+libsndfile	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libsodium	pre_install	dnf install -y epel-release
+libsodium	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libsodium	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+libsodium	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+libsodium	pre_install	yum install -y epel-release
+libssh	pre_install	dnf install -y epel-release
+libssh	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libssh2	pre_install	dnf install -y epel-release
+libssh2	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+libuv	pre_install	dnf config-manager --set-enabled crb
+libuv	pre_install	dnf config-manager --set-enabled powertools
+libuv	pre_install	dnf install -y dnf-plugins-core
+libuv	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+libuv	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+libwebp	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+libwebp	pre_install	yum install -y epel-release
+libzstd	pre_install	rpm -q epel-release || yum install -y epel-release
+libzstd	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+mongodb	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+mongodb	pre_install	yum install -y epel-release
+netcdf4	pre_install	dnf config-manager --set-enabled powertools
+netcdf4	pre_install	dnf install -y dnf-plugins-core
+netcdf4	pre_install	dnf install -y epel-release
+netcdf4	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+netcdf4	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+netcdf4	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+netcdf4	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+netcdf4	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+netcdf4	pre_install	yum install -y epel-release
+odbc	pre_install	dnf config-manager --set-enabled crb
+odbc	pre_install	dnf install -y dnf-plugins-core
+odbc	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+odbc	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+openbabel	pre_install	dnf install -y epel-release
+openbabel	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+openbabel	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+openbabel	pre_install	yum install -y epel-release
+opencl	pre_install	dnf config-manager --set-enabled powertools
+opencl	pre_install	dnf install -y dnf-plugins-core
+opencl	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+opencl	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+opencl	pre_install	yum install -y epel-release
+opencv	pre_install	dnf config-manager --set-enabled crb
+opencv	pre_install	dnf config-manager --set-enabled powertools
+opencv	pre_install	dnf install -y dnf-plugins-core
+opencv	pre_install	dnf install -y epel-release
+opencv	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+opencv	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+opencv	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+opencv	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-$(rpm -E %rhel)-$(arch)-rpms
+opencv	pre_install	yum install -y epel-release
+openmpt	pre_install	rpm -q epel-release || yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+openmpt	pre_install	yum install -y epel-release
+pandoc	pre_install	dnf config-manager --set-enabled powertools
+pandoc	pre_install	dnf install -y dnf-plugins-core
+pandoc	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+pandoc	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+pandoc	pre_install	yum install -y epel-release
+pandoc-citeproc	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+pandoc-citeproc	pre_install	yum install -y epel-release
+pari-gp	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+pari-gp	pre_install	yum install -y epel-release
+poppler	pre_install	dnf config-manager --set-enabled crb
+poppler	pre_install	dnf config-manager --set-enabled powertools
+poppler	pre_install	dnf install -y dnf-plugins-core
+poppler	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+poppler	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+poppler	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+poppler-glib	pre_install	dnf config-manager --set-enabled crb
+poppler-glib	pre_install	dnf config-manager --set-enabled powertools
+poppler-glib	pre_install	dnf install -y dnf-plugins-core
+poppler-glib	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+poppler-glib	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+poppler-glib	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+proj	pre_install	dnf config-manager --set-enabled crb
+proj	pre_install	dnf install -y dnf-plugins-core
+proj	pre_install	dnf install -y epel-release
+proj	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+proj	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+proj	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+proj	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+proj	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+proj	pre_install	yum install -y epel-release
+proj	pre_install	zypper --gpg-auto-import-keys refresh
+proj	pre_install	zypper repos openSUSE_Backports_SLE-12 || zypper addrepo https://download.opensuse.org/repositories/openSUSE:/Backports:/SLE-12/standard/openSUSE:Backports:SLE-12.repo
+protobuf-compiler	pre_install	dnf config-manager --set-enabled crb
+protobuf-compiler	pre_install	dnf config-manager --set-enabled powertools
+protobuf-compiler	pre_install	dnf install -y dnf-plugins-core
+protobuf-compiler	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+protobuf-compiler	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+protobuf-compiler	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+protobuf-compiler	pre_install	yum install -y epel-release
+protobuf-grpc	pre_install	dnf config-manager --set-enabled crb
+protobuf-grpc	pre_install	dnf install -y dnf-plugins-core
+protobuf-grpc	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+protobuf-grpc	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-$(rpm -E %rhel)-$(arch)-rpms
+protobuf-grpc	pre_install	yum install -y epel-release
+python3	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+python3	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+python3	pre_install	yum install -y epel-release
+qgis	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+qgis	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+qgis	pre_install	yum install -y epel-release
+redland	pre_install	dnf config-manager --set-enabled crb
+redland	pre_install	dnf config-manager --set-enabled powertools
+redland	pre_install	dnf install -y dnf-plugins-core
+redland	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+redland	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+rust	pre_install	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --no-modify-path -y
+sdl2	pre_install	dnf config-manager --set-enabled powertools
+sdl2	pre_install	dnf install -y dnf-plugins-core
+sdl2	pre_install	dnf install -y epel-release
+sdl2	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+sdl2	pre_install	yum install -y epel-release
+suitesparse	pre_install	dnf config-manager --set-enabled crb
+suitesparse	pre_install	dnf config-manager --set-enabled powertools
+suitesparse	pre_install	dnf install -y dnf-plugins-core
+suitesparse	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+suitesparse	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+tesseract	pre_install	dnf config-manager --set-enabled crb
+tesseract	pre_install	dnf config-manager --set-enabled powertools
+tesseract	pre_install	dnf install -y dnf-plugins-core
+tesseract	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+tesseract	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms
+tesseract	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+tesseract	pre_install	subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms
+tesseract	pre_install	yum install -y epel-release
+udunits2	pre_install	apk add udunits-dev --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community
+udunits2	pre_install	dnf install -y epel-release
+udunits2	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+udunits2	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+udunits2	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+udunits2	pre_install	yum install -y epel-release
+udunits2	pre_install	zypper --non-interactive --gpg-auto-import-keys refresh
+udunits2	pre_install	zypper repos --uri 2>/dev/null | grep -q 'devel:languages:R:released' || zypper --non-interactive --gpg-auto-import-keys addrepo https://download.opensuse.org/repositories/devel:languages:R:released/15.6/devel:languages:R:released.repo
+v8	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+v8	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+v8	pre_install	yum install -y epel-release
+zeromq	pre_install	dnf install -y epel-release
+zeromq	pre_install	dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm
+zeromq	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/6/x86_64/epel-release-6-8.noarch.rpm
+zeromq	pre_install	rpm -q epel-release || yum install -y https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/e/epel-release-7-14.noarch.rpm
+zeromq	pre_install	yum install -y epel-release

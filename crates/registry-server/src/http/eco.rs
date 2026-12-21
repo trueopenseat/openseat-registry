@@ -724,12 +724,33 @@ async fn choice_download(
         // Review F6: a bounded number of writes in flight, never queued.
         match DEMAND_PERMITS.try_acquire() {
             Ok(permit) => {
-                let (repos, repo) = (state.repos.clone(), r.clone());
+                // Review F42: demand is the source's repository's (a
+                // virtual's member), which E06 builds for; the virtual is
+                // named only when every reader of the member may see it.
+                let from = resp.extensions().get::<ServedFrom>().map_or(r.id, |f| f.0);
+                let requested =
+                    (from != r.id && r.visibility == Visibility::Public).then(|| r.name.clone());
+                let (repos, store, asked) = (state.repos.clone(), state.store.clone(), r.clone());
                 let (package, version) =
                     (m.param("package").to_owned(), m.param("version").to_owned());
                 tokio::spawn(async move {
+                    let repo = if from == asked.id {
+                        Some(asked)
+                    } else {
+                        store.repository(from).await.ok().flatten()
+                    };
+                    let Some(repo) = repo else {
+                        return;
+                    };
                     if let Err(e) = repos
-                        .record_binary_demand(&repo, &package, &version, &filename, &demand)
+                        .record_binary_demand(
+                            &repo,
+                            &package,
+                            &version,
+                            &filename,
+                            &demand,
+                            requested.as_deref(),
+                        )
                         .await
                     {
                         tracing::warn!(repo = %repo.id, package, error = %e, "recording binary demand failed");
@@ -819,6 +840,21 @@ async fn download(
             },
         }
     }
+    let from = ServedFrom(match &served {
+        Served::Blob(dl) => dl.file.membership.repo_id,
+        Served::Upstream { repo_id, .. } => *repo_id,
+    });
+    let mut resp = download_response(served, head);
+    resp.extensions_mut().insert(from);
+    Ok(resp)
+}
+
+/// The repository whose membership served a download (a virtual's
+/// member): a response extension, never a header (review F42).
+#[derive(Clone, Copy, Debug)]
+struct ServedFrom(registry_types::id::RepoId);
+
+fn download_response(served: Served, head: bool) -> Response {
     let dl = match served {
         Served::Blob(dl) => *dl,
         Served::Upstream { body, length, .. } => {
@@ -834,7 +870,7 @@ async fn download(
             } else {
                 Body::from_stream(body)
             };
-            return Ok(b.body(body).unwrap_or_default());
+            return b.body(body).unwrap_or_default();
         }
     };
     let b = &dl.body;
@@ -865,7 +901,7 @@ async fn download(
     } else {
         Body::from_stream(dl.body.stream)
     };
-    Ok(builder.body(body).unwrap_or_default())
+    builder.body(body).unwrap_or_default()
 }
 
 /// AD-57 with owner ruling OQ-36: on a repository with

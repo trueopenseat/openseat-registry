@@ -1093,7 +1093,8 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// Records that a download of `package` `version` wanted `wanted` (a
     /// blob preference's demand, story 5.3) and got another file: one
     /// `binary.requested` event per key and UTC day (E06 reads them by
-    /// cursor). Returns whether this was the day's first.
+    /// cursor), against `repo`, the repository whose file was served (a
+    /// virtual's member). Returns whether this was the day's first.
     pub async fn record_binary_demand(
         &self,
         repo: &Repository,
@@ -1101,6 +1102,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         version: &str,
         filename: &str,
         wanted: &BTreeMap<String, String>,
+        requested: Option<&str>,
     ) -> Result<bool> {
         let now = self.clock.now();
         let mut payload = serde_json::json!({
@@ -1108,6 +1110,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             "version": version,
             "filename": filename,
         });
+        // Review F42: the virtual the client asked through, when `repo` is
+        // its member (in `repo`'s organisation).
+        if let Some(name) = requested {
+            payload["requested_repo"] = serde_json::json!(name);
+        }
         for (k, v) in wanted {
             payload[k] = serde_json::json!(v);
         }

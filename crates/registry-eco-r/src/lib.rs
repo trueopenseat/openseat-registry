@@ -640,6 +640,14 @@ impl RepoType for CranType {
         if let Some(r) = d.get("SystemRequirements") {
             extra[registry_repo::sysreqs::FACTS_KEY] = json!(dcf::one_line(r));
         }
+        // Review F35: when CRAN published it (`Date/Publication`, UTC), which
+        // archive-date imports read where the index gives no time.
+        if let Some(at) = d
+            .get("Date/Publication")
+            .and_then(|t| codec::listing_time(dcf::one_line(t).trim()))
+        {
+            extra[registry_repo::proxy::PUBLISHED_FACT] = json!(at);
+        }
         if let Some(FileKind::Binary { target, r_minor }) =
             file_kind(&a.package, &a.version, &a.filename)
         {

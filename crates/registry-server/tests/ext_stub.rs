@@ -1409,3 +1409,63 @@ async fn a_starlark_types_preferences_and_snapshot_paths_are_served() {
         reg.stop().await;
     }
 }
+
+/// Review F36: the system-requirements API is a host `json_api` route any
+/// type may declare: a Starlark type that records
+/// `facts.extra.system_requirements` gets PPM's answers for its packages,
+/// and its script is not run for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starlark_type_gets_the_hosts_sysreqs_api() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text(b, dir.path()).await;
+        let reg = start_text(b, dir, &text).await;
+        reg.repo("stubs").await;
+        let script = stub_text()
+            .replace("name = \"stubstar\"", "name = \"reqstar\"")
+            .replace(
+                "    routes = [\n",
+                "    routes = [\n        {\"method\": \"GET\", \"pattern\": \"__api__/repos/{repo_id}/sysreqs\", \"kind\": \"json_api\", \"name\": \"sysreqs\"},\n",
+            )
+            .replace(
+                "            \"scan_delay_ms\": m.get(\"scan_delay_ms\", 0),\n",
+                "            \"scan_delay_ms\": m.get(\"scan_delay_ms\", 0),\n            \"system_requirements\": \"libxml2\",\n",
+            );
+        assert!(script.contains("system_requirements"));
+        let r = load_type(&reg, "reqstar", &script).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        create(&reg, "reqs", "reqstar").await;
+        let r = reg
+            .upload(
+                "reqs",
+                "demo",
+                "1.0",
+                stub_archive("demo", "1.0", Some("clean"), None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        let r = reg
+            .get("/default/reqs/__api__/repos/1/sysreqs?pkgname=demo&distribution=ubuntu&release=24.04")
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let j = r.json();
+        assert_eq!(j["description_read"], true, "{j}");
+        assert_eq!(
+            j["requirements"][0]["requirements"]["packages"],
+            json!(["libxml2-dev"]),
+            "{j}"
+        );
+        let r = reg
+            .get("/default/reqs/__api__/repos/1/sysreqs?pkgname=nosuch&distribution=ubuntu&release=24.04")
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        reg.stop().await;
+    }
+}
