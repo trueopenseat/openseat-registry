@@ -384,6 +384,7 @@ async fn crit3_the_npmjs_proxy_holds_and_serves() {
             registry_cli::run_seed(
                 &client,
                 &registry_cli::SeedCommand {
+                    as_of: Default::default(),
                     org: "default".into(),
                     repo: "npm-proxy".into(),
                     from: "lockfile".into(),

@@ -6,6 +6,8 @@
 //! resolved. And it enforces AD-11 as spike 4.1 rules it: only
 //! `openseat-starlark-host` imports `starlark`.
 
+mod sysreqs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -282,8 +284,30 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("sysreqs-rules") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let root = workspace_root();
+            let problems = match args.as_slice() {
+                [c] if c == "check" => sysreqs::check(&root.join("crates/registry-repo/data")),
+                [c, dir] if c == "rebuild" => sysreqs::rebuild(&root, Path::new(dir))
+                    .err()
+                    .into_iter()
+                    .collect(),
+                _ => vec!["usage: cargo xtask sysreqs-rules check | rebuild <checkout>".into()],
+            };
+            if problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                for p in problems {
+                    eprintln!("sysreqs-rules: {p}");
+                }
+                ExitCode::FAILURE
+            }
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-deps | adapter-matrix [--require-passable]");
+            eprintln!(
+                "usage: cargo xtask check-deps | adapter-matrix [--require-passable] | sysreqs-rules check | sysreqs-rules rebuild <checkout>"
+            );
             ExitCode::FAILURE
         }
     }

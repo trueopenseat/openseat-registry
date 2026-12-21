@@ -489,3 +489,26 @@ media_type = "text"
 size = "int"
 created_by_kind = "text"
 created_by_id = "text?"
+
+[tables.binary_demands]
+repo_id = "text"
+package = "text"
+version = "text"
+wanted = "text"
+day = "text"
+created_at = "int"
+
+[tables.snapshot_imports]
+id = "text"
+repo_id = "text"
+date = "text"
+seed_id = "text"
+view_key = "text?"
+view_seq = "int?"
+created_at = "int"
+updated_at = "int"
+
+[tables.snapshot_import_versions]
+import_id = "text"
+package = "text"
+version = "text"

@@ -38,7 +38,9 @@ use bytes::Bytes;
 use registry_blob::ByteRange;
 use registry_lifecycle::snapshot;
 use registry_store::kinds;
-use registry_store::{Blob, NewJob, Outbox, Repository, SnapshotDay, Store, StoreError, ViewDoc};
+use registry_store::{
+    Blob, NewJob, Outbox, Repository, SnapshotDay, SnapshotImport, Store, StoreError, ViewDoc,
+};
 use registry_types::id::RowId;
 use registry_types::{Digest, Error, RegistryCode, RepoKind, Result};
 use serde_json::{Value, json};
@@ -58,6 +60,10 @@ pub enum View {
     Live,
     /// A closed day: `/{org}/{repo}@{date}/…` (read-only).
     Dated(SnapshotDay),
+    /// A day before a proxy's first observation that an admin's import
+    /// fills (story 5.3; OQ-5): the latest import dated that day or
+    /// earlier. Read-only; downloads go through the live gate.
+    Imported(SnapshotImport),
 }
 
 fn no_doc() -> Error {
@@ -113,6 +119,136 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// contacts an upstream (OQ-5).
     pub async fn dated_day(&self, repo: &Repository, date: &str) -> Result<SnapshotDay> {
         snapshot::dated_day(&self.store, repo, date, self.clock.now()).await
+    }
+
+    /// The view a dated request for `repo` reads: its closed day, or for a
+    /// proxy whose day is before its first observation, the latest import
+    /// dated that day or earlier (story 5.3), else
+    /// `snapshot.before_observation`. Never contacts an upstream (OQ-5).
+    pub async fn dated_view(&self, repo: &Repository, date: &str) -> Result<View> {
+        match self.dated_day(repo, date).await {
+            Ok(d) => Ok(View::Dated(d)),
+            Err(e)
+                if e.code == RegistryCode::SnapshotBeforeObservation
+                    && repo.kind == RepoKind::Proxy =>
+            {
+                match self.store.snapshot_import_at(repo.id, date).await? {
+                    Some(i) => Ok(View::Imported(i)),
+                    None => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The `index.render` handler's import part (payload `import_id`):
+    /// renders every package the import picked, from the proxy's files of
+    /// the picked versions (derived binaries of them included), and the
+    /// root, under a new view key, then points the import at it. Queued
+    /// when the import picks versions and when a picked package renders.
+    pub(crate) async fn render_import(&self, id: registry_types::id::RowId) -> Result<Outbox> {
+        let ob = Outbox::new();
+        let Some(import) = self.store.snapshot_import(id).await? else {
+            return Ok(ob);
+        };
+        let Some(repo) = self.store.repository(import.repo_id).await? else {
+            return Ok(ob);
+        };
+        let seq = self.store.last_seq().await?;
+        let t = self.repo_type(&repo)?;
+        let view = View::Imported(import.clone());
+        let ctx = self.view_ctx(&repo, &view).await?;
+        let key = format!("i:{}:{seq}:{}", import.id, ctx_tag(&ctx));
+        let mut names = Vec::new();
+        let mut parts = crate::Parts::new();
+        for package in self.import_packages(&import).await? {
+            let files = self.imported_files(&repo, &import, &package).await?;
+            if files.is_empty() {
+                continue;
+            }
+            names.push(package.clone());
+            if !t.manifest().aggregates.is_empty() {
+                let (c, pkg, fs) = (ctx.clone(), package.clone(), files.clone());
+                let docs = self
+                    .with_type(&t, move |t| t.render_package(&c, &pkg, &fs))
+                    .await
+                    .map_err(crate::types::TypeError::into_render_error)?;
+                for d in docs {
+                    if d.variant == crate::types::PART_VARIANT {
+                        parts
+                            .entry(d.key)
+                            .or_default()
+                            .insert(package.clone(), d.bytes);
+                    }
+                }
+            }
+            self.render_view(&repo, &t, &ctx, &key, Input::Package(package, files))
+                .await?;
+        }
+        self.render_view(&repo, &t, &ctx, &key, Input::Root(names, parts))
+            .await?;
+        self.store
+            .set_import_view_key(import.id, &key, seq, self.clock.now())
+            .await?;
+        Ok(ob)
+    }
+
+    /// The packages an import picked, in name order.
+    async fn import_packages(&self, import: &SnapshotImport) -> Result<Vec<String>> {
+        let mut names: Vec<String> = self
+            .store
+            .import_versions(import.id)
+            .await?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// The proxy's files of the versions an import picked for `package`.
+    async fn imported_files(
+        &self,
+        repo: &Repository,
+        import: &SnapshotImport,
+        package: &str,
+    ) -> Result<Vec<MemberFileView>> {
+        let versions: BTreeSet<String> = self
+            .store
+            .import_versions(import.id)
+            .await?
+            .into_iter()
+            .filter(|(p, _)| p == package)
+            .map(|(_, v)| v)
+            .collect();
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .member_views(repo, package)
+            .await?
+            .into_iter()
+            .filter(|f| versions.contains(&f.version))
+            .collect())
+    }
+
+    /// The files of `package` a view lists, as its renders see them (story
+    /// 5.3: the system-requirements API reads them).
+    pub async fn view_files(
+        &self,
+        repo: &Repository,
+        view: &View,
+        package: &str,
+    ) -> Result<Vec<MemberFileView>> {
+        let t = self.repo_type(repo)?;
+        let Ok(package) = t.normalise_name(package) else {
+            return Ok(Vec::new());
+        };
+        match view {
+            View::Live => self.package_files(repo, &package).await,
+            View::Dated(d) => self.dated_files(repo, &package, d.last_seq).await,
+            View::Imported(i) => self.imported_files(repo, i, &package).await,
+        }
     }
 
     /// How many virtual or dated documents this process has rendered (all
@@ -187,6 +323,41 @@ impl<S: Store + Send + Sync> Repos<S> {
                 };
             }
             View::Dated(d) => d,
+            View::Imported(i) => {
+                let mut hit = match &i.view_key {
+                    Some(key) => self.store.view_doc(repo.id, key, &doc_key, variant).await?,
+                    None => None,
+                };
+                // Review F7: a newer render replaced (and deleted) the
+                // generation this request resolved: read the current one.
+                if hit.is_none()
+                    && i.view_key.is_some()
+                    && let Some(now) = self.store.snapshot_import(i.id).await?
+                    && now.view_key != i.view_key
+                    && let Some(key) = &now.view_key
+                {
+                    hit = self.store.view_doc(repo.id, key, &doc_key, variant).await?;
+                }
+                return match hit {
+                    Some(hit) => {
+                        self.touch(&hit).await;
+                        self.serve_stored(hit.digest, hit.media_type, if_none_match)
+                            .await
+                    }
+                    None => {
+                        if i.view_key.is_none() {
+                            // Not rendered yet (its render was lost): queue it.
+                            self.enqueue(vec![crate::import_render_job(
+                                repo.id,
+                                i.id,
+                                self.clock.now(),
+                            )])
+                            .await?;
+                        }
+                        Err(no_doc())
+                    }
+                };
+            }
         };
         let ctx = self.view_ctx(repo, view).await?;
         let key = self.dated_key(repo, d, &ctx).await?;
@@ -301,6 +472,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             base_path: match view {
                 View::Live => format!("/{}/{}", org.name, repo.name),
                 View::Dated(d) => format!("/{}/{}@{}", org.name, repo.name, d.date),
+                View::Imported(i) => format!("/{}/{}@{}", org.name, repo.name, i.date),
             },
             public_url: self.public_url.clone(),
             params: crate::repo_params(repo),
@@ -601,6 +773,25 @@ impl<S: Store + Send + Sync> Repos<S> {
                     }
                 }
             }
+            // Story 5.3: an import's corpus is rendered with its root under
+            // the import's view key (the current generation, as its
+            // documents are read); none yet answers no match.
+            View::Imported(i) => {
+                let mut vk = i.view_key.clone();
+                if let Some(now) = self.store.snapshot_import(i.id).await?
+                    && now.view_key.is_some()
+                {
+                    vk = now.view_key;
+                }
+                match vk {
+                    Some(k) => self
+                        .store
+                        .view_doc(repo.id, &k, key, crate::DEFAULT_VARIANT)
+                        .await?
+                        .map(|hit| hit.digest),
+                    None => None,
+                }
+            }
         };
         let entries = match digest {
             Some(d) => self.search_cache.get(d, || self.doc_bytes(d)).await?,
@@ -637,6 +828,21 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t.normalise_name(package).map_err(|_| no_file())?;
         let file = (package.as_str(), version, filename);
         match (view, repo.kind) {
+            (View::Imported(i), _) => {
+                // A version the import picked, served as the proxy serves
+                // it now (its live gate); nothing else.
+                let picked = self
+                    .store
+                    .import_versions(i.id)
+                    .await?
+                    .into_iter()
+                    .any(|(p, v)| p == package && v == version);
+                if !picked {
+                    return Err(no_file());
+                }
+                self.download(repo, &package, version, filename, range, head)
+                    .await
+            }
             (View::Dated(d), RepoKind::Virtual) => {
                 let at = self.virtual_at(repo, d.last_seq).await?;
                 if at.settings.allows(&package) {

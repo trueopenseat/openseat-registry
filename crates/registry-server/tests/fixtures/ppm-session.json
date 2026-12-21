@@ -1,0 +1,341 @@
+{
+ "recorded": "2026-12-21",
+ "server": "https://packagemanager.posit.co/cran/ (Posit Package Manager v2026.12.0)",
+ "note": "Recorded against Posit Package Manager (https://packagemanager.posit.co/cran/) on 2026-12-21 through a logging proxy (story 5.3 review F43), each upstream request with a unique query string (a cache in front of PPM keys on the URL alone, so without it one User-Agent's answer is served to the next). Each row: the path and User-Agent as the client sent them, and PPM's first answer (307 is its redirect to the file; package_type and binary_tag are its X-Package-Type and X-Package-Binary-Tag), with Range 0-0. 'renv restore' rows are a real renv 1.3.1 restore of an renv.lock (glue 1.6.2, xml2 1.3.6; renv added cli and rlang) under R 4.3.3; the install.packages and pak User-Agents are those real R 4.3.3 and pak 0.11.2 sent; the other platforms' are written as R writes them there. 'index' is PPM's PACKAGES for 2024-01-02: whether it has MD5sum, and the fields of the stanzas the restore used. renv first read PACKAGES.rds ('rds'), which PPM serves and the Registry does not render (R falls back to PACKAGES.gz).",
+ "requests": [
+  {
+   "client": "pak",
+   "user_agent": "R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "install.packages+PPM option",
+   "user_agent": "R/4.3.3 R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "install.packages default",
+   "user_agent": "libcurl/8.5.0",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "none",
+   "user_agent": "",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 x86_64",
+   "user_agent": "R (4.5.1 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.5-noble"
+  },
+  {
+   "client": "R 4.5 aarch64",
+   "user_agent": "R (4.5.1 aarch64-unknown-linux-gnu aarch64 linux-gnu)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.5-noble-arm64"
+  },
+  {
+   "client": "R 4.6 x86_64",
+   "user_agent": "R (4.6.0 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.6-noble"
+  },
+  {
+   "client": "R 3.4 x86_64",
+   "user_agent": "R (3.4.0 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.3 Windows",
+   "user_agent": "R (4.3.3 x86_64-w64-mingw32 x86_64 mingw32)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "curl",
+   "user_agent": "curl/8.5.0",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "pak",
+   "user_agent": "R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "install.packages+PPM option",
+   "user_agent": "R/4.3.3 R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "install.packages default",
+   "user_agent": "libcurl/8.5.0",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 x86_64",
+   "user_agent": "R (4.5.1 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.5-noble"
+  },
+  {
+   "client": "R 3.4 x86_64",
+   "user_agent": "R (3.4.0 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "pak",
+   "user_agent": "R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/glue_1.6.2.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "install.packages default",
+   "user_agent": "libcurl/8.5.0",
+   "path": "__linux__/noble/2024-01-02/src/contrib/glue_1.6.2.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "pak",
+   "user_agent": "R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/jammy/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-jammy"
+  },
+  {
+   "client": "install.packages default",
+   "user_agent": "libcurl/8.5.0",
+   "path": "__linux__/jammy/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 aarch64",
+   "user_agent": "R (4.5.1 aarch64-unknown-linux-gnu aarch64 linux-gnu)",
+   "path": "__linux__/jammy/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "pak",
+   "user_agent": "R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/rhel9/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-rhel9"
+  },
+  {
+   "client": "curl",
+   "user_agent": "curl/8.5.0",
+   "path": "__linux__/rhel9/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "renv restore",
+   "user_agent": "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/cli_3.6.2.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "renv restore",
+   "user_agent": "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/glue_1.6.2.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "renv restore",
+   "user_agent": "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/rlang_1.1.2.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "renv restore",
+   "user_agent": "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "binary",
+   "binary_tag": "4.3-noble"
+  },
+  {
+   "client": "R 4.5 macOS arm64",
+   "user_agent": "R (4.5.1 aarch64-apple-darwin20 aarch64 darwin20)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 macOS arm64",
+   "user_agent": "R (4.5.1 aarch64-apple-darwin20 aarch64 darwin20)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 macOS x86_64",
+   "user_agent": "R (4.5.1 x86_64-apple-darwin20 x86_64 darwin20)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 macOS x86_64",
+   "user_agent": "R (4.5.1 x86_64-apple-darwin20 x86_64 darwin20)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 Windows",
+   "user_agent": "R (4.5.1 x86_64-w64-mingw32 x86_64 mingw32)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "R 4.5 Windows",
+   "user_agent": "R (4.5.1 x86_64-w64-mingw32 x86_64 mingw32)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "renv macOS arm64",
+   "user_agent": "renv (1.3.1); R (4.5.1 aarch64-apple-darwin20 aarch64 darwin20)",
+   "path": "__linux__/noble/latest/src/contrib/xml2_1.6.0.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  },
+  {
+   "client": "renv macOS arm64",
+   "user_agent": "renv (1.3.1); R (4.5.1 aarch64-apple-darwin20 aarch64 darwin20)",
+   "path": "__linux__/noble/2024-01-02/src/contrib/xml2_1.3.6.tar.gz",
+   "status": 307,
+   "package_type": "source",
+   "binary_tag": null
+  }
+ ],
+ "index": {
+  "path": "__linux__/noble/2024-01-02/src/contrib/PACKAGES",
+  "user_agent": "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+  "md5sum": false,
+  "stanzas": {
+   "cli": {
+    "version": "3.6.2",
+    "fields": [
+     "Package",
+     "Version",
+     "Depends",
+     "Imports",
+     "Suggests",
+     "NeedsCompilation",
+     "License"
+    ]
+   },
+   "glue": {
+    "version": "1.6.2",
+    "fields": [
+     "Package",
+     "Version",
+     "Depends",
+     "Imports",
+     "Suggests",
+     "NeedsCompilation",
+     "License"
+    ]
+   },
+   "rlang": {
+    "version": "1.1.2",
+    "fields": [
+     "Package",
+     "Version",
+     "Depends",
+     "Imports",
+     "Suggests",
+     "Enhances",
+     "NeedsCompilation",
+     "License"
+    ]
+   },
+   "xml2": {
+    "version": "1.3.6",
+    "fields": [
+     "Package",
+     "Version",
+     "Depends",
+     "Imports",
+     "Suggests",
+     "NeedsCompilation",
+     "License",
+     "SystemRequirements"
+    ]
+   }
+  }
+ },
+ "rds": {
+  "path": "__linux__/noble/2024-01-02/src/contrib/PACKAGES.rds",
+  "user_agent": "renv (1.3.1); R (4.3.3 x86_64-pc-linux-gnu x86_64 linux-gnu)",
+  "status": 200
+ }
+}

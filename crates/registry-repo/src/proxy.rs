@@ -25,7 +25,7 @@ use registry_types::{
     DecisionState, Digest, Error, JobState, Millis, Principal, RegistryCode, RepoKind, Result,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -262,6 +262,11 @@ fn seed_payload(job: &Job) -> Result<(RowId, Option<i64>)> {
         .ok_or_else(bad)?;
     Ok((id, job.payload.get("idx").and_then(Value::as_i64)))
 }
+
+/// The facts key (under `facts.extra`) of when a file's version was
+/// published, in ms since the epoch (review F35): archive-date imports
+/// read it for a version the upstream's index gives no time.
+pub const PUBLISHED_FACT: &str = "published_ms";
 
 impl<S: Store + Send + Sync> Repos<S> {
     /// `Retry-After` seconds of `proxy.first_fetch_pending`.
@@ -1065,6 +1070,100 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect()
     }
 
+    /// When each fetched version of `package` was published, by the facts
+    /// key [`PUBLISHED_FACT`] its type records (review F35: CRAN's
+    /// `Date/Publication`), in ms.
+    async fn published_times(
+        &self,
+        repo: &Repository,
+        package: &str,
+    ) -> Result<BTreeMap<String, i64>> {
+        Ok(self
+            .member_views(repo, package)
+            .await?
+            .into_iter()
+            .filter_map(|f| {
+                let at = f.facts["extra"][PUBLISHED_FACT].as_i64()?;
+                Some((f.version, at))
+            })
+            .collect())
+    }
+
+    /// The files of the version the upstream listed as current at the end
+    /// of `date` (story 5.3, a CRAN archive date): the newest version,
+    /// pre-releases and yanked files aside, whose upload time the upstream
+    /// announced and is before the next midnight. A version whose time is
+    /// unknown is never picked, and makes the date unresolved (nothing
+    /// picked) when it is newer than that pick, unless a timed version
+    /// between them was already uploaded after the date (review F4: CRAN's
+    /// `PACKAGES` gives the current version no time, and versions increase
+    /// as they are published). A version without an announced time takes
+    /// the publication time its fetched file records, if any (`published`;
+    /// review F35).
+    fn current_on<'a>(
+        &self,
+        t: &Arc<dyn RepoType>,
+        files: &'a [UpstreamFile],
+        date: &str,
+        published: &BTreeMap<String, i64>,
+    ) -> Vec<&'a UpstreamFile> {
+        let (Some(codec), Some(day)) = (t.upstream(), registry_types::time::parse_utc_date(date))
+        else {
+            return Vec::new();
+        };
+        let end = day + registry_types::time::DAY_MS;
+        let time = |f: &UpstreamFile| {
+            f.announced
+                .upload_time
+                .or_else(|| published.get(&f.version).copied())
+        };
+        let listed: Vec<&UpstreamFile> = files
+            .iter()
+            .filter(|f| f.announced.yanked.is_none() && !f.announced.prerelease)
+            .collect();
+        let Some(version) = listed
+            .iter()
+            .filter(|f| time(f).is_some_and(|at| at < end))
+            .map(|f| f.version.as_str())
+            .max_by(|a, b| codec.version_order(a, b))
+        else {
+            return Vec::new();
+        };
+        let newer = |f: &&&UpstreamFile| codec.version_order(&f.version, version).is_gt();
+        // The oldest version above the pick that was uploaded after the
+        // date: everything above it came later still.
+        let later = listed
+            .iter()
+            .filter(newer)
+            .filter(|f| time(f).is_some_and(|at| at >= end))
+            .map(|f| f.version.as_str())
+            .min_by(|a, b| codec.version_order(a, b));
+        let unresolved = listed.iter().filter(newer).any(|f| {
+            time(f).is_none() && later.is_none_or(|l| codec.version_order(&f.version, l).is_lt())
+        });
+        if unresolved {
+            return Vec::new();
+        }
+        listed
+            .into_iter()
+            .filter(|f| f.version == version)
+            .collect()
+    }
+
+    /// Whether a pinned version may be imported as of `date` (review F3):
+    /// none of its files was announced as uploaded after that day. A
+    /// version the upstream gives no time keeps the pin (a lockfile is the
+    /// admin's record).
+    fn pinned_by(files: &[&UpstreamFile], date: &str) -> bool {
+        let Some(day) = registry_types::time::parse_utc_date(date) else {
+            return false;
+        };
+        let end = day + registry_types::time::DAY_MS;
+        !files
+            .iter()
+            .any(|f| f.announced.upload_time.is_some_and(|at| at >= end))
+    }
+
     /// A fetch for each file without a decision (unless `skip_dead` and
     /// its fetch is dead): the outbox, how many it queues, and how many
     /// were decided already.
@@ -1122,9 +1221,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         packages: Vec<SeedPackage>,
         top: Option<u32>,
+        as_of: Option<&str>,
     ) -> Result<Seed> {
         if repo.kind != RepoKind::Proxy {
             return Err(kind_mismatch(repo));
+        }
+        if let Some(date) = as_of {
+            self.check_import_date(repo, date, top, packages.is_empty())?;
         }
         if let Some(n) = top {
             let s = self.settings(repo)?;
@@ -1141,7 +1244,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .with_detail(json!({ "field": "top", "problem": "not supported by the type" })));
             }
         }
-        let request = match top {
+        let mut request = match top {
             Some(n) => json!({ "top": n }),
             None => json!({
                 "packages": packages
@@ -1150,6 +1253,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .collect::<Vec<_>>(),
             }),
         };
+        if let Some(date) = as_of {
+            request["as_of"] = json!(date);
+        }
         let now = self.clock.now();
         let seed = Seed {
             id: RowId::new(),
@@ -1176,9 +1282,85 @@ impl<S: Store + Send + Sync> Repos<S> {
             .repo(repo.org_id, repo.id),
         );
         ob.job(seed_job(repo.id, seed.id));
-        self.store.insert_seed(&seed, ob, now).await?;
+        match as_of {
+            None => self.store.insert_seed(&seed, ob, now).await?,
+            Some(date) => {
+                // Story 5.3 (OQ-5): the seed imports a historical package
+                // set; the import is an audited event of its own.
+                let import = registry_store::SnapshotImport {
+                    id: RowId::new(),
+                    repo_id: repo.id,
+                    date: date.to_owned(),
+                    seed_id: seed.id,
+                    view_key: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                ob.event(
+                    NewEvent::new(
+                        registry_types::event::SNAPSHOT_IMPORT_STARTED,
+                        p,
+                        registry_types::event::subject::SNAPSHOT_IMPORT,
+                        import.id,
+                        json!({
+                            "import_id": import.id.to_string(),
+                            "seed_id": seed.id.to_string(),
+                            "date": date,
+                            "packages": packages.len(),
+                            "pinned": packages.iter().filter(|p| p.version.is_some()).count(),
+                        }),
+                    )
+                    .repo(repo.org_id, repo.id),
+                );
+                self.store
+                    .insert_import_seed(&seed, &import, ob, now)
+                    .await?;
+            }
+        }
         (self.notify_jobs)();
         Ok(seed)
+    }
+
+    /// Whether `date` may be imported into `repo` (story 5.3): a
+    /// `YYYY-MM-DD` before today and before the proxy's first observation
+    /// (a day it observed answers from its own record), for listed
+    /// packages (a top list is today's).
+    fn check_import_date(
+        &self,
+        repo: &Repository,
+        date: &str,
+        top: Option<u32>,
+        no_packages: bool,
+    ) -> Result<()> {
+        use registry_types::time::{parse_utc_date, utc_midnight};
+        let bad = |problem: &str| {
+            Error::new(RegistryCode::RequestInvalid, format!("as_of: {problem}"))
+                .with_detail(json!({ "field": "as_of", "problem": problem }))
+        };
+        if top.is_some() {
+            return Err(bad(
+                "an import lists its packages (or a lockfile's); top is not accepted",
+            ));
+        }
+        // Review F14: an empty import would answer its days with an empty
+        // index rather than `snapshot.before_observation`.
+        if no_packages {
+            return Err(bad("an import lists at least one package"));
+        }
+        let Some(at) = parse_utc_date(date) else {
+            return Err(bad("a date is written YYYY-MM-DD"));
+        };
+        if at >= utc_midnight(self.clock.now()) {
+            return Err(bad("the date must be before today"));
+        }
+        if let Some(from) = repo.observed_from.as_deref().and_then(parse_utc_date)
+            && at >= from
+        {
+            return Err(bad(
+                "the repository observed that day itself; import a date before its first observation",
+            ));
+        }
+        Ok(())
     }
 
     /// The `proxy.seed` handler: reads the top list when the seed asks for
@@ -1309,7 +1491,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .filter(|r| r.kind == RepoKind::Proxy);
         let (outcome, ob) = match repo {
             None => (unknown, Outbox::new()),
-            Some(repo) => self.seed_one(&repo, &item).await?,
+            Some(repo) => self.seed_one(&repo, &seed, &item).await?,
         };
         self.store
             .finish_seed_item(seed.id, idx, outcome, ob, self.clock.now())
@@ -1318,7 +1500,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(Outbox::new())
     }
 
-    async fn seed_one(&self, repo: &Repository, item: &SeedItem) -> Result<(SeedOutcome, Outbox)> {
+    async fn seed_one(
+        &self,
+        repo: &Repository,
+        seed: &Seed,
+        item: &SeedItem,
+    ) -> Result<(SeedOutcome, Outbox)> {
         let unknown = SeedOutcome {
             unknown: true,
             ..SeedOutcome::default()
@@ -1336,16 +1523,44 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         let files = self.store.upstream_files(repo.id, &name).await?;
-        let picked: Vec<&UpstreamFile> = match &item.version {
-            Some(v) => files.iter().filter(|f| &f.version == v).collect(),
-            None => self.newest(&t, &files, self.proxy.prescan_versions.max(1)),
+        let as_of = seed.request.get("as_of").and_then(Value::as_str);
+        let picked: Vec<&UpstreamFile> = match (&item.version, as_of) {
+            (Some(v), None) => files.iter().filter(|f| &f.version == v).collect(),
+            (Some(v), Some(date)) => {
+                let pinned: Vec<&UpstreamFile> = files.iter().filter(|f| &f.version == v).collect();
+                if Self::pinned_by(&pinned, date) {
+                    pinned
+                } else {
+                    Vec::new()
+                }
+            }
+            (None, None) => self.newest(&t, &files, self.proxy.prescan_versions.max(1)),
+            (None, Some(date)) => {
+                let published = self.published_times(repo, &name).await?;
+                self.current_on(&t, &files, date, &published)
+            }
         };
         if picked.is_empty() {
             return Ok((unknown, Outbox::new()));
         }
-        let (ob, n, known) = self
+        let (mut ob, n, known) = self
             .plan_fetches(repo, &picked, priority::PRESCAN, Source::Seed, false)
             .await?;
+        if as_of.is_some()
+            && let Some(import) = self.store.snapshot_import_of_seed(seed.id).await?
+        {
+            let mut versions: Vec<(String, String)> = picked
+                .iter()
+                .map(|f| (name.clone(), f.version.clone()))
+                .collect();
+            versions.dedup();
+            self.store.add_import_versions(import.id, &versions).await?;
+            ob.job(crate::import_render_job(
+                repo.id,
+                import.id,
+                self.clock.now(),
+            ));
+        }
         Ok((
             SeedOutcome {
                 enqueued: i64::try_from(n).unwrap_or(i64::MAX),

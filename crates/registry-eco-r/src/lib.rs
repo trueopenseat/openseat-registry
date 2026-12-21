@@ -12,6 +12,11 @@
 //! - `bin/linux/<target>/<r-minor>/src/contrib/…`: E06's derived Linux
 //!   binaries, listed and served per target only. Nothing here uploads one.
 //!
+//! - `__linux__/<distro>/<latest|YYYY-MM-DD>/src/contrib/…`: the same
+//!   membership on Posit Package Manager's paths, a binary or the source
+//!   by `User-Agent` ([`ppm`], story 5.3), and PPM's system-requirements
+//!   API at `__api__/repos/<id>/sysreqs`.
+//!
 //! `PACKAGES.rds` is not rendered (R serialisation); R falls back to
 //! `PACKAGES.gz`. Errors are plain text, the code in `X-OpenSeat-Error`.
 
@@ -20,6 +25,7 @@ pub mod codec;
 pub mod dcf;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixture;
+pub mod ppm;
 
 use md5::Digest as _;
 use registry_repo::types::*;
@@ -393,6 +399,12 @@ impl CranType {
                         media_type: PACKAGES_MEDIA_TYPE.to_owned(),
                         separator: "\n".to_owned(),
                     },
+                    Aggregate {
+                        key: ppm::PPM_PACKAGES.to_owned(),
+                        gzip_key: Some(format!("{}.gz", ppm::PPM_PACKAGES)),
+                        media_type: PACKAGES_MEDIA_TYPE.to_owned(),
+                        separator: "\n".to_owned(),
+                    },
                 ],
                 params: Vec::new(),
                 variants: Vec::new(),
@@ -447,7 +459,10 @@ impl CranType {
                         filename: bin_file.to_owned(),
                     },
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(ppm::routes())
+            .collect(),
         }
     }
 }
@@ -612,6 +627,7 @@ impl RepoType for CranType {
         }
         let desc: Map<String, Value> = STANZA_FIELDS
             .iter()
+            .chain(&["SystemRequirements"])
             .filter_map(|f| {
                 d.get(*f)
                     .map(|v| ((*f).to_owned(), Value::String(dcf::one_line(v))))
@@ -621,6 +637,18 @@ impl RepoType for CranType {
             "description": desc,
             "md5": hex::encode(md5.finalize()),
         });
+        // Story 5.3: the host's system-requirements API reads it.
+        if let Some(r) = d.get("SystemRequirements") {
+            extra[registry_repo::sysreqs::FACTS_KEY] = json!(dcf::one_line(r));
+        }
+        // Review F35: when CRAN published it (`Date/Publication`, UTC), which
+        // archive-date imports read where the index gives no time.
+        if let Some(at) = d
+            .get("Date/Publication")
+            .and_then(|t| codec::listing_time(dcf::one_line(t).trim()))
+        {
+            extra[registry_repo::proxy::PUBLISHED_FACT] = json!(at);
+        }
         if let Some(FileKind::Binary { target, r_minor }) =
             file_kind(&a.package, &a.version, &a.filename)
         {
@@ -669,6 +697,12 @@ impl RepoType for CranType {
         let listed = current(&sources);
         if let Some(f) = listed {
             docs.push(part(PACKAGES.to_owned(), f));
+            docs.push(Doc {
+                key: ppm::PPM_PACKAGES.to_owned(),
+                variant: PART_VARIANT.to_owned(),
+                media_type: PACKAGES_MEDIA_TYPE.to_owned(),
+                bytes: dcf::write(&stanza(package, f), ppm::PPM_FIELDS).into_bytes(),
+            });
         }
         for ((target, r_minor), fs) in &binaries {
             if let Some(f) = current(fs) {

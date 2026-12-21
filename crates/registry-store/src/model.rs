@@ -758,6 +758,38 @@ pub struct Seed {
     pub total: i64,
 }
 
+/// An admin's historical package set for a proxy (story 5.3; OQ-5): a
+/// seed run `as_of` a date before the proxy first observed anything. Its
+/// dated view answers `date` and later days up to that first observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotImport {
+    pub id: RowId,
+    pub repo_id: RepoId,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    pub seed_id: RowId,
+    /// Where its view's documents were last stored (`view_cache`); `None`
+    /// before the first render.
+    pub view_key: Option<String>,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+}
+
+/// A client wanted a file the repository did not have, so another was
+/// served (story 5.3: a binary fell back to the source). One a day per
+/// key counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryDemand {
+    pub repo_id: RepoId,
+    pub package: String,
+    pub version: String,
+    /// What was wanted (`{"r_minor": "4.5", "target": "ubuntu-24.04-x86_64"}`),
+    /// as canonical JSON (keys sorted).
+    pub wanted: String,
+    /// The UTC day, `YYYY-MM-DD`.
+    pub day: String,
+}
+
 /// One package of a seed, as planned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedItem {

@@ -13,7 +13,9 @@ use futures_util::StreamExt;
 use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_blob::ByteRange;
 use registry_repo::IndexResponse;
-use registry_repo::types::{Matched, Method, RepoType, RouteKind, match_route};
+use registry_repo::types::{
+    BlobChoice, Matched, Method, RepoType, RouteKind, SNAPSHOT_PLACEHOLDER, match_route,
+};
 use registry_repo::views::View;
 use registry_repo::{Served, etag};
 use registry_store::{OrgRepo, Organisation, Repository, RepositoryRepo};
@@ -73,7 +75,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     let rest = parts.next().unwrap_or("").to_owned();
     // `/{org}/{repo}@{YYYY-MM-DD}/…` is the repository's dated view
     // (AD-14); repository names never hold `@`.
-    let (repo, date) = match repo.split_once('@') {
+    let (repo, mut date) = match repo.split_once('@') {
         Some((r, d)) => (r, Some(d.to_owned())),
         None => (repo, None),
     };
@@ -151,10 +153,21 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         // Dated paths are read-only: upload routes are not matched.
         return refuse(&no_route());
     }
+    // Story 5.3: a `{snapshot}` placeholder names the view in the path
+    // (PPM's `__linux__/<distro>/<latest|date>/`); such a route is no
+    // route of an `@date` path.
+    if let Some(snap) = matched.params.get(SNAPSHOT_PLACEHOLDER) {
+        if date.is_some() || matched.is_upload() {
+            return refuse(&no_route());
+        }
+        if snap != "latest" {
+            date = Some(snap.clone());
+        }
+    }
     let view = match &date {
         None => View::Live,
-        Some(d) => match state.repos.dated_day(&r, d).await {
-            Ok(day) => View::Dated(day),
+        Some(d) => match state.repos.dated_view(&r, d).await {
+            Ok(v) => v,
             Err(e) => return shaped(t.as_ref(), &e, None),
         },
     };
@@ -209,13 +222,47 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                 date: date.as_deref(),
                 source_ip: source_ip(&state, &req),
             };
-            download(&state, &r, &view, &matched, req.headers(), head, &who).await
+            let filename = matched.filename();
+            download(
+                &state,
+                &r,
+                &view,
+                &matched,
+                &filename,
+                req.headers(),
+                head,
+                &who,
+            )
+            .await
+        }
+        RouteKind::BlobChoice(choice) => {
+            let who = Downloader {
+                caller: &c,
+                org: &o,
+                path: &rest,
+                date: date.as_deref(),
+                source_ip: source_ip(&state, &req),
+            };
+            choice_download(
+                &state,
+                &r,
+                &view,
+                &matched,
+                &choice,
+                req.headers(),
+                head,
+                &who,
+            )
+            .await
         }
         RouteKind::Upload | RouteKind::UploadAt { .. } => {
             upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
         }
         RouteKind::FormUpload(fields) => {
             form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
+        }
+        RouteKind::JsonApi { name } if name == registry_repo::sysreqs::API_NAME => {
+            super::sysreqs::answer(&state, &r, &view, req).await
         }
         RouteKind::Provenance => provenance(&state, &r, &view, &matched, req.headers(), head).await,
         // E08 story 8.1: the host's search over the type's corpus.
@@ -240,8 +287,48 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
-    out.unwrap_or_else(|e| shaped(t.as_ref(), &e, pending))
+    let choice = matches!(matched.kind, RouteKind::BlobChoice(_));
+    let mut resp = out.unwrap_or_else(|e| shaped(t.as_ref(), &e, pending));
+    if choice {
+        keyed_by_user_agent(&mut resp);
+    }
+    resp
 }
+
+/// Every answer of a route whose file depends on the `User-Agent`, a
+/// refusal or a `304` included, says so (review F2): `Vary: User-Agent`
+/// added to any `Vary` already there, and `Cache-Control: private`, so a
+/// shared cache never hands one client's file (or error) to another.
+/// The identical 401 keeps its own `no-store`.
+fn keyed_by_user_agent(resp: &mut Response) {
+    let h = resp.headers_mut();
+    let mut vary: Vec<String> = h
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if !vary
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case("user-agent") || v == "*")
+    {
+        vary.push("User-Agent".to_owned());
+    }
+    if let Ok(v) = HeaderValue::from_str(&vary.join(", ")) {
+        h.insert(header::VARY, v);
+    }
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    }
+}
+
+/// Demand writes in flight (review F6): a fallback past this many is not
+/// recorded (the next request of the key records it).
+const DEMAND_WRITES: usize = 32;
+
+static DEMAND_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(DEMAND_WRITES);
 
 /// The repository, or the identical `401` when it is private (or does
 /// not exist) and the caller lacks `read` on it (INV-7, AD-46): nothing
@@ -609,27 +696,139 @@ async fn log_download(
     Ok(())
 }
 
+/// A blob route that prefers a file by `User-Agent` (story 5.3): the
+/// preferred file when the repository has it, else the route's own; the
+/// declared headers name which was served, every answer varies by
+/// `User-Agent`, and a GET that fell back records the preference's demand
+/// (`binary.requested`, once a day per key) without waiting on it.
+#[allow(clippy::too_many_arguments)]
+async fn choice_download(
+    state: &State,
+    r: &Repository,
+    view: &View,
+    m: &Matched,
+    choice: &BlobChoice,
+    headers: &HeaderMap,
+    head: bool,
+    who: &Downloader<'_>,
+) -> Result<Response, Error> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let (preferred, fallback) = choice.candidates(&m.params, ua.as_deref());
+    let mut wanted = None;
+    if let Some(p) = preferred {
+        match download(state, r, view, m, &p.filename, headers, head, who).await {
+            Ok(mut resp) => {
+                choice_headers(&mut resp, &p.headers);
+                return Ok(resp);
+            }
+            Err(e) if e.code == RegistryCode::ArtifactNotFound => {
+                if !p.demand.is_empty() {
+                    wanted = Some((p.filename, p.demand));
+                }
+            }
+            // Review F9: the preferred file could not be looked up (an
+            // upstream outage, a proxy hold): the source is still served.
+            // A refusal (4xx: a quarantine) is final.
+            Err(e) if status_of(&e).is_server_error() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut resp = download(state, r, view, m, &fallback.filename, headers, head, who).await?;
+    choice_headers(&mut resp, &fallback.headers);
+    if let Some((filename, demand)) = wanted
+        && !head
+    {
+        // Review F6: a bounded number of writes in flight, never queued.
+        match DEMAND_PERMITS.try_acquire() {
+            Ok(permit) => {
+                // Review F42: demand is the source's repository's (a
+                // virtual's member), which E06 builds for; the virtual is
+                // named only when every reader of the member may see it.
+                let from = resp.extensions().get::<ServedFrom>().map_or(r.id, |f| f.0);
+                let requested =
+                    (from != r.id && r.visibility == Visibility::Public).then(|| r.name.clone());
+                let (repos, store, asked) = (state.repos.clone(), state.store.clone(), r.clone());
+                let (package, version) =
+                    (m.param("package").to_owned(), m.param("version").to_owned());
+                tokio::spawn(async move {
+                    let repo = if from == asked.id {
+                        Some(asked)
+                    } else {
+                        store.repository(from).await.ok().flatten()
+                    };
+                    let Some(repo) = repo else {
+                        return;
+                    };
+                    if let Err(e) = repos
+                        .record_binary_demand(
+                            &repo,
+                            &package,
+                            &version,
+                            &filename,
+                            &demand,
+                            requested.as_deref(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(repo = %repo.id, package, error = %e, "recording binary demand failed");
+                    }
+                    drop(permit);
+                });
+            }
+            Err(_) => {
+                tracing::debug!(repo = %r.id, "binary demand not recorded: too many writes in flight");
+            }
+        }
+    }
+    Ok(resp)
+}
+
+fn choice_headers(resp: &mut Response, headers: &[(String, String)]) {
+    for (k, v) in headers {
+        if let (Ok(k), Ok(v)) = (
+            axum::http::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download(
     state: &State,
     r: &Repository,
     view: &View,
     m: &Matched,
+    filename: &str,
     headers: &HeaderMap,
     head: bool,
     who: &Downloader<'_>,
 ) -> Result<Response, Error> {
-    let served = state
-        .repos
-        .download_view(
+    let fetch = |range| {
+        state.repos.download_view(
             r,
             view,
             m.param("package"),
             m.param("version"),
-            &m.filename(),
-            range(headers),
+            filename,
+            range,
             head,
         )
-        .await?;
+    };
+    let mut served = fetch(range(headers)).await?;
+    // Review F13: a range resumes only the file it names (`If-Range`
+    // holds its ETag); any other file is sent whole. A route that picks
+    // the file by `User-Agent` serves different files at one URL.
+    if let Served::Blob(dl) = &served
+        && let Some(cond) = headers.get(header::IF_RANGE)
+        && (dl.body.range.start > 0 || dl.body.range.end < dl.body.total)
+        && cond.as_bytes() != etag(&dl.file.digest).as_bytes()
+    {
+        served = fetch(None).await?;
+    }
     // HEAD sends no bytes and is not logged.
     if !head {
         let key = match &served {
@@ -660,6 +859,21 @@ async fn download(
             },
         }
     }
+    let from = ServedFrom(match &served {
+        Served::Blob(dl) => dl.file.membership.repo_id,
+        Served::Upstream { repo_id, .. } => *repo_id,
+    });
+    let mut resp = download_response(served, head);
+    resp.extensions_mut().insert(from);
+    Ok(resp)
+}
+
+/// The repository whose membership served a download (a virtual's
+/// member): a response extension, never a header (review F42).
+#[derive(Clone, Copy, Debug)]
+struct ServedFrom(registry_types::id::RepoId);
+
+fn download_response(served: Served, head: bool) -> Response {
     let dl = match served {
         Served::Blob(dl) => *dl,
         Served::Upstream { body, length, .. } => {
@@ -675,7 +889,7 @@ async fn download(
             } else {
                 Body::from_stream(body)
             };
-            return Ok(b.body(body).unwrap_or_default());
+            return b.body(body).unwrap_or_default();
         }
     };
     let b = &dl.body;
@@ -706,7 +920,7 @@ async fn download(
     } else {
         Body::from_stream(dl.body.stream)
     };
-    Ok(builder.body(body).unwrap_or_default())
+    builder.body(body).unwrap_or_default()
 }
 
 /// AD-57 with owner ruling OQ-36: on a repository with

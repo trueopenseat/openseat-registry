@@ -32,6 +32,15 @@ struct Inner {
     delisted: Mutex<std::collections::BTreeSet<String>>,
     /// Files served with other bytes than their index's `MD5sum` says.
     swapped: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Story 5.3: when each `<name>_<version>` was published
+    /// (`YYYY-MM-DD HH:MM`): the current version's `Published:` field and
+    /// the archive listings' "Last modified" column.
+    published: Mutex<BTreeMap<String, String>>,
+    /// Every path requested, in order (story 5.3: no snapshot service).
+    paths: Mutex<Vec<String>>,
+    /// Review F4/F5: serve as CRAN does: no `Published:` in `PACKAGES`,
+    /// and `Archive/<pkg>/` as Apache's HTML table.
+    like_cran: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -55,13 +64,28 @@ fn version_key(v: &str) -> Vec<u64> {
 impl CranUpstream {
     pub async fn start() -> CranUpstream {
         let inner = Arc::new(Inner::default());
-        let app = Router::new()
+        let log = inner.clone();
+        let contrib = Router::new()
             .route("/src/contrib/PACKAGES", get(packages))
             .route("/src/contrib/PACKAGES.gz", get(packages_gz))
             .route("/src/contrib/{file}", get(current_file))
             .route("/src/contrib/Archive/{package}/", get(archive_listing))
-            .route("/src/contrib/Archive/{package}/{file}", get(archived_file))
-            .with_state(inner.clone());
+            .route("/src/contrib/Archive/{package}/{file}", get(archived_file));
+        // Story 5.3: the same content at a PPM-shaped URL (the one UJ-7
+        // leaves), `<url>/cran/__linux__/noble/latest`.
+        let app = contrib
+            .clone()
+            .nest("/cran/__linux__/noble/latest", contrib)
+            .with_state(inner.clone())
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let log = log.clone();
+                    async move {
+                        log.paths.lock().unwrap().push(req.uri().path().to_owned());
+                        next.run(req).await
+                    }
+                },
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(tokio::sync::Notify::new());
@@ -99,6 +123,21 @@ impl CranUpstream {
         bytes
     }
 
+    /// Story 5.3: `name` `version` was published at `at` (`YYYY-MM-DD
+    /// HH:MM`, UTC).
+    pub fn set_published(&self, name: &str, version: &str, at: &str) {
+        self.inner
+            .published
+            .lock()
+            .unwrap()
+            .insert(format!("{name}_{version}"), at.to_owned());
+    }
+
+    /// Every path requested so far.
+    pub fn paths(&self) -> Vec<String> {
+        self.inner.paths.lock().unwrap().clone()
+    }
+
     pub fn set_file_delay(&self, ms: u64) {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
     }
@@ -124,6 +163,12 @@ impl CranUpstream {
     }
 
     /// Makes every `Archive/<pkg>/` listing answer 404.
+    /// Serve `PACKAGES` and the Archive listings as real CRAN does (no
+    /// `Published:`, an HTML table listing).
+    pub fn set_like_cran(&self, on: bool) {
+        self.inner.like_cran.store(on, Ordering::SeqCst);
+    }
+
     pub fn set_archive_down(&self, down: bool) {
         self.inner.archive_down.store(down, Ordering::SeqCst);
     }
@@ -169,6 +214,11 @@ fn index_text(s: &Inner) -> String {
         }
         out.push_str("License: MIT + file LICENSE\nNeedsCompilation: no\n");
         out.push_str(&format!("MD5sum: {}\n", md5_hex(bytes)));
+        if let Some(at) = s.published.lock().unwrap().get(&format!("{name}_{v}"))
+            && !s.like_cran.load(Ordering::SeqCst)
+        {
+            out.push_str(&format!("Published: {at}:00 UTC\n"));
+        }
     }
     out
 }
@@ -275,9 +325,19 @@ async fn archive_listing(State(s): State<Arc<Inner>>, Path(package): Path<String
         return (StatusCode::NOT_FOUND, "never archived").into_response();
     }
     let mut html = String::from("<html><body><pre>\n<a href=\"../\">Parent Directory</a>\n");
+    let published = s.published.lock().unwrap();
     for v in older {
         let f = format!("{package}_{v}.tar.gz");
-        html.push_str(&format!("<a href=\"{f}\">{f}</a> 2026-01-01 12:00 1.2K\n"));
+        let at = published
+            .get(&format!("{package}_{v}"))
+            .map_or("2026-01-01 12:00", String::as_str);
+        if s.like_cran.load(Ordering::SeqCst) {
+            html.push_str(&format!(
+                "<tr><td valign=\"top\"><img src=\"/icons/compressed.gif\" alt=\"[   ]\"></td><td><a href=\"{f}\">{f}</a></td><td align=\"right\">{at}  </td><td align=\"right\">1.2K</td><td>&nbsp;</td></tr>\n"
+            ));
+        } else {
+            html.push_str(&format!("<a href=\"{f}\">{f}</a> {at} 1.2K\n"));
+        }
     }
     html.push_str("</pre></body></html>\n");
     ([(axum::http::header::CONTENT_TYPE, "text/html")], html).into_response()

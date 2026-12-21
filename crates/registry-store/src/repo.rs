@@ -516,6 +516,70 @@ pub trait SeedRepo: Send + Sync {
     /// The seed's progress; a package whose job is dead counts as
     /// processed and failed.
     fn seed_progress(&self, id: RowId) -> impl Future<Output = StoreResult<SeedProgress>> + Send;
+    /// Records a new seed that imports a historical package set (story
+    /// 5.3) with its import row and outbox, in one commit.
+    fn insert_import_seed(
+        &self,
+        seed: &Seed,
+        import: &SnapshotImport,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn snapshot_import(
+        &self,
+        id: RowId,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotImport>>> + Send;
+    fn snapshot_import_of_seed(
+        &self,
+        seed: RowId,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotImport>>> + Send;
+    /// The repository's latest import dated `date` or earlier.
+    fn snapshot_import_at(
+        &self,
+        repo: RepoId,
+        date: &str,
+    ) -> impl Future<Output = StoreResult<Option<SnapshotImport>>> + Send;
+    /// Adds the (package, version) pairs an import picked; a pair already
+    /// held is kept.
+    fn add_import_versions(
+        &self,
+        import: RowId,
+        versions: &[(String, String)],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// An import's pairs, by package then version.
+    fn import_versions(
+        &self,
+        import: RowId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, String)>>> + Send;
+    /// The imports of `repo` that picked a version of `package`, the
+    /// newest of each date only.
+    fn imports_with_package(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<RowId>>> + Send;
+    /// Points `import` at the docs stored under `view_key`, rendered at
+    /// event `seq`, unless a render of a newer seq already set it; the
+    /// view docs of the key that lost are deleted in the same commit.
+    /// Returns whether `view_key` was adopted.
+    fn set_import_view_key(
+        &self,
+        import: RowId,
+        view_key: &str,
+        seq: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Records `demand` with `event` in one commit when it is the day's
+    /// first of its key and its repository holds fewer than `cap` keys
+    /// that day; `false`, writing nothing, otherwise. Rows of days before
+    /// `demand.day` are deleted.
+    fn record_binary_demand(
+        &self,
+        demand: &BinaryDemand,
+        event: NewEvent,
+        cap: u32,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// Pre-rendered index documents (AD-13, AD-37).
