@@ -180,7 +180,6 @@ impl CliEngine {
             a.push("--cap-drop=all".into());
         }
         a.push("--security-opt=no-new-privileges".into());
-        a.push("--pids-limit=4096".into());
         for m in &spec.mounts {
             a.push("--volume".into());
             a.push(format!(
