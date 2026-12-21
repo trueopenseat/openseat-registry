@@ -120,7 +120,15 @@ impl PypiType {
                         version: "version".to_owned(),
                         sha256: Some("sha256_digest".to_owned()),
                         action: Some((":action".to_owned(), "file_upload".to_owned())),
+                        // twine `--attestations`, uv: PEP 740 objects.
+                        attestations: Some("attestations".to_owned()),
                     }),
+                ),
+                // PEP 740 Integrity API (story 7.2).
+                route(
+                    Method::Get,
+                    "integrity/{package}/{version}/{filename}/provenance",
+                    RouteKind::Provenance,
                 ),
             ],
         }

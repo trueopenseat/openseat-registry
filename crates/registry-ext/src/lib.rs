@@ -820,6 +820,7 @@ impl RepoType for StarlarkType {
                     "sha256": f.digest.map(|d| d.hex()),
                     "size": f.size, "yanked": f.yanked, "facts": f.facts,
                     "uploaded_at": f.uploaded_at, "yank_reason": f.yank_reason,
+                    "provenance": f.provenance,
                 })
             })
             .collect();

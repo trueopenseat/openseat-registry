@@ -682,3 +682,124 @@ pub async fn announced_runs_keep_their_history<S: Store>(s: &S) {
         .unwrap();
     assert!(page.contains(&digest(41)), "{page:?}");
 }
+
+/// Story 7.2 (code review F1, F2, F3, F8, F38): attestations and SBOMs are
+/// about one file of one repository and its digest, never the bytes
+/// alone; another for the same file and type is a conflict (not a silent
+/// drop); an attestation written with a stage that is rolled back is not
+/// stored.
+pub async fn attestations_and_sboms_are_keyed_by_file<S: Store>(s: &S) {
+    let (_, r1) = org_and_repo(s, "att-one").await;
+    let (_, r2) = org_and_repo(s, "att-two").await;
+    let file = |r: &Repository, name: &str, d: u8| FileKey {
+        repo_id: r.id,
+        package: "pkg".into(),
+        version: "1.0".into(),
+        filename: name.into(),
+        digest: digest(d),
+    };
+    let att = |f: &FileKey, pt: &str, bundle: u8, at: i64| Attestation {
+        id: RowId::new(),
+        created_at: at,
+        file: f.clone(),
+        predicate_type: pt.into(),
+        bundle_digest: digest(bundle),
+        publisher: serde_json::json!({ "kind": "GitHub", "repository": "acme/acmeutils" }),
+        verified_at: at,
+        integrated_time: 1_730_932_628,
+        log_index: 147_137_144,
+        created_by_kind: "federated".into(),
+        created_by_id: Some("rule".into()),
+    };
+    let publish_v1 = "https://docs.pypi.org/attestations/publish/v1";
+    let f1 = file(&r1, "pkg-1.0.tar.gz", 41);
+    let first = att(&f1, publish_v1, 42, T0);
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(first.clone()));
+    s.write_outbox(ob, T0).await.unwrap();
+    // Another for the same file and type: a conflict, nothing written.
+    let before = s.last_seq().await.unwrap();
+    let mut ob = outbox(vec![event("attestation.recorded", "x")]);
+    ob.trust(TrustWrite::Attestation(att(&f1, publish_v1, 43, T0 + 1)));
+    assert_eq!(s.write_outbox(ob, T0 + 1).await, Err(StoreError::Conflict));
+    assert_eq!(s.last_seq().await.unwrap(), before, "and no event");
+    let slsa = att(&f1, "https://slsa.dev/provenance/v1", 44, T0 + 2);
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(slsa.clone()));
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    // The same bytes in another repository, and under another name: their
+    // own records, never this file's.
+    let f2 = file(&r2, "pkg-1.0.tar.gz", 41);
+    let other_name = file(&r1, "pkg-1.0-renamed.tar.gz", 41);
+    let theirs = att(&f2, publish_v1, 45, T0 + 3);
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(theirs.clone()));
+    s.write_outbox(ob, T0 + 3).await.unwrap();
+    assert_eq!(
+        s.attestations(std::slice::from_ref(&f1)).await.unwrap(),
+        vec![first.clone(), slsa.clone()]
+    );
+    assert_eq!(
+        s.attestations(std::slice::from_ref(&f2)).await.unwrap(),
+        vec![theirs.clone()]
+    );
+    assert!(s.attestations(&[other_name]).await.unwrap().is_empty());
+    assert_eq!(
+        s.attestations(&[f2.clone(), f1.clone(), file(&r1, "x", 46)])
+            .await
+            .unwrap(),
+        vec![first, slsa, theirs]
+    );
+    assert!(s.attestations(&[]).await.unwrap().is_empty());
+    // Written with a stage that does not commit (the file is claimed by
+    // other bytes): not stored.
+    let held = publish(s, &r1, "claimed", "1.0", digest(48)).await;
+    let w = stage_write(&r1, "claimed", "1.0", digest(49));
+    let staged_file = FileKey {
+        repo_id: r1.id,
+        package: "claimed".into(),
+        version: "1.0".into(),
+        filename: w.decision.filename.clone(),
+        digest: digest(49),
+    };
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Attestation(att(
+        &staged_file,
+        publish_v1,
+        50,
+        T0,
+    )));
+    assert!(matches!(
+        s.stage(&w, ob, T0).await.unwrap(),
+        StageOutcome::Claimed { .. }
+    ));
+    assert!(s.attestations(&[staged_file]).await.unwrap().is_empty());
+    let _ = held;
+
+    let sbom = |f: &FileKey| Sbom {
+        id: RowId::new(),
+        created_at: T0,
+        file: f.clone(),
+        digest: digest(47),
+        format: "cyclonedx".into(),
+        spec_version: "1.6".into(),
+        media_type: "application/vnd.cyclonedx+json".into(),
+        size: 120,
+        created_by_kind: "user".into(),
+        created_by_id: Some("u1".into()),
+    };
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Sbom(sbom(&f1)));
+    s.write_outbox(ob, T0).await.unwrap();
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Sbom(sbom(&f1)));
+    assert_eq!(s.write_outbox(ob, T0).await, Err(StoreError::Conflict));
+    let got = s.sboms(std::slice::from_ref(&f1)).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].digest, got[0].format.as_str()),
+        (digest(47), "cyclonedx")
+    );
+    // Another repository's file of the same bytes has none.
+    assert!(s.sboms(&[f2]).await.unwrap().is_empty());
+}

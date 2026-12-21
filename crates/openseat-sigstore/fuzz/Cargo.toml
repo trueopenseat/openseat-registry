@@ -1,0 +1,49 @@
+# ADR-006 (story 7.2): fuzz targets for openseat-sigstore's DER reader,
+# certificate reader, transparency-log checks and `verify`. Nightly only
+# (`cargo +nightly fuzz run <target>`); a workspace of its own, excluded
+# from the main one. CI runs each for 60 s (`fuzz-smoke` job).
+[package]
+name = "openseat-sigstore-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+openseat-sigstore = { path = ".." }
+serde_json = "1.0.157"
+base64 = "0.22"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "der"
+path = "fuzz_targets/der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cert"
+path = "fuzz_targets/cert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tlog"
+path = "fuzz_targets/tlog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false

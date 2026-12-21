@@ -697,5 +697,8 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     assert_eq!(s.last_seq().await.unwrap(), before + 5);
     // The rows of 2030-03-12 are gone: its key is new again (only a
     // writer with a stale clock could ask).
-    assert!(rec(demand("2030-03-12", w45)).await, "earlier days are pruned");
+    assert!(
+        rec(demand("2030-03-12", w45)).await,
+        "earlier days are pruned"
+    );
 }

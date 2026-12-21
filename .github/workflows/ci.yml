@@ -162,8 +162,8 @@ jobs:
   # download-log load run, the policies suite (story 3.2), the decide()
   # policies suite (story 4.4), the extension SDK suite (story 4.3), the
   # trusted publishing suite (story 2.3), the feed quarantine suite
-  # (story 3.3), the PyPI suites (story 7.1) and the PPM suite (story
-  # 5.3). They are
+  # (story 3.3), the PyPI suites (story 7.1), the attestation suite
+  # (story 7.2) and the PPM suite (story 5.3). They are
   # the only ones that read REGISTRY_TEST_POSTGRES_URL (the lifecycle,
   # binary, metrics, other harness and load tests run on SQLite only);
   # without it their Postgres runs are skipped, so this job is what proves
@@ -270,7 +270,11 @@ jobs:
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test python --locked
-      # Story 7.1 crit 7 (E07 R8): the pinned pip, uv and twine, as real
+      # Story 7.2 crit 1-4 (E07 R6, R7): PEP 740 attestations verified at
+      # upload, the Integrity API and `provenance`, SBOM sidecars.
+      - name: PEP 740 attestations and SBOMs (story 7.2) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test attestations --locked
+      # Story 7.1 crit 7 (E07 R8); story 7.2 crit 5 (provenance scenarios): the pinned pip, uv and twine, as real
       # programs, on Postgres (the SQLite runs are in test-sqlite).
       - uses: actions/setup-python@v5
         with:
@@ -431,6 +435,34 @@ jobs:
   # own id-token (audience openseat-registry) for a 15-minute token,
   # uploads with it, and checks a request after the expiry gets 401. The
   # test fails here if the job has no id-token.
+  # ADR-006 (story 7.2, decision D1): the Sigstore verifier's fuzz targets
+  # (DER reader, certificate reader, transparency-log checks, `verify` over
+  # mutants of the real sampleproject attestation), 60 s each from the
+  # committed seeds (crash regressions among them). A crash fails the job
+  # and uploads its input.
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nightly and cargo-fuzz 0.13.2
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz der, cert, tlog and verify for 60 s each
+        working-directory: crates/openseat-sigstore
+        run: |
+          for t in der cert tlog verify; do
+            mkdir -p "$RUNNER_TEMP/corpus/$t"
+            cargo +nightly fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=60
+          done
+      - name: Crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: crates/openseat-sigstore/fuzz/artifacts
+          if-no-files-found: ignore
+
   trusted-publishing-github:
     runs-on: ubuntu-24.04
     permissions:

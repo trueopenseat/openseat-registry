@@ -468,6 +468,11 @@ pub enum RouteKind {
     /// (story 5.3: a binary on PPM-compatible paths, else the source),
     /// declared as data the host evaluates (Host API 1 `prefer`).
     BlobChoice(Box<BlobChoice>),
+    /// The PEP 740 provenance object of a file, by
+    /// `{package}/{version}/{filename}` (story 7.2: the Integrity API),
+    /// rendered by the host from the attestations stored for the file's
+    /// digest, served through the file's own live gate.
+    Provenance,
 }
 
 /// The path placeholder that selects a view (story 5.3; Host API 1):
@@ -758,6 +763,11 @@ pub struct FormFields {
     pub sha256: Option<String>,
     /// A field that must hold this value (`:action` = `file_upload`).
     pub action: Option<(String, String)>,
+    /// A field holding a JSON array of PEP 740 attestation objects of the
+    /// file (story 7.2). The host verifies them before any byte is
+    /// staged, binds their signer to the trusted publisher of the upload
+    /// and stores them; one that fails refuses the upload.
+    pub attestations: Option<String>,
 }
 
 impl FormFields {
@@ -766,6 +776,7 @@ impl FormFields {
         let mut v = vec![self.package.as_str(), self.version.as_str()];
         v.extend(self.sha256.as_deref());
         v.extend(self.action.as_ref().map(|(f, _)| f.as_str()));
+        v.extend(self.attestations.as_deref());
         v
     }
 }
@@ -1330,6 +1341,9 @@ pub struct MemberFileView {
     pub uploaded_at: Option<registry_types::Millis>,
     /// The note given with the yank that is in force, if any.
     pub yank_reason: Option<String>,
+    /// A verified attestation about the file is stored (story 7.2): the
+    /// type's `provenance` route serves it.
+    pub provenance: bool,
 }
 
 /// One extra file a type derives from an upload and the host serves at

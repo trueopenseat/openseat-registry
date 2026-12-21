@@ -762,6 +762,7 @@ mod tests {
             facts: json!({}),
             uploaded_at: None,
             yank_reason: None,
+            provenance: false,
         };
         let docs = t
             .render_package(

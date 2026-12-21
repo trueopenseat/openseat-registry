@@ -471,6 +471,67 @@ pub enum TrustWrite {
         done: bool,
         at: Millis,
     },
+    /// E07 story 7.2: a verified attestation about one file of one
+    /// repository. Written in the transaction that stages the file; one
+    /// already stored for the same file and predicate type is a
+    /// [`crate::StoreError::Conflict`], never silently dropped (code review
+    /// 7.2 F8).
+    Attestation(Attestation),
+    /// E07 story 7.2: an SBOM attached to a file; the same document for
+    /// the same file again is a [`crate::StoreError::Conflict`] (the caller
+    /// reads the stored one).
+    Sbom(Sbom),
+}
+
+/// One file of one repository and the digest of its bytes: what an
+/// attestation or SBOM is about (code review 7.2 F1, F2: never the bytes
+/// alone, which other repositories and names share).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileKey {
+    pub repo_id: RepoId,
+    pub package: String,
+    pub version: String,
+    pub filename: String,
+    pub digest: Digest,
+}
+
+/// A verified attestation about a file (spine AD-22): stored once per
+/// (file, predicate type), ecosystem-neutral. The registry verifies and
+/// serves attestations; it never issues one (OQ-8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attestation {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub file: FileKey,
+    pub predicate_type: String,
+    /// The attestation re-serialised from its verified fields, a
+    /// content-addressed doc blob.
+    pub bundle_digest: Digest,
+    /// The signer bound to the trusted publisher (JSON object).
+    pub publisher: Value,
+    pub verified_at: Millis,
+    /// When the transparency log integrated the entry (seconds).
+    pub integrated_time: i64,
+    pub log_index: i64,
+    pub created_by_kind: String,
+    pub created_by_id: Option<String>,
+}
+
+/// A software bill of materials attached to a file (spine AD-22, E07
+/// R7): a CycloneDX or SPDX JSON document, a content-addressed doc blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sbom {
+    pub id: RowId,
+    pub created_at: Millis,
+    pub file: FileKey,
+    pub digest: Digest,
+    /// `cyclonedx` or `spdx`.
+    pub format: String,
+    pub spec_version: String,
+    pub media_type: String,
+    pub size: i64,
+    pub created_by_kind: String,
+    pub created_by_id: Option<String>,
 }
 
 /// The result of staging an artifact into a repository (AD-28).
@@ -867,6 +928,11 @@ pub struct TokenRow {
     pub fed_subject: Option<String>,
     pub fed_jti: Option<String>,
     pub fed_claims: Option<Value>,
+    /// Story 7.2 (review F5, F6): the id-token claims an attestation's
+    /// signer is bound to (`job_workflow_ref`, `ref`, `repository_id`,
+    /// ... ; tokens-federation.yaml `binding claims`), whether or not the
+    /// rule matched them. Not shown as `claims`.
+    pub fed_binding: Option<Value>,
 }
 
 /// A federation rule (tokens-federation.yaml `x-federation`; AD-54).

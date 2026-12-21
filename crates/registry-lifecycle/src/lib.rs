@@ -782,6 +782,27 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         source: Source,
         hold: bool,
     ) -> Result<Staged> {
+        self.stage_with(p, repo, a, blob, facts, source, hold, Outbox::new())
+            .await
+    }
+
+    /// [`Lifecycle::stage`] with `extra` (rows, events and jobs about the
+    /// staged file, such as its verified attestations: story 7.2 code
+    /// review F3) written in the same transaction as the new decision: a
+    /// stage that does not commit (the file is claimed, the decision
+    /// exists) writes none of it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_with(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        a: NewArtifact,
+        blob: &PromotedBlob,
+        facts: Value,
+        source: Source,
+        hold: bool,
+        extra: Outbox,
+    ) -> Result<Staged> {
         let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
         // The staged file claims its name in every virtual listing the
         // repository (story 1.3 F2): their pre-rendered views follow.
@@ -865,6 +886,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ob.job(render_job(*v, Some(&a.package)));
                 ob.job(render_job(*v, None));
             }
+            ob.events.extend(extra.events.iter().cloned());
+            ob.jobs.extend(extra.jobs.iter().cloned());
+            ob.trust.extend(extra.trust.iter().cloned());
             let write = StageWrite {
                 blob: Blob {
                     digest: blob.digest(),

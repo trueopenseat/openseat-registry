@@ -53,6 +53,10 @@ pub mod names {
     /// E03 (AD-69, OKR-4): downloads served without a backing decision,
     /// by reason (`fail_open` or `unbacked`).
     pub const GATE_UNBACKED_DOWNLOADS: &str = "registry.gate.unbacked_downloads";
+    /// E07 story 7.2 (decision D5): seconds since the Sigstore trust root
+    /// in use was pinned (the embedded root's pin date, or the
+    /// `[attestations] trusted_root` file's modification time).
+    pub const ATTESTATIONS_ROOT_AGE: &str = "registry.attestations.root_age";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -72,6 +76,7 @@ pub mod names {
         QUARANTINE_RELEASED_CLEAN,
         QUARANTINE_FALSE_RATE,
         GATE_UNBACKED_DOWNLOADS,
+        ATTESTATIONS_ROOT_AGE,
     ];
 }
 
@@ -126,6 +131,7 @@ pub struct Metrics {
     pub scan_duration: Histogram<f64>,
     pub scan_db_age: Gauge<f64>,
     pub scan_db_ready: Gauge<i64>,
+    pub attestations_root_age: Gauge<f64>,
     pub download_log_commit_duration: Histogram<f64>,
     pub download_log_batch_size: Histogram<f64>,
     pub scan_exec_duration: Histogram<f64>,
@@ -196,6 +202,13 @@ impl Metrics {
                 .i64_gauge(names::SCAN_DB_READY)
                 .with_description(
                     "1 when an adapter's data lets it lease scan jobs; 0 while empty or stale.",
+                )
+                .build(),
+            attestations_root_age: meter
+                .f64_gauge(names::ATTESTATIONS_ROOT_AGE)
+                .with_unit("s")
+                .with_description(
+                    "Age of the Sigstore trust root attestations are verified against: time since it was pinned.",
                 )
                 .build(),
             download_log_commit_duration: meter
@@ -317,6 +330,11 @@ impl Metrics {
                 KeyValue::new(attr::PRIORITY_BAND, band.to_owned()),
             ],
         );
+    }
+
+    /// The Sigstore trust root's age (story 7.2, decision D5).
+    pub fn attestations_root_age(&self, age: Duration) {
+        self.attestations_root_age.record(age.as_secs_f64(), &[]);
     }
 
     /// An adapter's data status: its age (`None`: no data, not recorded)
@@ -532,6 +550,30 @@ mod tests {
         for n in [names::SCAN_DB_AGE, names::SCAN_DB_READY] {
             assert!(names.contains(&n.to_owned()), "{n}: {names:?}");
         }
+    }
+
+    /// Story 7.2 decision D5: the trust-root age gauge exports.
+    #[test]
+    fn the_trust_root_age_gauge_is_exported() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = Metrics::new(&provider.meter(SCOPE));
+        metrics.attestations_root_age(Duration::from_secs(86_400));
+        provider.force_flush().unwrap();
+        let names: Vec<String> = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .map(|m| m.name().to_owned())
+            .collect();
+        assert!(
+            names.contains(&names::ATTESTATIONS_ROOT_AGE.to_owned()),
+            "{names:?}"
+        );
     }
 
     #[test]

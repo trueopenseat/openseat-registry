@@ -562,6 +562,7 @@ mod tests {
             facts: json!({}),
             uploaded_at: None,
             yank_reason: None,
+            provenance: false,
         };
         let a = t
             .render_package(&ctx, "demo", std::slice::from_ref(&f))

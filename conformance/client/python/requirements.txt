@@ -6,3 +6,5 @@
 pip==26.3
 uv==0.13.9
 twine==7.0.0
+# Story 7.2: verifies the PEP 740 provenance the Integrity API serves.
+pypi-attestations==0.0.32

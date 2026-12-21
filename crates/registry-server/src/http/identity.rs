@@ -758,6 +758,7 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
         fed_subject: None,
         fed_jti: None,
         fed_claims: None,
+        fed_binding: None,
     };
     let mut ob = Outbox::new();
     ob.event(NewEvent::new(

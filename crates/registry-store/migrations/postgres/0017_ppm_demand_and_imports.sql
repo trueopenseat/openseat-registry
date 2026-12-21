@@ -12,7 +12,7 @@
 -- Additive: new tables a binary of an
 -- older schema ignores. Forward-only: never edit after a release contains
 -- it. The other backend's file of the same number holds the same logical
--- schema (AD-27). 0016 is left to story 7.2.
+-- schema (AD-27). 0016 is story 7.2's (attestations), independent of these tables.
 CREATE TABLE binary_demands (
     repo_id TEXT NOT NULL REFERENCES repositories (id),
     package TEXT NOT NULL,
