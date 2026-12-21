@@ -53,6 +53,18 @@ pub fn image(minor: &str) -> &'static str {
         .unwrap_or_else(|| panic!("no test image for R {minor}"))
 }
 
+/// The R minor the single-minor build tests use: `REGISTRY_TEST_BUILD_MINOR`
+/// (one of [`IMAGES`]), else 4.5. A host whose engine holds only another
+/// minor's image runs them on that one.
+pub fn single_minor() -> &'static str {
+    let m = std::env::var("REGISTRY_TEST_BUILD_MINOR").unwrap_or_else(|_| "4.5".to_owned());
+    IMAGES
+        .iter()
+        .map(|(m, _)| *m)
+        .find(|x| *x == m)
+        .unwrap_or_else(|| panic!("REGISTRY_TEST_BUILD_MINOR={m}: no test image"))
+}
+
 /// Which engine the tests build with.
 #[derive(Clone)]
 pub enum TestEngine {

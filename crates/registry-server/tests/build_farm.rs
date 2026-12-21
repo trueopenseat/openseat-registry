@@ -266,10 +266,11 @@ async fn crit1_publishing_a_hosted_package_builds_its_r_minor_window() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
     let engine = TestEngine::from_env();
+    let m = build::single_minor();
     for b in backends() {
         let (reg, _, _) = start(
             b,
-            &["4.5"],
+            &[m],
             Some(parse_utc_date("2025-06-01").unwrap() + 10 * HOUR),
             "",
         )
@@ -291,21 +292,21 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
         // Lease as the runner would and look at what the lease carries.
         let token = worker_token(&reg, "runner-1").await;
         let work = tempfile::tempdir().unwrap();
-        let runner = build::runner(
-            &reg,
-            &token,
-            engine.engine(),
-            &["4.5"],
-            "runner-1",
-            work.path(),
-        );
+        let runner = build::runner(&reg, &token, engine.engine(), &[m], "runner-1", work.path());
         let client = registry_worker_kit::HttpLeaseClient::new(&reg.base, &token);
         use registry_worker_kit::LeaseClient;
-        let mut leased = Vec::new();
-        while leased.len() < 2 {
-            leased.extend(client.lease(runner.lease_request("2s")).await.unwrap());
-        }
-        for j in &leased {
+        // One at a time: a job's lease lives on its heartbeats.
+        for _ in 0..2 {
+            let j = loop {
+                if let Some(j) = client
+                    .lease(runner.lease_request("2s"))
+                    .await
+                    .unwrap()
+                    .pop()
+                {
+                    break j;
+                }
+            };
             let urls: Vec<&str> = std::iter::once(&j.payload["source"])
                 .chain(j.payload["deps"].as_array().unwrap())
                 .map(|i| i["blob_url"].as_str().expect("a signed URL"))
@@ -317,8 +318,7 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
                     "bound to this job: {u}"
                 );
             }
-        }
-        for j in leased {
+
             let end = runner.run_job(j).await;
             assert!(
                 matches!(
@@ -330,7 +330,7 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
         }
         wait_text(
             &reg,
-            &format!("{}/PACKAGES", bin_base("internal-r", "4.5")),
+            &format!("{}/PACKAGES", bin_base("internal-r", m)),
             120,
             |t| t.contains("depuser"),
         )
@@ -385,7 +385,7 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
             let write = build::source_with_code(
                 "writeprobe",
                 "1.0.0",
-                "writeLines(\"x\", \"/usr/local/lib/R/osr-probe\")\nwriteLines(\"x\", \"/tmp/osr-probe\")\n",
+                "writeLines(\"x\", \"/tmp/osr-probe\")\nwriteLines(\"x\", file.path(R.home(), \"osr-probe\"))\n",
             );
             publish_bytes(&reg, "internal-r", "writeprobe", "1.0.0", write).await;
             for _ in 0..2 {
@@ -400,10 +400,22 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
                     )
                 );
             }
-            for p in ["netprobe", "writeprobe"] {
+            // Failed for the isolation, not by accident: the build log's
+            // tail, in the recorded failure, names why.
+            let jobs = reg.jobs("build").await;
+            for (p, why) in [
+                ("netprobe", &["cannot open", "resolve", "unreachable"][..]),
+                ("writeprobe", &["Read-only file system"][..]),
+            ] {
                 assert!(
                     binaries(&reg, "internal-r", p).await.is_empty(),
                     "{p} has no binary"
+                );
+                let job = of_package(&jobs, p, "1.0.0")[0];
+                let message = job["result"]["failure"]["message"].as_str().unwrap_or("");
+                assert!(
+                    why.iter().any(|w| message.contains(w)),
+                    "{p} failed for its probe: {message}"
                 );
             }
         }
@@ -521,24 +533,19 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
     let engine = TestEngine::from_env();
+    let m = build::single_minor();
+    let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
-        let t0 = registry_types::time::rfc3339(registry_types::time::now_ms() - 60_000);
+        let t0 = registry_types::time::rfc3339(at - HOUR);
         let source = publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         let token = worker_token(&reg, "runner-1").await;
         let work = tempfile::tempdir().unwrap();
-        let runner = build::runner(
-            &reg,
-            &token,
-            engine.engine(),
-            &["4.5"],
-            "runner-1",
-            work.path(),
-        );
+        let runner = build::runner(&reg, &token, engine.engine(), &[m], "runner-1", work.path());
         wait_builds(&reg, 30, |j| j.len() == 1).await;
         runner.run_once("5s").await.unwrap().unwrap();
-        let base = bin_base("internal-r", "4.5");
+        let base = bin_base("internal-r", m);
         wait_text(&reg, &format!("{base}/PACKAGES"), 120, |t| {
             t.contains("acmeutils")
         })
@@ -553,9 +560,15 @@ async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
         let p = &d["provenance"];
         assert_eq!(
             p["image_digest"],
-            build::image("4.5").rsplit_once('@').unwrap().1
+            build::image(m).rsplit_once('@').unwrap().1
         );
-        assert!(p["r_version"].as_str().unwrap().starts_with("4.5."), "{p}");
+        assert!(
+            p["r_version"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{m}.")),
+            "{p}"
+        );
         assert!(
             p["log"]["digest"].as_str().unwrap().starts_with("sha256:"),
             "{p}"
@@ -572,7 +585,7 @@ async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
         // Downloads count as backed through the source.
         let file = format!("{base}/acmeutils_1.2.0.tar.gz");
         assert_eq!(reg.get(&file).await.status, StatusCode::OK);
-        let t1 = registry_types::time::rfc3339(registry_types::time::now_ms() + 60_000);
+        let t1 = registry_types::time::rfc3339(at + 2 * HOUR);
         let audit = reg
             .wait_json_admin(&format!("/api/v1/gate-audit?from={t0}&to={t1}"), |v| {
                 v["by_basis"]["derived_backed"].as_i64().unwrap_or(0) >= 1
@@ -583,7 +596,8 @@ async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
         // The source's quarantine refuses the binary on every path.
         let r = reg.transition(&source, "quarantine").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        let r45 = "R (4.5.1 x86_64-pc-linux-gnu x86_64 linux-gnu)";
+        let ua = format!("R ({m}.1 x86_64-pc-linux-gnu x86_64 linux-gnu)");
+        let r45 = ua.as_str();
         for (path, ua) in [
             (file.clone(), None),
             (
@@ -592,8 +606,9 @@ async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
                 Some(r45),
             ),
             (
-                "/default/internal-r/latest/bin/linux/4.5-noble/contrib/4.5/acmeutils_1.2.0.tar.gz"
-                    .to_owned(),
+                format!(
+                    "/default/internal-r/latest/bin/linux/{m}-noble/contrib/{m}/acmeutils_1.2.0.tar.gz"
+                ),
                 Some(r45),
             ),
         ] {
@@ -694,8 +709,10 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crit6_runner_leases_stay_safe() {
     let engine = TestEngine::from_env();
+    let m = build::single_minor();
+    let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -707,7 +724,7 @@ async fn crit6_runner_leases_stay_safe() {
             &reg,
             &token,
             Arc::new(held.clone()),
-            &["4.5"],
+            &[m],
             "runner-a",
             work_a.path(),
         );
@@ -731,7 +748,7 @@ async fn crit6_runner_leases_stay_safe() {
             &reg,
             &token,
             engine.engine(),
-            &["4.5"],
+            &[m],
             "runner-b",
             work_b.path(),
         );
@@ -784,7 +801,7 @@ async fn crit6_runner_leases_stay_safe() {
         assert_eq!(r.json()["code"], "jobs.lease_lost");
         wait_text(
             &reg,
-            &format!("{}/PACKAGES", bin_base("internal-r", "4.5")),
+            &format!("{}/PACKAGES", bin_base("internal-r", m)),
             60,
             |t| t.contains("acmeutils"),
         )
