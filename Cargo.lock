@@ -3068,6 +3068,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "registry-runner"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "hex",
+ "registry-runner",
+ "registry-types",
+ "registry-worker-kit",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "registry-server"
 version = "0.1.0"
 dependencies = [
@@ -3099,6 +3120,7 @@ dependencies = [
  "registry-jobs",
  "registry-lifecycle",
  "registry-repo",
+ "registry-runner",
  "registry-store",
  "registry-testkit",
  "registry-types",

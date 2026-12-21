@@ -192,7 +192,13 @@ impl LeaseBackend {
                     self.builds.accept(&job, r.result.as_ref()).await?;
                 let done = self
                     .jobs
-                    .complete(&job, r.fencing, &r.idempotency_key, Some(stored), Outbox::new())
+                    .complete(
+                        &job,
+                        r.fencing,
+                        &r.idempotency_key,
+                        Some(stored),
+                        Outbox::new(),
+                    )
                     .await?;
                 Ok(match done {
                     Completion::Recorded => ResultStatus::Recorded,

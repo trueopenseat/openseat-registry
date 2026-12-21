@@ -572,7 +572,10 @@ impl BuildCfg {
         for (i, t) in self.targets.iter().enumerate() {
             let target = registry_build::Target::parse(&t.name, t.pool.as_deref(), &t.images)
                 .map_err(|e| invalid(&format!("build.targets[{i}]"), e))?;
-            if targets.iter().any(|o: &registry_build::Target| o.name == target.name) {
+            if targets
+                .iter()
+                .any(|o: &registry_build::Target| o.name == target.name)
+            {
                 return Err(invalid(&format!("build.targets[{i}].name"), "named twice"));
             }
             targets.push(target);

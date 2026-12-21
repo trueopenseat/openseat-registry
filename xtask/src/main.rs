@@ -210,6 +210,9 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[
         "registry-adapter-push-bridge",
         &["registry-server", "registry-adapter-kit"],
     ),
+    // E06 story 6.1 (INV-2): the server's tests run the runner against it;
+    // the server itself never links a build executor.
+    ("registry-server", &["registry-runner"]),
 ];
 
 /// Crates that may depend on a workspace crate only optionally (behind a
@@ -943,6 +946,49 @@ mod tests {
             violations(&g),
             ["crate `registry-server` may depend on `registry-adapter-osv` only behind a feature"]
         );
+    }
+
+    /// E06 story 6.1 crit 2 (INV-2): the server's crate graph has no
+    /// build executor. Only its tests may run the runner, and the runner
+    /// reaches the server only through the lease API.
+    #[test]
+    fn the_server_never_links_the_runner() {
+        let dev = |name: &str| Dep {
+            name: name.into(),
+            optional: false,
+            dev: true,
+        };
+        let mut g = graph(&[
+            ("registry-server", &["registry-build", "registry-runner"]),
+            ("registry-build", &["registry-worker-kit"]),
+            ("registry-runner", &["registry-worker-kit"]),
+            ("registry-worker-kit", &[]),
+        ]);
+        assert_eq!(
+            violations(&g),
+            ["crate `registry-server` may not depend on `registry-runner`"]
+        );
+        let server = g.get_mut("registry-server").unwrap();
+        server.retain(|d| d.name != "registry-runner");
+        server.insert(dev("registry-runner"));
+        assert!(violations(&g).is_empty(), "its tests may run one");
+        for (from, to) in [
+            ("registry-build", "registry-runner"),
+            ("registry-runner", "registry-server"),
+            ("registry-runner", "registry-store"),
+        ] {
+            let mut g = g.clone();
+            g.get_mut(from).unwrap().insert(Dep {
+                name: to.into(),
+                optional: false,
+                dev: false,
+            });
+            g.entry(to.to_owned()).or_default();
+            assert!(
+                violations(&g).contains(&format!("crate `{from}` may not depend on `{to}`")),
+                "{from} -> {to}"
+            );
+        }
     }
 
     #[test]

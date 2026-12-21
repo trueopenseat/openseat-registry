@@ -1,0 +1,326 @@
+//! A deterministic engine for tests (feature `test-fixtures`; never in a
+//! release build). It records every run and, for a build, turns the
+//! job's source in `/build` into a binary-shaped tarball as
+//! `R CMD INSTALL --build` would name it: `<pkg>/DESCRIPTION` with a
+//! `Built: R <version>; …` line. It checks what a real build would: each
+//! dependency the DESCRIPTION names must have been fetched into
+//! `/build/in/deps` (only signed URLs put it there), and the run must be
+//! offline and read-only. It cannot show isolation itself: the real
+//! engines' tests do (`REGISTRY_TEST_CONTAINER_ENGINE`).
+
+use crate::engine::{Engine, EngineInfo, RunOutcome, RunSpec};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+
+#[derive(Default)]
+struct State {
+    runs: Vec<RunSpec>,
+    images: BTreeSet<String>,
+    killed: BTreeSet<String>,
+    /// A held build waits until released (or its container is removed).
+    held: bool,
+    /// Builds now waiting on the hold.
+    waiting: usize,
+}
+
+/// The fake engine.
+#[derive(Clone, Default)]
+pub struct FakeEngine {
+    state: Arc<(Mutex<State>, Condvar)>,
+    /// Packages whose build fails like a compile error.
+    failing: Arc<BTreeSet<String>>,
+    /// The full R version of each minor (default `<minor>.0`).
+    versions: Arc<BTreeMap<String, String>>,
+}
+
+/// The packages every R image has.
+const BUILT_IN: &[&str] = &[
+    "base",
+    "compiler",
+    "datasets",
+    "graphics",
+    "grDevices",
+    "grid",
+    "methods",
+    "parallel",
+    "splines",
+    "stats",
+    "stats4",
+    "tcltk",
+    "tools",
+    "utils",
+    "boot",
+    "class",
+    "cluster",
+    "codetools",
+    "foreign",
+    "KernSmooth",
+    "lattice",
+    "MASS",
+    "Matrix",
+    "mgcv",
+    "nlme",
+    "nnet",
+    "rpart",
+    "spatial",
+    "survival",
+];
+
+impl FakeEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds of these packages fail (exit 1, a compile error in the log).
+    #[must_use]
+    pub fn failing(mut self, packages: &[&str]) -> Self {
+        self.failing = Arc::new(packages.iter().map(|p| (*p).to_owned()).collect());
+        self
+    }
+
+    /// The R version reported for `minor` (`4.5` → `4.5.1`).
+    #[must_use]
+    pub fn r_version(mut self, minor: &str, version: &str) -> Self {
+        let mut v = (*self.versions).clone();
+        v.insert(minor.to_owned(), version.to_owned());
+        self.versions = Arc::new(v);
+        self
+    }
+
+    /// Every run so far.
+    pub fn runs(&self) -> Vec<RunSpec> {
+        self.state.0.lock().unwrap().runs.clone()
+    }
+
+    /// Holds every build that starts from now until [`Self::release`].
+    pub fn hold(&self) {
+        self.state.0.lock().unwrap().held = true;
+    }
+
+    pub fn release(&self) {
+        self.state.0.lock().unwrap().held = false;
+        self.state.1.notify_all();
+    }
+
+    /// How many builds wait on the hold now.
+    pub fn waiting(&self) -> usize {
+        self.state.0.lock().unwrap().waiting
+    }
+
+    fn build(&self, spec: &RunSpec) -> Result<RunOutcome, String> {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&spec.log)
+            .map_err(|e| e.to_string())?;
+        let fail = |log: &mut std::fs::File, msg: &str| {
+            let _ = writeln!(log, "{msg}");
+            Ok(RunOutcome {
+                exit: Some(1),
+                timed_out: false,
+            })
+        };
+        if spec.network || !spec.locked_down {
+            return fail(&mut log, "fake: a build must run offline and read-only");
+        }
+        let Some(dir) = spec
+            .mounts
+            .iter()
+            .find(|m| m.container == "/build" && !m.read_only)
+            .map(|m| m.host.clone())
+        else {
+            return fail(&mut log, "fake: no /build mount");
+        };
+        {
+            let (lock, cv) = &*self.state;
+            let mut s = lock.lock().unwrap();
+            if s.held {
+                s.waiting += 1;
+                while s.held && !s.killed.contains(&spec.name) {
+                    s = cv.wait(s).unwrap();
+                }
+                s.waiting -= 1;
+                if s.killed.contains(&spec.name) {
+                    return Ok(RunOutcome {
+                        exit: None,
+                        timed_out: false,
+                    });
+                }
+            }
+        }
+        let job: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("job.json")).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let minor = job["r_minor"].as_str().unwrap_or("4.5").to_owned();
+        let r_version = self
+            .versions
+            .get(&minor)
+            .cloned()
+            .unwrap_or_else(|| format!("{minor}.0"));
+        let _ = writeln!(log, "== R version {r_version} (fake)");
+        let Some((name, desc)) = description(&dir.join("in/source.tar.gz")) else {
+            return fail(&mut log, "fake: the source has no DESCRIPTION");
+        };
+        let mut have: BTreeSet<String> = BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(dir.join("in/deps")) {
+            for e in entries.flatten() {
+                if let Some((n, _)) = description(&e.path()) {
+                    let _ = writeln!(log, "== installing dependency {n} (fake)");
+                    have.insert(n);
+                }
+            }
+        }
+        for field in ["Depends", "Imports", "LinkingTo"] {
+            for dep in field_names(&desc, field) {
+                if !BUILT_IN.contains(&dep.as_str()) && !have.contains(&dep) {
+                    return fail(
+                        &mut log,
+                        &format!("ERROR: dependency '{dep}' is not available"),
+                    );
+                }
+            }
+        }
+        if self.failing.contains(&name) {
+            return fail(
+                &mut log,
+                &format!("fake: {name}.c:1: error: expected ';' (compile error)"),
+            );
+        }
+        let version = field(&desc, "Version").unwrap_or_default();
+        let built = format!(
+            "{}\nBuilt: R {r_version}; x86_64-pc-linux-gnu; 2026-12-01 00:00:00 UTC; unix\n",
+            desc.trim_end()
+        );
+        let out = dir
+            .join("out")
+            .join(format!("{name}_{version}_R_x86_64-pc-linux-gnu.tar.gz"));
+        let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::default(),
+        ));
+        for (path, data) in [
+            (format!("{name}/DESCRIPTION"), built.as_bytes().to_vec()),
+            (format!("{name}/NAMESPACE"), b"# fake binary\n".to_vec()),
+            (format!("{name}/R/{name}"), b"binary".to_vec()),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_mode(0o644);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            tar.append_data(&mut h, path, data.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        tar.into_inner()
+            .and_then(|gz| gz.finish())
+            .map_err(|e| e.to_string())?;
+        let _ = writeln!(log, "== built {} (fake)", out.display());
+        Ok(RunOutcome {
+            exit: Some(0),
+            timed_out: false,
+        })
+    }
+}
+
+/// A package tarball's name and `DESCRIPTION`.
+fn description(path: &Path) -> Option<(String, String)> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+    for entry in ar.entries().ok()? {
+        let mut e = entry.ok()?;
+        let p = e.path().ok()?.to_string_lossy().into_owned();
+        let parts: Vec<&str> = p.split('/').collect();
+        if parts.len() == 2 && parts[1] == "DESCRIPTION" {
+            let mut text = String::new();
+            e.read_to_string(&mut text).ok()?;
+            let name = field(&text, "Package")?;
+            return Some((name, text));
+        }
+    }
+    None
+}
+
+fn field(desc: &str, name: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    for line in desc.lines() {
+        if let Some(v) = &mut out {
+            if line.starts_with([' ', '\t']) {
+                v.push(' ');
+                v.push_str(line.trim());
+                continue;
+            }
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(&format!("{name}:")) {
+            out = Some(rest.trim().to_owned());
+        }
+    }
+    out
+}
+
+fn field_names(desc: &str, name: &str) -> Vec<String> {
+    field(desc, name)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|p| {
+            let n = p
+                .trim()
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()?
+                .trim();
+            (!n.is_empty() && n != "R").then(|| n.to_owned())
+        })
+        .collect()
+}
+
+impl Engine for FakeEngine {
+    fn info(&self) -> Result<EngineInfo, String> {
+        Ok(EngineInfo {
+            name: "fake".into(),
+            version: "0".into(),
+            rootless: true,
+        })
+    }
+
+    fn ensure_image(&self, image: &str) -> Result<(), String> {
+        self.state.0.lock().unwrap().images.insert(image.to_owned());
+        Ok(())
+    }
+
+    fn image_exists(&self, image: &str) -> Result<bool, String> {
+        Ok(self.state.0.lock().unwrap().images.contains(image))
+    }
+
+    fn run(&self, spec: &RunSpec) -> Result<RunOutcome, String> {
+        self.state.0.lock().unwrap().runs.push(spec.clone());
+        if spec.network {
+            // The system-requirements phase: the package manager only.
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&spec.log)
+                .map_err(|e| e.to_string())?;
+            let _ = writeln!(log, "== {} (fake)", spec.argv.join(" "));
+            return Ok(RunOutcome {
+                exit: Some(0),
+                timed_out: false,
+            });
+        }
+        self.build(spec)
+    }
+
+    fn commit(&self, _name: &str, image: &str) -> Result<(), String> {
+        self.state.0.lock().unwrap().images.insert(image.to_owned());
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) {
+        self.state.0.lock().unwrap().killed.insert(name.to_owned());
+        self.state.1.notify_all();
+    }
+}

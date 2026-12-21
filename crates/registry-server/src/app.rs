@@ -845,7 +845,8 @@ pub async fn start_with_apis(
     // Story 7.2 (preview): provenance listed and served only when on.
     .with_provenance(config.attestations.enabled);
     extensions.start(&repos, &store, &clock).await?;
-    let builds = registry_build::Builds::new(store.clone(), repos.clone(), build_cfg, clock.clone());
+    let builds =
+        registry_build::Builds::new(store.clone(), repos.clone(), build_cfg, clock.clone());
     let lease = Arc::new(crate::lease::LeaseBackend {
         builds: builds.clone(),
         store: store.clone(),

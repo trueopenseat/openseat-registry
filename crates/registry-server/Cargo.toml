@@ -67,6 +67,9 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# E06 story 6.1: the build farm's tests run the runner (fake or real
+# engine) against the registry; the server itself never links it.
+registry-runner = { workspace = true, features = ["test-fixtures"] }
 ring.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
