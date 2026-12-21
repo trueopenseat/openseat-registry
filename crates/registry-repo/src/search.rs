@@ -74,7 +74,7 @@ impl Query {
         for pair in query.unwrap_or("").split('&') {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let v = decode(v);
-            match k {
+            match decode(k).as_str() {
                 "text" => q.text = v.chars().take(MAX_TEXT).collect::<String>().to_lowercase(),
                 "size" => {
                     if let Ok(n) = v.parse::<usize>() {
@@ -95,7 +95,11 @@ impl Query {
                 q.keywords
                     .extend(k.split(',').filter(|k| !k.is_empty()).map(str::to_owned));
             } else if let Some(s) = w.strip_prefix("scope:") {
-                q.scope = Some(s.trim_start_matches('@').to_owned());
+                // `scope:` or `scope:@` names no scope: no filter.
+                let s = s.trim_start_matches('@');
+                if !s.is_empty() {
+                    q.scope = Some(s.to_owned());
+                }
             } else if w.contains(':') {
                 // Another qualifier (author:, is:, not:, boost-exact:):
                 // nothing the corpus holds answers it.
@@ -234,5 +238,16 @@ mod tests {
         assert_eq!(Query::parse(Some("size=0")).size, 1);
         assert_eq!(Query::parse(None).size, DEFAULT_SIZE);
         assert_eq!(decode("a%2Fb+c%zz%4"), "a/b c%zz%4");
+    }
+
+    #[test]
+    fn encoded_keys_and_empty_scopes_are_read_as_meant() {
+        assert_eq!(Query::parse(Some("te%78t=acme&si%7Ae=3")).text, "acme");
+        assert_eq!(Query::parse(Some("te%78t=acme&si%7Ae=3")).size, 3);
+        for q in ["text=acme+scope:", "text=acme+scope:@"] {
+            let q = Query::parse(Some(q));
+            assert_eq!(q.scope, None);
+            assert_eq!(search(&corpus(), &q)["total"], 3);
+        }
     }
 }

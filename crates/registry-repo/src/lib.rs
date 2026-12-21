@@ -1635,18 +1635,15 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// Every current decision of one package of a repository, in pages.
     async fn package_decisions(&self, repo: RepoId, pkg: &str) -> Result<Vec<Decision>> {
-        let mut out: Vec<Decision> = Vec::new();
-        loop {
-            let page = self
-                .store
-                .list_decisions(repo, Some(pkg), None, out.last().map(|d| d.id), 1000)
-                .await?;
-            let full = page.len() == 1000;
-            out.extend(page);
-            if !full {
-                return Ok(out);
-            }
-        }
+        Ok(all_pages(
+            DECISION_PAGE,
+            |d: &Decision| d.id,
+            |after, n| {
+                self.store
+                    .list_decisions(repo, Some(pkg), None, after, n as i64)
+            },
+        )
+        .await?)
     }
 
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
@@ -1850,9 +1847,64 @@ pub enum Served {
     },
 }
 
+/// Decisions read per page by [`Repos::package_decisions`].
+const DECISION_PAGE: usize = 1000;
+
+/// Every item of a listing read `size` at a time, each page after the
+/// last item's key, until a page comes back short.
+async fn all_pages<T, K, F, Fut, E>(
+    size: usize,
+    key: impl Fn(&T) -> K,
+    mut page: F,
+) -> std::result::Result<Vec<T>, E>
+where
+    F: FnMut(Option<K>, usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<T>, E>>,
+{
+    let mut out: Vec<T> = Vec::new();
+    loop {
+        let got = page(out.last().map(&key), size).await?;
+        let full = got.len() == size;
+        out.extend(got);
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listings_are_read_to_their_end_page_by_page() {
+        let items: Vec<u32> = (1..=7).collect();
+        for size in [1, 2, 3, 7, 8] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let got = all_pages(
+                size,
+                |i: &u32| *i,
+                |after, n| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let page: Vec<u32> = items
+                        .iter()
+                        .copied()
+                        .filter(|i| after.is_none_or(|a| *i > a))
+                        .take(n)
+                        .collect();
+                    async move { Ok::<_, ()>(page) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, items, "pages of {size}");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                items.len() / size + 1,
+                "pages of {size}"
+            );
+        }
+    }
 
     /// A store that fails every read past the first `ok` bytes.
     struct Failing(Vec<u8>, u64);

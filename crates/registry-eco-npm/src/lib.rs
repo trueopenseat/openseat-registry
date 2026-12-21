@@ -182,11 +182,14 @@ fn kept_manifest(m: &Map<String, Value>) -> Map<String, Value> {
 
 /// Whether npm runs a script of the package at install: one of the
 /// install lifecycle scripts, or `node-gyp rebuild` for a `binding.gyp`
-/// with no `install`/`preinstall` of its own.
+/// with no `install`/`preinstall` of its own, unless `gypfile` is `false`.
 fn has_install_script(m: &Map<String, Value>, binding_gyp: bool) -> bool {
     let scripts = m.get("scripts").and_then(Value::as_object);
     let has = |k: &str| scripts.is_some_and(|s| s.get(k).is_some_and(Value::is_string));
-    has("preinstall") || has("install") || has("postinstall") || binding_gyp
+    has("preinstall")
+        || has("install")
+        || has("postinstall")
+        || (binding_gyp && m.get("gypfile") != Some(&Value::Bool(false)))
 }
 
 impl RepoType for NpmType {
@@ -406,6 +409,18 @@ mod tests {
     }
 
     #[test]
+    fn binding_gyp_runs_at_install_unless_gypfile_is_false() {
+        let m = |v: Value| v.as_object().unwrap().clone();
+        assert!(has_install_script(&m(json!({})), true));
+        assert!(!has_install_script(&m(json!({"gypfile": false})), true));
+        assert!(has_install_script(
+            &m(json!({"gypfile": false, "scripts": {"install": "x"}})),
+            true
+        ));
+        assert!(!has_install_script(&m(json!({})), false));
+    }
+
+    #[test]
     fn routes_name_scoped_and_unscoped_packages() {
         let t = NpmType::new();
         let get = |p: &str| match_route(t.routes(), Method::Get, p);
@@ -413,6 +428,14 @@ mod tests {
             let m = get(p).unwrap();
             assert_eq!(m.param("package"), "@acme/utils", "{p}");
             assert_eq!(m.doc_key().as_deref(), Some("@acme/utils"));
+        }
+        // One spelling family per name: the unscoped route never decodes
+        // to a scoped one (`@acme/utils` under file name `@acme/utils-…`).
+        for p in [
+            "%40acme%2futils",
+            "%40acme%2Futils/-/%40acme%2Futils-1.0.0.tgz",
+        ] {
+            assert!(get(p).is_err(), "{p}");
         }
         let m = get("@acme/utils/-/utils-1.0.0-rc.1.tgz").unwrap();
         assert!(m.is_blob());

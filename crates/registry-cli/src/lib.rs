@@ -302,7 +302,9 @@ pub fn parse_package_lock(text: &str) -> Result<Vec<Value>> {
     let mut push = |name: &str, version: &str, entry: &Value| {
         let from_registry = match entry.get("resolved").and_then(Value::as_str) {
             Some(r) => {
-                (r.starts_with("https://") || r.starts_with("http://")) && r.ends_with(".tgz")
+                // A registry may sign its tarball URLs (`….tgz?token=…`).
+                let path = r.split(['?', '#']).next().unwrap_or(r);
+                (r.starts_with("https://") || r.starts_with("http://")) && path.ends_with(".tgz")
             }
             // Lockfile v1 without `resolved` (an offline install): a
             // plain version is a registry one.
@@ -693,6 +695,7 @@ source = { git = "https://example/v.git" }
             "node_modules/local": {"resolved": "packages/local", "link": true},
             "node_modules/bundled": {"version": "1.0.0", "inBundle": true},
             "packages/local": {"version": "0.0.1"},
+            "node_modules/signed": {"version": "1.0.0", "resolved": "https://r/signed/-/signed-1.0.0.tgz?token=x#f"},
             "node_modules/dup": {"version": "1.0.0", "resolved": "https://r/dup/-/dup-1.0.0.tgz"},
             "node_modules/x/node_modules/dup": {"version": "1.0.0", "resolved": "https://r/dup/-/dup-1.0.0.tgz"}
         }}"#;
@@ -704,6 +707,7 @@ source = { git = "https://example/v.git" }
                 json!({"name": "real", "version": "1.0.0"}),
                 json!({"name": "dup", "version": "1.0.0"}),
                 json!({"name": "left-pad", "version": "1.3.0"}),
+                json!({"name": "signed", "version": "1.0.0"}),
             ]
         );
         let v1 = r#"{"lockfileVersion": 1, "dependencies": {

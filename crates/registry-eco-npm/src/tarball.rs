@@ -7,8 +7,10 @@ use registry_repo::types::{ArchiveReader, TypeError};
 use serde_json::{Map, Value};
 use std::io::Read;
 
-/// The largest `package.json` read.
-pub const MAX_MANIFEST: u64 = 1 << 20;
+/// The largest `package.json` read: the upstream codec's limit on a
+/// version's manifest, so a hosted packument's versions are no bigger
+/// than a proxied one's (code review 8.1: memory).
+pub const MAX_MANIFEST: u64 = 256 << 10;
 /// Most entries walked.
 const MAX_ENTRIES: usize = 200_000;
 /// Most bytes inflated while walking a tarball.
@@ -77,6 +79,17 @@ pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
                 .map_err(unreadable)?
                 .to_string_lossy()
                 .into_owned();
+            // npm never packs such a path; a scanner that unpacks the
+            // tarball would write it outside its directory.
+            if path.starts_with(['/', '\\'])
+                || path.split(['/', '\\']).any(|c| c == "..")
+                || path.as_bytes().get(1) == Some(&b':')
+            {
+                return Err(TypeError::new(
+                    "npm.unsafe_path",
+                    format!("the tarball holds the path `{path}`, outside its directory"),
+                ));
+            }
             let Some((top, rest)) = split_top(&path) else {
                 continue;
             };
@@ -225,6 +238,33 @@ mod tests {
             code(tgz(&[("package/package.json", big)])),
             "npm.manifest_too_large"
         );
+        // Above the codec's 256 KiB a version's manifest is refused, as a
+        // proxied one is dropped.
+        assert_eq!(
+            code(tgz(&[("package/package.json", vec![b' '; 300 << 10])])),
+            "npm.manifest_too_large"
+        );
+        // Paths that climb out of the package, whatever the manifest.
+        for bad in [
+            "../package.json",
+            "/package.json",
+            "package/../../x",
+            "C:/package.json",
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.as_old_mut().name[..bad.len()].copy_from_slice(bad.as_bytes());
+            h.set_size(2);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            ));
+            b.append(&h, &b"{}"[..]).unwrap();
+            let bytes = b.into_inner().unwrap().finish().unwrap();
+            assert_eq!(code(bytes), "npm.unsafe_path", "{bad}");
+        }
         // A gzip bomb stops at the inflate limit.
         let bomb = tgz_zeros("package/zero", MIN_UNPACKED + (16 << 20));
         assert!((bomb.len() as u64) * MAX_RATIO < MIN_UNPACKED);

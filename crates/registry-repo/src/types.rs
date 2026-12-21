@@ -612,8 +612,9 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
 }
 
 /// Percent-decodes each parameter; `None` for a malformed escape, a
-/// value that is not UTF-8, or one that decodes to an empty, `.` or `..`
-/// segment.
+/// value that is not UTF-8, one that decodes to an empty, `.` or `..`
+/// segment, or one holding a path separator or NUL (`%2f`, `%5c`, `%00`):
+/// a placeholder names one segment, never a path (code review 8.1).
 fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (k, v) in params {
@@ -634,7 +635,7 @@ fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, St
             }
         }
         let d = String::from_utf8(bytes).ok()?;
-        if d.is_empty() || d == "." || d == ".." {
+        if d.is_empty() || d == "." || d == ".." || d.contains(['/', '\\', '\0']) {
             return None;
         }
         out.insert(k, d);
@@ -1335,6 +1336,16 @@ mod tests {
             ),
             ("@a/b-c", "1.0.0-rc.1", "b-c-1.0.0-rc.1.tgz")
         );
+        // A placeholder never decodes to a path: no `..` climbs out of a
+        // file name, and no unscoped route spells a scoped name.
+        for bad in [
+            "utils/-/utils-1.0.0%2f..%2f..%2fx.tgz",
+            "utils/-/utils-1.0.0%5c..%5cx.tgz",
+            "utils/-/utils-1.0.0%00.tgz",
+            "%40acme%2futils/-/%40acme%2futils-1.0.0.tgz",
+        ] {
+            assert_eq!(match_route(&routes, Method::Get, bad), Err(false), "{bad}");
+        }
         for bad in [
             "lodash/-/lodash-.tgz",
             "lodash/-/lodas-1.0.0.tgz",

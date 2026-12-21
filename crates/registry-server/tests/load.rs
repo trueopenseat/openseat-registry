@@ -561,6 +561,27 @@ async fn native_runs(
                     .push(ms);
             }
         }
+        if run.scan_delays.is_empty() && dur(&run.hold) > dur(&run.scan_delay) {
+            // Code review 8.1 (G2): a run whose scans all end inside the
+            // hold serves every file there, none past it, and each within
+            // a bound the code can miss (its scan, plus 10 s of queueing),
+            // not only the hold it is cut off at.
+            assert_eq!(
+                counts.get("served").copied(),
+                Some(run.files),
+                "{} {}: {counts:?}",
+                file.repo_type,
+                run.name
+            );
+            assert!(!counts.contains_key("pending_503"), "{counts:?}");
+            let bound = u64::try_from(dur(&run.scan_delay).as_millis()).unwrap() + 10_000;
+            assert!(
+                this_run["served"].iter().all(|ms| *ms <= bound),
+                "{} {}: served past {bound} ms: {this_run:?}",
+                file.repo_type,
+                run.name
+            );
+        }
         if !run.scan_delays.is_empty() {
             // The gate's own check on the run built to fail it: a scan
             // under the hold is served within it, one over it gets its 503

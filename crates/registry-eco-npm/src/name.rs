@@ -56,11 +56,70 @@ pub fn tarball_name(name: &str, version: &str) -> String {
     format!("{}-{version}.tgz", basename(name))
 }
 
-/// A name a client may publish now: no capitals (npm refuses new names
-/// with them since 2014; upstream names keep theirs).
+/// Node's core modules (`require('module').builtinModules`, Node 22): a
+/// new unscoped package may not take one's name, which `require` would
+/// never reach.
+const CORE_MODULES: &[&str] = &[
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+/// A name a client may publish now (validate-npm-package-name's
+/// `validForNewPackages`): no capitals (npm refuses new names with them
+/// since 2014; upstream names keep theirs), none of `~'!()*` in the name
+/// after the scope, and no core module's name.
 pub fn check_new(name: &str) -> Result<(), String> {
     if name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(format!("`{name}`: new package names may not hold capitals"));
+    }
+    let (scope, base) = split(name);
+    if base.contains(['~', '\'', '!', '(', ')', '*']) {
+        return Err(format!(
+            "`{name}`: new package names may not hold any of ~'!()*"
+        ));
+    }
+    if scope.is_none() && CORE_MODULES.contains(&base) {
+        return Err(format!("`{name}` is the name of a Node.js core module"));
     }
     Ok(())
 }
@@ -125,5 +184,20 @@ mod tests {
         assert_eq!(encoded("@acme/utils"), "@acme%2futils");
         assert!(check_new("JSONStream").is_err());
         assert!(check_new("@acme/utils").is_ok());
+        for bad in [
+            "a~b",
+            "it's",
+            "wow!",
+            "(x)",
+            "@acme/st*r",
+            "fs",
+            "http",
+            "child_process",
+        ] {
+            assert!(check_new(bad).is_err(), "{bad}");
+        }
+        for ok in ["@acme/fs", "fs-extra", "@ac~me/utils"] {
+            assert!(check_new(ok).is_ok(), "{ok}");
+        }
     }
 }

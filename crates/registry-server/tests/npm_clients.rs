@@ -225,6 +225,20 @@ fn project(home: &Path, client: &str, url: &str, token: Option<&str>) -> PathBuf
     dir
 }
 
+/// Takes the test tuning of retries out of `project`: each client then
+/// retries a 503 as it does out of the box.
+fn default_retries(project: &Path) {
+    for (file, line) in [
+        (".npmrc", "fetch-retry-mintimeout=2000\n"),
+        (".yarnrc.yml", "httpRetry: 3\n"),
+    ] {
+        let path = project.join(file);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            std::fs::write(&path, text.replace(line, "")).unwrap();
+        }
+    }
+}
+
 /// `npm install <spec>`, `pnpm add <spec>` or `yarn add <spec>`.
 async fn install(home: &Path, project: &Path, client: &str, spec: &str) -> Run {
     let args: Vec<String> = match client {
@@ -370,6 +384,29 @@ async fn install_auth_and_search_with_real_clients() {
             .filter_map(|p| p["name"].as_str())
             .collect();
         assert_eq!(names, ["@acme/utils", "left-pad-x"], "{}", r.stdout);
+        // Code review 8.1 (G4): `npm install` as it runs out of the box,
+        // its audit on (the bulk-advisory route is story 8.3's), installs.
+        for (repo, token) in [("js", None), ("secret", Some(reader.as_str()))] {
+            let dir = project(home, "npm", &registry_url(&reg, repo), token);
+            let r = client_run(
+                home,
+                &dir,
+                "npm",
+                vec![
+                    "install".into(),
+                    "--audit".into(),
+                    "--no-fund".into(),
+                    "@acme/utils".into(),
+                ],
+            )
+            .await;
+            check(b, "npm", &format!("install-with-audit-{repo}"), &r, true);
+            assert_eq!(
+                installed(&dir, "@acme/utils").as_deref(),
+                Some("1.0.0"),
+                "{repo}"
+            );
+        }
         reg.stop().await;
     }
 }
@@ -463,10 +500,11 @@ async fn wait_held(reg: &Reg, n: usize) {
 }
 
 /// A never-seen package through the npm proxy at the 30 s default hold:
-/// with no scanner running npm's tarball request is held for the hold and
-/// answered 503 (inside npm's 5 min `fetch-timeout`), and npm's own retry
-/// is served once a scanner runs; with one running, each client's first
-/// fetch is served in one request.
+/// with an upstream slower than the hold each client's tarball request is
+/// held for the hold and answered 503 (inside its own timeout), and the
+/// client's own retry, at its default settings, is served once the fetch
+/// is done; with a prompt upstream each client's first fetch is served in
+/// one request.
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_hold_versus_timeout_with_real_clients() {
     clients();
@@ -478,31 +516,40 @@ async fn proxy_hold_versus_timeout_with_real_clients() {
         let work = tempfile::tempdir().unwrap();
         let home = work.path().to_path_buf();
         let url = registry_url(&reg, "npm-proxy");
-        up.add(&Pkg::new("slow-pkg", "1.0.0"));
-        let dir = project(&home, "npm", &url, None);
-        let run = {
-            let (h, d) = (home.clone(), dir.clone());
-            tokio::spawn(async move { install(&h, &d, "npm", "slow-pkg").await })
-        };
-        // npm's tarball request is held, then refused: no scanner runs,
-        // so the hold cannot end any other way.
-        wait_held(&reg, 1).await;
-        let held = Instant::now();
-        wait_held(&reg, 0).await;
-        assert!(
-            held.elapsed() >= Duration::from_secs(29),
-            "the 30 s hold ran out: {:?}",
-            held.elapsed()
-        );
+        // Code review 8.1 (G3): each client, with its own default retry
+        // settings, meets the 503 at the hold and is served on its retry.
+        // The upstream answers its tarball after 35 s, so the first fetch
+        // outlasts the hold; one scanner runs throughout (a stopped one's
+        // pending lease poll would take the next scan with it).
         let _scanner = npm::scan(&reg);
-        let r = run.await.unwrap();
-        check(b, "npm", "503-retry-after-hold", &r, true);
-        assert!(
-            r.ms >= 30_000,
-            "npm waited out the hold first ({} ms)",
-            r.ms
-        );
-        assert_eq!(installed(&dir, "slow-pkg").as_deref(), Some("1.0.0"));
+        for c in CLIENTS {
+            let name = format!("slow-{c}");
+            up.add(&Pkg::new(&name, "1.0.0"));
+            let dir = project(&home, c, &url, None);
+            default_retries(&dir);
+            up.set_file_delay(35_000);
+            let run = {
+                let (h, d, n) = (home.clone(), dir.clone(), name.clone());
+                tokio::spawn(async move { install(&h, &d, c, &n).await })
+            };
+            wait_held(&reg, 1).await;
+            let held = Instant::now();
+            wait_held(&reg, 0).await;
+            assert!(
+                held.elapsed() >= Duration::from_secs(29),
+                "{c}: the 30 s hold ran out: {:?}",
+                held.elapsed()
+            );
+            up.set_file_delay(0);
+            let r = run.await.unwrap();
+            check(b, c, "503-retry-after-hold", &r, true);
+            assert!(
+                r.ms >= 30_000,
+                "{c} waited out the hold first ({} ms)",
+                r.ms
+            );
+            assert_eq!(installed(&dir, &name).as_deref(), Some("1.0.0"), "{c}");
+        }
         for c in CLIENTS {
             let name = format!("fast-{c}");
             up.add(&Pkg::new(&name, "1.0.0"));

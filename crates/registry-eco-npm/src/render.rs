@@ -176,12 +176,18 @@ fn rows<'a>(ctx: &RenderCtx, package: &str, files: &'a [MemberFileView]) -> Vec<
     out
 }
 
-/// `dist-tags`: the upstream's tags whose version is listed, and
+/// `dist-tags`: the upstream's tags whose version is listed and not
+/// yanked, and
 /// `latest` otherwise the newest listed version that is neither a
 /// pre-release nor yanked (else the newest listed).
 fn dist_tags(rows: &[Row<'_>]) -> Map<String, Value> {
     let mut tags: BTreeMap<String, &str> = BTreeMap::new();
     for r in rows {
+        // A version yanked here keeps its pin, never a tag: `latest`
+        // then falls back as below, as it does for a yank of a hosted one.
+        if r.f.yanked {
+            continue;
+        }
         for t in &r.upstream_tags {
             // Rows are oldest first: a tag two versions claim (an
             // observation from before the upstream moved it) names the
@@ -425,6 +431,16 @@ mod tests {
             ),
             (Some("@acme/utils"), Some("1.0.1"), Some("acme"))
         );
+    }
+
+    #[test]
+    fn an_upstream_tag_never_names_a_version_yanked_here() {
+        let mut y = file("2.0.0", json!({}));
+        y.yanked = true;
+        y.facts["upstream"] = json!({ UPSTREAM_TAGS: ["latest", "next"] });
+        let docs = package(&ctx(), "@acme/utils", &[file("1.0.0", json!({})), y]);
+        let a = json_of(&docs, VARIANT_ABBREVIATED);
+        assert_eq!(a["dist-tags"], json!({"latest": "1.0.0"}));
     }
 
     #[test]

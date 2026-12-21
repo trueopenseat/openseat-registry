@@ -150,6 +150,32 @@ async fn crit1_full_and_abbreviated_packuments_are_both_served() {
                 missing.header("www-authenticate")
             );
         }
+        // A private repository's search answer, like its packuments, is
+        // never kept by a shared cache; a public one's may be revalidated.
+        npm::publish(&reg, "secret", &Pkg::new("left-pad-utils", "1.0.0")).await;
+        let reader = common::pypi::token(
+            &reg,
+            "reader",
+            "reader",
+            "default/secret",
+            &[("read", "default/secret")],
+        )
+        .await;
+        let bearer = format!("Bearer {reader}");
+        for (path, auth, want) in [
+            (
+                "/default/secret/-/v1/search?text=left",
+                Some(bearer.as_str()),
+                "private, no-cache",
+            ),
+            ("/default/js/-/v1/search?text=left", None, "no-cache"),
+        ] {
+            let headers: Vec<(&str, &str)> =
+                auth.map(|a| ("authorization", a)).into_iter().collect();
+            let r = reg.get_with(path, &headers).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+            assert_eq!(r.header("cache-control"), Some(want), "{path}");
+        }
         reg.stop().await;
     }
 }
@@ -290,6 +316,21 @@ async fn crit3_the_npmjs_proxy_holds_and_serves() {
             d["versions"]["2.0.0"]["dist"]["integrity"],
             integrity(&newest.tarball())
         );
+        // A proxy's search lists what it holds: the fetched 2.0.0, never
+        // the pre-release its upstream also lists.
+        let mut got = Value::Null;
+        for _ in 0..400 {
+            got = reg
+                .get("/default/npm-proxy/-/v1/search?text=fast-lib")
+                .await
+                .json();
+            if got["objects"][0]["package"]["version"] == "2.0.0" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(got["objects"][0]["package"]["name"], "fast-lib", "{got}");
+        assert_eq!(got["objects"][0]["package"]["version"], "2.0.0", "{got}");
         // Seeding from a package-lock.json, through the CLI.
         let seeded = Pkg::new("@acme/seeded", "3.1.0");
         let other = Pkg::new("other-seed", "0.5.0");
@@ -415,12 +456,18 @@ async fn crit4_virtuals_and_dated_views_work_for_npm() {
         let r = reg.get(&tarball_path("npm", &only_up)).await;
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(r.body, only_up.tarball());
+        // The shadowed version is never served, nor fetched: the hosted
+        // name answers for it, and it has no such version.
         let r = reg.get(&tarball_path("npm", &theirs)).await;
-        assert_ne!(
-            r.status,
-            StatusCode::OK,
-            "the shadowed version is never served"
+        npm_error(&r, StatusCode::NOT_FOUND, "artifact.not_found");
+        assert!(
+            reg.jobs("proxy.fetch")
+                .await
+                .iter()
+                .all(|j| j["payload"]["package"] != "@acme/utils"),
+            "no fetch of the shadowed upstream version"
         );
+        assert!(reg.files("npm-proxy", "@acme/utils").await.is_empty());
         // After midnight: a new version; the day closes.
         clock.set(midnight + DAY_MS + HOUR);
         npm::publish(&reg, "js", &Pkg::new("@acme/utils", "1.1.0")).await;
@@ -535,6 +582,9 @@ async fn crit5_search_finds_published_packages() {
         }
         let r = reg.transition(&ids[4], "quarantine").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        // Yanked below (published while the scanner runs).
+        npm::publish(&reg, "js", &Pkg::new("yanky", "1.0.0")).await;
+        let y = npm::publish(&reg, "js", &Pkg::new("yanky", "1.1.0")).await;
         // Unpublished: staged by a caller who may not publish it (held).
         let stager = common::pypi::token(
             &reg,
@@ -565,6 +615,7 @@ async fn crit5_search_finds_published_packages() {
                     String::from_utf8_lossy(&r.body)
                 );
                 assert_eq!(r.header("content-type"), Some("application/json"));
+                assert_eq!(r.header("cache-control"), Some("no-cache"));
                 r.json()
             }
         };
@@ -602,6 +653,26 @@ async fn crit5_search_finds_published_packages() {
         assert_eq!(names(&search("keywords:util").await), ["@acme/utils"]);
         assert_eq!(names(&search("held").await), Vec::<String>::new());
         assert_eq!(names(&search("quarantined").await), Vec::<String>::new());
+        // A yank shows as npm's `deprecated`, keeps the pin and moves
+        // `latest` and search back to the version before it.
+        let r = reg.transition(&y, "yank").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let d = wait_packument(&reg, "/default/js/yanky", |d| {
+            d["versions"]["1.1.0"]["deprecated"].is_string()
+        })
+        .await;
+        assert_eq!(d["dist-tags"]["latest"], "1.0.0", "{d}");
+        let r = reg.get("/default/js/yanky/-/yanky-1.1.0.tgz").await;
+        assert_eq!(r.status, StatusCode::OK, "a yanked pin still installs");
+        let mut got = Value::Null;
+        for _ in 0..400 {
+            got = search("yanky").await;
+            if got["objects"][0]["package"]["version"] == "1.0.0" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(got["objects"][0]["package"]["version"], "1.0.0", "{got}");
         let page = reg
             .get("/default/js/-/v1/search?text=acme&from=2&size=1")
             .await
@@ -616,9 +687,10 @@ async fn crit5_search_finds_published_packages() {
 
 /// Packuments of busy packages are large (thousands of versions): a proxy
 /// lists every version its upstream does, in both variants, from one
-/// read of the upstream and one decision listing per render (no query
-/// per version); a fetched version renders from its own tarball beside
-/// the rest. The time is reported, never asserted (runner speed).
+/// read of the upstream and one decision listing per render (yank notes
+/// and observation writes are still per file: deferred-work); a fetched
+/// version renders from its own tarball beside the rest. The time is
+/// reported, never asserted (runner speed).
 #[tokio::test(flavor = "multi_thread")]
 async fn large_packuments_render_whole() {
     const N: usize = 2_000;
