@@ -327,10 +327,17 @@ impl SeedRepo for SqlStore {
     }
 
     async fn imports_with_package(&self, repo: RepoId, package: &str) -> StoreResult<Vec<RowId>> {
+        // Review F15: an import a newer one of its date supersedes is read
+        // by no request (`snapshot_import_at`), so it is not re-rendered.
         let rows = sqlx::query(
             "SELECT DISTINCT i.id AS id FROM snapshot_import_versions v
              JOIN snapshot_imports i ON i.id = v.import_id
-             WHERE v.package = $1 AND i.repo_id = $2",
+             WHERE v.package = $1 AND i.repo_id = $2
+               AND NOT EXISTS (
+                 SELECT 1 FROM snapshot_imports n
+                 WHERE n.repo_id = i.repo_id AND n.date = i.date
+                   AND (n.created_at > i.created_at
+                        OR (n.created_at = i.created_at AND n.id > i.id)))",
         )
         .bind(package.to_owned())
         .bind(repo.to_string())
@@ -349,27 +356,97 @@ impl SeedRepo for SqlStore {
         &self,
         import: RowId,
         view_key: &str,
+        seq: i64,
         now: Millis,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
+        // Review F7: the render of the newest seq wins whatever order the
+        // renders finish in, and the generation that lost is deleted (its
+        // blobs are left to blob garbage collection).
         let mut tx = self.begin_write().await?;
-        sqlx::query("UPDATE snapshot_imports SET view_key = $1, updated_at = $2 WHERE id = $3")
+        let row =
+            sqlx::query("SELECT repo_id, view_key, view_seq FROM snapshot_imports WHERE id = $1")
+                .bind(import.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let repo: String = get(&row, "repo_id")?;
+        let old_key: Option<String> = get(&row, "view_key")?;
+        let old_seq: Option<i64> = get(&row, "view_seq")?;
+        let adopted = old_seq.is_none_or(|s| s <= seq);
+        let discard = if adopted {
+            sqlx::query(
+                "UPDATE snapshot_imports SET view_key = $1, view_seq = $2, updated_at = $3 WHERE id = $4",
+            )
             .bind(view_key.to_owned())
+            .bind(seq)
             .bind(now)
             .bind(import.to_string())
             .execute(&mut *tx)
             .await
             .map_err(map_error)?;
+            old_key.filter(|k| k != view_key)
+        } else {
+            Some(view_key.to_owned()).filter(|k| old_key.as_deref() != Some(k.as_str()))
+        };
+        if let Some(key) = discard {
+            sqlx::query("DELETE FROM view_cache WHERE repo_id = $1 AND view_key = $2")
+                .bind(repo)
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        }
         tx.commit().await.map_err(map_error)?;
-        Ok(())
+        Ok(adopted)
     }
 
     async fn record_binary_demand(
         &self,
         demand: &BinaryDemand,
         event: NewEvent,
+        cap: u32,
         now: Millis,
     ) -> StoreResult<bool> {
+        // Review F6: a key recorded today is answered from the readers,
+        // without taking the writer.
+        let seen = sqlx::query(
+            "SELECT 1 AS one FROM binary_demands
+             WHERE repo_id = $1 AND package = $2 AND version = $3 AND wanted = $4 AND day = $5",
+        )
+        .bind(demand.repo_id.to_string())
+        .bind(demand.package.clone())
+        .bind(demand.version.clone())
+        .bind(demand.wanted.clone())
+        .bind(demand.day.clone())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        if seen.is_some() {
+            return Ok(false);
+        }
         let mut tx = self.begin_write().await?;
+        // Rows only deduplicate within a day (the events are the record):
+        // earlier days' rows go, so the table holds one day at most.
+        sqlx::query("DELETE FROM binary_demands WHERE day < $1")
+            .bind(demand.day.clone())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        let held: i64 =
+            sqlx::query("SELECT COUNT(*) AS n FROM binary_demands WHERE day = $1 AND repo_id = $2")
+                .bind(demand.day.clone())
+                .bind(demand.repo_id.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_error)
+                .and_then(|r| get(&r, "n"))?;
+        if held >= i64::from(cap) {
+            tx.commit().await.map_err(map_error)?;
+            return Ok(false);
+        }
         let added = sqlx::query(
             "INSERT INTO binary_demands (repo_id, package, version, wanted, day, created_at)
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
@@ -385,6 +462,7 @@ impl SeedRepo for SqlStore {
         .map_err(map_error)?
         .rows_affected();
         if added != 1 {
+            tx.commit().await.map_err(map_error)?;
             return Ok(false);
         }
         let mut ob = Outbox::new();

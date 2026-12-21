@@ -267,8 +267,48 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
-    out.unwrap_or_else(|e| shaped(t.as_ref(), &e, pending))
+    let choice = matches!(matched.kind, RouteKind::BlobChoice(_));
+    let mut resp = out.unwrap_or_else(|e| shaped(t.as_ref(), &e, pending));
+    if choice {
+        keyed_by_user_agent(&mut resp);
+    }
+    resp
 }
+
+/// Every answer of a route whose file depends on the `User-Agent`, a
+/// refusal or a `304` included, says so (review F2): `Vary: User-Agent`
+/// added to any `Vary` already there, and `Cache-Control: private`, so a
+/// shared cache never hands one client's file (or error) to another.
+/// The identical 401 keeps its own `no-store`.
+fn keyed_by_user_agent(resp: &mut Response) {
+    let h = resp.headers_mut();
+    let mut vary: Vec<String> = h
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if !vary
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case("user-agent") || v == "*")
+    {
+        vary.push("User-Agent".to_owned());
+    }
+    if let Ok(v) = HeaderValue::from_str(&vary.join(", ")) {
+        h.insert(header::VARY, v);
+    }
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    }
+}
+
+/// Demand writes in flight (review F6): a fallback past this many is not
+/// recorded (the next request of the key records it).
+const DEMAND_WRITES: usize = 32;
+
+static DEMAND_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(DEMAND_WRITES);
 
 /// The repository, or the identical `401` when it is private (or does
 /// not exist) and the caller lacks `read` on it (INV-7, AD-46): nothing
@@ -635,6 +675,10 @@ async fn choice_download(
                     wanted = Some((p.filename, p.demand));
                 }
             }
+            // Review F9: the preferred file could not be looked up (an
+            // upstream outage, a proxy hold): the source is still served.
+            // A refusal (4xx: a quarantine) is final.
+            Err(e) if status_of(&e).is_server_error() => {}
             Err(e) => return Err(e),
         }
     }
@@ -643,16 +687,26 @@ async fn choice_download(
     if let Some((filename, demand)) = wanted
         && !head
     {
-        let (repos, repo) = (state.repos.clone(), r.clone());
-        let (package, version) = (m.param("package").to_owned(), m.param("version").to_owned());
-        tokio::spawn(async move {
-            if let Err(e) = repos
-                .record_binary_demand(&repo, &package, &version, &filename, &demand)
-                .await
-            {
-                tracing::warn!(repo = %repo.id, package, error = %e, "recording binary demand failed");
+        // Review F6: a bounded number of writes in flight, never queued.
+        match DEMAND_PERMITS.try_acquire() {
+            Ok(permit) => {
+                let (repos, repo) = (state.repos.clone(), r.clone());
+                let (package, version) =
+                    (m.param("package").to_owned(), m.param("version").to_owned());
+                tokio::spawn(async move {
+                    if let Err(e) = repos
+                        .record_binary_demand(&repo, &package, &version, &filename, &demand)
+                        .await
+                    {
+                        tracing::warn!(repo = %repo.id, package, error = %e, "recording binary demand failed");
+                    }
+                    drop(permit);
+                });
             }
-        });
+            Err(_) => {
+                tracing::debug!(repo = %r.id, "binary demand not recorded: too many writes in flight");
+            }
+        }
     }
     Ok(resp)
 }
@@ -666,8 +720,6 @@ fn choice_headers(resp: &mut Response, headers: &[(String, String)]) {
             resp.headers_mut().insert(k, v);
         }
     }
-    resp.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("User-Agent"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,18 +733,28 @@ async fn download(
     head: bool,
     who: &Downloader<'_>,
 ) -> Result<Response, Error> {
-    let served = state
-        .repos
-        .download_view(
+    let fetch = |range| {
+        state.repos.download_view(
             r,
             view,
             m.param("package"),
             m.param("version"),
             filename,
-            range(headers),
+            range,
             head,
         )
-        .await?;
+    };
+    let mut served = fetch(range(headers)).await?;
+    // Review F13: a range resumes only the file it names (`If-Range`
+    // holds its ETag); any other file is sent whole. A route that picks
+    // the file by `User-Agent` serves different files at one URL.
+    if let Served::Blob(dl) = &served
+        && let Some(cond) = headers.get(header::IF_RANGE)
+        && (dl.body.range.start > 0 || dl.body.range.end < dl.body.total)
+        && cond.as_bytes() != etag(&dl.file.digest).as_bytes()
+    {
+        served = fetch(None).await?;
+    }
     // HEAD sends no bytes and is not logged.
     if !head {
         let key = match &served {

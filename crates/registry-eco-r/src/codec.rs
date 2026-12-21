@@ -196,6 +196,19 @@ pub(crate) fn listing_time(text: &str) -> Option<registry_types::Millis> {
     Some(day + ((h * 60 + m) * 60 + sec) * 1000)
 }
 
+/// `text` past leading whitespace and markup: Apache's table listing (the
+/// one CRAN serves) puts `</td><td align="right">` between a link and its
+/// time (review F5).
+fn after_tags(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        match text.strip_prefix('<').and_then(|t| t.split_once('>')) {
+            Some((_, rest)) => text = rest,
+            None => return text,
+        }
+    }
+}
+
 /// The key under an observation's meta that says the upstream's index no
 /// longer lists the file (review F16): it is downloadable under `Archive/`
 /// only, and a proxy in `upstream` index mode lists in `PACKAGES` exactly
@@ -230,7 +243,7 @@ fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
         // 5.3): the file's upload time, which archive-date imports read.
         let upload_time = chunk
             .split_once("</a>")
-            .and_then(|(_, rest)| listing_time(rest.trim_start()));
+            .and_then(|(_, rest)| listing_time(after_tags(rest)));
         let file = href.rsplit('/').next().unwrap_or(href);
         let Some(version) = file
             .strip_prefix(&prefix)
@@ -512,6 +525,13 @@ mod tests {
         let got = archive_links("xml2", html);
         assert_eq!(got[0].upload_time, listing_time("2015-04-20 20:43"));
         assert_eq!(got[1].upload_time, None);
+        // Review F5: CRAN's Archive listing is Apache's HTML table.
+        let table = r#"<tr><td valign="top"><img src="/icons/compressed.gif" alt="[   ]"></td><td><a href="xml2_0.1.0.tar.gz">xml2_0.1.0.tar.gz</a></td><td align="right">2015-04-20 20:43  </td><td align="right"> 72K</td><td>&nbsp;</td></tr>
+<tr><td valign="top"><img src="/icons/compressed.gif" alt="[   ]"></td><td><a href="xml2_0.1.1.tar.gz">xml2_0.1.1.tar.gz</a></td><td align="right">2015-06-30 08:10  </td><td align="right"> 73K</td><td>&nbsp;</td></tr>"#;
+        let got = archive_links("xml2", table);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].upload_time, listing_time("2015-04-20 20:43"));
+        assert_eq!(got[1].upload_time, listing_time("2015-06-30 08:10"));
         let idx = CranCodec
             .parse_index(b"Package: xml2\nVersion: 1.6.0\nPublished: 2026-06-22 15:40:02 UTC\n\nPackage: cli\nVersion: 3.6.0\n")
             .unwrap();

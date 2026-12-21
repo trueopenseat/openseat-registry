@@ -4,6 +4,7 @@
 FROM scratch
 COPY openseat-registry /usr/bin/openseat-registry
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY LICENSE NOTICE /usr/share/licenses/openseat-registry/
 COPY --chown=65532:65532 data/ /var/lib/openseat-registry/
 USER 65532:65532
 EXPOSE 8470

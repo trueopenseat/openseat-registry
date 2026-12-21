@@ -307,6 +307,86 @@ async fn crit1_binaries_arrive_by_user_agent_on_ppm_paths() {
                 .await;
             refused(&r, StatusCode::NOT_FOUND, "request.not_found");
         }
+        let file = "/default/internal-r/__linux__/noble/latest/src/contrib/acmeutils_1.2.0.tar.gz";
+        // Review F2: every answer is keyed by User-Agent and kept out of
+        // shared caches.
+        for ua in [Some(R45), None] {
+            let got = ua_get(&reg, file, ua).await;
+            assert_eq!(got.header("vary"), Some("User-Agent"), "{ua:?}");
+            assert_eq!(got.header("cache-control"), Some("private"), "{ua:?}");
+        }
+        // Review F13: a range resumes only the file its `If-Range` names.
+        let src_etag = ua_get(&reg, file, None)
+            .await
+            .header("etag")
+            .unwrap()
+            .to_owned();
+        let bin_etag = ua_get(&reg, file, Some(R45))
+            .await
+            .header("etag")
+            .unwrap()
+            .to_owned();
+        assert_ne!(src_etag, bin_etag);
+        let ranged = |cond: String| {
+            let reg = &reg;
+            async move {
+                reg.get_with(
+                    file,
+                    &[
+                        ("user-agent", R45),
+                        ("range", "bytes=0-9"),
+                        ("if-range", cond.as_str()),
+                    ],
+                )
+                .await
+            }
+        };
+        let whole = ranged(src_etag.clone()).await;
+        assert_eq!(whole.status, StatusCode::OK, "another file is sent whole");
+        assert_eq!(whole.body, bin);
+        let part = ranged(bin_etag.clone()).await;
+        assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.body, bin[..10]);
+        // Review G3: PPM's binary repositories (pak reads them beside a
+        // `__linux__` URL) are the canonical binary docs and files.
+        let binrepo = "/default/r/latest/bin/linux/4.5-noble/contrib/4.5";
+        let idx = reg
+            .wait_text(&format!("{binrepo}/PACKAGES"), |t| t.contains("acmeutils"))
+            .await;
+        assert_eq!(stanzas(&idx)["acmeutils"]["Version"], "1.2.0");
+        assert_eq!(
+            reg.get(&format!("{binrepo}/PACKAGES.gz")).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            reg.get(&format!("{binrepo}/acmeutils_1.2.0.tar.gz"))
+                .await
+                .body,
+            bin
+        );
+        for (path, code) in [
+            // The two R minors of a path must agree.
+            (
+                "/default/r/latest/bin/linux/4.5-noble/contrib/4.4/PACKAGES",
+                "request.not_found",
+            ),
+            // No binary for that R.
+            (
+                "/default/r/latest/bin/linux/4.4-noble/contrib/4.4/acmeutils_1.2.0.tar.gz",
+                "artifact.not_found",
+            ),
+            // Review F1: an encoded separator is no route, never a path.
+            (
+                "/default/internal-r/bin/linux/ubuntu-24.04-x86_64/4.5%2F..%2F4.5/src/contrib/acmeutils_1.2.0.tar.gz",
+                "request.not_found",
+            ),
+            (
+                "/default/r/latest/bin/linux/4.5-noble/contrib/4.5/..%2Facmeutils_1.2.0.tar.gz",
+                "request.not_found",
+            ),
+        ] {
+            refused(&reg.get(path).await, StatusCode::NOT_FOUND, code);
+        }
         // The canonical path stays the canonical form.
         let canon = "/default/internal-r/bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib";
         assert_eq!(
@@ -349,6 +429,19 @@ async fn crit1_binaries_arrive_by_user_agent_on_ppm_paths() {
             .get("/default/r/__linux__/noble/2020-01-01/src/contrib/PACKAGES")
             .await;
         refused(&r, StatusCode::NOT_FOUND, "snapshot.before_observation");
+        // Review G13: a day not closed yet answers as `@<that day>` does.
+        let today = "2030-04-15";
+        let ppm = reg
+            .get(&format!(
+                "/default/r/__linux__/noble/{today}/src/contrib/PACKAGES"
+            ))
+            .await;
+        let at = reg
+            .get(&format!("/default/r@{today}/src/contrib/PACKAGES"))
+            .await;
+        refused(&ppm, at.status, "snapshot.not_closed");
+        assert_eq!(at.header("x-openseat-error"), Some("snapshot.not_closed"));
+        assert_eq!(ppm.body, at.body);
 
         // The binary inherits its source's quarantine: refused, never a
         // fallback to another file.
@@ -356,11 +449,11 @@ async fn crit1_binaries_arrive_by_user_agent_on_ppm_paths() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         let file = "/default/r/__linux__/noble/latest/src/contrib/acmeutils_1.2.0.tar.gz";
         for ua in [Some(R45), None] {
-            refused(
-                &ua_get(&reg, file, ua).await,
-                StatusCode::FORBIDDEN,
-                "artifact.quarantined",
-            );
+            let got = ua_get(&reg, file, ua).await;
+            refused(&got, StatusCode::FORBIDDEN, "artifact.quarantined");
+            // Review F2: a refusal is keyed by User-Agent too.
+            assert_eq!(got.header("vary"), Some("User-Agent"), "{ua:?}");
+            assert_eq!(got.header("cache-control"), Some("private"), "{ua:?}");
         }
         reg.stop().await;
     }
@@ -459,6 +552,126 @@ async fn crit2_a_fallback_is_a_demand_signal_once_a_day() {
             "{}",
             r.json()
         );
+        // Review G6: a fallback through a virtual is one record, made
+        // against the repository the client asked (the virtual), with the
+        // file it wanted.
+        let v = create(&reg, "r", "virtual", json!({ "members": ["internal-r"] })).await;
+        assert_eq!(v.status, StatusCode::CREATED, "{}", v.json());
+        let virtual_id = v.json()["id"].as_str().unwrap().to_owned();
+        let r42 = "R (4.2.3 x86_64-pc-linux-gnu x86_64 linux-gnu)";
+        let via = "/default/r/__linux__/noble/latest/src/contrib/acmeutils_1.2.0.tar.gz";
+        for _ in 0..2 {
+            assert_eq!(
+                ua_get(&reg, via, Some(r42)).await.header("x-package-type"),
+                Some("source")
+            );
+        }
+        let got = wait_demands(&reg, start, 5).await;
+        assert_eq!(got[4]["repo_id"], virtual_id.as_str(), "{}", got[4]);
+        assert_eq!(got[4]["payload"]["r_minor"], "4.2");
+        assert_eq!(
+            got[4]["payload"]["filename"],
+            "ubuntu-24.04-x86_64/4.2/acmeutils_1.2.0.tar.gz"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(demands(&reg, start).await.len(), 5, "no double count");
+        reg.stop().await;
+    }
+}
+
+/// Review F9: on a proxy, a missing binary is looked up upstream; when
+/// the upstream is down, the stored source is still served (only a
+/// refusal is final).
+#[tokio::test(flavor = "multi_thread")]
+async fn review_an_upstream_outage_still_serves_the_source() {
+    for b in backends() {
+        let (reg, _clock) = start_at_day(b).await;
+        let up = CranUpstream::start().await;
+        let source = up.add_package("oldpkg", "2.0", "");
+        let r = create(
+            &reg,
+            "cran-proxy",
+            "proxy",
+            json!({ "upstream": { "url": up.url } }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let file = "/default/cran-proxy/__linux__/noble/latest/src/contrib/oldpkg_2.0.tar.gz";
+        reg.wait_text(file, |_| true).await;
+        assert_eq!(reg.get(file).await.body, source);
+        reg.settle().await;
+        up.stop();
+        // Past the refresh gap, a binary lookup reads the upstream again.
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        let got = ua_get(&reg, file, Some(R44)).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", text(&got));
+        assert_eq!(got.body, source);
+        assert_eq!(got.header("x-package-type"), Some("source"));
+        reg.stop().await;
+    }
+}
+
+/// Review G7 (INV-7): a private repository's PPM paths and sysreqs API
+/// answer the anonymous caller exactly as a repository that does not
+/// exist; a reader gets them, kept out of shared caches.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_private_ppm_paths_answer_the_uniform_401() {
+    for b in backends() {
+        let (reg, _clock) = start_at_day(b).await;
+        let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+        assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "secret-r", "kind": "hosted", "repo_type": "cran",
+                        "visibility": "private", "config": {} }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        publish(
+            &reg,
+            "secret-r",
+            "xmltool",
+            "1.0.0",
+            "SystemRequirements: libxml2\n",
+        )
+        .await;
+        reg.settle().await;
+        for rest in [
+            "__linux__/noble/latest/src/contrib/PACKAGES",
+            "__linux__/noble/latest/src/contrib/xmltool_1.0.0.tar.gz",
+            "__linux__/noble/2030-04-01/src/contrib/PACKAGES",
+            "latest/bin/linux/4.5-noble/contrib/4.5/PACKAGES",
+            "__api__/repos/1/sysreqs?pkgname=xmltool&distribution=ubuntu&release=24.04",
+            "__api__/repos/1/sysreqs?pkgname=nosuch&distribution=ubuntu&release=24.04",
+        ] {
+            for ua in [Some(R45), None] {
+                let private = ua_get(&reg, &format!("/default/secret-r/{rest}"), ua).await;
+                let missing = ua_get(&reg, &format!("/default/no-such-repo/{rest}"), ua).await;
+                assert_eq!(
+                    private.status,
+                    StatusCode::UNAUTHORIZED,
+                    "{rest}: {}",
+                    text(&private)
+                );
+                assert_eq!(private.status, missing.status, "{rest}");
+                assert_eq!(
+                    private.header("www-authenticate"),
+                    missing.header("www-authenticate"),
+                    "{rest}"
+                );
+                assert_eq!(private.body, missing.body, "{rest}");
+            }
+        }
+        let r = reg
+            .admin_get("/default/secret-r/__api__/repos/1/sysreqs?pkgname=xmltool&distribution=ubuntu&release=24.04")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+        assert_eq!(r.header("cache-control"), Some("private, no-cache"));
+        assert_eq!(
+            r.json()["requirements"][0]["requirements"]["packages"],
+            json!(["libxml2-dev"])
+        );
         reg.stop().await;
     }
 }
@@ -471,7 +684,7 @@ async fn crit2_a_fallback_is_a_demand_signal_once_a_day() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crit3_the_sysreqs_api_answers_per_target() {
     for b in backends() {
-        let (reg, _clock) = start_at_day(b).await;
+        let (reg, clock) = start_at_day(b).await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "xmltool", "0.9.0", "").await;
         publish(
@@ -569,6 +782,77 @@ async fn crit3_the_sysreqs_api_answers_per_target() {
             json!(["apt-get install -y libxml2-dev"])
         );
         assert_eq!(j["rules_version"], rules);
+        // Review F10: the field matched against every rule is bounded.
+        let long = format!(
+            "Package: big\nVersion: 1.0\nSystemRequirements: {}\n",
+            "libxml2 ".repeat(3_000)
+        );
+        let r = reg
+            .send(
+                reg.http
+                    .post(format!(
+                        "{}{api}?distribution=ubuntu&release=24.04",
+                        reg.base
+                    ))
+                    .body(long),
+            )
+            .await;
+        refused(&r, StatusCode::BAD_REQUEST, "request.invalid");
+        // Review F18: a rule that needs commands and no packages (chromium
+        // on Ubuntu 24.04 adds a PPA) is an answer, not `[]`.
+        publish(
+            &reg,
+            "internal-r",
+            "webshot",
+            "1.0.0",
+            "SystemRequirements: chromium\n",
+        )
+        .await;
+        let j = reg
+            .get(&format!(
+                "{api}?pkgname=webshot&distribution=ubuntu&release=24.04"
+            ))
+            .await
+            .json();
+        let steps = &j["requirements"][0]["requirements"];
+        assert_eq!(j["requirements"][0]["name"], "webshot", "{j}");
+        assert!(!steps["pre_install"].as_array().unwrap().is_empty(), "{j}");
+        // Review G8: through a virtual, and a dated view's version.
+        let v = create(&reg, "r", "virtual", json!({ "members": ["internal-r"] })).await;
+        assert_eq!(v.status, StatusCode::CREATED, "{}", v.json());
+        reg.settle().await;
+        let q = "pkgname=xmltool&distribution=ubuntu&release=24.04";
+        let j = reg
+            .get(&format!("/default/r/__api__/repos/1/sysreqs?{q}"))
+            .await
+            .json();
+        assert_eq!(j["version"], "1.0.0", "{j}");
+        assert_eq!(
+            j["requirements"][0]["requirements"]["packages"],
+            json!(["libxml2-dev"])
+        );
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        publish(&reg, "internal-r", "xmltool", "2.0.0", "").await;
+        reg.settle().await;
+        let live = reg
+            .get(&format!("/default/r/__api__/repos/1/sysreqs?{q}"))
+            .await
+            .json();
+        assert_eq!(live["version"], "2.0.0", "{live}");
+        assert_eq!(live["requirements"], json!([]));
+        for path in [
+            format!("/default/r@{DAY}/__api__/repos/1/sysreqs?{q}"),
+            format!("/default/internal-r@{DAY}/__api__/repos/1/sysreqs?{q}"),
+        ] {
+            let j = reg.get(&path).await.json();
+            assert_eq!(j["version"], "1.0.0", "{path}: {j}");
+            assert_eq!(
+                j["requirements"][0]["requirements"]["packages"],
+                json!(["libxml2-dev"]),
+                "{path}"
+            );
+        }
         reg.stop().await;
     }
 }
@@ -655,6 +939,8 @@ async fn crit4_an_admin_fills_history_before_observation() {
                 "request.invalid",
             ),
             (json!({ "top": 10, "as_of": d30 }), "request.invalid"),
+            // Review F14: an import lists at least one package.
+            (json!({ "packages": [], "as_of": d30 }), "request.invalid"),
         ] {
             let r = reg.post(seeds, body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
@@ -768,7 +1054,8 @@ async fn crit4_an_admin_fills_history_before_observation() {
         std::fs::write(
             &lock,
             r#"{"R": {"Version": "4.3.3"}, "Packages": {
-                 "other": {"Package": "other", "Version": "0.1", "Source": "Repository", "Repository": "CRAN"}}}"#,
+                 "other": {"Package": "other", "Version": "0.1", "Source": "Repository", "Repository": "CRAN"},
+                 "oldpkg": {"Package": "oldpkg", "Version": "2.0", "Source": "Repository", "Repository": "CRAN"}}}"#,
         )
         .unwrap();
         let client = registry_cli::Client::new(&reg.base, Some(reg.token.clone()));
@@ -784,6 +1071,9 @@ async fn crit4_an_admin_fills_history_before_observation() {
             .unwrap()
             .unwrap();
         assert_eq!(out["state"], "done", "{out}");
+        // Review F3: a pin published after the date (oldpkg 2.0, of
+        // 2030-04-10) is not backdated into it.
+        assert_eq!(out["unknown"], json!(["oldpkg==2.0"]), "{out}");
         let path = "/default/cran-proxy@2030-02-10/src/contrib/PACKAGES";
         let index = wait_listed(&reg, path, "other", "0.1").await;
         assert_eq!(stanzas(&index).len(), 1, "{index}");
@@ -815,6 +1105,93 @@ async fn crit4_an_admin_fills_history_before_observation() {
             .await;
         }
         assert_eq!(up.paths().len(), n, "a dated read contacts no upstream");
+
+        // Review G10: an imported file follows its live decision on every
+        // dated path, and the import's index follows it.
+        let f = reg
+            .files("cran-proxy", "oldpkg")
+            .await
+            .into_iter()
+            .find(|f| f["artifact"]["version"] == "1.0")
+            .unwrap();
+        let r = reg
+            .transition(f["id"].as_str().unwrap(), "quarantine")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for path in [
+            format!("/default/cran-proxy@{d30}/src/contrib/oldpkg_1.0.tar.gz"),
+            format!("/default/cran-proxy/__linux__/noble/{d30}/src/contrib/oldpkg_1.0.tar.gz"),
+        ] {
+            refused(
+                &ua_get(&reg, &path, Some(R45)).await,
+                StatusCode::FORBIDDEN,
+                "artifact.quarantined",
+            );
+        }
+        reg.wait_text(
+            &format!("/default/cran-proxy@{d30}/src/contrib/PACKAGES"),
+            |t| !stanzas(t).contains_key("oldpkg") && stanzas(t).contains_key("other"),
+        )
+        .await;
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review F4, F5 and G9: against CRAN's real layout (no `Published:` in
+/// `PACKAGES`, the Archive listing an HTML table), a bare name resolves
+/// from the archived versions' listing times while a newer archived
+/// version shows the current one came later; when the current version
+/// may already have been current, the date is unresolved (`unknown`),
+/// never an older version picked silently.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_an_archive_date_resolves_against_crans_layout() {
+    for b in backends() {
+        let (reg, _clock) = start_at_day(b).await;
+        let up = history_upstream().await;
+        up.set_like_cran(true);
+        let r = create(
+            &reg,
+            "cran-proxy",
+            "proxy",
+            json!({ "upstream": { "url": up.url } }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("oldpkg")
+        })
+        .await;
+        let seeds = "/api/v1/orgs/default/repos/cran-proxy/seeds";
+        let import = |date: &'static str| {
+            let reg = &reg;
+            async move {
+                let r = reg
+                    .post(
+                        seeds,
+                        json!({ "packages": [{ "name": "oldpkg" }], "as_of": date }),
+                    )
+                    .await;
+                assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+                let location = r.header("location").unwrap().to_owned();
+                wait_seed(reg, &location).await
+            }
+        };
+        // 1.1 (archived, 2030-03-20) came after 2030-03-15: 1.0 was current.
+        let done = import("2030-03-15").await;
+        assert_eq!(done["unknown"], json!([]), "{done}");
+        let index = wait_listed(
+            &reg,
+            "/default/cran-proxy@2030-03-15/src/contrib/PACKAGES",
+            "oldpkg",
+            "1.0",
+        )
+        .await;
+        assert_eq!(stanzas(&index).len(), 1);
+        // On 2030-04-12 the current 2.0 (2030-04-10, untimed here) may
+        // have been current: nothing is picked.
+        let done = import("2030-04-12").await;
+        assert_eq!(done["unknown"], json!(["oldpkg"]), "{done}");
         reg.stop().await;
         up.stop();
     }
@@ -861,17 +1238,88 @@ async fn a_root_render_splices_only_changed_parts() {
                 .await,
         );
         assert_eq!(stanzas(&ppm).len(), 20);
+
+        // Review G11: a removal shifts every later part; the gzip follows
+        // the spliced body; a lost layout reads every part and assembles
+        // the same bytes.
+        let gunzip = |b: &[u8]| {
+            use std::io::Read;
+            let mut out = String::new();
+            flate2::read::GzDecoder::new(b)
+                .read_to_string(&mut out)
+                .unwrap();
+            out
+        };
+        let id = reg
+            .files("internal-r", "pkg07")
+            .await
+            .into_iter()
+            .next()
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let r = reg.transition(&id, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let after = reg.wait_text(path, |t| stanzas(t).len() == 19).await;
+        reg.settle().await;
+        let s = stanzas(&after);
+        assert!(!s.contains_key("pkg07"));
+        for n in names.iter().filter(|n| *n != "pkg07") {
+            let v = if n == "pkg05" { "1.1.0" } else { "1.0.0" };
+            assert_eq!(s[n.as_str()]["Version"], v, "{n} after the removal");
+            assert_eq!(
+                s[n.as_str()]["MD5sum"],
+                common::cran_upstream::md5_hex(&source_package(n, v, ""))
+            );
+        }
+        let after = text(&reg.get(path).await);
+        assert_eq!(gunzip(&reg.get(&format!("{path}.gz")).await.body), after);
+        let ppm_path = "/default/internal-r/__linux__/noble/latest/src/contrib/PACKAGES";
+        let ppm = text(&reg.get(ppm_path).await);
+        assert_eq!(stanzas(&ppm).len(), 19);
+        assert_eq!(gunzip(&reg.get(&format!("{ppm_path}.gz")).await.body), ppm);
+        // The layouts are lost: the next render reads every part.
+        let mut db = common::writable_db(&reg).await;
+        sqlx::query("DELETE FROM index_docs WHERE variant = 'layout'")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        {
+            use sqlx::Connection;
+            db.close().await.unwrap();
+        }
+        let (read2, _) = reg.state().repos.aggregate_parts();
+        publish(&reg, "internal-r", "pkg08", "1.1.0", "").await;
+        let index = reg
+            .wait_text(path, |t| stanzas(t)["pkg08"]["Version"] == "1.1.0")
+            .await;
+        reg.settle().await;
+        let (read3, _) = reg.state().repos.aggregate_parts();
+        assert!(read3 - read2 >= 38, "read {} parts", read3 - read2);
+        let s = stanzas(&index);
+        assert_eq!(s.len(), 19);
+        assert_eq!(s["pkg08"]["Version"], "1.1.0");
+        for n in names.iter().filter(|n| *n != "pkg07" && *n != "pkg08") {
+            assert_eq!(s[n.as_str()], stanzas(&after)[n.as_str()], "{n}");
+        }
+        assert_eq!(gunzip(&reg.get(&format!("{path}.gz")).await.body), index);
         reg.stop().await;
     }
 }
 
-/// The story's high-risk check: a session recorded against Posit Package
-/// Manager (`tests/fixtures/ppm-session.json`: the User-Agents real R
+/// The story's high-risk check: PPM's answers to a recorded set of
+/// requests (`tests/fixtures/ppm-session.json`: the User-Agents real R
 /// 4.3.3 `install.packages`, with and without PPM's `HTTPUserAgent`
-/// option, and pak 0.11.2 sent, and other platforms', each with the
-/// package type and binary tag PPM answered) is replayed against a
-/// Registry holding the same packages with binaries for the targets PPM
-/// had: every request gets the type (and tag) PPM gave, live and dated.
+/// option, and pak 0.11.2 sent, captured against a local server, plus
+/// other platforms' User-Agents; each with the package type and binary
+/// tag PPM answered on 2026-12-21) are replayed against a Registry
+/// holding the same packages with binaries for the targets PPM had:
+/// every request gets the type (and tag) PPM gave, live and dated. Then
+/// (review G1) decoy binaries for every target and R minor a recorded R
+/// User-Agent names: the requests PPM answered with the source for want
+/// of a binary get it, and those without an R User-Agent still get the
+/// source.
 #[tokio::test(flavor = "multi_thread")]
 async fn ppm_replay_gives_the_package_type_ppm_gave() {
     let recorded: Value = serde_json::from_str(include_str!("fixtures/ppm-session.json")).unwrap();
@@ -957,6 +1405,84 @@ async fn ppm_replay_gives_the_package_type_ppm_gave() {
                 r["binary_tag"].as_str(),
                 "{r}"
             );
+        }
+        // Review G1: decoys, so the answer is the User-Agent's, not the
+        // files'.
+        let r_of = |ua: &str| -> Option<(String, String)> {
+            let rest = &ua[ua.find("R (")? + 3..];
+            let mut w = rest.split(' ');
+            let version = w.next()?;
+            w.next()?;
+            let arch = w.next()?.trim_end_matches(')');
+            let mut v = version.split('.');
+            Some((format!("{}.{}", v.next()?, v.next()?), arch.to_owned()))
+        };
+        let latest: Vec<&Value> = requests
+            .iter()
+            .filter(|r| parse(r["path"].as_str().unwrap()).0 == "latest")
+            .collect();
+        let mut decoys = std::collections::BTreeSet::new();
+        for r in &latest {
+            let path = r["path"].as_str().unwrap();
+            let (_, pkg, version) = parse(path);
+            let Some((rminor, arch)) = r_of(r["user_agent"].as_str().unwrap()) else {
+                continue;
+            };
+            let distro = path.split('/').nth(1).unwrap();
+            let tag = if arch == "aarch64" { "-arm64" } else { "" };
+            let (target, _) = target_of(&format!("{rminor}-{distro}{tag}"));
+            if !binaries.contains(&(
+                "latest".to_owned(),
+                pkg.clone(),
+                version.clone(),
+                target.clone(),
+                rminor.clone(),
+            )) {
+                decoys.insert((pkg, version, target, rminor));
+            }
+        }
+        assert!(
+            decoys.len() >= 2,
+            "the replay names targets PPM had none for"
+        );
+        for (pkg, version, target, rminor) in &decoys {
+            derived_binary(
+                &reg,
+                "cran",
+                pkg,
+                &format!("{target}/{rminor}/{pkg}_{version}.tar.gz"),
+                binary_package(pkg, version, &format!("{rminor}.0")),
+                &sources[&(pkg.clone(), version.clone())],
+            )
+            .await;
+        }
+        reg.settle().await;
+        for r in &latest {
+            let path = r["path"].as_str().unwrap();
+            let ua = r["user_agent"].as_str().unwrap();
+            let got = ua_get(
+                &reg,
+                &format!("/default/cran/{path}"),
+                (!ua.is_empty()).then_some(ua),
+            )
+            .await;
+            assert_eq!(got.status, StatusCode::OK, "{r}");
+            match r_of(ua) {
+                // No R User-Agent: the source, whatever binaries exist.
+                None => {
+                    assert_eq!(got.header("x-package-type"), Some("source"), "{r}");
+                }
+                Some((rminor, arch)) => {
+                    let distro = path.split('/').nth(1).unwrap();
+                    let tag = if arch == "aarch64" { "-arm64" } else { "" };
+                    assert_eq!(got.header("x-package-type"), Some("binary"), "{r}");
+                    assert_eq!(
+                        got.header("x-package-binary-tag"),
+                        Some(format!("{rminor}-{distro}{tag}").as_str()),
+                        "{r}"
+                    );
+                }
+            }
         }
         reg.stop().await;
     }

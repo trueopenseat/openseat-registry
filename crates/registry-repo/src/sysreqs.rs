@@ -128,6 +128,16 @@ pub fn rules() -> &'static Rules {
     RULES.get_or_init(|| Rules::parse(VENDORED).unwrap_or_else(|e| panic!("{e}")))
 }
 
+/// Whether `name` is a system package name a shell takes as one word:
+/// `^[A-Za-z0-9._+:-]+$`, not starting with `-` (review F11).
+fn package_is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b':' | b'-'))
+}
+
 fn push_unique(v: &mut Vec<String>, s: String) {
     if !v.contains(&s) {
         v.push(s);
@@ -149,6 +159,19 @@ impl Rules {
                         .map_err(|e| format!("sysreqs rule {}: pattern {p}: {e}", r.name))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // Review F11: package names are joined into a shell command a
+            // client runs as root, so each is one plain word.
+            if let Some(bad) = r
+                .dependencies
+                .iter()
+                .flat_map(|d| &d.packages)
+                .find(|p| !package_is_plain(p))
+            {
+                return Err(format!(
+                    "sysreqs rule {}: package name {bad:?} is not a plain package name",
+                    r.name
+                ));
+            }
             let deps = r
                 .dependencies
                 .into_iter()
@@ -314,6 +337,62 @@ mod tests {
         assert_eq!(got.install_scripts, ["dnf install -y libxml2-devel"]);
         assert_eq!(r.resolve("", &rhel), Resolution::default());
         assert_eq!(r.resolve("nothing known here", &rhel).packages.len(), 0);
+    }
+
+    #[test]
+    fn every_distribution_carries_the_rules_licence() {
+        // Review F12: the rules are embedded in the binary, so their MIT
+        // notice travels with every copy: NOTICE holds the text itself
+        // (the tarball, deb and rpm ship NOTICE) and the image ships it.
+        let licence = include_str!("../data/sysreqs-rules.LICENSE");
+        let notice = include_str!("../../../NOTICE");
+        assert!(
+            notice.contains(licence.trim_end()),
+            "NOTICE lacks the MIT text"
+        );
+        let image = include_str!("../../../packaging/oci/Containerfile");
+        assert!(
+            image.contains("COPY LICENSE NOTICE /usr/share/licenses/openseat-registry/"),
+            "the image ships no notices"
+        );
+        let build = include_str!("../../../scripts/build-release.sh");
+        assert!(build.contains(r#"install -m 0644 LICENSE NOTICE "$ctx/""#));
+    }
+
+    #[test]
+    fn a_package_name_a_shell_would_split_is_refused() {
+        // Review F11.
+        let file = |pkg: &str| {
+            serde_json::json!({
+                "source": "https://github.com/r-hub/r-system-requirements",
+                "commit": "0123456789abcdef",
+                "date": "2026-12-01",
+                "systems": [{"os": "linux", "distribution": "ubuntu", "versions": ["24.04"]}],
+                "rules": [{
+                    "name": "x",
+                    "patterns": ["x"],
+                    "dependencies": [{
+                        "packages": [pkg],
+                        "constraints": [{"os": "linux", "distribution": "ubuntu"}]
+                    }]
+                }]
+            })
+            .to_string()
+        };
+        assert!(Rules::parse(&file("libxml2-dev")).is_ok());
+        assert!(Rules::parse(&file("libstdc++-devel")).is_ok());
+        for bad in [
+            "a; rm -rf /",
+            "$(id)",
+            "a b",
+            "`id`",
+            "-y",
+            "",
+            "a|b",
+            "a\nb",
+        ] {
+            assert!(Rules::parse(&file(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

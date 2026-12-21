@@ -852,7 +852,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             wanted: serde_json::to_string(wanted).unwrap_or_default(),
             day: registry_types::time::utc_date(now),
         };
-        Ok(self.store.record_binary_demand(&demand, event, now).await?)
+        Ok(self
+            .store
+            .record_binary_demand(&demand, event, MAX_DEMAND_KEYS_PER_DAY, now)
+            .await?)
     }
 
     /// Renders and stores `repo`'s root docs now, in the caller's task
@@ -1295,7 +1298,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             for (pkg, digest) in wanted {
                 let reused = previous.as_ref().and_then(|(layout, body)| {
                     let at = layout.get(pkg).filter(|p| p.digest == *digest)?;
-                    body.get(at.offset..at.offset + at.len).map(<[u8]>::to_vec)
+                    part_bytes(body, at)
                 });
                 let counter = if reused.is_some() {
                     &self.parts_spliced
@@ -1541,6 +1544,10 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 }
 
+/// The most binary-demand keys one repository records a UTC day (review
+/// F6): past it, fallbacks that day are served and not recorded.
+pub const MAX_DEMAND_KEYS_PER_DAY: u32 = 10_000;
+
 /// Renders an import's view (story 5.3), debounced as root renders are:
 /// the renders a seed's fetches cause share one.
 pub(crate) fn import_render_job(
@@ -1682,6 +1689,13 @@ pub(crate) fn layouts(
     out
 }
 
+/// The bytes `at` names in a previous body; `None` when they are not
+/// there (review F17: a corrupt layout is a miss, never a panic).
+fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
+    let end = at.offset.checked_add(at.len)?;
+    body.get(at.offset..end).map(<[u8]>::to_vec)
+}
+
 /// One aggregate doc's body: its parts in package order, joined.
 fn assemble_one(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     let mut body = Vec::new();
@@ -1773,5 +1787,19 @@ mod tests {
         assert!(if_none_match_hits(&format!("\"x\", {tag}"), &tag));
         assert!(if_none_match_hits("*", &tag));
         assert!(!if_none_match_hits("\"sha256:00\"", &tag));
+    }
+
+    #[test]
+    fn a_corrupt_layout_reuses_nothing() {
+        let d = registry_blob::digest_of(b"x");
+        let body = b"Package: a\n\nPackage: b\n";
+        let at = |offset, len| PartAt {
+            digest: d,
+            offset,
+            len,
+        };
+        assert_eq!(part_bytes(body, &at(0, 11)).as_deref(), Some(&body[..11]));
+        assert_eq!(part_bytes(body, &at(12, 99)), None);
+        assert_eq!(part_bytes(body, &at(usize::MAX, 2)), None);
     }
 }

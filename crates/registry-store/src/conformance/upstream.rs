@@ -579,10 +579,85 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
             .unwrap()
             .is_empty()
     );
-    s.set_import_view_key(id, "i:key:1", T0 + 9).await.unwrap();
+    // Review F15: of two imports of one date, only the newer re-renders.
+    for (imp, pkg) in [(&imports[1], "xml2"), (&imports[2], "xml2")] {
+        s.add_import_versions(imp.id, &pairs(&[(pkg, "1.3.6")]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.imports_with_package(r.id, "xml2").await.unwrap(), {
+        let mut v = vec![id, imports[2].id];
+        v.sort();
+        v
+    });
+
+    // Review F7: the newest seq's key wins whatever order renders end in,
+    // and the losing generation's view docs are deleted.
+    let view_doc = |key: &str| ViewDoc {
+        id: RowId::new(),
+        repo_id: r.id,
+        view_key: key.to_owned(),
+        doc_key: "src/contrib/PACKAGES".to_owned(),
+        variant: "default".to_owned(),
+        digest: digest(9),
+        media_type: "text/plain".to_owned(),
+        created_at: T0,
+        last_used_at: T0,
+    };
+    let blob = Blob {
+        digest: digest(9),
+        size: 2,
+        created_at: T0,
+    };
+    let has = |key: &'static str| async move {
+        s.view_doc(r.id, key, "src/contrib/PACKAGES", "default")
+            .await
+            .unwrap()
+            .is_some()
+    };
+    for key in ["i:key:5", "i:key:3", "i:key:7"] {
+        s.put_view_doc(&view_doc(key), &blob).await.unwrap();
+    }
+    assert!(
+        s.set_import_view_key(id, "i:key:5", 5, T0 + 9)
+            .await
+            .unwrap()
+    );
     let got = s.snapshot_import(id).await.unwrap().unwrap();
-    assert_eq!(got.view_key.as_deref(), Some("i:key:1"));
+    assert_eq!(got.view_key.as_deref(), Some("i:key:5"));
     assert_eq!(got.updated_at, T0 + 9);
+    // A slower render of an older seq loses, and its docs go.
+    assert!(
+        !s.set_import_view_key(id, "i:key:3", 3, T0 + 10)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.snapshot_import(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .view_key
+            .as_deref(),
+        Some("i:key:5")
+    );
+    assert!(!has("i:key:3").await);
+    assert!(has("i:key:5").await);
+    // A newer one replaces it, and the replaced docs go.
+    assert!(
+        s.set_import_view_key(id, "i:key:7", 7, T0 + 11)
+            .await
+            .unwrap()
+    );
+    assert!(!has("i:key:5").await);
+    assert!(has("i:key:7").await);
+    // The same key again keeps its docs.
+    assert!(
+        s.set_import_view_key(id, "i:key:7", 7, T0 + 12)
+            .await
+            .unwrap()
+    );
+    assert!(has("i:key:7").await);
 
     let demand = |day: &str, wanted: &str| BinaryDemand {
         repo_id: r.id,
@@ -595,30 +670,32 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     let before = s.last_seq().await.unwrap();
     let w45 = r#"{"r_minor":"4.5","target":"ubuntu-24.04-x86_64"}"#;
     let w44 = r#"{"r_minor":"4.4","target":"ubuntu-24.04-x86_64"}"#;
-    assert!(
-        s.record_binary_demand(&demand("2030-03-11", w45), ev(), T0)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !s.record_binary_demand(&demand("2030-03-11", w45), ev(), T0)
-            .await
-            .unwrap()
-    );
-    assert!(
-        s.record_binary_demand(&demand("2030-03-11", w44), ev(), T0)
-            .await
-            .unwrap()
-    );
-    assert!(
-        s.record_binary_demand(&demand("2030-03-12", w45), ev(), T0)
-            .await
-            .unwrap()
-    );
+    let w43 = r#"{"r_minor":"4.3","target":"ubuntu-24.04-x86_64"}"#;
+    let cap = 2;
+    let rec =
+        |d: BinaryDemand| async move { s.record_binary_demand(&d, ev(), cap, T0).await.unwrap() };
+    assert!(rec(demand("2030-03-11", w45)).await);
+    assert!(!rec(demand("2030-03-11", w45)).await);
+    assert!(rec(demand("2030-03-11", w44)).await);
+    // Review F6: at most `cap` keys a repository a day.
+    assert!(!rec(demand("2030-03-11", w43)).await);
+    assert!(rec(demand("2030-03-12", w45)).await);
     assert_eq!(s.last_seq().await.unwrap(), before + 3);
     let events = s
         .events_after(before, 10, None, Some("binary.requested"))
         .await
         .unwrap();
     assert_eq!(events.len(), 3);
+    // Earlier days' rows are gone once a later day records: the table
+    // holds one day (an old key may record again on a new day only).
+    assert!(rec(demand("2030-03-12", w43)).await);
+    assert!(
+        !rec(demand("2030-03-12", w44)).await,
+        "cap reached for 03-12"
+    );
+    assert!(rec(demand("2030-03-13", w44)).await);
+    assert_eq!(s.last_seq().await.unwrap(), before + 5);
+    // The rows of 2030-03-12 are gone: its key is new again (only a
+    // writer with a stale clock could ask).
+    assert!(rec(demand("2030-03-12", w45)).await, "earlier days are pruned");
 }

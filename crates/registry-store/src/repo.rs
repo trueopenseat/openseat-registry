@@ -551,24 +551,33 @@ pub trait SeedRepo: Send + Sync {
         &self,
         import: RowId,
     ) -> impl Future<Output = StoreResult<Vec<(String, String)>>> + Send;
-    /// The imports of `repo` that picked a version of `package`.
+    /// The imports of `repo` that picked a version of `package`, the
+    /// newest of each date only.
     fn imports_with_package(
         &self,
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<RowId>>> + Send;
+    /// Points `import` at the docs stored under `view_key`, rendered at
+    /// event `seq`, unless a render of a newer seq already set it; the
+    /// view docs of the key that lost are deleted in the same commit.
+    /// Returns whether `view_key` was adopted.
     fn set_import_view_key(
         &self,
         import: RowId,
         view_key: &str,
+        seq: i64,
         now: Millis,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Records `demand` with `event` in one commit when it is the day's
-    /// first of its key; `false`, writing nothing, otherwise.
+    /// first of its key and its repository holds fewer than `cap` keys
+    /// that day; `false`, writing nothing, otherwise. Rows of days before
+    /// `demand.day` are deleted.
     fn record_binary_demand(
         &self,
         demand: &BinaryDemand,
         event: NewEvent,
+        cap: u32,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }

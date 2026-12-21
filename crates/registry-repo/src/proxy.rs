@@ -1059,7 +1059,11 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// of `date` (story 5.3, a CRAN archive date): the newest version,
     /// pre-releases and yanked files aside, whose upload time the upstream
     /// announced and is before the next midnight. A version whose time is
-    /// unknown is never picked.
+    /// unknown is never picked, and makes the date unresolved (nothing
+    /// picked) when it is newer than that pick, unless a timed version
+    /// between them was already uploaded after the date (review F4: CRAN's
+    /// `PACKAGES` gives the current version no time, and versions increase
+    /// as they are published).
     fn current_on<'a>(
         &self,
         t: &Arc<dyn RepoType>,
@@ -1071,19 +1075,52 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Vec::new();
         };
         let end = day + registry_types::time::DAY_MS;
-        let then: Vec<&UpstreamFile> = files
+        let listed: Vec<&UpstreamFile> = files
             .iter()
             .filter(|f| f.announced.yanked.is_none() && !f.announced.prerelease)
-            .filter(|f| f.announced.upload_time.is_some_and(|at| at < end))
             .collect();
-        let Some(version) = then
+        let Some(version) = listed
             .iter()
+            .filter(|f| f.announced.upload_time.is_some_and(|at| at < end))
             .map(|f| f.version.as_str())
             .max_by(|a, b| codec.version_order(a, b))
         else {
             return Vec::new();
         };
-        then.into_iter().filter(|f| f.version == version).collect()
+        let newer = |f: &&&UpstreamFile| codec.version_order(&f.version, version).is_gt();
+        // The oldest version above the pick that was uploaded after the
+        // date: everything above it came later still.
+        let later = listed
+            .iter()
+            .filter(newer)
+            .filter(|f| f.announced.upload_time.is_some_and(|at| at >= end))
+            .map(|f| f.version.as_str())
+            .min_by(|a, b| codec.version_order(a, b));
+        let unresolved = listed.iter().filter(newer).any(|f| {
+            f.announced.upload_time.is_none()
+                && later.is_none_or(|l| codec.version_order(&f.version, l).is_lt())
+        });
+        if unresolved {
+            return Vec::new();
+        }
+        listed
+            .into_iter()
+            .filter(|f| f.version == version)
+            .collect()
+    }
+
+    /// Whether a pinned version may be imported as of `date` (review F3):
+    /// none of its files was announced as uploaded after that day. A
+    /// version the upstream gives no time keeps the pin (a lockfile is the
+    /// admin's record).
+    fn pinned_by(files: &[&UpstreamFile], date: &str) -> bool {
+        let Some(day) = registry_types::time::parse_utc_date(date) else {
+            return false;
+        };
+        let end = day + registry_types::time::DAY_MS;
+        !files
+            .iter()
+            .any(|f| f.announced.upload_time.is_some_and(|at| at >= end))
     }
 
     /// A fetch for each file without a decision (unless `skip_dead` and
@@ -1149,7 +1186,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Err(kind_mismatch(repo));
         }
         if let Some(date) = as_of {
-            self.check_import_date(repo, date, top)?;
+            self.check_import_date(repo, date, top, packages.is_empty())?;
         }
         if let Some(n) = top {
             let s = self.settings(repo)?;
@@ -1247,7 +1284,13 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// `YYYY-MM-DD` before today and before the proxy's first observation
     /// (a day it observed answers from its own record), for listed
     /// packages (a top list is today's).
-    fn check_import_date(&self, repo: &Repository, date: &str, top: Option<u32>) -> Result<()> {
+    fn check_import_date(
+        &self,
+        repo: &Repository,
+        date: &str,
+        top: Option<u32>,
+        no_packages: bool,
+    ) -> Result<()> {
         use registry_types::time::{parse_utc_date, utc_midnight};
         let bad = |problem: &str| {
             Error::new(RegistryCode::RequestInvalid, format!("as_of: {problem}"))
@@ -1257,6 +1300,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Err(bad(
                 "an import lists its packages (or a lockfile's); top is not accepted",
             ));
+        }
+        // Review F14: an empty import would answer its days with an empty
+        // index rather than `snapshot.before_observation`.
+        if no_packages {
+            return Err(bad("an import lists at least one package"));
         }
         let Some(at) = parse_utc_date(date) else {
             return Err(bad("a date is written YYYY-MM-DD"));
@@ -1431,7 +1479,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         let files = self.store.upstream_files(repo.id, &name).await?;
         let as_of = seed.request.get("as_of").and_then(Value::as_str);
         let picked: Vec<&UpstreamFile> = match (&item.version, as_of) {
-            (Some(v), _) => files.iter().filter(|f| &f.version == v).collect(),
+            (Some(v), None) => files.iter().filter(|f| &f.version == v).collect(),
+            (Some(v), Some(date)) => {
+                let pinned: Vec<&UpstreamFile> = files.iter().filter(|f| &f.version == v).collect();
+                if Self::pinned_by(&pinned, date) {
+                    pinned
+                } else {
+                    Vec::new()
+                }
+            }
             (None, None) => self.newest(&t, &files, self.proxy.prescan_versions.max(1)),
             (None, Some(date)) => self.current_on(&t, &files, date),
         };

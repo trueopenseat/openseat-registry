@@ -489,3 +489,36 @@ async fn postgres_test_schemas_are_dropped_and_leftovers_swept() {
     pg_schema::drop_schema(&base, &dead).await.unwrap();
     pg_schema::drop_schema(&base, &live).await.unwrap();
 }
+
+/// Every SQLite table is `STRICT` (review F16): a column takes only its
+/// declared type, as Postgres does (AD-27).
+#[tokio::test]
+async fn every_sqlite_table_is_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.db");
+    SqlStore::open(
+        &StoreTarget::Sqlite {
+            path: path.clone(),
+            readers: 1,
+        },
+        T0,
+    )
+    .await
+    .unwrap();
+    let url = format!("sqlite://{}", path.display());
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(rows.iter().any(|(n, _)| n == "binary_demands"));
+    let loose: Vec<&str> = rows
+        .iter()
+        .filter(|(_, sql)| !sql.trim_end().ends_with("STRICT"))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(loose.is_empty(), "tables without STRICT: {loose:?}");
+}

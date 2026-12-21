@@ -62,7 +62,9 @@ pub const PPM_FIELDS: &[&str] = &[
 /// clients prefix or suffix their own names (pak, renv), so the rule
 /// matches anywhere in the header.
 fn r_user_agent(arch: &str) -> String {
-    format!(r"R \((?P<rminor>[0-9]{{1,4}}\.[0-9]{{1,4}})\.[0-9]{{1,4}} [^ ()]+ {arch}[ )]")
+    // Review F6: an R minor is `<1-9>.<0-99>`, so the demand keys a client
+    // can name stay few.
+    format!(r"R \((?P<rminor>[1-9]\.[0-9]{{1,2}})\.[0-9]{{1,4}} [^ ()]+ {arch}[ )]")
 }
 
 /// The download choice of one distro: the binary for the client's arch
@@ -227,6 +229,10 @@ mod tests {
             ("curl/8.5.0", None),
             ("", None),
             ("R (4.5 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),
+            // Review F6: no R minor beyond `<1-9>.<0-99>`.
+            ("R (4.123.0 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),
+            ("R (12.1.0 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),
+            ("R (0.5.0 x86_64-pc-linux-gnu x86_64 linux-gnu)", None),
         ];
         for (ua, want) in cases {
             let (pref, fallback) = c.candidates(&p, Some(ua));

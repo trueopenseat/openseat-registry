@@ -6,8 +6,10 @@
 -- fallback is recorded once a day (`binary.requested`, read by E06).
 -- `snapshot_imports` is an admin's historical package set for a proxy
 -- (OQ-5): a seed run `as_of` a date before the proxy first observed
--- anything, the versions it picked, and the view key its pre-rendered
--- documents were last stored under. Additive: new tables a binary of an
+-- anything, the versions it picked, and the view key (and the event seq it
+-- was rendered at) its pre-rendered documents were last stored under.
+-- Demand rows of earlier days are pruned as new ones arrive (by `day`).
+-- Additive: new tables a binary of an
 -- older schema ignores. Forward-only: never edit after a release contains
 -- it. The other backend's file of the same number holds the same logical
 -- schema (AD-27). 0016 is left to story 7.2.
@@ -20,12 +22,14 @@ CREATE TABLE binary_demands (
     created_at BIGINT NOT NULL,
     PRIMARY KEY (repo_id, package, version, wanted, day)
 );
+CREATE INDEX binary_demands_by_day ON binary_demands (day, repo_id);
 CREATE TABLE snapshot_imports (
     id TEXT PRIMARY KEY NOT NULL,
     repo_id TEXT NOT NULL REFERENCES repositories (id),
     date TEXT NOT NULL,
     seed_id TEXT NOT NULL REFERENCES seeds (id),
     view_key TEXT,
+    view_seq BIGINT,
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );

@@ -33,6 +33,12 @@ use std::collections::HashMap;
 /// The largest `POST` body read: a DESCRIPTION's worth.
 const MAX_BODY: usize = 1 << 20;
 
+/// The longest `SystemRequirements` text matched against the rules
+/// (review F10): every rule's patterns run over it, so a reader may not
+/// make one request cost a megabyte per rule. Real fields are a few
+/// hundred bytes.
+pub(super) const MAX_FIELD: usize = 16 << 10;
+
 fn invalid(field: &str, problem: &str) -> Error {
     Error::new(RegistryCode::RequestInvalid, format!("{field}: {problem}"))
         .with_detail(json!({ "field": field, "problem": problem }))
@@ -94,7 +100,11 @@ pub(super) async fn answer(
             .find_map(|l| l.strip_prefix("Package:"))
             .map(str::trim)
             .unwrap_or("");
-        let res = rules.resolve(&sysreqs::requirements_field(&body), &platform);
+        let field = sysreqs::requirements_field(&body);
+        if field.len() > MAX_FIELD {
+            return Err(invalid("SystemRequirements", "longer than 16 KiB"));
+        }
+        let res = rules.resolve(&field, &platform);
         let mut v = steps(&res);
         v["name"] = json!(name);
         v
@@ -133,7 +143,8 @@ pub(super) async fn answer(
             .as_deref()
             .map(|t| rules.resolve(t, &platform))
             .unwrap_or_default();
-        let requirements = if res.packages.is_empty() {
+        // Review F18: a rule may need commands and no packages.
+        let requirements = if res.rules.is_empty() {
             json!([])
         } else {
             json!([{ "name": package, "requirements": steps(&res) }])

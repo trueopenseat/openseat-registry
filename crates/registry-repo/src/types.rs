@@ -564,6 +564,22 @@ pub struct Candidate {
     pub demand: BTreeMap<String, String>,
 }
 
+/// The longest capture value a preference takes (review F1).
+pub const MAX_CAPTURE: usize = 64;
+
+/// Whether a `User-Agent` capture may fill a template: 1 to
+/// [`MAX_CAPTURE`] bytes of ASCII letters, digits, `.`, `_`, `+` and `-`,
+/// and not `.` or `..` (review F1: never a path separator, a control or
+/// a header-breaking byte).
+pub fn capture_is_plain(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_CAPTURE
+        && v != "."
+        && v != ".."
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
 /// Response headers a preference may not set: the host's own.
 const HOST_HEADERS: &[&str] = &[
     "x-openseat-error",
@@ -600,7 +616,13 @@ impl BlobChoice {
         };
         let preferred = user_agent.and_then(|ua| {
             self.prefer.iter().find_map(|pref| {
-                let caps = pref.user_agent.captures(ua)?;
+                // A capture fills file names, headers and the demand key
+                // (review F1): one that is not a short plain token makes
+                // the preference not apply.
+                let caps = pref
+                    .user_agent
+                    .captures(ua)
+                    .filter(|c| c.values().all(|v| capture_is_plain(v)))?;
                 let mut p = params.clone();
                 p.extend(caps);
                 Some(Candidate {
@@ -711,10 +733,10 @@ impl BlobChoice {
                 if k.is_empty()
                     || k.len() > 32
                     || !k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                    || ["package", "version"].contains(&k.as_str())
+                    || ["package", "version", "filename"].contains(&k.as_str())
                 {
                     return Err(format!(
-                        "route `{pattern}`: demand key `{k}` must be a lowercase name other than package and version"
+                        "route `{pattern}`: demand key `{k}` must be a lowercase name other than package, version and filename"
                     ));
                 }
             }
@@ -861,7 +883,8 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
 
 /// Percent-decodes each parameter; `None` for a malformed escape, a
 /// value that is not UTF-8, or one that decodes to an empty, `.` or `..`
-/// segment.
+/// segment or holds a `/` or `\` (review F1: a placeholder fills file
+/// names and document keys, one segment each).
 fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (k, v) in params {
@@ -882,7 +905,7 @@ fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, St
             }
         }
         let d = String::from_utf8(bytes).ok()?;
-        if d.is_empty() || d == "." || d == ".." {
+        if d.is_empty() || d == "." || d == ".." || d.contains(['/', '\\']) {
             return None;
         }
         out.insert(k, d);
@@ -1596,6 +1619,10 @@ mod tests {
             "files/p/1.0/%+1",
             "files/p/1.0/%ff",
             "files/p/1.0/%2",
+            // Review F1: a decoded separator never reaches a file name.
+            "files/p/1.0/a%2F..%2F..%2Fx.whl",
+            "files/p/1.0%2f..%2fx/p.whl",
+            "files/p/1.0/a%5C..%5Cx.whl",
         ] {
             assert_eq!(
                 match_route(&routes(), Method::Get, bad),
@@ -1607,5 +1634,55 @@ mod tests {
             match_route(&routes(), Method::Get, "sha256/abc"),
             Err(false)
         );
+    }
+
+    fn choice(rule: &str) -> BlobChoice {
+        BlobChoice {
+            filename: "{package}.tar.gz".into(),
+            headers: Vec::new(),
+            prefer: vec![Preference {
+                user_agent: UaRule::new(rule).unwrap(),
+                filename: "bin/{x}/{package}.tar.gz".into(),
+                headers: vec![("X-Tag".into(), "{x}".into())],
+                demand: vec![("tag".into(), "{x}".into())],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_capture_that_is_not_a_plain_token_does_not_apply() {
+        // Review F1: whatever the rule captures, no path separator, dot
+        // segment, control byte or long value fills a template.
+        let c = choice(r"agent/(?P<x>.*)");
+        c.check("{package}.tar.gz").unwrap();
+        let p: BTreeMap<String, String> = [("package".to_owned(), "p".to_owned())].into();
+        let (pref, _) = c.candidates(&p, Some("agent/4.5-noble"));
+        let pref = pref.unwrap();
+        assert_eq!(pref.filename, "bin/4.5-noble/p.tar.gz");
+        assert_eq!(pref.headers, [("X-Tag".to_owned(), "4.5-noble".to_owned())]);
+        let long = format!("agent/{}", "a".repeat(MAX_CAPTURE + 1));
+        for ua in [
+            "agent/../../etc",
+            "agent/a/b",
+            "agent/..",
+            "agent/a\\b",
+            "agent/a b",
+            "agent/a\rX-Evil: 1",
+            "agent/",
+            long.as_str(),
+        ] {
+            assert!(c.candidates(&p, Some(ua)).0.is_none(), "{ua:?}");
+        }
+        assert!(capture_is_plain(&"a".repeat(MAX_CAPTURE)));
+    }
+
+    #[test]
+    fn a_demand_key_never_names_a_payload_field() {
+        // Review F8: `filename` is the file the client got instead.
+        for key in ["package", "version", "filename"] {
+            let mut c = choice(r"agent/(?P<x>[a-z]+)");
+            c.prefer[0].demand = vec![(key.into(), "{x}".into())];
+            assert!(c.check("{package}.tar.gz").is_err(), "{key}");
+        }
     }
 }

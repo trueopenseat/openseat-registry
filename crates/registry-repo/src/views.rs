@@ -188,7 +188,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.render_view(&repo, &t, &ctx, &key, Input::Root(names, parts))
             .await?;
         self.store
-            .set_import_view_key(import.id, &key, self.clock.now())
+            .set_import_view_key(import.id, &key, seq, self.clock.now())
             .await?;
         Ok(ob)
     }
@@ -324,10 +324,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             View::Dated(d) => d,
             View::Imported(i) => {
-                let hit = match &i.view_key {
+                let mut hit = match &i.view_key {
                     Some(key) => self.store.view_doc(repo.id, key, &doc_key, variant).await?,
                     None => None,
                 };
+                // Review F7: a newer render replaced (and deleted) the
+                // generation this request resolved: read the current one.
+                if hit.is_none()
+                    && i.view_key.is_some()
+                    && let Some(now) = self.store.snapshot_import(i.id).await?
+                    && now.view_key != i.view_key
+                    && let Some(key) = &now.view_key
+                {
+                    hit = self.store.view_doc(repo.id, key, &doc_key, variant).await?;
+                }
                 return match hit {
                     Some(hit) => {
                         self.touch(&hit).await;

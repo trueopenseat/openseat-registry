@@ -113,7 +113,14 @@ fn r_raw(code: &str, env: &[(&str, String)], home: &Path) -> std::io::Result<(bo
         .env("PKG_SYSREQS", "false")
         .env("R_PROFILE_USER", "")
         .env("no_proxy", "127.0.0.1,localhost")
-        .env("NO_PROXY", "127.0.0.1,localhost");
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        // Review F23: pkgcache reads PPM's status from packagemanager.posit.co
+        // when a download carries `X-Package-Binary-Tag`; the runs stay
+        // local (it warns and carries on, as offline).
+        .env(
+            "PKGCACHE_PPM_STATUS_URL",
+            "http://127.0.0.1:9/__api__/status",
+        );
     for v in [
         "http_proxy",
         "HTTP_PROXY",
@@ -1423,6 +1430,22 @@ async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
 
     let ppm = |repo: &str, snap: &str| format!("{base}/default/{repo}/__linux__/noble/{snap}");
     let with_ua = |body: String| format!("{PPM_USER_AGENT}\n{body}");
+    // Review G4: what the Registry served, from its download log: the
+    // binary's and the source's digests.
+    let digest_of = |files: &[Value], binary: bool| -> String {
+        files
+            .iter()
+            .find(|f| {
+                f["artifact"]["filename"]
+                    .as_str()
+                    .is_some_and(|n| n.contains('/') == binary)
+            })
+            .and_then(|f| f["artifact"]["digest"].as_str())
+            .unwrap_or_else(|| panic!("{files:?}"))
+            .to_owned()
+    };
+    let files = reg.files("internal-r", "acmeutils").await;
+    let (bin_digest, src_digest) = (digest_of(&files, true), digest_of(&files, false));
     // Binaries by User-Agent.
     for (client, body, binary) in [
         ("install.packages", with_ua(base_install("acmeutils")), true),
@@ -1433,11 +1456,26 @@ async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
             "{b:?}-uj7-{client}-{}",
             if binary { "binary" } else { "no-ua" }
         );
+        let before = (
+            served(&reg, &bin_digest).await,
+            served(&reg, &src_digest).await,
+        );
         let out = r_run(work, &label, &ppm("r", "latest"), &body).await;
-        let got_binary = out.1.contains("*binary*")
-            || out.1.contains("installing *binary*")
-            || (client == "pak" && !out.1.contains("Built acmeutils"));
-        let ok = installed(&out, "1.2.0") && got_binary == binary;
+        // The download log is flushed every second.
+        let mut after = before;
+        for _ in 0..100 {
+            after = (
+                served(&reg, &bin_digest).await,
+                served(&reg, &src_digest).await,
+            );
+            if after != before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got_binary = after.0 > before.0 && after.1 == before.1;
+        let got_source = after.1 > before.1 && after.0 == before.0;
+        let ok = installed(&out, "1.2.0") && if binary { got_binary } else { got_source };
         report.record(
             b,
             client,
@@ -1537,6 +1575,24 @@ async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
     assert!(ok, "pak sysreqs (want {api}): {}", out.1);
     reg.stop().await;
     up.stop();
+}
+
+/// How many times the Registry served the file of `digest`, from its
+/// download log (rows and anonymous aggregates).
+async fn served(reg: &Reg, digest: &str) -> i64 {
+    let r = reg
+        .admin_get(&format!("/api/v1/downloads?digest={digest}"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let j = r.json();
+    let rows = j["items"]
+        .as_array()
+        .map_or(0, |a| a.iter().filter(|x| x["kind"] != "aggregate").count());
+    let aggs: i64 = j["aggregates"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x["count"].as_i64()).sum())
+        .unwrap_or(0);
+    i64::try_from(rows).unwrap() + aggs
 }
 
 #[tokio::test(flavor = "multi_thread")]

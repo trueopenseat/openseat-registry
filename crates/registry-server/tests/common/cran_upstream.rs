@@ -38,6 +38,9 @@ struct Inner {
     published: Mutex<BTreeMap<String, String>>,
     /// Every path requested, in order (story 5.3: no snapshot service).
     paths: Mutex<Vec<String>>,
+    /// Review F4/F5: serve as CRAN does: no `Published:` in `PACKAGES`,
+    /// and `Archive/<pkg>/` as Apache's HTML table.
+    like_cran: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -160,6 +163,12 @@ impl CranUpstream {
     }
 
     /// Makes every `Archive/<pkg>/` listing answer 404.
+    /// Serve `PACKAGES` and the Archive listings as real CRAN does (no
+    /// `Published:`, an HTML table listing).
+    pub fn set_like_cran(&self, on: bool) {
+        self.inner.like_cran.store(on, Ordering::SeqCst);
+    }
+
     pub fn set_archive_down(&self, down: bool) {
         self.inner.archive_down.store(down, Ordering::SeqCst);
     }
@@ -205,7 +214,9 @@ fn index_text(s: &Inner) -> String {
         }
         out.push_str("License: MIT + file LICENSE\nNeedsCompilation: no\n");
         out.push_str(&format!("MD5sum: {}\n", md5_hex(bytes)));
-        if let Some(at) = s.published.lock().unwrap().get(&format!("{name}_{v}")) {
+        if let Some(at) = s.published.lock().unwrap().get(&format!("{name}_{v}"))
+            && !s.like_cran.load(Ordering::SeqCst)
+        {
             out.push_str(&format!("Published: {at}:00 UTC\n"));
         }
     }
@@ -320,7 +331,13 @@ async fn archive_listing(State(s): State<Arc<Inner>>, Path(package): Path<String
         let at = published
             .get(&format!("{package}_{v}"))
             .map_or("2026-01-01 12:00", String::as_str);
-        html.push_str(&format!("<a href=\"{f}\">{f}</a> {at} 1.2K\n"));
+        if s.like_cran.load(Ordering::SeqCst) {
+            html.push_str(&format!(
+                "<tr><td valign=\"top\"><img src=\"/icons/compressed.gif\" alt=\"[   ]\"></td><td><a href=\"{f}\">{f}</a></td><td align=\"right\">{at}  </td><td align=\"right\">1.2K</td><td>&nbsp;</td></tr>\n"
+            ));
+        } else {
+            html.push_str(&format!("<a href=\"{f}\">{f}</a> {at} 1.2K\n"));
+        }
     }
     html.push_str("</pre></body></html>\n");
     ([(axum::http::header::CONTENT_TYPE, "text/html")], html).into_response()

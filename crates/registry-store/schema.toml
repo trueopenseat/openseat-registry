@@ -469,6 +469,7 @@ repo_id = "text"
 date = "text"
 seed_id = "text"
 view_key = "text?"
+view_seq = "int?"
 created_at = "int"
 updated_at = "int"
 
