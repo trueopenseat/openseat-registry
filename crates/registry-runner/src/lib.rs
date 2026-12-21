@@ -475,7 +475,14 @@ impl Runner {
                     },
                 )
                 .await
-                .map_err(|e| format!("reading {}: {}: {}", input.filename, e.code, e.message))?;
+                .map_err(|e| {
+                    format!(
+                        "reading {}: {}: {}",
+                        input.filename,
+                        e.code,
+                        redact_signed(&e.message)
+                    )
+                })?;
             let mut out = std::fs::File::create(&dest).map_err(infra)?;
             std::io::copy(&mut file, &mut out).map_err(infra)?;
             let got = sha256_file(&dest).map_err(infra)?;
@@ -507,6 +514,26 @@ impl Runner {
         std::fs::write(mount.join("build.sh"), BUILD_SCRIPT).map_err(infra)?;
         Ok(())
     }
+}
+
+/// `text` with the query of every signed blob URL in it removed: a
+/// transport error may quote the URL, and a signed URL is never logged or
+/// posted (signed-blob-url.md).
+pub fn redact_signed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("/-/blobs/sha256/") {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
+            .unwrap_or(tail.len());
+        let url = &tail[..end];
+        out.push_str(url.split('?').next().unwrap_or(url));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn append(log: &Path, text: &str) {
@@ -755,6 +782,16 @@ mod tests {
                 "a".repeat(64)
             )]
         );
+    }
+
+    #[test]
+    fn signed_urls_never_reach_a_message() {
+        let m = "cannot reach the registry: http://h/-/blobs/sha256/ab?job=j&exp=1&kid=k1&sig=s: refused";
+        assert_eq!(
+            redact_signed(m),
+            "cannot reach the registry: http://h/-/blobs/sha256/ab refused"
+        );
+        assert_eq!(redact_signed("plain"), "plain");
     }
 
     #[test]
