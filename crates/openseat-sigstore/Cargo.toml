@@ -1,0 +1,33 @@
+[package]
+name = "openseat-sigstore"
+description = "Offline verification of Sigstore-signed in-toto attestations (PEP 740 form) against a pinned trust root (E07 story 7.2; spine AD-22). Verifies, never signs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+ring.workspace = true
+webpki.workspace = true
+rustls-pki-types.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+# A local Sigstore (Fulcio CA, CT log, Rekor) for tests only.
+rcgen = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+
+[features]
+# A test Sigstore that signs attestations a test trust root verifies.
+test-signer = ["dep:rcgen", "dep:time"]
+
+[dev-dependencies]
+openseat-sigstore = { path = ".", features = ["test-signer"] }
+# ADR-006: parser agreement (tests/parser_agreement.rs).
+x509-parser.workspace = true
+
+[lints]
+workspace = true

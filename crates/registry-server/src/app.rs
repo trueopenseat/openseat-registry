@@ -128,6 +128,12 @@ pub struct AppState {
     pub exchange_limit: crate::http::ExchangeLimit,
     /// The download log writer (AD-53).
     pub downloads: registry_auth::download_log::DownloadLog,
+    /// The Sigstore trust root uploaded attestations are verified against
+    /// (story 7.2; `[attestations] trusted_root`, else public good).
+    pub trust_root: Arc<openseat_sigstore::TrustRoot>,
+    /// Attestation verifications that may run at once, off the async
+    /// runtime (story 7.2 code review F15): one per core.
+    pub attest_permits: Arc<tokio::sync::Semaphore>,
     /// `download_log.trust_forwarded`, parsed.
     pub trusted_proxies: Vec<crate::config::Cidr>,
     /// The embedded OSV adapters running in this process (an operator's
@@ -824,7 +830,9 @@ pub async fn start_with_apis(
         },
     )
     .with_signer(signer)
-    .with_ext_pool(ext_pool);
+    .with_ext_pool(ext_pool)
+    // Story 7.2 (preview): provenance listed and served only when on.
+    .with_provenance(config.attestations.enabled);
     extensions.start(&repos, &store, &clock).await?;
     let lease = Arc::new(crate::lease::LeaseBackend {
         store: store.clone(),
@@ -873,7 +881,13 @@ pub async fn start_with_apis(
         .iter()
         .filter_map(|c| crate::config::Cidr::parse(c))
         .collect();
+    let trust_root = Arc::new(config.attestations.load()?);
+    let attest_permits = Arc::new(tokio::sync::Semaphore::new(
+        std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
+    ));
     let state = Arc::new(AppState {
+        trust_root,
+        attest_permits,
         config: config.clone(),
         store: store.clone(),
         blobs,
@@ -941,6 +955,27 @@ pub async fn start_with_apis(
                 }
                 if let Err(e) = s.extensions.follow(&s.repos, &s.store).await {
                     tracing::warn!(code = %e.code, error = %e.message, "following repository type loads failed");
+                }
+            }
+        }));
+    }
+
+    // Story 7.2 (decision D5): the trust root's age, once a minute; the
+    // ops guide alerts on it (packaging/README.md).
+    {
+        let s = state.clone();
+        let mut rx = stop_rx.clone();
+        let pinned_at = config.attestations.pinned_at();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let now = s.clock.now() / 1000;
+                let age = u64::try_from(now.saturating_sub(pinned_at)).unwrap_or_default();
+                s.lease
+                    .metrics
+                    .attestations_root_age(std::time::Duration::from_secs(age));
+                tokio::select! {
+                    _ = rx.wait_for(|s| *s) => return,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
                 }
             }
         }));

@@ -122,7 +122,8 @@
         "form_upload",
         "index_doc",
         "json_api",
-        "upload"
+        "upload",
+        "provenance"
       ],
       "route_methods": [
         "GET",
@@ -146,6 +147,7 @@
         "files": [
           "facts",
           "filename",
+          "provenance",
           "sha256",
           "size",
           "uploaded_at",

@@ -45,6 +45,7 @@ fn token(owner: &User, hash: &str) -> TokenRow {
         fed_subject: None,
         fed_jti: None,
         fed_claims: None,
+        fed_binding: None,
     }
 }
 

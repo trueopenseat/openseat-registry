@@ -62,6 +62,13 @@ fn minted(rule: &FederationRule, hash: &str, jti: &str) -> TokenRow {
         fed_subject: Some("repo:acme/acmeutils:ref:refs/heads/main".to_owned()),
         fed_jti: Some(jti.to_owned()),
         fed_claims: Some(json!({ "repository": "acme/acmeutils" })),
+        // Story 7.2: the binding claims round-trip beside the matched ones.
+        fed_binding: Some(json!({
+            "job_workflow_ref": "acme/acmeutils/.github/workflows/release.yml@refs/heads/main",
+            "ref": "refs/heads/main",
+            "repository_id": "1001",
+            "repository_owner_id": "1000",
+        })),
     }
 }
 

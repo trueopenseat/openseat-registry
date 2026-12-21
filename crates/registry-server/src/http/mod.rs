@@ -5,6 +5,7 @@
 //! `X-OpenSeat-Error` (ecosystem routes).
 
 mod api;
+mod attest;
 mod audit;
 mod blobs;
 mod eco;

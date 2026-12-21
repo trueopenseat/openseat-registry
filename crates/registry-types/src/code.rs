@@ -36,6 +36,12 @@ openseat_error::codes! {
         ArtifactQuarantined => "artifact.quarantined", Some(403), Publisher;
         ArtifactAwaitingReview => "artifact.awaiting_review", Some(403), Caller;
         ArtifactPurged => "artifact.purged", Some(410), Operator;
+        // E07 story 7.2 (AD-22): an attestation uploaded with a file did
+        // not verify (detail: filename, reason); nothing is staged.
+        AttestationInvalid => "attestation.invalid", Some(400), Publisher;
+        // E07 story 7.2: a document attached as an SBOM is not CycloneDX
+        // or SPDX JSON.
+        SbomInvalid => "sbom.invalid", Some(400), Caller;
         LifecycleInvalidTransition => "lifecycle.invalid_transition", Some(409), Caller;
         LifecycleScannerUnavailable => "lifecycle.scanner_unavailable", None, Registry;
         LifecyclePolicyDenied => "lifecycle.policy_denied", None, Publisher;
@@ -108,7 +114,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(86));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(88));
     }
 
     #[test]
@@ -117,6 +123,10 @@ mod tests {
         assert_eq!(RepoInvalidName.http_status(), Some(400));
         assert_eq!(ArtifactVersionExists.http_status(), Some(409));
         assert_eq!(ArtifactVersionExists.fault(), Fault::Publisher);
+        // Story 7.2.
+        assert_eq!(AttestationInvalid.http_status(), Some(400));
+        assert_eq!(AttestationInvalid.fault(), Fault::Publisher);
+        assert_eq!(SbomInvalid.as_str(), "sbom.invalid");
         assert_eq!(LifecycleInvalidTransition.http_status(), Some(409));
         assert_eq!(ConfigUnknownKey.http_status(), None);
         assert_eq!(ConfigUnknownKey.fault(), Fault::Operator);

@@ -307,6 +307,7 @@ fn manifest_json(t: &dyn RepoType) -> Value {
                 "pattern": r.pattern, "file": f.file, "package": f.package,
                 "version": f.version, "sha256": f.sha256,
                 "action": f.action.as_ref().map(|(k, v)| json!({ "field": k, "value": v })),
+                "attestations": f.attestations,
             })),
             _ => None,
         })
@@ -389,6 +390,7 @@ pub fn run(t: &dyn RepoType, case: &Value) -> Value {
                     facts: f.get("facts").cloned().unwrap_or(json!({})),
                     uploaded_at: f["uploaded_at"].as_i64(),
                     yank_reason: f["yank_reason"].as_str().map(str::to_owned),
+                    provenance: f["provenance"].as_bool().unwrap_or(false),
                 })
                 .collect();
             docs(t.render_package(

@@ -4,7 +4,10 @@
 //! `REGISTRY_TEST_POSTGRES_URL`) Postgres. Scenarios: upload (twine and
 //! `uv publish`), install, auth (the token as the Basic password with any
 //! username, and netrc), yank, snapshot, and the 503 retry within the 12 s
-//! hold. The clients are installed into a virtual environment under
+//! hold; and (story 7.2 crit 5) provenance: a trusted-publishing
+//! `twine upload --attestations`, a tampered attestation's rejection, and
+//! an Integrity API read that `pypi-attestations verify` accepts. The
+//! clients are installed into a virtual environment under
 //! `CARGO_TARGET_TMPDIR` on first use (from PyPI: the run needs it, and
 //! fails, never skips, without it). Results are written to
 //! `<CARGO_TARGET_TMPDIR>/conformance/python-clients-report.json`.
@@ -670,4 +673,550 @@ async fn virtual_and_snapshot_with_real_clients() {
         reg.stop().await;
         up.stop();
     }
+}
+
+/// Story 7.2 crit 5 (R8): the Python provenance scenarios with the real
+/// clients. twine `--attestations` publishes with a trusted-publishing
+/// token and the page points at each file's provenance; a tampered
+/// attestation on the first file of a two-file upload stops twine and
+/// stages neither; `sampleproject` 4.0.0, signed by Sigstore's
+/// public-good instance, uploads with its real attestations and
+/// `pypi-attestations verify pypi` accepts the file and the provenance the
+/// Integrity API serves; pip installs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn provenance_with_real_clients() {
+    use common::attest;
+    for b in backends() {
+        let s = attest::start(b).await;
+        let reg = &s.reg;
+        pypi::repo(reg, "py", "hosted", "public", json!({})).await;
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let legacy = format!("{}/default/py/legacy/", reg.base);
+        let twine = |token: &str, files: Vec<String>, verbose: bool| {
+            let mut a = s_args(&[
+                "upload",
+                "--attestations",
+                "--non-interactive",
+                "--disable-progress-bar",
+            ]);
+            if verbose {
+                a.push("--verbose".into());
+            }
+            a.extend([
+                "--repository-url".into(),
+                legacy.clone(),
+                "-u".into(),
+                "__token__".into(),
+                "-p".into(),
+                token.to_owned(),
+            ]);
+            a.extend(files);
+            a
+        };
+        let tok = attest::tp_token(reg, &s.ci, json!({})).await;
+        let who = attest::acme_signer(&s.ci);
+        // Each file with its `.publish.attestation` beside it.
+        let write = |dir: &Path, name: &str, bytes: &[u8], att: &Value| -> Vec<String> {
+            std::fs::create_dir_all(dir).unwrap();
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            let a = dir.join(format!("{name}.publish.attestation"));
+            std::fs::write(&a, att.to_string()).unwrap();
+            vec![f.display().to_string(), a.display().to_string()]
+        };
+        // Upload with attestations.
+        let d = Dist::new("acmeutils", "1.0");
+        let dir = home.join("dist1");
+        let mut files = Vec::new();
+        for (n, bytes) in [(d.wheel_name(), d.wheel()), (d.sdist_name(), d.sdist())] {
+            files.extend(write(
+                &dir,
+                &n,
+                &bytes,
+                &attest::attest(&s.sig, &who, &n, &bytes),
+            ));
+        }
+        let r = client(home, "twine", twine(&tok, files, false)).await;
+        check(b, "twine", "upload-attestations", &r, true);
+        let page = wait_page(reg, "/default/py/simple/acmeutils/", |p| {
+            filenames(p).len() == 2
+                && p["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|f| f["provenance"].is_string())
+        })
+        .await;
+        for f in page["files"].as_array().unwrap() {
+            let r = reg.get(f["provenance"].as_str().unwrap()).await;
+            assert_eq!(r.status, StatusCode::OK);
+        }
+        // A tampered attestation on the first of two files (twine sends
+        // wheels first): twine stops there and neither file of 2.0 is
+        // staged.
+        let d2 = Dist::new("acmeutils", "2.0");
+        let dir = home.join("dist2");
+        let mut bad = attest::attest(&s.sig, &who, &d2.wheel_name(), &d2.wheel());
+        bad["envelope"]["statement"] =
+            json!(base64_flip(bad["envelope"]["statement"].as_str().unwrap()));
+        let mut files = write(&dir, &d2.wheel_name(), &d2.wheel(), &bad);
+        files.extend(write(
+            &dir,
+            &d2.sdist_name(),
+            &d2.sdist(),
+            &attest::attest(&s.sig, &who, &d2.sdist_name(), &d2.sdist()),
+        ));
+        let r = client(home, "twine", twine(&tok, files, true)).await;
+        check(b, "twine", "tampered-attestation-refused", &r, false);
+        let out = format!("{}{}", r.stdout, r.stderr);
+        assert!(
+            out.contains("400") && out.contains("attestation.invalid"),
+            "{out}"
+        );
+        assert!(
+            reg.files("py", "acmeutils")
+                .await
+                .iter()
+                .all(|f| f["artifact"]["version"] == "1.0"),
+            "nothing of 2.0 is staged: {:?}\n{out}",
+            reg.files("py", "acmeutils").await
+        );
+        // Sigstore's public-good attestations, verified as served.
+        let gh = attest::github_token(reg).await;
+        let dir = home.join("dist3");
+        let mut files = Vec::new();
+        for n in [attest::SAMPLE_WHEEL, attest::SAMPLE_SDIST] {
+            let (bytes, att) = attest::sample(n);
+            files.extend(write(&dir, n, &bytes, &att));
+        }
+        let r = client(home, "twine", twine(&gh, files, false)).await;
+        check(b, "twine", "upload-public-good-attestations", &r, true);
+        let page = wait_page(reg, "/default/py/simple/sampleproject/", |p| {
+            filenames(p).len() == 2
+                && p["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|f| f["provenance"].is_string())
+        })
+        .await;
+        let dl = home.join("downloaded");
+        std::fs::create_dir_all(&dl).unwrap();
+        for f in page["files"].as_array().unwrap() {
+            let name = f["filename"].as_str().unwrap();
+            let file = reg.get(f["url"].as_str().unwrap()).await;
+            assert_eq!(file.status, StatusCode::OK);
+            std::fs::write(dl.join(name), &file.body).unwrap();
+            let prov = reg.get(f["provenance"].as_str().unwrap()).await;
+            assert_eq!(prov.status, StatusCode::OK);
+            let pf = dl.join(format!("{name}.provenance.json"));
+            std::fs::write(&pf, &prov.body).unwrap();
+            let r = client(
+                home,
+                "pypi-attestations",
+                vec![
+                    "verify".into(),
+                    "pypi".into(),
+                    "--repository".into(),
+                    "https://github.com/pypa/sampleproject".into(),
+                    "--provenance-file".into(),
+                    pf.display().to_string(),
+                    dl.join(name).display().to_string(),
+                ],
+            )
+            .await;
+            check(b, "pypi-attestations", "integrity-api-verify", &r, true);
+            // It reports on stderr.
+            let said = format!("{}{}", r.stdout, r.stderr);
+            assert!(said.contains(&format!("OK: {name}")), "{said}");
+        }
+        // Installers keep working with the key present.
+        let target = home.join("site");
+        let r = client(
+            home,
+            "pip",
+            vec![
+                "install".into(),
+                "--no-deps".into(),
+                "--target".into(),
+                target.display().to_string(),
+                "--index-url".into(),
+                index(reg, "py", None),
+                "sampleproject==4.0.0".into(),
+            ],
+        )
+        .await;
+        check(b, "pip", "install-attested", &r, true);
+        s.reg.stop().await;
+    }
+}
+
+/// sigstore-python's own verification, over the pinned trust config
+/// `root`, of attestation `att` for `dist` signed by `identity` with tokens
+/// from `issuer` (code review G6: the test Sigstore is checked by a
+/// verifier other than the one under test).
+const SIGSTORE_XCHECK: &str = r#"
+import json, sys
+from pathlib import Path
+from pypi_attestations import Attestation, Distribution
+from sigstore.models import TrustedRoot
+from sigstore.verify import Verifier, policy
+att_path, root_path, dist_path, identity, issuer = sys.argv[1:6]
+att = Attestation.model_validate_json(Path(att_path).read_text())
+dist = Distribution.from_file(Path(dist_path))
+verifier = Verifier(trusted_root=TrustedRoot.from_file(root_path))
+ptype, payload = verifier.verify_dsse(att.to_bundle(), policy.Identity(identity=identity, issuer=issuer))
+st = json.loads(payload)
+assert ptype == "application/vnd.in-toto+json", ptype
+assert st["subject"][0]["name"] == dist.name, st
+assert st["subject"][0]["digest"]["sha256"] == dist.digest, st
+print("OK", st["predicateType"])
+"#;
+
+/// G6: attestations of the test Sigstore (as every `attestations.rs`
+/// upload is signed) verify with sigstore-python, the reference
+/// implementation, from its chain, SCT, inclusion proof, checkpoint and
+/// SET; one with its SET altered does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_test_sigstore_verifies_with_sigstore_python() {
+    use openseat_sigstore::testsigner::{Sign, Signer, TestSigstore};
+    use sha2::Digest as _;
+    for b in backends() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let sig = TestSigstore::new();
+        let issuer = "https://token.actions.githubusercontent.com";
+        let who = Signer::github(issuer, "acme/acmeutils", "release.yml", "refs/heads/main");
+        let d = Dist::new("acmeutils", "1.0");
+        let (name, bytes) = (d.wheel_name(), d.wheel());
+        let att = sig.attest(&Sign {
+            filename: &name,
+            sha256: sha2::Sha256::digest(&bytes).into(),
+            predicate_type: openseat_sigstore::PYPI_PUBLISH_V1,
+            signer: &who,
+            integrated_time: None,
+            statement: None,
+            knobs: Default::default(),
+        });
+        let mut bad = att.clone();
+        let set = &mut bad["verification_material"]["transparency_entries"][0]["inclusionPromise"]
+            ["signedEntryTimestamp"];
+        *set = json!(base64_flip(set.as_str().unwrap()));
+        std::fs::write(home.join("xcheck.py"), SIGSTORE_XCHECK).unwrap();
+        std::fs::write(home.join("root.json"), sig.trusted_root_json()).unwrap();
+        std::fs::write(home.join(&name), &bytes).unwrap();
+        for (file, a, expect) in [("good.json", &att, true), ("bad.json", &bad, false)] {
+            std::fs::write(home.join(file), a.to_string()).unwrap();
+            let r = client(
+                home,
+                "python",
+                vec![
+                    "-I".into(),
+                    home.join("xcheck.py").display().to_string(),
+                    home.join(file).display().to_string(),
+                    home.join("root.json").display().to_string(),
+                    home.join(&name).display().to_string(),
+                    who.san.clone(),
+                    issuer.into(),
+                ],
+            )
+            .await;
+            let scenario = if expect {
+                "sigstore-python-verifies-test-sigstore"
+            } else {
+                "sigstore-python-refuses-tampered-set"
+            };
+            check(b, "sigstore-python", scenario, &r, expect);
+        }
+    }
+}
+
+/// sigstore-python's verdict on each case of a JSON list (`att`, `root`,
+/// `name`, `sha256`, `predicates`): its DSSE verification (chain, SCT,
+/// transparency log) and the statement checks `openseat-sigstore` makes
+/// (in-toto v1, one subject with the file's name and sha256, an accepted
+/// predicate type). Prints a JSON list of booleans.
+const SIGSTORE_BATCH: &str = r#"
+import json, sys
+from pathlib import Path
+from pypi_attestations import Attestation
+from sigstore.models import TrustedRoot
+from sigstore.verify import Verifier, policy
+cases = json.loads(Path(sys.argv[1]).read_text())
+verifiers = {}
+out = []
+for c in cases:
+    try:
+        v = verifiers.get(c["root"])
+        if v is None:
+            v = verifiers[c["root"]] = Verifier(trusted_root=TrustedRoot.from_file(c["root"]))
+        att = Attestation.model_validate_json(json.dumps(c["att"]))
+        ptype, payload = v.verify_dsse(att.to_bundle(), policy.UnsafeNoOp())
+        st = json.loads(payload)
+        ok = (ptype == "application/vnd.in-toto+json"
+              and st["_type"] == "https://in-toto.io/Statement/v1"
+              and len(st["subject"]) == 1
+              and st["subject"][0]["name"] == c["name"]
+              and st["subject"][0]["digest"]["sha256"] == c["sha256"]
+              and st["predicateType"] in c["predicates"])
+    except Exception:
+        ok = False
+    out.append(ok)
+print(json.dumps(out))
+"#;
+
+/// Mutants of an attestation across its fields: every string field
+/// emptied, halved, a byte of its base64 bytes flipped (first, middle,
+/// last), a decimal moved by one; every object key removed; and the same
+/// over the fields of the Rekor entry body (re-encoded).
+fn mutants(att: &Value) -> Vec<Value> {
+    use base64::Engine;
+    let e = base64::engine::general_purpose::STANDARD;
+    fn leaves(v: &Value, at: &mut Vec<String>, out: &mut Vec<(Vec<String>, bool)>) {
+        match v {
+            Value::String(_) => out.push((at.clone(), true)),
+            Value::Object(m) => {
+                out.push((at.clone(), false));
+                for (k, x) in m {
+                    at.push(k.clone());
+                    leaves(x, at, out);
+                    at.pop();
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    at.push(i.to_string());
+                    leaves(x, at, out);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn get<'v>(v: &'v mut Value, path: &[String]) -> &'v mut Value {
+        path.iter().fold(v, |v, p| match p.parse::<usize>() {
+            Ok(i) => &mut v[i],
+            Err(_) => &mut v[p.as_str()],
+        })
+    }
+    let string_mutants = |text: &str| -> Vec<String> {
+        let mut out = vec![String::new(), text[..text.len() / 2].to_owned()];
+        if let Ok(b) = e.decode(text)
+            && !b.is_empty()
+        {
+            for i in [0, b.len() / 2, b.len() - 1] {
+                let mut m = b.clone();
+                m[i] ^= 1;
+                out.push(e.encode(m));
+            }
+        }
+        if let Ok(n) = text.parse::<u64>() {
+            out.push((n + 1).to_string());
+            out.push(n.saturating_sub(1).to_string());
+        }
+        out
+    };
+    let mut paths = Vec::new();
+    leaves(att, &mut Vec::new(), &mut paths);
+    let mut out = Vec::new();
+    for (path, is_string) in &paths {
+        if *is_string {
+            let text = get(&mut att.clone(), path)
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            for m in string_mutants(&text) {
+                let mut a = att.clone();
+                *get(&mut a, path) = Value::from(m);
+                out.push(a);
+            }
+        } else if let Some((key, parent)) = path.split_last() {
+            let mut a = att.clone();
+            if let Some(o) = get(&mut a, parent).as_object_mut() {
+                o.remove(key);
+                out.push(a);
+            }
+        }
+    }
+    // Inside the logged body.
+    let body_path = [
+        "verification_material",
+        "transparency_entries",
+        "0",
+        "canonicalizedBody",
+    ];
+    let body_path: Vec<String> = body_path.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(b64) = get(&mut att.clone(), &body_path)
+        .as_str()
+        .map(str::to_owned)
+        && let Ok(body) = serde_json::from_slice::<Value>(&e.decode(&b64).unwrap_or_default())
+    {
+        let mut inner = Vec::new();
+        leaves(&body, &mut Vec::new(), &mut inner);
+        for (path, is_string) in inner.iter().filter(|(_, s)| *s) {
+            let _ = is_string;
+            let text = get(&mut body.clone(), path)
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            for m in string_mutants(&text) {
+                let mut b = body.clone();
+                *get(&mut b, path) = Value::from(m);
+                let mut a = att.clone();
+                *get(&mut a, &body_path) = Value::from(e.encode(b.to_string()));
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
+/// ADR-006 (decision D1): a mutation-corpus differential test. Mutants of
+/// the real `sampleproject` 4.0.0 attestations (public-good root) and of
+/// test-Sigstore attestations (every knob) across their fields: whatever
+/// `openseat-sigstore` accepts, sigstore-python accepts too. Ours may
+/// refuse more (it is stricter); it never accepts what the reference
+/// refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn ours_never_accepts_what_sigstore_python_refuses() {
+    use common::attest;
+    use openseat_sigstore::testsigner::{Knobs, Sct, Sign, Signer, TestSigstore};
+    use openseat_sigstore::{Expect, PYPI_PUBLISH_V1, SLSA_PROVENANCE_V1, TrustRoot};
+    use sha2::Digest as _;
+    let predicates = [PYPI_PUBLISH_V1, SLSA_PROVENANCE_V1];
+    for b in backends() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let public_root = home.join("public-good.json");
+        std::fs::write(&public_root, openseat_sigstore::root::PUBLIC_GOOD).unwrap();
+        let sig = TestSigstore::new();
+        let test_root = home.join("test-root.json");
+        std::fs::write(&test_root, sig.trusted_root_json()).unwrap();
+        // (attestation, root file, root, file name, sha256)
+        let mut bases: Vec<(Value, PathBuf, TrustRoot, String, [u8; 32])> = Vec::new();
+        for name in [attest::SAMPLE_WHEEL, attest::SAMPLE_SDIST] {
+            let (bytes, att) = attest::sample(name);
+            bases.push((
+                att,
+                public_root.clone(),
+                TrustRoot::public_good().unwrap(),
+                name.to_owned(),
+                sha2::Sha256::digest(&bytes).into(),
+            ));
+        }
+        let who = Signer::github(
+            "https://token.actions.githubusercontent.com",
+            "acme/acmeutils",
+            "release.yml",
+            "refs/heads/main",
+        );
+        let d = Dist::new("acmeutils", "1.0");
+        let sha: [u8; 32] = sha2::Sha256::digest(d.wheel()).into();
+        for knobs in [
+            Knobs::default(),
+            Knobs {
+                sct: Sct::Stale,
+                ..Knobs::default()
+            },
+            Knobs {
+                sct: Sct::WrongAlgorithm,
+                ..Knobs::default()
+            },
+            Knobs {
+                code_signing: false,
+                ..Knobs::default()
+            },
+        ] {
+            let att = sig.attest(&Sign {
+                filename: &d.wheel_name(),
+                sha256: sha,
+                predicate_type: PYPI_PUBLISH_V1,
+                signer: &who,
+                integrated_time: None,
+                statement: None,
+                knobs,
+            });
+            bases.push((
+                att,
+                test_root.clone(),
+                TrustRoot::from_json(sig.trusted_root_json().as_bytes()).unwrap(),
+                d.wheel_name(),
+                sha,
+            ));
+        }
+        let mut cases = Vec::new();
+        let mut ours = Vec::new();
+        for (att, root_file, root, name, sha) in &bases {
+            let expect = Expect {
+                filename: name,
+                sha256: *sha,
+                predicate_types: &predicates,
+            };
+            for m in std::iter::once(att.clone()).chain(mutants(att)) {
+                ours.push(openseat_sigstore::verify(&m, root, &expect).is_ok());
+                cases.push(json!({
+                    "att": m,
+                    "root": root_file.display().to_string(),
+                    "name": name,
+                    "sha256": hex::encode(sha),
+                    "predicates": predicates,
+                }));
+            }
+        }
+        let cases_file = home.join("cases.json");
+        std::fs::write(&cases_file, Value::from(cases.clone()).to_string()).unwrap();
+        std::fs::write(home.join("batch.py"), SIGSTORE_BATCH).unwrap();
+        let r = client(
+            home,
+            "python",
+            vec![
+                "-I".into(),
+                home.join("batch.py").display().to_string(),
+                cases_file.display().to_string(),
+            ],
+        )
+        .await;
+        check(
+            b,
+            "sigstore-python",
+            "mutation-corpus-differential",
+            &r,
+            true,
+        );
+        let theirs: Vec<bool> = serde_json::from_str(r.stdout.trim()).unwrap();
+        assert_eq!(theirs.len(), ours.len());
+        let both = ours.iter().zip(&theirs).filter(|(a, b)| **a && **b).count();
+        let looser: Vec<usize> = (0..ours.len()).filter(|&i| ours[i] && !theirs[i]).collect();
+        assert!(
+            looser.is_empty(),
+            "openseat-sigstore accepted {} case(s) sigstore-python refuses; first: {}",
+            looser.len(),
+            cases[looser[0]]
+        );
+        // The real and default test attestations verify on both sides, and
+        // the corpus is large.
+        assert!(both >= 3, "{both}");
+        assert!(ours.len() > 500, "{}", ours.len());
+        eprintln!(
+            "mutation corpus: {} cases, {} accepted by both, {} refused by ours only",
+            ours.len(),
+            both,
+            (0..ours.len()).filter(|&i| !ours[i] && theirs[i]).count()
+        );
+    }
+}
+
+fn s_args(v: &[&str]) -> Vec<String> {
+    s(v)
+}
+
+/// The base64 text with one byte of what it encodes flipped.
+fn base64_flip(b64: &str) -> String {
+    use base64::Engine;
+    let e = base64::engine::general_purpose::STANDARD;
+    let mut raw = e.decode(b64).unwrap();
+    let n = raw.len() / 2;
+    raw[n] ^= 1;
+    e.encode(raw)
 }

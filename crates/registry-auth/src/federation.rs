@@ -330,6 +330,46 @@ fn check_matchers(v: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// The id-token claims an uploaded attestation's signer is bound to (story
+/// 7.2 code review F5, F6; tokens-federation.yaml `binding claims`):
+/// GitHub Actions' workflow, ref and immutable repository and owner ids,
+/// GitLab CI's equivalents. Recorded on a trusted-publishing token beside
+/// the matched claims, whether or not the rule matched them.
+pub const BINDING_CLAIMS: &[&str] = &[
+    "job_workflow_ref",
+    "workflow_ref",
+    "ref",
+    "ref_type",
+    "repository_id",
+    "repository_owner_id",
+    "ci_config_ref_uri",
+    "project_id",
+    "namespace_id",
+];
+
+/// The [`BINDING_CLAIMS`] of `claims` that are strings or integers (as
+/// strings), or `None` when there are none.
+pub fn binding_claims(claims: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    for k in BINDING_CLAIMS {
+        let v = match &claims[*k] {
+            Value::String(s) if s.len() <= 1024 => s.clone(),
+            Value::Number(n) if n.is_u64() || n.is_i64() => n.to_string(),
+            _ => continue,
+        };
+        out.insert((*k).to_owned(), Value::from(v));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// The claims a rule's `matchers` match in an id-token's `claims`, as the
+/// exchange records them on the token row (`claims`), or `None` when the
+/// rule does not match. Public so tests record a token exactly as the
+/// exchange would (story 7.2 code review F21).
+pub fn matched_claims(matchers: &Value, claims: &Value) -> Option<Map<String, Value>> {
+    matches(matchers, claims)
+}
+
 /// Whether every matcher matches a string-valued top-level claim of
 /// `claims`; the matched claims come back for the token row.
 fn matches(matchers: &Value, claims: &Value) -> Option<Map<String, Value>> {
@@ -1304,6 +1344,7 @@ impl<S: Store> Federation<S> {
             fed_subject: Some(sub.clone()),
             fed_jti: Some(jti.to_owned()),
             fed_claims: Some(Value::Object(matched)),
+            fed_binding: binding_claims(&claims),
         };
         let mut e = NewEvent::new(
             ev::TOKEN_ISSUED,
@@ -1407,6 +1448,30 @@ fn parse_scope(text: &str) -> Result<Vec<Grant>, OAuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_claims_are_recorded_whether_or_not_matched() {
+        // Story 7.2 review F5, F6: what an attestation's signer binds to.
+        let claims = json!({
+            "sub": "repo:acme/acmeutils:ref:refs/heads/main",
+            "repository": "acme/acmeutils",
+            "job_workflow_ref": "acme/acmeutils/.github/workflows/release.yml@refs/heads/main",
+            "ref": "refs/heads/main",
+            "repository_id": "1001",
+            "repository_owner_id": 1000,
+            "project_id": ["not", "a", "string"],
+        });
+        assert_eq!(
+            binding_claims(&claims),
+            Some(json!({
+                "job_workflow_ref": "acme/acmeutils/.github/workflows/release.yml@refs/heads/main",
+                "ref": "refs/heads/main",
+                "repository_id": "1001",
+                "repository_owner_id": "1000",
+            }))
+        );
+        assert_eq!(binding_claims(&json!({ "sub": "x" })), None);
+    }
 
     #[test]
     fn claim_globs_follow_the_api_grammar() {

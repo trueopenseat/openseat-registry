@@ -16,7 +16,7 @@ const BINDING_COLS: &str =
     "id, created_at, user_id, role, resource, source, granted_by_kind, granted_by_id";
 const TOKEN_COLS: &str = "id, created_at, kind, name, hash, hint, grants, owner_kind, owner_id, \
     expires_at, revoked_at, revoked_by_kind, revoked_by_id, created_by_kind, created_by_id, \
-    fed_issuer, fed_subject, fed_jti, fed_claims";
+    fed_issuer, fed_subject, fed_jti, fed_claims, fed_binding";
 
 fn user_from(r: &AnyRow) -> StoreResult<User> {
     Ok(User {
@@ -143,6 +143,7 @@ fn token_from(r: &AnyRow) -> StoreResult<TokenRow> {
         fed_subject: get(r, "fed_subject")?,
         fed_jti: get(r, "fed_jti")?,
         fed_claims: json_opt(r, "fed_claims")?,
+        fed_binding: json_opt(r, "fed_binding")?,
     })
 }
 
@@ -154,9 +155,10 @@ pub(super) async fn insert_token_tx(
     sqlx::query(
         "INSERT INTO tokens (id, created_at, kind, name, hash, hint, grants, owner_kind,
             owner_id, expires_at, revoked_at, revoked_by_kind, revoked_by_id,
-            created_by_kind, created_by_id, fed_issuer, fed_subject, fed_jti, fed_claims)
+            created_by_kind, created_by_id, fed_issuer, fed_subject, fed_jti, fed_claims,
+            fed_binding)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-            $18, $19)",
+            $18, $19, $20)",
     )
     .bind(t.id.to_string())
     .bind(t.created_at)
@@ -177,6 +179,7 @@ pub(super) async fn insert_token_tx(
     .bind(t.fed_subject.clone())
     .bind(t.fed_jti.clone())
     .bind(t.fed_claims.as_ref().map(ToString::to_string))
+    .bind(t.fed_binding.as_ref().map(ToString::to_string))
     .execute(&mut **tx)
     .await
     .map_err(map_error)?;

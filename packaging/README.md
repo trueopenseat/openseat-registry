@@ -84,6 +84,54 @@ one that does not, list and abort old multipart uploads under `staging/`
 from time to time (`aws s3api list-multipart-uploads`,
 `abort-multipart-upload`).
 
+## Attestations (preview): the Sigstore trust root
+
+PEP 740 attestation verification is a **preview** in 1.0 (owner decision,
+ADR-006). It stays a preview until an external security review is done.
+The Integrity API marks every response with
+`x-openseat-preview: pep740-attestations`. To turn it off, set
+`[attestations] enabled = false`. Uploads that carry attestations are then
+refused (`attestation.invalid`, reason `disabled`), and no `provenance` is
+listed or served.
+
+Verification is offline. It runs against a Sigstore `trusted_root.json`
+pinned in the release, read from `tuf-repo-cdn.sigstore.dev` on 2026-12-21.
+A Sigstore key rotation (Fulcio, Rekor or CT) makes every attestation signed
+under the new keys fail as `certificate`, `sct` or `transparency_log`, so
+keep the root current.
+
+**Update procedure.** This replaces the pinned root without a release.
+
+1. On a machine with network access, fetch the current root through TUF
+   with sigstore-python, `python -m sigstore`: it refreshes it into
+   `~/.local/share/sigstore-python/tuf/…/trusted_root.json`. Or take it
+   from the
+   [sigstore/root-signing](https://github.com/sigstore/root-signing)
+   repository, `targets/trusted_root.json`, and check it against the
+   signed TUF metadata.
+2. Copy it to the host, for example
+   `/etc/openseat-registry/sigstore-trusted-root.json` (readable by the
+   service user).
+3. Set `[attestations] trusted_root` to that path. Then run
+   `openseat-registry check --config /etc/openseat-registry/registry.toml`.
+   A root that does not load stops the check and the start
+   (`config.invalid`).
+4. Restart the service, replica by replica in HA. Every replica must read
+   the same file.
+
+**Age gauge and alert.** `registry.attestations.root_age` (seconds) is the
+time since the root in use was pinned. That is the embedded root's pin
+date, or the `trusted_root` file's modification time. Each process records
+it once a minute.
+
+- Alert when `registry.attestations.root_age` > **90 days** (7 776 000 s),
+  and follow the procedure above.
+- Also alert on a rise of `attestation.rejected` events with reason
+  `certificate`, `sct` or `transparency_log` from uploads that used to
+  pass: that is the sign of a rotation the root does not know yet.
+
+An automatic TUF refresh is deferred (it would never run at upload time).
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,
