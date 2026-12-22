@@ -383,9 +383,36 @@ impl Host for RegistryHost {
                 };
                 Ok(rule.normalise(&raw).map_or(Json::Null, Json::String))
             }
+            // Code review 10.1 F285: the key under which two names are
+            // one file on a case- and normalisation-insensitive file
+            // system (APFS, NTFS): NFC, Unicode lowercase, NFC again.
+            "name.fold" => {
+                let t = text_arg(name, &args)?;
+                meter.charge(t.len() as u64 * 4)?;
+                Ok(Json::String(fold(&t)))
+            }
             other => Err(HostFault::Error(format!(
                 "there is no host function `{other}`"
             ))),
         }
+    }
+}
+
+/// `name.fold`: NFC, Unicode lowercase, NFC again (code review 10.1 F285).
+pub(crate) fn fold(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let lower: String = text.nfc().collect::<String>().to_lowercase();
+    lower.nfc().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Code review 10.1 F285: the two forms of `é`, and letter case, fold
+    /// to one key; other names stay apart.
+    #[test]
+    fn fold_joins_case_and_normalisation_forms() {
+        assert_eq!(super::fold("Caf\u{e9}"), super::fold("cafe\u{301}"));
+        assert_eq!(super::fold("CAFE\u{301}/X"), "caf\u{e9}/x");
+        assert_ne!(super::fold("cafe"), super::fold("caf\u{e9}"));
     }
 }

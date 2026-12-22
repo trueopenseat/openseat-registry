@@ -102,7 +102,7 @@ def _walk(size):
     not. `size` is the upload's size in bytes (None in `facts`, which runs
     on an archive `validate` accepted).
     `members` maps each file's path to "file"; `folded` maps its
-    lowercased path to the path (what a case-insensitive file system
+    folded path (`name.fold`) to the path (what a case-insensitive file system
     opens); `root` is "" or the one top-level directory holding
     `.claude-plugin/plugin.json`."""
     if archive.format() != "zip":
@@ -123,12 +123,13 @@ def _walk(size):
             return ("agent-plugin.unsafe_path", "the zip holds " + why + ": " + e["path"][:200])
         if e["type"] == "link" or e["type"] == "other":
             return ("agent-plugin.unsafe_path", "the zip holds a link or a special file: " + e["path"][:200])
-        # macOS and Windows extract `a/B` and `A/b` as one file.
-        key = e["path"].lower()
+        # macOS and Windows extract `a/B` and `A/b`, or the NFC and NFD
+        # forms of one name, as one file (code review 10.1 F255, F285).
+        key = name.fold(e["path"])
         if key.endswith("/"):
             key = key[:len(key) - 1]
         if key in folded:
-            return ("agent-plugin.unsafe_path", "the zip holds two paths that differ only in case: " + e["path"][:200])
+            return ("agent-plugin.unsafe_path", "the zip holds two paths that differ only in case or Unicode form: " + e["path"][:200])
         folded[key] = e["path"]
         if e["type"] == "file":
             members[e["path"]] = "file"
@@ -184,7 +185,7 @@ def _config(folded, root, path, what):
     p = _ref(root, path)
     if p == None:
         return (None, ("agent-plugin.unsafe_path", "plugin.json names a %s file outside the plugin: %s" % (what, path[:200])))
-    stored = folded.get(p.lower())
+    stored = folded.get(name.fold(p))
     if stored == None:
         return (None, None)
     text = archive.read(stored)

@@ -25,6 +25,8 @@ sha2.workspace = true
 hex.workspace = true
 sha1.workspace = true
 semver.workspace = true
+# Code review 10.1 F285: `name.fold`.
+unicode-normalization.workspace = true
 openseat-telemetry.workspace = true
 
 [dev-dependencies]

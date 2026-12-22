@@ -36,6 +36,7 @@ sha256 = lambda text: _host("sha256", text)
 
 name = struct(
     normalise = lambda raw: _host("name.normalise", raw),
+    fold = lambda text: _host("name.fold", text),
 )
 
 def artifact(package, version, filename, media_type, purl, sidecars = None):

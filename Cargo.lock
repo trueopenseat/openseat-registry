@@ -3063,6 +3063,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "unicode-normalization",
 ]
 
 [[package]]

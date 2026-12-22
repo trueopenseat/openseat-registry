@@ -123,12 +123,13 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 |---|---|
 | `archive.format()` | `"tar.gz"`, `"zip"` or `None` |
 | `archive.read(path, max = None, inflate = None)` | text of the member; `None` if missing, not a file or not UTF-8 (over 1 MiB without `max`) |
-| `archive.entries(limit = None, until = None, inflate = None)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error` |
+| `archive.entries(limit = None, until = None, inflate = None, verify = False)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error`; `verify = True` reads every file to its end, so a zip member that is not the size and CRC it declares ends in `error` |
 | `archive.list()` | every member, or `None` past a bound |
 | `archive.sha256(path)`, `archive.git_tree_hash(prefix = "")` | hex digests; `None` as for `read` |
 | `parse.toml(text)`, `parse.json(text)`, `parse.dcf(text)`, `parse.yaml_frontmatter(text)` | the parsed value; `None` on bad input |
 | `semver.parse(v)`, `semver.compare(a, b)`, `pep440.normalise(v)`, `pep440.compare(a, b)` | parsed versions, -1/0/1; `None` on bad input |
 | `sha256(text)`, `name.normalise(raw)` | hex digest; the normalised name or `None` |
+| `name.fold(text)` | the key two names share when a case- and normalisation-insensitive file system (APFS, NTFS) makes them one file: NFC, Unicode lowercase, NFC |
 
 `archive.*` works only in `validate` and `facts`, on the current upload.
 Parsers return `None` rather than failing, so you choose the refusal code.

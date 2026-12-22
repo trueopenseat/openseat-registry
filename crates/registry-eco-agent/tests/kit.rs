@@ -452,6 +452,28 @@ fn hostile_archives_fail_with_a_type_code_never_a_panic() {
         facts_of(&t, z)["extra"]["hooks"],
         serde_json::json!(["SessionStart"])
     );
+    // F285: the NFC and NFD forms of one name are one file on macOS; a
+    // plugin.json path in the other form names the file a client loads.
+    let z = zip(
+        &[
+            (".claude-plugin/plugin.json", MANIFEST, FILE),
+            ("hooks/caf\u{e9}.json", b"{}", FILE),
+            ("hooks/cafe\u{301}.json", hooks, FILE),
+        ],
+        false,
+    );
+    assert_eq!(judge(&t, z), "agent-plugin.unsafe_path");
+    let z = zip(
+        &[
+            (".claude-plugin/plugin.json", "{\"name\":\"data-tools\",\"version\":\"1.0.0\",\"hooks\":\"./hooks/cafe\u{301}.json\"}".as_bytes(), FILE),
+            ("hooks/caf\u{e9}.json", hooks, FILE),
+        ],
+        false,
+    );
+    assert_eq!(
+        facts_of(&t, z)["extra"]["hooks"],
+        serde_json::json!(["SessionStart"])
+    );
     // F256 (E1): a colon in any segment, however many `./` lead.
     for bad in ["a/b:c", "./././././././././C:/x"] {
         let z = zip(
