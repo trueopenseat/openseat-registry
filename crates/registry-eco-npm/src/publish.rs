@@ -17,6 +17,10 @@ use registry_repo::types::{MemberFileView, NewVersion, PackageWrite, TypeError};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+/// The longest deprecation message taken: it is rendered into every
+/// packument of the package.
+pub const MAX_DEPRECATION: usize = 4096;
+
 fn invalid(m: impl Into<String>) -> TypeError {
     TypeError::new("npm.invalid_document", m)
 }
@@ -156,6 +160,7 @@ fn publish(
             .ok_or_else(|| invalid(format!("the document attaches no `{tgz}`")))?,
         &tgz,
     )?;
+    check_dist(v, manifest, &bytes)?;
     let attestations = match attachments.get(&sig) {
         Some(a) => vec![attachment_bundle(a, &sig)?],
         None => Vec::new(),
@@ -189,6 +194,43 @@ fn publish(
     })
 }
 
+/// The document's `dist` must describe the tarball it attaches (the
+/// `integrity` and `shasum` libnpmpublish computed from it), else the
+/// client sent bytes other than it packed. What the version renders is
+/// read from the tarball itself, never from this manifest.
+fn check_dist(v: &str, manifest: &Value, bytes: &[u8]) -> Result<(), TypeError> {
+    use sha2::Digest as _;
+    let bad = |what: &str| {
+        Err(TypeError::new(
+            "npm.integrity_mismatch",
+            format!("the document's `dist.{what}` of `{v}` is not its tarball's"),
+        ))
+    };
+    let dist = &manifest["dist"];
+    if let Some(i) = dist.get("integrity").filter(|i| !i.is_null()) {
+        let want = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+        );
+        // An SRI may list several hashes; one sha512 of them must match.
+        let text = i.as_str().unwrap_or_default();
+        let sha512s: Vec<&str> = text
+            .split_whitespace()
+            .filter(|h| h.starts_with("sha512-"))
+            .collect();
+        if !sha512s.is_empty() && !sha512s.iter().any(|h| h.split('?').next() == Some(&want)) {
+            return bad("integrity");
+        }
+    }
+    if let Some(s) = dist.get("shasum").filter(|s| !s.is_null())
+        && s.as_str().map(str::to_ascii_lowercase)
+            != Some(hex::encode(<sha1::Sha1 as sha1::Digest>::digest(bytes)))
+    {
+        return bad("shasum");
+    }
+    Ok(())
+}
+
 /// A document without attachments: deprecation messages, or an
 /// unpublish when it drops a listed version.
 fn update(
@@ -217,6 +259,11 @@ fn update(
             Some(Value::String(s)) => s.clone(),
             Some(_) => return Err(invalid(format!("`deprecated` of `{v}` is not text"))),
         };
+        if want.len() > MAX_DEPRECATION {
+            return Err(invalid(format!(
+                "the deprecation message of `{v}` is longer than {MAX_DEPRECATION} bytes"
+            )));
+        }
         if want != render::deprecation(f).unwrap_or_default() {
             changes.push((v.clone(), want));
         }
@@ -322,6 +369,14 @@ mod tests {
             "npm.invalid_document"
         );
         assert_eq!(
+            with(&|b| b["versions"]["1.0.0"]["dist"]["shasum"] = json!("00")),
+            "npm.integrity_mismatch"
+        );
+        assert_eq!(
+            with(&|b| b["versions"]["1.0.0"]["dist"]["integrity"] = json!("sha512-AAAA")),
+            "npm.integrity_mismatch"
+        );
+        assert_eq!(
             code(package_write("@acme/utils", b"[1]", &[])),
             "npm.invalid_document"
         );
@@ -361,6 +416,13 @@ mod tests {
         assert_eq!(
             code(w(
                 json!({"1.0.0": {}, "1.1.0": {}, "1.2.0": {}, "9.0.0": {}})
+            )),
+            "npm.invalid_document"
+        );
+        let long = "x".repeat(MAX_DEPRECATION + 1);
+        assert_eq!(
+            code(w(
+                json!({"1.0.0": {"deprecated": long}, "1.1.0": {}, "1.2.0": {}})
             )),
             "npm.invalid_document"
         );

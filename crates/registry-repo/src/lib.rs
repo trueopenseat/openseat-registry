@@ -1763,18 +1763,27 @@ impl<S: Store + Send + Sync> Repos<S> {
             BTreeMap::new();
         let mut seen: Vec<(registry_types::id::RepoId, String)> = Vec::new();
         let mut proxies = std::collections::BTreeSet::new();
+        // Hosted members of a type taking package documents (story 8.2):
+        // only theirs have tags and messages to read.
+        let mut documented = std::collections::BTreeSet::new();
         for f in &files {
             let key = (f.membership.repo_id, f.membership.package.clone());
             if seen.contains(&key) {
                 continue;
             }
             seen.push(key.clone());
-            if self
-                .store
-                .repository(key.0)
-                .await?
-                .is_some_and(|r| r.kind == RepoKind::Proxy)
+            let member = self.store.repository(key.0).await?;
+            if let Some(r) = &member
+                && r.kind == RepoKind::Hosted
+                && self.types.get(&r.repo_type).is_some_and(|t| {
+                    t.routes()
+                        .iter()
+                        .any(|route| route.kind == types::RouteKind::PackageDoc)
+                })
             {
+                documented.insert(key.0);
+            }
+            if member.is_some_and(|r| r.kind == RepoKind::Proxy) {
                 proxies.insert(key.0);
                 for u in self.store.upstream_files(key.0, &key.1).await? {
                     upstream.insert((u.version, u.filename), u.announced);
@@ -1819,7 +1828,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut written: BTreeMap<(registry_types::id::RepoId, String), publish::PackageState> =
             BTreeMap::new();
         for (repo_id, pkg) in &seen {
-            if !proxies.contains(repo_id) {
+            if documented.contains(repo_id) {
                 let st = self.package_state(*repo_id, pkg, upto).await?;
                 if !st.is_empty() {
                     written.insert((*repo_id, pkg.clone()), st);

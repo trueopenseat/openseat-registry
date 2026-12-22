@@ -260,6 +260,18 @@ pub(super) async fn package_doc(
         c.require(Action::Stage, &tgt)?;
     }
     hosted(r)?;
+    // Both a publish and a deprecation pass these: refused before the
+    // body is read.
+    trusted_publishing_gate(c, o, r)?;
+    org_writable(o)?;
+    // The document holds its tarball in memory (base64, then decoded):
+    // as many at once as uploads are validated.
+    let _permit = state
+        .doc_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::new(RegistryCode::RequestBusy, "the registry is shutting down"))?;
     // The tarball travels base64 inside the document, with its bundle.
     let max = state.config.limits.max_upload.0;
     let limit = usize::try_from(max / 3 * 4 + (4 << 20)).unwrap_or(usize::MAX);
@@ -293,8 +305,6 @@ pub(super) async fn package_doc(
         PackageWrite::Deprecate(changes) => {
             // A message is the publisher's (as on npmjs).
             c.require(Action::Publish, &tgt)?;
-            trusted_publishing_gate(c, o, r)?;
-            org_writable(o)?;
             let n = state
                 .repos
                 .deprecate(&c.principal, r, &package, &changes)
