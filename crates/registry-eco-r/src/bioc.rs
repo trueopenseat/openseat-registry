@@ -765,6 +765,8 @@ mod tests {
             uploaded_at: None,
             yank_reason: None,
             provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
         };
         let docs = t
             .render_package(

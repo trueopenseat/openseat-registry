@@ -36,6 +36,9 @@ openseat_error::codes! {
         ArtifactQuarantined => "artifact.quarantined", Some(403), Publisher;
         ArtifactAwaitingReview => "artifact.awaiting_review", Some(403), Caller;
         ArtifactPurged => "artifact.purged", Some(410), Operator;
+        // E08 story 8.2 (INV-3): a client asked to remove a published
+        // version or package (`npm unpublish`); versions are immutable.
+        ArtifactUnpublishUnsupported => "artifact.unpublish_unsupported", Some(405), Caller;
         // E07 story 7.2 (AD-22): an attestation uploaded with a file did
         // not verify (detail: filename, reason); nothing is staged.
         AttestationInvalid => "attestation.invalid", Some(400), Publisher;
@@ -105,6 +108,9 @@ openseat_error::codes! {
         PolicyExemptionTooLong => "policy.exemption_too_long", Some(400), Caller;
         PolicyFindingUnknown => "policy.finding_unknown", Some(400), Caller;
         JobsEgressRefused => "jobs.egress_refused", None, Registry;
+        // E06 story 6.1 (code review F69): a build job's inputs are no
+        // longer published where its source is.
+        BuildInputsUnpublished => "build.inputs_unpublished", None, Registry;
     }
 }
 
@@ -115,7 +121,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(89));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(91));
     }
 
     #[test]
@@ -124,6 +130,9 @@ mod tests {
         assert_eq!(RepoInvalidName.http_status(), Some(400));
         assert_eq!(ArtifactVersionExists.http_status(), Some(409));
         assert_eq!(ArtifactVersionExists.fault(), Fault::Publisher);
+        // Story 8.2.
+        assert_eq!(ArtifactUnpublishUnsupported.http_status(), Some(405));
+        assert_eq!(ArtifactUnpublishUnsupported.fault(), Fault::Caller);
         // Story 7.2.
         assert_eq!(AttestationInvalid.http_status(), Some(400));
         assert_eq!(AttestationInvalid.fault(), Fault::Publisher);

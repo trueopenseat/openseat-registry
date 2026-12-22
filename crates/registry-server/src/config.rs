@@ -517,6 +517,89 @@ impl AttestationsCfg {
     }
 }
 
+/// `[build]` (E06 story 6.1; build-job.yaml `x-config`): which targets
+/// get binaries of hosted R packages, with one image pinned by digest per
+/// R minor. With no target nothing is planned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BuildCfg {
+    /// `[[build.targets]]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<BuildTargetCfg>,
+    /// The R release table (minor → `YYYY-MM-DD` of its `x.y.0`), in place
+    /// of the one this release ships: for an installation that pins older
+    /// R minors as current, or a release table this binary predates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r_releases: Option<BTreeMap<String, String>>,
+    /// A build attempt's limit, the container's included.
+    pub timeout: Dur,
+    /// The largest output (binary or log) a runner may upload.
+    pub max_output: Size,
+}
+
+impl Default for BuildCfg {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            r_releases: None,
+            timeout: Dur::secs(2 * 3600),
+            max_output: Size(2 << 30),
+        }
+    }
+}
+
+/// One `[[build.targets]]` entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildTargetCfg {
+    /// `ubuntu-24.04-x86_64` (story 6.1 builds this one).
+    pub name: String,
+    /// The worker pool runners lease its jobs from; default `build-<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// R minor → image reference pinned by digest (`<name>@sha256:<hex>`).
+    pub images: BTreeMap<String, String>,
+}
+
+impl BuildCfg {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The build settings, checked (`config.invalid` naming the key).
+    pub fn parsed(&self) -> Result<registry_build::BuildConfig, Error> {
+        let mut targets = Vec::new();
+        for (i, t) in self.targets.iter().enumerate() {
+            let target = registry_build::Target::parse(&t.name, t.pool.as_deref(), &t.images)
+                .map_err(|e| invalid(&format!("build.targets[{i}]"), e))?;
+            if targets
+                .iter()
+                .any(|o: &registry_build::Target| o.name == target.name)
+            {
+                return Err(invalid(&format!("build.targets[{i}].name"), "named twice"));
+            }
+            targets.push(target);
+        }
+        let releases = match &self.r_releases {
+            None => registry_build::Releases::default(),
+            Some(t) => registry_build::Releases::parse(t.clone())
+                .map_err(|e| invalid("build.r_releases", e))?,
+        };
+        if self.timeout.0.is_zero() {
+            return Err(invalid("build.timeout", "must be longer than 0"));
+        }
+        if self.max_output.0 == 0 {
+            return Err(invalid("build.max_output", "must be larger than 0B"));
+        }
+        Ok(registry_build::BuildConfig {
+            targets,
+            releases,
+            timeout_ms: i64::try_from(self.timeout.0.as_millis()).unwrap_or(i64::MAX),
+            max_output: self.max_output.0,
+        })
+    }
+}
+
 /// `[cran]` (E05 story 5.1; config-schema.json `cran`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -563,6 +646,10 @@ pub struct LimitsCfg {
     /// Uploads validated at once; more get `503 request.busy` with
     /// `Retry-After`. Each may hold its whole archive in memory.
     pub max_concurrent_uploads: u32,
+    /// Code review 8.1 F52: the largest a package's documents may grow
+    /// by an upload (its largest stored variant, the new file's facts and
+    /// 1 KiB); more is `413 request.too_large`, nothing staged.
+    pub max_package_doc: Size,
 }
 
 impl Default for LimitsCfg {
@@ -570,6 +657,7 @@ impl Default for LimitsCfg {
         Self {
             max_upload: Size(1 << 30),
             max_concurrent_uploads: 4,
+            max_package_doc: Size(registry_repo::DEFAULT_MAX_PACKAGE_DOC),
         }
     }
 }
@@ -711,8 +799,10 @@ pub struct Config {
     /// Reserved for later epics (E03, E04, E06).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<toml::Table>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build: Option<toml::Table>,
+    /// `[build]` (E06 story 6.1, build-job.yaml `x-config`): R binary
+    /// build targets; none enabled by default.
+    #[serde(skip_serializing_if = "BuildCfg::is_default")]
+    pub build: BuildCfg,
     /// `[rescan]` (E03 AD-62; story 3.3).
     pub rescan: RescanCfg,
     /// `[gate_audit]` (E03 AD-69; story 3.3 review F14).
@@ -1173,8 +1263,12 @@ impl Config {
         }
         // A trust root that does not load stops the start (story 7.2).
         self.attestations.load()?;
+        self.build.parsed()?;
         if self.limits.max_upload.0 == 0 {
             return Err(invalid("limits.max_upload", "must be larger than 0B"));
+        }
+        if self.limits.max_package_doc.0 == 0 {
+            return Err(invalid("limits.max_package_doc", "must be larger than 0B"));
         }
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
@@ -1575,6 +1669,7 @@ mod tests {
         assert_eq!(c.server.listen, "127.0.0.1:8470");
         assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
         assert_eq!(c.limits.max_upload, Size(1 << 30));
+        assert_eq!(c.limits.max_package_doc, Size(64 << 20));
         assert_eq!(c.limits.max_concurrent_uploads, 4);
         assert!(c.check(&[]).is_ok());
         assert_eq!(
@@ -1775,7 +1870,11 @@ mod tests {
         }
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
-            "limits.max_upload"
+            "limits.max_upload",
+        );
+        assert_eq!(
+            refused_key("[limits]\nmax_package_doc = \"0B\"\n"),
+            "limits.max_package_doc"
         );
         assert_eq!(
             refused_key("[limits]\nmax_concurrent_uploads = 0\n"),

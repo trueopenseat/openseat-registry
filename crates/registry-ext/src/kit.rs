@@ -393,6 +393,8 @@ pub fn run(t: &dyn RepoType, case: &Value) -> Value {
                     uploaded_at: f["uploaded_at"].as_i64(),
                     yank_reason: f["yank_reason"].as_str().map(str::to_owned),
                     provenance: f["provenance"].as_bool().unwrap_or(false),
+                    tags: Vec::new(),
+                    deprecated: None,
                 })
                 .collect();
             docs(t.render_package(

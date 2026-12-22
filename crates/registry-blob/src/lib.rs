@@ -583,6 +583,19 @@ impl BlobStore {
         Ok(keys)
     }
 
+    /// The blob stored at `digest`'s content address, if it is (E06: a
+    /// runner's uploaded binary, staged again as each repository's file).
+    pub async fn promoted(&self, digest: Digest) -> Result<Option<PromotedBlob>> {
+        match self.inner.head(&content_key(&digest)).await {
+            Ok(meta) => Ok(Some(PromotedBlob {
+                digest,
+                size: meta.size,
+            })),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(store_error(e)),
+        }
+    }
+
     /// Whether a blob is stored at its content address.
     pub async fn exists(&self, digest: &Digest) -> Result<bool> {
         match self.inner.head(&content_key(digest)).await {

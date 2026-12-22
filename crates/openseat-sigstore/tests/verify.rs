@@ -39,7 +39,7 @@ fn public_good() -> TrustRoot {
 fn expect(filename: &str, sha256: [u8; 32]) -> Expect<'_> {
     Expect {
         filename,
-        sha256,
+        digest: openseat_sigstore::SubjectDigest::Sha256(sha256),
         predicate_types: PREDICATES,
     }
 }
@@ -680,4 +680,73 @@ fn the_test_sigstore_is_faithful_to_rekor_and_fulcio() {
         env_hash(&att)
     );
     assert_eq!(l.root.authorities[0].chain.len(), 2);
+}
+
+/// E08 story 8.2: npm provenance is a Sigstore bundle about a package
+/// URL and the tarball's sha512. The real `@sigstore/core` 4.0.2 bundle
+/// (npmjs' attestations endpoint) and tarball verify through the one
+/// verifier, offline; the rebuilt bundle reads back to the verified
+/// attestation; another digest or name is refused.
+#[test]
+fn real_npm_provenance_verifies_as_a_bundle() {
+    use openseat_sigstore::SubjectDigest;
+    use openseat_sigstore::bundle::{to_attestation, to_bundle};
+    use sha2::Sha512;
+    let bundle: Value = serde_json::from_slice(&data("sigstore-core-4.0.2.sigstore")).unwrap();
+    let tgz = data("sigstore-core-4.0.2.tgz");
+    let sha512: [u8; 64] = Sha512::digest(&tgz).into();
+    let purl = "pkg:npm/%40sigstore/core@4.0.2";
+    let e = Expect {
+        filename: purl,
+        digest: SubjectDigest::Sha512(sha512),
+        predicate_types: &[SLSA_PROVENANCE_V1],
+    };
+    let att = to_attestation(&bundle).unwrap();
+    let v = verify(&att, &public_good(), &e).unwrap();
+    assert_eq!(v.predicate_type, SLSA_PROVENANCE_V1);
+    assert_eq!(
+        v.identity.source_repository_uri.as_deref(),
+        Some("https://github.com/sigstore/sigstore-js")
+    );
+    let rebuilt = to_bundle(&v.attestation);
+    assert_eq!(to_attestation(&rebuilt).unwrap(), v.attestation);
+    assert!(verify(&to_attestation(&rebuilt).unwrap(), &public_good(), &e).is_ok());
+    // The same bundle about another tarball, or another name.
+    let mut other = sha512;
+    other[0] ^= 1;
+    let bad = Expect {
+        digest: SubjectDigest::Sha512(other),
+        ..e.clone()
+    };
+    assert_eq!(refused(&att, &public_good(), &bad), reason::SUBJECT);
+    let bad = Expect {
+        filename: "pkg:npm/%40sigstore/core@4.0.3",
+        ..e.clone()
+    };
+    assert_eq!(refused(&att, &public_good(), &bad), reason::SUBJECT);
+    // Code review 8.2 F121: the refusal names the subject asked
+    // for, not a "file" an npm publisher never named.
+    let f = failure(&att, &public_good(), &bad);
+    assert!(
+        f.detail.contains("pkg:npm/%40sigstore/core@4.0.3"),
+        "{}",
+        f.detail
+    );
+    assert!(!f.detail.contains("file"), "{}", f.detail);
+    // A sha256 subject check of an npm statement finds none.
+    let bad = Expect {
+        digest: SubjectDigest::Sha256(Sha256::digest(&tgz).into()),
+        ..e.clone()
+    };
+    assert_eq!(refused(&att, &public_good(), &bad), reason::SUBJECT);
+    // A tampered signature is refused through the bundle as well.
+    let mut b = bundle.clone();
+    b["dsseEnvelope"]["signatures"][0]["sig"] = json!(STANDARD.encode([0u8; 70]));
+    let r = verify(&to_attestation(&b).unwrap(), &public_good(), &e)
+        .unwrap_err()
+        .reason;
+    assert!(
+        r == reason::TRANSPARENCY_LOG || r == reason::SIGNATURE,
+        "{r}"
+    );
 }

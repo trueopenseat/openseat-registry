@@ -11,6 +11,10 @@
 #       dynamic user, and an example configuration.
 #   openseat-registry-<v>-1.x86_64.rpm
 #       RHEL / Rocky Linux 8 and 9: the same files.
+#   openseat-registry-runner-<v>-x86_64-unknown-linux-musl.tar.gz
+#       The build runner (E06; story 6.1 review F70), static: the binary,
+#       runner.toml.example, a systemd user unit, LICENSE and NOTICE. It
+#       runs beside rootless podman on a build host, never in the server.
 #   openseat-registry-<v>-oci.tar
 #       The OCI image (an OCI archive: `docker load`, `skopeo copy
 #       oci-archive:…`), run as user 65532; its manifest digest is in
@@ -124,6 +128,8 @@ if [ "$skip_build" -eq 0 ]; then
     command -v musl-gcc >/dev/null || die "the static build needs musl-gcc (Ubuntu: musl-tools)"
     CC_x86_64_unknown_linux_musl=musl-gcc \
         cargo build --release --locked --target "$TARGET" -p registry-server --bin openseat-registry
+    CC_x86_64_unknown_linux_musl=musl-gcc \
+        cargo build --release --locked --target "$TARGET" -p registry-runner --bin openseat-registry-runner
 fi
 bin="$root/target/$TARGET/release/openseat-registry"
 [ -x "$bin" ] || die "$bin is missing; build without --skip-build"
@@ -153,6 +159,25 @@ install -m 0644 conformance/extension-kit/AUTHORING.md "$work/$name/AUTHORING-EX
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
     -C "$work" -cf - "$name" | gzip -9 -n >"$out/$name.tar.gz"
 artefacts+=("$name.tar.gz")
+
+# --- 2b. the build runner's static archive -----------------------------------
+runner_bin="$root/target/$TARGET/release/openseat-registry-runner"
+[ -x "$runner_bin" ] || die "$runner_bin is missing; build without --skip-build"
+reported="$("$runner_bin" --version | awk '{print $NF}')"
+[ "$reported" = "$version" ] || die "$runner_bin reports version $reported, not $version; it is stale"
+desc="$(file -b "$runner_bin")" || die "file could not read $runner_bin"
+case "$desc" in
+*"dynamically linked"*) die "$runner_bin is not statically linked: $desc" ;;
+esac
+runner_name="openseat-registry-runner-${version}-${TARGET}"
+mkdir -p "$work/$runner_name"
+install -m 0755 "$runner_bin" "$work/$runner_name/openseat-registry-runner"
+strip --strip-unneeded "$work/$runner_name/openseat-registry-runner"
+install -m 0644 packaging/runner.toml.example packaging/openseat-registry-runner.service \
+    LICENSE NOTICE "$work/$runner_name/"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+    -C "$work" -cf - "$runner_name" | gzip -9 -n >"$out/$runner_name.tar.gz"
+artefacts+=("$runner_name.tar.gz")
 
 # --- 3. the Debian package ---------------------------------------------------
 pkg="$work/deb"

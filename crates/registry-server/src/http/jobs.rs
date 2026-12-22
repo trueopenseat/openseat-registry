@@ -124,6 +124,39 @@ pub(super) async fn result(
     Ok((StatusCode::OK, axum::Json(json!({ "status": status }))).into_response())
 }
 
+/// `PUT /jobs/{id}/outputs?fencing=N` (E06 build-job.yaml): a build job's
+/// binary or log, streamed to the blob store while the caller holds the
+/// job's lease; `201 {digest, size}`.
+pub(super) async fn output(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    body: axum::body::Body,
+) -> ApiResult {
+    use futures_util::StreamExt;
+    let c = caller(&state, &headers).await?;
+    let pools = pools_of(&c)?;
+    let fencing = query
+        .as_deref()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("fencing=")))
+        .and_then(|f| f.parse::<i64>().ok())
+        .ok_or_else(|| {
+            Error::new(RegistryCode::RequestInvalid, "the request is not valid").with_detail(
+                json!({ "field": "fencing", "problem": "the lease's fencing number is required" }),
+            )
+        })?;
+    let stream = body
+        .into_data_stream()
+        .map(|c| c.map_err(std::io::Error::other))
+        .boxed();
+    let out = state
+        .lease
+        .put_output_in(&id, fencing, &pools, stream)
+        .await?;
+    Ok((StatusCode::CREATED, axum::Json(out)).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::granted;

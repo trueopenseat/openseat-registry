@@ -101,6 +101,15 @@ pub const ATTESTATION_RECORDED: &str = "attestation.recorded";
 pub const ATTESTATION_REJECTED: &str = "attestation.rejected";
 /// E07 story 7.2 (R7): an SBOM attached to a published file.
 pub const SBOM_ATTACHED: &str = "sbom.attached";
+/// E08 story 8.2: a dist-tag of a hosted package set to a version
+/// (`subject` = the package; payload `tag`, `version`, `previous`). The
+/// package's tags are these events, read back at render.
+pub const PACKAGE_DIST_TAG_SET: &str = "package.dist_tag_set";
+/// E08 story 8.2: a dist-tag removed (payload `tag`, `previous`).
+pub const PACKAGE_DIST_TAG_REMOVED: &str = "package.dist_tag_removed";
+/// E08 story 8.2: a version's deprecation message set, or cleared when
+/// empty (payload `version`, `message`, `previous`); it never removes it.
+pub const PACKAGE_DEPRECATED: &str = "package.deprecated";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
@@ -152,6 +161,13 @@ pub mod kind {
     pub const POLICY_REEVALUATE: &str = "policy.reevaluate";
     /// E03 (AD-62): one page of a rescan run's scans, at rescan priority.
     pub const RESCAN_FANOUT: &str = "rescan.fanout";
+    /// E06 (AD-18): one R binary build of a cache key, leased by
+    /// `openseat-registry-runner` from its target's pool.
+    pub const BUILD: &str = "build";
+    /// E06: plans the builds of a hosted R source just published (its
+    /// R-minor window, cache keys, dependencies and system requirements),
+    /// in process; it never builds.
+    pub const BUILD_PLAN: &str = "build.plan";
 }
 
 /// Job priority bands: lower runs first (AD-32).
@@ -160,6 +176,9 @@ pub mod priority {
     pub const HOSTED_UPLOAD: i64 = 10;
     pub const RENDER: i64 = 20;
     pub const PRESCAN: i64 = 50;
+    /// E06 tier 1 (hosted packages): below first fetches, hosted uploads
+    /// and pre-scans, so builds never delay serving (AD-32).
+    pub const BUILD: i64 = 60;
     pub const RESCAN: i64 = 80;
     pub const HOUSEKEEPING: i64 = 90;
 }

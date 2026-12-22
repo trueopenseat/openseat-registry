@@ -48,6 +48,8 @@ registry-eco-npm.workspace = true
 registry-eco-julia.workspace = true
 # E05 story 5.1: the native `cran` repository type.
 registry-eco-r.workspace = true
+# E06 story 6.1: build planning and derived binaries (no build executor).
+registry-build.workspace = true
 registry-testkit = { workspace = true, optional = true }
 registry-adapter-osv = { workspace = true, optional = true }
 axum.workspace = true
@@ -68,6 +70,9 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# E06 story 6.1: the build farm's tests run the runner (fake or real
+# engine) against the registry; the server itself never links it.
+registry-runner = { workspace = true, features = ["test-fixtures"] }
 ring.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

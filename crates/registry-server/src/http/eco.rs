@@ -90,7 +90,10 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
     // A write may come from a caller holding only write actions in the
     // repository (a stage-only CI token): it passes the repository's
     // existence gate, and every other route keeps the read gate below.
-    let writing = matches!(*req.method(), HttpMethod::PUT | HttpMethod::POST);
+    let writing = matches!(
+        *req.method(),
+        HttpMethod::PUT | HttpMethod::POST | HttpMethod::DELETE
+    );
     let (o, r) = match resolve(&state, &c, org, repo, writing).await {
         Ok(found) => found,
         Err(e) => return envelope_response(&e, None),
@@ -115,6 +118,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         HttpMethod::GET | HttpMethod::HEAD => Method::Get,
         HttpMethod::PUT => Method::Put,
         HttpMethod::POST => Method::Post,
+        HttpMethod::DELETE => Method::Delete,
         _ => {
             let e = Error::new(
                 RegistryCode::RequestMethodNotAllowed,
@@ -144,20 +148,20 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             return refuse(&no_route());
         }
     }
-    if !matched.is_upload()
+    if !matched.is_write()
         && let Err(e) = &readable
     {
         return envelope_response(e, None);
     }
-    if date.is_some() && matched.is_upload() {
-        // Dated paths are read-only: upload routes are not matched.
+    if date.is_some() && matched.is_write() {
+        // Dated paths are read-only: write routes are not matched.
         return refuse(&no_route());
     }
     // Story 5.3: a `{snapshot}` placeholder names the view in the path
     // (PPM's `__linux__/<distro>/<latest|date>/`); such a route is no
     // route of an `@date` path.
     if let Some(snap) = matched.params.get(SNAPSHOT_PLACEHOLDER) {
-        if date.is_some() || matched.is_upload() {
+        if date.is_some() || matched.is_write() {
             return refuse(&no_route());
         }
         if snap != "latest" {
@@ -294,8 +298,32 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             )
             .await
         }
+        // Story 8.2 (F48): a type taking package documents publishes
+        // its tarball uploads as it publishes those.
+        RouteKind::UploadAt { .. } if super::publish::takes_package_docs(t.as_ref()) => {
+            super::publish::raw_upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
+        }
         RouteKind::Upload | RouteKind::UploadAt { .. } => {
             upload(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
+        }
+        RouteKind::PackageDoc => {
+            super::publish::package_doc(&state, &c, (&o, &r), t.clone(), &matched, req).await
+        }
+        RouteKind::DistTag => {
+            super::publish::dist_tag(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
+        }
+        RouteKind::Unpublish => super::publish::unpublish(&c, t.as_ref(), &matched, req.method()),
+        RouteKind::Attestations { .. } => {
+            provenance(
+                &state,
+                &r,
+                &view,
+                &matched,
+                req.headers(),
+                head,
+                registry_repo::ProvenanceShape::Bundles,
+            )
+            .await
         }
         RouteKind::FormUpload(fields) => {
             form_upload(&state, &c, (&o, &r), t.as_ref(), &fields, req).await
@@ -303,7 +331,18 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::JsonApi { name } if name == registry_repo::sysreqs::API_NAME => {
             super::sysreqs::answer(&state, &r, &view, req).await
         }
-        RouteKind::Provenance => provenance(&state, &r, &view, &matched, req.headers(), head).await,
+        RouteKind::Provenance => {
+            provenance(
+                &state,
+                &r,
+                &view,
+                &matched,
+                req.headers(),
+                head,
+                registry_repo::ProvenanceShape::Pep740,
+            )
+            .await
+        }
         // E08 story 8.1: the host's search over the type's corpus.
         RouteKind::JsonApi { name } if name == "search" && method == Method::Get => {
             let q = registry_repo::search::Query::parse(req.uri().query());
@@ -550,6 +589,7 @@ async fn provenance(
     m: &Matched,
     headers: &HeaderMap,
     head: bool,
+    shape: registry_repo::ProvenanceShape,
 ) -> Result<Response, Error> {
     let inm = headers
         .get(header::IF_NONE_MATCH)
@@ -561,15 +601,21 @@ async fn provenance(
             view,
             m.param("package"),
             m.param("version"),
-            m.param("filename"),
+            &m.filename(),
             inm,
+            shape,
         )
         .await?;
     let mut resp = stored_response(r, served, head);
-    // A preview surface in 1.0 (owner decision D1, ADR-006).
+    // A preview surface in 1.0 (owner decision D1, ADR-006); npm
+    // provenance is the same verifier's (story 8.2).
+    let label = match shape {
+        registry_repo::ProvenanceShape::Pep740 => "pep740-attestations",
+        registry_repo::ProvenanceShape::Bundles => "npm-provenance",
+    };
     resp.headers_mut().insert(
         super::attest::PREVIEW_HEADER,
-        HeaderValue::from_static("pep740-attestations"),
+        HeaderValue::from_static(label),
     );
     Ok(resp)
 }
@@ -990,7 +1036,7 @@ pub(super) fn trusted_publishing_gate(
     .with_detail(serde_json::json!({ "repo": format!("{}/{}", o.name, r.name) })))
 }
 
-fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
+pub(super) fn declared_digest(headers: &HeaderMap) -> Result<Option<Digest>, Error> {
     let Some(v) = headers.get("x-content-sha256") else {
         return Ok(None);
     };
@@ -1229,7 +1275,14 @@ async fn form_upload(
             Ok(a) => a,
             Err(super::attest::Refusal::Attestation(f)) => {
                 return Err(attestation_rejected(
-                    state, c, r, &package, version, &filename, declared, &f,
+                    state,
+                    c,
+                    r,
+                    &package,
+                    version,
+                    &filename,
+                    declared,
+                    (&f, None),
                 )
                 .await);
             }
@@ -1345,7 +1398,7 @@ async fn form_upload(
 /// Audits a refused attestation and says why (PEP 847 problem: the file
 /// and the reason; story 7.2 crit 2).
 #[allow(clippy::too_many_arguments)]
-async fn attestation_rejected(
+pub(super) async fn attestation_rejected(
     state: &State,
     c: &Caller,
     r: &Repository,
@@ -1353,14 +1406,18 @@ async fn attestation_rejected(
     version: &str,
     filename: &str,
     declared: Option<Digest>,
-    f: &openseat_sigstore::Failure,
+    (f, hint): (&openseat_sigstore::Failure, Option<&str>),
 ) -> Error {
-    let detail = serde_json::json!({
+    let mut detail = serde_json::json!({
         "filename": filename,
         "version": version,
         "reason": f.reason,
         "problem": f.detail,
     });
+    // What to do about it, when the refusal knows (code review 8.2 F105).
+    if let Some(h) = hint {
+        detail["hint"] = serde_json::json!(h);
+    }
     // The subject is the artifact's declared digest, as
     // `attestation.recorded`'s is; without one, the repository (code
     // review F32).
@@ -1391,10 +1448,16 @@ async fn attestation_rejected(
     }
     Error::new(
         RegistryCode::AttestationInvalid,
-        format!(
-            "the attestation of `{filename}` does not verify: {}",
-            f.detail
-        ),
+        match hint {
+            Some(h) => format!(
+                "the attestation of `{filename}` does not verify: {}; {h}",
+                f.detail
+            ),
+            None => format!(
+                "the attestation of `{filename}` does not verify: {}",
+                f.detail
+            ),
+        },
     )
     .with_detail(detail)
 }

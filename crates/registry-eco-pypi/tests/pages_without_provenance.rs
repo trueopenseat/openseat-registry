@@ -24,6 +24,8 @@ fn file(version: &str, filename: &str, yanked: Option<&str>) -> MemberFileView {
         uploaded_at: Some(1_764_720_000_123),
         yank_reason: yanked.map(str::to_owned),
         provenance: false,
+        tags: Vec::new(),
+        deprecated: None,
     }
 }
 

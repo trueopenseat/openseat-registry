@@ -83,6 +83,19 @@ impl InternalHandler for SyncHandler {
         Box::pin(self.0.sync_job(job))
     }
 }
+/// `build.plan` (E06 story 6.1): a published hosted R source's builds,
+/// enqueued with the job's completion; it never builds.
+struct BuildPlanHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildPlanHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.plan(job))
+    }
+}
+
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -477,6 +490,7 @@ fn start_workers(
     let reevaluate: Arc<dyn InternalHandler> = Arc::new(ReevaluateHandler(state.clone()));
     let sync: Arc<dyn InternalHandler> = Arc::new(SyncHandler(state.repos.clone()));
     let fanout: Arc<dyn InternalHandler> = Arc::new(FanoutHandler(state.clone()));
+    let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
@@ -486,6 +500,7 @@ fn start_workers(
         (kind::POLICY_REEVALUATE, "reevaluate", reevaluate),
         (kind::PROXY_SYNC, "sync", sync),
         (kind::RESCAN_FANOUT, "fanout", fanout),
+        (kind::BUILD_PLAN, "build-plan", build_plan),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

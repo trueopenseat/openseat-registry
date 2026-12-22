@@ -368,7 +368,10 @@ mod tests {
         assert_eq!(spec("scan").unwrap().executor, Executor::External);
         assert_eq!(spec("index.render").unwrap().dedupe, Dedupe::Rearm);
         assert_eq!(spec("proxy.fetch").unwrap().dedupe, Dedupe::RearmOnDead);
-        assert!(spec("build").is_none());
+        // E06 story 6.1 (build-job.yaml): `build` is registered, external.
+        assert_eq!(spec("build").unwrap().executor, Executor::External);
+        assert_eq!(spec("build").unwrap().dedupe, Dedupe::RearmOnDead);
+        assert_eq!(spec("build.plan").unwrap().executor, Executor::Internal);
         let j = scan_job(
             Digest::from_bytes([1; 32]),
             "stub",

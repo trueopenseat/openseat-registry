@@ -137,3 +137,62 @@ impl Pkg {
         ])
     }
 }
+
+/// The document `npm publish` sends (libnpmpublish): the version's
+/// manifest, `dist-tags` naming it with `tags`, and the tarball (and a
+/// provenance bundle, when given) as base64 `_attachments`.
+pub fn publish_body(
+    manifest: &Value,
+    tarball: &[u8],
+    tags: &[&str],
+    provenance: Option<&Value>,
+) -> Value {
+    use base64::Engine as _;
+    let name = manifest["name"].as_str().unwrap_or_default().to_owned();
+    let version = manifest["version"].as_str().unwrap_or_default().to_owned();
+    let mut m = manifest.clone();
+    m["_id"] = json!(format!("{name}@{version}"));
+    m["dist"] = json!({
+        "integrity": format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(<sha2::Sha512 as sha2::Digest>::digest(tarball))
+        ),
+        "shasum": hex::encode(<sha1::Sha1 as sha1::Digest>::digest(tarball)),
+        "tarball": format!("http://registry.invalid/{name}/-/{name}-{version}.tgz"),
+    });
+    let mut attachments = serde_json::Map::new();
+    attachments.insert(
+        format!("{name}-{version}.tgz"),
+        json!({
+            "content_type": "application/octet-stream",
+            "data": base64::engine::general_purpose::STANDARD.encode(tarball),
+            "length": tarball.len(),
+        }),
+    );
+    if let Some(b) = provenance {
+        attachments.insert(
+            format!("{name}-{version}.sigstore"),
+            json!({
+                "content_type": b["mediaType"],
+                "data": b,
+                "length": serde_json::to_vec(b).map(|v| v.len()).unwrap_or(0),
+            }),
+        );
+    }
+    json!({
+        "_id": name,
+        "name": name,
+        "description": manifest["description"],
+        "dist-tags": tags.iter().map(|t| ((*t).to_owned(), json!(version))).collect::<serde_json::Map<_, _>>(),
+        "versions": { version.clone(): m },
+        "access": null,
+        "_attachments": attachments,
+    })
+}
+
+impl Pkg {
+    /// The document `npm publish` sends for this package ([`publish_body`]).
+    pub fn publish_body(&self, tags: &[&str], provenance: Option<&Value>) -> Value {
+        publish_body(&self.manifest(), &self.tarball(), tags, provenance)
+    }
+}

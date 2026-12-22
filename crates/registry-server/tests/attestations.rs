@@ -135,7 +135,7 @@ async fn crit1_a_valid_attestation_publishes_with_provenance() {
                 &root,
                 &Expect {
                     filename,
-                    sha256: sha,
+                    digest: openseat_sigstore::SubjectDigest::Sha256(sha),
                     predicate_types: &[PYPI_PUBLISH_V1, SLSA_PROVENANCE_V1],
                 },
             )

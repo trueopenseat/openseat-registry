@@ -50,6 +50,8 @@ fn view(t: &JuliaType, p: &Pkg, at: i64, yanked: bool) -> MemberFileView {
         uploaded_at: Some(at),
         yank_reason: None,
         provenance: false,
+        tags: Vec::new(),
+        deprecated: None,
     }
 }
 

@@ -565,6 +565,8 @@ mod tests {
             uploaded_at: None,
             yank_reason: None,
             provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
         };
         let a = t
             .render_package(&ctx, "demo", std::slice::from_ref(&f))
