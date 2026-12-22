@@ -1,0 +1,306 @@
+//! The `julia` type through the RepoType contract: uploads checked
+//! against their Project.toml, facts, per-package renders and the derived
+//! registry.
+
+use registry_eco_julia::fixture::*;
+use registry_eco_julia::{JuliaType, render};
+use registry_repo::types::*;
+use serde_json::{Value, json};
+use std::io::Read;
+
+const U: &str = "7876af07-990d-54b4-ab0e-23690620f79a";
+const CORE: &str = "11111111-2222-4333-8444-555555555555";
+const DATES: &str = "ade2ca70-3891-5945-98fb-dc099432e06a";
+
+fn up(p: &Pkg) -> (UploadInput, ArchiveReader) {
+    up_as(&p.name, &p.version, p.tarball())
+}
+
+fn up_as(name: &str, version: &str, bytes: Vec<u8>) -> (UploadInput, ArchiveReader) {
+    (
+        UploadInput {
+            package: name.into(),
+            version: version.into(),
+            filename: registry_eco_julia::tarball_name(name, version),
+            size: bytes.len() as u64,
+            source: UploadSource::Client,
+        },
+        ArchiveReader::from_bytes(bytes),
+    )
+}
+
+fn acme(version: &str) -> Pkg {
+    Pkg::new("AcmeUtils", U, version)
+        .dep("AcmeCore", CORE, Some("0.1"))
+        .dep("Dates", DATES, None)
+        .compat("julia", "1.6")
+        .compat("Test", "1")
+}
+
+fn view(t: &JuliaType, p: &Pkg, at: i64, yanked: bool) -> MemberFileView {
+    let (u, a) = up(p);
+    let v = t.validate(&u, &a).unwrap();
+    MemberFileView {
+        version: p.version.clone(),
+        filename: p.filename(),
+        digest: None,
+        size: 0,
+        yanked,
+        facts: t.facts(&v, &a).unwrap(),
+        uploaded_at: Some(at),
+        yank_reason: None,
+        provenance: false,
+    }
+}
+
+fn ctx() -> RenderCtx {
+    RenderCtx {
+        base_path: "/default/internal-jl".into(),
+        public_url: "http://127.0.0.1:1".into(),
+        repo_id: "0190a000-0000-7000-8000-000000000001".into(),
+        params: Default::default(),
+    }
+}
+
+fn untar(gz: &[u8]) -> std::collections::BTreeMap<String, String> {
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz));
+    let mut out = std::collections::BTreeMap::new();
+    for e in ar.entries().unwrap() {
+        let mut e = e.unwrap();
+        if e.header().entry_type().is_dir() {
+            continue;
+        }
+        let path = e.path().unwrap().to_string_lossy().into_owned();
+        let mut s = String::new();
+        e.read_to_string(&mut s).unwrap();
+        out.insert(path, s);
+    }
+    out
+}
+
+#[test]
+fn uploads_agree_with_their_project() {
+    let t = JuliaType::new();
+    let p = acme("0.3.0");
+    let (u, a) = up(&p);
+    let v = t.validate(&u, &a).unwrap();
+    assert_eq!(v.purl, format!("pkg:julia/AcmeUtils@0.3.0?uuid={U}"));
+    let f = t.facts(&v, &a).unwrap();
+    let x = &f["extra"];
+    assert_eq!(x["uuid"], U);
+    assert_eq!(x["git_tree_sha1"].as_str().unwrap().len(), 40);
+    assert_eq!(x["deps"], json!({"AcmeCore": CORE, "Dates": DATES}));
+    assert_eq!(
+        x["compat"],
+        json!({"AcmeCore": "0.1.0 - 0.1", "julia": "1.6.0 - 1"}),
+        "registry ranges; an extra's entry dropped"
+    );
+    let refuse = |name: &str, version: &str, bytes: Vec<u8>| {
+        let (u, a) = up_as(name, version, bytes);
+        t.validate(&u, &a).unwrap_err().code
+    };
+    assert_eq!(
+        refuse("AcmeUtils", "0.3.1", p.tarball()),
+        "julia.metadata_mismatch"
+    );
+    assert_eq!(
+        refuse("Other", "0.3.0", p.tarball()),
+        "julia.metadata_mismatch"
+    );
+    assert_eq!(
+        refuse("AcmeUtils", "0.3", p.tarball()),
+        "julia.invalid_version"
+    );
+    assert_eq!(
+        refuse("Acme.jl", "0.3.0", p.tarball()),
+        "julia.invalid_name"
+    );
+    let no_project = tgz(&[file("src/AcmeUtils.jl", "module AcmeUtils end\n")]);
+    assert_eq!(refuse("AcmeUtils", "0.3.0", no_project), "julia.no_project");
+    let malformed = tgz(&[file("Project.toml", "name = \n")]);
+    assert_eq!(refuse("AcmeUtils", "0.3.0", malformed), "julia.bad_project");
+    let bad_compat = acme("0.3.0").compat("Dates", "*");
+    assert_eq!(
+        refuse("AcmeUtils", "0.3.0", bad_compat.tarball()),
+        "julia.bad_project"
+    );
+    assert_eq!(
+        refuse("AcmeUtils", "0.3.0", b"garbage".to_vec()),
+        "julia.bad_tarball"
+    );
+    let (mut u, a) = up(&p);
+    u.filename = "AcmeUtils.tar.gz".into();
+    assert_eq!(
+        t.validate(&u, &a).unwrap_err().code,
+        "julia.invalid_filename"
+    );
+}
+
+#[test]
+fn a_package_renders_a_part_and_aliases() {
+    let t = JuliaType::new();
+    let files = vec![
+        view(&t, &acme("0.3.0"), 10, false),
+        view(&t, &acme("0.4.0"), 20, true),
+        // Another UUID for the same name, uploaded later: left out.
+        view(
+            &t,
+            &Pkg::new("AcmeUtils", "22222222-2222-4222-8222-222222222222", "0.5.0"),
+            30,
+            false,
+        ),
+    ];
+    let docs = t.render_package(&ctx(), "AcmeUtils", &files).unwrap();
+    let aliases: Vec<&Doc> = docs.iter().filter(|d| d.variant == ALIAS_VARIANT).collect();
+    assert_eq!(aliases.len(), 2);
+    let tree = files[0].facts["extra"]["git_tree_sha1"].as_str().unwrap();
+    assert_eq!(aliases[0].key, format!("package/{U}/{tree}"));
+    let body: Value = serde_json::from_slice(&aliases[0].bytes).unwrap();
+    assert_eq!(
+        body,
+        json!({"version": "0.3.0", "filename": "AcmeUtils-0.3.0.tar.gz"})
+    );
+    let part = docs.iter().find(|d| d.variant == PART_VARIANT).unwrap();
+    assert_eq!(part.key, render::PARTS_KEY);
+    let reg = t
+        .derive_root(
+            &ctx(),
+            &[Doc {
+                key: render::PARTS_KEY.into(),
+                variant: "default".into(),
+                media_type: render::PARTS_TYPE.into(),
+                bytes: part.bytes.clone(),
+            }],
+        )
+        .unwrap();
+    let registries = reg.iter().find(|d| d.key == "registries").unwrap();
+    let line = String::from_utf8(registries.bytes.clone()).unwrap();
+    let tarball = reg.iter().find(|d| d.key.starts_with("registry/")).unwrap();
+    assert_eq!(line, format!("/{}\n", tarball.key));
+    let ruuid = render::registry_uuid(&ctx());
+    assert!(tarball.key.starts_with(&format!("registry/{ruuid}/")));
+    let files = untar(&tarball.bytes);
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        [
+            "A/AcmeUtils/Compat.toml",
+            "A/AcmeUtils/Deps.toml",
+            "A/AcmeUtils/Package.toml",
+            "A/AcmeUtils/Versions.toml",
+            "Registry.toml"
+        ]
+    );
+    let versions = &files["A/AcmeUtils/Versions.toml"];
+    assert!(
+        versions.contains(&format!("[\"0.3.0\"]\ngit-tree-sha1 = \"{tree}\"\n")),
+        "{versions}"
+    );
+    assert!(versions.contains("yanked = true"), "{versions}");
+    assert!(!versions.contains("0.5.0"), "{versions}");
+    assert!(files["A/AcmeUtils/Compat.toml"].contains("julia = \"1.6.0 - 1\""));
+    assert!(files["A/AcmeUtils/Deps.toml"].contains(&format!("Dates = \"{DATES}\"")));
+    assert!(files["Registry.toml"].contains(&format!(
+        "\"{U}\" = {{ name = \"AcmeUtils\", path = \"A/AcmeUtils\" }}"
+    )));
+    assert!(files["Registry.toml"].contains("name = \"default-internal-jl\""));
+    // The same parts give the same bytes; the registry UUID follows the
+    // repository id, not its path.
+    let again = t
+        .derive_root(
+            &RenderCtx {
+                base_path: "/default/renamed".into(),
+                ..ctx()
+            },
+            &[Doc {
+                key: render::PARTS_KEY.into(),
+                variant: "default".into(),
+                media_type: render::PARTS_TYPE.into(),
+                bytes: part.bytes.clone(),
+            }],
+        )
+        .unwrap();
+    assert!(again[0].key.starts_with(&format!("registry/{ruuid}/")));
+    assert_eq!(
+        t.derive_root(&ctx(), &[]).unwrap().len(),
+        2,
+        "an empty registry"
+    );
+}
+
+#[test]
+fn an_earlier_package_keeps_its_uuid() {
+    let t = JuliaType::new();
+    let first = view(&t, &Pkg::new("Alpha", U, "1.0.0"), 5, false);
+    let second = view(&t, &Pkg::new("Beta", U, "1.0.0"), 50, false);
+    let mut parts = Vec::new();
+    for (n, f) in [("Beta", second), ("Alpha", first)] {
+        let docs = t.render_package(&ctx(), n, &[f]).unwrap();
+        parts.push(
+            docs.into_iter()
+                .find(|d| d.variant == PART_VARIANT)
+                .unwrap()
+                .bytes,
+        );
+    }
+    let body = [parts[1].clone(), b"\n".to_vec(), parts[0].clone()].concat();
+    let reg = t
+        .derive_root(
+            &ctx(),
+            &[Doc {
+                key: render::PARTS_KEY.into(),
+                variant: "default".into(),
+                media_type: render::PARTS_TYPE.into(),
+                bytes: body,
+            }],
+        )
+        .unwrap();
+    let files = untar(&reg[0].bytes);
+    assert!(files.contains_key("A/Alpha/Package.toml"));
+    assert!(
+        !files.contains_key("B/Beta/Package.toml"),
+        "{:?}",
+        files.keys()
+    );
+}
+
+#[test]
+fn errors_are_plain_text_and_not_found_is_one_body() {
+    use registry_types::{Error, RegistryCode};
+    let t = JuliaType::new();
+    let a = t.shape_error(&Error::new(RegistryCode::RequestNotFound, "no such route"));
+    let b = t.shape_error(&Error::new(
+        RegistryCode::RequestNotFound,
+        "no such index document",
+    ));
+    assert_eq!(a, b);
+    assert_eq!(a.content_type, "text/plain; charset=utf-8");
+    let q = t.shape_error(&Error::new(
+        RegistryCode::ArtifactQuarantined,
+        "quarantined",
+    ));
+    assert!(
+        String::from_utf8(q.body)
+            .unwrap()
+            .starts_with("artifact.quarantined: ")
+    );
+}
+
+#[test]
+fn routes_cover_the_pkg_protocol() {
+    let t = JuliaType::new();
+    let get = |p: &str| match_route(t.routes(), Method::Get, p);
+    assert_eq!(
+        get("registries").unwrap().doc_key().as_deref(),
+        Some("registries")
+    );
+    let m = get(&format!("registry/{U}/abc")).unwrap();
+    assert_eq!(m.doc_key(), Some(format!("registry/{U}/abc")));
+    assert!(matches!(
+        get(&format!("package/{U}/abc")).unwrap().kind,
+        RouteKind::Alias { .. }
+    ));
+    let m = match_route(t.routes(), Method::Put, "upload/AcmeUtils/0.3.0").unwrap();
+    assert_eq!(m.filename(), "AcmeUtils-0.3.0.tar.gz");
+    assert!(get("info/refs").is_err());
+    assert!(get("artifact/abc").is_err(), "story 9.2");
+}

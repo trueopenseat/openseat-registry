@@ -622,6 +622,13 @@ pub trait IndexDocRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// Every doc of one variant (story 9.1: a package's alias docs,
+    /// `alias:<package>`), by key.
+    fn index_docs_of_variant(
+        &self,
+        repo: RepoId,
+        variant: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// The variants stored under one doc key, by name.
     fn index_doc_variants(
         &self,

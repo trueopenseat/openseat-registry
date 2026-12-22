@@ -479,6 +479,14 @@ pub enum RouteKind {
     /// rendered by the host from the attestations stored for the file's
     /// digest, served through the file's own live gate.
     Provenance,
+    /// A file named by an alias the type rendered (story 9.1: Julia's
+    /// `package/{uuid}/{tree-hash}`): the package that stored an
+    /// [`ALIAS_VARIANT`] document under `key`, its placeholders filled
+    /// from the path, names the version and file, served through
+    /// membership and the live gate as `Blob` is (AD-5: an alias, never a
+    /// key). No such document, or more than one package's, answers as an
+    /// unknown path. Native types only (not in a Starlark manifest).
+    Alias { key: String },
 }
 
 /// The path placeholder that selects a view (story 5.3; Host API 1):
@@ -1341,6 +1349,10 @@ pub struct RenderCtx {
     /// `/{org}/{repo}` (or `…@date` in story 1.3).
     pub base_path: String,
     pub public_url: String,
+    /// The repository's id, which a rename does not change (story 9.1: a
+    /// Julia registry's UUID derives from it). Native types only: a
+    /// Starlark render's `ctx` does not carry it.
+    pub repo_id: String,
     /// The repository's parameters (story 5.2; [`Manifest::params`]);
     /// empty for a type that declares none.
     pub params: BTreeMap<String, String>,
@@ -1381,6 +1393,23 @@ pub struct Sidecar {
 pub struct NotAcceptable {
     /// The media types the document has.
     pub available: Vec<String>,
+}
+
+/// The variant of a package render's alias documents (story 9.1; native
+/// types only): the host stores one as `alias:<package>`, removes it when
+/// the package's next render no longer returns it, and serves the file it
+/// names on an [`RouteKind::Alias`] route. Its body is JSON
+/// `{"version": …, "filename": …}`.
+pub const ALIAS_VARIANT: &str = "alias";
+
+/// A document key pattern of a type's derived root documents
+/// ([`RepoType::derive_root`]) and how long one a later root render no
+/// longer derives is kept before it is deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedKeys {
+    /// `{name}` placeholders match one segment each.
+    pub pattern: String,
+    pub grace_ms: i64,
 }
 
 /// A rendered document.
@@ -1462,6 +1491,19 @@ pub trait RepoType: Send + Sync + 'static {
         _archive: &ArchiveReader,
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
+    }
+    /// Root documents derived from the assembled aggregate documents of a
+    /// live root render (story 9.1: Julia's registry tarball, named by its
+    /// own tree hash, and `registries`, which names it). Native types
+    /// only; none by default.
+    fn derive_root(&self, _ctx: &RenderCtx, _assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
+        Ok(Vec::new())
+    }
+    /// The keys [`RepoType::derive_root`] writes: a stored document whose
+    /// key matches one and that a root render no longer derives is
+    /// deleted once older than the pattern's grace.
+    fn derived_doc_keys(&self) -> Vec<DerivedKeys> {
+        Vec::new()
     }
 }
 

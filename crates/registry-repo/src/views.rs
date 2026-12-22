@@ -475,6 +475,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 View::Imported(i) => format!("/{}/{}@{}", org.name, repo.name, i.date),
             },
             public_url: self.public_url.clone(),
+            repo_id: repo.id.to_string(),
             params: crate::repo_params(repo),
         })
     }

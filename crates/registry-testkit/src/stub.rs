@@ -552,6 +552,7 @@ mod tests {
         let ctx = RenderCtx {
             base_path: "/default/stubs".into(),
             public_url: "http://a".into(),
+            repo_id: String::new(),
             params: Default::default(),
         };
         let f = MemberFileView {

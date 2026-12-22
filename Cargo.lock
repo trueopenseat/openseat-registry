@@ -2953,6 +2953,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "registry-eco-julia"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "registry-eco-julia",
+ "registry-repo",
+ "registry-types",
+ "semver",
+ "serde_json",
+ "sha1",
+ "tar",
+ "toml",
+]
+
+[[package]]
 name = "registry-eco-npm"
 version = "0.1.0"
 dependencies = [
@@ -3101,6 +3117,7 @@ dependencies = [
  "registry-auth",
  "registry-blob",
  "registry-cli",
+ "registry-eco-julia",
  "registry-eco-npm",
  "registry-eco-pypi",
  "registry-eco-r",

@@ -235,6 +235,45 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             )
             .await
         }
+        // Story 9.1 (AD-5): a tree-hash path names a file through the
+        // alias a render of this repository stored, then membership and
+        // the live gate. No alias (another repository's hash, a wrong
+        // uuid, a dated view) answers as an unknown path.
+        RouteKind::Alias { key } => {
+            let key = registry_repo::types::Matched {
+                kind: RouteKind::IndexDoc { key },
+                params: matched.params.clone(),
+            }
+            .doc_key()
+            .unwrap_or_default();
+            let target = match view {
+                View::Live => state.repos.alias_target(&r, &key).await,
+                _ => Ok(None),
+            };
+            match target {
+                Ok(Some((package, version, filename))) => {
+                    let who = Downloader {
+                        caller: &c,
+                        org: &o,
+                        path: &rest,
+                        date: date.as_deref(),
+                        source_ip: source_ip(&state, &req),
+                    };
+                    let m = registry_repo::types::Matched {
+                        kind: RouteKind::Blob,
+                        params: [
+                            ("package".to_owned(), package),
+                            ("version".to_owned(), version),
+                            ("filename".to_owned(), filename.clone()),
+                        ]
+                        .into(),
+                    };
+                    download(&state, &r, &view, &m, &filename, req.headers(), head, &who).await
+                }
+                Ok(None) => Err(no_route()),
+                Err(e) => Err(e),
+            }
+        }
         RouteKind::BlobChoice(choice) => {
             let who = Downloader {
                 caller: &c,

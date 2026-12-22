@@ -1303,9 +1303,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         let ctx = RenderCtx {
             base_path: format!("/{}/{}", org.name, repo.name),
             public_url: self.public_url.clone(),
+            repo_id: repo.id.to_string(),
             params: repo_params(repo),
         };
-        let docs = match package {
+        let (docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
             None => {
                 let names = self.package_names(repo).await?;
@@ -1315,15 +1316,136 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .with_type(&t, move |t| t.render_root(&call_ctx, &call_names))
                     .await
                     .map_err(types::TypeError::into_render_error)?;
-                docs.extend(self.assemble_live(repo, &t, &ctx, &names, seq).await?);
-                docs
+                let assembled = self.assemble_live(repo, &t, &ctx, &names, seq).await?;
+                // Story 9.1: documents a native type derives from its
+                // assembled aggregates (Julia's registry tarball).
+                let derived = if t.derived_doc_keys().is_empty() {
+                    Vec::new()
+                } else {
+                    let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
+                    self.with_type(&t, move |t| t.derive_root(&call_ctx, &call_docs))
+                        .await
+                        .map_err(types::TypeError::into_render_error)?
+                };
+                docs.extend(assembled);
+                let keys: Vec<String> = derived.iter().map(|d| d.key.clone()).collect();
+                docs.extend(derived);
+                (docs, keys)
             }
         };
         if repo.kind == RepoKind::Virtual {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, &t, docs, seq).await
+        self.store_docs(repo, &t, docs, seq).await?;
+        self.drop_superseded(repo, &t, &derived, seq).await
+    }
+
+    /// Deletes the stored documents a type derives (story 9.1) that root
+    /// renders no longer derive, once their pattern's grace has passed
+    /// since the first render that left one out (a marker under the
+    /// [`SUPERSEDED_VARIANT`] records when): a Julia client that read
+    /// `registries` just before a change still fetches the registry
+    /// tarball it named. A document derived again loses its marker.
+    async fn drop_superseded(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        derived: &[String],
+        seq: i64,
+    ) -> Result<()> {
+        let patterns = t.derived_doc_keys();
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let stored = self.store.list_index_docs(repo.id).await?;
+        let marked: BTreeMap<&str, i64> = stored
+            .iter()
+            .filter(|d| d.variant == SUPERSEDED_VARIANT)
+            .map(|d| (d.doc_key.as_str(), d.updated_at))
+            .collect();
+        for key in derived {
+            if marked.contains_key(key.as_str()) {
+                self.store
+                    .delete_index_doc(repo.id, key, SUPERSEDED_VARIANT, seq)
+                    .await?;
+            }
+        }
+        for d in &stored {
+            if d.variant != DEFAULT_VARIANT || derived.contains(&d.doc_key) {
+                continue;
+            }
+            let Some(p) = patterns
+                .iter()
+                .find(|p| types::match_pattern(&p.pattern, &d.doc_key).is_some())
+            else {
+                continue;
+            };
+            match marked.get(d.doc_key.as_str()) {
+                None => {
+                    self.store_docs(
+                        repo,
+                        t,
+                        vec![types::Doc {
+                            key: d.doc_key.clone(),
+                            variant: SUPERSEDED_VARIANT.to_owned(),
+                            media_type: "text/plain".to_owned(),
+                            bytes: Vec::new(),
+                        }],
+                        seq,
+                    )
+                    .await?;
+                }
+                Some(at) if now.saturating_sub(*at) >= p.grace_ms => {
+                    for v in [DEFAULT_VARIANT, SUPERSEDED_VARIANT] {
+                        self.store
+                            .delete_index_doc(repo.id, &d.doc_key, v, seq)
+                            .await?;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The file an alias names (story 9.1; [`types::RouteKind::Alias`]):
+    /// the package whose render stored an alias document under `key`, and
+    /// the version and file name it holds. `None` when no package's
+    /// document is there, or more than one's (never a guess: the path is
+    /// then unknown).
+    pub async fn alias_target(
+        &self,
+        repo: &Repository,
+        key: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let owners: Vec<String> = self
+            .store
+            .index_doc_variants(repo.id, key)
+            .await?
+            .into_iter()
+            .filter_map(|v| v.strip_prefix("alias:").map(str::to_owned))
+            .collect();
+        let [pkg] = owners.as_slice() else {
+            if owners.len() > 1 {
+                tracing::warn!(repo = %repo.id, key, packages = ?owners, "an alias names files of more than one package; not served");
+            }
+            return Ok(None);
+        };
+        let Some(doc) = self
+            .store
+            .index_doc(repo.id, key, &format!("alias:{pkg}"))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let body: serde_json::Value =
+            serde_json::from_slice(&self.doc_bytes(doc.digest).await?).unwrap_or_default();
+        match (body["version"].as_str(), body["filename"].as_str()) {
+            (Some(v), Some(f)) => Ok(Some((pkg.clone(), v.to_owned(), f.to_owned()))),
+            _ => Ok(None),
+        }
     }
 
     /// The files one package's documents are rendered from.
@@ -1362,6 +1484,16 @@ impl<S: Store + Send + Sync> Repos<S> {
     ) -> Result<()> {
         let files = self.package_files(repo, pkg).await?;
         let part_variant = format!("part:{pkg}");
+        // Story 9.1: the package's alias docs, kept only while its render
+        // returns them.
+        let alias_variant = format!("alias:{pkg}");
+        let old_aliases: Vec<String> = self
+            .store
+            .index_docs_of_variant(repo.id, &alias_variant)
+            .await?
+            .into_iter()
+            .map(|d| d.doc_key)
+            .collect();
         let old_parts: Vec<String> = if t.manifest().aggregates.is_empty() {
             Vec::new()
         } else {
@@ -1387,6 +1519,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .delete_index_doc(repo.id, &key, &part_variant, seq)
                     .await?;
             }
+            for key in old_aliases {
+                self.store
+                    .delete_index_doc(repo.id, &key, &alias_variant, seq)
+                    .await?;
+            }
             return Ok(());
         }
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
@@ -1402,6 +1539,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             {
                 self.store
                     .delete_index_doc(repo.id, &key, &part_variant, seq)
+                    .await?;
+            }
+        }
+        for key in old_aliases {
+            if !docs
+                .iter()
+                .any(|d| d.key == key && d.variant == alias_variant)
+            {
+                self.store
+                    .delete_index_doc(repo.id, &key, &alias_variant, seq)
                     .await?;
             }
         }
@@ -1946,6 +2093,15 @@ pub(crate) fn qualify_parts(
                     .with_detail(serde_json::json!({ "key": d.key })));
                 }
                 d.variant = format!("part:{pkg}");
+            } else if d.variant == types::ALIAS_VARIANT {
+                if t.script_digest().is_some() {
+                    return Err(Error::new(
+                        RegistryCode::ExtBadResult,
+                        "alias documents are for native types only",
+                    )
+                    .with_detail(serde_json::json!({ "key": d.key })));
+                }
+                d.variant = format!("alias:{pkg}");
             }
             Ok(d)
         })
@@ -2000,6 +2156,10 @@ pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<ty
 /// The variant an aggregate doc's layout is stored under (story 5.3):
 /// never negotiated, never served.
 pub(crate) const LAYOUT_VARIANT: &str = "layout";
+
+/// The variant of the marker a derived document gets when a root render
+/// first leaves it out (story 9.1): stored when, never served.
+pub(crate) const SUPERSEDED_VARIANT: &str = "superseded";
 
 /// Where one part sits in an assembled aggregate doc.
 #[derive(Clone, Debug, PartialEq, Eq)]

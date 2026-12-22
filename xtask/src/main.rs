@@ -101,6 +101,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-ext",
             "registry-eco-pypi",
             "registry-eco-npm",
+            "registry-eco-julia",
             "registry-eco-r",
             "registry-testkit",
             "registry-auth",
@@ -147,6 +148,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("registry-eco-r", &["registry-repo", "registry-types"]),
     // E08 story 8.1: the native `npm` type, on the RepoType contract alone.
     ("registry-eco-npm", &["registry-repo", "registry-types"]),
+    // E09 story 9.1: the native `julia` type, on the RepoType contract alone.
+    ("registry-eco-julia", &["registry-repo", "registry-types"]),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",

@@ -272,6 +272,8 @@ fn ctx(input: &Value) -> RenderCtx {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        // Native types only; a kit case gives none.
+        repo_id: String::new(),
         params: input["ctx"]["params"]
             .as_object()
             .into_iter()

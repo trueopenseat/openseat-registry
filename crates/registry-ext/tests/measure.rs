@@ -86,6 +86,7 @@ fn starlark_against_native() {
     let ctx = RenderCtx {
         base_path: "/default/stubs".into(),
         public_url: "http://registry.test".into(),
+        repo_id: String::new(),
         params: Default::default(),
     };
     let mut rows = Vec::new();
