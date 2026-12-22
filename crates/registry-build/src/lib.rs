@@ -57,6 +57,10 @@ pub const CRAN: &str = "cran";
 /// the rest listed unresolved).
 const MAX_CLOSURE: usize = 500;
 
+/// The most missing dependencies a plan fetches into a proxy at once (a
+/// closure cut at [`MAX_CLOSURE`] can name many more).
+const MAX_PREFETCH: usize = 100;
+
 /// A build request's version meaning the newest published (a ranked
 /// package the proxy did not hold yet).
 pub const ANY_VERSION: &str = "*";
@@ -430,7 +434,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                 watch(&mut ob, m);
             }
             if repo.kind == RepoKind::Proxy {
-                ob.extend(self.repos.prefetch_sources(repo, &g.unresolved).await?);
+                // A bounded round: each publication plans the next.
+                let round = &g.unresolved[..g.unresolved.len().min(MAX_PREFETCH)];
+                ob.extend(self.repos.prefetch_sources(repo, round).await?);
             }
             return Ok(ob);
         }
