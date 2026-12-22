@@ -73,6 +73,14 @@ roles = ["serve", "scheduler"]
 # # Every type: an upload, npm deprecation message or dist-tag that would
 # # grow a package's documents past this is refused 413.
 # max_package_doc = "64MiB"
+# # `npm audit` (the bulk advisory request): sent, decoded, and the most
+# # package names and versions per request (more is 413); answered at
+# # once, and the longest one may take (then 503 with Retry-After).
+# max_audit_body = "4MiB"
+# max_audit_decoded = "16MiB"
+# max_audit_versions = 10000
+# max_concurrent_audits = 4
+# audit_timeout = "60s"
 
 # --- PEP 740 attestations and npm provenance (preview; packaging/README.md,
 # "Attestations") ---------------------------------------------------------

@@ -25,6 +25,20 @@
   messages and dist-tags count too. See README.md, "Limits: package
   documents".
 
+- **`npm audit` reports versions without an OSV verdict.** The bulk
+  advisory API answers every audited version the registry has no OSV
+  verdict for (not scanned, scanned only by another adapter, an unfetched
+  proxy file) with a `low` advisory `OPENSEAT-UNSCANNED-<name>@<version>`
+  covering every version (`*`) and an `npm notice`. So `npm audit` exits 1
+  while any audited version has no OSV verdict, which is every version
+  where no OSV adapter covers npm; `npm audit --audit-level moderate`
+  ignores the markers and still prints the notice. npm offers no fix for a
+  marker: `npm audit fix --force` never acts on one (`npm audit fix` only
+  re-resolves within the declared range, as npm does for any flagged
+  package). Get a version scanned by fetching it through the repository.
+  The request limits are `[limits] max_audit_*`; see README.md, "Limits:
+  npm audit".
+
 ### Known limitations
 
 - **R binary builds that went dead are not retried on their own.** A

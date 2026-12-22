@@ -362,6 +362,16 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                     .into_response()
             })
         }
+        // E08 story 8.3: npm's bulk advisories from recorded OSV verdicts.
+        RouteKind::JsonApi { name }
+            if name == registry_repo::advisories::API_NAME && method == Method::Post =>
+        {
+            let base = match &date {
+                Some(d) => format!("/{org}/{repo}@{d}"),
+                None => format!("/{org}/{repo}"),
+            };
+            super::advisories::answer(&state, &r, &view, &base, req).await
+        }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());
