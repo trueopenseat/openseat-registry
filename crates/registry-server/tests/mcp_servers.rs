@@ -253,7 +253,12 @@ impl Client<'_> {
     /// The JSON body of a 200, checked against `schema`.
     async fn ok(&self, path: &str, schema: &jsonschema::Validator, what: &str) -> Value {
         let r = self.get(path).await;
-        assert_eq!(r.status, StatusCode::OK, "{path}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
         assert_eq!(r.header("content-type"), Some("application/json"), "{path}");
         let v = r.json();
         valid(schema, what, &v);
@@ -263,8 +268,17 @@ impl Client<'_> {
     /// A refusal: its status and the official `ErrorModel` body.
     async fn problem(&self, path: &str, status: StatusCode, errors: &jsonschema::Validator) {
         let r = self.get(path).await;
-        assert_eq!(r.status, status, "{path}: {}", String::from_utf8_lossy(&r.body));
-        assert_eq!(r.header("content-type"), Some("application/problem+json"), "{path}");
+        assert_eq!(
+            r.status,
+            status,
+            "{path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(
+            r.header("content-type"),
+            Some("application/problem+json"),
+            "{path}"
+        );
         valid(errors, "ErrorModel", &r.json());
         assert_eq!(r.json()["status"], status.as_u16(), "{path}");
     }
@@ -332,22 +346,43 @@ async fn mcp_client_reads(c: &Client<'_>) {
     // A server's versions, its name URL-encoded in either case.
     for enc in ["io.github.acme%2Fweather", "io.github.acme%2fweather"] {
         let v = c
-            .ok(&format!("/v0.1/servers/{enc}/versions"), &list, "ServerListResponse")
+            .ok(
+                &format!("/v0.1/servers/{enc}/versions"),
+                &list,
+                "ServerListResponse",
+            )
             .await;
         assert_eq!(
             keys(&v),
-            ["io.github.acme/weather:1.0.0", "io.github.acme/weather:1.1.0"]
+            [
+                "io.github.acme/weather:1.0.0",
+                "io.github.acme/weather:1.1.0"
+            ]
         );
         assert_eq!(v["metadata"], json!({"count": 2}));
         let latest = c
-            .ok(&format!("/v0.1/servers/{enc}/versions/latest"), &one, "ServerResponse")
+            .ok(
+                &format!("/v0.1/servers/{enc}/versions/latest"),
+                &one,
+                "ServerResponse",
+            )
             .await;
         assert_eq!(latest["server"]["version"], "1.1.0");
-        assert_eq!(latest["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"], true);
+        assert_eq!(
+            latest["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"],
+            true
+        );
         let first = c
-            .ok(&format!("/v0.1/servers/{enc}/versions/1.0.0"), &one, "ServerResponse")
+            .ok(
+                &format!("/v0.1/servers/{enc}/versions/1.0.0"),
+                &one,
+                "ServerResponse",
+            )
             .await;
-        assert_eq!(first["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"], false);
+        assert_eq!(
+            first["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"],
+            false
+        );
     }
     // Filters.
     let latest = c
@@ -355,26 +390,59 @@ async fn mcp_client_reads(c: &Client<'_>) {
         .await;
     assert_eq!(
         keys(&latest),
-        ["com.example/files:1.0.0", "dev.tools/ci:0.1.0", "io.github.acme/weather:1.1.0"]
+        [
+            "com.example/files:1.0.0",
+            "dev.tools/ci:0.1.0",
+            "io.github.acme/weather:1.1.0"
+        ]
     );
     let found = c
-        .ok("/v0.1/servers?search=weather&version=latest", &list, "ServerListResponse")
+        .ok(
+            "/v0.1/servers?search=weather&version=latest",
+            &list,
+            "ServerListResponse",
+        )
         .await;
     assert_eq!(keys(&found), ["io.github.acme/weather:1.1.0"]);
     let later = c
-        .ok("/v0.1/servers?updated_since=2999-01-01T00:00:00Z", &list, "ServerListResponse")
+        .ok(
+            "/v0.1/servers?updated_since=2999-01-01T00:00:00Z",
+            &list,
+            "ServerListResponse",
+        )
         .await;
     assert_eq!(later["metadata"], json!({"count": 0}));
     // Refusals, in the official error shape.
-    c.problem("/v0.1/servers/io.github.acme%2Fnope/versions", StatusCode::NOT_FOUND, &errors)
-        .await;
-    c.problem("/v0.1/servers/io.github.acme%2Fweather/versions/9.9.9", StatusCode::NOT_FOUND, &errors)
-        .await;
+    c.problem(
+        "/v0.1/servers/io.github.acme%2Fnope/versions",
+        StatusCode::NOT_FOUND,
+        &errors,
+    )
+    .await;
+    c.problem(
+        "/v0.1/servers/io.github.acme%2Fweather/versions/9.9.9",
+        StatusCode::NOT_FOUND,
+        &errors,
+    )
+    .await;
     // A name without a namespace matches no route of the API.
-    assert_eq!(c.get("/v0.1/servers/weather/versions").await.status, StatusCode::NOT_FOUND);
-    for bad in ["limit=0", "limit=101", "cursor=nocolon", "search=ab", "updated_since=today"] {
-        c.problem(&format!("/v0.1/servers?{bad}"), StatusCode::BAD_REQUEST, &errors)
-            .await;
+    assert_eq!(
+        c.get("/v0.1/servers/weather/versions").await.status,
+        StatusCode::NOT_FOUND
+    );
+    for bad in [
+        "limit=0",
+        "limit=101",
+        "cursor=nocolon",
+        "search=ab",
+        "updated_since=today",
+    ] {
+        c.problem(
+            &format!("/v0.1/servers?{bad}"),
+            StatusCode::BAD_REQUEST,
+            &errors,
+        )
+        .await;
     }
 }
 
@@ -399,7 +467,10 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
     // The pinned schemas are closed: a response the official registry
     // would not give fails them.
     let one = openapi("ServerResponse");
-    assert!(!one.is_valid(&json!({"server": fixture.clone()})), "no _meta");
+    assert!(
+        !one.is_valid(&json!({"server": fixture.clone()})),
+        "no _meta"
+    );
     let mut extra = json!({"server": fixture.clone(), "_meta": {}});
     extra["server"]["status"] = json!("active");
     assert!(!one.is_valid(&extra), "an unknown field");
@@ -437,7 +508,11 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
             "/v0.1/servers/io.github.acme%2Fweather/versions",
             "/v0.1/servers/io.github.acme%2Fnope/versions/latest",
         ] {
-            assert_eq!(anonymous.get(path).await.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(
+                anonymous.get(path).await.status,
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
         }
         let private = Client {
             reg: &reg,
@@ -446,8 +521,9 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
         };
         until("the private corpus", || async {
             let r = private.get("/v0.1/servers").await;
-            (r.status == StatusCode::OK && r.json()["servers"].as_array().is_some_and(|s| s.len() == 4))
-                .then_some(())
+            (r.status == StatusCode::OK
+                && r.json()["servers"].as_array().is_some_and(|s| s.len() == 4))
+            .then_some(())
         })
         .await;
         let r = private.get("/v0.1/servers").await;
@@ -463,7 +539,10 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
             (
                 {
                     let mut s = server_json("io.github.acme/bad", "1.0.0", "d", &trap_url);
-                    s["packages"][0].as_object_mut().unwrap().remove("transport");
+                    s["packages"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("transport");
                     s
                 },
                 "mcp.invalid_packages",
@@ -481,13 +560,30 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
                 "mcp.unknown_field",
             ),
         ] {
-            let r = upload(&reg, "mcp", "io.github.acme/bad", "1.0.0", doc.to_string().into_bytes()).await;
-            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&r.body));
+            let r = upload(
+                &reg,
+                "mcp",
+                "io.github.acme/bad",
+                "1.0.0",
+                doc.to_string().into_bytes(),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                String::from_utf8_lossy(&r.body)
+            );
             assert_eq!(r.json()["code"], "artifact.invalid", "{}", r.json());
             assert_eq!(r.json()["detail"]["type_code"], code, "{}", r.json());
         }
         let r = upload(&reg, "mcp", "io.github.acme/bad", "latest", b"{}".to_vec()).await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
 
         // Crit 4: a re-tag is refused, the served version keeps its bytes.
         let original = reg
@@ -495,7 +591,14 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
             .await;
         assert_eq!(original.status, StatusCode::OK);
         let other = server_json("io.github.acme/weather", "1.0.0", "Other bytes.", &trap_url);
-        let r = upload(&reg, "mcp", "io.github.acme/weather", "1.0.0", other.to_string().into_bytes()).await;
+        let r = upload(
+            &reg,
+            "mcp",
+            "io.github.acme/weather",
+            "1.0.0",
+            other.to_string().into_bytes(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
         assert_eq!(r.json()["code"], "artifact.version_exists");
         let again = reg
@@ -527,5 +630,9 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
         reg.stop().await;
     }
     // Metadata only: nothing a server.json names was ever fetched.
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "the registry fetched a named URL");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the registry fetched a named URL"
+    );
 }

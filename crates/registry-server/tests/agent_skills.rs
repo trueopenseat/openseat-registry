@@ -247,7 +247,11 @@ async fn agent_skills_are_validated_vetted_and_served() {
 
         // Crit 1: a valid skill moves to scanning; its facts record the
         // optional fields and its scripts.
-        let net = skill("data-tools", &full_md("data-tools"), &[("scripts/fetch.py", NETWORK_PY)]);
+        let net = skill(
+            "data-tools",
+            &full_md("data-tools"),
+            &[("scripts/fetch.py", NETWORK_PY)],
+        );
         let r = upload(&reg, "skills", "data-tools", "1.0.0", net).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         let flagged = r.json()["decision_id"].as_str().unwrap().to_owned();
@@ -258,8 +262,16 @@ async fn agent_skills_are_validated_vetted_and_served() {
         assert_eq!(facts["licence"], "Apache-2.0", "{facts}");
         assert_eq!(x["license"], "Apache-2.0", "{facts}");
         assert_eq!(x["compatibility"], "Requires Python 3.12", "{facts}");
-        assert_eq!(x["metadata"], json!({"author": "acme", "version": "1.0"}), "{facts}");
-        assert_eq!(x["allowed_tools"], json!(["Bash(python:*)", "Read"]), "{facts}");
+        assert_eq!(
+            x["metadata"],
+            json!({"author": "acme", "version": "1.0"}),
+            "{facts}"
+        );
+        assert_eq!(
+            x["allowed_tools"],
+            json!(["Bash(python:*)", "Read"]),
+            "{facts}"
+        );
         assert_eq!(x["has_scripts"], true, "{facts}");
         assert_eq!(x["scripts"], json!(["scripts/fetch.py"]), "{facts}");
 
@@ -271,7 +283,11 @@ async fn agent_skills_are_validated_vetted_and_served() {
                 "skills",
                 &long,
                 "1.0.0",
-                skill(&long, &skill_md(&[("name", &long), ("description", "d")]), &[]),
+                skill(
+                    &long,
+                    &skill_md(&[("name", &long), ("description", "d")]),
+                    &[],
+                ),
             )
             .await,
             "agent-skills.invalid_name",
@@ -294,13 +310,27 @@ async fn agent_skills_are_validated_vetted_and_served() {
                 "agent-skills.invalid_description",
             ),
             (
-                skill_md(&[("name", "bad-skill"), ("description", "d"), ("version", "1")]),
+                skill_md(&[
+                    ("name", "bad-skill"),
+                    ("description", "d"),
+                    ("version", "1"),
+                ]),
                 "agent-skills.unknown_field",
             ),
-            ("# no front matter\n".to_owned(), "agent-skills.bad_frontmatter"),
+            (
+                "# no front matter\n".to_owned(),
+                "agent-skills.bad_frontmatter",
+            ),
         ] {
             type_code(
-                &upload(&reg, "skills", "bad-skill", "1.0.0", skill("bad-skill", &md, &[])).await,
+                &upload(
+                    &reg,
+                    "skills",
+                    "bad-skill",
+                    "1.0.0",
+                    skill("bad-skill", &md, &[]),
+                )
+                .await,
                 code,
             );
         }
@@ -323,7 +353,10 @@ async fn agent_skills_are_validated_vetted_and_served() {
             .admin_get(&format!("/api/v1/decisions/{flagged}"))
             .await
             .json();
-        assert!(shown.to_string().contains("skillspector:TT3:5f1c2a9e"), "{shown}");
+        assert!(
+            shown.to_string().contains("skillspector:TT3:5f1c2a9e"),
+            "{shown}"
+        );
         let r = reg.get(&upload_path("skills", "data-tools", "1.0.0")).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert_eq!(r.json()["code"], "artifact.awaiting_review");
@@ -331,7 +364,11 @@ async fn agent_skills_are_validated_vetted_and_served() {
         // Crit 2: a skill with no scripts and no findings publishes.
         let clean = skill(
             "rhymes",
-            &skill_md(&[("name", "rhymes"), ("description", "Suggests rhymes."), ("license", "MIT")]),
+            &skill_md(&[
+                ("name", "rhymes"),
+                ("description", "Suggests rhymes."),
+                ("license", "MIT"),
+            ]),
             &[],
         );
         let sha = sha256_hex(&clean);
@@ -339,7 +376,10 @@ async fn agent_skills_are_validated_vetted_and_served() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         let id = r.json()["decision_id"].as_str().unwrap().to_owned();
         let digest = r.json()["digest"].as_str().unwrap().to_owned();
-        assert_eq!(facts_of(&reg, "skills", "rhymes").await["extra"]["has_scripts"], false);
+        assert_eq!(
+            facts_of(&reg, "skills", "rhymes").await["extra"]["has_scripts"],
+            false
+        );
         record(&reg, &digest, json!([])).await;
         decision_state(&reg, &id, "published").await;
         let index = reg
@@ -357,8 +397,15 @@ async fn agent_skills_are_validated_vetted_and_served() {
         let served = reg.get(&url[origin.len()..]).await;
         assert_eq!(served.status, StatusCode::OK);
         assert_eq!(sha256_hex(&served.body), sha);
-        let versions = reg.get("/default/skills/skills/rhymes/index.json").await.json();
-        assert_eq!(versions["versions"][0]["sha256"], sha.as_str(), "{versions}");
+        let versions = reg
+            .get("/default/skills/skills/rhymes/index.json")
+            .await
+            .json();
+        assert_eq!(
+            versions["versions"][0]["sha256"],
+            sha.as_str(),
+            "{versions}"
+        );
 
         // Crit 4: a re-tag is refused; the index keeps the first sha256.
         let other = skill(
@@ -400,7 +447,10 @@ async fn agent_skills_are_validated_vetted_and_served() {
         record(&reg, r.json()["digest"].as_str().unwrap(), json!([])).await;
         decision_state(&reg, &id, "published").await;
         let anon = reg
-            .send(reg.http.get(format!("{}/default/team-skills/skills/index.json", reg.base)))
+            .send(reg.http.get(format!(
+                "{}/default/team-skills/skills/index.json",
+                reg.base
+            )))
             .await;
         assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
         let token = reader(&reg, "default/team-skills").await;
@@ -408,12 +458,14 @@ async fn agent_skills_are_validated_vetted_and_served() {
             let r = reg
                 .send(
                     reg.http
-                        .get(format!("{}/default/team-skills/skills/index.json", reg.base))
+                        .get(format!(
+                            "{}/default/team-skills/skills/index.json",
+                            reg.base
+                        ))
                         .bearer_auth(&token),
                 )
                 .await;
-            (r.status == StatusCode::OK && r.json()["skills"][0]["name"] == "rhymes")
-                .then_some(r)
+            (r.status == StatusCode::OK && r.json()["skills"][0]["name"] == "rhymes").then_some(r)
         })
         .await;
         assert_eq!(read.header("cache-control"), Some("private, no-cache"));
@@ -500,23 +552,94 @@ async fn skill_md_fixtures_agree_with_the_reference_validator() {
     let at_limit = "a".repeat(64);
     let fixtures: Vec<(&str, &str, String, bool)> = vec![
         ("data-tools", "data-tools", full_md("data-tools"), true),
-        ("data-tools", "data-tools", skill_md(&[("name", "data-tools"), ("description", "d")]), true),
-        (&at_limit, &at_limit, skill_md(&[("name", &at_limit), ("description", "d")]), true),
-        (&long, &long, skill_md(&[("name", &long), ("description", "d")]), false),
-        ("data-tools", "data-tools", skill_md(&[("name", "Data-Tools"), ("description", "d")]), false),
-        ("data-tools", "data-tools", skill_md(&[("name", "csv-tools"), ("description", "d")]), false),
-        ("data-tools", "data-tools", skill_md(&[("name", "data-tools"), ("description", &"x".repeat(1025))]), false),
-        ("data-tools", "data-tools", skill_md(&[("name", "data-tools"), ("description", &"é".repeat(1024))]), true),
-        ("data-tools", "data-tools", skill_md(&[("name", "data-tools")]), false),
-        ("data-tools", "data-tools", skill_md(&[("name", "data-tools"), ("description", "d"), ("version", "1")]), false),
-        ("data-tools", "data-tools", skill_md(&[("name", "data-tools"), ("description", "d"), ("compatibility", &"c".repeat(501))]), false),
-        ("data--tools", "data--tools", skill_md(&[("name", "data--tools"), ("description", "d")]), false),
-        ("data-tools-", "data-tools-", skill_md(&[("name", "data-tools-"), ("description", "d")]), false),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "data-tools"), ("description", "d")]),
+            true,
+        ),
+        (
+            &at_limit,
+            &at_limit,
+            skill_md(&[("name", &at_limit), ("description", "d")]),
+            true,
+        ),
+        (
+            &long,
+            &long,
+            skill_md(&[("name", &long), ("description", "d")]),
+            false,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "Data-Tools"), ("description", "d")]),
+            false,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "csv-tools"), ("description", "d")]),
+            false,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "data-tools"), ("description", &"x".repeat(1025))]),
+            false,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "data-tools"), ("description", &"é".repeat(1024))]),
+            true,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "data-tools")]),
+            false,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[
+                ("name", "data-tools"),
+                ("description", "d"),
+                ("version", "1"),
+            ]),
+            false,
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[
+                ("name", "data-tools"),
+                ("description", "d"),
+                ("compatibility", &"c".repeat(501)),
+            ]),
+            false,
+        ),
+        (
+            "data--tools",
+            "data--tools",
+            skill_md(&[("name", "data--tools"), ("description", "d")]),
+            false,
+        ),
+        (
+            "data-tools-",
+            "data-tools-",
+            skill_md(&[("name", "data-tools-"), ("description", "d")]),
+            false,
+        ),
     ];
     let tmp = tempfile::tempdir().unwrap();
     for b in backends() {
         let r = start(b).await;
-        assert_eq!(repo(&r, "skills", "public").await.status, StatusCode::CREATED);
+        assert_eq!(
+            repo(&r, "skills", "public").await.status,
+            StatusCode::CREATED
+        );
         for (i, (dir, package, md, valid)) in fixtures.iter().enumerate() {
             let on_disk = tmp.path().join(i.to_string()).join(dir);
             std::fs::create_dir_all(&on_disk).unwrap();
