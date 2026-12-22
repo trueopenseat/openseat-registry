@@ -36,6 +36,7 @@ registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }
 registry-eco-pypi = { path = "crates/registry-eco-pypi" }
 registry-eco-npm = { path = "crates/registry-eco-npm" }
+registry-eco-julia = { path = "crates/registry-eco-julia" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-eco-r = { path = "crates/registry-eco-r" }
@@ -65,6 +66,8 @@ md-5 = "=0.11.0"
 # requirement patterns (already in the tree through starlark and jsonschema).
 regex = { version = "=1.13.2", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 semver = "=1.0.28"
+# E09 story 9.1 (code review F143): Julia tarball paths compared as macOS does.
+unicode-normalization = "=0.1.26"
 hmac = "=0.13.0"
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }
 toml = "=1.2.3"

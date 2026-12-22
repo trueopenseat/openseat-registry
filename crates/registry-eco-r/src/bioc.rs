@@ -752,6 +752,7 @@ mod tests {
         let ctx = RenderCtx {
             base_path: "/o/bioc-3-22".into(),
             public_url: "https://r.example".into(),
+            repo_id: String::new(),
             params: [(RELEASE.to_owned(), "3.22".to_owned())].into(),
         };
         let file = |version: &str, filename: &str| MemberFileView {

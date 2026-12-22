@@ -107,6 +107,21 @@ fn require_admin(c: &Caller) -> Result<(), Error> {
     c.require(Action::Admin, &Target::Installation)
 }
 
+/// The caller of a `/tokens` route: never a `julia_access` token (code
+/// review 9.1 F127). Such a token sits in plaintext in every depot's
+/// `auth.toml` and only reads; it neither mints a token that outlives its
+/// refresh token nor lists or revokes its owner's.
+async fn token_caller(state: &State, headers: &HeaderMap) -> Result<Caller, Error> {
+    let c = caller(state, headers).await?;
+    if c.kind == CallerKind::JuliaAccess {
+        return Err(registry_auth::caller::forbidden(
+            Action::Admin,
+            &Target::Installation,
+        ));
+    }
+    Ok(c)
+}
+
 /// The user id of a caller using a personal token.
 fn own_user(c: &Caller) -> Option<&str> {
     (c.kind == CallerKind::User)
@@ -484,7 +499,7 @@ async fn list_tokens(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     if c.is_anonymous() {
         return Err(super::unauthorized().into());
     }
@@ -495,6 +510,7 @@ async fn list_tokens(
             "trusted_publishing",
             "hub_job",
             "julia_refresh",
+            "julia_access",
             "worker",
         ]
         .contains(&k)
@@ -522,7 +538,18 @@ async fn list_tokens(
                 kind,
             }
         }
-        (None, _) if kind.as_deref() == Some("worker") => {
+        // Code review 9.1 F152: a user's own access tokens, those whose
+        // refresh token the user owns (below; an admin sees all).
+        (None, Some(_))
+            if kind.as_deref() == Some("julia_access") && !is_installation_admin(&c) =>
+        {
+            TokenFilter {
+                kind,
+                ..TokenFilter::default()
+            }
+        }
+        // An access token's owner is its refresh token (story 9.1).
+        (None, _) if matches!(kind.as_deref(), Some("worker" | "julia_access")) => {
             require_admin(&c)?;
             TokenFilter {
                 kind,
@@ -537,6 +564,36 @@ async fn list_tokens(
             kind,
         },
         (None, None) => return Ok(page(Vec::new(), None)),
+    };
+    // Code review 9.1 F152: a user (not an admin) listing `julia_access`
+    // sees those minted from a refresh token the user owns.
+    let parents: Option<std::collections::HashSet<String>> = match own_user(&c) {
+        Some(me)
+            if filter.kind.as_deref() == Some(kinds::JULIA_ACCESS)
+                && filter.owner_kind.is_none()
+                && !is_installation_admin(&c) =>
+        {
+            let mut ids = std::collections::HashSet::new();
+            let mine = TokenFilter {
+                owner_kind: Some("user".to_owned()),
+                owner_id: Some(me.to_owned()),
+                kind: Some(kinds::JULIA_REFRESH.to_owned()),
+            };
+            let mut after = None;
+            loop {
+                let batch = state.store.list_tokens(&mine, after, 500).await?;
+                let done = batch.len() < 500;
+                for t in batch {
+                    after = Some(t.id);
+                    ids.insert(t.id.to_string());
+                }
+                if done {
+                    break;
+                }
+            }
+            Some(ids)
+        }
+        _ => None,
     };
     let lim = limit(&q)?;
     let mut after: Option<RowId> = cursor(&q)?
@@ -558,6 +615,12 @@ async fn list_tokens(
         let exhausted = batch.len() <= lim;
         for t in batch {
             after = Some(t.id);
+            if parents
+                .as_ref()
+                .is_some_and(|p| !t.owner_id.as_ref().is_some_and(|o| p.contains(o)))
+            {
+                continue;
+            }
             if want_state
                 .as_deref()
                 .is_some_and(|s| s != token_state(&t, now))
@@ -608,7 +671,7 @@ fn parse_expires_in(text: &str) -> Option<Millis> {
 }
 
 async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     if c.is_anonymous() {
         return Err(super::unauthorized().into());
     }
@@ -631,7 +694,21 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
         .transpose()?;
     let now = state.clock.now();
     let (owner_kind, owner_id, expires_at) = match req.kind.as_str() {
-        kinds::PERSONAL => {
+        kinds::PERSONAL | kinds::JULIA_REFRESH => {
+            // E09 story 9.1: a Julia refresh token reads, and only reads
+            // (tokens-federation.yaml `julia_refresh`).
+            if req.kind == kinds::JULIA_REFRESH
+                && let Some(g) = grants.iter().find(|g| g.action != Action::Read)
+            {
+                return Err(registry_auth::invalid_grant(
+                    "grants",
+                    &format!(
+                        "{} {}: a julia_refresh token holds read grants only",
+                        g.action, g.resource
+                    ),
+                )
+                .into());
+            }
             if let Some(g) = grants.iter().find(|g| g.action == Action::JobsLease) {
                 return Err(registry_auth::invalid_grant(
                     "grants",
@@ -671,7 +748,13 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
             let bindings = state.store.role_bindings(owner.id).await?;
             within(&owner_rights(&bindings), &grants)?;
             c.covers(&grants)?;
-            let max_cfg = state.config.auth.tokens.personal_max_ttl;
+            // Code review 9.1 F152: a julia_refresh token's own maximum
+            // when set, else the personal one.
+            let tokens = &state.config.auth.tokens;
+            let (max_key, max_cfg) = match (req.kind.as_str(), tokens.julia_refresh_max_ttl) {
+                (kinds::JULIA_REFRESH, Some(m)) => ("julia_refresh_max_ttl", Some(m)),
+                _ => ("personal_max_ttl", tokens.personal_max_ttl),
+            };
             let max = max_cfg.map(|d| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX));
             let ttl = match (ttl, max) {
                 (Some(t), Some(m)) if t > m => {
@@ -681,7 +764,7 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
                         .unwrap_or_default();
                     return Err(invalid(
                         "expires_in",
-                        &format!("at most auth.tokens.personal_max_ttl ({shown})"),
+                        &format!("at most auth.tokens.{max_key} ({shown})"),
                     )
                     .into());
                 }
@@ -714,7 +797,7 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
         _ => {
             return Err(registry_auth::invalid_grant(
                 "kind",
-                "the API issues personal and worker tokens; other kinds come from /oauth/token",
+                "the API issues personal, julia_refresh and worker tokens; other kinds come from /oauth/token",
             )
             .into());
         }
@@ -780,7 +863,26 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
     let mut out = token_json(&row, now);
     // The only time the value is shown.
     out["token"] = json!(value);
+    if row.kind == kinds::JULIA_REFRESH {
+        // Story 9.1: the depot's `servers/<host>/auth.toml`. The empty
+        // access token is past its `expires_at`, so Pkg refreshes before
+        // its first request.
+        out["auth_toml"] = json!(julia_auth_toml(state.repos.public_url(), &value));
+    }
     Ok((StatusCode::CREATED, axum::Json(out)).into_response())
+}
+
+/// The `refresh_url` of `julia_refresh` tokens (story 9.1).
+pub(super) fn julia_refresh_url(public_url: &str) -> String {
+    format!("{}/oauth/julia/refresh", public_url.trim_end_matches('/'))
+}
+
+/// A Julia depot's `auth.toml` for a new `julia_refresh` token.
+fn julia_auth_toml(public_url: &str, refresh: &str) -> String {
+    format!(
+        "access_token = \"\"\nexpires_at = 0\nrefresh_token = \"{refresh}\"\nrefresh_url = \"{}\"\n",
+        julia_refresh_url(public_url)
+    )
 }
 
 /// The token, when the caller may manage it: its owner, or an
@@ -808,7 +910,7 @@ async fn get_token(
     headers: HeaderMap,
     Path(token_id): Path<String>,
 ) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     let t = managed_token(&state, &c, &token_id).await?;
     Ok((
         StatusCode::OK,
@@ -822,7 +924,7 @@ async fn revoke_token(
     headers: HeaderMap,
     Path(token_id): Path<String>,
 ) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     let t = managed_token(&state, &c, &token_id).await?;
     let mut ob = Outbox::new();
     ob.event(NewEvent::new(

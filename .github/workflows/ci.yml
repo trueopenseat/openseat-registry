@@ -319,6 +319,10 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
       - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
+      # Story 9.1 crit 1-4 (E09 R1-R4): the julia type's uploads, generated
+      # registry, Pkg server protocol, julia_refresh tokens, no git.
+      - name: Julia repositories (story 9.1) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test julia --locked
       - name: Auth reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -330,6 +334,60 @@ jobs:
             target/tmp/conformance/load-download-log-report.json
             target/tmp/conformance/python-clients-report.json
             target/tmp/conformance/npm-clients-report.json
+          if-no-files-found: warn
+
+  # Story 9.1 crit 3 and 5 (E09 R4, R7; OKR-1): the pinned official Julia
+  # 1.13.5 (its published sha256 checked) runs Pkg.Registry.add, Pkg.add
+  # through an expired access token and its refresh, Pkg.update to a new
+  # version and the uniform 401 against a private registry, on SQLite and
+  # Postgres 18; with the compat-range check and the 50 General tarball
+  # tree hashes (from pkg.julialang.org). REGISTRY_TEST_REQUIRE_JULIA makes
+  # a missing or other Julia a failure rather than a run not made.
+  julia-clients:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      REGISTRY_TEST_REQUIRE_JULIA: "1"
+      REGISTRY_TEST_JULIA: ${{ github.workspace }}/../julia-1.13.5/bin/julia
+      JULIA_VERSION: "1.13.5"
+      JULIA_SHA256: "3e43b510e4174d2cf711d181eeb6980f87116224eac9d8c9a0ec21d6ec8acad1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Julia 1.13.5
+        run: |
+          # Pinned (julia_clients.rs PINNED_JULIA): the official linux
+          # x86_64 build; its sha256 is the one julialang publishes in
+          # bin/checksums/julia-1.13.5.sha256 (checked on 2026-12-22).
+          name="julia-${JULIA_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$name" "https://julialang-s3.julialang.org/bin/linux/x64/1.13/$name"
+          echo "${JULIA_SHA256}  $RUNNER_TEMP/$name" | sha256sum --check
+          dir="$(dirname "$(dirname "$REGISTRY_TEST_JULIA")")"
+          mkdir -p "$dir"
+          tar -xzf "$RUNNER_TEMP/$name" -C "$dir" --strip-components=1
+          test "$("$REGISTRY_TEST_JULIA" --version)" = "julia version ${JULIA_VERSION}"
+      - name: Julia client scenarios on SQLite and Postgres 18
+        run: cargo test -p registry-server --features test-fixtures --test julia_clients --locked -- --nocapture
+      - name: Julia client report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: julia-client-report
+          path: target/tmp/conformance/julia-client-report.json
           if-no-files-found: warn
 
   # Story 5.1 crit 7 (E05 R9, OKR-1): the R client scenarios with real

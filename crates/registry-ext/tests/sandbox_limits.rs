@@ -96,6 +96,7 @@ fn ctx() -> RenderCtx {
     RenderCtx {
         base_path: "/o/r".into(),
         public_url: "http://x".into(),
+        repo_id: String::new(),
         params: Default::default(),
     }
 }

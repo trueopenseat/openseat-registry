@@ -9,6 +9,7 @@ pub mod build;
 pub mod ci_issuer;
 pub mod cran_upstream;
 pub mod idp;
+pub mod julia;
 pub mod npm;
 pub mod npm_clients;
 pub mod osv;
