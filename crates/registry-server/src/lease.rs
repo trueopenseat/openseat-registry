@@ -188,8 +188,10 @@ impl LeaseBackend {
             JobOutcome::Done if job.kind == kind::BUILD => {
                 // Checked and published before the completion: a crash in
                 // between re-runs the job, whose result finds the key.
-                let registry_build::Accepted::Complete(stored) =
-                    self.builds.accept(&job, r.result.as_ref()).await?;
+                let registry_build::Accepted::Complete(stored) = self
+                    .builds
+                    .accept(&job, r.fencing, r.result.as_ref())
+                    .await?;
                 let done = self
                     .jobs
                     .complete(

@@ -192,7 +192,7 @@ impl SqlStore {
     }
 
     /// The job, if `fencing` is its current number and its lease is valid.
-    async fn leased_job(
+    pub(super) async fn leased_job(
         tx: &mut Transaction<'static, Any>,
         id: JobId,
         fencing: i64,

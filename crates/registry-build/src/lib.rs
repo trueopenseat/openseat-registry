@@ -145,8 +145,8 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(ob);
         };
         // Planned on publication; a source no longer published by the time
-        // this runs gets nothing (a later publication plans again only
-        // through a new decision).
+        // this runs gets nothing, and is planned again when it is
+        // published again (`build.plan` re-arms; story 6.1 review F64).
         if !d.current || d.state != DecisionState::Published || d.derived_from.is_some() {
             return Ok(ob);
         }
@@ -160,11 +160,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(ob);
         }
         let desc = &a.facts["extra"]["description"];
-        // OQ-3: the window as of the version's first publication
-        // installation-wide (the artifact row is shared by every
-        // repository holding these bytes).
+        // OQ-3: the window as of the version's first stage
+        // installation-wide (the artifact row, shared by every repository
+        // holding these bytes, is made then; build-job.yaml `build.plan`).
         let minors = self.cfg.releases.window(a.created_at);
-        let (inputs, unresolved) = self.closure(&repo, desc).await?;
+        let (inputs, unresolved) = self.closure(&repo, &a.package, desc).await?;
         let versions: HashMap<&str, &str> = inputs
             .iter()
             .map(|i| (i.package.as_str(), i.version.as_str()))
@@ -214,6 +214,14 @@ impl<S: Store + Send + Sync> Builds<S> {
                     }
                     Some(_) => {
                         tracing::info!(%key, "a failed build key is not built again until an input changes");
+                    }
+                    // Not built while the repository lacks a dependency:
+                    // nothing is recorded, so a later plan of the source
+                    // (another repository's publication, or this one's
+                    // again) builds it (story 6.1 review F58; story 6.2
+                    // schedules around missing dependencies).
+                    None if !unresolved.is_empty() => {
+                        tracing::info!(%key, missing = ?unresolved, "not built: the repository holds no source of some dependencies");
                     }
                     None => {
                         let payload = BuildPayload {
@@ -282,11 +290,14 @@ impl<S: Store + Send + Sync> Builds<S> {
     async fn closure(
         &self,
         repo: &Repository,
+        root: &str,
         desc: &Value,
     ) -> Result<(Vec<BuildInput>, Vec<String>)> {
         let mut order = Vec::new();
         let mut unresolved = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        // The package itself is never its own dependency (a cycle names
+        // it; story 6.1 review F83).
+        let mut seen: HashSet<String> = HashSet::from([root.to_owned()]);
         let mut pending: HashMap<String, BuildInput> = HashMap::new();
         // (name, its dependencies are already on the stack)
         let mut stack: Vec<(String, bool)> = deps::needed(desc)
@@ -304,7 +315,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if seen.len() > MAX_CLOSURE {
+            if seen.len() > MAX_CLOSURE + 1 {
                 unresolved.push(name);
                 continue;
             }
@@ -358,8 +369,16 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .await
             {
                 Ok(_) => held += 1,
-                Err(e) if e.code == RegistryCode::ArtifactInvalid => {
-                    tracing::warn!(key = %k.cache_key, detail = ?e.detail, "the repository type refused a built binary; the key is failed");
+                // Refused by the repository type, or larger than any
+                // repository takes (`limits.max_upload`; story 6.1 review
+                // F68): it never will be published, so the key is failed.
+                Err(e)
+                    if matches!(
+                        e.code,
+                        RegistryCode::ArtifactInvalid | RegistryCode::RequestTooLarge
+                    ) =>
+                {
+                    tracing::warn!(key = %k.cache_key, code = %e.code, detail = ?e.detail, "a built binary was refused; the key is failed");
                     let failure = json!({
                         "class": "compile",
                         "message": format!("the binary was refused: {}", e.message),
@@ -414,14 +433,19 @@ impl<S: Store + Send + Sync> Builds<S> {
         self.held(job, fencing)?;
         let blob = self.repos.put_output(body, self.cfg.max_output).await?;
         let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
+        // The lease is checked again where the output is recorded: the
+        // upload may have outlived it (story 6.1 review F59).
+        let now = self.clock.now();
         self.store
             .put_job_output(
                 job.id,
+                fencing,
                 &Blob {
                     digest: blob.digest(),
                     size,
-                    created_at: self.clock.now(),
+                    created_at: now,
                 },
+                now,
             )
             .await?;
         Ok(Output {
@@ -447,7 +471,12 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// this job uploaded, and a provenance naming the job's image and
     /// source. The key is recorded (the first result wins) and a built one
     /// is published.
-    pub async fn accept(&self, job: &Job, result: Option<&Value>) -> Result<Accepted> {
+    pub async fn accept(
+        &self,
+        job: &Job,
+        fencing: i64,
+        result: Option<&Value>,
+    ) -> Result<Accepted> {
         let raw = result.ok_or_else(|| result_invalid("result", "required"))?;
         let r: BuildResult = serde_path_to_error::deserialize(raw)
             .map_err(|e| result_invalid(&e.path().to_string(), &e.inner().to_string()))?;
@@ -517,6 +546,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                             .join(".")
                             == p.r_minor,
                     ),
+                    ("provenance.image", prov.image == p.image),
+                    ("provenance.sysreqs", prov.sysreqs == p.sysreqs),
+                    ("provenance.linking_to", prov.linking_to == p.linking_to),
                     (
                         "provenance.deps",
                         prov.deps.len() == p.deps.len()
@@ -546,7 +578,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                 }));
             }
         }
-        let stored = self.store.record_build_key(&key).await?;
+        // Written only while this job's lease is held under `fencing`, in
+        // the writing transaction (story 6.1 review F59).
+        let stored = self.store.record_build_key(&key, fencing, now).await?;
         if stored.state == BuildState::Built {
             self.publish_key(&stored).await?;
         }

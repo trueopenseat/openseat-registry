@@ -4,7 +4,7 @@
 
 use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word};
 use crate::model::{Blob, BuildKey, BuildState};
-use crate::repo::{BuildRepo, StoreResult};
+use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::id::JobId;
 use registry_types::{Digest, Millis};
 use serde_json::Value;
@@ -52,8 +52,16 @@ impl SqlStore {
 }
 
 impl BuildRepo for SqlStore {
-    async fn record_build_key(&self, key: &BuildKey) -> StoreResult<BuildKey> {
+    async fn record_build_key(
+        &self,
+        key: &BuildKey,
+        fencing: i64,
+        now: Millis,
+    ) -> StoreResult<BuildKey> {
+        let job = key.job_id.ok_or(StoreError::NotFound)?;
         let mut tx = self.begin_write().await?;
+        // Fenced in the writing transaction (story 6.1 review F59).
+        Self::leased_job(&mut tx, job, fencing, now).await?;
         sqlx::query(
             "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
                 image_digest, state, binary_digest, binary_size, provenance, failure, job_id,
@@ -133,8 +141,15 @@ impl BuildRepo for SqlStore {
             .await
     }
 
-    async fn put_job_output(&self, job: JobId, blob: &Blob) -> StoreResult<()> {
+    async fn put_job_output(
+        &self,
+        job: JobId,
+        fencing: i64,
+        blob: &Blob,
+        now: Millis,
+    ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        Self::leased_job(&mut tx, job, fencing, now).await?;
         sqlx::query(
             "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
              ON CONFLICT (digest) DO NOTHING",

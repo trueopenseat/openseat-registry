@@ -91,10 +91,12 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::RearmOnDead,
         max_attempts: 3,
     },
+    // Re-armed: a decision published again (a cleared quarantine) is
+    // planned again; planning is idempotent (story 6.1 review F64).
     KindSpec {
         name: kind::BUILD_PLAN,
         executor: Executor::Internal,
-        dedupe: Dedupe::Forever,
+        dedupe: Dedupe::Rearm,
         max_attempts: 5,
     },
 ];
@@ -405,14 +407,15 @@ pub fn proxy_sync_job(repo: RepoId) -> NewJob {
 }
 
 /// Plans the builds of a hosted R source decision just published (key
-/// `build.plan:<decision_id>`, once ever; E06 build-job.yaml).
+/// `build.plan:<decision_id>`, re-armed by each publication of the
+/// decision; E06 build-job.yaml).
 pub fn build_plan_job(repo: RepoId, decision: registry_types::id::DecisionId) -> NewJob {
     NewJob {
         kind: kind::BUILD_PLAN.to_owned(),
         idempotency_key: format!("build.plan:{decision}"),
         priority: priority::BUILD,
         max_attempts: spec(kind::BUILD_PLAN).map_or(5, |s| s.max_attempts),
-        dedupe: Dedupe::Forever,
+        dedupe: Dedupe::Rearm,
         capabilities_required: vec![],
         payload: serde_json::json!({
             "repo_id": repo.to_string(),

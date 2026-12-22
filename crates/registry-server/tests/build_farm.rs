@@ -349,8 +349,10 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
                 "no network phase without system requirements"
             );
         }
-        // A dependency the repository holds no source of.
-        publish(
+        // A dependency the repository holds no source of: nothing is
+        // built or recorded for the key (no negative cache; story 6.1
+        // review F58), so a repository that holds the dependency builds it.
+        let orphan = publish(
             &reg,
             "internal-r",
             "orphan",
@@ -358,21 +360,42 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
             "Imports: nosuchpkg\n",
         )
         .await;
+        reg.wait_jobs("build.plan", |j| {
+            j.iter()
+                .any(|j| j["payload"]["decision_id"] == orphan.as_str() && j["state"] == "done")
+        })
+        .await;
+        assert!(
+            of_package(&reg.jobs("build").await, "orphan", "1.0.0").is_empty(),
+            "no build while a dependency is missing"
+        );
+        hosted(&reg, "team-r").await;
+        publish(&reg, "team-r", "nosuchpkg", "1.0.0", "").await;
+        publish(&reg, "team-r", "orphan", "1.0.0", "Imports: nosuchpkg\n").await;
         let jobs = wait_builds(&reg, 30, |j| of_package(j, "orphan", "1.0.0").len() == 1).await;
-        assert_eq!(
-            of_package(&jobs, "orphan", "1.0.0")[0]["payload"]["unresolved"],
-            json!(["nosuchpkg"])
-        );
-        let end = runner.run_once("5s").await.unwrap().unwrap();
-        assert_eq!(
-            end,
-            registry_runner::JobEnd::Posted(
-                registry_runner::BuildStatusOrRetry::Failed(
-                    registry_worker_kit::build::FailureClass::Dependency
-                ),
-                registry_worker_kit::ResultStatus::Recorded
-            )
-        );
+        let job = of_package(&jobs, "orphan", "1.0.0")[0];
+        assert_eq!(job["payload"]["unresolved"], json!([]));
+        assert_eq!(job["payload"]["deps"][0]["package"], "nosuchpkg");
+        for _ in 0..2 {
+            runner.run_once("5s").await.unwrap().unwrap();
+        }
+        let index = wait_text(
+            &reg,
+            &format!("{}/PACKAGES", bin_base("team-r", m)),
+            120,
+            |t| t.contains("orphan"),
+        )
+        .await;
+        assert!(index.contains("nosuchpkg"));
+        // The first repository holds the same published bytes: the key's
+        // binary is published there too.
+        wait_text(
+            &reg,
+            &format!("{}/PACKAGES", bin_base("internal-r", m)),
+            60,
+            |t| t.contains("orphan"),
+        )
+        .await;
         if engine.is_real() {
             // Package code at install time that reaches the network, or
             // writes outside /build, fails the build.
@@ -638,74 +661,103 @@ async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
 /// rules version and the packages installed.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit5_system_requirements_are_resolved_and_recorded() {
+    let engine = TestEngine::from_env();
+    let m = build::single_minor();
+    // With a real engine the package's install-time code needs
+    // libxml2-dev's headers, so it builds only if the phase installed them
+    // (story 6.1 review F73).
+    let code = "stopifnot(file.exists(\"/usr/include/libxml2/libxml/parser.h\"))\n";
+    let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
-        publish(
-            &reg,
-            "internal-r",
-            "xmltool",
-            "1.0.0",
-            "SystemRequirements: libxml2\n",
-        )
-        .await;
-        let jobs = wait_builds(&reg, 30, |j| j.len() == 1).await;
+        for p in ["xmltool", "xmltool2"] {
+            let src = build::source_with(p, "1.0.0", "SystemRequirements: libxml2\n", code);
+            publish_bytes(&reg, "internal-r", p, "1.0.0", src).await;
+        }
+        let jobs = wait_builds(&reg, 30, |j| j.len() == 2).await;
         let rules = registry_repo::sysreqs::rules().version();
-        assert_eq!(
-            jobs[0]["payload"]["sysreqs"]["packages"],
-            json!(["libxml2-dev"])
-        );
-        assert_eq!(jobs[0]["payload"]["sysreqs"]["rules_version"], rules);
+        for j in &jobs {
+            assert_eq!(j["payload"]["sysreqs"]["packages"], json!(["libxml2-dev"]));
+            assert_eq!(j["payload"]["sysreqs"]["rules_version"], rules);
+        }
         let token = worker_token(&reg, "runner-1").await;
         let work = tempfile::tempdir().unwrap();
-        let runner = build::runner(
-            &reg,
-            &token,
-            Arc::new(fake.clone()),
-            &["4.5"],
-            "runner-1",
-            work.path(),
-        );
-        runner.run_once("5s").await.unwrap().unwrap();
-        let runs = fake.runs();
-        assert_eq!(runs.len(), 2, "{runs:#?}");
-        assert!(runs[0].network && !runs[0].locked_down);
-        assert!(
-            runs[0]
-                .argv
-                .join(" ")
-                .contains("apt-get install -y --no-install-recommends libxml2-dev")
-        );
-        assert_eq!(runs[0].image, build::image("4.5"));
-        assert!(!runs[1].network && runs[1].locked_down);
-        assert!(
-            runs[1].image.starts_with("localhost/openseat-sysreqs:"),
-            "{}",
-            runs[1].image
-        );
-        wait_text(
-            &reg,
-            &format!("{}/PACKAGES", bin_base("internal-r", "4.5")),
-            60,
-            |t| t.contains("xmltool"),
-        )
-        .await;
-        let bin = &binaries(&reg, "internal-r", "xmltool").await[0];
-        let d = reg.decision(bin["id"].as_str().unwrap()).await;
-        assert_eq!(d["provenance"]["sysreqs"]["rules_version"], rules);
-        assert_eq!(
-            d["provenance"]["sysreqs"]["packages"],
-            json!(["libxml2-dev"])
-        );
+        let e: Arc<dyn registry_runner::engine::Engine> = if engine.is_real() {
+            engine.engine()
+        } else {
+            Arc::new(fake.clone())
+        };
+        let runner = build::runner(&reg, &token, e, &[m], "runner-1", work.path());
+        for _ in 0..2 {
+            let end = runner.run_once("5s").await.unwrap().unwrap();
+            assert_eq!(
+                end,
+                registry_runner::JobEnd::Posted(
+                    registry_runner::BuildStatusOrRetry::Built,
+                    registry_worker_kit::ResultStatus::Recorded
+                )
+            );
+        }
+        if engine.is_real() {
+            // The phase's image was committed, and the second build reused it.
+            let program = engine.program().unwrap();
+            let out = std::process::Command::new(program)
+                .args(["images", "--format", "{{.Repository}}:{{.Tag}}"])
+                .output()
+                .unwrap();
+            let images = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                images.lines().any(|l| l.contains("openseat-sysreqs:")),
+                "{images}"
+            );
+        } else {
+            let runs = fake.runs();
+            assert_eq!(runs.len(), 3, "one install phase, two builds: {runs:#?}");
+            assert!(runs[0].network && !runs[0].locked_down);
+            let script = runs[0].argv.join(" ");
+            assert!(
+                script.contains("apt-get install -y --no-install-recommends libxml2-dev"),
+                "{script}"
+            );
+            assert_eq!(runs[0].image, build::image(m));
+            for r in &runs[1..] {
+                assert!(!r.network && r.locked_down);
+                assert!(
+                    r.image.starts_with("localhost/openseat-sysreqs:"),
+                    "{}",
+                    r.image
+                );
+            }
+            assert_eq!(runs[1].image, runs[2].image, "the cached image");
+        }
+        for p in ["xmltool", "xmltool2"] {
+            wait_text(
+                &reg,
+                &format!("{}/PACKAGES", bin_base("internal-r", m)),
+                60,
+                |t| t.contains(p),
+            )
+            .await;
+            let bin = &binaries(&reg, "internal-r", p).await[0];
+            let d = reg.decision(bin["id"].as_str().unwrap()).await;
+            assert_eq!(d["provenance"]["sysreqs"]["rules_version"], rules);
+            assert_eq!(
+                d["provenance"]["sysreqs"]["packages"],
+                json!(["libxml2-dev"])
+            );
+        }
         reg.stop().await;
     }
 }
 
 /// Crit 6 (R1): runner A is killed mid-build; once its lease expires the
 /// job is re-leased by runner B with a higher fencing number, A's late
-/// output and result are refused `jobs.lease_lost`, and exactly one binary
-/// is published.
+/// output and result (its real ones: the job's idempotency key, A's
+/// fencing) are refused `jobs.lease_lost` while B holds the lease and
+/// answered `already_done` once the job is done (job-lease.yaml; story 6.1
+/// review F72), and exactly one binary is published.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit6_runner_leases_stay_safe() {
     let engine = TestEngine::from_env();
@@ -742,33 +794,58 @@ async fn crit6_runner_leases_stay_safe() {
         let fencing_a = job["fencing"].as_i64().unwrap();
         killed.abort();
         let _ = killed.await;
-        // Runner B waits for the lease to run out and builds.
+        // Runner B waits for the lease to run out and builds (the fake
+        // engine holds its build until A's late result is answered).
+        let held_b = registry_runner::fake::FakeEngine::new();
+        let b_engine = if engine.is_real() {
+            engine.engine()
+        } else {
+            held_b.hold();
+            Arc::new(held_b.clone())
+        };
         let work_b = tempfile::tempdir().unwrap();
-        let b_runner = build::runner(
-            &reg,
-            &token,
-            engine.engine(),
-            &[m],
-            "runner-b",
-            work_b.path(),
-        );
-        let end = loop {
-            if let Some(end) = b_runner.run_once("2s").await.unwrap() {
-                break end;
+        let b_runner = build::runner(&reg, &token, b_engine, &[m], "runner-b", work_b.path());
+        let b_task = tokio::spawn(async move {
+            loop {
+                if let Some(end) = b_runner.run_once("2s").await.unwrap() {
+                    break end;
+                }
+            }
+        });
+        let job = loop {
+            let job = reg.jobs("build").await[0].clone();
+            if job["lease_holder"] == "runner-b" && job["state"] == "leased" {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(job["fencing"].as_i64().unwrap() > fencing_a, "{job}");
+        // A's late output and result, as A would post them (the job's own
+        // idempotency key, A's fencing), while B holds the lease.
+        let id = job["id"].as_str().unwrap().to_owned();
+        let key = job["idempotency_key"].as_str().unwrap().to_owned();
+        let late = json!({
+            "fencing": fencing_a,
+            "idempotency_key": key,
+            "outcome": "done",
+            "result": { "cache_key": key, "status": "failed",
+                        "log": { "digest": format!("sha256:{}", "0".repeat(64)), "size": 1 },
+                        "failure": { "class": "compile", "message": "late" } },
+        });
+        let post_late = || {
+            let (base, token, id, late) =
+                (reg.base.clone(), token.clone(), id.clone(), late.clone());
+            async move {
+                let r = reqwest::Client::new()
+                    .post(format!("{base}/api/v1/jobs/{id}/result"))
+                    .bearer_auth(token)
+                    .json(&late)
+                    .send()
+                    .await
+                    .unwrap();
+                (r.status(), r.json::<Value>().await.unwrap_or_default())
             }
         };
-        assert!(
-            matches!(
-                end,
-                registry_runner::JobEnd::Posted(registry_runner::BuildStatusOrRetry::Built, _)
-            ),
-            "{end:?}"
-        );
-        let job = reg.jobs("build").await[0].clone();
-        assert_eq!(job["state"], "done");
-        assert!(job["fencing"].as_i64().unwrap() > fencing_a, "{job}");
-        // A's late output and result.
-        let id = job["id"].as_str().unwrap();
         let r = reg
             .send(
                 reqwest::Client::new()
@@ -782,23 +859,25 @@ async fn crit6_runner_leases_stay_safe() {
             .await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{}", build::text(&r));
         assert_eq!(r.json()["code"], "jobs.lease_lost");
-        let late = json!({
-            "fencing": fencing_a,
-            "idempotency_key": "not-this-key",
-            "outcome": "done",
-            "result": { "cache_key": "x", "status": "failed", "log": { "digest": format!("sha256:{}", "0".repeat(64)), "size": 1 },
-                        "failure": { "class": "compile", "message": "late" } },
-        });
-        let r = reg
-            .send(
-                reqwest::Client::new()
-                    .post(format!("{}/api/v1/jobs/{id}/result", reg.base))
-                    .bearer_auth(&token)
-                    .json(&late),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CONFLICT, "{}", build::text(&r));
-        assert_eq!(r.json()["code"], "jobs.lease_lost");
+        let (status, body) = post_late().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "jobs.lease_lost");
+        held_b.release();
+        let end = b_task.await.unwrap();
+        assert!(
+            matches!(
+                end,
+                registry_runner::JobEnd::Posted(registry_runner::BuildStatusOrRetry::Built, _)
+            ),
+            "{end:?}"
+        );
+        assert_eq!(reg.jobs("build").await[0]["state"], "done");
+        // Once the job is done, the same late result is answered as a
+        // repeat (job-lease.yaml: done with this idempotency key) and
+        // changes nothing.
+        let (status, body) = post_late().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "already_done", "{body}");
         wait_text(
             &reg,
             &format!("{}/PACKAGES", bin_base("internal-r", m)),
@@ -905,10 +984,212 @@ async fn outputs_belong_to_their_job() {
             .await
             .unwrap_err();
         assert_eq!(e.code.as_str(), "jobs.result_invalid");
+        // A provenance that does not name the job's image, system
+        // requirements or LinkingTo versions (story 6.1 review F63).
+        let (s, bin) = put(b"a binary".to_vec(), job.fencing).await;
+        assert_eq!(s, StatusCode::CREATED, "{bin}");
+        let p = &job.payload;
+        let provenance = json!({
+            "cache_key": job.idempotency_key, "target": p["target"], "r_minor": p["r_minor"],
+            "image": p["image"], "image_digest": p["image_digest"], "r_version": "4.5.1",
+            "source_digest": p["source"]["digest"], "deps": [], "linking_to": p["linking_to"],
+            "sysreqs": p["sysreqs"], "log": out, "runner": "w", "engine": "fake 0, rootless",
+        });
+        for (field, value) in [
+            ("image", json!("docker.io/other@sha256:00")),
+            (
+                "sysreqs",
+                json!({ "rules_version": "x", "rules": [], "packages": ["libevil-dev"] }),
+            ),
+            ("linking_to", json!({ "Rcpp": "1.0" })),
+        ] {
+            let mut prov = provenance.clone();
+            prov[field] = value;
+            let built = registry_worker_kit::JobResult {
+                fencing: job.fencing,
+                idempotency_key: job.idempotency_key.clone(),
+                outcome: registry_worker_kit::JobOutcome::Done,
+                result: Some(json!({
+                    "cache_key": job.idempotency_key, "status": "built", "log": out,
+                    "binary": bin, "provenance": prov,
+                })),
+                error: None,
+            };
+            let e = client.result(&job.id, built).await.unwrap_err();
+            assert_eq!(e.code.as_str(), "jobs.result_invalid", "{field}");
+            assert_eq!(
+                e.detail.as_ref().map(|d| d["field"].clone()),
+                Some(json!(format!("provenance.{field}"))),
+                "{e:?}"
+            );
+        }
         let s = client.result(&job.id, result(out.clone())).await.unwrap();
         assert_eq!(s, registry_worker_kit::ResultStatus::Recorded);
         let key = &reg.jobs("build").await[0];
         assert_eq!(key["state"], "done");
+        reg.stop().await;
+    }
+}
+
+/// Story 6.1 review F75, F77, F64: a repository that publishes the source
+/// while its build is queued gets the binary with the first (one job);
+/// one whose copy of the source is quarantined when the result arrives
+/// lists no binary, and gets it once the quarantine is cleared (the
+/// decision is planned again).
+#[tokio::test(flavor = "multi_thread")]
+async fn binaries_reach_each_repository_once_its_source_is_published() {
+    for b in backends() {
+        let fake = registry_runner::fake::FakeEngine::new();
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        for r in ["one", "two", "three"] {
+            hosted(&reg, r).await;
+        }
+        let src = source_package("acmeutils", "1.2.0", "");
+        publish_bytes(&reg, "one", "acmeutils", "1.2.0", src.clone()).await;
+        wait_builds(&reg, 30, |j| j.len() == 1).await;
+        publish_bytes(&reg, "two", "acmeutils", "1.2.0", src.clone()).await;
+        let held = publish_bytes(&reg, "three", "acmeutils", "1.2.0", src).await;
+        reg.wait_jobs("build.plan", |j| {
+            j.len() == 3 && j.iter().all(|j| j["state"] == "done")
+        })
+        .await;
+        let r = reg.transition(&held, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", build::text(&r));
+        assert_eq!(reg.jobs("build").await.len(), 1, "one build job");
+        let token = worker_token(&reg, "runner-1").await;
+        let work = tempfile::tempdir().unwrap();
+        let runner = build::runner(
+            &reg,
+            &token,
+            Arc::new(fake.clone()),
+            &["4.5"],
+            "runner-1",
+            work.path(),
+        );
+        runner.run_once("5s").await.unwrap().unwrap();
+        for r in ["one", "two"] {
+            wait_text(&reg, &format!("{}/PACKAGES", bin_base(r, "4.5")), 60, |t| {
+                t.contains("acmeutils")
+            })
+            .await;
+        }
+        assert!(
+            binaries(&reg, "three", "acmeutils").await.is_empty(),
+            "no binary beside a source that is not published"
+        );
+        let r = reg.transition(&held, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", build::text(&r));
+        wait_text(
+            &reg,
+            &format!("{}/PACKAGES", bin_base("three", "4.5")),
+            60,
+            |t| t.contains("acmeutils"),
+        )
+        .await;
+        assert_eq!(fake.runs().len(), 1, "built once");
+        assert_eq!(reg.jobs("build").await.len(), 1);
+        reg.stop().await;
+    }
+}
+
+/// Story 6.1 review F76, F83: a LinkingTo dependency's version is part of
+/// the key (a new version of it plans a new key), and a dependency cycle
+/// never makes a package its own dependency.
+#[tokio::test(flavor = "multi_thread")]
+async fn linking_to_versions_key_the_build_and_cycles_stop_at_the_package() {
+    for b in backends() {
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        for r in ["one", "two"] {
+            hosted(&reg, r).await;
+        }
+        let user = source_package("linker", "1.0.0", "LinkingTo: rcpplike\n");
+        publish(&reg, "one", "rcpplike", "1.0", "").await;
+        publish_bytes(&reg, "one", "linker", "1.0.0", user.clone()).await;
+        let jobs = wait_builds(&reg, 30, |j| of_package(j, "linker", "1.0.0").len() == 1).await;
+        let first = of_package(&jobs, "linker", "1.0.0")[0].clone();
+        assert_eq!(first["payload"]["linking_to"], json!({ "rcpplike": "1.0" }));
+        assert!(
+            first["payload"]["cache_key"]
+                .as_str()
+                .unwrap()
+                .ends_with("rcpplike@1.0"),
+            "{}",
+            first["payload"]["cache_key"]
+        );
+        publish(&reg, "two", "rcpplike", "1.1", "").await;
+        publish_bytes(&reg, "two", "linker", "1.0.0", user).await;
+        let jobs = wait_builds(&reg, 30, |j| of_package(j, "linker", "1.0.0").len() == 2).await;
+        let keys: std::collections::BTreeSet<_> = of_package(&jobs, "linker", "1.0.0")
+            .iter()
+            .map(|j| j["payload"]["cache_key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(keys.len(), 2, "a new LinkingTo version is a new key");
+
+        publish(&reg, "one", "cycb", "1.0.0", "Imports: cyc\n").await;
+        publish(&reg, "one", "cyc", "1.0.0", "Imports: cycb\n").await;
+        let jobs = wait_builds(&reg, 30, |j| of_package(j, "cyc", "1.0.0").len() == 1).await;
+        let deps: Vec<&str> = of_package(&jobs, "cyc", "1.0.0")[0]["payload"]["deps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["package"].as_str().unwrap())
+            .collect();
+        assert_eq!(deps, ["cycb"]);
+        reg.stop().await;
+    }
+}
+
+/// Story 6.1 review F68: a binary larger than `limits.max_upload` can never
+/// be published: its key turns failed, and planning the source again is
+/// not stopped by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_no_repository_takes_fails_its_key() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
+        text.push_str("\n[limits]\nmax_upload = \"16KiB\"\n");
+        text.push_str(&build_section(&["4.5"], ""));
+        let clock = Arc::new(OffsetClock::at(registry_types::time::now_ms()));
+        let reg =
+            start_text_clocked(b, dir, &text, registry_server::app::type_registry(), clock).await;
+        for r in ["one", "two"] {
+            hosted(&reg, r).await;
+        }
+        let src = source_package("bigpkg", "1.0.0", "");
+        publish_bytes(&reg, "one", "bigpkg", "1.0.0", src.clone()).await;
+        wait_builds(&reg, 30, |j| j.len() == 1).await;
+        let fake = registry_runner::fake::FakeEngine::new().pad_binary(64 << 10);
+        let token = worker_token(&reg, "runner-1").await;
+        let work = tempfile::tempdir().unwrap();
+        let runner = build::runner(
+            &reg,
+            &token,
+            Arc::new(fake),
+            &["4.5"],
+            "runner-1",
+            work.path(),
+        );
+        let end = runner.run_once("5s").await.unwrap().unwrap();
+        assert_eq!(
+            end,
+            registry_runner::JobEnd::Posted(
+                registry_runner::BuildStatusOrRetry::Built,
+                registry_worker_kit::ResultStatus::Recorded
+            )
+        );
+        assert_eq!(reg.jobs("build").await[0]["state"], "done");
+        assert!(binaries(&reg, "one", "bigpkg").await.is_empty());
+        publish_bytes(&reg, "two", "bigpkg", "1.0.0", src).await;
+        reg.wait_jobs("build.plan", |j| {
+            j.len() == 2 && j.iter().all(|j| j["state"] == "done")
+        })
+        .await;
+        assert_eq!(
+            reg.jobs("build").await.len(),
+            1,
+            "the failed key is not rebuilt"
+        );
+        assert!(binaries(&reg, "two", "bigpkg").await.is_empty());
         reg.stop().await;
     }
 }

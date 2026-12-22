@@ -279,9 +279,14 @@ cat("LOADED=", ok, "\n", sep = "")"#
 /// A source package with R code run when it is installed (`code` in
 /// `R/zzz.R`), for the offline and read-only checks.
 pub fn source_with_code(name: &str, version: &str, code: &str) -> Vec<u8> {
+    source_with(name, version, "", code)
+}
+
+/// [`source_with_code`] with `extra` DESCRIPTION fields.
+pub fn source_with(name: &str, version: &str, extra: &str, code: &str) -> Vec<u8> {
     let desc = format!(
         "{}Packaged: 2026-12-01 00:00:00 UTC; test\n",
-        registry_eco_r::fixture::description(name, version, "")
+        registry_eco_r::fixture::description(name, version, extra)
     );
     registry_eco_r::fixture::raw_package(&[
         (&format!("{name}/DESCRIPTION"), desc.as_bytes()),

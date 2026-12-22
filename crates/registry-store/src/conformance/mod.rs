@@ -79,6 +79,7 @@ where
     views::view_cache(&open().await).await;
     views::days_close_once_and_exactly(&open().await).await;
     build::build_keys_are_written_once(&open().await).await;
+    build::build_writes_are_fenced(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

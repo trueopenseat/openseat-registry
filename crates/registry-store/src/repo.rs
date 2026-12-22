@@ -482,10 +482,15 @@ pub trait UpstreamRepo: Send + Sync {
 /// key, and the outputs runners uploaded for their jobs.
 pub trait BuildRepo: Send + Sync {
     /// Records `key` unless its cache key is recorded already (the first
-    /// result wins), and returns the row as it now is.
+    /// result wins), and returns the row as it now is; only while its job
+    /// (`key.job_id`) is leased under `fencing` with its lease running at
+    /// `now`, checked in the writing transaction, else
+    /// [`StoreError::LeaseLost`] and nothing is written.
     fn record_build_key(
         &self,
         key: &BuildKey,
+        fencing: i64,
+        now: Millis,
     ) -> impl Future<Output = StoreResult<BuildKey>> + Send;
     fn build_key(
         &self,
@@ -509,12 +514,15 @@ pub trait BuildRepo: Send + Sync {
         &self,
         source: Digest,
     ) -> impl Future<Output = StoreResult<Vec<BuildKey>>> + Send;
-    /// Records that the worker holding `job` uploaded `blob` for it (the
-    /// blob row is written too, as for scan reports).
+    /// Records that the worker holding `job` under `fencing` uploaded
+    /// `blob` for it (the blob row is written too, as for scan reports);
+    /// fenced as [`Self::record_build_key`] is.
     fn put_job_output(
         &self,
         job: JobId,
+        fencing: i64,
         blob: &Blob,
+        now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     /// The size of `digest` when it was uploaded for `job`.
     fn job_output(
