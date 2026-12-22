@@ -404,14 +404,39 @@ jobs:
           podman version
           test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
       # The images the tests pin (tests/common/build.rs IMAGES), pulled
-      # once by digest before the runs.
+      # once by digest before the runs. Docker Hub limits anonymous pulls,
+      # so they are cached (OCI archives, keyed by the four digests) and a
+      # pull is retried; a cached archive is used only if the image it loads
+      # answers to its digest (story 6.1 review F88).
+      - name: R images cache key
+        id: rimages
+        run: |
+          echo "digests=422c63402d426349304a7b9d38f42687ec8ab92b8ee427e805f8d931bd77b781 dd0753f50198214a321e5f7a16dc9be87225672f3fb45d1406f362baf7cc488d 74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae 1cf551bf5e2ac4995e57355a4899191d9e958d481630a9ef5927fef922b2142e" >>"$GITHUB_OUTPUT"
+          echo "key=r-images-$(printf '%s\n' 422c63402d426349304a7b9d38f42687ec8ab92b8ee427e805f8d931bd77b781 dd0753f50198214a321e5f7a16dc9be87225672f3fb45d1406f362baf7cc488d 74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae 1cf551bf5e2ac4995e57355a4899191d9e958d481630a9ef5927fef922b2142e | sha256sum | cut -c1-64)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/r-images
+          key: ${{ steps.rimages.outputs.key }}
       - name: R images
         run: |
-          for d in 422c63402d426349304a7b9d38f42687ec8ab92b8ee427e805f8d931bd77b781 \
-                   dd0753f50198214a321e5f7a16dc9be87225672f3fb45d1406f362baf7cc488d \
-                   74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae \
-                   1cf551bf5e2ac4995e57355a4899191d9e958d481630a9ef5927fef922b2142e; do
-            podman pull --quiet "docker.io/rstudio/r-base@sha256:$d"
+          mkdir -p ~/r-images
+          for d in ${{ steps.rimages.outputs.digests }}; do
+            ref="docker.io/rstudio/r-base@sha256:$d"
+            if [ -s ~/r-images/"$d".tar ] && podman load --quiet --input ~/r-images/"$d".tar >/dev/null &&
+              podman image inspect "$ref" >/dev/null 2>&1; then
+              echo "$ref from the cache"
+              continue
+            fi
+            pulled=0
+            for wait in 0 30 60; do
+              sleep "$wait"
+              if podman pull --quiet "$ref"; then pulled=1; break; fi
+            done
+            if [ "$pulled" -ne 1 ]; then
+              echo "Docker Hub pull failed: infrastructure, not this change" >&2
+              exit 1
+            fi
+            podman save --quiet --format oci-archive --output ~/r-images/"$d".tar "$ref" || rm -f ~/r-images/"$d".tar
           done
       # UJ-7's clients, pinned as in the r-clients job.
       - name: R and pak

@@ -714,7 +714,10 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
             );
         } else {
             let runs = fake.runs();
-            assert_eq!(runs.len(), 3, "one install phase, two builds: {runs:#?}");
+            let installs: Vec<_> = runs.iter().filter(|r| r.network).collect();
+            let builds: Vec<_> = runs.iter().filter(|r| !r.mounts.is_empty()).collect();
+            assert_eq!(installs.len(), 1, "one install phase: {runs:#?}");
+            assert_eq!(builds.len(), 2, "two builds: {runs:#?}");
             assert!(runs[0].network && !runs[0].locked_down);
             let script = runs[0].argv.join(" ");
             assert!(
@@ -722,16 +725,20 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
                 "{script}"
             );
             assert_eq!(runs[0].image, build::image(m));
-            for r in &runs[1..] {
-                assert!(!r.network && r.locked_down);
+            for r in runs.iter().filter(|r| !r.network) {
+                assert!(r.locked_down, "{r:?}");
                 assert!(
                     r.image.starts_with("localhost/openseat-sysreqs:"),
                     "{}",
                     r.image
                 );
             }
-            assert_eq!(runs[1].image, runs[2].image, "the cached image");
+            assert_eq!(builds[0].image, builds[1].image, "the cached image");
         }
+        // The image the build ran in, as the runner recorded it (story 6.1
+        // review F71): its ID, when it was made, the installed versions and
+        // the whole package list as a job output.
+        let mut ids = Vec::new();
         for p in ["xmltool", "xmltool2"] {
             wait_text(
                 &reg,
@@ -747,7 +754,24 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
                 d["provenance"]["sysreqs"]["packages"],
                 json!(["libxml2-dev"])
             );
+            let sys = &d["provenance"]["sysreqs"];
+            assert!(
+                sys["image_id"]
+                    .as_str()
+                    .is_some_and(|i| i.starts_with("sha256:")),
+                "{sys}"
+            );
+            assert!(sys["image_created"].as_str().is_some(), "{sys}");
+            assert_eq!(sys["installed"][0]["package"], "libxml2-dev", "{sys}");
+            assert!(
+                sys["installed"][0]["version"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty())
+            );
+            assert!(sys["manifest"]["digest"].as_str().is_some(), "{sys}");
+            ids.push(sys["image_id"].clone());
         }
+        assert_eq!(ids[0], ids[1], "one cached image");
         reg.stop().await;
     }
 }

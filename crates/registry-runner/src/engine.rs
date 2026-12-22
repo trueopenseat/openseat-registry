@@ -74,6 +74,51 @@ pub struct RunSpec {
     /// Where its stdout and stderr go (at most `limits.log` bytes of them).
     pub log: PathBuf,
     pub limits: Limits,
+    /// A host directory whose size (blocks of every entry, links not
+    /// followed) and entry count the run may not pass: checked every
+    /// [`DIR_CHECK_EVERY`]; past it the container is removed and the run
+    /// ends `dir_full` (story 6.1 review F90).
+    pub watch_dir: Option<(PathBuf, u64)>,
+}
+
+/// How often a watched directory is measured (a soft bound: a run may
+/// pass its limit by what it writes in this time).
+pub const DIR_CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// The most entries a watched directory may hold.
+pub const DIR_MAX_ENTRIES: u64 = 2_000_000;
+
+/// Whether `root` holds more than `max` bytes (allocated blocks) or
+/// [`DIR_MAX_ENTRIES`] entries. Links are not followed; a directory that
+/// cannot be read is made the owner's to read (package code runs as the
+/// runner's user), and one that still cannot counts as over.
+pub fn dir_over(root: &std::path::Path, max: u64) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    let mut stack = vec![root.to_owned()];
+    while let Some(d) = stack.pop() {
+        let read = std::fs::read_dir(&d).or_else(|_| {
+            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+            std::fs::read_dir(&d)
+        });
+        let Ok(read) = read else {
+            return true;
+        };
+        for e in read.flatten() {
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
+            entries += 1;
+            if bytes > max || entries > DIR_MAX_ENTRIES {
+                return true;
+            }
+            if m.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    false
 }
 
 /// How a run ended.
@@ -86,6 +131,8 @@ pub struct RunOutcome {
     pub log_full: bool,
     /// The run was called off (the cancel flag): the container was removed.
     pub cancelled: bool,
+    /// Its watched directory passed its limit: the container was removed.
+    pub dir_full: bool,
 }
 
 impl RunOutcome {
@@ -96,11 +143,16 @@ impl RunOutcome {
             timed_out: false,
             log_full: false,
             cancelled: false,
+            dir_full: false,
         }
     }
 
     pub fn success(&self) -> bool {
-        self.exit == Some(0) && !self.timed_out && !self.log_full && !self.cancelled
+        self.exit == Some(0)
+            && !self.timed_out
+            && !self.log_full
+            && !self.cancelled
+            && !self.dir_full
     }
 
     /// Whether the engine or the host ended the run, not what ran in it:
@@ -113,6 +165,7 @@ impl RunOutcome {
         !self.timed_out
             && !self.log_full
             && !self.cancelled
+            && !self.dir_full
             && matches!(self.exit, None | Some(125..=127) | Some(137))
     }
 }
@@ -151,8 +204,20 @@ pub trait Engine: Send + Sync {
     /// Runs a container to its end, or removes it at `spec.timeout`, once
     /// its output passes `spec.limits.log`, or once `cancel` turns true.
     fn run(&self, spec: &RunSpec, cancel: &AtomicBool) -> Result<RunOutcome, String>;
-    /// Commits a stopped container `name` (run with `keep`) as `image`.
-    fn commit(&self, name: &str, image: &str) -> Result<(), String>;
+    /// Commits a stopped container `name` (run with `keep`) as `image`,
+    /// with `labels`.
+    fn commit(&self, name: &str, image: &str, labels: &[(&str, &str)]) -> Result<(), String>;
+    /// The ID (`sha256:<hex>`) of a local image, if it exists.
+    fn image_id(&self, image: &str) -> Result<Option<String>, String>;
+    /// The local images labelled `label`, with that label's value.
+    fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
+        let _ = label;
+        Vec::new()
+    }
+    /// Removes a local image (best effort).
+    fn remove_image(&self, image: &str) {
+        let _ = image;
+    }
     /// Removes a container, killing it if it runs (best effort).
     fn remove(&self, name: &str);
     /// The containers, running or not, whose name starts with `prefix`
@@ -358,6 +423,7 @@ impl Engine for CliEngine {
         }
         drop(done_tx);
         let started = Instant::now();
+        let mut measured = Instant::now();
         let mut outcome = RunOutcome::exited(0);
         loop {
             match child.try_wait() {
@@ -370,6 +436,14 @@ impl Engine for CliEngine {
                         Some(&mut outcome.cancelled)
                     } else if sink.full() {
                         Some(&mut outcome.log_full)
+                    } else if let Some((dir, max)) = &spec.watch_dir
+                        && measured.elapsed() >= DIR_CHECK_EVERY
+                        && {
+                            measured = Instant::now();
+                            dir_over(dir, *max)
+                        }
+                    {
+                        Some(&mut outcome.dir_full)
                     } else if started.elapsed() >= spec.timeout {
                         Some(&mut outcome.timed_out)
                     } else {
@@ -431,10 +505,64 @@ impl Engine for CliEngine {
             .unwrap_or_default()
     }
 
-    fn commit(&self, name: &str, image: &str) -> Result<(), String> {
+    fn commit(&self, name: &str, image: &str, labels: &[(&str, &str)]) -> Result<(), String> {
         let mut c = self.cmd();
-        c.args(["commit", name, image]);
+        c.arg("commit");
+        for (k, v) in labels {
+            c.args(["--change", &format!("LABEL {k}={v}")]);
+        }
+        c.args([name, image]);
         output(c).map(|_| ())
+    }
+
+    fn image_id(&self, image: &str) -> Result<Option<String>, String> {
+        if !self.image_exists(image)? {
+            return Ok(None);
+        }
+        let mut c = self.cmd();
+        c.args(["image", "inspect", "--format", "{{.Id}}", image]);
+        let id = output(c)?;
+        let hex = id.strip_prefix("sha256:").unwrap_or(&id);
+        Ok(Some(format!("sha256:{hex}")))
+    }
+
+    fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
+        let mut c = self.cmd();
+        c.args([
+            "images",
+            "--filter",
+            &format!("label={label}"),
+            "--format",
+            "{{.Repository}}:{{.Tag}}",
+        ]);
+        let Ok(text) = output(c) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.ends_with(":<none>"))
+            .filter_map(|tag| {
+                let mut c = self.cmd();
+                c.args([
+                    "image",
+                    "inspect",
+                    "--format",
+                    &format!("{{{{index .Config.Labels \"{label}\"}}}}"),
+                    tag,
+                ]);
+                output(c).ok().map(|v| (tag.to_owned(), v))
+            })
+            .collect()
+    }
+
+    fn remove_image(&self, image: &str) {
+        let _ = self
+            .cmd()
+            .args(["rmi", image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 
     fn remove(&self, name: &str) {
@@ -563,6 +691,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             log: "/work/1/log".into(),
             limits: Limits::default(),
+            watch_dir: None,
         }
     }
 
@@ -717,5 +846,28 @@ mod tests {
         std::fs::write(&log, text).unwrap();
         assert!(tail(&log, 4096).ends_with("ERROR: the real error\n"));
         assert!(tail(&log, 4096).len() <= 4096);
+    }
+
+    #[test]
+    fn a_run_that_fills_its_directory_past_the_limit_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        let e = fake_cli(
+            dir.path(),
+            &format!(
+                "head -c 3000000 /dev/urandom > {}/big\nexec sleep 30",
+                build.display()
+            ),
+        );
+        let mut s = spec();
+        s.log = dir.path().join("log");
+        s.timeout = Duration::from_secs(60);
+        s.watch_dir = Some((build.clone(), 1 << 20));
+        let started = Instant::now();
+        let o = e.run(&s, &AtomicBool::new(false)).unwrap();
+        assert!(o.dir_full && !o.success() && !o.engine_failed(), "{o:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(!dir_over(&build, 8 << 20));
     }
 }

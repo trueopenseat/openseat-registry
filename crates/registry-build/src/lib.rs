@@ -684,7 +684,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                             == p.r_minor,
                     ),
                     ("provenance.image", prov.image == p.image),
-                    ("provenance.sysreqs", prov.sysreqs == p.sysreqs),
+                    // The image ID, its date and the installed versions
+                    // are the runner's report (F71).
+                    (
+                        "provenance.sysreqs",
+                        prov.sysreqs.resolved() == p.sysreqs.resolved(),
+                    ),
                     ("provenance.linking_to", prov.linking_to == p.linking_to),
                     (
                         "provenance.deps",

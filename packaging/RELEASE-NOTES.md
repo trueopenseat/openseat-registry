@@ -14,6 +14,12 @@
 
 ### Known limitations
 
+- **R binary builds that went dead are not retried on their own.** A
+  `build` job whose runner infrastructure failed every attempt is queued
+  again only when its source is planned again (a scheduled retry comes with
+  the build scheduler). To retry one now, quarantine and then clear the
+  source decision: clearing plans its builds again.
+
 - **A release can be half-published.** An attestation that fails verification
   refuses the one upload request that carried it, never the whole release.
   twine sends one request per file, wheels first, and stops at the first

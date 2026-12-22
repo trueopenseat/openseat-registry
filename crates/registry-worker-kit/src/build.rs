@@ -43,6 +43,35 @@ pub struct Sysreqs {
     /// The distribution packages to install before the build.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// Provenance only, as the runner reports it (story 6.1 review F71):
+    /// the ID (`sha256:<hex>`) of the committed image the build ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
+    /// When that image's packages were installed (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_created: Option<String>,
+    /// The installed version of each package of `packages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<InstalledPackage>,
+    /// The image's whole `dpkg-query -W` list, uploaded as a job output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Output>,
+}
+
+impl Sysreqs {
+    /// What the server resolved (the part a payload carries): the rules
+    /// version, the rules and the packages.
+    pub fn resolved(&self) -> (&str, &[String], &[String]) {
+        (&self.rules_version, &self.rules, &self.packages)
+    }
+}
+
+/// A distribution package as installed in a system-requirements image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledPackage {
+    pub package: String,
+    pub version: String,
 }
 
 /// `payload` of a leased `build` job.

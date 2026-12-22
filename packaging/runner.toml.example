@@ -15,6 +15,20 @@ work_dir = "/home/runner/.local/share/openseat-runner/work"
 # worker = "builder-1"
 # podman = "podman"
 # poll_seconds = 30
+# A committed system-requirements image is built again from the archive
+# once older than this (the old one is kept if the archive cannot be
+# reached).
+# sysreqs_image_ttl = "7d"
+# The most a build's /build directory may hold (checked every 5 s, so a
+# build may pass it by what it writes in that time). Past it the build
+# fails `compile` and its key is not built again: lowering it fails such
+# keys installation-wide.
+# job_dir_limit = "16GiB"
+#
+# After 3 infrastructure failures in a row the runner stops leasing for
+# 60 s (doubling to 15 min). A build that went dead that way is queued
+# again when its source is planned again: quarantine, then clear, the
+# source decision (`POST /api/v1/decisions/<id>/transitions`).
 
 # One table per target this host builds, with the same images, pinned by
 # digest, as the registry's `[[build.targets]]` (or its jobs are never

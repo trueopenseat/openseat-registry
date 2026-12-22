@@ -26,6 +26,15 @@ pub struct RunnerConfig {
     /// How long a lease request waits for a job.
     #[serde(default = "thirty")]
     pub poll_seconds: u64,
+    /// How long a committed system-requirements image is used before it is
+    /// built again from the archive (`<n>d`, `<n>h`, `<n>m`, `<n>s`;
+    /// default 7d; story 6.1 review F71).
+    #[serde(default = "seven_days")]
+    pub sysreqs_image_ttl: String,
+    /// The most a job's `/build` directory may hold (`<n>GiB`, `MiB`,
+    /// `KiB` or bytes; default 16GiB; story 6.1 review F90).
+    #[serde(default = "sixteen_gib")]
+    pub job_dir_limit: String,
     pub targets: Vec<TargetConfig>,
 }
 
@@ -35,6 +44,45 @@ fn podman() -> PathBuf {
 
 fn thirty() -> u64 {
     30
+}
+
+fn seven_days() -> String {
+    "7d".into()
+}
+
+fn sixteen_gib() -> String {
+    "16GiB".into()
+}
+
+/// `<n>d|h|m|s|ms`.
+pub fn parse_age(text: &str) -> Option<std::time::Duration> {
+    match text.strip_suffix('d') {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Some(
+            std::time::Duration::from_secs(n.parse::<u64>().ok()?.checked_mul(86_400)?),
+        ),
+        _ => registry_types::time::parse_duration(text),
+    }
+}
+
+/// `<n>(B|KiB|MiB|GiB|TiB)` or a plain number of bytes.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    if split == 0 {
+        return None;
+    }
+    let (n, unit) = text.split_at(split);
+    let n: u64 = n.parse().ok()?;
+    let shift = match unit.trim() {
+        "" | "B" => 0,
+        "KiB" => 10,
+        "MiB" => 20,
+        "GiB" => 30,
+        "TiB" => 40,
+        _ => return None,
+    };
+    n.checked_mul(1 << shift)
 }
 
 /// One target this host builds.
@@ -53,6 +101,18 @@ impl RunnerConfig {
         let c: RunnerConfig = toml::from_str(text).map_err(|e| e.to_string())?;
         if c.targets.is_empty() {
             return Err("targets: at least one".into());
+        }
+        if parse_age(&c.sysreqs_image_ttl).is_none() {
+            return Err(format!(
+                "sysreqs_image_ttl `{}`: a duration such as 7d",
+                c.sysreqs_image_ttl
+            ));
+        }
+        if !parse_size(&c.job_dir_limit).is_some_and(|n| n > 0) {
+            return Err(format!(
+                "job_dir_limit `{}`: a size such as 16GiB",
+                c.job_dir_limit
+            ));
         }
         // The job directory goes into a `--volume host:container:opts`
         // argument (story 6.1 review F82).

@@ -20,7 +20,8 @@ use config::RunnerConfig;
 use engine::{Engine, EngineInfo, Limits, Mount, RunSpec};
 use registry_types::{Error, RegistryCode};
 use registry_worker_kit::build::{
-    BuildPayload, BuildResult, BuildStatus, Failure, FailureClass, InstalledDep, Output, Provenance,
+    BuildPayload, BuildResult, BuildStatus, Failure, FailureClass, InstalledDep, InstalledPackage,
+    Output, Provenance,
 };
 use registry_worker_kit::{
     BlobLimits, JobError, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob, ResultStatus,
@@ -59,6 +60,12 @@ R CMD INSTALL --build --library=/build/lib /build/in/source.tar.gz
 /// such package (the only exit of that phase that is the package's:
 /// every other failure is the archive's or the engine's).
 const SYSREQS_UNRESOLVED: i32 = 91;
+
+/// Infrastructure failures in a row after which the runner pauses leasing,
+/// and how long (F65).
+pub const PAUSE_AFTER: u32 = 3;
+const PAUSE_FIRST: Duration = Duration::from_secs(60);
+const PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
 
 /// The part of a job's directory mounted at `/build`: inputs, the build
 /// script, the library and the output. The build log is written beside
@@ -101,7 +108,11 @@ pub struct Runner {
 
 /// What a job's work came to, before it is posted.
 enum Executed {
-    Built { binary: PathBuf, r_version: String },
+    Built {
+        binary: PathBuf,
+        r_version: String,
+        sysreqs: Option<SysInfo>,
+    },
     Failed(Failure),
 }
 
@@ -297,21 +308,56 @@ impl Runner {
     pub async fn sweep(&self) {
         let engine = self.engine.clone();
         let prefix = self.container_prefix();
+        let configured: Vec<String> = self
+            .cfg
+            .targets
+            .iter()
+            .flat_map(|t| t.images.values())
+            .filter_map(|i| config::image_digest(i).map(str::to_owned))
+            .collect();
         let _ = tokio::task::spawn_blocking(move || {
             for name in engine.containers(&prefix) {
                 tracing::warn!(container = %name, "removing a container left by an earlier run");
                 engine.remove(&name);
+            }
+            // System-requirements images of an image no longer configured
+            // (F71).
+            for (tag, base) in engine.labelled_images(SYSREQS_LABEL) {
+                if tag.starts_with(SYSREQS_REPO) && !configured.contains(&base) {
+                    tracing::info!(image = %tag, %base, "removing a system-requirements image of an image no longer configured");
+                    engine.remove_image(&tag);
+                }
             }
         })
         .await;
     }
 
     /// Leases and runs jobs until `stop` turns true; a job running then is
-    /// stopped and posted as an infrastructure failure (retried).
+    /// stopped and posted as an infrastructure failure (retried). After
+    /// [`PAUSE_AFTER`] infrastructure failures in a row the runner stops
+    /// leasing for a while (60 s, doubling to 15 min; reset by any job that
+    /// ends otherwise), so a broken host does not burn every job's
+    /// attempts (story 6.1 review F65).
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
         self.sweep().await;
         let wait = format!("{}s", self.cfg.poll_seconds.clamp(1, 30));
+        let mut failed_in_a_row = 0u32;
+        let mut pause = PAUSE_FIRST;
         while !*stop.borrow() {
+            if failed_in_a_row >= PAUSE_AFTER {
+                tracing::warn!(
+                    event = "runner.paused",
+                    seconds = pause.as_secs(),
+                    failures = failed_in_a_row,
+                    "infrastructure failures in a row; leasing paused"
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    _ = stop.changed() => break,
+                }
+                pause = (pause * 2).min(PAUSE_MAX);
+                failed_in_a_row = PAUSE_AFTER - 1;
+            }
             let leased = tokio::select! {
                 r = self.client.lease(self.lease_request(&wait)) => r,
                 _ = stop.changed() => break,
@@ -322,6 +368,12 @@ impl Runner {
                         let id = job.id.clone();
                         let end = self.run_job_until(job, stop.clone()).await;
                         tracing::info!(job = %id, ?end, "build job ended");
+                        if matches!(end, JobEnd::Posted(BuildStatusOrRetry::Retry(_), _)) {
+                            failed_in_a_row += 1;
+                        } else {
+                            failed_in_a_row = 0;
+                            pause = PAUSE_FIRST;
+                        }
                     }
                 }
                 Err(e) => {
@@ -474,6 +526,9 @@ impl Runner {
         let executed = if p.unresolved.is_empty() {
             let engine = self.engine.clone();
             let limits = self.limits;
+            let dir_limit = config::parse_size(&self.cfg.job_dir_limit).unwrap_or(16 << 30);
+            let sysreqs_ttl = config::parse_age(&self.cfg.sysreqs_image_ttl)
+                .unwrap_or(Duration::from_secs(7 * 86_400));
             let (p2, dir2, name2) = (p.clone(), dir.to_owned(), name.to_owned());
             let busy = busy.clone();
             match tokio::task::spawn_blocking(move || {
@@ -489,6 +544,8 @@ impl Runner {
                         deadline,
                         cancel: &cancel,
                         limits,
+                        dir_limit,
+                        sysreqs_ttl,
                     },
                 )
             })
@@ -519,11 +576,30 @@ impl Runner {
             Err(end) => return end,
         };
         let (status, binary, provenance, failure, posted) = match executed {
-            Executed::Built { binary, r_version } => {
+            Executed::Built {
+                binary,
+                r_version,
+                sysreqs,
+            } => {
                 let out = match self.upload(job, &binary).await {
                     Ok(o) => o,
                     Err(end) => return end,
                 };
+                // What the build ran in, as this runner saw it (F71).
+                let mut sys = p.sysreqs.clone();
+                if let Some(info) = sysreqs {
+                    sys.manifest = match self.upload(job, &info.manifest).await {
+                        Ok(o) => Some(o),
+                        Err(end) => return end,
+                    };
+                    sys.image_id = Some(info.image_id);
+                    sys.image_created = Some(registry_types::time::rfc3339(
+                        i64::try_from(info.created)
+                            .unwrap_or(0)
+                            .saturating_mul(1000),
+                    ));
+                    sys.installed = info.installed;
+                }
                 let prov = Provenance {
                     cache_key: p.cache_key.clone(),
                     target: p.target.clone(),
@@ -542,7 +618,7 @@ impl Runner {
                         })
                         .collect(),
                     linking_to: p.linking_to.clone(),
-                    sysreqs: p.sysreqs.clone(),
+                    sysreqs: sys,
                     log: log_out.clone(),
                     runner: format!(
                         "{} (openseat-registry-runner {})",
@@ -780,6 +856,10 @@ struct Job<'a> {
     deadline: Instant,
     cancel: &'a AtomicBool,
     limits: Limits,
+    /// The most `/build` may hold (F90), and how long a system-requirements
+    /// image is used (F71).
+    dir_limit: u64,
+    sysreqs_ttl: Duration,
 }
 
 impl Job<'_> {
@@ -804,11 +884,14 @@ impl Job<'_> {
 /// distribution does not have is the package's failure; an archive that
 /// cannot be reached, a fetch that fails or a timeout is the runner's
 /// (story 6.1 review F57).
-fn sysreqs_image(engine: &dyn Engine, j: &Job<'_>) -> Result<Result<String, Failure>, String> {
+fn sysreqs_image(
+    engine: &dyn Engine,
+    j: &Job<'_>,
+) -> Result<Result<(String, Option<SysInfo>), Failure>, String> {
     let p = j.p;
     let packages = &p.sysreqs.packages;
     if packages.is_empty() {
-        return Ok(Ok(j.image.to_owned()));
+        return Ok(Ok((j.image.to_owned(), None)));
     }
     // Names the vendored rules give are plain words (registry-repo
     // sysreqs, story 5.3 review F11); anything else is refused here too.
@@ -824,26 +907,36 @@ fn sysreqs_image(engine: &dyn Engine, j: &Job<'_>) -> Result<Result<String, Fail
             message: format!("`{bad}` is not a package name"),
         }));
     }
-    let mut h = Sha256::new();
-    h.update(p.image_digest.as_bytes());
-    for n in packages {
-        h.update(b"\n");
-        h.update(n.as_bytes());
-    }
-    let tag = format!(
-        "localhost/openseat-sysreqs:{}",
-        &hex::encode(h.finalize())[..24]
-    );
+    let tag = sysreqs_tag(&p.image_digest, packages);
     let log = j.dir.join("build.log");
+    // A cached image is used while it is younger than the TTL; an older
+    // one (or one without its record) is built again (F71).
+    let mut old = None;
     if engine.image_exists(&tag)? {
-        append(
-            &log,
-            &format!(
-                "== system requirements {} (cached {tag})\n",
-                packages.join(" ")
+        match read_sysreqs(engine, j, &tag)? {
+            Some(info) if now_secs().saturating_sub(info.created) < secs(j.sysreqs_ttl) => {
+                append(
+                    &log,
+                    &format!(
+                        "== system requirements {} (cached {tag}, {})\n",
+                        packages.join(" "),
+                        info.image_id
+                    ),
+                );
+                return Ok(Ok((tag, Some(info))));
+            }
+            Some(info) => {
+                append(
+                    &log,
+                    &format!("== {tag} is older than sysreqs_image_ttl: refreshing\n"),
+                );
+                old = Some(info);
+            }
+            None => append(
+                &log,
+                &format!("== {tag} has no package record: rebuilding\n"),
             ),
-        );
-        return Ok(Ok(tag));
+        }
     }
     append(
         &log,
@@ -869,16 +962,24 @@ fn sysreqs_image(engine: &dyn Engine, j: &Job<'_>) -> Result<Result<String, Fail
             format!(
                 "apt-get update -qq || exit 90\n\
                  apt-get install -s --no-install-recommends {list} >/dev/null || exit {SYSREQS_UNRESOLVED}\n\
-                 apt-get install -y --no-install-recommends {list} || exit 92\n"
+                 apt-get install -y --no-install-recommends {list} || exit 92\n\
+                 date +%s > {SYSREQS_CREATED} && dpkg-query -W > {SYSREQS_MANIFEST} || exit 92\n"
             ),
         ],
         timeout: j.left(),
         log: log.clone(),
         limits: j.limits,
+        watch_dir: None,
     };
     let outcome = engine.run(&spec, j.cancel);
+    let labels = [(SYSREQS_LABEL, p.image_digest.as_str())];
     let result = match outcome {
-        Ok(o) if o.success() => engine.commit(&container, &tag).map(|()| Ok(tag)),
+        Ok(o) if o.success() => j
+            .cancelled()
+            .and_then(|()| engine.commit(&container, &tag, &labels))
+            .and_then(|()| read_sysreqs(engine, j, &tag))
+            .and_then(|i| i.ok_or_else(|| format!("{tag} has no package record")))
+            .map(|i| Ok((tag.clone(), Some(i)))),
         Ok(o) if o.exit == Some(SYSREQS_UNRESOLVED) => Ok(Err(Failure {
             class: FailureClass::SystemRequirement,
             message: format!("the distribution has no package of {list}"),
@@ -896,7 +997,133 @@ fn sysreqs_image(engine: &dyn Engine, j: &Job<'_>) -> Result<Result<String, Fail
         Err(e) => Err(e),
     };
     engine.remove(&container);
-    result
+    match (result, old) {
+        // The refresh could not reach the archive: the image it would have
+        // replaced is used, as its record says (F71).
+        (Err(e), Some(info)) if !j.cancel.load(Ordering::SeqCst) => {
+            tracing::warn!(%tag, error = %e, "refreshing a system-requirements image failed; the cached one is used");
+            append(
+                &log,
+                &format!("== refreshing {tag} failed ({e}); the cached image is used\n"),
+            );
+            Ok(Ok((tag, Some(info))))
+        }
+        (r, _) => r,
+    }
+}
+
+/// Where a system-requirements image records when, and what, it installed.
+const SYSREQS_CREATED: &str = "/var/lib/openseat-sysreqs.created";
+const SYSREQS_MANIFEST: &str = "/var/lib/openseat-sysreqs.manifest";
+/// The label naming the image digest a system-requirements image was
+/// committed from.
+pub const SYSREQS_LABEL: &str = "org.openseat.sysreqs.base";
+/// The repository of the committed system-requirements images.
+pub const SYSREQS_REPO: &str = "localhost/openseat-sysreqs";
+
+/// The committed image's tag of an image digest and package list.
+fn sysreqs_tag(image_digest: &str, packages: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(image_digest.as_bytes());
+    for n in packages {
+        h.update(b"\n");
+        h.update(n.as_bytes());
+    }
+    format!("{SYSREQS_REPO}:{}", &hex::encode(h.finalize())[..24])
+}
+
+/// A system-requirements image as the build ran in it (F71).
+#[derive(Clone, Debug)]
+struct SysInfo {
+    image_id: String,
+    /// When its packages were installed, epoch seconds.
+    created: u64,
+    installed: Vec<InstalledPackage>,
+    /// Its whole `dpkg-query -W` list, in the job's directory.
+    manifest: PathBuf,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn secs(d: Duration) -> u64 {
+    d.as_secs()
+}
+
+/// Reads a system-requirements image's record with a short offline run
+/// that executes no package code: `None` when it has none.
+fn read_sysreqs(engine: &dyn Engine, j: &Job<'_>, tag: &str) -> Result<Option<SysInfo>, String> {
+    let raw = j.dir.join("sysreqs.read");
+    let _ = std::fs::remove_file(&raw);
+    let spec = RunSpec {
+        name: format!("{}-record", j.name),
+        image: tag.to_owned(),
+        network: false,
+        locked_down: true,
+        keep: false,
+        mounts: Vec::new(),
+        workdir: "/".into(),
+        env: Vec::new(),
+        argv: vec![
+            "cat".into(),
+            SYSREQS_CREATED.into(),
+            SYSREQS_MANIFEST.into(),
+        ],
+        timeout: j.left().min(Duration::from_secs(120)),
+        log: raw.clone(),
+        limits: j.limits,
+        watch_dir: None,
+    };
+    let o = engine.run(&spec, j.cancel)?;
+    if o.cancelled {
+        return Err("the build was called off".into());
+    }
+    if !o.success() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&raw).map_err(infra)?;
+    let mut lines = text.lines();
+    let Some(created) = lines.next().and_then(|l| l.trim().parse::<u64>().ok()) else {
+        return Ok(None);
+    };
+    let manifest: Vec<(String, String)> = lines
+        .filter_map(|l| {
+            let (n, v) = l.split_once('\t')?;
+            Some((n.trim().to_owned(), v.trim().to_owned()))
+        })
+        .collect();
+    let installed =
+        j.p.sysreqs
+            .packages
+            .iter()
+            .filter_map(|want| {
+                manifest
+                    .iter()
+                    .find(|(n, _)| n == want || n.split(':').next() == Some(want.as_str()))
+                    .map(|(_, v)| InstalledPackage {
+                        package: want.clone(),
+                        version: v.clone(),
+                    })
+            })
+            .collect();
+    let path = j.dir.join("sysreqs.manifest");
+    let body: String = manifest
+        .iter()
+        .map(|(n, v)| format!("{n}\t{v}\n"))
+        .collect();
+    std::fs::write(&path, body).map_err(infra)?;
+    let image_id = engine
+        .image_id(tag)?
+        .ok_or_else(|| format!("{tag} has no image ID"))?;
+    Ok(Some(SysInfo {
+        image_id,
+        created,
+        installed,
+        manifest: path,
+    }))
 }
 
 /// The container part of a job: the image, its system requirements, then
@@ -905,7 +1132,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
     j.cancelled()?;
     engine.ensure_image(j.image)?;
     j.cancelled()?;
-    let image = match sysreqs_image(engine, j)? {
+    let (image, sysreqs) = match sysreqs_image(engine, j)? {
         Ok(i) => i,
         Err(f) => return Ok(Executed::Failed(f)),
     };
@@ -932,6 +1159,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
         timeout: left,
         log: log.clone(),
         limits: j.limits,
+        watch_dir: Some((j.dir.join(MOUNT), j.dir_limit)),
     };
     let o = engine.run(&spec, j.cancel)?;
     if o.cancelled {
@@ -951,6 +1179,15 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
             j.timeout.as_secs(),
             left.as_secs()
         ));
+    }
+    if o.dir_full {
+        return Ok(Executed::Failed(Failure {
+            class: FailureClass::Compile,
+            message: format!(
+                "the build passed its directory limit ({})",
+                size_text(j.dir_limit)
+            ),
+        }));
     }
     if o.log_full {
         return Ok(Executed::Failed(Failure {
@@ -1011,7 +1248,21 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
     let Some(r_version) = built_r_version(&binary) else {
         return no_binary("the binary's DESCRIPTION names no `Built: R …`".into());
     };
-    Ok(Executed::Built { binary, r_version })
+    Ok(Executed::Built {
+        binary,
+        r_version,
+        sysreqs,
+    })
+}
+
+/// `16 GiB`, `512 MiB`, or bytes.
+fn size_text(n: u64) -> String {
+    for (shift, unit) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {
+        if n >= 1 << shift && n.is_multiple_of(1 << shift) {
+            return format!("{} {unit}", n >> shift);
+        }
+    }
+    format!("{n} B")
 }
 
 #[cfg(test)]
@@ -1040,8 +1291,11 @@ mod tests {
         fn run(&self, _: &RunSpec, _: &AtomicBool) -> Result<RunOutcome, String> {
             Err("never".into())
         }
-        fn commit(&self, _: &str, _: &str) -> Result<(), String> {
+        fn commit(&self, _: &str, _: &str, _: &[(&str, &str)]) -> Result<(), String> {
             Ok(())
+        }
+        fn image_id(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn remove(&self, _: &str) {}
     }
@@ -1130,6 +1384,9 @@ mod tests {
     /// (`slow`: through a FIFO written over about a second).
     struct Stub {
         job: Mutex<Option<LeasedJob>>,
+        /// Jobs handed out after `job`, one per lease; and lease calls.
+        queue: Mutex<Vec<LeasedJob>>,
+        leases: AtomicUsize,
         source: Vec<u8>,
         beat: Beat,
         after: usize,
@@ -1187,6 +1444,7 @@ mod tests {
                     rules_version: "1".into(),
                     rules: Vec::new(),
                     packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+                    ..Sysreqs::default()
                 },
             };
             Arc::new(Self {
@@ -1202,6 +1460,8 @@ mod tests {
                     idempotency_key: "build:k".into(),
                     payload: serde_json::to_value(payload).unwrap(),
                 })),
+                queue: Mutex::new(Vec::new()),
+                leases: AtomicUsize::new(0),
                 source,
                 beat: Beat::Fine,
                 after: 0,
@@ -1233,7 +1493,13 @@ mod tests {
 
     impl LeaseClient for Stub {
         fn lease(&self, _: LeaseRequest) -> BoxFuture<'_, Result<Vec<LeasedJob>, Error>> {
-            let job = self.job.lock().unwrap().take();
+            self.leases.fetch_add(1, Ordering::SeqCst);
+            let job = self
+                .job
+                .lock()
+                .unwrap()
+                .take()
+                .or_else(|| self.queue.lock().unwrap().pop());
             Box::pin(async move { Ok(job.into_iter().collect()) })
         }
         fn heartbeat(&self, _: &str, _: i64) -> BoxFuture<'_, Result<Heartbeat, Error>> {
@@ -1363,8 +1629,11 @@ mod tests {
         // runner left the job.
         tokio::time::sleep(Duration::from_millis(2000)).await;
         let runs = engine.runs();
-        assert_eq!(runs.len(), 1, "only the install phase ran: {runs:#?}");
-        assert!(runs[0].network);
+        assert!(runs[0].network, "{runs:#?}");
+        assert!(
+            runs.iter().all(|r| r.mounts.is_empty()),
+            "no build ran: {runs:#?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1506,12 +1775,14 @@ mod tests {
         let stub = Stub::new("a", &format!("r@{DIGEST}"), &["libxml2-dev"], 3_000);
         one(&stub, &engine).await;
         let runs = engine.runs();
-        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.len(), 3, "install, its record, the build");
         assert!(runs[0].timeout <= Duration::from_secs(3));
+        let build = runs.last().unwrap();
+        assert!(!build.mounts.is_empty());
         assert!(
-            runs[1].timeout <= Duration::from_millis(1600),
+            build.timeout <= Duration::from_millis(1600),
             "the build gets what is left: {:?}",
-            runs[1].timeout
+            build.timeout
         );
     }
 
@@ -1596,5 +1867,136 @@ mod tests {
         assert!(open_output(&file).is_ok());
         assert!(open_output(&fifo).is_err());
         assert!(open_output(&link).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cached_system_requirements_image_is_refreshed_after_its_ttl() {
+        let pkgs = ["libxml2-dev"];
+        // Young: built once, then reused.
+        let engine = fake::FakeEngine::new();
+        for _ in 0..2 {
+            let stub = Stub::new("a", &format!("r@{DIGEST}"), &pkgs, 60_000);
+            let end = one(&stub, &engine).await;
+            assert_eq!(
+                end,
+                JobEnd::Posted(BuildStatusOrRetry::Built, ResultStatus::Recorded)
+            );
+        }
+        assert_eq!(engine.commits(), 1);
+        // Older than the TTL (7d): built again.
+        let engine = fake::FakeEngine::new().sysreqs_age(Duration::from_secs(8 * 86_400));
+        for _ in 0..2 {
+            let stub = Stub::new("a", &format!("r@{DIGEST}"), &pkgs, 60_000);
+            one(&stub, &engine).await;
+        }
+        assert_eq!(engine.commits(), 2);
+        // A refresh the archive refuses: the old image is used, as its
+        // record says.
+        engine.set_sysreqs_exit(90);
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &pkgs, 60_000);
+        let end = one(&stub, &engine).await;
+        assert_eq!(
+            end,
+            JobEnd::Posted(BuildStatusOrRetry::Built, ResultStatus::Recorded)
+        );
+        assert_eq!(engine.commits(), 2);
+        let r = stub.results.lock().unwrap()[0].result.clone().unwrap();
+        let sys = &r["provenance"]["sysreqs"];
+        assert!(
+            sys["image_id"].as_str().unwrap().starts_with("sha256:"),
+            "{sys}"
+        );
+        assert_eq!(sys["installed"][0]["package"], "libxml2-dev");
+        assert_eq!(sys["installed"][0]["version"], "1.0-fake2");
+        assert!(sys["manifest"].is_object(), "{sys}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn system_requirements_images_of_unconfigured_images_are_removed_at_start() {
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000);
+        let engine = fake::FakeEngine::new();
+        let other = format!("sha256:{}", "b".repeat(64));
+        engine.labelled("localhost/openseat-sysreqs:kept", SYSREQS_LABEL, DIGEST);
+        engine.labelled("localhost/openseat-sysreqs:gone", SYSREQS_LABEL, &other);
+        engine.labelled("docker.io/someone/else:1", SYSREQS_LABEL, &other);
+        let work = tempfile::tempdir().unwrap();
+        runner(&stub, &engine, work.path()).sweep().await;
+        assert_eq!(
+            engine.images(),
+            [
+                "docker.io/someone/else:1",
+                "localhost/openseat-sysreqs:kept"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_build_that_fills_its_directory_fails_compile() {
+        let engine = fake::FakeEngine::new().fills_dir(&["a"]);
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000);
+        let end = one(&stub, &engine).await;
+        assert_eq!(
+            end,
+            JobEnd::Posted(
+                BuildStatusOrRetry::Failed(FailureClass::Compile),
+                ResultStatus::Recorded
+            )
+        );
+        let r = stub.results.lock().unwrap()[0].result.clone().unwrap();
+        let m = r["failure"]["message"].as_str().unwrap();
+        assert_eq!(m, "the build passed its directory limit (16 GiB)");
+        let build = engine
+            .runs()
+            .into_iter()
+            .find(|r| !r.mounts.is_empty())
+            .unwrap();
+        let (dir, max) = build.watch_dir.unwrap();
+        assert!(dir.ends_with("build") && max == 16 << 30, "{dir:?} {max}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn infrastructure_failures_in_a_row_pause_leasing() {
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000);
+        {
+            // Jobs whose image this host does not have: each an
+            // infrastructure failure.
+            let base = stub.job.lock().unwrap().take().unwrap();
+            let mut q = stub.queue.lock().unwrap();
+            for i in 0..4 {
+                let mut j = base.clone();
+                j.id = format!("0193b1c2-0000-7000-8000-00000000001{i}");
+                j.payload["image_digest"] =
+                    serde_json::Value::from(format!("sha256:{}", "c".repeat(64)));
+                q.push(j);
+            }
+        }
+        let engine = fake::FakeEngine::new();
+        let work = tempfile::tempdir().unwrap();
+        let r = Arc::new(runner(&stub, &engine, work.path()));
+        let (tx, rx) = watch::channel(false);
+        let r2 = r.clone();
+        let task = tokio::spawn(async move { r2.run(rx).await });
+        for _ in 0..100 {
+            if stub.results.lock().unwrap().len() >= PAUSE_AFTER as usize {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(
+            stub.results.lock().unwrap().len(),
+            PAUSE_AFTER as usize,
+            "paused after three"
+        );
+        assert_eq!(
+            stub.leases.load(Ordering::SeqCst),
+            PAUSE_AFTER as usize,
+            "no lease while paused"
+        );
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a stop ends the pause")
+            .unwrap();
     }
 }

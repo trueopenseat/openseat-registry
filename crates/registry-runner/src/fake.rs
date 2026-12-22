@@ -16,10 +16,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// A local image of the fake engine.
+#[derive(Clone, Debug, Default)]
+struct Image {
+    id: String,
+    /// For a committed system-requirements image: when (epoch seconds)
+    /// and what (`dpkg-query -W` lines) it installed.
+    created: Option<i64>,
+    manifest: String,
+    labels: BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 struct State {
     runs: Vec<RunSpec>,
-    images: BTreeSet<String>,
+    images: BTreeMap<String, Image>,
+    /// The last system-requirements run's packages (for its commit).
+    installing: Vec<String>,
+    /// The system-requirements run's exit code (default 0).
+    sysreqs_exit: i32,
+    commits: usize,
     killed: BTreeSet<String>,
     /// A held build waits until released (or its container is removed).
     held: bool,
@@ -44,14 +60,16 @@ pub struct FakeEngine {
     /// Packages whose build run exits with this code (an engine's exit,
     /// e.g. 125), whatever the package.
     exits: Arc<BTreeMap<String, i32>>,
-    /// The system-requirements run's exit code (default 0) and how long it
-    /// takes.
-    sysreqs_exit: i32,
+    /// How long the system-requirements run takes, and how old an image it
+    /// commits says it is.
     sysreqs_delay: Duration,
+    sysreqs_age: Duration,
     /// What a build leaves at the binary's name instead of the binary.
     plant: Option<Plant>,
     /// Incompressible bytes added to each binary (a large binary).
     padding: usize,
+    /// Packages whose build fills `/build` past its limit.
+    fills: Arc<BTreeSet<String>>,
 }
 
 /// Something package code may leave at the binary's name in `/build/out`.
@@ -137,15 +155,59 @@ impl FakeEngine {
     /// The system-requirements run exits `code` after `delay`.
     #[must_use]
     pub fn sysreqs(mut self, code: i32, delay: Duration) -> Self {
-        self.sysreqs_exit = code;
+        self.state.0.lock().unwrap().sysreqs_exit = code;
         self.sysreqs_delay = delay;
         self
+    }
+
+    /// From now, the system-requirements run exits `code`.
+    pub fn set_sysreqs_exit(&self, code: i32) {
+        self.state.0.lock().unwrap().sysreqs_exit = code;
+    }
+
+    /// Committed system-requirements images say they were made `age` ago.
+    #[must_use]
+    pub fn sysreqs_age(mut self, age: Duration) -> Self {
+        self.sysreqs_age = age;
+        self
+    }
+
+    /// How many images were committed.
+    pub fn commits(&self) -> usize {
+        self.state.0.lock().unwrap().commits
+    }
+
+    /// The local images' names.
+    pub fn images(&self) -> Vec<String> {
+        self.state
+            .0
+            .lock()
+            .unwrap()
+            .images
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// A local image labelled `label=value` (one an earlier run left).
+    pub fn labelled(&self, image: &str, label: &str, value: &str) {
+        let mut s = self.state.0.lock().unwrap();
+        let i = s.images.entry(image.to_owned()).or_default();
+        i.labels.insert(label.to_owned(), value.to_owned());
     }
 
     /// Builds leave `plant` at the binary's name.
     #[must_use]
     pub fn plant(mut self, plant: Plant) -> Self {
         self.plant = Some(plant);
+        self
+    }
+
+    /// Builds of these packages fill their directory past its limit (the
+    /// run ends `dir_full`).
+    #[must_use]
+    pub fn fills_dir(mut self, packages: &[&str]) -> Self {
+        self.fills = Arc::new(packages.iter().map(|p| (*p).to_owned()).collect());
         self
     }
 
@@ -268,6 +330,14 @@ impl FakeEngine {
                     );
                 }
             }
+        }
+        if self.fills.contains(&name) {
+            let _ = writeln!(log, "fake: filling /build");
+            return Ok(RunOutcome {
+                exit: None,
+                dir_full: true,
+                ..RunOutcome::exited(0)
+            });
         }
         if let Some(code) = self.exits.get(&name) {
             let _ = writeln!(log, "fake: the engine exits {code}");
@@ -451,12 +521,39 @@ impl Engine for FakeEngine {
     }
 
     fn ensure_image(&self, image: &str) -> Result<(), String> {
-        self.state.0.lock().unwrap().images.insert(image.to_owned());
+        let mut s = self.state.0.lock().unwrap();
+        s.images.entry(image.to_owned()).or_insert_with(|| Image {
+            id: fake_id(image, 0),
+            ..Image::default()
+        });
         Ok(())
     }
 
     fn image_exists(&self, image: &str) -> Result<bool, String> {
-        Ok(self.state.0.lock().unwrap().images.contains(image))
+        Ok(self.state.0.lock().unwrap().images.contains_key(image))
+    }
+
+    fn image_id(&self, image: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .images
+            .get(image)
+            .map(|i| i.id.clone()))
+    }
+
+    fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
+        let s = self.state.0.lock().unwrap();
+        s.images
+            .iter()
+            .filter_map(|(n, i)| i.labels.get(label).map(|v| (n.clone(), v.clone())))
+            .collect()
+    }
+
+    fn remove_image(&self, image: &str) {
+        self.state.0.lock().unwrap().images.remove(image);
     }
 
     fn run(&self, spec: &RunSpec, cancel: &AtomicBool) -> Result<RunOutcome, String> {
@@ -477,13 +574,57 @@ impl Engine for FakeEngine {
                 .map_err(|e| e.to_string())?;
             let _ = writeln!(log, "== {} (fake)", spec.argv.join(" "));
             std::thread::sleep(self.sysreqs_delay);
-            return Ok(RunOutcome::exited(self.sysreqs_exit));
+            let mut s = self.state.0.lock().unwrap();
+            s.installing = installed_by(&spec.argv.join(" "));
+            return Ok(RunOutcome::exited(s.sysreqs_exit));
+        }
+        if spec
+            .argv
+            .iter()
+            .any(|a| a.contains("openseat-sysreqs.manifest"))
+        {
+            // Reading a system-requirements image's record (no package code).
+            let s = self.state.0.lock().unwrap();
+            let Some(i) = s.images.get(&spec.image).filter(|i| i.created.is_some()) else {
+                return Ok(RunOutcome::exited(1));
+            };
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&spec.log)
+                .map_err(|e| e.to_string())?;
+            let _ = write!(log, "{}\n{}", i.created.unwrap_or(0), i.manifest);
+            return Ok(RunOutcome::exited(0));
         }
         self.build(spec, cancel)
     }
 
-    fn commit(&self, _name: &str, image: &str) -> Result<(), String> {
-        self.state.0.lock().unwrap().images.insert(image.to_owned());
+    fn commit(&self, _name: &str, image: &str, labels: &[(&str, &str)]) -> Result<(), String> {
+        let mut s = self.state.0.lock().unwrap();
+        s.commits += 1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(self.sysreqs_age)
+            .as_secs();
+        let manifest: String = ["libc6".to_owned()]
+            .iter()
+            .chain(s.installing.iter())
+            .map(|p| format!("{p}\t1.0-fake{}\n", s.commits))
+            .collect();
+        let commits = s.commits;
+        s.images.insert(
+            image.to_owned(),
+            Image {
+                id: fake_id(image, commits),
+                created: Some(i64::try_from(now).unwrap_or(0)),
+                manifest,
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            },
+        );
         Ok(())
     }
 
@@ -503,4 +644,30 @@ impl Engine for FakeEngine {
             .cloned()
             .collect()
     }
+}
+
+/// A fake image ID: `sha256:` and the hex of the name and generation.
+fn fake_id(image: &str, generation: usize) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(format!("{image}#{generation}").as_bytes()))
+    )
+}
+
+/// The packages a system-requirements script installs (its last
+/// `--no-install-recommends` list).
+fn installed_by(script: &str) -> Vec<String> {
+    script
+        .rsplit("--no-install-recommends ")
+        .next()
+        .map(|rest| {
+            rest.split(" ||")
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
