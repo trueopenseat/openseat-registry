@@ -47,6 +47,7 @@ registry-eco-pypi.workspace = true
 registry-eco-npm.workspace = true
 # E05 story 5.1: the native `cran` repository type.
 registry-eco-r.workspace = true
+registry-eco-agent.workspace = true
 # E06 story 6.1: build planning and derived binaries (no build executor).
 registry-build.workspace = true
 registry-testkit = { workspace = true, optional = true }

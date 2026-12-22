@@ -1,0 +1,35 @@
+{
+  "ok": {
+    "extra": {
+      "agents": [
+        "analyst"
+      ],
+      "commands": [
+        "./extra/report.md",
+        "clean",
+        "summarise"
+      ],
+      "description": "Tools for CSV data",
+      "hooks": [
+        "PostToolUse",
+        "SessionStart"
+      ],
+      "mcp_servers": [
+        "csv-db",
+        "weather"
+      ],
+      "root": "",
+      "scripts": [
+        "scripts/fmt.sh",
+        "skills/fetch/scripts/fetch.py"
+      ],
+      "skills": [
+        "fetch"
+      ]
+    },
+    "licence": "MIT",
+    "name": "data-tools",
+    "purl": "pkg:generic/data-tools@1.0.0",
+    "version": "1.0.0"
+  }
+}

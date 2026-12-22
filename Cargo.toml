@@ -39,6 +39,7 @@ registry-eco-npm = { path = "crates/registry-eco-npm" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-eco-r = { path = "crates/registry-eco-r" }
+registry-eco-agent = { path = "crates/registry-eco-agent" }
 registry-adapter-kit = { path = "conformance/adapter" }
 registry-adapter-guarddog = { path = "crates/registry-adapter-guarddog" }
 registry-adapter-skillspector = { path = "crates/registry-adapter-skillspector" }

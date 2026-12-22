@@ -121,6 +121,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-eco-pypi",
             "registry-eco-npm",
             "registry-eco-r",
+            "registry-eco-agent",
             "registry-build",
             "registry-testkit",
             "registry-auth",
@@ -167,6 +168,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("registry-eco-r", &["registry-repo", "registry-types"]),
     // E08 story 8.1: the native `npm` type, on the RepoType contract alone.
     ("registry-eco-npm", &["registry-repo", "registry-types"]),
+    // E10 story 10.1: the bundled agent types are script text only; the
+    // host loads them through registry-ext like an operator's (ADR-003).
+    ("registry-eco-agent", &[]),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",
@@ -216,6 +220,8 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[
     // E06 story 6.1 (INV-2): the server's tests run the runner against it;
     // the server itself never links a build executor.
     ("registry-server", &["registry-runner"]),
+    // E10 story 10.1: the bundled scripts' kit runs on the extension host.
+    ("registry-eco-agent", &["registry-ext", "registry-repo"]),
 ];
 
 /// Crates that may depend on a workspace crate only optionally (behind a

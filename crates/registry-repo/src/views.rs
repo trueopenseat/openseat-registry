@@ -638,7 +638,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             docs = crate::qualify_parts(t.as_ref(), p, docs)?;
         }
         if let Some(parts) = parts {
-            docs.extend(crate::assemble(&t.manifest().aggregates, &parts));
+            docs.extend(crate::assemble(
+                &crate::framed(&t.manifest().aggregates, ctx),
+                &parts,
+            ));
         }
         self.view_renders.fetch_add(1, Ordering::Relaxed);
         for doc in docs {

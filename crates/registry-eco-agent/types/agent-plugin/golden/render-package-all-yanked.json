@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"name\":\"old-tools\",\"versions\":[{\"commands\":[],\"filename\":\"old-tools-0.1.0.zip\",\"hooks\":[],\"mcp_servers\":[],\"sha256\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"size\":10,\"url\":\"https://registry.example/acme/plugins/plugins/old-tools/0.1.0/old-tools-0.1.0.zip\",\"version\":\"0.1.0\",\"yanked\":true}]}",
+      "key": "plugins/old-tools/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

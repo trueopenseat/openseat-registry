@@ -169,6 +169,13 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
         .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
     effective["observed_from"] = json!(r.observed_from);
+    // Story 10.1: the format a family type's repository serves.
+    if let Some(f) = RepoSettings::parse(r.kind, &r.config)
+        .ok()
+        .and_then(|s| effective_format(&r.repo_type, &s))
+    {
+        effective["format"] = json!(f);
+    }
     if let Value::Object(t) = state.repos.effective_timings(r) {
         // The proxy's metadata refresh and sync: the repository's own,
         // else its type's defaults (story 5.1; E07 R4).
@@ -607,6 +614,7 @@ fn check_repo_config(
     config: &Value,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
+    check_format(repo_type, &settings)?;
     state.repos.check_proxy_timings(&settings)?;
     // An opt-in names registered content adapters only (AD-60).
     if let Some(bad) = settings.content_opt_in.iter().find(|n| {
@@ -664,6 +672,41 @@ fn check_repo_config(
     Ok(settings)
 }
 
+/// Story 10.1: `config.format` of a family type (`agent-plugin`) is one of
+/// its formats; unset, it is the family's first (`claude-code`), so a
+/// repository saved before formats existed reads as before. Any other
+/// type takes no format.
+fn check_format(repo_type: &str, settings: &RepoSettings) -> Result<(), Error> {
+    let refuse = |problem: String| {
+        Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+            .with_detail(json!({ "field": "config.format", "problem": problem }))
+    };
+    match (
+        registry_eco_agent::formats(repo_type),
+        settings.format.as_deref(),
+    ) {
+        (None, Some(_)) => Err(refuse(format!(
+            "not for a {repo_type} repository: only a type with formats takes one"
+        ))),
+        (Some(known), Some(f)) if !known.contains(&f) => Err(refuse(format!(
+            "not a format of the {repo_type} type; one of: {}",
+            known.join(", ")
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The format a repository of `repo_type` serves (story 10.1): its
+/// `config.format`, else its family's first; `None` for a type without
+/// formats.
+pub(crate) fn effective_format(repo_type: &str, settings: &RepoSettings) -> Option<String> {
+    let known = registry_eco_agent::formats(repo_type)?;
+    settings
+        .format
+        .clone()
+        .or_else(|| known.first().map(|f| (*f).to_owned()))
+}
+
 /// The members a virtual's settings list, as repository ids, checked at
 /// save (AD-12, AD-45): each exists in the organisation, is hosted or
 /// proxy, has the virtual's repository type, and is not private when the
@@ -709,7 +752,11 @@ async fn virtual_members(
                 "a member of a virtual repository cannot be virtual",
             ));
         }
-        if m.repo_type != repo_type {
+        // Story 10.1: a family type's format is part of its type.
+        let member_format = RepoSettings::parse(m.kind, &m.config)
+            .map(|s| effective_format(&m.repo_type, &s))
+            .unwrap_or_default();
+        if m.repo_type != repo_type || member_format != effective_format(repo_type, settings) {
             return Err(refuse(
                 RegistryCode::RepoMemberTypeMismatch,
                 "a member has a different repository type",
@@ -936,6 +983,20 @@ async fn update_repo(
                 Error::new(RegistryCode::RequestInvalid, "the request is not valid")
                     .with_detail(json!({
                         "field": "config.params",
+                        "problem": "fixed when the repository is created",
+                    }))
+                    .into(),
+            );
+        }
+        // Story 10.1: so is a family type's format.
+        let before = RepoSettings::parse(r.kind, &r.config)
+            .map(|s| effective_format(&r.repo_type, &s))
+            .unwrap_or_default();
+        if effective_format(&r.repo_type, &settings) != before {
+            return Err(
+                Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+                    .with_detail(json!({
+                        "field": "config.format",
                         "problem": "fixed when the repository is created",
                     }))
                     .into(),

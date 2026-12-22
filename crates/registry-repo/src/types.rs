@@ -399,7 +399,7 @@ impl Manifest {
 /// and stores the result under `key` (and, gzipped with no timestamp,
 /// under `gzip_key`). A key without placeholders is always rendered, if
 /// empty; a key with them is rendered for each value some part names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Aggregate {
     /// The document's key; `{name}` placeholders other than `{package}`.
     pub key: String,
@@ -407,6 +407,12 @@ pub struct Aggregate {
     pub gzip_key: Option<String>,
     pub media_type: String,
     pub separator: String,
+    /// Text written before the first part (story 10.1: a JSON catalog
+    /// such as Claude Code's `marketplace.json`), with `{org}` and
+    /// `{repo}` replaced ([`Aggregate::framed`]); empty for none.
+    pub prefix: String,
+    /// Text written after the last part, as `prefix`.
+    pub suffix: String,
 }
 
 /// The variant a package's part of an [`Aggregate`] is returned under.
@@ -435,6 +441,24 @@ impl Aggregate {
     pub fn gzip_for(&self, key: &str) -> Option<String> {
         let params = self.matches(key)?;
         self.gzip_key.as_ref().map(|g| fill(g, &params))
+    }
+
+    /// This aggregate with `{org}` and `{repo}` replaced in its prefix
+    /// and suffix (story 10.1), for the view whose render context has
+    /// `base_path` (`/<org>/<repo>`, or `/<org>/<repo>@<date>` for a
+    /// dated view, whose `{repo}` is `<repo>-<date>`). Nothing else in
+    /// the text is a placeholder. Organisation and repository names are
+    /// `[a-z0-9._-]`, so the text needs no escaping.
+    pub fn framed(&self, base_path: &str) -> Aggregate {
+        let mut parts = base_path.trim_start_matches('/').splitn(2, '/');
+        let org = parts.next().unwrap_or_default();
+        let repo = parts.next().unwrap_or_default().replace('@', "-");
+        let fill = |t: &str| t.replace("{org}", org).replace("{repo}", &repo);
+        Aggregate {
+            prefix: fill(&self.prefix),
+            suffix: fill(&self.suffix),
+            ..self.clone()
+        }
     }
 }
 
@@ -1748,6 +1772,7 @@ mod tests {
             gzip_key: Some("bin/linux/{target}/{rminor}/src/contrib/PACKAGES.gz".into()),
             media_type: "text/plain".into(),
             separator: "\n".into(),
+            ..Aggregate::default()
         };
         let k = "bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib/PACKAGES";
         assert_eq!(a.matches(k).unwrap()["target"], "ubuntu-24.04-x86_64");

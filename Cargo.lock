@@ -2971,6 +2971,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "registry-eco-agent"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "registry-ext",
+ "registry-repo",
+ "registry-types",
+ "serde_json",
+]
+
+[[package]]
 name = "registry-eco-npm"
 version = "0.1.0"
 dependencies = [
@@ -3142,6 +3153,7 @@ dependencies = [
  "registry-blob",
  "registry-build",
  "registry-cli",
+ "registry-eco-agent",
  "registry-eco-npm",
  "registry-eco-pypi",
  "registry-eco-r",

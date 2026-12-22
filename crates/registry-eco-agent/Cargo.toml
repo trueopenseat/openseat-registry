@@ -1,0 +1,19 @@
+[package]
+name = "registry-eco-agent"
+description = "The agent plugin repository types bundled with the registry (E10; ADR-003: Starlark from day one): the `agent-plugin` type in its 1.0 format `claude-code`, its golden-file kit project, and the formats each family type takes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+registry-ext = { workspace = true, features = ["test-fixtures"] }
+registry-repo.workspace = true
+registry-types.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+
+[lints]
+workspace = true

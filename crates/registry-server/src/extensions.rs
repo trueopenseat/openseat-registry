@@ -44,6 +44,9 @@ pub const MAX_SCRIPT: usize = 1 << 20;
 pub enum Source {
     Config,
     Api,
+    /// A script compiled into the binary (story 10.1: the agent types),
+    /// loaded at start before `[extensions.repo_types]`.
+    Bundled,
 }
 
 impl Source {
@@ -51,6 +54,7 @@ impl Source {
         match self {
             Source::Config => "config",
             Source::Api => "api",
+            Source::Bundled => "bundled",
         }
     }
 }
@@ -63,6 +67,11 @@ pub struct Extensions {
     apis: Apis,
     /// Types `[extensions.repo_types]` declares: the API leaves them be.
     config_types: BTreeSet<String>,
+    /// Bundled types this process serves its own script of (story
+    /// 10.1): neither the configuration nor, so far, the API replaced
+    /// them. Config and the API may replace a bundled type, so a format
+    /// changes without a release.
+    bundled: std::sync::Mutex<BTreeSet<String>>,
     /// Types compiled into the binary.
     native: BTreeSet<String>,
     /// The last `repo_type.loaded` event applied here.
@@ -134,6 +143,7 @@ impl Extensions {
             pool: Pool::new(config.extensions.threads()),
             apis,
             config_types: config.extensions.repo_types.keys().cloned().collect(),
+            bundled: Default::default(),
             native: types
                 .all()
                 .iter()
@@ -176,10 +186,43 @@ impl Extensions {
         &self.pool
     }
 
-    /// Adds the types of `[extensions.repo_types]` to `types`: each script
-    /// is read and loaded now, so a bad one stops the start
-    /// (`config.invalid`).
+    fn bundled_set(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.bundled.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `name` is served from the binary's own script here.
+    pub fn is_bundled(&self, name: &str) -> bool {
+        self.bundled_set().contains(name)
+    }
+
+    /// Adds the bundled types (story 10.1), then the types of
+    /// `[extensions.repo_types]`, to `types`: each script is loaded now, so
+    /// a bad one stops the start (`config.invalid`). A config type named
+    /// like a bundled one replaces it.
     pub fn load_config(&self, config: &Config, types: &TypeRegistry) -> Result<(), Error> {
+        for b in registry_eco_agent::BUNDLED {
+            if self.config_types.contains(b.name) {
+                continue;
+            }
+            let t = load_named(
+                &self.pool,
+                &self.native,
+                b.name,
+                b.file_name,
+                b.text,
+                ExtLimits::default(),
+                self.apis,
+            )
+            .map_err(|e| {
+                config_error(
+                    &format!("bundled repository type {}", b.name),
+                    e.message,
+                )
+            })?;
+            tracing::debug!(repo_type = %b.name, script_digest = %t.digest(), "loaded a bundled Starlark repository type");
+            types.replace(Arc::new(t));
+            self.bundled_set().insert(b.name.to_owned());
+        }
         for (name, ext) in &config.extensions.repo_types {
             let key = format!("extensions.repo_types.{name}.script");
             let text = std::fs::read_to_string(&ext.script).map_err(|e| {
@@ -262,6 +305,36 @@ impl Extensions {
                     &digest,
                     previous.as_deref(),
                     Source::Config,
+                )
+                .await?;
+            }
+        }
+        // Story 10.1: a bundled script that differs from the last one
+        // recorded is recorded (and re-renders its repositories: a release
+        // with a new format script), unless an admin-API load is the last
+        // record, which `apply` restores below.
+        let bundled: Vec<String> = self.bundled_set().iter().cloned().collect();
+        for name in &bundled {
+            let Some(t) = repos.types().get(name) else {
+                continue;
+            };
+            let digest = t.script_digest().unwrap_or_default().to_owned();
+            let last = latest.get(name);
+            let previous = last
+                .and_then(|p| p.get("script_digest"))
+                .and_then(Value::as_str);
+            let source = last.and_then(|p| p.get("source")).and_then(Value::as_str);
+            if source != Some(Source::Api.as_str()) && previous != Some(digest.as_str()) {
+                let previous = previous.map(str::to_owned);
+                self.record(
+                    repos,
+                    store,
+                    clock,
+                    &Principal::system(),
+                    name,
+                    &digest,
+                    previous.as_deref(),
+                    Source::Bundled,
                 )
                 .await?;
             }
@@ -351,6 +424,7 @@ impl Extensions {
                 Ok(t) => {
                     tracing::info!(repo_type = %name, script_digest = %digest, "loaded a Starlark repository type recorded by the admin API");
                     repos.types().replace(Arc::new(t));
+                    self.bundled_set().remove(name);
                     self.attempts_of(digest, false);
                 }
                 Err(e) => {
@@ -540,6 +614,7 @@ impl Extensions {
             .await?
         };
         repos.types().replace(t.clone());
+        self.bundled_set().remove(name);
         Ok((t, previous, queued))
     }
 
