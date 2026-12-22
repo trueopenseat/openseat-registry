@@ -3615,7 +3615,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // (OQ-21): it serves only while the source would, and a source
         // quarantined since answers as the file's own quarantine would.
         match self.store.derived_source_state(d.id).await? {
-            None | Some(DecisionState::Published | DecisionState::Yanked) => {}
+            None => {}
+            Some(DecisionState::Published | DecisionState::Yanked) => {
+                // Owner decision F92 (story 6.2): a dependency the binary
+                // was built with, quarantined here since, holds it until it
+                // is cleared.
+                if let Some(dep) = self.store.derived_dependency_quarantined(d.id).await? {
+                    return Err(quarantined(file.digest, &d).with_detail(json!({
+                        "digest": file.digest.to_string(),
+                        "reason": "dependency_quarantined",
+                        "dependency": dep.to_string(),
+                    })));
+                }
+            }
             Some(DecisionState::Quarantined) => {
                 return Err(quarantined(file.digest, &d).with_detail(json!({
                     "digest": file.digest.to_string(),

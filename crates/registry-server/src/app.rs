@@ -739,6 +739,8 @@ pub async fn start_with_apis(
     // the same transaction.
     let build_cfg = config.build.parsed()?;
     let plan_cfg = Arc::new(build_cfg.clone());
+    let demand_cfg = plan_cfg.clone();
+    let demand_clock = clock.clone();
     let lifecycle = Lifecycle::new(store.clone(), blobs.clone(), scanners, clock.clone())
         .rescan_cfg(registry_lifecycle::RescanCfg {
             max_rate: i64::from(config.rescan.max_rate),
@@ -845,7 +847,15 @@ pub async fn start_with_apis(
     .with_signer(signer)
     .with_ext_pool(ext_pool)
     // Story 7.2 (preview): provenance listed and served only when on.
-    .with_provenance(config.attestations.enabled);
+    .with_provenance(config.attestations.enabled)
+    // E06 story 6.2: a binary demand record queues its on-demand build
+    // request in the same transaction.
+    .with_demand_jobs(Arc::new(move |repo, package, version, wanted| {
+        let day = registry_types::time::utc_date(demand_clock.now());
+        registry_build::demand_job_for(&demand_cfg, repo, package, version, wanted, &day)
+            .into_iter()
+            .collect()
+    }));
     extensions.start(&repos, &store, &clock).await?;
     let builds =
         registry_build::Builds::new(store.clone(), repos.clone(), build_cfg, clock.clone());

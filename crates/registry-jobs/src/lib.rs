@@ -128,8 +128,17 @@ impl<S: Store + Send + Sync> Jobs<S> {
         pools: Option<&[String]>,
         cap: &(dyn Fn() -> BoxFuture<'static, Option<LeaseCap>> + Send + Sync),
     ) -> Result<Vec<Job>> {
-        self.lease_until(kinds, capabilities, max, holder, wait, pools, None, Some(cap))
-            .await
+        self.lease_until(
+            kinds,
+            capabilities,
+            max,
+            holder,
+            wait,
+            pools,
+            None,
+            Some(cap),
+        )
+        .await
     }
 
     /// As [`Jobs::lease`]; `stop` turning true ends the wait between

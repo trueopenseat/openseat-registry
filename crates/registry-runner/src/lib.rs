@@ -528,7 +528,11 @@ impl Runner {
         }
         let executed = if p.unresolved.is_empty() {
             let engine = self.engine.clone();
-            let limits = self.limits;
+            let mut limits = self.limits;
+            // Story 6.2: the CPUs the server budgets the build at.
+            if self.info.cpu_limit {
+                limits.cpus = p.cpus;
+            }
             let dir_limit = config::parse_size(&self.cfg.job_dir_limit).unwrap_or(16 << 30);
             let sysreqs_ttl = config::parse_age(&self.cfg.sysreqs_image_ttl)
                 .unwrap_or(Duration::from_secs(7 * 86_400));
@@ -1283,6 +1287,7 @@ mod tests {
                 version: "5.0.3".into(),
                 rootless: false,
                 cgroup_limits: true,
+                cpu_limit: true,
             })
         }
         fn ensure_image(&self, _: &str) -> Result<(), String> {
@@ -1449,6 +1454,7 @@ mod tests {
                     packages: packages.iter().map(|p| (*p).to_owned()).collect(),
                     ..Sysreqs::default()
                 },
+                cpus: None,
             };
             Arc::new(Self {
                 job: Mutex::new(Some(LeasedJob {

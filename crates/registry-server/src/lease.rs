@@ -169,6 +169,16 @@ impl LeaseBackend {
         if !valid {
             return Err(lost());
         }
+        if job.kind == kind::BUILD
+            && let Err(e) = registry_store::BuildRepo::finish_build_attempt(
+                &self.store,
+                job.id,
+                self.clock.now(),
+            )
+            .await
+        {
+            tracing::warn!(job = %job.id, error = %e, "ending a build attempt failed");
+        }
         match r.outcome {
             JobOutcome::Failed => {
                 let why = r.error.map_or_else(|| "failed".to_owned(), |e| e.code);
@@ -643,21 +653,74 @@ impl LeaseBackend {
         }
     }
 
+    /// The build cost caps of the next lease attempt (E06 story 6.2):
+    /// `build.max_concurrent` always; past `build.daily_cpu_hours` today
+    /// (UTC), only the hosted and on-demand bands.
+    fn build_cap(
+        &self,
+    ) -> impl Fn() -> BoxFuture<'static, Option<registry_store::LeaseCap>> + Send + Sync + use<>
+    {
+        let (store, clock) = (self.store.clone(), self.clock.clone());
+        let cfg = self.builds.config();
+        let max_leased = cfg.max_concurrent.and_then(|m| usize::try_from(m).ok());
+        let budget_ms = cfg.daily_cpu_hours.map(|h| (h * 3_600_000.0) as i64);
+        move || {
+            let (store, clock) = (store.clone(), clock.clone());
+            Box::pin(async move {
+                let mut max_priority = None;
+                if let Some(budget) = budget_ms {
+                    let now = clock.now();
+                    let day = registry_types::time::utc_midnight(now);
+                    match registry_store::BuildRepo::build_cpu_ms(&store, day, now).await {
+                        Ok(used) if used >= budget => {
+                            max_priority = Some(registry_types::event::priority::BUILD_ON_DEMAND);
+                        }
+                        Ok(_) => {}
+                        // Unknown spend: the budget holds (ranked waits).
+                        Err(e) => {
+                            tracing::warn!(error = %e, "reading the day's build CPU time failed; ranked builds wait");
+                            max_priority = Some(registry_types::event::priority::BUILD_ON_DEMAND);
+                        }
+                    }
+                }
+                Some(registry_store::LeaseCap {
+                    kind: kind::BUILD.to_owned(),
+                    max_leased,
+                    max_priority,
+                })
+            })
+        }
+    }
+
     /// Leases for a caller limited to `pools`.
     pub async fn lease_in(&self, req: LeaseRequest, pools: Pools) -> Result<Vec<LeasedJob>> {
         let wait = check_lease_request(&req)?;
         let max = usize::try_from(req.max).unwrap_or(1);
-        let jobs = self
-            .jobs
-            .lease(
-                &req.kinds,
-                &req.capabilities,
-                max,
-                &req.worker,
-                wait,
-                pools.as_deref(),
-            )
-            .await?;
+        let jobs = if req.kinds.iter().any(|k| k == kind::BUILD) {
+            let cap = self.build_cap();
+            self.jobs
+                .lease_capped(
+                    &req.kinds,
+                    &req.capabilities,
+                    max,
+                    &req.worker,
+                    wait,
+                    pools.as_deref(),
+                    &cap,
+                )
+                .await?
+        } else {
+            self.jobs
+                .lease(
+                    &req.kinds,
+                    &req.capabilities,
+                    max,
+                    &req.worker,
+                    wait,
+                    pools.as_deref(),
+                )
+                .await?
+        };
         let ttl = i64::try_from(self.jobs.config().lease_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut granted = Vec::with_capacity(jobs.len());
         for j in jobs {
@@ -693,6 +756,23 @@ impl LeaseBackend {
             }
             for j in granted.iter().filter(|j| j.kind == kind::SCAN) {
                 at.insert(j.id, now);
+            }
+        }
+        // E06 story 6.2: each build attempt counts against the day's
+        // CPU-hour budget from its grant.
+        let cpus = i64::from(self.builds.config().cpus);
+        for j in granted.iter().filter(|j| j.kind == kind::BUILD) {
+            if let Err(e) = registry_store::BuildRepo::start_build_attempt(
+                &self.store,
+                j.id,
+                j.fencing,
+                cpus,
+                j.timeout_ms,
+                self.clock.now(),
+            )
+            .await
+            {
+                tracing::warn!(job = %j.id, error = %e, "recording a build attempt failed");
             }
         }
         Ok(granted

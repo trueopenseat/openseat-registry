@@ -1571,6 +1571,52 @@ impl<S: Store + Send + Sync> Repos<S> {
         ))
     }
 
+    /// E06 story 6.2: fetches (and scans) the newest version of each of
+    /// `names` the proxy's upstream lists, as a seed does, at pre-scan
+    /// priority: the dependencies a build waits on. Names the upstream
+    /// does not know are left out; the fetches are in the returned outbox.
+    pub async fn prefetch_sources(&self, repo: &Repository, names: &[String]) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        if repo.kind != RepoKind::Proxy {
+            return Ok(ob);
+        }
+        let t = self.repo_type(repo)?;
+        for raw in names {
+            let Ok(name) = t.normalise_name(raw) else {
+                continue;
+            };
+            if !self
+                .checked_within(repo, &name, self.metadata_refresh(repo))
+                .await?
+                && let Err(e) = self.refresh_package(repo, &name).await
+            {
+                tracing::warn!(package = %name, error = %e, "build prefetch: upstream metadata failed");
+            }
+            let files = self.store.upstream_files(repo.id, &name).await?;
+            let picked = self.newest(&t, &files, 1);
+            if picked.is_empty() {
+                tracing::info!(repo = %repo.id, package = %name, "build prefetch: the upstream lists no such package");
+                continue;
+            }
+            let (fetches, _, _) = self
+                .plan_fetches(repo, &picked, priority::PRESCAN, Source::Prescan, false)
+                .await?;
+            ob.extend(fetches);
+        }
+        Ok(ob)
+    }
+
+    /// E06 story 6.2: the operator's ranking of `repo`'s type (`[<type>.proxy]
+    /// top_list`, e.g. a cranlogs export), most downloaded first; `None`
+    /// when none is configured.
+    pub async fn top_ranking(&self, repo: &Repository) -> Result<Option<Vec<String>>> {
+        let Some(path) = self.top_list(repo) else {
+            return Ok(None);
+        };
+        let t = self.repo_type(repo)?;
+        Ok(Some(read_top_list(&path, t.as_ref()).await?))
+    }
+
     /// A seed of `repo` and how far it got (api-v1 `getSeed`).
     pub async fn seed_status(&self, repo: &Repository, id: RowId) -> Result<Option<SeedStatus>> {
         let Some(seed) = self.store.seed(id).await?.filter(|s| s.repo_id == repo.id) else {
