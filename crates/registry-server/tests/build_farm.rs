@@ -62,7 +62,14 @@ async fn start(
     at: Option<i64>,
     extra: &str,
 ) -> (Reg, Arc<OffsetClock>, String) {
-    start_leasing(b, minors, at, extra, "2s").await
+    // A real engine builds on a loaded host (every test at once in the
+    // runner-podman job): 2 s between heartbeats is too tight there.
+    let ttl = if std::env::var_os("REGISTRY_TEST_CONTAINER_ENGINE").is_some() {
+        "15s"
+    } else {
+        "2s"
+    };
+    start_leasing(b, minors, at, extra, ttl).await
 }
 
 /// [`start`] with leases of `ttl` (a test that holds a build while the
@@ -801,7 +808,8 @@ async fn crit6_runner_leases_stay_safe() {
     let m = build::single_minor();
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        let (reg, _, _) = start(b, &[m], Some(at), "").await;
+        // Leases must run out here: 2 s whatever the engine.
+        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "2s").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -827,7 +835,13 @@ async fn crit6_runner_leases_stay_safe() {
         assert_eq!(held.waiting(), 1, "runner A is building");
         let job = reg.jobs("build").await[0].clone();
         assert_eq!(job["state"], "leased");
-        assert_eq!(job["lease_holder"], "runner-a");
+        // Test runners' names carry a unique suffix (common::build::runner).
+        let holder = |j: &Value, who: &str| {
+            j["lease_holder"]
+                .as_str()
+                .is_some_and(|h| h.starts_with(&format!("{who}-")))
+        };
+        assert!(holder(&job, "runner-a"), "{job}");
         let fencing_a = job["fencing"].as_i64().unwrap();
         killed.abort();
         let _ = killed.await;
@@ -849,13 +863,18 @@ async fn crit6_runner_leases_stay_safe() {
                 }
             }
         });
-        let job = loop {
-            let job = reg.jobs("build").await[0].clone();
-            if job["lease_holder"] == "runner-b" && job["state"] == "leased" {
-                break job;
+        let mut job = Value::Null;
+        for _ in 0..1200 {
+            job = reg.jobs("build").await[0].clone();
+            if holder(&job, "runner-b") && job["state"] == "leased" {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        }
+        assert!(
+            holder(&job, "runner-b") && job["state"] == "leased",
+            "runner B never held the job: {job}"
+        );
         assert!(job["fencing"].as_i64().unwrap() > fencing_a, "{job}");
         // A's late output and result, as A would post them (the job's own
         // idempotency key, A's fencing), while B holds the lease.

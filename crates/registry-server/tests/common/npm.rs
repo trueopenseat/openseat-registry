@@ -111,6 +111,11 @@ pub async fn publish(reg: &Reg, repo: &str, p: &Pkg) -> String {
     );
     let id = r.json()["decision_id"].as_str().unwrap().to_owned();
     reg.wait_state(&id, "published").await;
+    // Published is not yet listed: the packument renders after the
+    // decision. A client asked at once could get 404 (seen with pnpm on
+    // CI), so wait until the packument lists the version.
+    let path = format!("/default/{repo}/{}", p.name.replace('/', "%2f"));
+    wait_packument(reg, &path, |d| d["versions"].get(&p.version).is_some()).await;
     id
 }
 

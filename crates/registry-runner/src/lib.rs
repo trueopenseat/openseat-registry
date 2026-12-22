@@ -287,9 +287,12 @@ impl Runner {
         self.limits
     }
 
-    /// The prefix of this runner's container names.
+    /// The prefix of this runner's container names. The worker part keeps
+    /// only letters, digits and `-`, so the `_` after it ends it: runner
+    /// `w`'s prefix never matches runner `w-2`'s containers, which its
+    /// start-up sweep would otherwise remove.
     pub fn container_prefix(&self) -> String {
-        format!("osr-build-{}-", name_part(&self.worker))
+        format!("osr-build-{}_", name_part(&self.worker))
     }
 
     /// The lease request: one `build` job this host has an image for.
@@ -1611,7 +1614,7 @@ mod tests {
         assert!(stub.outputs.lock().unwrap().is_empty(), "nothing uploaded");
         let removed = engine.removed();
         assert!(
-            removed.iter().any(|n| n.starts_with("osr-build-w-")),
+            removed.iter().any(|n| n.starts_with("osr-build-w_")),
             "{removed:?}"
         );
     }
@@ -1684,14 +1687,16 @@ mod tests {
     async fn leftover_containers_of_this_runner_are_removed_at_start() {
         let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000);
         let engine = fake::FakeEngine::new();
-        engine.leftover("osr-build-w-0193-1");
-        engine.leftover("osr-build-w-0193-1-sysreqs");
-        engine.leftover("osr-build-other-0193-1");
+        engine.leftover("osr-build-w_0193-1");
+        engine.leftover("osr-build-w_0193-1-sysreqs");
+        engine.leftover("osr-build-other_0193-1");
+        // Another runner whose name starts with this one's (`w-2`).
+        engine.leftover("osr-build-w-2_0193-1");
         let work = tempfile::tempdir().unwrap();
         runner(&stub, &engine, work.path()).sweep().await;
         assert_eq!(
             engine.removed().into_iter().collect::<Vec<_>>(),
-            ["osr-build-w-0193-1", "osr-build-w-0193-1-sysreqs"]
+            ["osr-build-w_0193-1", "osr-build-w_0193-1-sysreqs"]
         );
     }
 

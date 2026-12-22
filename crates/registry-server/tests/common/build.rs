@@ -166,6 +166,14 @@ pub fn runner(
         .iter()
         .map(|m| format!("\"{m}\" = \"{}\"\n", image(m)))
         .collect();
+    // Each runner gets its own name: test runners share the host's engine,
+    // and a runner's start-up sweep removes containers under its name.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let worker = format!(
+        "{worker}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let cfg = RunnerConfig::parse(&format!(
         "registry = \"{}\"\nworker = \"{worker}\"\nwork_dir = \"{}\"\npoll_seconds = 1\n[[targets]]\nname = \"{TARGET}\"\n[targets.images]\n{images}",
         reg.base,
