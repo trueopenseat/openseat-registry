@@ -517,7 +517,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// adapter's completed verdicts at its announced (version, epoch)
     /// outrank its others, so a late answer from older data never becomes
     /// its latest verdict and releases what the current data denies.
-    async fn gating_verdicts(&self, digest: Digest) -> Result<Vec<Verdict>> {
+    pub async fn gating_verdicts(&self, digest: Digest) -> Result<Vec<Verdict>> {
         let mut v = self.store.verdicts_for_digest(digest).await?;
         current_epoch_first(&mut v, &self.epochs().await?);
         Ok(v)

@@ -4,6 +4,7 @@
 //! documents on membership events, and serving them by digest-addressed
 //! ETag.
 
+pub mod advisories;
 pub mod ext_pool;
 pub mod proxy;
 pub mod publish;
