@@ -1926,7 +1926,7 @@ mod tests {
             refused_key("[auth.tokens]\njulia_refresh_max_ttl = \"30s\"\n"),
             "auth.tokens.julia_refresh_max_ttl"
         );
-        let ok = parse("[auth.tokens]\njulia_refresh_max_ttl = \"30d\"\n").unwrap();
+        let ok = parse("[auth.tokens]\njulia_refresh_max_ttl = \"720h\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
     }
 
