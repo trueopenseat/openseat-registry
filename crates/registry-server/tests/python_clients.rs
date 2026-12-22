@@ -1150,7 +1150,7 @@ async fn ours_never_accepts_what_sigstore_python_refuses() {
         for (att, root_file, root, name, sha) in &bases {
             let expect = Expect {
                 filename: name,
-                sha256: *sha,
+                digest: openseat_sigstore::SubjectDigest::Sha256(*sha),
                 predicate_types: &predicates,
             };
             for m in std::iter::once(att.clone()).chain(mutants(att)) {

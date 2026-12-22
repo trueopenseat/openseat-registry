@@ -85,7 +85,7 @@ fuzz_target!(|data: &[u8]| {
     let f = fixture();
     let expect = Expect {
         filename: WHEEL,
-        sha256: f.sha,
+        digest: openseat_sigstore::SubjectDigest::Sha256(f.sha),
         predicate_types: &[PYPI_PUBLISH_V1, SLSA_PROVENANCE_V1],
     };
     let Some((&mode, rest)) = data.split_first() else {

@@ -349,7 +349,7 @@ pub(super) async fn verify(
         let _permit = permit;
         let expect = Expect {
             filename: &name,
-            sha256,
+            digest: openseat_sigstore::SubjectDigest::Sha256(sha256),
             predicate_types: PREDICATE_TYPES,
         };
         list.iter()
