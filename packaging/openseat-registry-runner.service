@@ -1,0 +1,27 @@
+# openseat-registry-runner as a systemd *user* service of the unprivileged
+# account that runs rootless podman (podman refuses to build as root here:
+# the runner checks `podman info` reports rootless). Install it as
+# ~/.config/systemd/user/openseat-registry-runner.service, put the config at
+# ~/.config/openseat-runner/runner.toml, then
+#   loginctl enable-linger <user>
+#   systemctl --user enable --now openseat-registry-runner
+# For `--memory` and `--pids-limit` on build containers, delegate the
+# cgroup controllers to the user (a drop-in for user@.service with
+# `Delegate=memory pids cpu`); without them the runner applies only
+# `--ulimit nproc/fsize`. SIGTERM (systemctl stop) removes a running
+# build's containers and posts the job for a retry.
+
+[Unit]
+Description=OpenSeat Registry build runner
+Documentation=https://github.com/trueopenseat/openseat-registry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/openseat-registry-runner run --config %h/.config/openseat-runner/runner.toml
+Restart=on-failure
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

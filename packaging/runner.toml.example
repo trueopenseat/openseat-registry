@@ -1,0 +1,25 @@
+# openseat-registry-runner (E06; build-job.yaml `runner`): builds R
+# binaries for a registry in rootless, offline podman containers. Run it
+# as an unprivileged user with rootless podman (`podman info` must report
+# rootless); `openseat-registry-runner check --config <this file>` checks
+# the config, the token and the engine.
+
+# The registry's URL.
+registry = "https://registry.example.org"
+# A file holding the `osr_` worker token granted
+# (jobs:lease, pool/build-ubuntu-24.04-x86_64); or OPENSEAT_RUNNER_TOKEN.
+token_file = "/home/runner/.config/openseat-runner/token"
+# Where each job's directory is made (removed after the job); no `:` or `,`.
+work_dir = "/home/runner/.local/share/openseat-runner/work"
+# The lease holder's name; default the host name.
+# worker = "builder-1"
+# podman = "podman"
+# poll_seconds = 30
+
+# One table per target this host builds, with the same images, pinned by
+# digest, as the registry's `[[build.targets]]` (or its jobs are never
+# leased here).
+[[targets]]
+name = "ubuntu-24.04-x86_64"
+[targets.images]
+# "4.5" = "docker.io/rstudio/r-base@sha256:<hex>"
