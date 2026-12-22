@@ -535,6 +535,22 @@ pub struct BuildCfg {
     pub timeout: Dur,
     /// The largest output (binary or log) a runner may upload.
     pub max_output: Size,
+    /// Story 6.2: the build policy tiers (`hosted` always; `on_demand`:
+    /// a client fell back to source; `ranked`: the top `ranked_top` by
+    /// downloads, with their closure). The opt-in sweep is story 6.5's.
+    pub policy: Vec<String>,
+    /// N of the ranked tier.
+    pub ranked_top: u32,
+    /// At most this many builds run at once, installation-wide.
+    pub max_concurrent: u32,
+    /// CPU-hours a UTC day may spend on builds (each attempt's wall time
+    /// times `cpus`); past it ranked work stops until the next day while
+    /// hosted and on-demand builds continue. None: no budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_cpu_hours: Option<f64>,
+    /// The CPUs each build may use (the runner's `--cpus`) and is budgeted
+    /// at.
+    pub cpus: u32,
 }
 
 impl Default for BuildCfg {
@@ -544,6 +560,11 @@ impl Default for BuildCfg {
             r_releases: None,
             timeout: Dur::secs(2 * 3600),
             max_output: Size(2 << 30),
+            policy: vec!["hosted".into(), "on_demand".into(), "ranked".into()],
+            ranked_top: 5_000,
+            max_concurrent: 4,
+            daily_cpu_hours: None,
+            cpus: 2,
         }
     }
 }
@@ -591,11 +612,65 @@ impl BuildCfg {
         if self.max_output.0 == 0 {
             return Err(invalid("build.max_output", "must be larger than 0B"));
         }
+        let mut policy = Vec::new();
+        for (i, p) in self.policy.iter().enumerate() {
+            let key = format!("build.policy[{i}]");
+            let tier = match p.as_str() {
+                "sweep" => {
+                    return Err(invalid(
+                        &key,
+                        "the opt-in full sweep is not built by this release",
+                    ));
+                }
+                other => registry_build::Tier::parse(other)
+                    .ok_or_else(|| invalid(&key, "one of hosted, on_demand, ranked"))?,
+            };
+            if policy.contains(&tier) {
+                return Err(invalid(&key, "named twice"));
+            }
+            policy.push(tier);
+        }
+        if !policy.contains(&registry_build::Tier::Hosted) {
+            return Err(invalid(
+                "build.policy",
+                "hosted packages are always built: the policy must name hosted",
+            ));
+        }
+        if self.max_concurrent == 0 {
+            return Err(invalid("build.max_concurrent", "must be at least 1"));
+        }
+        if self.cpus == 0 {
+            return Err(invalid("build.cpus", "must be at least 1"));
+        }
+        // Story 6.2 review F237: a budget under a CPU-second would round to
+        // none and stop the ranked tier for good.
+        if self
+            .daily_cpu_hours
+            .is_some_and(|h| !h.is_finite() || h * 3_600.0 < 1.0)
+        {
+            return Err(invalid(
+                "build.daily_cpu_hours",
+                "must be at least one CPU-second (1/3600)",
+            ));
+        }
+        // Story 6.2 review F238: the ranked tier is turned off in
+        // `build.policy`, not with an empty ranking.
+        if policy.contains(&registry_build::Tier::Ranked) && self.ranked_top == 0 {
+            return Err(invalid(
+                "build.ranked_top",
+                "must be at least 1 (leave ranked out of build.policy to build none)",
+            ));
+        }
         Ok(registry_build::BuildConfig {
             targets,
             releases,
             timeout_ms: i64::try_from(self.timeout.0.as_millis()).unwrap_or(i64::MAX),
             max_output: self.max_output.0,
+            policy,
+            ranked_top: self.ranked_top,
+            max_concurrent: Some(self.max_concurrent),
+            daily_cpu_hours: self.daily_cpu_hours,
+            cpus: self.cpus,
         })
     }
 }
@@ -1911,6 +1986,18 @@ mod tests {
         let e = c.check(&["stub"]).unwrap_err();
         assert_eq!(e.code, RegistryCode::ConfigInvalid, "{text}");
         e.detail.unwrap()["key"].as_str().unwrap().to_owned()
+    }
+
+    /// Story 6.2 review F237, F238.
+    #[test]
+    fn a_budget_that_rounds_to_nothing_and_an_empty_ranking_are_refused() {
+        assert_eq!(
+            refused_key("[build]\ndaily_cpu_hours = 0.0000001\n"),
+            "build.daily_cpu_hours"
+        );
+        assert_eq!(refused_key("[build]\nranked_top = 0\n"), "build.ranked_top");
+        let c = parse("[build]\nranked_top = 0\npolicy = [\"hosted\"]\n").unwrap();
+        assert!(c.check(&["stub"]).is_ok(), "no ranked tier: any N");
     }
 
     #[test]

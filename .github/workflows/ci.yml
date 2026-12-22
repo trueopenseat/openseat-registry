@@ -278,6 +278,11 @@ jobs:
       # and the recorded PPM session replay.
       - name: PPM-compatible paths (story 5.3) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test ppm --locked
+      # Story 6.2 crit 1-5 and the F92 dependency hold (E06 R2, R5): the
+      # build scheduler's waits, watches, ranking and cost caps (review
+      # F219: the advisory lock and the gate's SQL are Postgres-only).
+      - name: R build scheduler and cost caps (story 6.2) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_scheduler --test build_caps --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}

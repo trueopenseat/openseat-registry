@@ -71,7 +71,9 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(applied[0].applied_at, T0, "0001 is not applied again");
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 99],
+        [
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 99
+        ],
         "an additive newer migration is compatible"
     );
     s.record_fake_migration(100, 100, T0).await.unwrap();
@@ -81,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 19
+            binary: 21
         })
     );
 }
@@ -105,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 19
+            binary: 21
         })
     );
 }
@@ -193,6 +195,7 @@ async fn queued_scans_join_the_scanners_pool(s: &SqlStore) {
         holder: "worker-1".to_owned(),
         ttl: 60_000,
         pools: Some(vec!["scanners".to_owned()]),
+        cap: None,
     };
     let got = s.lease_jobs(&q, T0 + 1).await.unwrap();
     let keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
@@ -229,6 +232,95 @@ async fn postgres_upgrade_to_0006_puts_queued_scans_in_the_scanners_pool() {
     .await
     .unwrap();
     queued_scans_join_the_scanners_pool(&s).await;
+}
+
+/// Story 6.2 review F221: a store upgraded to migration 0021 holds the
+/// dependency digests of the keys built before it (their provenance
+/// `deps`), as the gate's dependency hold reads them; a key without a
+/// provenance has none. `s` is at the newest schema: 0021's tables are
+/// dropped and its row removed, keys written as an older binary wrote
+/// them, and the store is opened again by `reopen`, which applies 0021.
+async fn build_deps_are_backfilled<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    let pool = s.writer_pool();
+    for sql in [
+        "DROP TABLE build_waits",
+        "DROP TABLE build_watches",
+        "DROP TABLE build_requests",
+        "DROP TABLE build_attempts",
+        "DROP TABLE build_deps",
+        "DELETE FROM schema_migrations WHERE number = 21",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let deps = r#"{"r_version":"4.5.1","deps":[{"package":"a","digest":"sha256:aa"},{"package":"b","digest":"sha256:bb"}]}"#;
+    for (key, state, provenance) in [
+        ("k-built", "built", Some(deps)),
+        // Built, published, then refused by another repository (F200).
+        ("k-failed", "failed", Some(deps)),
+        ("k-none", "failed", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
+                image_digest, state, binary_digest, binary_size, provenance, failure, job_id,
+                created_at, updated_at)
+             VALUES ($1, 'sha256:11', 'p', '1.0', 't', '4.5', 'sha256:ee', $2, NULL, NULL, $3,
+                NULL, NULL, $4, $4)",
+        )
+        .bind(key)
+        .bind(state)
+        .bind(provenance)
+        .bind(T0)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT cache_key, digest FROM build_deps ORDER BY cache_key, digest")
+            .fetch_all(s.writer_pool())
+            .await
+            .unwrap();
+    let want = [
+        ("k-built", "sha256:aa"),
+        ("k-built", "sha256:bb"),
+        ("k-failed", "sha256:aa"),
+        ("k-failed", "sha256:bb"),
+    ];
+    assert_eq!(
+        rows,
+        want.map(|(k, d)| (k.to_owned(), d.to_owned())).to_vec()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0021_backfills_build_deps() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    build_deps_are_backfilled(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0021_backfills_build_deps() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    build_deps_are_backfilled(s, || open_postgres(url)).await;
 }
 
 fn postgres_url() -> Option<String> {
@@ -343,6 +435,7 @@ async fn postgres_a_lease_never_takes_a_render_from_an_uncommitted_change() {
         holder: "render-0".to_owned(),
         ttl: 60_000,
         pools: None,
+        cap: None,
     };
     let early = s.lease_jobs(&q, T0 + 20).await.unwrap();
     assert!(
