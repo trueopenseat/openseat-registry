@@ -243,6 +243,10 @@ async fn crit4_upload_moves_through_the_gate_and_appears_only_when_published() {
         );
 
         // The scan job went through the job table and was leased in process.
+        // Its verdict publishes the decision before the job is marked done,
+        // so wait for the job rather than reading it once (CI saw `leased`).
+        reg.wait_jobs("scan", |j| j.first().is_some_and(|j| j["state"] == "done"))
+            .await;
         let jobs = reg.admin_get("/api/v1/jobs?kind=scan").await.json();
         let job = &jobs["items"][0];
         assert_eq!(job["state"], "done");
