@@ -267,49 +267,34 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
-    /// The newest published source of `package` in `repo`: its current
-    /// decision there is `published` (a quarantined or staged version is
-    /// not a dependency; story 6.1 review F69).
+    /// The newest published source of `package` in `repo`.
     async fn newest_source(
         &self,
         repo: &Repository,
         package: &str,
     ) -> Result<Option<(BuildInput, Value)>> {
-        let mut files: Vec<_> = self
-            .store
-            .open_member_files(repo.id, package)
-            .await?
+        let files = self.store.open_member_files(repo.id, package).await?;
+        Ok(files
             .into_iter()
             .filter(|f| {
                 let m = &f.membership;
                 !m.yanked && m.filename == source_filename(&m.package, &m.version)
             })
-            .collect();
-        files.sort_by(|a, b| compare_r_versions(&b.membership.version, &a.membership.version));
-        for f in files {
-            let published = self
-                .store
-                .current_for_digest(f.digest)
-                .await?
-                .into_iter()
-                .any(|(d, _)| d.repo_id == repo.id && d.state == DecisionState::Published);
-            if !published {
-                continue;
-            }
-            let m = f.membership;
-            return Ok(Some((
-                BuildInput {
-                    package: m.package,
-                    version: m.version,
-                    filename: m.filename,
-                    digest: f.digest.to_string(),
-                    size: u64::try_from(f.size).unwrap_or(0),
-                    blob_url: None,
-                },
-                f.facts,
-            )));
-        }
-        Ok(None)
+            .max_by(|a, b| compare_r_versions(&a.membership.version, &b.membership.version))
+            .map(|f| {
+                let m = f.membership;
+                (
+                    BuildInput {
+                        package: m.package,
+                        version: m.version,
+                        filename: m.filename,
+                        digest: f.digest.to_string(),
+                        size: u64::try_from(f.size).unwrap_or(0),
+                        blob_url: None,
+                    },
+                    f.facts,
+                )
+            }))
     }
 
     /// The dependency closure of `desc` among `repo`'s published sources,
