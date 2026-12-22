@@ -58,6 +58,16 @@ fn shaped(t: &dyn RepoType, e: &Error, pending: Option<u64>) -> Response {
     if let Ok(v) = HeaderValue::from_str(&s.content_type) {
         resp.headers_mut().insert(header::CONTENT_TYPE, v);
     }
+    // Story 9.2: a type whose clients print the status line, not the body
+    // (Pkg), names the code there too.
+    if let Some(reason) = t
+        .status_reason(e)
+        .filter(|r| !r.is_empty() && r.len() <= 128)
+        .filter(|r| r.bytes().all(|b| b == b' ' || b.is_ascii_graphic()))
+        && let Ok(phrase) = hyper::ext::ReasonPhrase::try_from(reason.into_bytes())
+    {
+        resp.extensions_mut().insert(phrase);
+    }
     decorate(&mut resp, e, pending);
     resp
 }
@@ -242,7 +252,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         // Story 9.1 (AD-5): a tree-hash path names a file through the
         // alias a render of this repository stored, then membership and
         // the live gate. No alias (another repository's hash, a wrong
-        // uuid, a dated view) answers as an unknown path.
+        // uuid) answers as an unknown path.
         RouteKind::Alias { key } => {
             let key = registry_repo::types::Matched {
                 kind: RouteKind::IndexDoc { key },
@@ -250,10 +260,11 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             }
             .doc_key()
             .unwrap_or_default();
-            let target = match view {
-                View::Live => state.repos.alias_target(&r, &key).await,
-                _ => Ok(None),
-            };
+            // Story 9.2: a dated or imported view finds the file through
+            // the live alias (a tree hash names one file for good: INV-3),
+            // then serves it only if the view lists it then, through the
+            // live gate.
+            let target = state.repos.alias_target(&r, &key).await;
             match target {
                 Ok(Some((package, version, filename))) => {
                     let who = Downloader {
@@ -492,7 +503,7 @@ async fn index(
     if r.kind == RepoKind::Virtual && *view == View::Live && !m.params.contains_key("package") {
         // A virtual's root follows its proxy members' indexes: each one due
         // a sync gets one, and its renders reach the virtual (story 5.1).
-        state.repos.refresh_member_indexes(r);
+        state.repos.prepare_virtual_root(r).await?;
     }
     if let Some(package) = proxied {
         // Observe the upstream (and render) before the first read.

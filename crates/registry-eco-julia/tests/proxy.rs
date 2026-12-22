@@ -1,0 +1,325 @@
+//! Story 9.2: the `julia` type behind a proxy (a Pkg server's registry as
+//! the index, per-version data as Pkg reads it, artifacts, the fetch
+//! check) and in a virtual (each member's registry, a later one shadowed
+//! by an earlier one's names and UUIDs).
+
+use registry_eco_julia::fixture::*;
+use registry_eco_julia::{JuliaType, render, upstream::PkgServer};
+use registry_repo::types::*;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const EX: &str = "7876af07-990d-54b4-ab0e-111111111111";
+const DEP: &str = "7876af07-990d-54b4-ab0e-222222222222";
+
+fn ctx(base: &str, id: &str) -> RenderCtx {
+    RenderCtx {
+        base_path: base.into(),
+        public_url: "http://registry.test".into(),
+        repo_id: id.into(),
+        params: Default::default(),
+    }
+}
+
+fn general() -> UpstreamRegistry {
+    let mut g = UpstreamRegistry::general();
+    g.add(Pkg::new("Dep", DEP, "0.1.0"));
+    g.add(Pkg::new("Example", EX, "0.1.0").dep("Dep", DEP, Some("0.1")));
+    g.add(
+        Pkg::new("Example", EX, "0.2.0")
+            .dep("Dep", DEP, Some("0.1"))
+            .compat("julia", "1.6"),
+    );
+    g.add(Pkg::new("Example", EX, "0.3.0+0").compat("julia", "1.6"));
+    g.add(Pkg::new("Example", EX, "0.3.0+1").compat("julia", "1.6"));
+    g.yank("Example", "0.1.0");
+    g
+}
+
+/// What a proxy's live view hands a render for a version it observed and
+/// did not fetch.
+fn observed(e: &UpstreamEntry) -> MemberFileView {
+    MemberFileView {
+        version: e.version.clone(),
+        filename: e.filename.clone(),
+        digest: None,
+        size: 0,
+        yanked: e.yanked.is_some(),
+        facts: json!({ "upstream": e.meta }),
+        uploaded_at: None,
+        yank_reason: None,
+        provenance: false,
+        tags: Vec::new(),
+        deprecated: None,
+    }
+}
+
+fn index() -> registry_repo::types::UpstreamIndex {
+    let (_, tgz) = general().tarball();
+    PkgServer.parse_index(&tgz).unwrap()
+}
+
+fn part(pkg: &str, files: &[MemberFileView]) -> Vec<u8> {
+    render::package(pkg, files)
+        .into_iter()
+        .find(|d| d.variant == PART_VARIANT)
+        .unwrap()
+        .bytes
+}
+
+fn assembled(parts: &[Vec<u8>]) -> Vec<Doc> {
+    vec![Doc {
+        key: render::PARTS_KEY.into(),
+        variant: "default".into(),
+        media_type: render::PARTS_TYPE.into(),
+        bytes: parts.join(&b'\n'),
+    }]
+}
+
+fn files_of(docs: &[Doc], key_prefix: &str) -> BTreeMap<String, String> {
+    let d = docs.iter().find(|d| d.key.starts_with(key_prefix)).unwrap();
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(d.bytes.as_slice()));
+    let mut out = BTreeMap::new();
+    for e in ar.entries().unwrap() {
+        let mut e = e.unwrap();
+        if e.header().entry_type().is_dir() {
+            continue;
+        }
+        let p = e.path().unwrap().to_string_lossy().into_owned();
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut e, &mut s).unwrap();
+        out.insert(p, s);
+    }
+    out
+}
+
+#[test]
+fn a_registry_tarball_is_every_version_with_its_data_as_pkg_reads_it() {
+    let idx = index();
+    let ex = &idx["Example"];
+    assert_eq!(ex.len(), 4);
+    let v = |ver: &str| ex.iter().find(|e| e.version == ver).unwrap();
+    // Deps by range, uncompressed per version.
+    assert_eq!(v("0.1.0").meta["deps"], json!({ "Dep": DEP }));
+    assert_eq!(v("0.2.0").meta["deps"], json!({ "Dep": DEP }));
+    assert_eq!(v("0.3.0+1").meta["deps"], json!({}));
+    assert!(v("0.3.0+0").meta["compat"]["julia"].is_string());
+    assert!(v("0.1.0").yanked.is_some());
+    assert_eq!(v("0.2.0").meta["uuid"], EX);
+    assert_eq!(v("0.2.0").meta["registry"]["name"], "General");
+    assert_eq!(v("0.2.0").meta["registry"]["uuid"], GENERAL_UUID);
+    let tree = v("0.2.0").meta["git_tree_sha1"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(v("0.2.0").url, format!("../../package/{EX}/{tree}"));
+    assert_eq!(v("0.3.0+1").filename, "Example-0.3.0+1.tar.gz");
+}
+
+#[test]
+fn the_mirror_is_the_upstreams_registry_without_its_git_urls() {
+    let idx = index();
+    let parts: Vec<Vec<u8>> = ["Dep", "Example"]
+        .iter()
+        .map(|n| {
+            let files: Vec<MemberFileView> = idx[*n].iter().map(observed).collect();
+            part(n, &files)
+        })
+        .collect();
+    let docs = render::derive(&ctx("/acme/general-proxy", "r1"), &assembled(&parts)).unwrap();
+    let reg = String::from_utf8(
+        docs.iter()
+            .find(|d| d.key == "registries")
+            .unwrap()
+            .bytes
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        reg.starts_with(&format!("/registry/{GENERAL_UUID}/")),
+        "{reg}"
+    );
+    let files = files_of(&docs, "registry/");
+    let registry = &files["Registry.toml"];
+    assert!(registry.contains("name = \"General\""), "{registry}");
+    assert!(!registry.contains("repo"), "{registry}");
+    assert!(!files["E/Example/Package.toml"].contains("repo"));
+    let versions: toml::Table = files["E/Example/Versions.toml"].parse().unwrap();
+    assert_eq!(versions.len(), 4);
+    assert_eq!(versions["0.1.0"]["yanked"].as_bool(), Some(true));
+    // Every build of 0.3.0 under one key Pkg reads as a range.
+    let compat: toml::Table = files["E/Example/Compat.toml"].parse().unwrap();
+    assert!(compat.contains_key("0.3.0"), "{compat:?}");
+    assert!(!compat.keys().any(|k| k.contains('+')), "{compat:?}");
+    let deps: toml::Table = files["E/Example/Deps.toml"].parse().unwrap();
+    assert_eq!(deps.keys().collect::<Vec<_>>(), ["0.1.0", "0.2.0"]);
+}
+
+#[test]
+fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
+    let t = JuliaType::new();
+    let hosted = ctx("/acme/internal-jl", "0190a000-0000-7000-8000-000000000001");
+    // The hosted member: `Example` under another UUID, and a quarantined
+    // `Hidden` (claimed, listed nowhere) whose UUID General's `Impostor`
+    // carries.
+    const HIDDEN: &str = "7876af07-990d-54b4-ab0e-333333333333";
+    let mine = MemberFileView {
+        version: "1.0.0".into(),
+        filename: "Example-1.0.0.tar.gz".into(),
+        digest: None,
+        size: 1,
+        yanked: false,
+        facts: json!({ "extra": { "uuid": "7876af07-990d-54b4-ab0e-444444444444",
+            "git_tree_sha1": "0123456789abcdef0123456789abcdef01234567" } }),
+        uploaded_at: Some(1),
+        yank_reason: None,
+        provenance: false,
+        tags: Vec::new(),
+        deprecated: None,
+    };
+    let hosted_root = MemberRoot {
+        ctx: hosted.clone(),
+        assembled: assembled(&[part("Example", &[mine])]),
+        claimed: vec![(
+            "Hidden".into(),
+            format!("pkg:julia/Hidden@1.0.0?uuid={HIDDEN}"),
+        )],
+    };
+    let mut g = general();
+    g.add(Pkg::new("Impostor", HIDDEN, "9.0.0"));
+    let idx = PkgServer.parse_index(&g.tarball().1).unwrap();
+    let parts: Vec<Vec<u8>> = ["Dep", "Example", "Impostor"]
+        .iter()
+        .map(|n| part(n, &idx[*n].iter().map(observed).collect::<Vec<_>>()))
+        .collect();
+    let proxy_root = MemberRoot {
+        ctx: ctx(
+            "/acme/general-proxy",
+            "0190a000-0000-7000-8000-000000000002",
+        ),
+        assembled: assembled(&parts),
+        claimed: Vec::new(),
+    };
+    let docs = t
+        .derive_virtual_root(&ctx("/acme/julia", "v"), &[hosted_root, proxy_root.clone()])
+        .unwrap();
+    let lines = String::from_utf8(
+        docs.iter()
+            .find(|d| d.key == "registries")
+            .unwrap()
+            .bytes
+            .clone(),
+    )
+    .unwrap();
+    let lines: Vec<&str> = lines.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains(&render::registry_uuid(&hosted)));
+    assert!(lines[1].contains(GENERAL_UUID));
+    let general_key = lines[1].trim_start_matches('/');
+    let gen_docs: Vec<Doc> = docs
+        .iter()
+        .filter(|d| d.key == general_key)
+        .cloned()
+        .collect();
+    let files = files_of(&gen_docs, "registry/");
+    // Named like a hosted package, or under a UUID the hosted member
+    // claims: left out. The rest is General's.
+    assert!(!files.contains_key("E/Example/Versions.toml"));
+    assert!(!files.contains_key("I/Impostor/Versions.toml"));
+    assert!(files.contains_key("D/Dep/Versions.toml"));
+    // The proxy alone (its own path) keeps them all.
+    let own = render::derive(&proxy_root.ctx, &proxy_root.assembled).unwrap();
+    let all = files_of(&own, "registry/");
+    assert!(all.contains_key("E/Example/Versions.toml"));
+    assert!(all.contains_key("I/Impostor/Versions.toml"));
+}
+
+#[test]
+fn an_artifact_is_its_tree_and_a_dated_view_keeps_the_registry_name() {
+    let t = JuliaType::new();
+    let (hash, bytes) = artifact(&[file("bin/hello", "hi\n")]);
+    let pkg = registry_eco_julia::name::artifact_package(&hash);
+    let up = |source, version: &str| UploadInput {
+        package: pkg.clone(),
+        version: version.into(),
+        filename: format!("{version}.tar.gz"),
+        size: bytes.len() as u64,
+        source,
+    };
+    let a = ArchiveReader::from_bytes(bytes.clone());
+    let v = t.validate(&up(UploadSource::Upstream, &hash), &a).unwrap();
+    assert_eq!(v.purl, format!("pkg:julia/{pkg}@{hash}"));
+    let facts = t.facts(&v, &a).unwrap();
+    assert_eq!(facts["extra"]["git_tree_sha1"], hash.as_str());
+    // Other bytes under its name, or a client's upload of it: refused.
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let wrong = UploadInput {
+        package: registry_eco_julia::name::artifact_package(other),
+        version: other.into(),
+        filename: format!("{other}.tar.gz"),
+        ..up(UploadSource::Upstream, other)
+    };
+    assert_eq!(
+        t.validate(&wrong, &a).unwrap_err().code,
+        "julia.tree_mismatch"
+    );
+    assert_eq!(
+        t.validate(&up(UploadSource::Client, &hash), &a)
+            .unwrap_err()
+            .code,
+        "julia.invalid_name"
+    );
+    // An artifact's render is a part no registry lists.
+    let docs = render::package(
+        &pkg,
+        &[observed(
+            &PkgServer.synthesize("http://up", &pkg).unwrap()[0],
+        )],
+    );
+    assert_eq!(docs.len(), 1);
+    let reg = render::registry_files(&ctx("/a/b", "x"), &docs[0].bytes).unwrap();
+    assert_eq!(reg.len(), 1, "Registry.toml only");
+    // A dated view's registry has the live one's name and UUID.
+    let live = ctx("/acme/internal-jl", "id");
+    let dated = ctx("/acme/internal-jl@2030-03-10", "id");
+    assert_eq!(render::registry_name(&live), render::registry_name(&dated));
+}
+
+#[test]
+fn a_fetched_tarball_is_checked_against_its_tree_hash() {
+    let p = Pkg::new("Example", EX, "0.2.0");
+    let bytes = p.tarball();
+    let good = json!({ "git_tree_sha1": tree_hash_of(&bytes) });
+    let check = |meta: &Value| {
+        let mut c = PkgServer.fetch_check(meta).unwrap();
+        for chunk in bytes.chunks(7) {
+            c.update(chunk);
+        }
+        c.finish()
+    };
+    assert_eq!(check(&good), Ok(()));
+    let bad = json!({ "git_tree_sha1": "0123456789abcdef0123456789abcdef01234567" });
+    assert!(check(&bad).unwrap_err().contains("tree hash"));
+    assert!(PkgServer.fetch_check(&json!({})).is_none());
+    // An upstream version Pkg registries hold, build included, validates
+    // as fetched; with no Project.toml too.
+    let t = JuliaType::new();
+    let built = Pkg::new("Example", EX, "0.3.0+1");
+    let up = UploadInput {
+        package: "Example".into(),
+        version: "0.3.0+1".into(),
+        filename: "Example-0.3.0+1.tar.gz".into(),
+        size: 1,
+        source: UploadSource::Upstream,
+    };
+    let v = t
+        .validate(&up, &ArchiveReader::from_bytes(built.tarball()))
+        .unwrap();
+    assert!(v.purl.contains(EX));
+    let bare = tgz(&[file("src/Example.jl", "module Example end\n")]);
+    let v = t
+        .validate(&up, &ArchiveReader::from_bytes(bare.clone()))
+        .unwrap();
+    let facts = t.facts(&v, &ArchiveReader::from_bytes(bare)).unwrap();
+    assert!(facts["extra"]["git_tree_sha1"].is_string());
+}

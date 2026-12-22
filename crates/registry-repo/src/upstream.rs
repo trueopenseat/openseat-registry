@@ -170,6 +170,12 @@ fn origin(url: &str) -> Option<(String, String)> {
     Some((scheme, authority.to_ascii_lowercase()))
 }
 
+/// Whether two http(s) URLs share scheme and authority (story 9.2: an
+/// index document names indexes on its own upstream only).
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// Whether an address is one an upstream page may not send the proxy to:
 /// loopback, private, link-local, shared, unspecified, multicast or
 /// broadcast.

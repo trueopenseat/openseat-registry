@@ -5,7 +5,9 @@
 
 use crate::name;
 use crate::tree;
-use registry_repo::types::{ALIAS_VARIANT, Doc, MemberFileView, PART_VARIANT, RenderCtx};
+use registry_repo::types::{
+    ALIAS_VARIANT, Doc, MemberFileView, MemberRoot, PART_VARIANT, RenderCtx,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -76,17 +78,28 @@ struct Ver<'a> {
 }
 
 /// A `Deps.toml`-shaped file: per version, `name = value`; `None` when no
-/// version has any.
+/// version has any. Each version is keyed by its `major.minor.patch`, a
+/// range Pkg reads (story 9.2: a proxy's `1.2.3+0` is no range; every
+/// build of `1.2.3` reads the same data to Pkg, so they share one key,
+/// their entries merged). A hosted version is `major.minor.patch` already.
 fn per_version(vers: &[Ver], key: &str, value: impl Fn(&Value) -> String) -> Option<String> {
-    let mut out = String::new();
+    let mut keyed: Vec<(String, Map<String, Value>)> = Vec::new();
     for v in vers {
         let Some(m) = v.extra[key].as_object().filter(|m| !m.is_empty()) else {
             continue;
         };
+        let base = name::base_version(v.version);
+        match keyed.iter_mut().find(|(k, _)| *k == base) {
+            Some((_, merged)) => merged.extend(m.clone()),
+            None => keyed.push((base, m.clone())),
+        }
+    }
+    let mut out = String::new();
+    for (k, m) in &keyed {
         if !out.is_empty() {
             out.push('\n');
         }
-        let _ = writeln!(out, "[{}]", q(v.version));
+        let _ = writeln!(out, "[{}]", q(k));
         for (n, x) in m {
             let _ = writeln!(out, "{n} = {}", value(x));
         }
@@ -94,15 +107,39 @@ fn per_version(vers: &[Ver], key: &str, value: impl Fn(&Value) -> String) -> Opt
     (!out.is_empty()).then_some(out)
 }
 
+/// What a render reads of a file: what its upstream said (a proxied
+/// file, fetched or not: story 9.2), else its own facts.
+fn data(f: &MemberFileView) -> &Value {
+    let up = &f.facts["upstream"];
+    if up["git_tree_sha1"].is_string() {
+        up
+    } else {
+        &f.facts["extra"]
+    }
+}
+
 /// A package's docs: its part of the registry, and one alias per version
 /// (`package/<uuid>/<tree-hash>` → version and file). The package's UUID
 /// is its earliest-uploaded file's; a version that names another is left
 /// out of both (Pkg finds a package by UUID: one name, one UUID).
 pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
+    // Story 9.2: an artifact a proxy fetched has a part of its own that
+    // no registry lists (so roots do not render it again).
+    if let Some(hash) = name::artifact_hash(package) {
+        if files.is_empty() {
+            return Vec::new();
+        }
+        return vec![Doc {
+            key: PARTS_KEY.to_owned(),
+            variant: PART_VARIANT.to_owned(),
+            media_type: PARTS_TYPE.to_owned(),
+            bytes: json!({ "artifact": hash }).to_string().into_bytes(),
+        }];
+    }
     let mut vers: Vec<(Ver, &str)> = files
         .iter()
         .filter_map(|f| {
-            let x = &f.facts["extra"];
+            let x = data(f);
             Some((
                 Ver {
                     version: f.version.as_str(),
@@ -128,7 +165,13 @@ pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
         return Vec::new();
     };
     vers.retain(|v| v.1 == uuid);
-    vers.sort_by(|a, b| name::compare(a.0.version, b.0.version));
+    vers.sort_by(|a, b| name::compare_upstream(a.0.version, b.0.version));
+    // The registry a proxied package came from (story 9.2).
+    let registry = files
+        .iter()
+        .map(|f| &data(f)["registry"])
+        .find(|r| r.is_object())
+        .cloned();
     let vers: Vec<Ver> = vers.into_iter().map(|v| v.0).collect();
     let mut docs = Vec::new();
     for v in &vers {
@@ -170,7 +213,10 @@ pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
         }
     }
     let first = vers.iter().map(|v| v.uploaded).min().unwrap_or(i64::MAX);
-    let part = json!({ "name": package, "uuid": uuid, "first": first, "files": out });
+    let mut part = json!({ "name": package, "uuid": uuid, "first": first, "files": out });
+    if let Some(r) = registry {
+        part["registry"] = r;
+    }
     docs.push(Doc {
         key: PARTS_KEY.to_owned(),
         variant: PART_VARIANT.to_owned(),
@@ -200,10 +246,13 @@ pub fn registry_name(ctx: &RenderCtx) -> String {
             })
             .collect()
     };
+    // A dated view's registry is the live one's as of a day (story 9.2):
+    // its name has no date.
     let words: Vec<String> = ctx
         .base_path
         .split('/')
         .filter(|s| !s.is_empty())
+        .map(|s| s.split_once('@').map_or(s, |(r, _)| r))
         .map(fold)
         .collect();
     let uuid = registry_uuid(ctx);
@@ -256,14 +305,50 @@ pub fn tarball(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
     gz.finish().map_err(err)
 }
 
-/// The registry files of the parts (aggregate body: one JSON line per
-/// package, in name order): `Registry.toml` and each package's files
-/// under `<L>/<Name>/`. A package whose UUID an earlier-published package
-/// holds is left out (the earliest claim wins; then by name).
-pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+/// A registry's identity: its UUID, name and description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub uuid: String,
+    pub name: String,
+    pub description: String,
+}
+
+impl Identity {
+    /// A hosted repository's registry (story 9.1), from its context.
+    pub fn hosted(ctx: &RenderCtx) -> Self {
+        Self {
+            uuid: registry_uuid(ctx),
+            name: registry_name(ctx),
+            description: format!("OpenSeat Registry {}", ctx.base_path),
+        }
+    }
+
+    /// The registry the parts name (a proxy's: its upstream's, story
+    /// 9.2), else the hosted one of `ctx`.
+    fn of(ctx: &RenderCtx, pkgs: &[Value]) -> Self {
+        pkgs.iter()
+            .map(|p| &p["registry"])
+            .find_map(|r| {
+                Some(Self {
+                    uuid: name::uuid(r["uuid"].as_str()?)?,
+                    name: r["name"].as_str()?.to_owned(),
+                    description: r["description"].as_str().unwrap_or_default().to_owned(),
+                })
+            })
+            .unwrap_or_else(|| Self::hosted(ctx))
+    }
+}
+
+/// The packages of an aggregate body (one JSON line each), earliest
+/// claim first, then by name; an artifact's line is no package.
+pub fn parse_parts(parts: &[u8]) -> Result<Vec<Value>, String> {
     let mut pkgs: Vec<Value> = Vec::new();
     for line in parts.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        pkgs.push(serde_json::from_slice(line).map_err(|e| format!("a registry part: {e}"))?);
+        let v: Value = serde_json::from_slice(line).map_err(|e| format!("a registry part: {e}"))?;
+        if v.get("artifact").is_some() {
+            continue;
+        }
+        pkgs.push(v);
     }
     pkgs.sort_by(|a, b| {
         a["first"]
@@ -271,9 +356,27 @@ pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, 
             .cmp(&b["first"].as_i64())
             .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
+    Ok(pkgs)
+}
+
+/// The registry files of the parts (aggregate body: one JSON line per
+/// package, in name order): `Registry.toml` and each package's files
+/// under `<L>/<Name>/`. A package whose UUID an earlier-published package
+/// holds is left out (the earliest claim wins; then by name).
+pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let pkgs = parse_parts(parts)?;
+    let id = Identity::of(ctx, &pkgs);
+    files_of(&id, pkgs.iter())
+}
+
+/// A registry of identity `id` listing `pkgs` (in claim order).
+fn files_of<'a>(
+    id: &Identity,
+    pkgs: impl Iterator<Item = &'a Value>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
     let mut listed: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for p in &pkgs {
+    for p in pkgs {
         let (Some(n), Some(u)) = (p["name"].as_str(), p["uuid"].as_str()) else {
             return Err("a registry part without name or uuid".to_owned());
         };
@@ -290,13 +393,9 @@ pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, 
         listed.insert(u.to_owned(), (n.to_owned(), dir));
     }
     let mut reg = String::new();
-    let _ = writeln!(reg, "name = {}", q(&registry_name(ctx)));
-    let _ = writeln!(reg, "uuid = {}", q(&registry_uuid(ctx)));
-    let _ = writeln!(
-        reg,
-        "description = {}",
-        q(&format!("OpenSeat Registry {}", ctx.base_path))
-    );
+    let _ = writeln!(reg, "name = {}", q(&id.name));
+    let _ = writeln!(reg, "uuid = {}", q(&id.uuid));
+    let _ = writeln!(reg, "description = {}", q(&id.description));
     reg.push_str("\n[packages]\n");
     for (u, (n, dir)) in &listed {
         let _ = writeln!(reg, "{} = {{ name = {}, path = {} }}", q(u), q(n), q(dir));
@@ -305,32 +404,97 @@ pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, 
     Ok(files)
 }
 
-/// The root documents derived from the assembled parts: the registry
-/// tarball under `registry/<uuid>/<tree-hash>` and `registries` naming it.
-pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
-    let parts = assembled
-        .iter()
-        .find(|d| d.key == PARTS_KEY && d.variant == registry_repo::DEFAULT_VARIANT)
-        .map_or(&[][..], |d| d.bytes.as_slice());
-    let files = registry_files(ctx, parts)?;
+/// The tarball document of a registry and the `registries` line naming it.
+fn tarball_doc(id: &Identity, files: &BTreeMap<String, Vec<u8>>) -> Result<(Doc, String), String> {
     let hash = tree::tree_of_files(
         files
             .iter()
             .map(|(p, b)| (p.as_str(), tree::MODE_FILE, b.as_slice())),
     )?;
-    let ruuid = registry_uuid(ctx);
-    Ok(vec![
+    Ok((
         Doc {
-            key: format!("registry/{ruuid}/{hash}"),
+            key: format!("registry/{}/{hash}", id.uuid),
             variant: registry_repo::DEFAULT_VARIANT.to_owned(),
             media_type: "application/gzip".to_owned(),
-            bytes: tarball(&files)?,
+            bytes: tarball(files)?,
         },
-        Doc {
-            key: REGISTRIES_KEY.to_owned(),
-            variant: registry_repo::DEFAULT_VARIANT.to_owned(),
-            media_type: "text/plain; charset=utf-8".to_owned(),
-            bytes: format!("/registry/{ruuid}/{hash}\n").into_bytes(),
-        },
-    ])
+        format!("/registry/{}/{hash}\n", id.uuid),
+    ))
+}
+
+fn registries_doc(lines: &str) -> Doc {
+    Doc {
+        key: REGISTRIES_KEY.to_owned(),
+        variant: registry_repo::DEFAULT_VARIANT.to_owned(),
+        media_type: "text/plain; charset=utf-8".to_owned(),
+        bytes: lines.as_bytes().to_vec(),
+    }
+}
+
+/// The parts aggregate among assembled documents (empty when none).
+fn parts_of(assembled: &[Doc]) -> &[u8] {
+    assembled
+        .iter()
+        .find(|d| d.key == PARTS_KEY && d.variant == registry_repo::DEFAULT_VARIANT)
+        .map_or(&[][..], |d| d.bytes.as_slice())
+}
+
+/// The root documents derived from the assembled parts: the registry
+/// tarball under `registry/<uuid>/<tree-hash>` and `registries` naming it.
+pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
+    let pkgs = parse_parts(parts_of(assembled))?;
+    let id = Identity::of(ctx, &pkgs);
+    let files = files_of(&id, pkgs.iter())?;
+    let (doc, line) = tarball_doc(&id, &files)?;
+    Ok(vec![doc, registries_doc(&line)])
+}
+
+/// A virtual's root documents (story 9.2; AD-12, code review 9.1 F151):
+/// each member's registry under the member's own identity, in member
+/// order, never merged. A member's registry leaves out every package
+/// whose name or UUID an earlier member holds (lists, or claims with a
+/// file in any state but rejected): Pkg merges registries by UUID and
+/// takes the highest version, so this is what keeps a public package from
+/// standing in for a private one. A member whose registry UUID an earlier
+/// member's has is left out (Pkg installs one registry per UUID).
+pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Doc>, String> {
+    let mut docs = Vec::new();
+    let mut lines = String::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut uuids: BTreeSet<String> = BTreeSet::new();
+    let mut registries: BTreeSet<String> = BTreeSet::new();
+    for m in members {
+        let pkgs = parse_parts(parts_of(&m.assembled))?;
+        let id = Identity::of(&m.ctx, &pkgs);
+        let kept: Vec<&Value> = pkgs
+            .iter()
+            .filter(|p| {
+                let n = p["name"].as_str().unwrap_or_default();
+                let u = p["uuid"].as_str().unwrap_or_default();
+                !names.contains(n) && !uuids.contains(u)
+            })
+            .collect();
+        if registries.insert(id.uuid.clone()) {
+            let files = files_of(&id, kept.into_iter())?;
+            let (doc, line) = tarball_doc(&id, &files)?;
+            docs.push(doc);
+            lines.push_str(&line);
+        }
+        for p in &pkgs {
+            if let Some(n) = p["name"].as_str() {
+                names.insert(n.to_owned());
+            }
+            if let Some(u) = p["uuid"].as_str() {
+                uuids.insert(u.to_owned());
+            }
+        }
+        for (n, purl) in &m.claimed {
+            names.insert(n.clone());
+            if let Some(u) = name::purl_uuid(purl) {
+                uuids.insert(u);
+            }
+        }
+    }
+    docs.push(registries_doc(&lines));
+    Ok(docs)
 }

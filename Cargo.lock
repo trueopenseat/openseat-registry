@@ -3146,6 +3146,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "http",
+ "hyper",
  "md-5",
  "openseat-error",
  "openseat-oidc",

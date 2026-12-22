@@ -192,3 +192,213 @@ impl Pkg {
         tgz(&self.members())
     }
 }
+
+/// The General registry's UUID (what a proxy of `pkg.julialang.org`
+/// serves its mirror under).
+pub const GENERAL_UUID: &str = "23338594-aafe-5451-b93e-139f81909106";
+
+/// The tree hash of a tarball as Pkg checks it.
+pub fn tree_hash_of(tgz: &[u8]) -> String {
+    crate::tree::walk(tgz)
+        .expect("a hashable tarball")
+        .tree_hash
+}
+
+/// An artifact tarball of `members`: (its tree hash, its bytes).
+pub fn artifact(members: &[Member]) -> (String, Vec<u8>) {
+    let bytes = tgz(members);
+    (tree_hash_of(&bytes), bytes)
+}
+
+/// An `Artifacts.toml` naming one platform-independent artifact `name`,
+/// downloadable (as Pkg falls back to) only from `url`.
+pub fn artifacts_toml(name: &str, hash: &str, url: &str, sha256: &str) -> String {
+    format!(
+        "[{name}]\ngit-tree-sha1 = \"{hash}\"\n\n    [[{name}.download]]\n    url = \"{url}\"\n    sha256 = \"{sha256}\"\n"
+    )
+}
+
+fn tq(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A registry an upstream Pkg server serves, laid out as General is: a
+/// `Registry.toml` with a `repo`, packages under `<L>/<Name>/` whose
+/// `Package.toml` names a git `repo`, and `Deps.toml` and `Compat.toml`
+/// keyed by version ranges, compressed as General's are (consecutive
+/// versions sharing their entries under one range, the newest group open
+/// to its major version).
+#[derive(Clone, Debug)]
+pub struct UpstreamRegistry {
+    pub name: String,
+    pub uuid: String,
+    /// Each package's versions, in the order added (oldest first), and
+    /// whether each is yanked.
+    pub packages: Vec<(Pkg, bool)>,
+}
+
+impl Default for UpstreamRegistry {
+    fn default() -> Self {
+        Self::general()
+    }
+}
+
+impl UpstreamRegistry {
+    pub fn general() -> Self {
+        Self {
+            name: "General".to_owned(),
+            uuid: GENERAL_UUID.to_owned(),
+            packages: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, p: Pkg) {
+        self.packages.push((p, false));
+    }
+
+    pub fn yank(&mut self, name: &str, version: &str) {
+        for (p, y) in &mut self.packages {
+            if p.name == name && p.version == version {
+                *y = true;
+            }
+        }
+    }
+
+    /// The versions of `name`, oldest first.
+    fn versions(&self, name: &str) -> Vec<&(Pkg, bool)> {
+        let mut v: Vec<&(Pkg, bool)> = self
+            .packages
+            .iter()
+            .filter(|(p, _)| p.name == name)
+            .collect();
+        v.sort_by(|a, b| crate::name::compare_upstream(&a.0.version, &b.0.version));
+        v
+    }
+
+    /// Range-keyed text of `entries` per version (General's compression).
+    fn compressed(
+        vers: &[&(Pkg, bool)],
+        entries: impl Fn(&Pkg) -> Vec<(String, String)>,
+    ) -> String {
+        let mut groups: Vec<(String, String, Vec<(String, String)>)> = Vec::new();
+        for (p, _) in vers {
+            let e = entries(p);
+            let base = crate::name::base_version(&p.version);
+            match groups.last_mut() {
+                Some((_, hi, last)) if *last == e => *hi = base,
+                _ => groups.push((base.clone(), base, e)),
+            }
+        }
+        let n = groups.len();
+        let mut out = String::new();
+        for (i, (lo, hi, e)) in groups.into_iter().enumerate() {
+            if e.is_empty() {
+                continue;
+            }
+            let key = if i + 1 == n && lo != hi {
+                // The newest group, open to its major (`"0.3.1-0"`).
+                format!("{lo}-{}", hi.split('.').next().unwrap_or("0"))
+            } else if lo == hi {
+                lo
+            } else {
+                format!("{lo}-{hi}")
+            };
+            out.push_str(&format!("[{}]\n", tq(&key)));
+            for (k, v) in e {
+                out.push_str(&format!("{k} = {v}\n"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Every file of the registry, by path.
+    pub fn files(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut names: Vec<&str> = self.packages.iter().map(|(p, _)| p.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut files = std::collections::BTreeMap::new();
+        let mut reg = format!(
+            "name = {}\nuuid = {}\nrepo = \"https://github.com/JuliaRegistries/General.git\"\n\ndescription = \"\"\"\nA fixture of the General registry.\n\"\"\"\n\n[packages]\n",
+            tq(&self.name),
+            tq(&self.uuid)
+        );
+        for n in names {
+            let vers = self.versions(n);
+            let p0 = &vers[0].0;
+            let dir = crate::name::registry_path(n);
+            reg.push_str(&format!(
+                "{} = {{ name = {}, path = {} }}\n",
+                tq(&p0.uuid),
+                tq(n),
+                tq(&dir)
+            ));
+            files.insert(
+                format!("{dir}/Package.toml"),
+                format!(
+                    "name = {}\nuuid = {}\nrepo = \"https://github.com/fixture/{n}.jl.git\"\n",
+                    tq(n),
+                    tq(&p0.uuid)
+                )
+                .into_bytes(),
+            );
+            let mut v = String::new();
+            for (p, yanked) in &vers {
+                v.push_str(&format!(
+                    "[{}]\ngit-tree-sha1 = {}\n",
+                    tq(&p.version),
+                    tq(&tree_hash_of(&p.tarball()))
+                ));
+                if *yanked {
+                    v.push_str("yanked = true\n");
+                }
+                v.push('\n');
+            }
+            files.insert(format!("{dir}/Versions.toml"), v.into_bytes());
+            let deps = Self::compressed(&vers, |p| {
+                p.deps.iter().map(|(n, u)| (n.clone(), tq(u))).collect()
+            });
+            if !deps.is_empty() {
+                files.insert(format!("{dir}/Deps.toml"), deps.into_bytes());
+            }
+            let compat = Self::compressed(&vers, |p| {
+                p.compat
+                    .iter()
+                    .filter_map(|(n, c)| {
+                        let r = crate::compat::registry_value(&crate::compat::ranges(c).ok()?);
+                        let t = match r {
+                            serde_json::Value::String(s) => tq(&s),
+                            serde_json::Value::Array(a) => format!(
+                                "[{}]",
+                                a.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .map(tq)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            _ => return None,
+                        };
+                        Some((n.clone(), t))
+                    })
+                    .collect()
+            });
+            if !compat.is_empty() {
+                files.insert(format!("{dir}/Compat.toml"), compat.into_bytes());
+            }
+        }
+        files.insert("Registry.toml".to_owned(), reg.into_bytes());
+        files
+    }
+
+    /// The registry tarball and its tree hash (`/registry/<uuid>/<hash>`).
+    pub fn tarball(&self) -> (String, Vec<u8>) {
+        let files = self.files();
+        let hash = crate::tree::tree_of_files(
+            files
+                .iter()
+                .map(|(p, b)| (p.as_str(), crate::tree::MODE_FILE, b.as_slice())),
+        )
+        .unwrap();
+        (hash, crate::render::tarball(&files).unwrap())
+    }
+}

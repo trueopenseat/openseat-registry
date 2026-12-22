@@ -550,6 +550,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             priority::HOSTED_UPLOAD,
             !publish_allowed,
             attestations,
+            None,
         )
         .await
     }
@@ -849,9 +850,21 @@ impl<S: Store + Send + Sync> Repos<S> {
         source: Source,
         prio: i64,
         hold: bool,
+        upstream_meta: Option<&serde_json::Value>,
     ) -> Result<Uploaded> {
-        self.ingest_attested(p, repo, t, blob, names, source, prio, hold, Vec::new())
-            .await
+        self.ingest_attested(
+            p,
+            repo,
+            t,
+            blob,
+            names,
+            source,
+            prio,
+            hold,
+            Vec::new(),
+            upstream_meta,
+        )
+        .await
     }
 
     /// [`Repos::ingest`] with verified attestations of the file `names.2`:
@@ -869,6 +882,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         prio: i64,
         hold: bool,
         attestations: Vec<PendingAttestation>,
+        upstream_meta: Option<&serde_json::Value>,
     ) -> Result<Uploaded> {
         let (package, version, filename) = names;
         let package = package.to_owned();
@@ -957,6 +971,14 @@ impl<S: Store + Send + Sync> Repos<S> {
                     if let Some(obj) = facts.as_object_mut() {
                         obj.insert("sidecars".to_owned(), serde_json::Value::Object(named));
                     }
+                }
+                // Story 9.2: what the upstream said of a proxied file, kept
+                // with its facts for a type that renders from it.
+                if t.keeps_upstream_meta()
+                    && let Some(meta) = upstream_meta.filter(|m| !m.is_null())
+                    && let Some(obj) = facts.as_object_mut()
+                {
+                    obj.insert("upstream".to_owned(), meta.clone());
                 }
                 Ok((v, facts))
             }
@@ -1503,7 +1525,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// The names a repository's root lists: its open packages and, for a
     /// proxy in `upstream` index mode, the packages observed upstream; a
     /// virtual's, those its members resolve.
-    async fn package_names(&self, repo: &Repository) -> Result<Vec<String>> {
+    pub(crate) async fn package_names(&self, repo: &Repository) -> Result<Vec<String>> {
         if repo.kind == RepoKind::Virtual {
             return self.virtual_live_names(repo).await;
         }
@@ -1575,10 +1597,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let assembled = self.assemble_live(repo, &t, &ctx, &names, seq).await?;
                 // Story 9.1: documents a native type derives from its
                 // assembled aggregates (Julia's registry tarball).
-                // Not a virtual's: it lists its members' documents, never
-                // a merge of them (E09 Notes; story 9.2).
-                let derived = if t.derived_doc_keys().is_empty() || repo.kind == RepoKind::Virtual {
+                // A virtual's come from its members' own, each listed,
+                // never a merge of them (E09 Notes; story 9.2).
+                let derived = if t.derived_doc_keys().is_empty() {
                     Vec::new()
+                } else if repo.kind == RepoKind::Virtual {
+                    let members = self.live_member_roots(repo, &t).await?;
+                    let call_ctx = ctx.clone();
+                    self.with_type(&t, move |t| t.derive_virtual_root(&call_ctx, &members))
+                        .await
+                        .map_err(types::TypeError::into_render_error)?
                 } else {
                     let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
                     self.with_type(&t, move |t| t.derive_root(&call_ctx, &call_docs))
@@ -1885,7 +1913,7 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// The previous assembled doc under `key` and its layout, when the
     /// layout describes that doc (else `None`: every part is read).
-    async fn previous_layout(
+    pub(crate) async fn previous_layout(
         &self,
         repo: &Repository,
         key: &str,
@@ -2633,7 +2661,7 @@ pub(crate) fn layouts(
 
 /// The bytes `at` names in a previous body; `None` when they are not
 /// there (review F17: a corrupt layout is a miss, never a panic).
-fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
+pub(crate) fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
     let end = at.offset.checked_add(at.len)?;
     body.get(at.offset..end).map(<[u8]>::to_vec)
 }

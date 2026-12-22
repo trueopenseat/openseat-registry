@@ -164,6 +164,21 @@ pub trait UpstreamCodec: Send + Sync {
     /// `current` from the index, `known` as recorded before. The default
     /// keeps what the index lists; a type whose index omits older files
     /// that stay downloadable (CRAN's `Archive/`) carries them over.
+    /// Native only (story 9.2): an index document that only names the
+    /// indexes to read (a Pkg server's `registries`: one registry tarball
+    /// path per line). `Some(hrefs)`, each resolved against `url` and read
+    /// in its place on the upstream's origin; `None`: `body` is the index.
+    fn index_redirects(&self, _url: &str, _body: &[u8]) -> Option<Vec<String>> {
+        None
+    }
+    /// Native only (story 9.2): the files of `package` named by the name
+    /// alone, without reading an upstream document (a Julia artifact,
+    /// `artifact-<tree hash>`, is `{base}/artifact/<tree hash>`). `Some`:
+    /// observed as listed, with no upstream read, and left alone by index
+    /// syncs; `None`: an ordinary package.
+    fn synthesize(&self, _base: &str, _package: &str) -> Option<Vec<UpstreamEntry>> {
+        None
+    }
     fn sync_merge(
         &self,
         _base: &str,
@@ -1483,6 +1498,25 @@ pub struct DerivedKeys {
     pub grace_ms: i64,
 }
 
+/// A member of a virtual as its derived root documents see it
+/// ([`RepoType::derive_virtual_root`]; story 9.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberRoot {
+    /// The member's own live render context (its base path, id and
+    /// parameters), whichever view of the virtual renders.
+    pub ctx: RenderCtx,
+    /// The member's assembled aggregate documents for the view rendered
+    /// (live: as its last root render stored them; dated: as of the day),
+    /// each holding only the parts of packages the virtual's and the
+    /// member's allowlists let through.
+    pub assembled: Vec<Doc>,
+    /// The `(package, purl)` of every file the member claims (a current
+    /// decision that is not `rejected`; dated: of the names claimed by
+    /// the day), allowlists applied: a quarantined package still holds its
+    /// name and identity.
+    pub claimed: Vec<(String, String)>,
+}
+
 /// A rendered document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Doc {
@@ -1603,6 +1637,38 @@ pub trait RepoType: Send + Sync + 'static {
     /// deleted once older than the pattern's grace.
     fn derived_doc_keys(&self) -> Vec<DerivedKeys> {
         Vec::new()
+    }
+    /// Native only (story 9.2): the root documents of a virtual derived
+    /// from its members' (Julia: each member's registry, listed side by
+    /// side and never merged, a later member's leaving out what an earlier
+    /// member holds: code review 9.1 F151), `members` in the virtual's
+    /// order. Asked of live and dated virtual root renders, in place of
+    /// [`RepoType::derive_root`], whose keys ([`RepoType::derived_doc_keys`])
+    /// it writes. None by default.
+    fn derive_virtual_root(
+        &self,
+        _ctx: &RenderCtx,
+        _members: &[MemberRoot],
+    ) -> Result<Vec<Doc>, TypeError> {
+        Ok(Vec::new())
+    }
+    /// Native only (story 9.2): whether a proxied file keeps what its
+    /// upstream observation said of it (the entry's `meta`) in its stored
+    /// facts, under `upstream`, so renders of every view read the
+    /// upstream's own metadata of a fetched file (Julia: the registry's
+    /// deps, compat and identity). `false` by default: a fetched file's
+    /// facts are the type's alone (the live upstream-mode view adds
+    /// `upstream` on its own).
+    fn keeps_upstream_meta(&self) -> bool {
+        false
+    }
+    /// Native only (story 9.2): the HTTP/1 reason phrase of an error
+    /// response, for clients that print the status line and not the body
+    /// (Pkg 1.13: `RequestError: HTTP/1.1 403 artifact.quarantined`).
+    /// `None` (the default): the canonical phrase. Visible ASCII and
+    /// spaces only; anything else is dropped by the host.
+    fn status_reason(&self, _e: &Error) -> Option<String> {
+        None
     }
     /// Native only (E08 story 8.2): what the package document `body` a
     /// client sent for `package` asks, given the versions the repository

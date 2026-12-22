@@ -89,6 +89,7 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["stream",
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
+hyper = { version = "1", default-features = false, features = ["http1"] }
 base64 = "0.22"
 getrandom = "0.3"
 futures-channel = "0.3"

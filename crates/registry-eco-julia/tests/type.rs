@@ -309,7 +309,15 @@ fn routes_cover_the_pkg_protocol() {
     let m = match_route(t.routes(), Method::Put, "upload/AcmeUtils/0.3.0").unwrap();
     assert_eq!(m.filename(), "AcmeUtils-0.3.0.tar.gz");
     assert!(get("info/refs").is_err());
-    assert!(get("artifact/abc").is_err(), "story 9.2");
+    // Story 9.2: an artifact is the one file of its pseudo-package.
+    let h = "0123456789abcdef0123456789abcdef01234567";
+    let m = get(&format!("artifact/{h}")).unwrap();
+    assert!(matches!(m.kind, RouteKind::BlobAt { .. }));
+    assert_eq!(m.param("package"), format!("artifact-{h}"));
+    assert_eq!(m.param("version"), h);
+    assert_eq!(m.filename(), format!("{h}.tar.gz"));
+    assert!(t.normalise_name(&format!("artifact-{h}")).is_ok());
+    assert!(t.normalise_name("artifact-xyz").is_err());
 }
 
 /// Code review 9.1 F154: a registry name is one `\w+` word, folded from

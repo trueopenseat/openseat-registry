@@ -10,7 +10,7 @@
 
 use crate::settings::RepoSettings;
 use crate::types::{RepoType, UpstreamCodec, UpstreamEntry};
-use crate::upstream::{file_url_allowed, resolve, unreachable};
+use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
 use crate::{Repos, Served};
 use registry_blob::ByteRange;
 use registry_lifecycle::Source;
@@ -430,6 +430,25 @@ impl<S: Store + Send + Sync> Repos<S> {
             .upstream_url
             .as_deref()
             .ok_or_else(|| kind_mismatch(repo))?;
+        // Story 9.2: files named by the package's name alone (a Julia
+        // artifact) are observed as named, without an upstream read; the
+        // fetch finds out whether the upstream has them.
+        if let Some(entries) = codec.synthesize(base, package) {
+            let doc = format!("{base}/");
+            let files: Vec<ObservedFile> = entries
+                .into_iter()
+                .filter(|e| file_url_allowed(base, &resolve(&doc, &e.url)))
+                .map(|e| observed(&doc, e))
+                .collect();
+            let mut ob = Outbox::new();
+            ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
+            let found = !files.is_empty();
+            self.store
+                .observe_upstream(repo.id, package, &files, ob, self.clock.now())
+                .await?;
+            (self.notify_jobs)();
+            return Ok(found);
+        }
         // An upstream with one index (CRAN `PACKAGES`) is read whole by the
         // repository's sync, once per metadata refresh, never once per
         // package: a package's current files are what the sync recorded.
@@ -614,29 +633,55 @@ impl<S: Store + Send + Sync> Repos<S> {
         // (review F3): what is known under one stays as it is, as a
         // per-package listing the upstream lost takes nothing away.
         let mut missing: Vec<&str> = Vec::new();
+        let max = codec.max_doc().unwrap_or(0).max(self.proxy.max_doc);
         for url in &urls {
             let Some(body) = self
                 .upstream
-                .get_doc(
-                    base,
-                    url,
-                    codec.max_doc().unwrap_or(0).max(self.proxy.max_doc),
-                    codec.accept(),
-                )
+                .get_doc(base, url, max, codec.accept())
                 .await?
             else {
                 missing.push(url.rsplit_once('/').map_or(url.as_str(), |(dir, _)| dir));
                 continue;
             };
-            found = true;
-            let parsed = codec
-                .parse_index_at(url, &body)
-                .map_err(|e| unreachable(url, format!("{}: {}", e.code, e.message)))?;
-            for (name, entries) in parsed {
-                let files = index.entry(name).or_default();
-                for e in entries {
-                    if !files.iter().any(|(_, f)| f.filename == e.filename) {
-                        files.push((url.clone(), e));
+            // Story 9.2: a document naming the indexes to read (a Pkg
+            // server's `registries`): each is read in its place, on the
+            // upstream's own origin only.
+            let docs: Vec<(String, Vec<u8>)> = match codec.index_redirects(url, &body) {
+                None => vec![(url.clone(), body)],
+                Some(hrefs) => {
+                    let mut docs = Vec::new();
+                    for href in hrefs {
+                        let target = resolve(url, &href);
+                        if !file_url_allowed(base, &target) || !same_origin(base, &target) {
+                            tracing::warn!(repo = %repo.id, "an upstream index named off the upstream's origin was ignored");
+                            continue;
+                        }
+                        let Some(b) = self
+                            .upstream
+                            .get_doc(base, &target, max, codec.accept())
+                            .await?
+                        else {
+                            return Err(unreachable(&target, "the index it names is gone"));
+                        };
+                        docs.push((target, b));
+                    }
+                    if docs.is_empty() {
+                        return Err(unreachable(url, "it names no index"));
+                    }
+                    docs
+                }
+            };
+            for (url, body) in docs {
+                found = true;
+                let parsed = codec
+                    .parse_index_at(&url, &body)
+                    .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
+                for (name, entries) in parsed {
+                    let files = index.entry(name).or_default();
+                    for e in entries {
+                        if !files.iter().any(|(_, f)| f.filename == e.filename) {
+                            files.push((url.clone(), e));
+                        }
                     }
                 }
             }
@@ -665,6 +710,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut changed = false;
         for name in names {
             if t.normalise_name(&name).ok().as_deref() != Some(name.as_str()) {
+                continue;
+            }
+            // Files named by their name alone (story 9.2: a Julia artifact)
+            // are no index's: a sync leaves them as they are.
+            if codec.synthesize(base, &name).is_some() {
                 continue;
             }
             let current: Vec<UpstreamEntry> = index
@@ -1712,6 +1762,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 source,
                 prio,
                 false,
+                Some(&file.meta),
             )
             .await;
         match done {
