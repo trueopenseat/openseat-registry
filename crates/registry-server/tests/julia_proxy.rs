@@ -184,12 +184,12 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         assert!(reg.files("general-proxy", "Dep").await.is_empty());
         // An artifact the upstream does not have; a hosted repository's.
         let unknown = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(
-            reg.get(&format!("/default/internal-jl/artifact/{}", g.artifact))
-                .await
-                .status,
-            StatusCode::NOT_FOUND
-        );
+        let hosted = reg
+            .get(&format!("/default/internal-jl/artifact/{}", g.artifact))
+            .await;
+        let unknown_path = reg.get("/default/internal-jl/no/such/path").await;
+        assert_eq!(hosted.status, StatusCode::NOT_FOUND);
+        assert_eq!(hosted.body, unknown_path.body, "as an unknown path");
         let none = get_settled(&reg, &format!("/default/general-proxy/artifact/{unknown}")).await;
         assert_ne!(none.status, StatusCode::OK);
         reg.stop().await;

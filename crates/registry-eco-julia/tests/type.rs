@@ -280,6 +280,18 @@ fn errors_are_plain_text_and_not_found_is_one_body() {
         "no such index document",
     ));
     assert_eq!(a, b);
+    // Story 9.2: a file it does not have (a hosted repository's artifact).
+    let c = t.shape_error(&Error::new(RegistryCode::ArtifactNotFound, "no such file"));
+    assert_eq!(a, c);
+    assert_eq!(
+        t.status_reason(&Error::new(RegistryCode::ArtifactNotFound, "x")),
+        None
+    );
+    assert_eq!(
+        t.status_reason(&Error::new(RegistryCode::ArtifactQuarantined, "x"))
+            .as_deref(),
+        Some("artifact.quarantined")
+    );
     assert_eq!(a.content_type, "text/plain; charset=utf-8");
     let q = t.shape_error(&Error::new(
         RegistryCode::ArtifactQuarantined,

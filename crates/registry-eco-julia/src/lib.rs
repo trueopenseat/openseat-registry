@@ -406,7 +406,11 @@ impl RepoType for JuliaType {
     /// Pkg prints a failed download's status line and never its body: the
     /// code goes there too (`HTTP/1.1 403 artifact.quarantined`).
     fn status_reason(&self, e: &Error) -> Option<String> {
-        (e.code != RegistryCode::RequestNotFound).then(|| e.code.as_str().to_owned())
+        (!matches!(
+            e.code,
+            RegistryCode::RequestNotFound | RegistryCode::ArtifactNotFound
+        ))
+        .then(|| e.code.as_str().to_owned())
     }
 
     fn render_root(&self, _ctx: &RenderCtx, _packages: &[String]) -> Result<Vec<Doc>, TypeError> {
@@ -423,7 +427,12 @@ impl RepoType for JuliaType {
     /// bytes, so a tree hash this repository does not hold answers as an
     /// unknown path does.
     fn shape_error(&self, e: &Error) -> ShapedError {
-        let body = if e.code == RegistryCode::RequestNotFound {
+        // Story 9.2: a file this repository does not have (an artifact a
+        // hosted repository never holds) is the same bytes too.
+        let body = if matches!(
+            e.code,
+            RegistryCode::RequestNotFound | RegistryCode::ArtifactNotFound
+        ) {
             "not found\n".to_owned()
         } else {
             let mut m = e.message.clone();

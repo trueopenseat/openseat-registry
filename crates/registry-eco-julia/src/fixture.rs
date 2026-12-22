@@ -280,7 +280,9 @@ impl UpstreamRegistry {
         vers: &[&(Pkg, bool)],
         entries: impl Fn(&Pkg) -> Vec<(String, String)>,
     ) -> String {
-        let mut groups: Vec<(String, String, Vec<(String, String)>)> = Vec::new();
+        // (low version, high version, the entries they share)
+        type Group = (String, String, Vec<(String, String)>);
+        let mut groups: Vec<Group> = Vec::new();
         for (p, _) in vers {
             let e = entries(p);
             let base = crate::name::base_version(&p.version);
