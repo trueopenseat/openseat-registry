@@ -21,9 +21,12 @@
 //!   the vulnerability is still there).
 //! - A requested version with no OSV verdict here (not scanned, only a
 //!   failed or erroring scan, not listed by the view, an unfetched proxy
-//!   file) is never reported clean: it gets an `info` advisory
-//!   [`UNSCANNED_PREFIX`]`<name>@<version>`, which `npm audit` prints and,
-//!   at its default audit level (`low`), does not fail on.
+//!   file) is never reported clean: it gets a `low` advisory
+//!   [`UNSCANNED_PREFIX`]`<name>@<version>`, and the answer names those
+//!   versions in an `npm-notice` header, which npm prints as a notice.
+//!   `low` fails `npm audit` at its default level; `--audit-level
+//!   moderate` keeps it a warning. (`info` would be npm's warning level,
+//!   but npm 12's report crashes when every advisory is `info`.)
 //! - A version the live view no longer lists because its current
 //!   decision is quarantined is answered from that file's verdicts, so a
 //!   malicious version already installed is reported as such.
@@ -43,6 +46,42 @@ pub const API_NAME: &str = "advisories";
 pub const OSV_REPORT: &str = "application/vnd.osv+json";
 /// The id prefix of a not-scanned advisory.
 pub const UNSCANNED_PREFIX: &str = "OPENSEAT-UNSCANNED-";
+/// The npm severity of a not-scanned advisory.
+pub const UNSCANNED_SEVERITY: &str = "low";
+
+/// A bulk answer: npm's body, and the `name@version`s it reports as not
+/// scanned (in request order).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub body: Value,
+    pub unscanned: Vec<String>,
+}
+
+impl Answer {
+    /// The `npm-notice` text naming the versions reported as not
+    /// scanned (at most five, then a count), if any: printable ASCII only.
+    pub fn notice(&self) -> Option<String> {
+        let n = self.unscanned.len();
+        if n == 0 {
+            return None;
+        }
+        let mut named: Vec<&str> = self.unscanned.iter().take(5).map(String::as_str).collect();
+        let more = format!("and {} more", n - named.len());
+        if n > named.len() {
+            named.push(&more);
+        }
+        let text = format!(
+            "OpenSeat: {n} package version{} without an OSV verdict here, reported as not scanned: {}",
+            if n == 1 { "" } else { "s" },
+            named.join(", ")
+        );
+        Some(
+            text.chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .collect(),
+        )
+    }
+}
 /// The largest request body read (as sent, compressed or not).
 pub const MAX_BODY: usize = 4 << 20;
 /// The largest decoded request.
@@ -64,8 +103,11 @@ fn invalid(problem: &str) -> Error {
 }
 
 fn too_large(limit: usize) -> Error {
-    Error::new(RegistryCode::RequestTooLarge, "the audit request is too large")
-        .with_detail(json!({ "limit": limit }))
+    Error::new(
+        RegistryCode::RequestTooLarge,
+        "the audit request is too large",
+    )
+    .with_detail(json!({ "limit": limit }))
 }
 
 /// Reads npm's bulk request: `{name: [version, …]}`, as sent with
@@ -191,7 +233,11 @@ pub fn npm_range(record: &Value, ecosystem: &str, name: &str) -> Option<String> 
                     // An open interval before another `introduced` stays
                     // open (OSV: affected from there on).
                     if let Some(s) = start.take() {
-                        parts.push(if s == "0" { "*".to_owned() } else { format!(">={s}") });
+                        parts.push(if s == "0" {
+                            "*".to_owned()
+                        } else {
+                            format!(">={s}")
+                        });
                     }
                     if ok(i) {
                         start = Some(i.to_owned());
@@ -210,7 +256,11 @@ pub fn npm_range(record: &Value, ecosystem: &str, name: &str) -> Option<String> 
                 }
             }
             if let Some(s) = start {
-                parts.push(if s == "0" { "*".to_owned() } else { format!(">={s}") });
+                parts.push(if s == "0" {
+                    "*".to_owned()
+                } else {
+                    format!(">={s}")
+                });
             }
         }
     }
@@ -257,8 +307,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         view: &View,
         request: &BTreeMap<String, BTreeSet<String>>,
         package_url: &(dyn Fn(&str) -> String + Send + Sync),
-    ) -> Result<Value> {
+    ) -> Result<Answer> {
         let mut out = Map::new();
+        let mut unscanned = Vec::new();
         let mut reports: HashMap<Digest, Option<OsvReport>> = HashMap::new();
         for (name, versions) in request {
             let files = self.view_files(repo, view, name).await?;
@@ -279,6 +330,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .await?;
                 }
                 if !scanned {
+                    unscanned.push(format!("{name}@{version}"));
                     let id = format!("{UNSCANNED_PREFIX}{name}@{version}");
                     let mut body = Map::new();
                     body.insert("id".to_owned(), id.clone().into());
@@ -290,9 +342,12 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .into(),
                     );
                     body.insert("url".to_owned(), package_url(name).into());
-                    body.insert("severity".to_owned(), "info".into());
+                    body.insert("severity".to_owned(), UNSCANNED_SEVERITY.into());
                     body.insert("cwe".to_owned(), json!([]));
-                    body.insert("cvss".to_owned(), json!({ "score": 0, "vectorString": null }));
+                    body.insert(
+                        "cvss".to_owned(),
+                        json!({ "score": 0, "vectorString": null }),
+                    );
                     body.insert("openseat_status".to_owned(), "unscanned".into());
                     advisories.insert(
                         id,
@@ -311,7 +366,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 );
             }
         }
-        Ok(Value::Object(out))
+        Ok(Answer {
+            body: Value::Object(out),
+            unscanned,
+        })
     }
 
     /// Adds the findings of `digest`'s OSV verdicts to `advisories`;
@@ -340,13 +398,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                 continue;
             }
             scanned = true;
-            let findings = v.envelope["findings"].as_array().cloned().unwrap_or_default();
+            let findings = v.envelope["findings"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if findings.is_empty() {
                 continue;
             }
-            if !reports.contains_key(&report) {
-                let parsed = self.read_osv_report(report).await;
-                reports.insert(report, parsed);
+            if let std::collections::hash_map::Entry::Vacant(e) = reports.entry(report) {
+                e.insert(self.read_osv_report(report).await);
             }
             let parsed = reports.get(&report).and_then(Option::as_ref);
             for f in findings {
@@ -365,7 +425,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                     let title = f["message"].as_str().filter(|m| !m.is_empty());
                     body.insert(
                         "title".to_owned(),
-                        title.map_or_else(|| format!("{id} affects {name}"), str::to_owned).into(),
+                        title
+                            .map_or_else(|| format!("{id} affects {name}"), str::to_owned)
+                            .into(),
                     );
                     body.insert(
                         "url".to_owned(),
@@ -379,7 +441,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                     // The envelope's `cvss` is a vector; no score is
                     // computed here.
                     let vector = f["cvss"].as_str().map_or(Value::Null, |s| s.into());
-                    body.insert("cvss".to_owned(), json!({ "score": 0, "vectorString": vector }));
+                    body.insert(
+                        "cvss".to_owned(),
+                        json!({ "score": 0, "vectorString": vector }),
+                    );
                     if let Some(aliases) = f["aliases"].as_array().filter(|a| !a.is_empty()) {
                         body.insert("aliases".to_owned(), Value::Array(aliases.clone()));
                     }
@@ -429,7 +494,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         version: &str,
     ) -> Result<Vec<Digest>> {
         let repos: Vec<Repository> = if repo.kind == RepoKind::Virtual {
-            self.members(repo).await?.into_iter().map(|m| m.repo).collect()
+            self.members(repo)
+                .await?
+                .into_iter()
+                .map(|m| m.repo)
+                .collect()
         } else {
             vec![repo.clone()]
         };
@@ -439,7 +508,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             loop {
                 let page = self
                     .store
-                    .list_decisions(r.id, Some(name), Some(DecisionState::Quarantined), after, 200)
+                    .list_decisions(
+                        r.id,
+                        Some(name),
+                        Some(DecisionState::Quarantined),
+                        after,
+                        200,
+                    )
                     .await?;
                 let Some(last) = page.last() else { break };
                 after = Some(last.id);
@@ -487,12 +562,30 @@ mod tests {
         assert_eq!(parse_request(&gz(body), Some("gzip")).unwrap(), plain);
         assert_eq!(parse_request(body, Some("identity")).unwrap(), plain);
         let code = |r: Result<_>| r.unwrap_err().code;
-        assert_eq!(code(parse_request(body, Some("br"))), RegistryCode::RequestInvalid);
-        assert_eq!(code(parse_request(body, Some("gzip"))), RegistryCode::RequestInvalid);
-        assert_eq!(code(parse_request(b"[]", None)), RegistryCode::RequestInvalid);
-        assert_eq!(code(parse_request(br#"{"a":"1"}"#, None)), RegistryCode::RequestInvalid);
-        assert_eq!(code(parse_request(br#"{"a":[1]}"#, None)), RegistryCode::RequestInvalid);
-        assert_eq!(code(parse_request(br#"{"":["1"]}"#, None)), RegistryCode::RequestInvalid);
+        assert_eq!(
+            code(parse_request(body, Some("br"))),
+            RegistryCode::RequestInvalid
+        );
+        assert_eq!(
+            code(parse_request(body, Some("gzip"))),
+            RegistryCode::RequestInvalid
+        );
+        assert_eq!(
+            code(parse_request(b"[]", None)),
+            RegistryCode::RequestInvalid
+        );
+        assert_eq!(
+            code(parse_request(br#"{"a":"1"}"#, None)),
+            RegistryCode::RequestInvalid
+        );
+        assert_eq!(
+            code(parse_request(br#"{"a":[1]}"#, None)),
+            RegistryCode::RequestInvalid
+        );
+        assert_eq!(
+            code(parse_request(br#"{"":["1"]}"#, None)),
+            RegistryCode::RequestInvalid
+        );
         assert_eq!(
             code(parse_request(&vec![b' '; MAX_BODY + 1], None)),
             RegistryCode::RequestTooLarge
@@ -501,11 +594,17 @@ mod tests {
             .map(|i| (format!("p{i}"), json!(["1.0.0"])))
             .collect();
         let many = serde_json::to_vec(&Value::Object(many)).unwrap();
-        assert_eq!(code(parse_request(&many, None)), RegistryCode::RequestTooLarge);
+        assert_eq!(
+            code(parse_request(&many, None)),
+            RegistryCode::RequestTooLarge
+        );
         // A gzip bomb stops at the decoded limit.
         let bomb = gz(&vec![b' '; MAX_DECODED + 10]);
         assert!(bomb.len() < MAX_BODY);
-        assert_eq!(code(parse_request(&bomb, Some("gzip"))), RegistryCode::RequestTooLarge);
+        assert_eq!(
+            code(parse_request(&bomb, Some("gzip"))),
+            RegistryCode::RequestTooLarge
+        );
     }
 
     #[test]
@@ -528,19 +627,27 @@ mod tests {
         let pkg = json!({ "ecosystem": "npm", "name": "lodash" });
         let r = |events: Value| {
             npm_range(
-                &record(json!([{ "package": pkg, "ranges": [{ "type": "SEMVER", "events": events }] }])),
+                &record(
+                    json!([{ "package": pkg, "ranges": [{ "type": "SEMVER", "events": events }] }]),
+                ),
                 "npm",
                 "lodash",
             )
         };
-        assert_eq!(r(json!([{"introduced":"0"},{"fixed":"4.17.21"}])).as_deref(), Some("<4.17.21"));
+        assert_eq!(
+            r(json!([{"introduced":"0"},{"fixed":"4.17.21"}])).as_deref(),
+            Some("<4.17.21")
+        );
         assert_eq!(
             r(json!([{"introduced":"1.0.0"},{"fixed":"1.2.3"},{"introduced":"2.0.0-rc.1"},{"last_affected":"2.0.1"}]))
                 .as_deref(),
             Some(">=1.0.0 <1.2.3 || >=2.0.0-rc.1 <=2.0.1")
         );
         assert_eq!(r(json!([{"introduced":"0"}])).as_deref(), Some("*"));
-        assert_eq!(r(json!([{"introduced":"3.1.0"}])).as_deref(), Some(">=3.1.0"));
+        assert_eq!(
+            r(json!([{"introduced":"3.1.0"}])).as_deref(),
+            Some(">=3.1.0")
+        );
         // Not SemVer: no range (the requested versions stand).
         assert_eq!(r(json!([{"introduced":"0"},{"fixed":"4.17 beta"}])), None);
         // Explicit versions; other packages, ecosystems and GIT ranges ignored.
@@ -550,7 +657,10 @@ mod tests {
             { "package": { "ecosystem": "PyPI", "name": "lodash" }, "versions": ["8.8.8"] },
             { "package": pkg, "ranges": [{ "type": "GIT", "events": [{"introduced":"abc"}] }] },
         ]));
-        assert_eq!(npm_range(&rec, "npm", "lodash").as_deref(), Some("1.0.0 || 1.0.1"));
+        assert_eq!(
+            npm_range(&rec, "npm", "lodash").as_deref(),
+            Some("1.0.0 || 1.0.1")
+        );
         assert_eq!(npm_range(&record(json!([])), "npm", "lodash"), None);
     }
 
@@ -568,6 +678,27 @@ mod tests {
             versions: BTreeSet::from(["1.0.0".to_owned(), "1.0.1".to_owned()]),
         };
         assert_eq!(a.finish()["vulnerable_versions"], "1.0.0 || 1.0.1");
+    }
+
+    #[test]
+    fn notices_name_the_unscanned_versions() {
+        let a = |n: usize| Answer {
+            body: json!({}),
+            unscanned: (0..n).map(|i| format!("p{i}@1.0.0")).collect(),
+        };
+        assert_eq!(a(0).notice(), None);
+        assert_eq!(
+            a(1).notice().as_deref(),
+            Some(
+                "OpenSeat: 1 package version without an OSV verdict here, reported as not scanned: p0@1.0.0"
+            )
+        );
+        assert!(a(7).notice().unwrap().ends_with("p4@1.0.0, and 2 more"));
+        let odd = Answer {
+            body: json!({}),
+            unscanned: vec!["caf\u{e9}\n@1".to_owned()],
+        };
+        assert!(odd.notice().unwrap().ends_with("caf@1"));
     }
 
     #[test]

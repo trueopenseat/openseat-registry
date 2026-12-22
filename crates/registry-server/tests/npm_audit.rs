@@ -44,11 +44,19 @@ async fn virtual_npm(reg: &Reg, name: &str, members: &[&str]) {
 
 /// The advisories of `name` in a bulk answer.
 fn advisories<'a>(v: &'a Value, name: &str) -> Vec<&'a Value> {
-    v[name].as_array().map(|a| a.iter().collect()).unwrap_or_default()
+    v[name]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
 }
 
 fn ok(r: &Resp) -> Value {
-    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
     r.json()
 }
 
@@ -102,7 +110,8 @@ async fn wait_decision(reg: &Reg, id: &str, what: &str, check: impl Fn(&Value) -
 /// still published) and 4.17.21 is clean; the bulk answer lists the
 /// advisory for 4.17.20 with its id, severity, title, URL and range, and
 /// nothing for 4.17.21, on the hosted, virtual and both dated paths; a
-/// version without an OSV verdict here is a not-scanned `info` advisory;
+/// version without an OSV verdict here is a not-scanned `low` advisory
+/// and an `npm-notice`;
 /// the answer follows the repository's visibility, writes nothing, and
 /// refuses bad requests npm-shaped.
 #[tokio::test(flavor = "multi_thread")]
@@ -120,9 +129,17 @@ async fn crit1_crit2_bulk_advisories_project_recorded_osv_verdicts() {
         npm::publish(&reg, "secret", &Pkg::new("lodash", "4.17.20")).await;
         // Flagged is an annotation (AD-6): published, installable.
         let d = reg.decision(&vulnerable).await;
-        assert_eq!((d["state"].as_str(), d["flagged"].as_bool()), (Some("published"), Some(true)), "{d}");
+        assert_eq!(
+            (d["state"].as_str(), d["flagged"].as_bool()),
+            (Some("published"), Some(true)),
+            "{d}"
+        );
         let d = reg.decision(&fixed).await;
-        assert_eq!((d["state"].as_str(), d["flagged"].as_bool()), (Some("published"), Some(false)), "{d}");
+        assert_eq!(
+            (d["state"].as_str(), d["flagged"].as_bool()),
+            (Some("published"), Some(false)),
+            "{d}"
+        );
         let tgz = npm::tarball_path("js", &Pkg::new("lodash", "4.17.20"));
         assert_eq!(reg.get(&tgz).await.status, StatusCode::OK);
         // The day closes with both listed.
@@ -153,17 +170,40 @@ async fn crit1_crit2_bulk_advisories_project_recorded_osv_verdicts() {
             let unknown = advisories(&v, "not-here");
             assert_eq!(unknown.len(), 1, "{base}: {v}");
             assert_eq!(unknown[0]["id"], "OPENSEAT-UNSCANNED-not-here@1.0.0");
-            assert_eq!(unknown[0]["severity"], "info");
+            assert_eq!(unknown[0]["severity"], "low");
+            assert_eq!(
+                r.header("npm-notice"),
+                Some(
+                    "OpenSeat: 1 package version without an OSV verdict here, reported as not scanned: not-here@1.0.0"
+                ),
+                "{base}"
+            );
             assert_eq!(unknown[0]["vulnerable_versions"], "1.0.0");
-            assert!(unknown[0]["title"].as_str().unwrap().starts_with("Not scanned"));
+            assert!(
+                unknown[0]["title"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Not scanned")
+            );
         }
         // Clean alone: an empty answer (npm reads it as no advisories).
-        let v = ok(&osv::bulk(&reg, "/default/js", None, &json!({ "lodash": ["4.17.21"] })).await);
-        assert_eq!(v, json!({}));
+        let r = osv::bulk(&reg, "/default/js", None, &json!({ "lodash": ["4.17.21"] })).await;
+        assert_eq!(ok(&r), json!({}));
+        assert_eq!(r.header("npm-notice"), None);
         // A version the repository lists only on a later day is unknown
         // to the earlier day.
-        let v = ok(&osv::bulk(&reg, &format!("/default/js@{DAY}"), None, &json!({ "later": ["1.0.0"] })).await);
-        assert_eq!(advisories(&v, "later")[0]["severity"], "info", "{v}");
+        let v = ok(&osv::bulk(
+            &reg,
+            &format!("/default/js@{DAY}"),
+            None,
+            &json!({ "later": ["1.0.0"] }),
+        )
+        .await);
+        assert_eq!(
+            advisories(&v, "later")[0]["id"],
+            "OPENSEAT-UNSCANNED-later@1.0.0",
+            "{v}"
+        );
         let v = ok(&osv::bulk(&reg, "/default/js", None, &json!({ "later": ["1.0.0"] })).await);
         assert_eq!(v, json!({}), "scanned clean live");
 
@@ -190,17 +230,35 @@ async fn crit1_crit2_bulk_advisories_project_recorded_osv_verdicts() {
         let r = reg.send(reg.http.post(&url).body("not json")).await;
         npm_error(&r, StatusCode::BAD_REQUEST, "request.invalid");
         let r = reg
-            .send(reg.http.post(&url).header("content-encoding", "br").body("{}"))
+            .send(
+                reg.http
+                    .post(&url)
+                    .header("content-encoding", "br")
+                    .body("{}"),
+            )
             .await;
         npm_error(&r, StatusCode::BAD_REQUEST, "request.invalid");
         let r = reg
-            .send(reg.http.post(&url).header("content-encoding", "gzip").body("{}"))
+            .send(
+                reg.http
+                    .post(&url)
+                    .header("content-encoding", "gzip")
+                    .body("{}"),
+            )
             .await;
         npm_error(&r, StatusCode::BAD_REQUEST, "request.invalid");
-        let r = reg.send(reg.http.post(&url).body(vec![b' '; (4 << 20) + 1])).await;
+        let r = reg
+            .send(reg.http.post(&url).body(vec![b' '; (4 << 20) + 1]))
+            .await;
         npm_error(&r, StatusCode::PAYLOAD_TOO_LARGE, "request.too_large");
-        let r = reg.get("/default/js/-/npm/v1/security/advisories/bulk").await;
-        npm_error(&r, StatusCode::METHOD_NOT_ALLOWED, "request.method_not_allowed");
+        let r = reg
+            .get("/default/js/-/npm/v1/security/advisories/bulk")
+            .await;
+        npm_error(
+            &r,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "request.method_not_allowed",
+        );
         reg.stop().await;
     }
 }
@@ -223,7 +281,10 @@ async fn crit3_crit4_a_feed_hit_quarantines_an_npm_version_everywhere() {
         virtual_npm(&reg, "all", &["js"]).await;
         let p = Pkg::new("@acme/utils", "1.0.0");
         let id = npm::publish(&reg, "js", &p).await;
-        let digest = reg.decision(&id).await["artifact"]["digest"].as_str().unwrap().to_owned();
+        let digest = reg.decision(&id).await["artifact"]["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         clock.set(midnight() + DAY_MS + HOUR);
         npm::publish(&reg, "js", &Pkg::new("later", "1.0.0")).await;
         reg.wait_closed(DAY).await;
@@ -234,10 +295,22 @@ async fn crit3_crit4_a_feed_hit_quarantines_an_npm_version_everywhere() {
         let dated_doc = format!("/default/js@{DAY}/@acme%2futils");
         let (alice, alice_tok) = reader(&reg, "alice", "default/js").await;
         let (bob, bob_tok) = reader(&reg, "bob", "default/all").await;
-        assert_eq!(get_as(&reg, &hosted_path, &alice_tok).await.status, StatusCode::OK);
-        assert_eq!(get_as(&reg, &virtual_path, &bob_tok).await.status, StatusCode::OK);
+        assert_eq!(
+            get_as(&reg, &hosted_path, &alice_tok).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_as(&reg, &virtual_path, &bob_tok).await.status,
+            StatusCode::OK
+        );
         assert_eq!(reg.get(&dated_path).await.status, StatusCode::OK);
-        let v = ok(&osv::bulk(&reg, "/default/js", None, &json!({ "@acme/utils": ["1.0.0"] })).await);
+        let v = ok(&osv::bulk(
+            &reg,
+            "/default/js",
+            None,
+            &json!({ "@acme/utils": ["1.0.0"] }),
+        )
+        .await);
         assert_eq!(v, json!({}), "clean before the feed hit");
 
         let seq = reg.last_seq().await;
@@ -293,10 +366,15 @@ async fn crit3_crit4_a_feed_hit_quarantines_an_npm_version_everywhere() {
                 .iter()
                 .find(|r| r["principal"]["id"] == user.as_str())
                 .unwrap_or_else(|| panic!("{user} in {who}"));
-            assert!(row["at"].as_str().is_some_and(|t| t.starts_with("20")), "{row}");
+            assert!(
+                row["at"].as_str().is_some_and(|t| t.starts_with("20")),
+                "{row}"
+            );
             assert!(row["repo"] == repo || row["served_repo"] == repo, "{row}");
         }
-        let ev = reg.admin_get(&format!("/api/v1/digests/{digest}/evidence")).await;
+        let ev = reg
+            .admin_get(&format!("/api/v1/digests/{digest}/evidence"))
+            .await;
         assert_eq!(ev.status, StatusCode::OK);
         let text = String::from_utf8_lossy(&ev.body).into_owned();
         assert!(text.contains(&alice) && text.contains(&bob));
@@ -310,10 +388,17 @@ async fn crit3_crit4_a_feed_hit_quarantines_an_npm_version_everywhere() {
             .wait_json_admin(&path, |v| v["downloads"].as_i64().unwrap_or(0) >= 3)
             .await;
         assert_eq!(audit["unbacked_downloads"], 0, "{audit}");
-        assert!(audit["by_basis"]["backed"].as_i64().unwrap() >= 3, "{audit}");
+        assert!(
+            audit["by_basis"]["backed"].as_i64().unwrap() >= 3,
+            "{audit}"
+        );
         // A project that installed it is told what it holds: live (from
         // the quarantined file's verdict), virtual and dated.
-        for base in ["/default/js".to_owned(), "/default/all".to_owned(), format!("/default/js@{DAY}")] {
+        for base in [
+            "/default/js".to_owned(),
+            "/default/all".to_owned(),
+            format!("/default/js@{DAY}"),
+        ] {
             let v = ok(&osv::bulk(&reg, &base, None, &json!({ "@acme/utils": ["1.0.0"] })).await);
             let a = advisories(&v, "@acme/utils");
             assert_eq!(a.len(), 1, "{base}: {v}");
