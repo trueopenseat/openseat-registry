@@ -20,7 +20,7 @@
 mod common;
 
 use common::julia::{self, CORE, Registry, UTILS, core, utils};
-use common::julia_upstream::FakePkgServer;
+use common::julia_upstream::{DEP, EX, general};
 use common::{Backend, Reg, backends};
 use registry_eco_julia::fixture::*;
 use registry_types::time::{OffsetClock, parse_utc_date};
@@ -32,69 +32,9 @@ use std::time::Duration;
 const DAY: &str = "2030-03-10";
 const HOUR: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
-const EX: &str = "4bd1f9c2-6a3e-4c5d-8e7f-0a1b2c3d4e5f";
-const DEP: &str = "5ce2a0d3-7b4f-4d6e-9f80-1b2c3d4e5f60";
-const HELLO: &str = "6df3b1e4-8c50-4e7f-a091-2c3d4e5f6071";
 
 fn midnight() -> i64 {
     parse_utc_date(DAY).unwrap()
-}
-
-/// What the fixture General holds.
-struct General {
-    up: FakePkgServer,
-    /// Tree hashes by `name version`.
-    trees: std::collections::BTreeMap<String, String>,
-    artifact: String,
-    artifact_bytes: Vec<u8>,
-}
-
-impl General {
-    fn tree(&self, name: &str, version: &str) -> &str {
-        &self.trees[&format!("{name} {version}")]
-    }
-}
-
-/// A fixture General: `Dep`, `Example` (0.1.0 yanked, 0.2.0 depending on
-/// `Dep`, a `0.3.0+0` build) and `HelloArt`, whose `Artifacts.toml` names
-/// one platform-independent artifact.
-async fn general() -> General {
-    let up = FakePkgServer::start().await;
-    let (artifact, artifact_bytes) = artifact(&[
-        file("share/hello.txt", "hello from an artifact\n"),
-        Member::File {
-            path: "bin/hello".into(),
-            mode: 0o755,
-            bytes: b"#!/bin/sh\necho hello\n".to_vec(),
-        },
-    ]);
-    up.add_artifact(&artifact, artifact_bytes.clone());
-    let mut trees = std::collections::BTreeMap::new();
-    let pkgs = [
-        Pkg::new("Dep", DEP, "0.1.0"),
-        Pkg::new("Example", EX, "0.1.0").dep("Dep", DEP, Some("0.1")),
-        Pkg::new("Example", EX, "0.2.0").dep("Dep", DEP, Some("0.1")),
-        Pkg::new("Example", EX, "0.3.0+0").compat("julia", "1.6"),
-        Pkg::new("HelloArt", HELLO, "1.0.0").with(file(
-            "Artifacts.toml",
-            &artifacts_toml(
-                "hello",
-                &artifact,
-                "http://127.0.0.1:9/hello.tar.gz",
-                &common::sha256_hex(&artifact_bytes),
-            ),
-        )),
-    ];
-    for p in &pkgs {
-        trees.insert(format!("{} {}", p.name, p.version), up.add(p));
-    }
-    up.yank("Example", "0.1.0");
-    General {
-        up,
-        trees,
-        artifact,
-        artifact_bytes,
-    }
 }
 
 /// A registry over `scanners`, its clock at `at` (ms).

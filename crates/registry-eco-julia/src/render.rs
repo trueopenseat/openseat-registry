@@ -329,10 +329,14 @@ impl Identity {
         pkgs.iter()
             .map(|p| &p["registry"])
             .find_map(|r| {
+                let name = r["name"].as_str()?.to_owned();
                 Some(Self {
                     uuid: name::uuid(r["uuid"].as_str()?)?,
-                    name: r["name"].as_str()?.to_owned(),
-                    description: r["description"].as_str().unwrap_or_default().to_owned(),
+                    description: format!(
+                        "{name}, as OpenSeat Registry {} mirrors it",
+                        ctx.base_path
+                    ),
+                    name,
                 })
             })
             .unwrap_or_else(|| Self::hosted(ctx))

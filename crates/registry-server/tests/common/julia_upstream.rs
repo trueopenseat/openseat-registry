@@ -12,7 +12,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use registry_eco_julia::fixture::{Pkg, UpstreamRegistry, tree_hash_of};
+use registry_eco_julia::fixture::{
+    self as fx, Member, Pkg, UpstreamRegistry, artifacts_toml, tree_hash_of,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,9 @@ struct Inner {
     /// Bytes served in place of a hash's own.
     swapped: Mutex<BTreeMap<String, Vec<u8>>>,
     file_delay_ms: AtomicU64,
+    /// Registry files served in place of the built registry's (a
+    /// recorded sample of the real General).
+    raw: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
     hits: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -95,6 +100,11 @@ impl FakePkgServer {
             .insert(hash.to_owned(), bytes);
     }
 
+    /// Serves a registry of exactly these files (path → bytes).
+    pub fn serve_registry_files(&self, files: BTreeMap<String, Vec<u8>>) {
+        *self.inner.raw.lock().unwrap() = Some(files);
+    }
+
     pub fn delay_files(&self, ms: u64) {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
     }
@@ -121,7 +131,21 @@ fn hit(inner: &Inner, path: String) {
 }
 
 fn current(inner: &Inner) -> (String, Vec<u8>) {
-    let (hash, bytes) = inner.registry.lock().unwrap().tarball();
+    let raw = inner.raw.lock().unwrap().clone();
+    let (hash, bytes) = match raw {
+        Some(files) => {
+            let hash = registry_eco_julia::tree::tree_of_files(files.iter().map(|(p, b)| {
+                (
+                    p.as_str(),
+                    registry_eco_julia::tree::MODE_FILE,
+                    b.as_slice(),
+                )
+            }))
+            .unwrap();
+            (hash, registry_eco_julia::render::tarball(&files).unwrap())
+        }
+        None => inner.registry.lock().unwrap().tarball(),
+    };
     inner
         .tarballs
         .lock()
@@ -133,7 +157,13 @@ fn current(inner: &Inner) -> (String, Vec<u8>) {
 async fn registries(State(inner): State<Arc<Inner>>) -> Response {
     hit(&inner, "/registries".to_owned());
     let (hash, _) = current(&inner);
-    let uuid = inner.registry.lock().unwrap().uuid.clone();
+    let raw_uuid = inner.raw.lock().unwrap().as_ref().and_then(|f| {
+        let t: toml::Table = String::from_utf8_lossy(f.get("Registry.toml")?)
+            .parse()
+            .ok()?;
+        t.get("uuid")?.as_str().map(str::to_owned)
+    });
+    let uuid = raw_uuid.unwrap_or_else(|| inner.registry.lock().unwrap().uuid.clone());
     format!("/registry/{uuid}/{hash}\n").into_response()
 }
 
@@ -172,4 +202,65 @@ async fn file(
 
 async fn artifact(State(inner): State<Arc<Inner>>, Path(hash): Path<String>) -> Response {
     serve(&inner, format!("/artifact/{hash}"), &hash).await
+}
+
+pub const EX: &str = "4bd1f9c2-6a3e-4c5d-8e7f-0a1b2c3d4e5f";
+pub const DEP: &str = "5ce2a0d3-7b4f-4d6e-9f80-1b2c3d4e5f60";
+pub const HELLO: &str = "6df3b1e4-8c50-4e7f-a091-2c3d4e5f6071";
+
+/// What the fixture General holds.
+pub struct General {
+    pub up: FakePkgServer,
+    /// Tree hashes by `name version`.
+    pub trees: std::collections::BTreeMap<String, String>,
+    pub artifact: String,
+    pub artifact_bytes: Vec<u8>,
+}
+
+impl General {
+    pub fn tree(&self, name: &str, version: &str) -> &str {
+        &self.trees[&format!("{name} {version}")]
+    }
+}
+
+/// A fixture General: `Dep`, `Example` (0.1.0 yanked, 0.2.0 depending on
+/// `Dep`, a `0.3.0+0` build) and `HelloArt`, whose `Artifacts.toml` names
+/// one platform-independent artifact.
+pub async fn general() -> General {
+    let up = FakePkgServer::start().await;
+    let (artifact, artifact_bytes) = fx::artifact(&[
+        fx::file("share/hello.txt", "hello from an artifact\n"),
+        Member::File {
+            path: "bin/hello".into(),
+            mode: 0o755,
+            bytes: b"#!/bin/sh\necho hello\n".to_vec(),
+        },
+    ]);
+    up.add_artifact(&artifact, artifact_bytes.clone());
+    let mut trees = std::collections::BTreeMap::new();
+    let pkgs = [
+        Pkg::new("Dep", DEP, "0.1.0"),
+        Pkg::new("Example", EX, "0.1.0").dep("Dep", DEP, Some("0.1")),
+        Pkg::new("Example", EX, "0.2.0").dep("Dep", DEP, Some("0.1")),
+        Pkg::new("Example", EX, "0.3.0+0").compat("julia", "1.6"),
+        Pkg::new("HelloArt", HELLO, "1.0.0").with(fx::file(
+            "Artifacts.toml",
+            &artifacts_toml(
+                "hello",
+                &artifact,
+                "http://127.0.0.1:9/hello.tar.gz",
+                &super::sha256_hex(&artifact_bytes),
+            ),
+        )),
+    ];
+    for p in &pkgs {
+        trees.insert(format!("{} {}", p.name, p.version), up.add(p));
+    }
+    up.yank("Example", "0.1.0");
+    General {
+        up,
+        trees,
+        artifact,
+        artifact_bytes,
+    }
 }

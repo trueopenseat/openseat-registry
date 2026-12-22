@@ -155,7 +155,8 @@ fn unpack(body: &[u8]) -> Result<BTreeMap<String, String>, TypeError> {
 }
 
 /// What a registry says of its own identity, as a proxy's registry keeps
-/// it (no `repo`: Pkg must not turn to git past the gate).
+/// it: its UUID and name (no `repo`: Pkg must not turn to git past the
+/// gate).
 fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
     let uuid = registry
         .get("uuid")
@@ -167,11 +168,9 @@ fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
         .and_then(toml::Value::as_str)
         .filter(|n| !n.is_empty())
         .ok_or_else(|| bad("Registry.toml has no name"))?;
-    let mut id = json!({ "uuid": uuid, "name": rname });
-    if let Some(d) = registry.get("description").and_then(toml::Value::as_str) {
-        id["description"] = json!(d);
-    }
-    Ok(id)
+    // Its description is left out: it would be stored with every version
+    // (General's is 400 bytes, times 176 000 versions).
+    Ok(json!({ "uuid": uuid, "name": rname }))
 }
 
 /// Parses a registry tarball into the entries of every version it lists.
