@@ -28,12 +28,17 @@
 //! - A requested version with no OSV verdict here (not scanned, only a
 //!   failed or unsupported scan, which records no verdict, not listed by
 //!   the view, an unfetched proxy file) is never reported clean: it gets
-//!   a `low` advisory [`UNSCANNED_PREFIX`]`<name>@<version>`, and the
-//!   answer names those versions in an `npm-notice` header, which npm
-//!   prints as a notice. `low` fails `npm audit` at its default level;
-//!   `--audit-level moderate` keeps it a warning. (`info` would be npm's
-//!   warning level, but npm 12's report crashes when every advisory is
-//!   `info`.)
+//!   a `low` advisory [`UNSCANNED_PREFIX`]`<name>@<version>` whose
+//!   `vulnerable_versions` is `*`, and the answer names those versions in
+//!   an `npm-notice` header, which npm prints as a notice. `low` fails
+//!   `npm audit` at its default level; `--audit-level moderate` keeps it
+//!   a warning. (`info` would be npm's warning level, but npm 12's report
+//!   crashes when every advisory is `info`.) The range `*` means npm
+//!   offers no fix (`fixAvailable: false`), so `npm audit fix` never moves
+//!   a lockfile to another, equally unscanned version; the cost is that
+//!   every installed version of the name is listed under the marker, and
+//!   no fix is offered for a real advisory on that name meanwhile
+//!   (code review 8.3 F188).
 //! - A version the view does not list because its file's current
 //!   decision holds it back (scanning, awaiting review, quarantined,
 //!   rejected) is answered from that file's verdicts, so a version
@@ -565,7 +570,9 @@ impl Advisory {
         );
         let mut seen = BTreeSet::new();
         parts.retain(|p| seen.insert(p.clone()));
-        let text = if parts.is_empty() {
+        // `*` covers every version: alone it is the same range, and npm
+        // then offers no fix for it (code review 8.3 F188).
+        let text = if parts.is_empty() || parts.iter().any(|p| p == "*") {
             "*".to_owned()
         } else {
             parts.join(" || ")
@@ -661,7 +668,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                         id,
                         Advisory {
                             body,
-                            range: None,
+                            // Every version (code review 8.3 F188):
+                            // npm then offers no fix, so `npm audit fix`
+                            // never moves a lockfile for a marker.
+                            range: Some("*".to_owned()),
                             versions: BTreeSet::from([version.clone()]),
                         },
                     );
@@ -1183,6 +1193,26 @@ mod tests {
             body: Map::new(),
             range: None,
             versions: BTreeSet::from(["latest".to_owned()]),
+        };
+        assert_eq!(a.finish()["vulnerable_versions"], "*");
+    }
+
+    /// Code review 8.3 F188: a not-scanned marker's range is exactly `*`,
+    /// whatever the requested version; `*` absorbs any other part.
+    #[test]
+    fn unscanned_markers_cover_every_version() {
+        for v in ["1.0.0", "1.0.0-", "latest"] {
+            let a = Advisory {
+                body: Map::new(),
+                range: Some("*".to_owned()),
+                versions: BTreeSet::from([v.to_owned()]),
+            };
+            assert_eq!(a.finish()["vulnerable_versions"], "*", "{v}");
+        }
+        let a = Advisory {
+            body: Map::new(),
+            range: Some("*".to_owned()),
+            versions: BTreeSet::from(["1.0.0".to_owned(), "2.0.0".to_owned()]),
         };
         assert_eq!(a.finish()["vulnerable_versions"], "*");
     }

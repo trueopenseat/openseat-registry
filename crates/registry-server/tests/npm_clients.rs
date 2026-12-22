@@ -664,6 +664,7 @@ async fn provenance_with_npm() {
         .unwrap();
         let r = Run {
             ok: o.status.success(),
+            code: o.status.code(),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
             ms: started.elapsed().as_millis(),
@@ -862,6 +863,120 @@ async fn audit_with_npm() {
         assert!(out(&r).contains("npm notice OpenSeat"), "{}", out(&r));
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// Code review 8.3 F188 with the pinned npm: a not-scanned marker covers
+/// every version (`*`), so npm offers no fix for it (`fixAvailable:
+/// false`), `npm audit` exits 1 at the default level and 0 at
+/// `--audit-level moderate` with the notice, and nothing crashes. `npm
+/// audit fix --force` never makes a change for a marker: with an exact
+/// pin the lockfile stays byte-identical through `npm audit fix` and
+/// `--force`; with a caret range `npm audit fix` re-resolves the flagged
+/// package within its declared range, as npm does for every flagged
+/// package whatever its advisory's range (arborist `#queueVulnDependents`,
+/// npm-pick-manifest's non-strict `avoid`), and `--force` then moves it no
+/// further (no semver-major jump).
+#[tokio::test(flavor = "multi_thread")]
+async fn unscanned_markers_steer_no_lockfile() {
+    clients();
+    for b in backends() {
+        // The stub scans every tarball: published and listed, but no OSV
+        // verdict, so every version is not scanned.
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        for v in ["1.0.0", "1.1.0", "2.0.0"] {
+            npm::publish(&reg, "js", &Pkg::new("steady", v)).await;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let crashed = |r: &Run| {
+            let text = out(r);
+            text.contains("is not iterable") || text.contains("TypeError")
+        };
+        let locked = |p: &std::path::Path| {
+            let lock: Value = serde_json::from_str(&lockfile(p, "npm")).unwrap();
+            lock["packages"]["node_modules/steady"]["version"]
+                .as_str()
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let fix = |p: std::path::PathBuf, force: bool| async move {
+            let mut args = vec!["fix"];
+            if force {
+                args.push("--force");
+            }
+            let r = npm_audit(home, &p, false, &args).await;
+            assert!(!crashed(&r), "{args:?}: {}", out(&r));
+            r
+        };
+
+        // An exact pin: the lockfile is byte-identical through both fixes.
+        let exact = project(home, "npm", &registry_url(&reg, "js"), None);
+        let args = [
+            "install",
+            "--no-audit",
+            "--no-fund",
+            "--save-exact",
+            "steady@1.0.0",
+        ];
+        let r = client_run(home, &exact, "npm", args.map(String::from).to_vec()).await;
+        check(b, "npm", "unscanned-install-exact", &r, true);
+        let lock = lockfile(&exact, "npm");
+        for force in [false, true] {
+            let r = fix(exact.clone(), force).await;
+            record(b, "npm", &format!("unscanned-fix-exact-{force}"), &r, true);
+            assert_eq!(
+                lockfile(&exact, "npm"),
+                lock,
+                "npm audit fix (force {force}) changed an exact pin: {}",
+                out(&r)
+            );
+        }
+
+        // A caret range.
+        let p = project(home, "npm", &registry_url(&reg, "js"), None);
+        let r = install(home, &p, "npm", "steady@1.0.0").await;
+        check(b, "npm", "unscanned-install", &r, true);
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(p.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["dependencies"]["steady"], "^1.0.0", "{manifest}");
+        assert_eq!(locked(&p), "1.0.0");
+        let r = npm_audit(home, &p, true, &[]).await;
+        assert!(!crashed(&r), "{}", out(&r));
+        let v: Value = serde_json::from_str(&r.stdout)
+            .unwrap_or_else(|e| panic!("npm audit --json: {e}\n{}", out(&r)));
+        let vuln = &v["vulnerabilities"]["steady"];
+        assert_eq!(vuln["severity"], "low", "{}", r.stdout);
+        assert_eq!(vuln["fixAvailable"], false, "{}", r.stdout);
+        assert_eq!(vuln["via"][0]["range"], "*", "{}", r.stdout);
+        let r = npm_audit(home, &p, false, &[]).await;
+        check(b, "npm", "unscanned-audit-default-level", &r, false);
+        assert_eq!(r.code, Some(1), "{}", out(&r));
+        assert!(!crashed(&r), "{}", out(&r));
+        assert!(out(&r).contains("npm notice OpenSeat"), "{}", out(&r));
+        let r = npm_audit(home, &p, false, &["--audit-level", "moderate"]).await;
+        check(b, "npm", "unscanned-audit-moderate", &r, true);
+        assert_eq!(r.code, Some(0), "{}", out(&r));
+        assert!(out(&r).contains("npm notice OpenSeat"), "{}", out(&r));
+        // `npm audit fix`: within the declared range only (npm's own
+        // re-resolution of a flagged package).
+        let r = fix(p.clone(), false).await;
+        record(b, "npm", "unscanned-fix-caret", &r, true);
+        assert_eq!(locked(&p), "1.1.0", "{}", out(&r));
+        // `--force`: no semver-major move for a marker.
+        let lock = lockfile(&p, "npm");
+        let r = fix(p.clone(), true).await;
+        record(b, "npm", "unscanned-fix-caret-force", &r, true);
+        assert_eq!(
+            lockfile(&p, "npm"),
+            lock,
+            "npm audit fix --force moved a marker: {}",
+            out(&r)
+        );
+        assert_eq!(locked(&p), "1.1.0");
+        reg.stop().await;
     }
 }
 

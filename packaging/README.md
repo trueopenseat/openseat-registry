@@ -210,6 +210,19 @@ for a permit, and one that has not finished within `audit_timeout`
 (default `60s`, the wait included) is `503 request.busy` with
 `Retry-After`. Zero values are refused at load.
 
+A version the registry has no OSV verdict for is answered as a `low`
+advisory `OPENSEAT-UNSCANNED-<name>@<version>` covering every version
+(`*`), with an `npm notice` naming it. `npm audit` therefore exits 1 while
+any audited version has no OSV verdict, which is every version where no OSV
+adapter covers npm repositories; `--audit-level moderate` ignores the
+markers (the notice stays). npm offers no fix for a marker
+(`fixAvailable: false`), so `npm audit fix --force` never acts on one;
+`npm audit fix` only re-resolves a flagged package within its declared
+range, as npm does for any advisory. While a marker is listed for a name,
+npm lists every installed version of that name under it and offers no fix
+for a real advisory on the same name. Fetch the version through the
+repository to get it scanned.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

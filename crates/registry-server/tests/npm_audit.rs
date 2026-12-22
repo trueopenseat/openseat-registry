@@ -178,7 +178,7 @@ async fn crit1_crit2_bulk_advisories_project_recorded_osv_verdicts() {
                 ),
                 "{base}"
             );
-            assert_eq!(unknown[0]["vulnerable_versions"], "1.0.0");
+            assert_eq!(unknown[0]["vulnerable_versions"], "*");
             assert!(
                 unknown[0]["title"]
                     .as_str()
@@ -428,7 +428,7 @@ async fn crit3_crit4_a_feed_hit_quarantines_an_npm_version_everywhere() {
             assert_eq!(a.len(), 1, "{base}: {v}");
             assert_eq!(a[0]["id"], "MAL-2026-8301");
             assert_eq!(a[0]["severity"], "critical");
-            assert_eq!(a[0]["vulnerable_versions"], "* || 1.0.0");
+            assert_eq!(a[0]["vulnerable_versions"], "*");
         }
         reg.stop().await;
     }
@@ -468,7 +468,7 @@ async fn a_listed_version_scanned_only_by_another_adapter_is_not_scanned() {
         assert_eq!(a.len(), 1, "{v}");
         assert_eq!(a[0]["id"], "OPENSEAT-UNSCANNED-only-stub@1.0.0");
         assert_eq!(a[0]["severity"], "low");
-        assert_eq!(a[0]["vulnerable_versions"], "1.0.0");
+        assert_eq!(a[0]["vulnerable_versions"], "*");
         assert_eq!(
             r.header("npm-notice"),
             Some(
