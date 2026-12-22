@@ -59,7 +59,10 @@ async fn crit1_a_source_fallback_builds_on_demand_dependencies_first() {
         up.add_package("depa", "1.0", "");
         up.add_package("depb", "1.0", "");
         up.add_package("appr", "1.0", "Imports: depa, depb\n");
-        let (reg, _clock) = sched::start(b, &["4.5"], "", "", None).await;
+        // No ranked tier: a day's ranking running after the first
+        // download below would rank appr (downloads so far) and build it.
+        let policy = r#"policy = ["hosted", "on_demand"]"#;
+        let (reg, _clock) = sched::start(b, &["4.5"], policy, "", None).await;
         sched::proxy(&reg, "cran-proxy", &up.url).await;
         let ppm = ppm_path("cran-proxy", "appr", "1.0");
         reg.wait_text(&ppm, |_| true).await;
@@ -89,6 +92,20 @@ async fn crit1_a_source_fallback_builds_on_demand_dependencies_first() {
             assert_eq!(j["priority"], priority::BUILD_ON_DEMAND, "{p}");
             assert_eq!(j["payload"]["r_minor"], "4.5", "{p}");
             assert_eq!(parked(j), p == "appr", "{p}: {j}");
+        }
+        // Story 6.2 review F236: a demand names one version; the ranking's
+        // `*` (or none) records nothing.
+        let demand = reg.jobs("build.demand").await;
+        let id = demand[0]["id"].as_str().unwrap().parse().unwrap();
+        let job = reg.state().store.job(id).await.unwrap().unwrap();
+        for (field, value) in [("version", "*"), ("version", ""), ("package", "")] {
+            let mut bad = job.clone();
+            bad.payload[field] = json!(value);
+            let ob = reg.state().builds.demand(&bad).await.unwrap();
+            assert!(
+                ob.builds.is_empty() && ob.jobs.is_empty(),
+                "{field}={value:?}: {ob:#?}"
+            );
         }
         // Story 6.2 review F227 (Boundary): what the build planned to
         // fetch is pre-scan work, below the client's own first fetch.

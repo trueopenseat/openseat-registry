@@ -15,7 +15,9 @@
 //!   negative cache) or enqueued at its tier's band, parked until the keys
 //!   it reaches are built and blocked (`blocked_by`) by one that failed;
 //!   watches plan it again when a missing, blocking or LinkingTo
-//!   dependency is published.
+//!   dependency is published. Those plans, the ranking's and F69's are
+//!   re-plans (`build.plan:<id>:replan`): only a publication or a
+//!   quarantine fires watches and re-renders the listings it holds.
 //! - [`Builds::accept`] checks a runner's result against its job and its
 //!   uploaded outputs, records the key (first result wins; waiting builds
 //!   are released or blocked there) and publishes the key's binary into
