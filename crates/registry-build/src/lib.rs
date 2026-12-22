@@ -432,6 +432,10 @@ impl<S: Store + Send + Sync> Builds<S> {
         let rules = sysreqs::rules();
         let mut order: Vec<&str> = g.order.iter().map(String::as_str).collect();
         order.push(&a.package);
+        let reaches: HashMap<&str, BTreeSet<String>> = order
+            .iter()
+            .map(|n| (*n, deps::reach(n, &g.needs)))
+            .collect();
         for ((target, minor), tier) in wants {
             let Some(t) = self.cfg.targets.iter().find(|t| &t.name == target) else {
                 tracing::info!(%target, "a build wanted on a target that is not enabled");
@@ -445,13 +449,16 @@ impl<S: Store + Send + Sync> Builds<S> {
             let mut keys: HashMap<&str, (String, Option<BuildState>)> = HashMap::new();
             for name in &order {
                 let n = &g.nodes[*name];
-                let reach = deps::reach(name, &g.needs);
-                let inputs: Vec<BuildInput> = g
-                    .order
+                // Everything it reaches, in install order (the planned
+                // source too, when a cycle leads back to it).
+                let reach = &reaches[*name];
+                let reached: Vec<&str> = order
                     .iter()
-                    .filter(|p| reach.contains(p.as_str()))
-                    .map(|p| g.nodes[p.as_str()].input.clone())
+                    .copied()
+                    .filter(|p| reach.contains(*p))
                     .collect();
+                let inputs: Vec<BuildInput> =
+                    reached.iter().map(|p| g.nodes[*p].input.clone()).collect();
                 let desc = &n.facts["extra"]["description"];
                 let key_linking_to: key::LinkingTo = deps::linking_to(desc)
                     .into_iter()
@@ -486,14 +493,21 @@ impl<S: Store + Send + Sync> Builds<S> {
                     }
                     None => {
                         let mut waits: Vec<BuildDep> = Vec::new();
-                        for p in g.order.iter().filter(|p| reach.contains(p.as_str())) {
-                            let (k, s) = &keys[p.as_str()];
+                        for p in &reached {
+                            // A dependency in a cycle with this package is
+                            // installed, never waited on (both would wait).
+                            let Some((k, s)) = keys.get(*p) else {
+                                continue;
+                            };
+                            if reaches.get(*p).is_some_and(|r| r.contains(*name)) {
+                                continue;
+                            }
                             if *s != Some(BuildState::Built) {
                                 // A new version of a dependency not built
                                 // (yet, or failed: R2 "until its inputs
                                 // change") plans this again.
                                 watch(&mut ob, p);
-                                let x = &g.nodes[p.as_str()].input;
+                                let x = &g.nodes[*p].input;
                                 waits.push(BuildDep {
                                     cache_key: k.clone(),
                                     package: x.package.clone(),
