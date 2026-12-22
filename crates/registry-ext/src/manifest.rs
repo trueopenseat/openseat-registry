@@ -1004,19 +1004,33 @@ mod tests {
         }
     }
 
-    /// The key lists the surface check records are the ones the parser
-    /// takes: every method and kind parses, every name key is known.
+    /// Story 10.1: an aggregate's prefix and suffix are strings of at most
+    /// 4 KiB.
     #[test]
     fn aggregate_frames_are_bounded_strings() {
         let agg = |prefix: Json| {
-            declared(json!({ "aggregates": [{"key": "a.json", "media_type": "t", "prefix": prefix}] }))
+            declared(
+                json!({ "aggregates": [{"key": "a.json", "media_type": "t", "prefix": prefix}] }),
+            )
         };
-        let m = parse(&agg(json!("{\"name\":\"{org}-{repo}\",\"plugins\":[")), &Apis::HOST).unwrap();
+        let m = parse(
+            &agg(json!("{\"name\":\"{org}-{repo}\",\"plugins\":[")),
+            &Apis::HOST,
+        )
+        .unwrap();
         assert_eq!(m.manifest.aggregates[0].suffix, "");
         assert!(parse(&agg(json!(1)), &Apis::HOST).is_err());
-        assert!(parse(&agg(json!("x".repeat(MAX_AGGREGATE_FRAME + 1))), &Apis::HOST).is_err());
+        assert!(
+            parse(
+                &agg(json!("x".repeat(MAX_AGGREGATE_FRAME + 1))),
+                &Apis::HOST
+            )
+            .is_err()
+        );
     }
 
+    /// The key lists the surface check records are the ones the parser
+    /// takes: every method and kind parses, every name key is known.
     #[test]
     fn the_recorded_keys_are_the_parsers() {
         for m in ROUTE_METHODS {

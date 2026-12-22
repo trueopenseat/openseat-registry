@@ -190,11 +190,6 @@ impl Extensions {
         self.bundled.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Whether `name` is served from the binary's own script here.
-    pub fn is_bundled(&self, name: &str) -> bool {
-        self.bundled_set().contains(name)
-    }
-
     /// Adds the bundled types (story 10.1), then the types of
     /// `[extensions.repo_types]`, to `types`: each script is loaded now, so
     /// a bad one stops the start (`config.invalid`). A config type named

@@ -11,7 +11,6 @@ publish.workspace = true
 [dev-dependencies]
 registry-ext = { workspace = true, features = ["test-fixtures"] }
 registry-repo.workspace = true
-registry-types.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 
