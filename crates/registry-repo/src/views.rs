@@ -1198,6 +1198,65 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(Vec::new())
     }
 
+    /// The repository whose decisions answer for `package` (normalised)
+    /// where `view` lists no file of a version (story 8.3 code review
+    /// F161): a hosted or proxy repository itself when its allowlist lets
+    /// the name through; for a virtual, the member the view routes the
+    /// name to as [`Self::virtual_live_files`] (live and imported views)
+    /// or [`Self::dated_files`] (a closed day) resolve it. `None` when the
+    /// virtual's or every member's allowlist refuses the name, or no
+    /// member holds it: a member the view does not route the name to is
+    /// never read.
+    pub(crate) async fn answering_repo(
+        &self,
+        repo: &Repository,
+        view: &View,
+        package: &str,
+    ) -> Result<Option<Repository>> {
+        if repo.kind != RepoKind::Virtual {
+            let s = RepoSettings::parse(repo.kind, &repo.config)?;
+            return Ok(s.allows(package).then(|| repo.clone()));
+        }
+        if let View::Dated(d) = view {
+            let seq = d.last_seq;
+            let at = self.virtual_at(repo, seq).await?;
+            if !at.settings.allows(package) {
+                return Ok(None);
+            }
+            for m in at.members {
+                if !m.settings.allows(package) {
+                    continue;
+                }
+                if !self
+                    .store
+                    .member_files_at(m.repo.id, package, seq)
+                    .await?
+                    .is_empty()
+                    || self
+                        .store
+                        .claims_package(m.repo.id, package, Some(seq))
+                        .await?
+                {
+                    return Ok(Some(m.repo));
+                }
+            }
+            return Ok(None);
+        }
+        if !RepoSettings::parse(repo.kind, &repo.config)?.allows(package) {
+            return Ok(None);
+        }
+        let mut refreshed = false;
+        for m in self.members(repo).await? {
+            if self
+                .live_holds(&m, package, Upstream::Recorded, &mut refreshed)
+                .await?
+            {
+                return Ok(Some(m.repo));
+            }
+        }
+        Ok(None)
+    }
+
     /// The packages of a view at `seq`.
     async fn dated_names(&self, repo: &Repository, seq: i64) -> Result<Vec<String>> {
         let names_of = |id| async move {

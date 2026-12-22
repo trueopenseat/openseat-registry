@@ -197,6 +197,32 @@ decoded (about 2.4 times `limits.max_upload`), so it takes one of the
 upload does; over the limit the client is told to retry (`503
 request.busy`, `Retry-After`).
 
+## Limits: npm audit
+
+`npm audit` sends one bulk advisory request per project. `[limits]
+max_audit_body` (default `4MiB` as sent), `max_audit_decoded` (`16MiB`
+once gzip is decoded) and `max_audit_versions` (`10000`: at most that many
+package names and that many versions) bound it; past them the request is
+`413 request.too_large`, detail `{limit}`, which npm reports as an audit
+endpoint error. Raise them for monorepo-sized lockfiles.
+`max_concurrent_audits` (default `4`) are answered at once; another waits
+for a permit, and one that has not finished within `audit_timeout`
+(default `60s`, the wait included) is `503 request.busy` with
+`Retry-After`. Zero values are refused at load.
+
+A version the registry has no OSV verdict for is answered as a `low`
+advisory `OPENSEAT-UNSCANNED-<name>@<version>` covering every version
+(`*`), with an `npm notice` naming it. `npm audit` therefore exits 1 while
+any audited version has no OSV verdict, which is every version where no OSV
+adapter covers npm repositories; `--audit-level moderate` ignores the
+markers (the notice stays). npm offers no fix for a marker
+(`fixAvailable: false`), so `npm audit fix --force` never acts on one;
+`npm audit fix` only re-resolves a flagged package within its declared
+range, as npm does for any advisory. While a marker is listed for a name,
+npm lists every installed version of that name under it and offers no fix
+for a real advisory on the same name. Fetch the version through the
+repository to get it scanned.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

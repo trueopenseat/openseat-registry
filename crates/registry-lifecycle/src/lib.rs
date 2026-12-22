@@ -4625,7 +4625,7 @@ fn stamp_required(writes: &mut [TransitionWrite], required: &[String]) {
 /// review F1): the latest verdict then is one of the current data,
 /// whatever arrived after it from older data (a slow scan, or a replica
 /// whose feed lags).
-fn current_epoch_first(verdicts: &mut Vec<Verdict>, at: &Epochs) {
+pub fn current_epoch_first(verdicts: &mut Vec<Verdict>, at: &Epochs) {
     let current = |v: &Verdict| {
         at.get(&v.adapter)
             .is_some_and(|(ver, ep)| *ver == v.adapter_version && *ep == v.db_epoch)

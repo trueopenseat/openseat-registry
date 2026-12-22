@@ -725,6 +725,22 @@ pub struct LimitsCfg {
     /// by an upload (its largest stored variant, the new file's facts and
     /// 1 KiB); more is `413 request.too_large`, nothing staged.
     pub max_package_doc: Size,
+    /// Story 8.3 code review F183: npm's bulk advisory request (`npm
+    /// audit`): the largest body read as sent; more is `413
+    /// request.too_large`.
+    pub max_audit_body: Size,
+    /// The largest bulk request once decoded (gzip); more is `413`.
+    pub max_audit_decoded: Size,
+    /// The most package names, and the most versions, one bulk request
+    /// may ask about; more is `413`.
+    pub max_audit_versions: u32,
+    /// Story 8.3 code review F163: bulk requests answered at once; one
+    /// more waits for a permit within `audit_timeout`.
+    pub max_concurrent_audits: u32,
+    /// Story 8.3 code review F163: the longest a bulk request may take,
+    /// its wait for a permit included; past it `503 request.busy` with
+    /// `Retry-After`.
+    pub audit_timeout: Dur,
 }
 
 impl Default for LimitsCfg {
@@ -733,6 +749,23 @@ impl Default for LimitsCfg {
             max_upload: Size(1 << 30),
             max_concurrent_uploads: 4,
             max_package_doc: Size(registry_repo::DEFAULT_MAX_PACKAGE_DOC),
+            max_audit_body: Size(registry_repo::advisories::DEFAULT_MAX_BODY as u64),
+            max_audit_decoded: Size(registry_repo::advisories::DEFAULT_MAX_DECODED as u64),
+            max_audit_versions: registry_repo::advisories::DEFAULT_MAX_VERSIONS as u32,
+            max_concurrent_audits: 4,
+            audit_timeout: Dur::secs(60),
+        }
+    }
+}
+
+impl LimitsCfg {
+    /// The bulk advisory request's limits (`max_audit_*`).
+    pub fn audit(&self) -> registry_repo::advisories::AuditLimits {
+        let size = |s: Size| usize::try_from(s.0).unwrap_or(usize::MAX);
+        registry_repo::advisories::AuditLimits {
+            max_body: size(self.max_audit_body),
+            max_decoded: size(self.max_audit_decoded),
+            max_versions: usize::try_from(self.max_audit_versions).unwrap_or(usize::MAX),
         }
     }
 }
@@ -1348,6 +1381,28 @@ impl Config {
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
         }
+        for (key, size) in [
+            ("limits.max_audit_body", self.limits.max_audit_body),
+            ("limits.max_audit_decoded", self.limits.max_audit_decoded),
+        ] {
+            if size.0 == 0 {
+                return Err(invalid(key, "must be larger than 0B"));
+            }
+        }
+        for (key, n) in [
+            ("limits.max_audit_versions", self.limits.max_audit_versions),
+            (
+                "limits.max_concurrent_audits",
+                self.limits.max_concurrent_audits,
+            ),
+        ] {
+            if n == 0 {
+                return Err(invalid(key, "at least 1"));
+            }
+        }
+        if self.limits.audit_timeout.0.is_zero() {
+            return Err(invalid("limits.audit_timeout", "must be longer than 0"));
+        }
         if self.rescan.max_rate == 0 {
             return Err(invalid("rescan.max_rate", "at least 1"));
         }
@@ -1746,6 +1801,16 @@ mod tests {
         assert_eq!(c.limits.max_upload, Size(1 << 30));
         assert_eq!(c.limits.max_package_doc, Size(64 << 20));
         assert_eq!(c.limits.max_concurrent_uploads, 4);
+        // Story 8.3 code review F183: the audit limits as 8.3 shipped them.
+        assert_eq!(c.limits.max_audit_body, Size(4 << 20));
+        assert_eq!(c.limits.max_audit_decoded, Size(16 << 20));
+        assert_eq!(c.limits.max_audit_versions, 10_000);
+        assert_eq!(c.limits.max_concurrent_audits, 4);
+        assert_eq!(c.limits.audit_timeout, Dur::secs(60));
+        assert_eq!(
+            c.limits.audit(),
+            registry_repo::advisories::AuditLimits::default()
+        );
         assert!(c.check(&[]).is_ok());
         assert_eq!(
             parse(&c.effective_toml()).unwrap(),
@@ -1966,6 +2031,27 @@ mod tests {
         assert_eq!(
             refused_key("[limits]\nmax_concurrent_uploads = 0\n"),
             "limits.max_concurrent_uploads"
+        );
+        for (line, key) in [
+            ("max_audit_body = \"0B\"", "limits.max_audit_body"),
+            ("max_audit_decoded = \"0B\"", "limits.max_audit_decoded"),
+            ("max_audit_versions = 0", "limits.max_audit_versions"),
+            ("max_concurrent_audits = 0", "limits.max_concurrent_audits"),
+            ("audit_timeout = \"0s\"", "limits.audit_timeout"),
+        ] {
+            assert_eq!(refused_key(&format!("[limits]\n{line}\n")), key);
+        }
+        let raised = parse(
+            "[limits]\nmax_audit_body = \"64MiB\"\nmax_audit_decoded = \"256MiB\"\nmax_audit_versions = 100000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            raised.limits.audit(),
+            registry_repo::advisories::AuditLimits {
+                max_body: 64 << 20,
+                max_decoded: 256 << 20,
+                max_versions: 100_000,
+            }
         );
         assert_eq!(
             refused_key(

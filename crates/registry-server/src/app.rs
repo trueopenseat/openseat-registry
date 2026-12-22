@@ -138,6 +138,9 @@ pub struct AppState {
     /// Attestation verifications that may run at once, off the async
     /// runtime (story 7.2 code review F15): one per core.
     pub attest_permits: Arc<tokio::sync::Semaphore>,
+    /// Bulk advisory requests answered at once (story 8.3 code review
+    /// F163; `limits.max_concurrent_audits`).
+    pub audit_permits: Arc<tokio::sync::Semaphore>,
     /// `download_log.trust_forwarded`, parsed.
     pub trusted_proxies: Vec<crate::config::Cidr>,
     /// The embedded OSV adapters running in this process (an operator's
@@ -912,9 +915,13 @@ pub async fn start_with_apis(
     let attest_permits = Arc::new(tokio::sync::Semaphore::new(
         std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
     ));
+    let audit_permits = Arc::new(tokio::sync::Semaphore::new(
+        usize::try_from(config.limits.max_concurrent_audits).unwrap_or(usize::MAX),
+    ));
     let state = Arc::new(AppState {
         trust_root,
         attest_permits,
+        audit_permits,
         config: config.clone(),
         store: store.clone(),
         blobs,

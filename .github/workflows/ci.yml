@@ -306,12 +306,16 @@ jobs:
       # publish, immutability, dist-tags, deprecate, provenance.
       - name: npm publish, dist-tags and provenance (story 8.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_publish --locked
+      # Story 8.3 crit 1-4 (E08 R6, R7): npm's bulk advisories from OSV
+      # verdicts, and UJ-4 npm-shaped with the embedded OSV adapter.
+      - name: npm audit and UJ-4 (story 8.3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test npm_audit --locked
       # Story 8.1 crit 6 (E08 R7): the pinned npm, pnpm and yarn, as real
       # programs, on Postgres (the SQLite runs are in test-sqlite).
       - uses: actions/setup-node@v4
         with:
           node-version: "22.23.5"
-      - name: npm, pnpm and yarn (stories 8.1, 8.2) on Postgres ${{ matrix.postgres }}
+      - name: npm, pnpm and yarn (stories 8.1, 8.2, 8.3) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
       - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
