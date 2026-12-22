@@ -55,6 +55,15 @@ fn osv(dir: &Path) -> String {
     )
 }
 
+/// Releases a held fake engine when dropped.
+struct ReleaseOnDrop(registry_runner::fake::FakeEngine);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 /// A registry building `minors`, its clock at `at` (`None`: the system's).
 async fn start(
     b: Backend,
@@ -808,14 +817,20 @@ async fn crit6_runner_leases_stay_safe() {
     let m = build::single_minor();
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        // Leases must run out here: 2 s whatever the engine.
-        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "2s").await;
+        // Leases must run out here, yet runner B's real build (a real
+        // engine) must keep its own on a loaded CI host: 6 s then, 2 s
+        // with the fake.
+        let ttl = if engine.is_real() { "6s" } else { "2s" };
+        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", ttl).await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
         let token = worker_token(&reg, "runner").await;
         let held = registry_runner::fake::FakeEngine::new();
         held.hold();
+        // A held build blocks a runtime thread: release it however the test
+        // ends, or a failed assertion hangs the run (tokio waits for it).
+        let _release_a = ReleaseOnDrop(held.clone());
         let work_a = tempfile::tempdir().unwrap();
         let a = build::runner(
             &reg,
@@ -848,6 +863,7 @@ async fn crit6_runner_leases_stay_safe() {
         // Runner B waits for the lease to run out and builds (the fake
         // engine holds its build until A's late result is answered).
         let held_b = registry_runner::fake::FakeEngine::new();
+        let _release_b = ReleaseOnDrop(held_b.clone());
         let b_engine = if engine.is_real() {
             engine.engine()
         } else {

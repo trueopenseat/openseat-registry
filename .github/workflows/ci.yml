@@ -463,11 +463,13 @@ jobs:
       # route are server-side and use the fake engine (story 6.1 review
       # F73, F87).
       - name: Build farm on podman
+        timeout-minutes: 40
         run: cargo test -p registry-server --features test-fixtures --locked --test build_farm -- --nocapture
       # Exact names, and exactly one test must pass: a renamed test would
       # otherwise be filtered out and the step pass with none run (story
       # 6.1 review F74).
       - name: PPM crit 1 and UJ-7 on built binaries
+        timeout-minutes: 40
         run: |
           set -o pipefail
           one() { # one <test file> <test name>
