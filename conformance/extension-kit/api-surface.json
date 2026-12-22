@@ -261,6 +261,7 @@
           "api",
           "exemptions",
           "facts",
+          "published",
           "verdicts"
         ],
         "finding": [

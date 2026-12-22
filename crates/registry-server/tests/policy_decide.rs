@@ -31,13 +31,16 @@ egress = "metadata"
 "#;
 
 /// Holds an unlisted licence for review; denies when its context holds
-/// anything but verdicts, facts and exemptions, or lacks either verdict.
+/// anything but verdicts, facts, exemptions and whether the decision is
+/// published (code review 10.1 F282), or lacks either verdict.
 const SCRIPT_A: &str = r#"policy(api = 1)
 
 ALLOWED = ["MIT", "Apache-2.0"]
 
 def decide(ctx):
-    if sorted(ctx.keys()) != ["api", "exemptions", "facts", "verdicts"]:
+    if sorted(ctx.keys()) != ["api", "exemptions", "facts", "published", "verdicts"]:
+        return deny
+    if type(ctx["published"]) != "bool":
         return deny
     if [v["adapter"] for v in ctx["verdicts"]] != ["osv", "stub"]:
         return deny

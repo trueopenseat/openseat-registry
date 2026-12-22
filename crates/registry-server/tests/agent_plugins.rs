@@ -6,14 +6,14 @@
 //!   `plugin.json`, its commands, hooks and MCP servers recorded as facts,
 //!   and moves to `scanning`; malformed archives are refused naming the
 //!   cause; `config.format` is checked at save and fixed;
-//! - crit 2: SkillSpector's static stage (required for the plugin media
-//!   type) and a policy denying high `ai-risk` findings hold a flagged
-//!   plugin back, its finding shown through `/api/v1`; a published plugin
-//!   a rescan flags is quarantined, released by a repository admin's
-//!   exemption with an expiry, and quarantined again at the expiry, the
-//!   marketplace following each step. (A plugin flagged at its *first*
-//!   scan is `rejected`, which E03 AD-67 makes final: releasing it by an
-//!   exemption is the owner's open decision O1 of the story's plan.)
+//! - crit 2 (UJ-6, owner decision F282): SkillSpector's static stage
+//!   (required for the plugin media type) flags Eve's network-calling
+//!   plugin and the policy holds it for review, its finding shown through
+//!   `/api/v1`; Ana cannot approve it while the rules for a published
+//!   file would quarantine it (`409 policy.approval_blocked`); she grants
+//!   an exemption with an expiry and releases it (approve, then publish:
+//!   Eve holds `stage` only); at the expiry it is quarantined and leaves
+//!   the marketplace.
 //! - crit 3: `marketplace.json` lists each plugin's newest version with an
 //!   `archive` source on the same origin pinned by the archive's sha256;
 //! - crit 5: a re-tag is refused `artifact.version_exists` and the
@@ -63,13 +63,15 @@ renew_every = "200ms"
 tick = "300ms"
 "#;
 
-/// The organisation policy: `ai-risk` findings are flags for the
-/// declarative steps, and the `decide()` script denies a high or critical
-/// one no exemption covers (a policy that "denies ai-risk findings of
-/// high severity": the declarative keys have no severity for them).
+/// UJ-6's organisation policy (code review 10.1 F282): an `ai-risk`
+/// finding holds a new plugin for review (the declarative default, made
+/// explicit), and on a published plugin (`ctx["published"]`) the
+/// `decide()` script denies a high or critical one no exemption covers:
+/// published → quarantined. The declarative keys have no severity for
+/// these findings.
 const POLICY: &str = r#"api = 1
 [other_findings]
-"ai-risk" = "flag"
+"ai-risk" = "review"
 [decide]
 script = '''
 policy(api = 1)
@@ -81,6 +83,8 @@ def _exempt(ctx, adapter, f):
     return False
 
 def decide(ctx):
+    if not ctx["published"]:
+        return allow
     for v in ctx["verdicts"]:
         for f in v["findings"]:
             if f["kind"] == "ai-risk" and f["severity"] in ["high", "critical"] and not _exempt(ctx, v["adapter"], f):
@@ -304,6 +308,19 @@ async fn person(
     t.json()["token"].as_str().unwrap().to_owned()
 }
 
+/// Moves decision `id` along `transition` with `token` (api-v1
+/// `transitionDecision`).
+async fn transition_as(reg: &Reg, token: &str, id: &str, transition: &str) -> Resp {
+    let d = reg.decision(id).await;
+    reg.send(
+        reg.http
+            .post(format!("{}/api/v1/decisions/{id}/transitions", reg.base))
+            .bearer_auth(token)
+            .json(&json!({ "transition": transition, "revision": d["revision"] })),
+    )
+    .await
+}
+
 async fn events_of(reg: &Reg, ty: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut cursor = 0;
@@ -465,8 +482,8 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
             "agent-plugin.not_zip",
         );
 
-        // Crit 2, first scan: the network-calling plugin's high ai-risk
-        // finding is denied; never published, its finding shown.
+        // Crit 2: the network-calling plugin's high ai-risk finding holds
+        // it for review; not published, its finding shown.
         record(
             &reg,
             &flagged_digest,
@@ -474,8 +491,7 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
             network_finding(),
         )
         .await;
-        let d = decision_state(&reg, &flagged, "rejected").await;
-        assert_eq!(d["reason"], "lifecycle.policy_denied", "{d}");
+        decision_state(&reg, &flagged, "awaiting_review").await;
         let verdicts = reg
             .admin_get(&format!("/api/v1/decisions/{flagged}"))
             .await
@@ -484,8 +500,8 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         assert!(shown.contains("skillspector:TT3:5f1c2a9e"), "{verdicts}");
         refused(
             &reg.get(&upload_path("plugins", "net-tools", "1.0.0")).await,
-            StatusCode::NOT_FOUND,
-            "artifact.not_found",
+            StatusCode::FORBIDDEN,
+            "artifact.awaiting_review",
         );
 
         // Crit 3: a clean plugin publishes and the marketplace pins it.
@@ -550,24 +566,29 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         }
         assert_eq!(registry_ext::calls(), calls, "serving ran Starlark");
 
-        // Crit 2, rescan: a newer SkillSpector epoch flags data-tools; it
-        // is quarantined and leaves the marketplace.
-        record(&reg, &digest, "skillspector:2.14.0", network_finding()).await;
-        let d = decision_state(&reg, &id, "quarantined").await;
-        assert_eq!(d["reason"], "policy.denied_finding", "{d}");
-        marketplace(&reg, "plugins", |m| entry(m, "data-tools").is_none()).await;
-        // Ana, the repository's admin, grants an exemption with an
-        // expiry; a publisher may not.
+        // Crit 2 continued: Ana, the repository's admin, cannot approve
+        // the held plugin while the rules for a published file would
+        // quarantine it; she grants an exemption with an expiry (a
+        // publisher may not) and releases it.
         let ana = person(
             &reg,
             "ana",
             "repository_maintainer",
             "default/plugins",
-            &[("read", "default/plugins"), ("admin", "default/plugins")],
+            &[
+                ("read", "default/plugins"),
+                ("admin", "default/plugins"),
+                ("approve", "default/plugins"),
+                ("publish", "default/plugins"),
+            ],
         )
         .await;
+        let r = transition_as(&reg, &ana, &flagged, "approve").await;
+        refused(&r, StatusCode::CONFLICT, "policy.approval_blocked");
+        assert_eq!(r.json()["detail"]["published"], true, "{}", r.json());
+        assert_eq!(reg.decision(&flagged).await["state"], "awaiting_review");
         let exemptions = "/api/v1/orgs/default/repos/plugins/exemptions";
-        let grant = json!({ "digest": digest, "finding": "skillspector:TT3:5f1c2a9e",
+        let grant = json!({ "digest": flagged_digest, "finding": "skillspector:TT3:5f1c2a9e",
                             "reason": "the network call is the plugin's documented weather lookup",
                             "expires_in": "7d" });
         let r = reg
@@ -588,23 +609,71 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
             )
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        assert_eq!(r.json()["decision"]["state"], "published", "{}", r.json());
-        let granted_at = clock.now();
-        let m = marketplace(&reg, "plugins", |m| entry(m, "data-tools").is_some()).await;
+        let granted = r.json();
+        // An exemption releases nothing by itself (AD-65): Ana approves,
+        // and, as Eve holds `stage` only (AD-57), publishes.
+        assert_eq!(reg.decision(&flagged).await["state"], "awaiting_review");
+        let r = transition_as(&reg, &ana, &flagged, "approve").await;
+        assert!(r.status.is_success(), "{}", r.json());
+        let d = reg.decision(&flagged).await;
+        assert_eq!(d["state"], "awaiting_review", "{d}");
+        assert_eq!(d["reason"], "auth.publish_required", "{d}");
+        // The publish passes the same check (F282): with the exemption
+        // revoked it is refused; granted again, it publishes.
+        let r = reg
+            .send(
+                reg.http
+                    .delete(format!(
+                        "{}{exemptions}/{}",
+                        reg.base,
+                        granted["id"].as_str().unwrap()
+                    ))
+                    .bearer_auth(&ana),
+            )
+            .await;
         assert_eq!(
-            entry(&m, "data-tools").unwrap()["source"]["sha256"],
-            sha.as_str()
+            r.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(&r.body)
         );
-        // In force just before the expiry; quarantined again after it.
+        let r = transition_as(&reg, &ana, &flagged, "publish").await;
+        refused(&r, StatusCode::CONFLICT, "policy.approval_blocked");
+        assert_eq!(r.json()["detail"]["published"], true, "{}", r.json());
+        let r = reg
+            .send(
+                reg.http
+                    .post(format!("{}{exemptions}", reg.base))
+                    .bearer_auth(&ana)
+                    .json(&grant),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let granted_at = clock.now();
+        let r = transition_as(&reg, &ana, &flagged, "publish").await;
+        assert!(r.status.is_success(), "{}", r.json());
+        decision_state(&reg, &flagged, "published").await;
+        let net_url = upload_path("plugins", "net-tools", "1.0.0");
+        let m = marketplace(&reg, "plugins", |m| entry(m, "net-tools").is_some()).await;
+        assert_eq!(
+            entry(&m, "net-tools").unwrap()["source"]["sha256"],
+            sha256_hex(&plugin("net-tools", "1.0.0", true)).as_str()
+        );
+        assert_eq!(reg.get(&net_url).await.status, StatusCode::OK);
+        // In force just before the expiry; quarantined after it, and gone
+        // from the marketplace.
         clock.set(granted_at + 7 * DAY_MS - HOUR);
         tokio::time::sleep(Duration::from_millis(700)).await;
-        assert_eq!(reg.decision(&id).await["state"], "published");
+        assert_eq!(reg.decision(&flagged).await["state"], "published");
         clock.set(granted_at + 8 * DAY_MS);
-        let d = decision_state(&reg, &id, "quarantined").await;
+        let d = decision_state(&reg, &flagged, "quarantined").await;
         assert_eq!(d["reason"], "policy.denied_finding", "{d}");
-        marketplace(&reg, "plugins", |m| entry(m, "data-tools").is_none()).await;
+        marketplace(&reg, "plugins", |m| {
+            entry(m, "net-tools").is_none() && entry(m, "data-tools").is_some()
+        })
+        .await;
         refused(
-            &reg.get(&url[origin.len()..]).await,
+            &reg.get(&net_url).await,
             StatusCode::FORBIDDEN,
             "artifact.quarantined",
         );
@@ -629,8 +698,7 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         assert_eq!(anon.body, unknown.body, "the uniform 401");
         // An admin reads it (rendered at its first publish, as every
         // root document: an empty new repository has none yet).
-        // (Another plugin: verdicts are per digest, installation-wide, and
-        // data-tools' bytes are flagged now.)
+        // (Another plugin: verdicts are per digest, installation-wide.)
         let r = upload(
             &reg,
             "secret",

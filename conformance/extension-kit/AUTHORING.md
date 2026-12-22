@@ -261,12 +261,14 @@ run on the registry.
 
 A `decide()` script (Policy API v1) declares `policy(api = 1)` and defines
 `decide(ctx)`, answering `allow`, `deny` or `needs_review` from
-`ctx{api, verdicts, facts, exemptions}`. Its project is laid out the same
-way; every case is a `decide` case:
+`ctx{api, verdicts, facts, exemptions, published}`. `published` is true
+when the decision is a published file's (a re-evaluation, where `deny`
+quarantines it, and the rules an approval must pass) and false for a new
+one. Its project is laid out the same way; every case is a `decide` case:
 
 ```json
 {"name": "copyleft-needs-review", "function": "decide",
- "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": []}}}
+ "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": [], "published": false}}}
 ```
 
 `ext golden` and `ext check` work on it unchanged; a golden file holds
