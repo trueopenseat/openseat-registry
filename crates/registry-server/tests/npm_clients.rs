@@ -772,6 +772,25 @@ async fn audit_with_npm() {
             let p = project(home, "npm", &url, None);
             let r = install(home, &p, "npm", "lodash@4.17.20").await;
             check(b, "npm", &format!("audit-install-{repo}"), &r, true);
+            if repo == "npmjs" {
+                // npm may take the tarball from its cache (the same bytes
+                // were installed from `js`), so the proxy's copy is
+                // fetched and scanned by its prescan, in the background:
+                // until that verdict is recorded the version is, rightly,
+                // not scanned there (code review 8.3: a race seen under
+                // load). Wait for the verdict, bounded.
+                let ask = json!({ "lodash": ["4.17.20"] });
+                let mut last = Value::Null;
+                for _ in 0..2400 {
+                    let r = common::osv::bulk(&reg, "/default/npmjs", None, &ask).await;
+                    last = r.json();
+                    if last["lodash"][0]["id"] == GHSA {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert_eq!(last["lodash"][0]["id"], GHSA, "the proxy's verdict: {last}");
+            }
             // Flagged is installable; audit fails naming the advisory.
             let r = npm_audit(home, &p, false, &[]).await;
             check(b, "npm", &format!("audit-vulnerable-{repo}"), &r, false);
