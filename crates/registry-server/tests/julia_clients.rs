@@ -251,6 +251,26 @@ async fn pkg_adds_and_updates_from_a_private_registry_with_refresh() {
         assert!(r.out.contains("GREET AcmeUtils 0.4.0!"), "{}", r.out);
         assert_eq!(issued_access(&reg, seq).await, 0);
 
+        // The `auth.toml` the token API answered, written as it is: Pkg
+        // refreshes before its first request and installs.
+        let issued = work.path().join("issued");
+        write_auth(&issued, &reg.base, created["auth_toml"].as_str().unwrap());
+        let seq = reg.last_seq().await;
+        let r = run_julia(
+            &bin,
+            &issued,
+            &server,
+            ADD,
+            &[&registry.uuid, work.path().join("env1").to_str().unwrap()],
+        )
+        .await;
+        record(
+            json!({ "backend": format!("{b:?}"), "scenario": "the issued auth.toml as it is", "ok": r.ok }),
+        );
+        assert!(r.ok, "{b:?}: {}", r.out);
+        assert!(r.out.contains("GREET AcmeUtils 0.4.0!"), "{}", r.out);
+        assert_eq!(issued_access(&reg, seq).await, 1);
+
         // A depot without credentials: the uniform 401, nothing installed.
         let bare = work.path().join("bare");
         let r = run_julia(

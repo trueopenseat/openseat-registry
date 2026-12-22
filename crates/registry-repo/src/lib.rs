@@ -1319,7 +1319,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let assembled = self.assemble_live(repo, &t, &ctx, &names, seq).await?;
                 // Story 9.1: documents a native type derives from its
                 // assembled aggregates (Julia's registry tarball).
-                let derived = if t.derived_doc_keys().is_empty() {
+                // Not a virtual's: it lists its members' documents, never
+                // a merge of them (E09 Notes; story 9.2).
+                let derived = if t.derived_doc_keys().is_empty() || repo.kind == RepoKind::Virtual {
                     Vec::new()
                 } else {
                     let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
@@ -1472,24 +1474,23 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
-    /// A package's alias docs (story 9.1) that may go when its render no
-    /// longer returns them: those whose file the repository no longer
-    /// claims. One whose file is still claimed but not served (quarantined,
-    /// held) stays, so its path keeps answering as the gate does (`403`)
-    /// rather than as an unknown path.
-    async fn aliases_that_may_go(
+    /// Of a package's alias docs (story 9.1) that its render no longer
+    /// returns, those that go: whose file the repository no longer claims.
+    /// One whose file is still claimed but not served (quarantined, held)
+    /// stays, so its path keeps answering as the gate does (`403`) rather
+    /// than as an unknown path.
+    async fn aliases_that_go(
         &self,
         repo: &Repository,
         pkg: &str,
-        variant: &str,
+        dropped: Vec<IndexDoc>,
     ) -> Result<Vec<String>> {
-        let docs = self.store.index_docs_of_variant(repo.id, variant).await?;
-        if docs.is_empty() {
+        if dropped.is_empty() {
             return Ok(Vec::new());
         }
         let claimed = self.store.claimed_filenames(repo.id, pkg).await?;
         let mut out = Vec::new();
-        for d in docs {
+        for d in dropped {
             let body: serde_json::Value =
                 serde_json::from_slice(&self.doc_bytes(d.digest).await?).unwrap_or_default();
             let still = body["filename"]
@@ -1517,7 +1518,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Story 9.1: the package's alias docs, kept only while its render
         // returns them.
         let alias_variant = format!("alias:{pkg}");
-        let old_aliases = self.aliases_that_may_go(repo, pkg, &alias_variant).await?;
+        let old_aliases = self
+            .store
+            .index_docs_of_variant(repo.id, &alias_variant)
+            .await?;
         let old_parts: Vec<String> = if t.manifest().aggregates.is_empty() {
             Vec::new()
         } else {
@@ -1543,7 +1547,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .delete_index_doc(repo.id, &key, &part_variant, seq)
                     .await?;
             }
-            for key in old_aliases {
+            for key in self.aliases_that_go(repo, pkg, old_aliases).await? {
                 self.store
                     .delete_index_doc(repo.id, &key, &alias_variant, seq)
                     .await?;
@@ -1566,15 +1570,18 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await?;
             }
         }
-        for key in old_aliases {
-            if !docs
-                .iter()
-                .any(|d| d.key == key && d.variant == alias_variant)
-            {
-                self.store
-                    .delete_index_doc(repo.id, &key, &alias_variant, seq)
-                    .await?;
-            }
+        let dropped: Vec<IndexDoc> = old_aliases
+            .into_iter()
+            .filter(|o| {
+                !docs
+                    .iter()
+                    .any(|d| d.key == o.doc_key && d.variant == alias_variant)
+            })
+            .collect();
+        for key in self.aliases_that_go(repo, pkg, dropped).await? {
+            self.store
+                .delete_index_doc(repo.id, &key, &alias_variant, seq)
+                .await?;
         }
         if repo.kind == RepoKind::Virtual {
             self.view_renders
