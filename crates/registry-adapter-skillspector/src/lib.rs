@@ -50,6 +50,16 @@ pub const DEFAULT_MEDIA_TYPE: &str = "application/vnd.openseat.agent.skill";
 /// zip SkillSpector reads whole, its skills, commands and hooks included.
 pub const PLUGIN_MEDIA_TYPE: &str = "application/vnd.openseat.agent.plugin";
 
+/// The MCP server metadata media type (E10 story 10.2, the bundled `mcp`
+/// type), also covered unless configured: a `server.json` SkillSpector
+/// reads as a one-file directory (its descriptions are what an agent is
+/// shown, so prompt injection there is a finding).
+pub const MCP_MEDIA_TYPE: &str = "application/vnd.openseat.mcp.server+json";
+
+/// The largest `server.json` the adapter copies for a scan (the `mcp`
+/// type accepts 32 KiB).
+const MAX_SERVER_JSON: u64 = 1 << 20;
+
 /// A closed local port: the static stage's proxies (egress none).
 pub const NO_NETWORK: &str = "http://127.0.0.1:9";
 
@@ -416,7 +426,12 @@ impl SkillSpector {
     pub fn new(tool: PathBuf) -> Self {
         Self {
             tool,
-            media_types: [DEFAULT_MEDIA_TYPE.to_owned(), PLUGIN_MEDIA_TYPE.to_owned()].into(),
+            media_types: [
+                DEFAULT_MEDIA_TYPE.to_owned(),
+                PLUGIN_MEDIA_TYPE.to_owned(),
+                MCP_MEDIA_TYPE.to_owned(),
+            ]
+            .into(),
             stages: BTreeMap::new(),
             model: None,
             isolation: Isolation::Unisolated,
@@ -472,11 +487,25 @@ impl SkillSpector {
         let dir = std::sync::Arc::new(tempfile::tempdir().map_err(io)?);
         let cancel = Cancel::default();
         let (work, flag) = (dir.clone(), cancel.0.clone());
+        let server_json = job.payload["media_type"] == MCP_MEDIA_TYPE;
         // Unpack (tar.gz) or keep (zip, which SkillSpector reads itself,
-        // within its own bounds).
+        // within its own bounds); a server.json (story 10.2) is scanned as
+        // the one file of a directory.
         let target = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek};
             let mut f = bytes;
+            if server_json {
+                let to = work.path().join("server");
+                std::fs::create_dir(&to)?;
+                let mut out = std::fs::File::create(to.join("server.json"))?;
+                let copied = std::io::copy(&mut (&mut f).take(MAX_SERVER_JSON + 1), &mut out)?;
+                if copied > MAX_SERVER_JSON {
+                    return Err(Unpack::Refused(
+                        "a server.json over 1 MiB is not scanned".to_owned(),
+                    ));
+                }
+                return Ok(to);
+            }
             let mut head = [0u8; 4];
             let n = f.read(&mut head)?;
             f.seek(std::io::SeekFrom::Start(0))?;
