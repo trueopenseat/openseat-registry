@@ -13,8 +13,10 @@
 //! since 2025-10; the pinned copy is `conformance/client/mcp/openapi.json`):
 //! results are ordered by server name, then by version string, both
 //! ascending (as text); `metadata.nextCursor` is `<name>:<version>` of a
-//! page's last result, and a page resumes after that key whether or not
-//! it is still listed.
+//! page's last result (a byte of either outside `[A-Za-z0-9._/-]` written
+//! `~` and two hex digits, code review 10.2: the cursor splits at its one
+//! `:` and reads the same whether or not a client encodes it), and a page
+//! resumes after that key whether or not it is still listed.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -115,44 +117,90 @@ pub struct Query {
     pub updated_since: Option<i64>,
 }
 
-/// Percent-decodes a query-string component (`+` is a space).
-fn decode(s: &str) -> String {
+/// Percent-decodes a query-string component (`+` is a space): `None` for
+/// an escape that is not `%` and two hex digits, or bytes that are not
+/// UTF-8 (code review 10.2: as the host's path decoder refuses them).
+fn decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len() => {
-                match std::str::from_utf8(&b[i + 1..i + 3])
-                    .ok()
-                    .and_then(|h| u8::from_str_radix(h, 16).ok())
-                {
-                    Some(v) => {
-                        out.push(v);
-                        i += 2;
-                    }
-                    None => out.push(b'%'),
+            b'%' => {
+                let hex = b.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
                 }
+                out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                i += 2;
             }
             c => out.push(c),
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 /// A query string's parameters, decoded; the last of a repeated name wins.
-fn params(query: Option<&str>) -> BTreeMap<String, String> {
+fn params(query: Option<&str>) -> Result<BTreeMap<String, String>, Refusal> {
     query
         .unwrap_or("")
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (decode(k), decode(v).chars().take(MAX_VALUE).collect())
+            match (decode(k), decode(v)) {
+                (Some(k), Some(v)) => Ok((k, v.chars().take(MAX_VALUE).collect())),
+                _ => Err(Refusal::BadRequest(
+                    "the query string holds a malformed percent escape or text that is not UTF-8"
+                        .to_owned(),
+                )),
+            }
         })
         .collect()
+}
+
+/// One half of a cursor: each byte outside `[A-Za-z0-9._/-]` written `~`
+/// and two hex digits, so the cursor splits at its one `:` whatever a
+/// type's names and versions hold, and a client that puts it in a query
+/// unencoded (a `+`, `&` or `%` in it) sends what it was given.
+fn cursor_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"._/-".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("~{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The text of a cursor half ([`cursor_part`]); `None` if malformed.
+fn cursor_text(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'~' {
+            let hex = b.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The cursor that resumes after `(name, version)`.
+fn cursor(name: &str, version: &str) -> String {
+    format!("{}:{}", cursor_part(name), cursor_part(version))
 }
 
 /// `include_deleted`, which every read takes: nothing is ever deleted
@@ -171,12 +219,12 @@ impl Query {
     /// The list query of a request's query string; unknown parameters are
     /// ignored, as the official registry ignores them.
     pub fn parse(query: Option<&str>) -> Result<Query, Refusal> {
-        let p = params(query);
+        let p = params(query)?;
         include_deleted(&p)?;
-        let limit = match p.get("limit") {
+        let limit = match p.get("limit").filter(|v| !v.is_empty()) {
             None => DEFAULT_LIMIT,
             Some(v) => match v.parse::<usize>() {
-                Ok(n) if (1..=MAX_LIMIT).contains(&n) => n,
+                Ok(n) if v.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_LIMIT).contains(&n) => n,
                 _ => {
                     return Err(Refusal::BadRequest(format!(
                         "limit must be an integer from 1 to {MAX_LIMIT}, not `{v}`"
@@ -186,10 +234,11 @@ impl Query {
         };
         let cursor = match p.get("cursor").filter(|c| !c.is_empty()) {
             None => None,
-            Some(c) => match c.split_once(':') {
-                Some((n, v)) if !n.is_empty() && !v.is_empty() => {
-                    Some((n.to_owned(), v.to_owned()))
-                }
+            Some(c) => match c
+                .split_once(':')
+                .and_then(|(n, v)| Some((cursor_text(n)?, cursor_text(v)?)))
+            {
+                Some((n, v)) if !n.is_empty() && !v.is_empty() => Some((n, v)),
                 _ => {
                     return Err(Refusal::BadRequest(format!(
                         "cursor `{c}` is not a cursor this registry gave (`<name>:<version>`)"
@@ -259,7 +308,7 @@ pub fn list(entries: &[Entry], q: &Query) -> Value {
         taken.push(e);
     }
     let next = more
-        .then(|| taken.last().map(|e| format!("{}:{}", e.name, e.version)))
+        .then(|| taken.last().map(|e| cursor(&e.name, &e.version)))
         .flatten();
     page(taken.into_iter().map(|e| e.object.clone()).collect(), next)
 }
@@ -270,7 +319,7 @@ fn not_found(name: &str) -> Refusal {
 
 /// Every version of the server `name` (`ServerListResponse`, no cursor).
 pub fn versions(entries: &[Entry], name: &str, query: Option<&str>) -> Result<Value, Refusal> {
-    include_deleted(&params(query))?;
+    include_deleted(&params(query)?)?;
     let of: Vec<Value> = entries
         .iter()
         .filter(|e| e.name == name)
@@ -290,7 +339,7 @@ pub fn version(
     version: &str,
     query: Option<&str>,
 ) -> Result<Value, Refusal> {
-    include_deleted(&params(query))?;
+    include_deleted(&params(query)?)?;
     entries
         .iter()
         .find(|e| {
@@ -479,6 +528,94 @@ mod tests {
         }
         assert_eq!(Query::parse(None).unwrap().limit, DEFAULT_LIMIT);
         assert!(Query::parse(Some("search=+&cursor=&unknown=1")).is_ok());
+    }
+
+    /// Code review 10.2 (B8, E7): an escape is `%` and two hex digits and
+    /// decodes to UTF-8, as the host's path decoder reads one; `limit` is
+    /// digits only, and an empty one is the default, as every other
+    /// parameter's empty value is.
+    #[test]
+    fn query_values_are_read_strictly() {
+        for bad in [
+            "search=%+1ab",
+            "search=%FFabc",
+            "search=abc%2",
+            "search=abc%zz",
+            "limit=%2B5",
+            "limit=-1",
+            "limit= 5",
+        ] {
+            assert!(
+                matches!(Query::parse(Some(bad)), Err(Refusal::BadRequest(_))),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            versions(
+                &corpus(),
+                "io.github.acme/weather",
+                Some("include_deleted=%FF")
+            ),
+            Err(Refusal::BadRequest(_))
+        ));
+        assert_eq!(Query::parse(Some("limit=")).unwrap().limit, DEFAULT_LIMIT);
+        assert_eq!(Query::parse(Some("limit=05")).unwrap().limit, 5);
+        assert_eq!(
+            Query::parse(Some("search=caf%C3%A9"))
+                .unwrap()
+                .search
+                .as_deref(),
+            Some("café")
+        );
+    }
+
+    /// Code review 10.2 (B5, I9, E5): a cursor splits at its one `:` and
+    /// resumes at its key whatever a type's names and versions hold (the
+    /// host's name rule allows `:` in names), and reads the same whether a
+    /// client encodes it in the query or not (a `+` is not a space).
+    #[test]
+    fn a_cursor_resumes_at_its_key_whatever_the_name_and_version_hold() {
+        let lines = [
+            line("a:b/c", "1.0", true, "2026-12-22T10:00:00.000Z"),
+            line("a:b/c", "1:2.0", false, "2026-12-22T10:00:00.000Z"),
+            line("a:b/d", "1.0.0+build", true, "2026-12-22T10:00:00.000Z"),
+            line("a:b/d", "1.0.0+build.2", false, "2026-12-22T10:00:00.000Z"),
+            line("a:b/e", "1.0.0~rc&x", true, "2026-12-22T10:00:00.000Z"),
+            line("a:b/e", "2.0.0", false, "2026-12-22T10:00:00.000Z"),
+        ];
+        let e = parse_corpus(lines.join("\n").as_bytes());
+        let all = keys(&list(&e, &Query::parse(Some("limit=100")).unwrap()));
+        assert_eq!(all.len(), 6);
+        for encoded in [false, true] {
+            let mut seen = Vec::new();
+            let mut next: Option<String> = None;
+            for _ in 0..10 {
+                let query = match &next {
+                    None => "limit=1".to_owned(),
+                    Some(c) if encoded => format!(
+                        "limit=1&cursor={}",
+                        c.bytes().map(|b| format!("%{b:02X}")).collect::<String>()
+                    ),
+                    Some(c) => format!("limit=1&cursor={c}"),
+                };
+                let page = list(&e, &Query::parse(Some(&query)).unwrap());
+                seen.extend(keys(&page));
+                next = page["metadata"]["nextCursor"].as_str().map(str::to_owned);
+                if next.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, all, "encoded: {encoded}");
+        }
+        // The bundled type's names and plain versions keep `name:version`.
+        assert_eq!(
+            cursor("io.github.acme/weather", "1.0.0"),
+            "io.github.acme/weather:1.0.0"
+        );
+        assert!(matches!(
+            Query::parse(Some("cursor=a~zz:1")),
+            Err(Refusal::BadRequest(_))
+        ));
     }
 
     #[test]
