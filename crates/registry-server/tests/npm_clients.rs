@@ -8,7 +8,11 @@
 //! client's timeout (a 503 at the 30 s hold, then npm's own retry served);
 //! story 8.2 crit 6 with npm: publish, republish refused, dist-tag add and
 //! rm under the `dist_tag` grant, deprecate, unpublish refused, and
-//! provenance (`--provenance-file`'s path, then `npm audit signatures`).
+//! provenance (`--provenance-file`'s path, then `npm audit signatures`);
+//! story 8.3 with npm: `npm audit` from OSV verdicts on hosted, proxy,
+//! virtual and dated registries, a version with no verdict never clean,
+//! UJ-4 (`npm ci` and `npm install` of a quarantined version refused 403)
+//! and a 300-dependency audit checked against the OSV data itself.
 //! The clients are installed with the runner's `npm` into
 //! `CARGO_TARGET_TMPDIR` on first use (from registry.npmjs.org: the run
 //! needs it, and fails, never skips, without it). Results are written to
@@ -660,6 +664,7 @@ async fn provenance_with_npm() {
         .unwrap();
         let r = Run {
             ok: o.status.success(),
+            code: o.status.code(),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
             ms: started.elapsed().as_millis(),
@@ -678,6 +683,706 @@ async fn provenance_with_npm() {
             "{}",
             out(&r)
         );
+        reg.stop().await;
+    }
+}
+
+// ---- E08 story 8.3: `npm audit` and UJ-4 with the pinned npm ----------
+
+const AUDIT_DAY: &str = "2030-03-10";
+const GHSA: &str = "GHSA-35jh-r3h4-6jhm";
+
+/// `npm audit [--json] [args]` in `project`.
+async fn npm_audit(
+    home: &std::path::Path,
+    project: &std::path::Path,
+    json: bool,
+    args: &[&str],
+) -> Run {
+    let mut a: Vec<String> = vec!["audit".into()];
+    if json {
+        a.push("--json".into());
+    }
+    a.extend(args.iter().map(|s| (*s).to_owned()));
+    client_run(home, project, "npm", a).await
+}
+
+/// The advisory sources `npm audit --json` reports, by package.
+fn audit_sources(
+    r: &Run,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let v: Value = serde_json::from_str(&r.stdout)
+        .unwrap_or_else(|e| panic!("npm audit --json: {e}\n{}", out(r)));
+    let mut found = std::collections::BTreeMap::new();
+    for (name, vuln) in v["vulnerabilities"].as_object().into_iter().flatten() {
+        for via in vuln["via"].as_array().into_iter().flatten() {
+            if let Some(src) = via["source"].as_str() {
+                found
+                    .entry(name.clone())
+                    .or_insert_with(std::collections::BTreeSet::new)
+                    .insert(src.to_owned());
+            }
+        }
+    }
+    found
+}
+
+async fn create_virtual_npm(reg: &common::Reg, name: &str, members: &[&str]) {
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": "virtual", "repo_type": "npm",
+                    "config": { "members": members } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+}
+
+/// Story 8.3 crit 1 and 2 with the pinned npm: a project holding lodash
+/// 4.17.20 (an OSV `vuln`, flagged, installable) fails `npm audit`, which
+/// names the advisory, through the hosted repository, the npm proxy, a
+/// virtual and a closed dated view; 4.17.21 (clean) passes; a version the
+/// registry has no OSV verdict for is never clean: a notice and a `low`
+/// advisory (a warning at `--audit-level moderate`).
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_with_npm() {
+    clients();
+    for b in backends() {
+        let midnight = parse_utc_date(AUDIT_DAY).unwrap();
+        let db = tempfile::tempdir().unwrap();
+        common::osv::write_entry(db.path(), "lodash.json", &common::osv::lodash_advisory());
+        let feed = common::osv::Feed::start().await;
+        let (reg, clock) = common::osv::start(b, db.path(), &feed, midnight + 22 * HOUR, "").await;
+        let up = FakeNpm::start().await;
+        up.add(&Pkg::new("lodash", "4.17.20"));
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        npm::repo(&reg, "empty", "hosted", "public", json!({})).await;
+        npm::proxy(&reg, "npmjs", &up, json!({})).await;
+        create_virtual_npm(&reg, "all", &["js"]).await;
+        npm::publish(&reg, "js", &Pkg::new("lodash", "4.17.20")).await;
+        npm::publish(&reg, "js", &Pkg::new("lodash", "4.17.21")).await;
+        clock.set(midnight + DAY_MS + HOUR);
+        npm::publish(&reg, "js", &Pkg::new("later", "1.0.0")).await;
+        reg.wait_closed(AUDIT_DAY).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let dated = format!("js@{AUDIT_DAY}");
+        for repo in ["js", "npmjs", "all", dated.as_str()] {
+            let url = registry_url(&reg, repo);
+            let p = project(home, "npm", &url, None);
+            let r = install(home, &p, "npm", "lodash@4.17.20").await;
+            check(b, "npm", &format!("audit-install-{repo}"), &r, true);
+            if repo == "npmjs" {
+                // npm may take the tarball from its cache (the same bytes
+                // were installed from `js`), so the proxy's copy is
+                // fetched and scanned by its prescan, in the background:
+                // until that verdict is recorded the version is, rightly,
+                // not scanned there (code review 8.3: a race seen under
+                // load). Wait for the verdict, bounded.
+                let ask = json!({ "lodash": ["4.17.20"] });
+                let mut last = Value::Null;
+                for _ in 0..2400 {
+                    let r = common::osv::bulk(&reg, "/default/npmjs", None, &ask).await;
+                    last = r.json();
+                    if last["lodash"][0]["id"] == GHSA {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert_eq!(last["lodash"][0]["id"], GHSA, "the proxy's verdict: {last}");
+            }
+            // Flagged is installable; audit fails naming the advisory.
+            let r = npm_audit(home, &p, false, &[]).await;
+            check(b, "npm", &format!("audit-vulnerable-{repo}"), &r, false);
+            let text = out(&r);
+            assert!(
+                text.contains("Command Injection in lodash")
+                    && text.contains(&format!("https://osv.dev/vulnerability/{GHSA}"))
+                    && text.contains("high"),
+                "{repo}: {text}"
+            );
+            let r = npm_audit(home, &p, true, &[]).await;
+            let found = audit_sources(&r);
+            assert_eq!(
+                found
+                    .get("lodash")
+                    .map(|s| s.iter().cloned().collect::<Vec<_>>()),
+                Some(vec![GHSA.to_owned()]),
+                "{repo}: {}",
+                r.stdout
+            );
+            let v: Value = serde_json::from_str(&r.stdout).unwrap();
+            assert_eq!(v["vulnerabilities"]["lodash"]["severity"], "high", "{repo}");
+            if repo != "npmjs" {
+                let p = project(home, "npm", &url, None);
+                let r = install(home, &p, "npm", "lodash@4.17.21").await;
+                check(b, "npm", &format!("audit-install-fixed-{repo}"), &r, true);
+                let r = npm_audit(home, &p, false, &[]).await;
+                check(b, "npm", &format!("audit-clean-{repo}"), &r, true);
+                assert!(
+                    out(&r).contains("found 0 vulnerabilities"),
+                    "{repo}: {}",
+                    out(&r)
+                );
+            }
+        }
+        // Crit 2: audited against a repository that has no verdict for
+        // what the project holds: never clean. npm prints the notice and a
+        // `low` advisory, failing at the default audit level; at
+        // `--audit-level moderate` it stays a warning.
+        let p = project(home, "npm", &registry_url(&reg, "js"), None);
+        let r = install(home, &p, "npm", "lodash@4.17.21").await;
+        check(b, "npm", "audit-install-for-unscanned", &r, true);
+        let empty = registry_url(&reg, "empty");
+        let r = npm_audit(home, &p, false, &["--registry", &empty]).await;
+        check(b, "npm", "audit-unscanned-not-clean", &r, false);
+        let text = out(&r);
+        assert!(
+            text.contains("Not scanned: no OSV verdict for lodash@4.17.21")
+                && text
+                    .contains("npm notice OpenSeat: 1 package version without an OSV verdict here"),
+            "{text}"
+        );
+        let r = npm_audit(home, &p, true, &["--registry", &empty]).await;
+        let v: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(
+            v["vulnerabilities"]["lodash"]["severity"], "low",
+            "{}",
+            r.stdout
+        );
+        assert_eq!(v["metadata"]["vulnerabilities"]["low"], 1, "{}", r.stdout);
+        let r = npm_audit(
+            home,
+            &p,
+            false,
+            &["--registry", &empty, "--audit-level", "moderate"],
+        )
+        .await;
+        check(b, "npm", "audit-unscanned-warns-at-moderate", &r, true);
+        assert!(out(&r).contains("npm notice OpenSeat"), "{}", out(&r));
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Code review 8.3 F188 with the pinned npm: a not-scanned marker covers
+/// every version (`*`), so npm offers no fix for it (`fixAvailable:
+/// false`), `npm audit` exits 1 at the default level and 0 at
+/// `--audit-level moderate` with the notice, and nothing crashes. `npm
+/// audit fix --force` never makes a change for a marker: with an exact
+/// pin the lockfile stays byte-identical through `npm audit fix` and
+/// `--force`; with a caret range `npm audit fix` re-resolves the flagged
+/// package within its declared range, as npm does for every flagged
+/// package whatever its advisory's range (arborist `#queueVulnDependents`,
+/// npm-pick-manifest's non-strict `avoid`), and `--force` then moves it no
+/// further (no semver-major jump).
+#[tokio::test(flavor = "multi_thread")]
+async fn unscanned_markers_steer_no_lockfile() {
+    clients();
+    for b in backends() {
+        // The stub scans every tarball: published and listed, but no OSV
+        // verdict, so every version is not scanned.
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        for v in ["1.0.0", "1.1.0", "2.0.0"] {
+            npm::publish(&reg, "js", &Pkg::new("steady", v)).await;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let crashed = |r: &Run| {
+            let text = out(r);
+            text.contains("is not iterable") || text.contains("TypeError")
+        };
+        let locked = |p: &std::path::Path| {
+            let lock: Value = serde_json::from_str(&lockfile(p, "npm")).unwrap();
+            lock["packages"]["node_modules/steady"]["version"]
+                .as_str()
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let fix = |p: std::path::PathBuf, force: bool| async move {
+            let mut args = vec!["fix"];
+            if force {
+                args.push("--force");
+            }
+            let r = npm_audit(home, &p, false, &args).await;
+            assert!(!crashed(&r), "{args:?}: {}", out(&r));
+            r
+        };
+
+        // An exact pin: the lockfile is byte-identical through both fixes.
+        let exact = project(home, "npm", &registry_url(&reg, "js"), None);
+        let args = [
+            "install",
+            "--no-audit",
+            "--no-fund",
+            "--save-exact",
+            "steady@1.0.0",
+        ];
+        let r = client_run(home, &exact, "npm", args.map(String::from).to_vec()).await;
+        check(b, "npm", "unscanned-install-exact", &r, true);
+        let lock = lockfile(&exact, "npm");
+        for force in [false, true] {
+            let r = fix(exact.clone(), force).await;
+            record(b, "npm", &format!("unscanned-fix-exact-{force}"), &r, true);
+            assert_eq!(
+                lockfile(&exact, "npm"),
+                lock,
+                "npm audit fix (force {force}) changed an exact pin: {}",
+                out(&r)
+            );
+        }
+
+        // A caret range.
+        let p = project(home, "npm", &registry_url(&reg, "js"), None);
+        let r = install(home, &p, "npm", "steady@1.0.0").await;
+        check(b, "npm", "unscanned-install", &r, true);
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(p.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["dependencies"]["steady"], "^1.0.0", "{manifest}");
+        assert_eq!(locked(&p), "1.0.0");
+        let r = npm_audit(home, &p, true, &[]).await;
+        assert!(!crashed(&r), "{}", out(&r));
+        let v: Value = serde_json::from_str(&r.stdout)
+            .unwrap_or_else(|e| panic!("npm audit --json: {e}\n{}", out(&r)));
+        let vuln = &v["vulnerabilities"]["steady"];
+        assert_eq!(vuln["severity"], "low", "{}", r.stdout);
+        assert_eq!(vuln["fixAvailable"], false, "{}", r.stdout);
+        assert_eq!(vuln["via"][0]["range"], "*", "{}", r.stdout);
+        let r = npm_audit(home, &p, false, &[]).await;
+        check(b, "npm", "unscanned-audit-default-level", &r, false);
+        assert_eq!(r.code, Some(1), "{}", out(&r));
+        assert!(!crashed(&r), "{}", out(&r));
+        assert!(out(&r).contains("npm notice OpenSeat"), "{}", out(&r));
+        let r = npm_audit(home, &p, false, &["--audit-level", "moderate"]).await;
+        check(b, "npm", "unscanned-audit-moderate", &r, true);
+        assert_eq!(r.code, Some(0), "{}", out(&r));
+        assert!(out(&r).contains("npm notice OpenSeat"), "{}", out(&r));
+        // `npm audit fix`: within the declared range only (npm's own
+        // re-resolution of a flagged package).
+        let r = fix(p.clone(), false).await;
+        record(b, "npm", "unscanned-fix-caret", &r, true);
+        assert_eq!(locked(&p), "1.1.0", "{}", out(&r));
+        // `--force`: no semver-major move for a marker.
+        let lock = lockfile(&p, "npm");
+        let r = fix(p.clone(), true).await;
+        record(b, "npm", "unscanned-fix-caret-force", &r, true);
+        assert_eq!(
+            lockfile(&p, "npm"),
+            lock,
+            "npm audit fix --force moved a marker: {}",
+            out(&r)
+        );
+        assert_eq!(locked(&p), "1.1.0");
+        reg.stop().await;
+    }
+}
+
+/// A personal token reading `resource` for a new user `login`.
+async fn read_token(reg: &common::Reg, login: &str, resource: &str) -> (String, String) {
+    let u = reg.post("/api/v1/users", json!({ "login": login })).await;
+    assert_eq!(u.status, StatusCode::CREATED, "{}", u.json());
+    let id = u.json()["id"].as_str().unwrap().to_owned();
+    let r = reg
+        .post(
+            &format!("/api/v1/users/{id}/roles"),
+            json!({ "role": "reader", "resource": resource }),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.json());
+    let t = reg
+        .post(
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": login, "owner": id,
+                    "grants": [{ "action": "read", "resource": resource }] }),
+        )
+        .await;
+    assert!(t.status.is_success(), "{}", t.json());
+    (id, t.json()["token"].as_str().unwrap().to_owned())
+}
+
+/// Story 8.3 crit 3 (UJ-4) with the pinned npm: `@acme/utils` 1.0.0 is
+/// installed by two principals, through the hosted repository and a
+/// virtual; the malicious-packages feed flags it; then `npm ci` of their
+/// lockfiles (an empty cache) fails with npm's `E403` and the registry's
+/// `artifact.quarantined` on the hosted and virtual paths, `npm install`
+/// of it from the closed day fails the same way although the day's
+/// packument still lists it, a fresh live install finds no such version,
+/// and `npm audit` of an installed copy reports the malware (critical).
+#[tokio::test(flavor = "multi_thread")]
+async fn uj4_with_npm() {
+    clients();
+    for b in backends() {
+        let midnight = parse_utc_date(AUDIT_DAY).unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let feed = common::osv::Feed::start().await;
+        let (reg, clock) = common::osv::start(b, db.path(), &feed, midnight + 22 * HOUR, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        create_virtual_npm(&reg, "all", &["js"]).await;
+        let id = npm::publish(&reg, "js", &Pkg::new("@acme/utils", "1.0.0")).await;
+        clock.set(midnight + DAY_MS + HOUR);
+        npm::publish(&reg, "js", &Pkg::new("later", "1.0.0")).await;
+        reg.wait_closed(AUDIT_DAY).await;
+        let (alice, alice_tok) = read_token(&reg, "alice", "default/js").await;
+        let (bob, bob_tok) = read_token(&reg, "bob", "default/all").await;
+
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let installs = [("js", &alice_tok), ("all", &bob_tok)];
+        let mut projects = Vec::new();
+        for (repo, tok) in installs {
+            // Each principal with a cache of its own (a shared one would
+            // serve the second install without a download).
+            let own = home.join(format!("home-{repo}"));
+            std::fs::create_dir_all(&own).unwrap();
+            let p = project(&own, "npm", &registry_url(&reg, repo), Some(tok));
+            let r = install(&own, &p, "npm", "@acme/utils@1.0.0").await;
+            check(b, "npm", &format!("uj4-install-{repo}"), &r, true);
+            projects.push((repo, p));
+        }
+        let digest = reg.decision(&id).await["artifact"]["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        feed.list(common::osv::malicious("MAL-2026-8301", "@acme/utils"));
+        common::osv::refresh_feeds(&reg).await;
+        let mut quarantined = false;
+        for _ in 0..1600 {
+            if reg.decision(&id).await["state"] == "quarantined" {
+                quarantined = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            quarantined,
+            "never quarantined: {}",
+            reg.decision(&id).await
+        );
+
+        let refused = |r: &Run, what: &str| {
+            let text = out(r);
+            assert!(
+                text.contains("E403") && text.contains("quarantined"),
+                "{what}: {text}"
+            );
+        };
+        for (repo, p) in &projects {
+            // A cold cache: npm must fetch the tarball again.
+            let cold = work.path().join(format!("cold-{repo}"));
+            std::fs::create_dir_all(&cold).unwrap();
+            std::fs::remove_dir_all(p.join("node_modules")).unwrap();
+            let r = client_run(&cold, p, "npm", vec!["ci".into(), "--no-audit".into()]).await;
+            check(b, "npm", &format!("uj4-ci-refused-{repo}"), &r, false);
+            refused(&r, repo);
+        }
+        let dated = format!("js@{AUDIT_DAY}");
+        let doc = npm::packument(
+            &reg,
+            &format!("/default/{dated}/@acme%2futils"),
+            npm::NPM_ACCEPT,
+        )
+        .await;
+        assert_eq!(doc.status, StatusCode::OK);
+        assert!(npm::versions(&doc.json()).contains(&"1.0.0".to_owned()));
+        let cold = work.path().join("cold-dated");
+        std::fs::create_dir_all(&cold).unwrap();
+        let p = project(&cold, "npm", &registry_url(&reg, &dated), None);
+        let r = install(&cold, &p, "npm", "@acme/utils@1.0.0").await;
+        check(b, "npm", "uj4-install-refused-dated", &r, false);
+        refused(&r, "dated");
+        let cold = work.path().join("cold-live");
+        std::fs::create_dir_all(&cold).unwrap();
+        let p = project(&cold, "npm", &registry_url(&reg, "js"), None);
+        let r = install(&cold, &p, "npm", "@acme/utils@1.0.0").await;
+        check(b, "npm", "uj4-install-live-unlisted", &r, false);
+        // Code review 8.3 F176: npm's own "no such version" (the live
+        // packument lists 1.0.0 no more), not some other failure.
+        let text = out(&r);
+        assert!(
+            (text.contains("ETARGET") || text.contains("E404"))
+                && !text.contains("E403")
+                && !text.contains("E500"),
+            "live: {text}"
+        );
+        // The downloaders, with times.
+        let who = reg
+            .wait_json_admin(&format!("/api/v1/downloads?digest={digest}"), |v| {
+                v["items"].as_array().is_some_and(|i| i.len() >= 2)
+            })
+            .await;
+        for user in [&alice, &bob] {
+            assert!(
+                who["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["principal"]["id"] == user.as_str()
+                        && r["at"].is_string()
+                        && r["client"].as_str().is_some_and(|c| c.contains("npm"))),
+                "{user} in {who}"
+            );
+        }
+        // An installed copy is reported: audit of alice's lockfile.
+        let (_, p) = &projects[0];
+        let r = npm_audit(home, p, true, &[]).await;
+        record(b, "npm", "uj4-audit-reports-malware", &r, !r.ok);
+        assert!(!r.ok, "{}", out(&r));
+        let v: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(
+            v["vulnerabilities"]["@acme/utils"]["severity"], "critical",
+            "{}",
+            r.stdout
+        );
+        assert_eq!(
+            audit_sources(&r).get("@acme/utils").cloned(),
+            Some(["MAL-2026-8301".to_owned()].into_iter().collect())
+        );
+        reg.stop().await;
+    }
+}
+
+/// Story 8.3 high-risk check: `npm audit --json` of a project of 300
+/// dependencies reports exactly what a hand-written table of OSV's range
+/// semantics says (code review 8.3 F173: independent of the adapter's own
+/// matcher, which is checked against the same table). Ranges of every
+/// shape (fixed, a window above or beside the version, `last_affected`,
+/// open, exact versions, two windows), two advisories on some packages,
+/// CVSS and severity words; every advisory package is installed at two
+/// versions (the second through an npm alias), so npm itself evaluates
+/// each `vulnerable_versions` against a version the registry was not
+/// asked about by that advisory's verdict, and the severity npm reports
+/// is checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_of_300_dependencies_matches_osv() {
+    use std::collections::{BTreeMap, BTreeSet};
+    clients();
+    // The second version every advisory package is installed at too.
+    const SECOND: &str = "1.1.5";
+    let ranges = |events: Value| json!({ "ranges": [{ "type": "SEMVER", "events": events }] });
+    // Each shape, and whether it affects 1.0.0 and SECOND (OSV's own
+    // semantics, worked by hand).
+    let shapes = [
+        (
+            ranges(json!([{ "introduced": "0" }, { "fixed": "2.0.0" }])),
+            [true, true],
+        ),
+        (
+            ranges(json!([{ "introduced": "1.1.0" }, { "fixed": "1.2.0" }])),
+            [false, true],
+        ),
+        (json!({ "versions": ["1.0.0"] }), [true, false]),
+        (
+            ranges(json!([{ "introduced": "0" }, { "last_affected": "1.0.0" }])),
+            [true, false],
+        ),
+        (json!({ "versions": ["0.9.0"] }), [false, false]),
+        (ranges(json!([{ "introduced": "1.0.0" }])), [true, true]),
+        (
+            ranges(
+                json!([{ "introduced": "0.5.0" }, { "fixed": "0.9.0" }, { "introduced": "1.0.0-rc.1" }, { "fixed": "1.0.1" }]),
+            ),
+            [true, false],
+        ),
+    ];
+    // Each severity form and npm's severity for it.
+    let severities = [
+        (
+            json!({ "database_specific": { "severity": "CRITICAL" } }),
+            "critical",
+        ),
+        (
+            json!({ "database_specific": { "severity": "MODERATE" } }),
+            "moderate",
+        ),
+        (
+            json!({ "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N" }] }),
+            "moderate",
+        ),
+        (json!({}), "high"),
+    ];
+    let rank = |s: &str| {
+        ["low", "moderate", "high", "critical"]
+            .iter()
+            .position(|x| *x == s)
+    };
+    for b in backends() {
+        let db = tempfile::tempdir().unwrap();
+        // name → (lockfile paths affected, advisory ids, severity).
+        let mut expected: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, &str)> =
+            BTreeMap::new();
+        // (name, version) → the advisory ids OSV's data affects it with.
+        let mut by_version: BTreeMap<(String, &str), BTreeSet<String>> = BTreeMap::new();
+        let mut advised = Vec::new();
+        let mut n = 0;
+        for i in (0..300).step_by(4) {
+            let name = format!("dep-{i:03}");
+            advised.push(name.clone());
+            let (shape, affects) = &shapes[(i / 4) % shapes.len()];
+            let (extra, severity) = &severities[(i / 4) % severities.len()];
+            let id = format!("GHSA-test-{i:03}");
+            let rec = common::osv::record(
+                &id,
+                &name,
+                &format!("Issue {i} in {name}"),
+                shape.clone(),
+                extra.clone(),
+            );
+            common::osv::write_entry(db.path(), &format!("{id}.json"), &rec);
+            n += 1;
+            let mut advisories = vec![(id, *affects, *severity)];
+            if i % 40 == 0 {
+                let id = format!("GHSA-second-{i:03}");
+                let rec = common::osv::record(
+                    &id,
+                    &name,
+                    "A second issue",
+                    json!({ "versions": ["1.0.0"] }),
+                    json!({}),
+                );
+                common::osv::write_entry(db.path(), &format!("{id}.json"), &rec);
+                n += 1;
+                advisories.push((id, [true, false], "high"));
+            }
+            for (id, affects, severity) in advisories {
+                for (k, (path, version)) in [
+                    (format!("node_modules/{name}"), "1.0.0"),
+                    (format!("node_modules/{name}-b"), SECOND),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if !affects[k] {
+                        continue;
+                    }
+                    by_version
+                        .entry((name.clone(), version))
+                        .or_default()
+                        .insert(id.clone());
+                    let e = expected
+                        .entry(name.clone())
+                        .or_insert_with(|| (BTreeSet::new(), BTreeSet::new(), "low"));
+                    e.0.insert(path);
+                    e.1.insert(id.clone());
+                    if rank(severity) > rank(e.2) {
+                        e.2 = severity;
+                    }
+                }
+            }
+        }
+        assert!(n > 75);
+        // The adapter's own matcher agrees with the table.
+        let osv = registry_adapter_osv::db::OsvDb::load(db.path()).unwrap();
+        for name in &advised {
+            for version in ["1.0.0", SECOND] {
+                let ids: BTreeSet<String> = osv
+                    .matches("npm", name, version)
+                    .iter()
+                    .map(|a| a.id.clone())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    by_version
+                        .get(&(name.clone(), version))
+                        .cloned()
+                        .unwrap_or_default(),
+                    "{name}@{version}: the adapter's matcher against the table"
+                );
+            }
+        }
+        let feed = common::osv::Feed::start().await;
+        let (reg, _clock) =
+            common::osv::start(b, db.path(), &feed, registry_types::time::now_ms(), "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let mut pkgs: Vec<Pkg> = (0..300)
+            .map(|i| Pkg::new(&format!("dep-{i:03}"), "1.0.0"))
+            .collect();
+        pkgs.extend(advised.iter().map(|name| Pkg::new(name, SECOND)));
+        let mut ids = Vec::new();
+        for p in &pkgs {
+            let r = npm::upload(&reg, "js", &reg.token, p).await;
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&r.body)
+            );
+            ids.push(r.json()["decision_id"].as_str().unwrap().to_owned());
+        }
+        for id in &ids {
+            reg.wait_state(id, "published").await;
+        }
+        for p in &pkgs {
+            let v = p.version.clone();
+            wait_packument(&reg, &format!("/default/js/{}", p.name), move |d| {
+                d["versions"].get(&v).is_some()
+            })
+            .await;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path();
+        let p = project(home, "npm", &registry_url(&reg, "js"), None);
+        let mut deps: serde_json::Map<String, Value> = (0..300)
+            .map(|i| (format!("dep-{i:03}"), json!("1.0.0")))
+            .collect();
+        for name in &advised {
+            deps.insert(format!("{name}-b"), json!(format!("npm:{name}@{SECOND}")));
+        }
+        std::fs::write(
+            p.join("package.json"),
+            json!({ "name": "app", "version": "1.0.0", "private": true, "dependencies": deps })
+                .to_string(),
+        )
+        .unwrap();
+        let r = client_run(
+            home,
+            &p,
+            "npm",
+            vec!["install".into(), "--no-audit".into(), "--no-fund".into()],
+        )
+        .await;
+        check(b, "npm", "audit300-install", &r, true);
+        let started = Instant::now();
+        let r = npm_audit(home, &p, true, &[]).await;
+        let took = started.elapsed();
+        let v: Value = serde_json::from_str(&r.stdout)
+            .unwrap_or_else(|e| panic!("npm audit --json: {e}\n{}", out(&r)));
+        let mut found: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, &str)> =
+            BTreeMap::new();
+        for (name, vuln) in v["vulnerabilities"].as_object().into_iter().flatten() {
+            let nodes = vuln["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let sources = vuln["via"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|via| via["source"].as_str())
+                .map(str::to_owned)
+                .collect();
+            let severity = ["low", "moderate", "high", "critical"]
+                .into_iter()
+                .find(|s| vuln["severity"] == *s)
+                .unwrap_or("?");
+            found.insert(name.clone(), (nodes, sources, severity));
+        }
+        record(b, "npm", "audit300-matches-osv", &r, found == expected);
+        assert!(expected.len() > 30, "{expected:?}");
+        assert!(
+            expected.values().any(|e| e.0.len() == 2)
+                && expected
+                    .values()
+                    .any(|e| { e.0.len() == 1 && e.0.iter().all(|p| p.ends_with("-b")) }),
+            "both versions and the second alone are affected somewhere"
+        );
+        assert_eq!(found, expected, "npm audit vs the table ({n} advisories)");
+        eprintln!("npm audit of 300 dependencies took {took:?} ({b:?})");
         reg.stop().await;
     }
 }

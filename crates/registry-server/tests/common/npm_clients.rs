@@ -78,6 +78,8 @@ pub fn version_of(client: &str) -> String {
 /// What one client run did.
 pub struct Run {
     pub ok: bool,
+    /// The exit code (`None` when killed by a signal).
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub ms: u128,
@@ -129,6 +131,7 @@ pub async fn client(home: &Path, project: &Path, program: &str, args: Vec<String
         let out: Output = cmd.output().unwrap();
         Run {
             ok: out.status.success(),
+            code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             ms: started.elapsed().as_millis(),
