@@ -82,6 +82,7 @@ registry-eco-r = { workspace = true, features = ["test-fixtures"] }
 flate2.workspace = true
 md-5.workspace = true
 sha1.workspace = true
+tar.workspace = true
 
 [lints]
 workspace = true

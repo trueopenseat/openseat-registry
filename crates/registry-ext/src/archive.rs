@@ -1155,6 +1155,57 @@ mod tests {
         open(bytes).git_tree_hash(prefix, &mut Free).unwrap()
     }
 
+    /// Story 9.1: the Julia type's tree hash (registry-eco-julia
+    /// tests/tree_hashes.rs) and this helper agree with git on one
+    /// tarball holding each kind of member Pkg unpacks: both assert the
+    /// id `git write-tree` gives for it.
+    #[test]
+    fn the_julia_type_and_this_helper_agree_with_git() {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let file = |b: &mut tar::Builder<_>, path: &str, mode: u32, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_mode(mode);
+            h.set_size(data.len() as u64);
+            h.set_mtime(1_700_000_000);
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        let link = |b: &mut tar::Builder<_>, kind, path: &str, target: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_mode(0o777);
+            h.set_size(0);
+            h.set_mtime(1_700_000_000);
+            b.append_link(&mut h, path, target).unwrap();
+        };
+        let dir = |b: &mut tar::Builder<_>, path: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_mode(0o755);
+            h.set_size(0);
+            h.set_mtime(1_700_000_000);
+            b.append_data(&mut h, path, std::io::empty()).unwrap();
+        };
+        file(&mut b, "Project.toml", 0o644, b"x\n");
+        file(&mut b, "bin/run.sh", 0o755, b"#!/bin/sh\necho hi\n");
+        link(&mut b, tar::EntryType::Symlink, "bin/run", "run.sh");
+        link(&mut b, tar::EntryType::Link, "copy.toml", "Project.toml");
+        dir(&mut b, "empty");
+        dir(&mut b, "deep/er");
+        file(&mut b, "a.txt", 0o644, b"1\n");
+        file(&mut b, "a/b", 0o644, b"2\n");
+        file(&mut b, "a-c/x", 0o644, b"3\n");
+        file(&mut b, "ex744", 0o744, b"e\n");
+        let bytes = b.into_inner().unwrap().finish().unwrap();
+        assert_eq!(
+            tree(bytes, "").as_deref(),
+            Some("87cfb0a74c51c08ded2df4c258974928902e66c6")
+        );
+    }
+
     /// A tar.gz built member by member (`entry` sets each header).
     /// One member: name bytes, data, kind, link target.
     type RawMember<'a> = (&'a [u8], &'a [u8], tar::EntryType, Option<&'a str>);

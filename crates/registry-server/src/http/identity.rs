@@ -495,6 +495,7 @@ async fn list_tokens(
             "trusted_publishing",
             "hub_job",
             "julia_refresh",
+            "julia_access",
             "worker",
         ]
         .contains(&k)
@@ -522,7 +523,8 @@ async fn list_tokens(
                 kind,
             }
         }
-        (None, _) if kind.as_deref() == Some("worker") => {
+        // An access token's owner is its refresh token (story 9.1).
+        (None, _) if matches!(kind.as_deref(), Some("worker" | "julia_access")) => {
             require_admin(&c)?;
             TokenFilter {
                 kind,
@@ -631,7 +633,21 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
         .transpose()?;
     let now = state.clock.now();
     let (owner_kind, owner_id, expires_at) = match req.kind.as_str() {
-        kinds::PERSONAL => {
+        kinds::PERSONAL | kinds::JULIA_REFRESH => {
+            // E09 story 9.1: a Julia refresh token reads, and only reads
+            // (tokens-federation.yaml `julia_refresh`).
+            if req.kind == kinds::JULIA_REFRESH
+                && let Some(g) = grants.iter().find(|g| g.action != Action::Read)
+            {
+                return Err(registry_auth::invalid_grant(
+                    "grants",
+                    &format!(
+                        "{} {}: a julia_refresh token holds read grants only",
+                        g.action, g.resource
+                    ),
+                )
+                .into());
+            }
             if let Some(g) = grants.iter().find(|g| g.action == Action::JobsLease) {
                 return Err(registry_auth::invalid_grant(
                     "grants",
@@ -714,7 +730,7 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
         _ => {
             return Err(registry_auth::invalid_grant(
                 "kind",
-                "the API issues personal and worker tokens; other kinds come from /oauth/token",
+                "the API issues personal, julia_refresh and worker tokens; other kinds come from /oauth/token",
             )
             .into());
         }
@@ -780,7 +796,26 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
     let mut out = token_json(&row, now);
     // The only time the value is shown.
     out["token"] = json!(value);
+    if row.kind == kinds::JULIA_REFRESH {
+        // Story 9.1: the depot's `servers/<host>/auth.toml`. The empty
+        // access token is past its `expires_at`, so Pkg refreshes before
+        // its first request.
+        out["auth_toml"] = json!(julia_auth_toml(state.repos.public_url(), &value));
+    }
     Ok((StatusCode::CREATED, axum::Json(out)).into_response())
+}
+
+/// The `refresh_url` of `julia_refresh` tokens (story 9.1).
+pub(super) fn julia_refresh_url(public_url: &str) -> String {
+    format!("{}/oauth/julia/refresh", public_url.trim_end_matches('/'))
+}
+
+/// A Julia depot's `auth.toml` for a new `julia_refresh` token.
+fn julia_auth_toml(public_url: &str, refresh: &str) -> String {
+    format!(
+        "access_token = \"\"\nexpires_at = 0\nrefresh_token = \"{refresh}\"\nrefresh_url = \"{}\"\n",
+        julia_refresh_url(public_url)
+    )
 }
 
 /// The token, when the caller may manage it: its owner, or an

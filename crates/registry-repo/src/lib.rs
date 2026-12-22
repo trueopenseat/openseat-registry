@@ -1472,6 +1472,36 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
+    /// A package's alias docs (story 9.1) that may go when its render no
+    /// longer returns them: those whose file the repository no longer
+    /// claims. One whose file is still claimed but not served (quarantined,
+    /// held) stays, so its path keeps answering as the gate does (`403`)
+    /// rather than as an unknown path.
+    async fn aliases_that_may_go(
+        &self,
+        repo: &Repository,
+        pkg: &str,
+        variant: &str,
+    ) -> Result<Vec<String>> {
+        let docs = self.store.index_docs_of_variant(repo.id, variant).await?;
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let claimed = self.store.claimed_filenames(repo.id, pkg).await?;
+        let mut out = Vec::new();
+        for d in docs {
+            let body: serde_json::Value =
+                serde_json::from_slice(&self.doc_bytes(d.digest).await?).unwrap_or_default();
+            let still = body["filename"]
+                .as_str()
+                .is_some_and(|f| claimed.iter().any(|c| c == f));
+            if !still {
+                out.push(d.doc_key);
+            }
+        }
+        Ok(out)
+    }
+
     /// Renders and stores one package's docs, and its parts of the
     /// aggregate root docs (story 5.1); a part it no longer has goes.
     async fn render_package_docs(
@@ -1487,13 +1517,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Story 9.1: the package's alias docs, kept only while its render
         // returns them.
         let alias_variant = format!("alias:{pkg}");
-        let old_aliases: Vec<String> = self
-            .store
-            .index_docs_of_variant(repo.id, &alias_variant)
-            .await?
-            .into_iter()
-            .map(|d| d.doc_key)
-            .collect();
+        let old_aliases = self.aliases_that_may_go(repo, pkg, &alias_variant).await?;
         let old_parts: Vec<String> = if t.manifest().aggregates.is_empty() {
             Vec::new()
         } else {

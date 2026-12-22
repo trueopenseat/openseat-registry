@@ -1,0 +1,449 @@
+//! E09 story 9.1 crit 1-4: the `julia` type's protocol on SQLite and
+//! (with `REGISTRY_TEST_POSTGRES_URL`) Postgres. Tarball uploads become
+//! registry entries under a fixed registry UUID; the Pkg server protocol
+//! (`/registries`, registry and package tarballs by tree hash, GET and
+//! HEAD) resolves through membership; `julia_refresh` tokens mint access
+//! tokens at `refresh_url`; nothing is served as git. Pkg itself is
+//! julia_clients.rs.
+
+#![cfg(feature = "test-fixtures")]
+
+mod common;
+
+use common::backends;
+use common::julia::{self, CORE, UTILS, core, utils};
+use registry_types::time::OffsetClock;
+use reqwest::StatusCode;
+use serde_json::Value;
+use std::sync::Arc;
+
+fn text(r: &common::Resp) -> String {
+    String::from_utf8_lossy(&r.body).into_owned()
+}
+
+/// Bytes, status and the headers that carry meaning: what makes two
+/// answers the same answer.
+fn answer(r: &common::Resp) -> (StatusCode, Vec<u8>, Option<String>, Option<String>) {
+    (
+        r.status,
+        r.body.clone(),
+        r.header("content-type").map(str::to_owned),
+        r.header("x-openseat-error").map(str::to_owned),
+    )
+}
+
+/// The git tree id `git write-tree` gives a package tarball's contents.
+fn git_tree(tarball: &[u8]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = dir.path().join("p.tar.gz");
+    std::fs::write(&tgz, tarball).unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let run = |args: &[&str], cwd: &std::path::Path| {
+        let o = std::process::Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", dir.path())
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e} (git and tar are needed here)", args[0]));
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap()
+    };
+    run(&["tar", "-xzf", tgz.to_str().unwrap()], &tree);
+    run(&["git", "init", "-q"], &tree);
+    run(&["git", "add", "-A"], &tree);
+    run(&["git", "write-tree"], &tree).trim().to_owned()
+}
+
+/// Crit 1: an upload becomes a registry entry with the server's tree hash
+/// (git's), Deps and Compat, under a registry UUID that does not change;
+/// a bad project is refused, a second 0.3.0 with other bytes is 409.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit1_an_uploaded_tarball_becomes_a_registry_entry() {
+    for b in backends() {
+        let (reg, _scan) = julia::start(b, "").await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        let empty = julia::wait_registry(&reg, "internal-jl", &reg.token, |_| true).await;
+        assert_eq!(
+            empty.files.keys().collect::<Vec<_>>(),
+            ["Registry.toml"],
+            "{b:?}"
+        );
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let p = utils("0.3.0").with(registry_eco_julia::fixture::Member::Symlink {
+            path: "docs".into(),
+            target: "src".into(),
+        });
+        julia::publish(&reg, "internal-jl", &p).await;
+        let r = julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            r.lists("AcmeUtils", "0.3.0")
+        })
+        .await;
+        for f in ["Package.toml", "Versions.toml", "Deps.toml", "Compat.toml"] {
+            assert!(
+                r.files.contains_key(&format!("A/AcmeUtils/{f}")),
+                "{f}: {:?}",
+                r.files.keys()
+            );
+        }
+        let tree = r.tree_of("AcmeUtils", "0.3.0").unwrap();
+        assert_eq!(
+            tree,
+            git_tree(&p.tarball()),
+            "the server's tree hash is git's"
+        );
+        let deps = &r.files["A/AcmeUtils/Deps.toml"];
+        assert!(deps.contains(&format!("AcmeCore = \"{CORE}\"")), "{deps}");
+        let compat = &r.files["A/AcmeUtils/Compat.toml"];
+        assert!(compat.contains("AcmeCore = \"0.1.0 - 0.1\""), "{compat}");
+        assert!(compat.contains("julia = \"1.6.0 - 1\""), "{compat}");
+        let registry_toml: toml::Table = r.files["Registry.toml"].parse().unwrap();
+        assert_eq!(registry_toml["uuid"].as_str(), Some(r.uuid.as_str()));
+        assert_eq!(
+            registry_toml["packages"][UTILS]["path"].as_str(),
+            Some("A/AcmeUtils")
+        );
+        assert_eq!(
+            empty.uuid, r.uuid,
+            "{b:?}: one registry UUID for the repository"
+        );
+        assert_ne!(empty.hash, r.hash);
+
+        // A missing or malformed Project.toml, a mismatched version.
+        let none = registry_eco_julia::fixture::tgz(&[registry_eco_julia::fixture::file(
+            "src/AcmeUtils.jl",
+            "module AcmeUtils end\n",
+        )]);
+        let bad = registry_eco_julia::fixture::tgz(&[registry_eco_julia::fixture::file(
+            "Project.toml",
+            "name = \"AcmeUtils\"\nuuid = 3\n",
+        )]);
+        for (bytes, code) in [
+            (none, "julia.no_project"),
+            (bad, "julia.bad_project"),
+            (utils("0.3.1").tarball(), "julia.metadata_mismatch"),
+        ] {
+            let r =
+                julia::upload_bytes(&reg, "internal-jl", &reg.token, &utils("0.3.2"), bytes).await;
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{b:?} {code}: {}",
+                text(&r)
+            );
+            assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
+            assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+            assert!(
+                text(&r).contains(&format!("artifact.invalid: ")),
+                "{}",
+                text(&r)
+            );
+        }
+        // The same version with other bytes.
+        let other = utils("0.3.0").payload(" again");
+        let r = julia::upload(&reg, "internal-jl", &reg.token, &other).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{b:?}: {}", text(&r));
+        assert_eq!(
+            r.header("x-openseat-error"),
+            Some("artifact.version_exists")
+        );
+        // The same bytes again are the same upload.
+        let r = julia::upload(&reg, "internal-jl", &reg.token, &p).await;
+        assert!(r.status.is_success(), "{b:?}: {}", text(&r));
+    }
+}
+
+/// Crit 2: `/registries`, the registry tarball and the package tarball by
+/// GET and HEAD; a tree hash the repository does not hold (another
+/// repository's, a wrong UUID, none at all) answers as an unknown path;
+/// a quarantined version is refused and leaves the registry.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit2_the_pkg_server_protocol_resolves_through_membership() {
+    for b in backends() {
+        let (reg, _scan) = julia::start(b, "").await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::repo(&reg, "other-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let p = utils("0.3.0");
+        let id = julia::publish(&reg, "internal-jl", &p).await;
+        let elsewhere = core("0.2.0").payload(" elsewhere");
+        julia::publish(&reg, "other-jl", &elsewhere).await;
+        let r = julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            r.lists("AcmeUtils", "0.3.0")
+        })
+        .await;
+        let tree = r.tree_of("AcmeUtils", "0.3.0").unwrap();
+        let base = "/default/internal-jl";
+        let regs = reg.get(&format!("{base}/registries")).await;
+        assert_eq!(regs.status, StatusCode::OK);
+        assert_eq!(text(&regs), format!("/registry/{}/{}\n", r.uuid, r.hash));
+        let pkg_path = format!("{base}/package/{UTILS}/{tree}");
+        let got = reg.get(&pkg_path).await;
+        assert_eq!(
+            got.status,
+            StatusCode::OK,
+            "{b:?}: {} {:?}",
+            text(&got),
+            got.header("x-openseat-error")
+        );
+        assert_eq!(got.body, p.tarball(), "the uploaded bytes");
+        for path in [
+            format!("{base}/registries"),
+            format!("{base}/registry/{}/{}", r.uuid, r.hash),
+            pkg_path.clone(),
+        ] {
+            let full = reg.get(&path).await;
+            let head = reg.send(reg.http.head(format!("{}{path}", reg.base))).await;
+            assert_eq!(head.status, StatusCode::OK, "HEAD {path}");
+            assert!(head.body.is_empty());
+            assert_eq!(
+                head.header("content-length")
+                    .and_then(|l| l.parse::<usize>().ok()),
+                Some(full.body.len()),
+                "HEAD {path}"
+            );
+        }
+        // What this repository does not hold answers as an unknown path.
+        let unknown = answer(&reg.get(&format!("{base}/no/such/path")).await);
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+        let other = julia::wait_registry(&reg, "other-jl", &reg.token, |r| {
+            r.lists("AcmeCore", "0.2.0")
+        })
+        .await;
+        let their_tree = other.tree_of("AcmeCore", "0.2.0").unwrap();
+        let zero = "0".repeat(40);
+        for path in [
+            format!("{base}/package/{CORE}/{their_tree}"),
+            format!("{base}/package/{CORE}/{tree}"),
+            format!("{base}/package/{UTILS}/{zero}"),
+            format!("{base}/registry/{}/{zero}", r.uuid),
+            format!("{base}/registry/{}/{}", other.uuid, other.hash),
+        ] {
+            assert_eq!(answer(&reg.get(&path).await), unknown, "{b:?} {path}");
+        }
+        // Quarantined: refused at the package path, gone from the registry.
+        let q = reg.transition(&id, "quarantine").await;
+        assert!(q.status.is_success(), "{}", q.json());
+        julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            !r.lists("AcmeUtils", "0.3.0")
+        })
+        .await;
+        // The file is still the repository's: its path answers as the gate
+        // does, before and after the render that dropped it.
+        let refused = reg.get(&pkg_path).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{b:?}: {}",
+            text(&refused)
+        );
+        assert_eq!(
+            refused.header("x-openseat-error"),
+            Some("artifact.quarantined")
+        );
+    }
+}
+
+/// Crit 3 (server side; Pkg in julia_clients.rs): a `julia_refresh`
+/// token comes with its `auth.toml`; `refresh_url` mints a short-lived
+/// access token that reads the private repository; the refresh token
+/// itself reads nothing; an expired access token, a revoked refresh token
+/// and everything it minted get the uniform 401; each issue and revoke is
+/// an event; an unauthenticated private path is the same 401 bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit3_refresh_tokens_mint_access_tokens() {
+    for b in backends() {
+        let clock = Arc::new(OffsetClock::default());
+        let (reg, _scan) = julia::start_clocked(b, "", clock.clone()).await;
+        julia::repo(&reg, "internal-jl", "private").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let base = "/default/internal-jl";
+        let seq = reg.last_seq().await;
+        let (user, created) = julia::refresh_token(&reg, "ada", "internal-jl").await;
+        let refresh = created["token"].as_str().unwrap().to_owned();
+        let auth = julia::auth_toml(created["auth_toml"].as_str().unwrap());
+        assert_eq!(auth["refresh_token"].as_str(), Some(refresh.as_str()));
+        assert_eq!(
+            auth["refresh_url"].as_str(),
+            Some(format!("{}/oauth/julia/refresh", reg.base).as_str())
+        );
+        assert_eq!(
+            auth["expires_at"].as_integer(),
+            Some(0),
+            "Pkg refreshes first"
+        );
+        // Write grants are refused for this kind.
+        let w = reg
+            .post(
+                "/api/v1/tokens",
+                serde_json::json!({ "kind": "julia_refresh", "name": "w", "owner": user,
+                    "grants": [{ "action": "stage", "resource": "default/internal-jl" }] }),
+            )
+            .await;
+        assert_eq!(w.status, StatusCode::BAD_REQUEST, "{}", w.json());
+
+        // The uniform 401: no credential, the refresh token as a reader,
+        // a garbage token; on every kind of path.
+        let uniform = answer(&reg.get(&format!("{base}/registries")).await);
+        assert_eq!(uniform.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(uniform.3.as_deref(), Some("auth.unauthorized"));
+        for path in [
+            format!("{base}/registries"),
+            format!("{base}/registry/{}/{}", "0".repeat(8), "1".repeat(40)),
+            format!("{base}/package/{CORE}/{}", "2".repeat(40)),
+            format!("{base}/no/such"),
+            "/default/nope/registries".to_owned(),
+        ] {
+            assert_eq!(
+                answer(&reg.get(&path).await),
+                uniform,
+                "{b:?} anonymous {path}"
+            );
+            assert_eq!(
+                answer(&julia::get(&reg, &path, &refresh).await),
+                uniform,
+                "{b:?} refresh {path}"
+            );
+        }
+
+        let r = julia::refresh(&reg, &refresh).await;
+        assert_eq!(r.status, StatusCode::OK, "{b:?}: {}", text(&r));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        let minted = julia::auth_toml(&text(&r));
+        let access = minted["access_token"].as_str().unwrap().to_owned();
+        assert_eq!(minted["refresh_token"].as_str(), Some(refresh.as_str()));
+        assert_eq!(minted["expires_in"].as_integer(), Some(3600));
+        let now_s = registry_types::time::now_ms() / 1000;
+        let exp = minted["expires_at"].as_integer().unwrap();
+        assert!((exp - now_s - 3600).abs() < 30, "{exp} {now_s}");
+        let reads = julia::registry(&reg, "internal-jl", &access)
+            .await
+            .expect("the access token reads");
+        assert!(reads.lists("AcmeCore", "0.1.0"));
+
+        // An hour later the access token is refused; the refresh token
+        // mints another.
+        clock.set(registry_types::time::now_ms() + 61 * 60 * 1000);
+        assert_eq!(
+            answer(&julia::get(&reg, &format!("{base}/registries"), &access).await),
+            uniform
+        );
+        let again = julia::refresh(&reg, &refresh).await;
+        assert_eq!(again.status, StatusCode::OK, "{}", text(&again));
+        let access2 = julia::auth_toml(&text(&again))["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            julia::registry(&reg, "internal-jl", &access2)
+                .await
+                .is_some()
+        );
+
+        // Revoked through the API: the refresh token and what it minted.
+        let rid = created["id"].as_str().unwrap();
+        let rv = reg
+            .send(
+                reg.http
+                    .delete(format!("{}/api/v1/tokens/{rid}", reg.base))
+                    .bearer_auth(&reg.token),
+            )
+            .await;
+        assert_eq!(rv.status, StatusCode::NO_CONTENT, "{}", text(&rv));
+        let refused = julia::refresh(&reg, &refresh).await;
+        assert_eq!(answer(&refused), uniform, "{b:?}: a revoked refresh token");
+        assert_eq!(
+            answer(&julia::get(&reg, &format!("{base}/registries"), &access2).await),
+            uniform
+        );
+        // Another kind of token at refresh_url.
+        assert_eq!(answer(&julia::refresh(&reg, &reg.token).await), uniform);
+
+        // Every issue and the revoke are events.
+        let events: Vec<Value> = reg.events(seq).await;
+        let of = |t: &str, k: &str| {
+            events
+                .iter()
+                .filter(|e| e["type"] == t && e["payload"]["kind"] == k)
+                .count()
+        };
+        assert_eq!(of("token.issued", "julia_refresh"), 1, "{events:?}");
+        assert_eq!(of("token.issued", "julia_access"), 2);
+        assert_eq!(of("token.revoked", "julia_refresh"), 1);
+
+        // `/oauth/revoke` takes a live refresh token too.
+        let (_, second) = julia::refresh_token(&reg, "bob", "internal-jl").await;
+        let t2 = second["token"].as_str().unwrap();
+        let rv = reg
+            .send(
+                reg.http
+                    .post(format!("{}/oauth/revoke", reg.base))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(format!("token={t2}")),
+            )
+            .await;
+        assert_eq!(rv.status, StatusCode::OK);
+        assert_eq!(
+            answer(&julia::refresh(&reg, t2).await),
+            uniform,
+            "{b:?}: revoked by /oauth/revoke"
+        );
+    }
+}
+
+/// Crit 4: no git protocol is served at any of the repository's URLs.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit4_nothing_is_hosted_as_git() {
+    for b in backends() {
+        let (reg, _scan) = julia::start(b, "").await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let base = "/default/internal-jl";
+        for path in [
+            format!("{base}/info/refs?service=git-upload-pack"),
+            format!("{base}.git/info/refs?service=git-upload-pack"),
+            format!("{base}/registries/info/refs?service=git-upload-pack"),
+            format!("{base}/HEAD"),
+        ] {
+            // 404 in the repository; a path naming no repository (`.git`)
+            // is the uniform 401 of a repository that does not exist.
+            let r = reg.get(&path).await;
+            assert!(
+                matches!(r.status, StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED),
+                "{b:?} {path}: {}",
+                r.status
+            );
+            assert!(!r.header("content-type").unwrap_or_default().contains("git"));
+        }
+        let post = reg
+            .send(
+                reg.http
+                    .post(format!("{}{base}/git-upload-pack", reg.base))
+                    .body(""),
+            )
+            .await;
+        assert!(post.status.is_client_error(), "{}", post.status);
+        let dir = tempfile::tempdir().unwrap();
+        for url in [
+            format!("{}{base}", reg.base),
+            format!("{}{base}.git", reg.base),
+            format!("{}{base}/registries", reg.base),
+        ] {
+            let o = std::process::Command::new("git")
+                .args(["clone", "-q", &url, "clone"])
+                .current_dir(dir.path())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", dir.path())
+                .output()
+                .expect("git is needed here");
+            assert!(!o.status.success(), "{b:?}: git clone {url} worked");
+            assert!(!dir.path().join("clone").join(".git").join("HEAD").exists());
+        }
+    }
+}
