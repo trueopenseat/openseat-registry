@@ -110,6 +110,11 @@ pub enum CallerKind {
     Federated,
     /// A `hub_job` token minted from a `hub` rule (read only in E02).
     HubJob,
+    /// A `julia_access` token minted at `refresh_url` (E09 story 9.1): a
+    /// user's read, never the user (code review 9.1 F127). It reads what
+    /// its grants and the owner's current rights both allow, and the
+    /// identity API (`/tokens`, user self-service) does not take it.
+    JuliaAccess,
 }
 
 /// The caller of one request.
@@ -158,6 +163,16 @@ impl Caller {
             grants,
             expires_at: None,
             session_id: None,
+        }
+    }
+
+    /// A `julia_access` token's caller (story 9.1): the owner's
+    /// principal through the token, as [`Caller::user`], of kind
+    /// [`CallerKind::JuliaAccess`].
+    pub fn julia_access(principal: Principal, grants: Vec<Grant>, owner: Vec<Grant>) -> Self {
+        Self {
+            kind: CallerKind::JuliaAccess,
+            ..Self::user(principal, grants, owner)
         }
     }
 

@@ -6,17 +6,24 @@
 //! Regular files are blobs, mode `100755` when the owner may execute
 //! them (Tar.jl keeps only that bit), else `100644`; symbolic links are
 //! `120000` blobs of their target; hard links are copies of the file they
-//! name; directories come from paths, and one with no file under it is
-//! left out, as git and Pkg leave it. A tarball whose tree some reader
+//! name, with the mode of their own header (Tar.jl's `tree_hash` and
+//! `extract`); directories come from paths, and one with no file under it
+//! is left out, as git and Pkg leave it. A tarball whose tree some reader
 //! could see otherwise is refused rather than hashed: a path that repeats,
 //! climbs out (`..`, `/x`), holds an empty or `.` segment, is not UTF-8,
 //! or names a `.git` (Pkg's hash skips it); a member that is neither file,
-//! directory nor link; and an execute bit for group or others alone (the
-//! Host API's `archive.git_tree_hash` would call it executable, Pkg not).
+//! directory nor link; an execute bit for group or others alone (the
+//! Host API's `archive.git_tree_hash` would call it executable, Pkg not);
+//! a hard link whose owner execute bit is not its target's (Pkg gives the
+//! copy the link's mode, `git write-tree` of a `tar` checkout and
+//! `archive.git_tree_hash` the target's: code review 9.1 F128); and two
+//! paths that differ only by case or Unicode normalisation (one file on
+//! macOS and Windows, so a tree hash those clients cannot reproduce: F143).
 
 use flate2::read::MultiGzDecoder;
 use std::collections::BTreeMap;
 use std::io::Read;
+use unicode_normalization::UnicodeNormalization as _;
 
 /// Most members of a package tarball, and most bytes it unpacks to.
 pub const MAX_ENTRIES: usize = 100_000;
@@ -182,12 +189,73 @@ pub fn tree_of_files<'a>(
         .ok_or_else(|| "the tree holds no file".to_owned())
 }
 
+/// A member's git mode: executable when its owner may execute it.
+fn file_mode(mode: u32) -> u32 {
+    if mode & 0o100 != 0 {
+        MODE_EXEC
+    } else {
+        MODE_FILE
+    }
+}
+
+/// Refuses an execute bit for group or others alone.
+fn exec_bits(p: &str, mode: u32) -> Result<(), String> {
+    if mode & 0o100 == 0 && mode & 0o011 != 0 {
+        return Err(format!(
+            "`{p}` is executable by group or others but not its owner"
+        ));
+    }
+    Ok(())
+}
+
+/// Counts `size` more unpacked bytes against [`MAX_UNPACKED`].
+fn add_unpacked(unpacked: &mut u64, size: u64) -> Result<(), String> {
+    *unpacked = unpacked.saturating_add(size);
+    if *unpacked > MAX_UNPACKED {
+        return Err(format!(
+            "the tarball unpacks to more than {MAX_UNPACKED} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses two names in one directory that differ only by case or by
+/// Unicode normalisation form: a case-insensitive file system (macOS,
+/// Windows) unpacks them to one.
+fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
+    let join = |name: &str| {
+        if at.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{at}/{name}")
+        }
+    };
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, n) in dir {
+        let path = join(name);
+        // As a case-insensitive file system that does not tell Unicode
+        // normalisation forms apart (APFS, HFS+, NTFS's case folding)
+        // compares them.
+        let folded: String = name.nfc().collect::<String>().to_lowercase();
+        if let Some(other) = seen.insert(folded, name) {
+            return Err(format!(
+                "`{path}` and `{}` differ only by case or Unicode normalisation (one file on macOS and Windows)",
+                join(other)
+            ));
+        }
+        if let Node::Dir(d) = n {
+            case_twins(d, &path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Walks a `.tar.gz`: its tree hash and root project file.
 pub fn walk(reader: impl Read) -> Result<Walked, String> {
     let mut ar = tar::Archive::new(MultiGzDecoder::new(reader));
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
-    // Every regular file's blob, for hard links to copy.
-    let mut blobs: BTreeMap<String, (u32, [u8; 20])> = BTreeMap::new();
+    // Every regular file's blob and size, for hard links to copy.
+    let mut blobs: BTreeMap<String, (u32, [u8; 20], u64)> = BTreeMap::new();
     let (mut julia_project, mut project) = (None, None);
     let (mut files, mut unpacked, mut entries) = (0usize, 0u64, 0usize);
     let it = ar
@@ -229,18 +297,9 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let p = path.ok_or("a file without a name")?;
-                if mode & 0o100 == 0 && mode & 0o011 != 0 {
-                    return Err(format!(
-                        "`{p}` is executable by group or others but not its owner"
-                    ));
-                }
+                exec_bits(&p, mode)?;
                 let size = e.size();
-                unpacked += size;
-                if unpacked > MAX_UNPACKED {
-                    return Err(format!(
-                        "the tarball unpacks to more than {MAX_UNPACKED} bytes"
-                    ));
-                }
+                add_unpacked(&mut unpacked, size)?;
                 let wanted = matches!(p.as_str(), "Project.toml" | "JuliaProject.toml");
                 let (id, kept) = blob_of(&mut e, size, if wanted { MAX_PROJECT } else { 0 })?;
                 if wanted {
@@ -253,13 +312,9 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                         project = Some((p.clone(), text));
                     }
                 }
-                let m = if mode & 0o100 != 0 {
-                    MODE_EXEC
-                } else {
-                    MODE_FILE
-                };
+                let m = file_mode(mode);
                 insert(&mut root, &p, Node::Blob(m, id))?;
-                blobs.insert(p, (m, id));
+                blobs.insert(p, (m, id, size));
                 files += 1;
             }
             tar::EntryType::Symlink => {
@@ -279,11 +334,21 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                     .ok_or_else(|| format!("`{p}` is a hard link without a target"))
                     .and_then(|t| member_path(&t))?
                     .ok_or_else(|| format!("`{p}` links to the root"))?;
-                let (m, id) = *blobs.get(&target).ok_or_else(|| {
+                let (target_mode, id, size) = *blobs.get(&target).ok_or_else(|| {
                     format!("`{p}` links to `{target}`, which is not a file before it")
                 })?;
+                // Tar.jl extracts a copy with the link's own mode.
+                exec_bits(&p, mode)?;
+                let m = file_mode(mode);
+                if m != target_mode {
+                    return Err(format!(
+                        "`{p}` is a hard link whose owner execute bit is not that of `{target}`"
+                    ));
+                }
+                // Unpacked as a copy: its bytes count again.
+                add_unpacked(&mut unpacked, size)?;
                 insert(&mut root, &p, Node::Blob(m, id))?;
-                blobs.insert(p, (m, id));
+                blobs.insert(p, (m, id, size));
                 files += 1;
             }
             other => {
@@ -293,6 +358,8 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
             }
         }
     }
+
+    case_twins(&root, "")?;
     let tree = tree_id(&root).ok_or("the tarball holds no file")?;
     Ok(Walked {
         tree_hash: hex::encode(tree),

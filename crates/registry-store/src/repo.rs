@@ -1164,8 +1164,10 @@ pub trait IdentityRepo: Send + Sync {
         after: Option<RowId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<TokenRow>>> + Send;
-    /// Marks the token revoked at `now` by `by`, writing `outbox` with it.
-    /// `false` (and nothing written) when it was revoked already;
+    /// Marks the token revoked at `now` by `by`, writing `outbox` with it,
+    /// and every live token it owns (`owner_kind = "token"`: story 9.1's
+    /// `julia_access`). `false` (and nothing written) when it was revoked
+    /// already;
     /// [`StoreError::NotFound`] when there is no such token.
     fn revoke_token(
         &self,

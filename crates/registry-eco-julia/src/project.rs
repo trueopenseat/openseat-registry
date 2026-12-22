@@ -66,11 +66,19 @@ pub fn parse(file: &str, text: &str) -> Result<Project, String> {
     let version = field(&t, file, "version")?;
     if name::version(version).is_none() {
         return Err(format!(
-            "{file}: version `{version}` is not major.minor.patch (with an optional pre-release)"
+            "{file}: version `{version}` is not major.minor.patch (Pkg registries hold no pre-release or build versions)"
         ));
     }
     let deps = dep_table(&t, file, "deps")?;
     let weakdeps = dep_table(&t, file, "weakdeps")?;
+    // `julia` in `[compat]` is the Julia version (Pkg skips it as a
+    // name): a dependency of that name would have its compat entry read
+    // as the Julia version's (code review 9.1 F144).
+    if deps.contains_key("julia") || weakdeps.contains_key("julia") {
+        return Err(format!(
+            "{file}: `julia` is not a dependency name (its `[compat]` entry is the Julia version)"
+        ));
+    }
     if let Some(n) = deps.keys().find(|n| weakdeps.contains_key(*n)) {
         return Err(format!("{file}: `{n}` is both a dep and a weak dep"));
     }
@@ -187,6 +195,18 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
             (
                 "name = \"A\"\nuuid = \"7876af07-990d-54b4-ab0e-23690620f79a\"\nversion = \"0.3.0\"\n[deps]\nA = \"7876af07-990d-54b4-ab0e-23690620f79a\"",
                 "itself",
+            ),
+            (
+                "name = \"A\"\nuuid = \"7876af07-990d-54b4-ab0e-23690620f79a\"\nversion = \"1.0.0-rc.1\"",
+                "major.minor.patch",
+            ),
+            (
+                "name = \"A\"\nuuid = \"7876af07-990d-54b4-ab0e-23690620f79a\"\nversion = \"0.3.0\"\n[deps]\njulia = \"11111111-2222-4333-8444-555555555555\"",
+                "not a dependency name",
+            ),
+            (
+                "name = \"A\"\nuuid = \"7876af07-990d-54b4-ab0e-23690620f79a\"\nversion = \"0.3.0\"\n[weakdeps]\njulia = \"11111111-2222-4333-8444-555555555555\"",
+                "not a dependency name",
             ),
         ] {
             let e = parse("Project.toml", bad).unwrap_err();

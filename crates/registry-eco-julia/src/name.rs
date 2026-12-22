@@ -34,11 +34,15 @@ pub fn uuid(text: &str) -> Option<String> {
     (out != "00000000-0000-0000-0000-000000000000").then_some(out)
 }
 
-/// A version as the registry keeps it: `major.minor.patch` with an
-/// optional pre-release, its own canonical text (no leading zeros, no
-/// build metadata: Pkg orders `1.0.0+a` and `1.0.0+b` as one version).
+/// A version as the registry keeps it: `major.minor.patch`, its own
+/// canonical text (no leading zeros). No build metadata (Pkg orders
+/// `1.0.0+a` and `1.0.0+b` as one version) and no pre-release (code
+/// review 9.1 F126): a registry names each version as a key of
+/// `Deps.toml` and `Compat.toml`, which Pkg 1.13.5 reads as a
+/// `VersionRange`, and `1.0.0-rc.1` is no range (`invalid base 10 digit
+/// 'r'`), so one such key makes the whole package unloadable.
 pub fn version(v: &str) -> Option<semver::Version> {
-    if v.len() > 128 || v.contains('+') {
+    if v.len() > 128 || v.contains('+') || v.contains('-') {
         return None;
     }
     semver::Version::parse(v)
@@ -135,13 +139,22 @@ mod tests {
 
     #[test]
     fn versions_are_clean_semver_without_build_metadata() {
-        for ok in ["0.3.0", "1.0.0-rc.1", "10.20.30"] {
+        for ok in ["0.3.0", "1.0.0", "10.20.30"] {
             assert!(version(ok).is_some(), "{ok}");
         }
-        for bad in ["0.3", "v0.3.0", "01.0.0", "1.0.0+b", "1.0.0 ", ""] {
+        for bad in [
+            "0.3",
+            "v0.3.0",
+            "01.0.0",
+            "1.0.0+b",
+            "1.0.0-rc.1",
+            "1.0.0-DEV",
+            "1.0.0 ",
+            "",
+        ] {
             assert!(version(bad).is_none(), "{bad}");
         }
-        assert_eq!(compare("1.0.0-rc.1", "1.0.0"), Ordering::Less);
+        assert_eq!(compare("1.0.0", "1.0.1"), Ordering::Less);
         assert_eq!(compare("0.10.0", "0.9.0"), Ordering::Greater);
     }
 

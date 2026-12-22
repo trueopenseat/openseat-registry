@@ -1592,7 +1592,8 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// since the first render that left one out (a marker under the
     /// [`SUPERSEDED_VARIANT`] records when): a Julia client that read
     /// `registries` just before a change still fetches the registry
-    /// tarball it named. A document derived again loses its marker.
+    /// tarball it named. A document derived again loses its marker. What
+    /// to do is [`plan_superseded`]'s.
     async fn drop_superseded(
         &self,
         repo: &Repository,
@@ -1604,37 +1605,20 @@ impl<S: Store + Send + Sync> Repos<S> {
         if patterns.is_empty() {
             return Ok(());
         }
-        let now = self.clock.now();
         let stored = self.store.list_index_docs(repo.id).await?;
-        let marked: BTreeMap<&str, i64> = stored
-            .iter()
-            .filter(|d| d.variant == SUPERSEDED_VARIANT)
-            .map(|d| (d.doc_key.as_str(), d.updated_at))
-            .collect();
-        for key in derived {
-            if marked.contains_key(key.as_str()) {
-                self.store
-                    .delete_index_doc(repo.id, key, SUPERSEDED_VARIANT, seq)
-                    .await?;
-            }
-        }
-        for d in &stored {
-            if d.variant != DEFAULT_VARIANT || derived.contains(&d.doc_key) {
-                continue;
-            }
-            let Some(p) = patterns
-                .iter()
-                .find(|p| types::match_pattern(&p.pattern, &d.doc_key).is_some())
-            else {
-                continue;
-            };
-            match marked.get(d.doc_key.as_str()) {
-                None => {
+        for step in plan_superseded(&stored, derived, &patterns, self.clock.now(), seq) {
+            match step {
+                Superseded::Unmark(key) => {
+                    self.store
+                        .delete_index_doc(repo.id, &key, SUPERSEDED_VARIANT, seq)
+                        .await?;
+                }
+                Superseded::Mark(key) => {
                     self.store_docs(
                         repo,
                         t,
                         vec![types::Doc {
-                            key: d.doc_key.clone(),
+                            key,
                             variant: SUPERSEDED_VARIANT.to_owned(),
                             media_type: "text/plain".to_owned(),
                             bytes: Vec::new(),
@@ -1643,14 +1627,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                     )
                     .await?;
                 }
-                Some(at) if now.saturating_sub(*at) >= p.grace_ms => {
+                Superseded::Delete(key) => {
                     for v in [DEFAULT_VARIANT, SUPERSEDED_VARIANT] {
-                        self.store
-                            .delete_index_doc(repo.id, &d.doc_key, v, seq)
-                            .await?;
+                        self.store.delete_index_doc(repo.id, &key, v, seq).await?;
                     }
                 }
-                Some(_) => {}
             }
         }
         Ok(())
@@ -1722,7 +1703,11 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// returns, those that go: whose file the repository no longer claims.
     /// One whose file is still claimed but not served (quarantined, held)
     /// stays, so its path keeps answering as the gate does (`403`) rather
-    /// than as an unknown path.
+    /// than as an unknown path. Keyed on the file name, which is enough:
+    /// an alias is rendered only for an open file, and no lifecycle edge
+    /// leads from `published`, `quarantined` or `yanked` to `rejected`
+    /// (registry-lifecycle `edges::EDGES`), so a name an alias holds is
+    /// never freed for other bytes (code review 9.1 F132).
     async fn aliases_that_go(
         &self,
         repo: &Repository,
@@ -2485,6 +2470,78 @@ pub(crate) const LAYOUT_VARIANT: &str = "layout";
 /// first leaves it out (story 9.1): stored when, never served.
 pub(crate) const SUPERSEDED_VARIANT: &str = "superseded";
 
+/// One step of [`plan_superseded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Superseded {
+    /// Derived again: its marker goes.
+    Unmark(String),
+    /// Left out (or its marker predates the render that last derived it):
+    /// marked now.
+    Mark(String),
+    /// Left out for longer than its grace: the document and marker go.
+    Delete(String),
+}
+
+/// What a root render at `seq` does with the derived documents (story
+/// 9.1) `stored` holds, given the keys it `derived`, at `now`.
+///
+/// Code review 9.1 F131: renders run concurrently and an insert is not
+/// seq-guarded, so a render that is no longer the newest one (a derived
+/// document or `registries` was stored by a later seq) changes nothing:
+/// the later render judges with what it derived. And a marker stored by a
+/// render older than the one that last derived its document (a stale
+/// render's insert racing a newer render's) counts as no marker: the
+/// document is marked afresh, never deleted on the old marker's time.
+pub(crate) fn plan_superseded(
+    stored: &[IndexDoc],
+    derived: &[String],
+    patterns: &[types::DerivedKeys],
+    now: registry_types::Millis,
+    seq: i64,
+) -> Vec<Superseded> {
+    let pattern_of = |key: &str| {
+        patterns
+            .iter()
+            .find(|p| types::match_pattern(&p.pattern, key).is_some())
+    };
+    let is_derived = |d: &IndexDoc| {
+        d.variant == DEFAULT_VARIANT
+            && (derived.contains(&d.doc_key) || pattern_of(&d.doc_key).is_some())
+    };
+    if stored.iter().any(|d| d.rendered_seq > seq && is_derived(d)) {
+        return Vec::new();
+    }
+    let marked: BTreeMap<&str, &IndexDoc> = stored
+        .iter()
+        .filter(|d| d.variant == SUPERSEDED_VARIANT)
+        .map(|d| (d.doc_key.as_str(), d))
+        .collect();
+    let mut out: Vec<Superseded> = derived
+        .iter()
+        .filter(|k| marked.contains_key(k.as_str()))
+        .map(|k| Superseded::Unmark(k.clone()))
+        .collect();
+    for d in stored {
+        if d.variant != DEFAULT_VARIANT || derived.contains(&d.doc_key) {
+            continue;
+        }
+        let Some(p) = pattern_of(&d.doc_key) else {
+            continue;
+        };
+        match marked.get(d.doc_key.as_str()) {
+            None => out.push(Superseded::Mark(d.doc_key.clone())),
+            Some(m) if m.rendered_seq < d.rendered_seq => {
+                out.push(Superseded::Mark(d.doc_key.clone()));
+            }
+            Some(m) if now.saturating_sub(m.updated_at) >= p.grace_ms => {
+                out.push(Superseded::Delete(d.doc_key.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
 /// Where one part sits in an assembled aggregate doc.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PartAt {
@@ -2703,5 +2760,117 @@ mod tests {
         assert_eq!(part_bytes(body, &at(0, 11)).as_deref(), Some(&body[..11]));
         assert_eq!(part_bytes(body, &at(12, 99)), None);
         assert_eq!(part_bytes(body, &at(usize::MAX, 2)), None);
+    }
+    /// Story 9.1 (code review F131, F133): the superseded sweep.
+    mod superseded {
+        use super::super::*;
+
+        const GRACE: i64 = 600_000;
+        const T1: &str = "registry/u/1111";
+        const T2: &str = "registry/u/2222";
+
+        fn doc(key: &str, variant: &str, seq: i64, at: i64) -> IndexDoc {
+            IndexDoc {
+                id: RowId::new(),
+                repo_id: RepoId::new(),
+                doc_key: key.to_owned(),
+                variant: variant.to_owned(),
+                digest: Digest::from_bytes([0; 32]),
+                media_type: "text/plain".to_owned(),
+                rendered_seq: seq,
+                script_digest: None,
+                updated_at: at,
+            }
+        }
+
+        fn plan(stored: &[IndexDoc], derived: &[&str], now: i64, seq: i64) -> Vec<Superseded> {
+            let patterns = [types::DerivedKeys {
+                pattern: "registry/{uuid}/{hash}".to_owned(),
+                grace_ms: GRACE,
+            }];
+            let derived: Vec<String> = derived.iter().map(|k| (*k).to_owned()).collect();
+            plan_superseded(stored, &derived, &patterns, now, seq)
+        }
+
+        #[test]
+        fn a_left_out_document_is_marked_then_deleted_after_its_grace() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 1, 0),
+                doc(T2, DEFAULT_VARIANT, 2, 0),
+                doc("registries", DEFAULT_VARIANT, 2, 0),
+            ];
+            assert_eq!(
+                plan(&stored, &["registries", T2], 10, 2),
+                [Superseded::Mark(T1.to_owned())]
+            );
+            let mut marked = stored.to_vec();
+            marked.push(doc(T1, SUPERSEDED_VARIANT, 2, 10));
+            assert!(plan(&marked, &["registries", T2], 10 + GRACE - 1, 2).is_empty());
+            assert_eq!(
+                plan(&marked, &["registries", T2], 10 + GRACE, 2),
+                [Superseded::Delete(T1.to_owned())]
+            );
+        }
+
+        /// A→B→A: derived again, its marker goes, so a later change does
+        /// not delete it on the first marker's time.
+        #[test]
+        fn a_document_derived_again_loses_its_marker() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 3, 0),
+                doc(T1, SUPERSEDED_VARIANT, 2, 10),
+                doc(T2, DEFAULT_VARIANT, 2, 0),
+            ];
+            assert_eq!(
+                plan(&stored, &["registries", T1], 10 + GRACE * 3, 3),
+                [
+                    Superseded::Unmark(T1.to_owned()),
+                    Superseded::Mark(T2.to_owned())
+                ]
+            );
+        }
+
+        /// A root render that a later one has overtaken (it stored a
+        /// derived document or `registries` at a higher seq) changes
+        /// nothing: it would mark the current tarball.
+        #[test]
+        fn an_overtaken_render_changes_nothing() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 10, 0),
+                doc(T2, DEFAULT_VARIANT, 11, 0),
+                doc("registries", DEFAULT_VARIANT, 11, 0),
+            ];
+            assert!(plan(&stored, &["registries", T1], 10, 10).is_empty());
+            let only_registries = [
+                doc(T2, DEFAULT_VARIANT, 9, 0),
+                doc("registries", DEFAULT_VARIANT, 11, 0),
+            ];
+            assert!(plan(&only_registries, &["registries", T1], 10, 10).is_empty());
+        }
+
+        /// A marker older than the render that last derived its document
+        /// (a stale render's insert) is no marker: the document is marked
+        /// afresh, never deleted on that marker's time.
+        #[test]
+        fn a_marker_older_than_its_document_is_renewed() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 12, 0),
+                doc(T2, DEFAULT_VARIANT, 11, 0),
+                doc(T2, SUPERSEDED_VARIANT, 10, 0),
+            ];
+            assert_eq!(
+                plan(&stored, &["registries", T1], GRACE * 2, 12),
+                [Superseded::Mark(T2.to_owned())]
+            );
+        }
+
+        #[test]
+        fn documents_of_no_derived_pattern_are_left_alone() {
+            let stored = [
+                doc("simple/acme", DEFAULT_VARIANT, 1, 0),
+                doc("-/julia/registry-parts", "part:A", 1, 0),
+            ];
+            assert!(plan(&stored, &["registries"], GRACE * 2, 2).is_empty());
+        }
     }
 }

@@ -315,7 +315,7 @@ impl<S: IdentityRepo + BootstrapRepo + FederationRepo> Authn<S> {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                Ok(Caller::user(principal, grants, owner).expiring(expires))
+                Ok(Caller::julia_access(principal, grants, owner).expiring(expires))
             }
             // A `julia_refresh` token only mints access tokens (story 9.1).
             _ => Err(Ok(Refusal::Unknown)),

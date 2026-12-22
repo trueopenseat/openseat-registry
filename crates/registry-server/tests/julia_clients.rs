@@ -400,6 +400,166 @@ exit(bad == 0 ? 0 : 1)
     assert!(r.ok && r.out.contains("CHECKED bad=0"), "{}", r.out);
 }
 
+/// Code review 9.1 F126: Pkg reads each key of a registry's `Deps.toml`
+/// and `Compat.toml` as a `VersionRange`, which no pre-release or build
+/// version is; the type refuses those at upload, and every version it
+/// takes is a range to Pkg.
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_the_type_takes_are_ranges_to_pkg() {
+    let Some(bin) = julia_bin() else { return };
+    let versions = [
+        "0.3.0",
+        "1.0.0",
+        "10.20.30",
+        "1.0.0-rc.1",
+        "0.4.0-DEV",
+        "1.0.0+b",
+    ];
+    let mut lines = String::new();
+    for v in versions {
+        let taken = registry_eco_julia::name::version(v).is_some();
+        lines.push_str(&format!("{v}\t{taken}\n"));
+    }
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("versions.tsv");
+    std::fs::write(&file, lines).unwrap();
+    let script = r#"
+using Pkg
+bad = 0
+for line in eachline(ARGS[1])
+    v, taken = split(line, '\t')
+    range = try
+        Pkg.Versions.VersionRange(String(v)); true
+    catch
+        false
+    end
+    if range != (taken == "true")
+        global bad += 1
+        println("MISMATCH ", v, ": a range to Pkg = ", range, ", taken = ", taken)
+    end
+end
+println("CHECKED bad=", bad)
+exit(bad == 0 ? 0 : 1)
+"#;
+    let depot = work.path().join("depot");
+    let r = run_julia(&bin, &depot, "", script, &[file.to_str().unwrap()]).await;
+    record(json!({ "scenario": "versions taken are Pkg ranges", "ok": r.ok }));
+    assert!(r.ok && r.out.contains("CHECKED bad=0"), "{}", r.out);
+    assert!(registry_eco_julia::name::version("1.0.0-rc.1").is_none());
+}
+
+/// Code review 9.1 F128: the member kinds an uploaded tarball may hold
+/// that General's never do (hard links, directory entries, `./` names,
+/// mode 0744), hashed by the pinned Pkg (`Tar.tree_hash`, and
+/// `GitTools.tree_hash` of what `Tar.extract` unpacks): the type's hash is
+/// Pkg's for every tarball it takes, and a hard link whose owner execute
+/// bit is not its target's (Pkg's hash then differs from git's) is
+/// refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploaded_member_kinds_hash_as_pkg_hashes_them() {
+    use registry_eco_julia::fixture::{Member, file, tgz};
+    let Some(bin) = julia_bin() else { return };
+    let f = |path: &str, mode: u32, text: &str| Member::File {
+        path: path.into(),
+        mode,
+        bytes: text.as_bytes().to_vec(),
+    };
+    let hard = |path: &str, target: &str, mode: u32| Member::HardLink {
+        path: path.into(),
+        target: target.into(),
+        mode,
+    };
+    let cases: Vec<(&str, Vec<Member>)> = vec![
+        (
+            "mixed",
+            vec![
+                file("Project.toml", "x\n"),
+                f("./bin/run.sh", 0o755, "#!/bin/sh\necho hi\n"),
+                Member::Symlink {
+                    path: "bin/run".into(),
+                    target: "run.sh".into(),
+                },
+                hard("copy.toml", "./Project.toml", 0o644),
+                Member::Dir {
+                    path: "empty".into(),
+                },
+                Member::Dir {
+                    path: "./deep/er".into(),
+                },
+                file("a.txt", "1\n"),
+                file("a/b", "2\n"),
+                f("ex744", 0o744, "e\n"),
+            ],
+        ),
+        (
+            "exec_link",
+            vec![
+                file("Project.toml", "x\n"),
+                f("bin/run.sh", 0o755, "#!/bin/sh\n"),
+                hard("bin/again", "bin/run.sh", 0o700),
+            ],
+        ),
+        (
+            "link_gains_exec",
+            vec![
+                file("Project.toml", "x\n"),
+                hard("copy.toml", "Project.toml", 0o755),
+            ],
+        ),
+        (
+            "link_loses_exec",
+            vec![
+                file("Project.toml", "x\n"),
+                f("bin/run.sh", 0o755, "#!/bin/sh\n"),
+                hard("bin/again", "bin/run.sh", 0o644),
+            ],
+        ),
+    ];
+    let work = tempfile::tempdir().unwrap();
+    for (name, members) in &cases {
+        std::fs::write(work.path().join(format!("{name}.tar.gz")), tgz(members)).unwrap();
+    }
+    let script = r#"
+using Pkg, Tar
+for f in sort(readdir(ARGS[1]))
+    endswith(f, ".tar.gz") || continue
+    p = joinpath(ARGS[1], f)
+    h = open(io -> Tar.tree_hash(io; skip_empty=true), `gzip -dc $p`)
+    x = mktempdir()
+    open(io -> Tar.extract(io, x), `gzip -dc $p`)
+    println("HASH ", f, " ", h, " ", bytes2hex(Pkg.GitTools.tree_hash(x)))
+end
+"#;
+    let depot = work.path().join("depot");
+    let r = run_julia(&bin, &depot, "", script, &[work.path().to_str().unwrap()]).await;
+    assert!(r.ok, "{}", r.out);
+    let pkg: std::collections::BTreeMap<String, (String, String)> = r
+        .out
+        .lines()
+        .filter_map(|l| l.strip_prefix("HASH "))
+        .filter_map(|l| {
+            let mut w = l.split(' ');
+            Some((
+                w.next()?.trim_end_matches(".tar.gz").to_owned(),
+                (w.next()?.to_owned(), w.next()?.to_owned()),
+            ))
+        })
+        .collect();
+    assert_eq!(pkg.len(), cases.len(), "{}", r.out);
+    for (name, members) in &cases {
+        let (tar_jl, extracted) = &pkg[*name];
+        assert_eq!(tar_jl, extracted, "{name}: Pkg agrees with itself");
+        match registry_eco_julia::tree::walk(tgz(members).as_slice()) {
+            Ok(w) => assert_eq!(&w.tree_hash, tar_jl, "{name}"),
+            Err(e) => {
+                assert!(name.starts_with("link_"), "{name}: {e}");
+                assert!(e.contains("owner execute bit"), "{name}: {e}");
+            }
+        }
+    }
+    record(json!({ "scenario": "uploaded member kinds hash as Pkg", "ok": true }));
+}
+
 /// The ticket's high-risk check: for 50 General package versions (with
 /// symbolic links and executable files), the server's git tree hash of the
 /// tarball the Pkg server serves equals the hash General names.

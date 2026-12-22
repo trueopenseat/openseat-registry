@@ -1,8 +1,10 @@
 //! Tree hashes of package tarballs against what git and Pkg compute: the
 //! expected ids were computed by `git add -A && git write-tree` (git
-//! 2.43) over the unpacked tarballs, and match Pkg 1.13.5's
-//! `GitTools.tree_hash` of the directory Pkg unpacks them to (the check
-//! `Pkg.add` makes).
+//! 2.43) over the unpacked tarballs, and by Pkg 1.13.5 itself
+//! (`Tar.tree_hash` of the tarball, and `GitTools.tree_hash` of the
+//! directory `Tar.extract` unpacks it to: the check `Pkg.add` makes) for
+//! the ids marked "Pkg" (code review 9.1 F128). julia_clients.rs runs the
+//! pinned Julia on these member kinds too.
 
 use registry_eco_julia::fixture::*;
 use registry_eco_julia::tree::walk;
@@ -37,6 +39,7 @@ fn hashes_match_git_and_pkg() {
         Member::HardLink {
             path: "copy.toml".into(),
             target: "Project.toml".into(),
+            mode: 0o644,
         },
         Member::Dir {
             path: "empty".into(),
@@ -50,6 +53,7 @@ fn hashes_match_git_and_pkg() {
         exec("ex744", 0o744, "e\n"),
     ];
     let w = walk(tgz(&mixed).as_slice()).unwrap();
+    // git's and Pkg's (Tar.tree_hash and extract + GitTools.tree_hash).
     assert_eq!(w.tree_hash, "87cfb0a74c51c08ded2df4c258974928902e66c6");
     assert_eq!(w.project.map(|p| p.1).as_deref(), Some("x\n"));
     // `./` prefixes and member order change nothing.
@@ -62,6 +66,7 @@ fn hashes_match_git_and_pkg() {
     dotted.push(Member::HardLink {
         path: "./copy.toml".into(),
         target: "./Project.toml".into(),
+        mode: 0o644,
     });
     for m in &mut dotted {
         if let Member::File { path, .. } | Member::Dir { path } | Member::Symlink { path, .. } = m {
@@ -72,6 +77,82 @@ fn hashes_match_git_and_pkg() {
         walk(tgz(&dotted).as_slice()).unwrap().tree_hash,
         "87cfb0a74c51c08ded2df4c258974928902e66c6"
     );
+}
+
+/// A hard link is a copy with its own header's mode (Tar.jl): one whose
+/// owner execute bit is its target's hashes as Pkg hashes it; one whose
+/// bit differs is refused, since Pkg's id for it (`d5ffcf10…` when the
+/// copy gains the bit, `a09f8fac…` when it loses it) is not the one
+/// `git write-tree` of a `tar` checkout or `archive.git_tree_hash` gives.
+#[test]
+fn hard_links_hash_as_pkg_unpacks_them() {
+    let run = exec("bin/run.sh", 0o755, "#!/bin/sh\necho hi\n");
+    let link = |path: &str, target: &str, mode| Member::HardLink {
+        path: path.into(),
+        target: target.into(),
+        mode,
+    };
+    // Pkg 1.13.5: Tar.tree_hash = extract + GitTools.tree_hash.
+    let same = vec![
+        file("Project.toml", "x\n"),
+        run.clone(),
+        link("bin/again", "bin/run.sh", 0o755),
+    ];
+    assert_eq!(
+        walk(tgz(&same).as_slice()).unwrap().tree_hash,
+        "37be527ae64f281f62f060df50d2fa04b8db0734"
+    );
+    for members in [
+        vec![
+            file("Project.toml", "x\n"),
+            link("copy.toml", "Project.toml", 0o755),
+        ],
+        vec![
+            file("Project.toml", "x\n"),
+            run,
+            link("bin/again", "bin/run.sh", 0o644),
+        ],
+    ] {
+        let e = walk(tgz(&members).as_slice()).unwrap_err();
+        assert!(e.contains("owner execute bit"), "{e}");
+    }
+}
+
+/// A hard link unpacks to a copy: its bytes count toward the limit (a
+/// 1 MiB file and 1024 links to it unpack to more than 1 GiB).
+#[test]
+fn hard_links_count_toward_the_unpacked_size() {
+    use registry_eco_julia::tree::MAX_UNPACKED;
+    const MIB: u64 = 1 << 20;
+    let mut members = vec![
+        file("Project.toml", "x\n"),
+        Member::File {
+            path: "big".into(),
+            mode: 0o644,
+            bytes: vec![0; MIB as usize],
+        },
+    ];
+    let links = |n: u64| {
+        (0..n).map(|i| Member::HardLink {
+            path: format!("copy{i}"),
+            target: "big".into(),
+            mode: 0o644,
+        })
+    };
+    let under = MAX_UNPACKED / MIB - 1;
+    members.extend(links(under - 1));
+    let w = walk(tgz(&members).as_slice()).unwrap();
+    assert_eq!(w.unpacked, under * MIB + 2);
+    members.extend(links(2).map(|m| match m {
+        Member::HardLink { path, target, mode } => Member::HardLink {
+            path: format!("more-{path}"),
+            target,
+            mode,
+        },
+        m => m,
+    }));
+    let e = walk(tgz(&members).as_slice()).unwrap_err();
+    assert!(e.contains("unpacks to more than"), "{e}");
 }
 
 #[test]
@@ -109,11 +190,26 @@ fn trees_some_reader_would_see_otherwise_are_refused() {
                 Member::HardLink {
                     path: "h".into(),
                     target: "nope".into(),
+                    mode: 0o644,
                 },
             ],
             "not a file before it",
         ),
         (vec![Member::Dir { path: "d".into() }], "no file"),
+        (
+            vec![p(), file("src/A.jl", "1"), file("src/a.jl", "2")],
+            "only by case",
+        ),
+        (
+            vec![p(), file("Src/x", "1"), file("src/y", "2")],
+            "only by case",
+        ),
+        (vec![p(), file("project.toml", "")], "only by case"),
+        // `é` precomposed (NFC) and decomposed (NFD).
+        (
+            vec![p(), file("caf\u{e9}.jl", "1"), file("cafe\u{301}.jl", "2")],
+            "normalisation",
+        ),
     ] {
         let e = walk(tgz(&members).as_slice()).unwrap_err();
         assert!(e.contains(why), "{why}: {e}");

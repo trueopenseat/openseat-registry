@@ -19,9 +19,12 @@ pub enum Member {
         path: String,
         target: String,
     },
+    /// A hard link; `mode` is its own header's (Tar.jl gives the copy
+    /// that mode).
     HardLink {
         path: String,
         target: String,
+        mode: u32,
     },
     /// A regular file whose name is written as given, unchecked (`../x`).
     Raw {
@@ -64,9 +67,9 @@ pub fn tgz(members: &[Member]) -> Vec<u8> {
                 h.set_cksum();
                 b.append(&h, bytes.as_slice()).unwrap();
             }
-            Member::HardLink { path, target } => {
+            Member::HardLink { path, target, mode } => {
                 h.set_entry_type(tar::EntryType::Link);
-                h.set_mode(0o644);
+                h.set_mode(*mode);
                 h.set_size(0);
                 b.append_link(&mut h, path, target).unwrap();
             }

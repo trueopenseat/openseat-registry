@@ -160,7 +160,7 @@ impl RepoType for JuliaType {
             return Err(refuse(
                 "julia.invalid_version",
                 format!(
-                    "`{}` is not major.minor.patch (with an optional pre-release)",
+                    "`{}` is not major.minor.patch (Pkg registries hold no pre-release or build versions)",
                     up.version
                 ),
             ));

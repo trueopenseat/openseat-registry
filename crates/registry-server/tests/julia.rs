@@ -123,10 +123,29 @@ async fn crit1_an_uploaded_tarball_becomes_a_registry_entry() {
             "Project.toml",
             "name = \"AcmeUtils\"\nuuid = 3\n",
         )]);
+        use registry_eco_julia::fixture::{Member, file};
+        // Code review 9.1: a dependency named `julia` (F144), names that
+        // differ only by case (F143), a hard link whose owner execute bit
+        // is not its target's (F128).
+        let julia_dep = utils("0.3.2").dep("julia", CORE, None).tarball();
+        let twins = utils("0.3.2")
+            .with(file("src/a.jl", "1"))
+            .with(file("src/A.jl", "2"))
+            .tarball();
+        let gains_exec = utils("0.3.2")
+            .with(Member::HardLink {
+                path: "copy.toml".into(),
+                target: "Project.toml".into(),
+                mode: 0o755,
+            })
+            .tarball();
         for (bytes, code) in [
             (none, "julia.no_project"),
             (bad, "julia.bad_project"),
             (utils("0.3.1").tarball(), "julia.metadata_mismatch"),
+            (julia_dep, "julia.bad_project"),
+            (twins, "julia.bad_tarball"),
+            (gains_exec, "julia.bad_tarball"),
         ] {
             let r =
                 julia::upload_bytes(&reg, "internal-jl", &reg.token, &utils("0.3.2"), bytes).await;
@@ -139,6 +158,14 @@ async fn crit1_an_uploaded_tarball_becomes_a_registry_entry() {
             assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
             assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
             assert!(text(&r).contains("artifact.invalid: "), "{}", text(&r));
+        }
+        // Code review 9.1 F126: a pre-release version (Pkg cannot read it
+        // as a Deps.toml or Compat.toml key) is refused at upload.
+        for v in ["1.0.0-rc.1", "0.4.0-DEV"] {
+            let r = julia::upload(&reg, "internal-jl", &reg.token, &utils(v)).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{b:?} {v}: {}", text(&r));
+            assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
+            assert!(text(&r).contains("pre-release"), "{}", text(&r));
         }
         // The same version with other bytes.
         let other = utils("0.3.0").payload(" again");
@@ -167,7 +194,10 @@ async fn crit2_the_pkg_server_protocol_resolves_through_membership() {
         julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
         let p = utils("0.3.0");
         let id = julia::publish(&reg, "internal-jl", &p).await;
-        let elsewhere = core("0.2.0").payload(" elsewhere");
+        // The same version as this repository's, other bytes (code review
+        // 9.1 F135): a lookup that lost its repository would serve this
+        // repository's 0.1.0 under the other's hash.
+        let elsewhere = core("0.1.0").payload(" elsewhere");
         julia::publish(&reg, "other-jl", &elsewhere).await;
         let r = julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
             r.lists("AcmeUtils", "0.3.0")
@@ -208,10 +238,11 @@ async fn crit2_the_pkg_server_protocol_resolves_through_membership() {
         let unknown = answer(&reg.get(&format!("{base}/no/such/path")).await);
         assert_eq!(unknown.0, StatusCode::NOT_FOUND);
         let other = julia::wait_registry(&reg, "other-jl", &reg.token, |r| {
-            r.lists("AcmeCore", "0.2.0")
+            r.lists("AcmeCore", "0.1.0")
         })
         .await;
-        let their_tree = other.tree_of("AcmeCore", "0.2.0").unwrap();
+        let their_tree = other.tree_of("AcmeCore", "0.1.0").unwrap();
+        assert_ne!(Some(&their_tree), r.tree_of("AcmeCore", "0.1.0").as_ref());
         let zero = "0".repeat(40);
         for path in [
             format!("{base}/package/{CORE}/{their_tree}"),
@@ -223,25 +254,20 @@ async fn crit2_the_pkg_server_protocol_resolves_through_membership() {
             assert_eq!(answer(&reg.get(&path).await), unknown, "{b:?} {path}");
         }
         // Quarantined: refused at the package path, gone from the registry.
+        // The file is still the repository's: its path answers as the gate
+        // does, before and after the render that dropped it.
         let q = reg.transition(&id, "quarantine").await;
         assert!(q.status.is_success(), "{}", q.json());
+        let refused_now = reg.get(&pkg_path).await;
         julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
             !r.lists("AcmeUtils", "0.3.0")
         })
         .await;
-        // The file is still the repository's: its path answers as the gate
-        // does, before and after the render that dropped it.
         let refused = reg.get(&pkg_path).await;
-        assert_eq!(
-            refused.status,
-            StatusCode::FORBIDDEN,
-            "{b:?}: {}",
-            text(&refused)
-        );
-        assert_eq!(
-            refused.header("x-openseat-error"),
-            Some("artifact.quarantined")
-        );
+        for r in [&refused_now, &refused] {
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?}: {}", text(r));
+            assert_eq!(r.header("x-openseat-error"), Some("artifact.quarantined"));
+        }
     }
 }
 
@@ -441,6 +467,233 @@ async fn crit3_refresh_tokens_mint_access_tokens() {
             answer(&julia::refresh(&reg, t2).await),
             uniform,
             "{b:?}: revoked by /oauth/revoke"
+        );
+        // That revoke is an event too, by the token's owner (code review
+        // 9.1 F136).
+        let bob = second["owner"]["id"].as_str().unwrap();
+        let revoked: Vec<Value> = reg
+            .events(seq)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "token.revoked" && e["payload"]["kind"] == "julia_refresh")
+            .collect();
+        assert_eq!(revoked.len(), 2, "{revoked:?}");
+        assert_eq!(revoked[1]["payload"]["via"], "oauth_revoke");
+        assert_eq!(revoked[1]["subject"]["id"], second["id"], "{revoked:?}");
+        assert_eq!(revoked[1]["principal"]["id"], bob, "{revoked:?}");
+    }
+}
+
+/// A `julia_access` token from `refresh_url`.
+async fn mint(reg: &common::Reg, refresh: &str) -> String {
+    let r = julia::refresh(reg, refresh).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+    julia::auth_toml(&text(&r))["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Code review 9.1 F127, F137: an access token reads what its grants
+/// allow and nothing else. It is not its owner at the identity API: it
+/// cannot mint a token (which would outlive its refresh token), list its
+/// owner's tokens or revoke one, and it writes nothing. Revoking the
+/// refresh token revokes the access tokens it minted, as listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_access_tokens_only_read() {
+    for b in backends() {
+        let (reg, _scan) = julia::start(b, "").await;
+        julia::repo(&reg, "internal-jl", "private").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let (user, created) = julia::refresh_token(&reg, "ada", "internal-jl").await;
+        let refresh = created["token"].as_str().unwrap().to_owned();
+        let rid = created["id"].as_str().unwrap().to_owned();
+        let access = mint(&reg, &refresh).await;
+        assert!(
+            julia::registry(&reg, "internal-jl", &access)
+                .await
+                .is_some()
+        );
+        let with = |rb: reqwest::RequestBuilder| rb.bearer_auth(&access);
+        let api = |p: &str| format!("{}/api/v1/{p}", reg.base);
+        let read = serde_json::json!([{ "action": "read", "resource": "default/internal-jl" }]);
+        for kind in ["personal", "julia_refresh"] {
+            for owner in [Some(user.as_str()), None] {
+                let mut body = serde_json::json!({ "kind": kind, "name": "more", "grants": read });
+                if let Some(o) = owner {
+                    body["owner"] = serde_json::json!(o);
+                }
+                let r = reg
+                    .send(with(reg.http.post(api("tokens")).json(&body)))
+                    .await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::FORBIDDEN,
+                    "{b:?} {kind} {owner:?}: {}",
+                    text(&r)
+                );
+            }
+        }
+        for path in [
+            "tokens".to_owned(),
+            format!("tokens?owner={user}"),
+            format!("tokens/{rid}"),
+        ] {
+            let r = reg.send(with(reg.http.get(api(&path)))).await;
+            assert_eq!(
+                r.status,
+                StatusCode::FORBIDDEN,
+                "{b:?} GET {path}: {}",
+                text(&r)
+            );
+        }
+        let r = reg
+            .send(with(reg.http.delete(api(&format!("tokens/{rid}")))))
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?}: {}", text(&r));
+        assert!(
+            julia::refresh(&reg, &refresh).await.status.is_success(),
+            "{b:?}: the refresh token is not revoked"
+        );
+        // No write, even where the owner could (a publisher's token).
+        let w = julia::upload(&reg, "internal-jl", &access, &core("0.2.0")).await;
+        assert!(
+            w.status == StatusCode::FORBIDDEN || w.status == StatusCode::UNAUTHORIZED,
+            "{b:?}: {} {}",
+            w.status,
+            text(&w)
+        );
+
+        // Revoking the refresh token revokes what it minted, as listed.
+        let access2 = mint(&reg, &refresh).await;
+        let listed = |state: &'static str| {
+            let reg = &reg;
+            async move {
+                reg.admin_get(&format!("/api/v1/tokens?kind=julia_access&state={state}"))
+                    .await
+                    .json()["items"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            }
+        };
+        // Three: `access`, the refresh above, `access2`.
+        assert_eq!(listed("active").await, 3, "{b:?}");
+        let rv = reg
+            .send(
+                reg.http
+                    .delete(api(&format!("tokens/{rid}")))
+                    .bearer_auth(&reg.token),
+            )
+            .await;
+        assert_eq!(rv.status, StatusCode::NO_CONTENT, "{}", text(&rv));
+        assert_eq!(listed("active").await, 0, "{b:?}: none listed active");
+        assert_eq!(listed("revoked").await, 3, "{b:?}");
+        for a in [&access, &access2] {
+            assert!(julia::registry(&reg, "internal-jl", a).await.is_none());
+        }
+    }
+}
+
+/// Code review 9.1 F134: an access token reads with its owner's current
+/// rights and lives no longer than its refresh token. A disabled owner's
+/// tokens and one whose reader role was removed read nothing; a refresh
+/// token that expires in 30 minutes mints access tokens that do too.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_access_tokens_follow_their_owner_and_refresh_token() {
+    for b in backends() {
+        let clock = Arc::new(OffsetClock::default());
+        let (reg, _scan) = julia::start_clocked(b, "", clock.clone()).await;
+        julia::repo(&reg, "internal-jl", "private").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let uniform = answer(&reg.get("/default/internal-jl/registries").await);
+
+        // Disabled owner: the access token and the refresh token are the
+        // uniform 401.
+        let (ada, created) = julia::refresh_token(&reg, "ada", "internal-jl").await;
+        let refresh = created["token"].as_str().unwrap().to_owned();
+        let access = mint(&reg, &refresh).await;
+        assert!(
+            julia::registry(&reg, "internal-jl", &access)
+                .await
+                .is_some()
+        );
+        let mut db = common::writable_db(&reg).await;
+        sqlx::query("UPDATE users SET state = 'disabled' WHERE id = $1")
+            .bind(ada.clone())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer(&julia::get(&reg, "/default/internal-jl/registries", &access).await),
+            uniform,
+            "{b:?}: a disabled owner's access token"
+        );
+        assert_eq!(answer(&julia::refresh(&reg, &refresh).await), uniform);
+
+        // Reader role removed: grants still say read, the owner may not.
+        let (bob, created) = julia::refresh_token(&reg, "bob", "internal-jl").await;
+        let refresh = created["token"].as_str().unwrap().to_owned();
+        let access = mint(&reg, &refresh).await;
+        assert!(
+            julia::registry(&reg, "internal-jl", &access)
+                .await
+                .is_some()
+        );
+        let roles = reg.admin_get(&format!("/api/v1/users/{bob}/roles")).await;
+        let binding = roles.json()["items"][0]["id"].as_str().unwrap().to_owned();
+        let rm = reg
+            .send(
+                reg.http
+                    .delete(format!("{}/api/v1/users/{bob}/roles/{binding}", reg.base))
+                    .bearer_auth(&reg.token),
+            )
+            .await;
+        assert!(rm.status.is_success(), "{}", text(&rm));
+        assert!(
+            julia::registry(&reg, "internal-jl", &access)
+                .await
+                .is_none(),
+            "{b:?}: the owner no longer reads"
+        );
+
+        // A refresh token that expires in 30 minutes.
+        let u = reg
+            .post("/api/v1/users", serde_json::json!({ "login": "cy" }))
+            .await;
+        let cy = u.json()["id"].as_str().unwrap().to_owned();
+        let g = reg
+            .post(
+                &format!("/api/v1/users/{cy}/roles"),
+                serde_json::json!({ "role": "reader", "resource": "default/internal-jl" }),
+            )
+            .await;
+        assert!(g.status.is_success(), "{}", g.json());
+        let t = reg
+            .post(
+                "/api/v1/tokens",
+                serde_json::json!({ "kind": "julia_refresh", "name": "short", "owner": cy,
+                    "expires_in": "30m",
+                    "grants": [{ "action": "read", "resource": "default/internal-jl" }] }),
+            )
+            .await;
+        assert_eq!(t.status, StatusCode::CREATED, "{}", t.json());
+        let refresh = t.json()["token"].as_str().unwrap().to_owned();
+        let r = julia::refresh(&reg, &refresh).await;
+        let minted = julia::auth_toml(&text(&r));
+        let left = minted["expires_in"].as_integer().unwrap();
+        assert!((1700..=1800).contains(&left), "{b:?}: {left}");
+        let access = minted["access_token"].as_str().unwrap().to_owned();
+        assert!(
+            julia::registry(&reg, "internal-jl", &access)
+                .await
+                .is_some()
+        );
+        clock.set(registry_types::time::now_ms() + 31 * 60 * 1000);
+        assert_eq!(
+            answer(&julia::get(&reg, "/default/internal-jl/registries", &access).await),
+            uniform,
+            "{b:?}: past the refresh token's expiry"
         );
     }
 }

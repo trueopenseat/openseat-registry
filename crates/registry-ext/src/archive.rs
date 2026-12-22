@@ -817,7 +817,8 @@ impl Archive {
     /// gives it) of the members under `prefix` (`""`: the whole archive),
     /// as if they were checked out: regular files as blobs (mode 100755
     /// when any execute bit is set, else 100644), symbolic links as links,
-    /// directories implied by paths. `None` when nothing is under the
+    /// hard links as the file they name (its mode too: one inode, as `tar`
+    /// checks it out), directories implied by paths. `None` when nothing is under the
     /// prefix, a member is of another kind, a path repeats or is not a
     /// plain relative path, or the archive is unreadable.
     pub fn git_tree_hash(
@@ -1158,7 +1159,11 @@ mod tests {
     /// Story 9.1: the Julia type's tree hash (registry-eco-julia
     /// tests/tree_hashes.rs) and this helper agree with git on one
     /// tarball holding each kind of member Pkg unpacks: both assert the
-    /// id `git write-tree` gives for it.
+    /// id `git write-tree` gives for it, which is Pkg 1.13.5's too. The
+    /// hard link's header carries its target's mode (code review 9.1
+    /// F128: this helper, like a `tar` checkout, gives a hard link its
+    /// target's mode and Pkg the link's own, so the type refuses a link
+    /// whose owner execute bit differs).
     #[test]
     fn the_julia_type_and_this_helper_agree_with_git() {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
@@ -1176,7 +1181,11 @@ mod tests {
         let link = |b: &mut tar::Builder<_>, kind, path: &str, target: &str| {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(kind);
-            h.set_mode(0o777);
+            h.set_mode(if kind == tar::EntryType::Link {
+                0o644
+            } else {
+                0o777
+            });
             h.set_size(0);
             h.set_mtime(1_700_000_000);
             b.append_link(&mut h, path, target).unwrap();

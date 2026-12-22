@@ -107,6 +107,21 @@ fn require_admin(c: &Caller) -> Result<(), Error> {
     c.require(Action::Admin, &Target::Installation)
 }
 
+/// The caller of a `/tokens` route: never a `julia_access` token (code
+/// review 9.1 F127). Such a token sits in plaintext in every depot's
+/// `auth.toml` and only reads; it neither mints a token that outlives its
+/// refresh token nor lists or revokes its owner's.
+async fn token_caller(state: &State, headers: &HeaderMap) -> Result<Caller, Error> {
+    let c = caller(state, headers).await?;
+    if c.kind == CallerKind::JuliaAccess {
+        return Err(registry_auth::caller::forbidden(
+            Action::Admin,
+            &Target::Installation,
+        ));
+    }
+    Ok(c)
+}
+
 /// The user id of a caller using a personal token.
 fn own_user(c: &Caller) -> Option<&str> {
     (c.kind == CallerKind::User)
@@ -484,7 +499,7 @@ async fn list_tokens(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     if c.is_anonymous() {
         return Err(super::unauthorized().into());
     }
@@ -610,7 +625,7 @@ fn parse_expires_in(text: &str) -> Option<Millis> {
 }
 
 async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     if c.is_anonymous() {
         return Err(super::unauthorized().into());
     }
@@ -843,7 +858,7 @@ async fn get_token(
     headers: HeaderMap,
     Path(token_id): Path<String>,
 ) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     let t = managed_token(&state, &c, &token_id).await?;
     Ok((
         StatusCode::OK,
@@ -857,7 +872,7 @@ async fn revoke_token(
     headers: HeaderMap,
     Path(token_id): Path<String>,
 ) -> ApiResult {
-    let c = caller(&state, &headers).await?;
+    let c = token_caller(&state, &headers).await?;
     let t = managed_token(&state, &c, &token_id).await?;
     let mut ob = Outbox::new();
     ob.event(NewEvent::new(

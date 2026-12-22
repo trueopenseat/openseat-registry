@@ -569,6 +569,10 @@ fn is_media_type(m: &str) -> bool {
     })
 }
 
+/// Variant names a manifest may not declare: the host's own document
+/// variants a script cannot render (story 9.1: `alias`).
+pub const RESERVED_VARIANTS: &[&str] = &[registry_repo::types::ALIAS_VARIANT];
+
 /// `variants = [{name, media_types, default?}, …]`: content negotiation is
 /// the host's over this data (AD-13). Exactly one is the default.
 fn variants(v: &Json) -> Result<Vec<Variant>, String> {
@@ -586,6 +590,15 @@ fn variants(v: &Json) -> Result<Vec<Variant>, String> {
         }
         if out.iter().any(|o| o.name == name) {
             return Err(format!("repo_type(): variant `{name}` is declared twice"));
+        }
+        // Story 9.1 (code review F141): the host stores a native type's
+        // tree-hash aliases under this variant; a script's `doc(variant =
+        // "alias")` would be refused at every render, so the name is
+        // refused here, where the author sees why.
+        if RESERVED_VARIANTS.contains(&name.as_str()) {
+            return Err(format!(
+                "repo_type(): variant `{name}` is reserved for the host's own documents"
+            ));
         }
         let media_types = strings(x.get("media_types"), "a variant's `media_types`")?;
         if let Some(m) = media_types.iter().find(|m| !is_media_type(m)) {
@@ -1314,6 +1327,12 @@ mod tests {
                 {"name": "a", "media_types": ["a/b"], "default": true},
                 {"name": "a", "media_types": ["a/c"]}]}),
                 "twice",
+            ),
+            (
+                json!({"variants": [
+                {"name": "a", "media_types": ["a/b"], "default": true},
+                {"name": "alias", "media_types": ["a/c"]}]}),
+                "reserved",
             ),
             (
                 json!({"redirect_unnormalised": "yes"}),
