@@ -10,7 +10,7 @@
 //! - An *OSV verdict* is a completed verdict whose stored envelope keeps a
 //!   report of media type [`OSV_REPORT`] (the OSV adapter's, whatever name
 //!   it is registered under). Per adapter its latest one counts, after the
-//!   epoch rule policy uses (AD-62, `Lifecycle::gating_verdicts`).
+//!   epoch rule policy uses (AD-62, `current_epoch_first`).
 //! - Each finding of those verdicts is an advisory: its id, title (the
 //!   finding's message), URL, severity, and `vulnerable_versions` read from
 //!   the OSV record in the verdict's own report (`affected` ranges and
@@ -33,6 +33,7 @@
 
 use crate::Repos;
 use crate::views::View;
+use registry_lifecycle::Epochs;
 use registry_store::{Repository, Store};
 use registry_types::{DecisionState, Digest, Error, RegistryCode, RepoKind, Result};
 use serde_json::{Map, Value, json};
@@ -311,8 +312,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut out = Map::new();
         let mut unscanned = Vec::new();
         let mut reports: HashMap<Digest, Option<OsvReport>> = HashMap::new();
+        // Read once: the epoch rule of every verdict below.
+        let epochs = self.lifecycle.epochs().await?;
         for (name, versions) in request {
             let files = self.view_files(repo, view, name).await?;
+            // Read at most once per package, for its first unlisted version.
+            let mut quarantined: Option<Vec<BTreeMap<String, Vec<Digest>>>> = None;
             let mut advisories: BTreeMap<String, Advisory> = BTreeMap::new();
             for version in versions {
                 let mut digests: Vec<Digest> = files
@@ -321,12 +326,21 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .filter_map(|f| f.digest)
                     .collect();
                 if digests.is_empty() && *view == View::Live {
-                    digests = self.quarantined_digests(repo, name, version).await?;
+                    if quarantined.is_none() {
+                        quarantined = Some(self.quarantined_digests(repo, name).await?);
+                    }
+                    // The first member holding a quarantined file of it.
+                    digests = quarantined
+                        .iter()
+                        .flatten()
+                        .find_map(|m| m.get(version))
+                        .cloned()
+                        .unwrap_or_default();
                 }
                 let mut scanned = false;
                 for d in digests {
                     scanned |= self
-                        .osv_findings(d, name, version, &mut reports, &mut advisories)
+                        .osv_findings(d, &epochs, (name, version), &mut reports, &mut advisories)
                         .await?;
                 }
                 if !scanned {
@@ -377,12 +391,13 @@ impl<S: Store + Send + Sync> Repos<S> {
     async fn osv_findings(
         &self,
         digest: Digest,
-        name: &str,
-        version: &str,
+        epochs: &Epochs,
+        (name, version): (&str, &str),
         reports: &mut HashMap<Digest, Option<OsvReport>>,
         advisories: &mut BTreeMap<String, Advisory>,
     ) -> Result<bool> {
-        let mut verdicts = self.lifecycle.gating_verdicts(digest).await?;
+        let mut verdicts = self.store.verdicts_for_digest(digest).await?;
+        registry_lifecycle::current_epoch_first(&mut verdicts, epochs);
         verdicts.retain(|v| v.status == "completed");
         verdicts.sort_by_key(|v| std::cmp::Reverse(v.created_at));
         let mut seen_adapter = BTreeSet::new();
@@ -483,16 +498,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
-    /// The digests of `name@version` files whose current decision in the
-    /// repository (or, for a virtual, its first member holding one) is
-    /// quarantined: the live view lists them no more, yet a client that
+    /// The digests of `name`'s files, by version, whose current decision
+    /// is quarantined, in the repository (for a virtual, in each member,
+    /// in order): the live view lists them no more, yet a client that
     /// installed one is told what it holds.
     async fn quarantined_digests(
         &self,
         repo: &Repository,
         name: &str,
-        version: &str,
-    ) -> Result<Vec<Digest>> {
+    ) -> Result<Vec<BTreeMap<String, Vec<Digest>>>> {
         let repos: Vec<Repository> = if repo.kind == RepoKind::Virtual {
             self.members(repo)
                 .await?
@@ -502,8 +516,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         } else {
             vec![repo.clone()]
         };
+        let mut all = Vec::new();
         for r in repos {
-            let mut out = Vec::new();
+            let mut out: BTreeMap<String, Vec<Digest>> = BTreeMap::new();
             let mut after = None;
             loop {
                 let page = self
@@ -518,17 +533,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await?;
                 let Some(last) = page.last() else { break };
                 after = Some(last.id);
-                for d in page.iter().filter(|d| d.current && d.version == version) {
+                for d in page.iter().filter(|d| d.current) {
                     if let Some(a) = self.store.artifact(d.artifact_id).await? {
-                        out.push(a.digest);
+                        out.entry(d.version.clone()).or_default().push(a.digest);
                     }
                 }
             }
-            if !out.is_empty() {
-                return Ok(out);
-            }
+            all.push(out);
         }
-        Ok(Vec::new())
+        Ok(all)
     }
 }
 
