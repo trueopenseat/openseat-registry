@@ -6,7 +6,10 @@
 //! wake-up notifier and the loop that runs internal kinds in process.
 
 use openseat_telemetry::Metrics;
-use registry_store::{Completion, Job, LeaseQuery, Outbox, Store};
+use registry_store::{Completion, Job, LeaseCap, LeaseQuery, Outbox, Store};
+
+/// A boxed future (the lease cap is computed per attempt).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 use registry_types::id::JobId;
 use registry_types::time::SharedClock;
 use registry_types::{Error, Millis, RegistryCode, Result};
@@ -107,7 +110,25 @@ impl<S: Store + Send + Sync> Jobs<S> {
         wait: Duration,
         pools: Option<&[String]>,
     ) -> Result<Vec<Job>> {
-        self.lease_until(kinds, capabilities, max, holder, wait, pools, None)
+        self.lease_until(kinds, capabilities, max, holder, wait, pools, None, None)
+            .await
+    }
+
+    /// As [`Jobs::lease`], with `cap` limiting the jobs of one kind (E06
+    /// story 6.2: `build.max_concurrent`, `build.daily_cpu_hours`). `cap`
+    /// is computed again before each attempt of the long poll.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lease_capped(
+        &self,
+        kinds: &[String],
+        capabilities: &[String],
+        max: usize,
+        holder: &str,
+        wait: Duration,
+        pools: Option<&[String]>,
+        cap: &(dyn Fn() -> BoxFuture<'static, Option<LeaseCap>> + Send + Sync),
+    ) -> Result<Vec<Job>> {
+        self.lease_until(kinds, capabilities, max, holder, wait, pools, None, Some(cap))
             .await
     }
 
@@ -126,6 +147,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
         wait: Duration,
         pools: Option<&[String]>,
         mut stop: Option<&mut watch::Receiver<bool>>,
+        cap: Option<&(dyn Fn() -> BoxFuture<'static, Option<LeaseCap>> + Send + Sync)>,
     ) -> Result<Vec<Job>> {
         if let Some(unknown) = kinds.iter().find(|k| spec(k).is_none()) {
             return Err(
@@ -133,17 +155,21 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     .with_detail(serde_json::json!({ "kind": unknown })),
             );
         }
-        let query = LeaseQuery {
+        let mut query = LeaseQuery {
             kinds: kinds.to_vec(),
             capabilities: capabilities.to_vec(),
             max: max.clamp(1, 32),
             holder: holder.to_owned(),
             ttl: ms(self.cfg.lease_ttl),
             pools: pools.map(<[String]>::to_vec),
+            cap: None,
         };
         let deadline = tokio::time::Instant::now() + wait.min(self.cfg.long_poll_max);
         loop {
             let woken = self.notify.notified();
+            if let Some(cap) = cap {
+                query.cap = cap().await;
+            }
             let got = self.store.lease_jobs(&query, self.clock.now()).await?;
             if !got.is_empty() {
                 return Ok(got);
@@ -264,6 +290,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     self.cfg.poll_interval * 4,
                     None,
                     Some(&mut stop),
+                    None,
                 )
                 .await;
             let jobs = match leased {

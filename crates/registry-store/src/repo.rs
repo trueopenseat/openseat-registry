@@ -530,6 +530,68 @@ pub trait BuildRepo: Send + Sync {
         job: JobId,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Option<i64>>> + Send;
+    /// E06 story 6.2: the on-demand and ranked wants of `package` in
+    /// `repo` (any version, `*` included).
+    fn build_requests(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<BuildRequest>>> + Send;
+    /// The decisions to plan again when a source of `package` is published
+    /// in `repo`.
+    fn build_watches(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
+    /// A lease of build job `job` under `fencing` began at `now` (the
+    /// job's earlier attempts end now): the daily CPU-hour budget.
+    fn start_build_attempt(
+        &self,
+        job: JobId,
+        fencing: i64,
+        cpus: i64,
+        timeout_ms: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Every unfinished attempt of `job` ends at `now`.
+    fn finish_build_attempt(
+        &self,
+        job: JobId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// CPU-milliseconds of the build attempts started at or after `since`:
+    /// each attempt's (end, or `min(now, start + timeout)`) minus its start,
+    /// times its CPUs.
+    fn build_cpu_ms(
+        &self,
+        since: Millis,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// Downloads per package of a `repo_type` repository: the aggregates
+    /// of days `>= since_day` plus the logged downloads at or after
+    /// `since`, most first (then by name), at most `limit`.
+    fn download_ranking(
+        &self,
+        repo: RepoId,
+        repo_type: &str,
+        since_day: &str,
+        since: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(String, i64)>>> + Send;
+    /// The time of `repo`'s oldest download record (aggregate day start or
+    /// logged download), if any.
+    fn first_download(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
+    /// A dependency digest the derived binary of `decision` was built with
+    /// that has a current `quarantined` decision in the binary's repository
+    /// (owner decision F92), if any.
+    fn derived_dependency_quarantined(
+        &self,
+        decision: DecisionId,
+    ) -> impl Future<Output = StoreResult<Option<Digest>>> + Send;
 }
 
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
@@ -623,14 +685,15 @@ pub trait SeedRepo: Send + Sync {
         seq: i64,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// Records `demand` with `event` in one commit when it is the day's
-    /// first of its key and its repository holds fewer than `cap` keys
-    /// that day; `false`, writing nothing, otherwise. Rows of days before
-    /// `demand.day` are deleted.
+    /// Records `demand` with `outbox` (its `binary.requested` event and,
+    /// E06 story 6.2, its `build.demand` job) in one commit when it is the
+    /// day's first of its key and its repository holds fewer than `cap`
+    /// keys that day; `false`, writing nothing, otherwise. Rows of days
+    /// before `demand.day` are deleted.
     fn record_binary_demand(
         &self,
         demand: &BinaryDemand,
-        event: NewEvent,
+        outbox: Outbox,
         cap: u32,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;

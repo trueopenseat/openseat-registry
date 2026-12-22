@@ -55,6 +55,10 @@ pub(crate) fn job_from(r: &AnyRow) -> StoreResult<Job> {
     })
 }
 
+/// Serialises capped leases on Postgres (`pg_advisory_xact_lock`; E06
+/// story 6.2 `build.max_concurrent`).
+const LEASE_CAP_LOCK: i64 = 0x6f73_7262_7569_6c64;
+
 /// Enqueues inside `tx` (job-lease.yaml `enqueue_rules`): a new key is
 /// inserted; an existing one only has its priority raised (lowered number)
 /// and is re-armed as its dedupe rule says.
@@ -255,6 +259,7 @@ impl SqlStore {
                 events: vec![dead_event(job, error)],
                 jobs: vec![],
                 trust: vec![],
+                builds: vec![],
             };
             write_outbox(self, tx, &outbox, now).await?;
         }
@@ -289,7 +294,7 @@ impl JobRepo for SqlStore {
             String::new()
         };
         let page_sql = format!(
-            "SELECT id, priority, not_before, capabilities_required FROM jobs
+            "SELECT id, kind, priority, not_before, capabilities_required FROM jobs
              WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({}){pool_filter}
                 AND ($2 = 0 OR priority > $3 OR (priority = $3 AND (not_before > $4
                     OR (not_before = $4 AND id > $5))))
@@ -311,6 +316,29 @@ impl JobRepo for SqlStore {
              RETURNING {JOB_COLS}"
         );
         let mut tx = self.begin().await?;
+        // E06 story 6.2: the cap's kind leased now, counted under one lock
+        // on Postgres so concurrent leasers cannot both take the last
+        // place (SQLite has one writer).
+        let mut capped_leased = 0usize;
+        if let Some(cap) = q.cap.as_ref().filter(|c| c.max_leased.is_some()) {
+            if self.backend == Backend::Postgres {
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(LEASE_CAP_LOCK)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            }
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs
+                 WHERE kind = $1 AND state = 'leased' AND lease_expires_at > $2",
+            )
+            .bind(cap.kind.clone())
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            capped_leased = usize::try_from(n).unwrap_or(0);
+        }
         let mut leased = Vec::new();
         let mut after: Option<(i64, i64, String)> = None;
         'pages: loop {
@@ -333,7 +361,17 @@ impl JobRepo for SqlStore {
                     break 'pages;
                 }
                 let id: String = get(row, "id")?;
-                after = Some((get(row, "priority")?, get(row, "not_before")?, id.clone()));
+                let priority: i64 = get(row, "priority")?;
+                after = Some((priority, get(row, "not_before")?, id.clone()));
+                let kind: String = get(row, "kind")?;
+                let capped = q.cap.as_ref().filter(|c| c.kind == kind);
+                if let Some(cap) = capped {
+                    if cap.max_priority.is_some_and(|m| priority > m)
+                        || cap.max_leased.is_some_and(|m| capped_leased >= m)
+                    {
+                        continue;
+                    }
+                }
                 let caps = json(row, "capabilities_required")?;
                 let fits = caps
                     .as_array()
@@ -353,6 +391,9 @@ impl JobRepo for SqlStore {
                     .await
                     .map_err(map_error)?;
                 if let Some(row) = row {
+                    if capped.is_some() {
+                        capped_leased += 1;
+                    }
                     leased.push(job_from(&row)?);
                 }
             }

@@ -80,6 +80,9 @@ where
     views::days_close_once_and_exactly(&open().await).await;
     build::build_keys_are_written_once(&open().await).await;
     build::build_writes_are_fenced(&open().await).await;
+    build::build_waits_release_and_block(&open().await).await;
+    build::build_lease_caps_hold(&open().await).await;
+    build::build_requests_watches_and_attempts(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
@@ -299,6 +302,7 @@ pub(crate) fn lease_query(kinds: &[&str], caps: &[&str], max: usize) -> LeaseQue
         holder: "worker-1".to_owned(),
         ttl: 60_000,
         pools: None,
+        cap: None,
     }
 }
 
@@ -308,6 +312,7 @@ pub(crate) async fn enqueue<S: Store>(s: &S, jobs: Vec<NewJob>, now: i64) {
             events: vec![],
             jobs,
             trust: vec![],
+            builds: vec![],
         },
         now,
     )

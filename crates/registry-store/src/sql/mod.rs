@@ -97,6 +97,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
     ),
     // 0018 is reserved for E08 story 8.1; 0019 is E06 story 6.1's.
     (19, include_str!("../../migrations/sqlite/0019_builds.sql")),
+    // 0020 is E09 story 9.1's; 0021 is E06 story 6.2's.
+    (
+        21,
+        include_str!("../../migrations/sqlite/0021_build_scheduling.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -156,6 +161,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         19,
         include_str!("../../migrations/postgres/0019_builds.sql"),
+    ),
+    // 0020 is E09 story 9.1's; 0021 is E06 story 6.2's.
+    (
+        21,
+        include_str!("../../migrations/postgres/0021_build_scheduling.sql"),
     ),
 ];
 
@@ -647,6 +657,7 @@ pub(crate) async fn write_outbox(
     for job in &outbox.jobs {
         jobs::enqueue(tx, job, now).await?;
     }
+    build::apply(tx, &outbox.builds, now).await?;
     Ok(seqs)
 }
 

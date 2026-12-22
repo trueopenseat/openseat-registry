@@ -1388,6 +1388,7 @@ async fn rescans_cover_scanning_files_and_a_dead_fanout_is_rearmed() {
                 holder: "t".into(),
                 ttl: 60_000,
                 pools: None,
+                cap: None,
             },
             registry_types::time::now_ms(),
         )
@@ -1748,6 +1749,7 @@ async fn a_scan_enqueued_before_the_first_announcement_is_not_doubled() {
                 holder: "t".into(),
                 ttl: 60_000,
                 pools: None,
+                cap: None,
             },
             now,
         )
@@ -1846,6 +1848,7 @@ async fn a_verdict_answered_for_an_unannounced_scan_is_shared_without_a_scan() {
                 holder: "t".into(),
                 ttl: 60_000,
                 pools: None,
+                cap: None,
             },
             now,
         )
