@@ -559,8 +559,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                         .holds_binary(repo, (&n.input.package, &n.input.version, &t.name, minor))
                         .await? =>
                     {
-                        // Story 6.2 review F243 (interim for owner item
-                        // F244): this repository holds a binary under the
+                        // Story 6.2 review F243 (interim until story 6.7,
+                        // owner decision F244): this repository holds a binary under the
                         // file name already, which keeps its first binary
                         // (INV-3), so a new key here (a LinkingTo change, a
                         // new image) would be built and never served. It

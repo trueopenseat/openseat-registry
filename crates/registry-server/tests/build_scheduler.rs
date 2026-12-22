@@ -446,7 +446,7 @@ async fn crit3_failures_propagate_instead_of_retrying() {
 /// `importer` (Imports it) exist; `rcpplike` 1.1 is published: `linker`
 /// gets a new cache key, `importer` does not. Where its file name holds a
 /// binary already the new key is not built (INV-3; story 6.2 review F243,
-/// owner item F244) and a dependant counts it as built; where the name is
+/// until story 6.7 supersedes it: owner decision F244) and a dependant counts it as built; where the name is
 /// free (a second repository) it is built and published.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
