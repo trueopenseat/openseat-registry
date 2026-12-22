@@ -273,7 +273,7 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         RouteKind::DistTag => {
             super::publish::dist_tag(&state, &c, (&o, &r), t.as_ref(), &matched, req).await
         }
-        RouteKind::Unpublish => super::publish::unpublish(&c, t.as_ref(), &matched),
+        RouteKind::Unpublish => super::publish::unpublish(&c, t.as_ref(), &matched, req.method()),
         RouteKind::Attestations { .. } => {
             provenance(
                 &state,

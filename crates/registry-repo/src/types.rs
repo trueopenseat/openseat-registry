@@ -1400,7 +1400,9 @@ pub struct MemberFileView {
     /// story 8.2; native only), as of the view.
     pub tags: Vec<String>,
     /// The deprecation message a client set on this version (E08 story
-    /// 8.2; native only), as of the view; never empty.
+    /// 8.2; native only), as of the view; `""` when a client cleared it
+    /// (code review 8.2 F97: no message renders, not even the
+    /// version's own manifest's).
     pub deprecated: Option<String>,
 }
 

@@ -82,13 +82,17 @@ pub fn attestations_url(ctx: &RenderCtx, package: &str, version: &str) -> String
 }
 
 /// The `deprecated` text a version renders with: the message a client
-/// set, else the yank's note, else its own manifest's.
+/// set, else the yank's note, else its own manifest's unless a client
+/// cleared it (code review 8.2 F97).
 pub fn deprecation(f: &MemberFileView) -> Option<String> {
-    if let Some(m) = &f.deprecated {
+    if let Some(m) = f.deprecated.as_ref().filter(|m| !m.is_empty()) {
         return Some(m.clone());
     }
     if f.yanked {
         return Some(f.yank_reason.clone().unwrap_or_else(|| YANKED.to_owned()));
+    }
+    if f.deprecated.is_some() {
+        return None;
     }
     let own = |v: &Value| {
         v.get("deprecated")
@@ -195,10 +199,11 @@ fn row<'a>(ctx: &RenderCtx, package: &str, f: &'a MemberFileView) -> Option<Row<
     manifest.insert("dist".to_owned(), Value::Object(dist));
     // A yank keeps exact pins installable and steers ranges away, as an
     // npm deprecation does; a client's message (story 8.2) says why.
-    if (f.deprecated.is_some() || f.yanked)
-        && let Some(why) = deprecation(f)
-    {
-        manifest.insert("deprecated".to_owned(), json!(why));
+    if f.deprecated.is_some() || f.yanked {
+        match deprecation(f) {
+            Some(why) => manifest.insert("deprecated".to_owned(), json!(why)),
+            None => manifest.remove("deprecated"),
+        };
     }
     Some(Row {
         f,
@@ -610,5 +615,25 @@ mod tests {
         assert_eq!(a["versions"]["1.0.0"]["deprecated"], "use 2.x");
         // Nothing set: the same bytes as a render without the fields.
         assert_eq!(package(&ctx(), "@acme/utils", &plain), before);
+    }
+
+    /// Code review 8.2 F97: a client's `""` clears a message the
+    /// version's own manifest carries (`npm deprecate pkg@v ""`), and a
+    /// yank still says why.
+    #[test]
+    fn a_cleared_message_hides_the_manifest_s_own() {
+        let own = json!({"name": "p", "version": "1.0.0", "deprecated": "old"});
+        let mut f = file("1.0.0", own);
+        let a = json_of(&package(&ctx(), "p", &[f.clone()]), VARIANT_ABBREVIATED);
+        assert_eq!(a["versions"]["1.0.0"]["deprecated"], "old");
+        assert_eq!(deprecation(&f).as_deref(), Some("old"));
+        f.deprecated = Some(String::new());
+        assert_eq!(deprecation(&f), None);
+        for variant in [VARIANT_ABBREVIATED, VARIANT_FULL] {
+            let d = json_of(&package(&ctx(), "p", &[f.clone()]), variant);
+            assert!(d["versions"]["1.0.0"].get("deprecated").is_none(), "{d}");
+        }
+        f.yanked = true;
+        assert_eq!(deprecation(&f).as_deref(), Some(YANKED));
     }
 }

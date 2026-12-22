@@ -13,12 +13,20 @@ use serde_json::{Value, json};
 /// The media type of the bundles [`to_bundle`] writes.
 pub const BUNDLE_V03: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
 
+/// The v0.2 bundle media type: the one that names its certificate as a
+/// chain.
+const BUNDLE_V02: &str = "application/vnd.dev.sigstore.bundle+json;version=0.2";
+
 /// The bundle media types read: v0.2 and v0.3, in both spellings.
 const MEDIA_TYPES: &[&str] = &[
-    "application/vnd.dev.sigstore.bundle+json;version=0.2",
+    BUNDLE_V02,
     "application/vnd.dev.sigstore.bundle+json;version=0.3",
     BUNDLE_V03,
 ];
+
+/// The most certificates a v0.2 chain may name (a leaf and its
+/// authorities; Fulcio's chains have three).
+const MAX_CHAIN: usize = 10;
 
 fn unsupported(d: impl Into<String>) -> Failure {
     fail(reason::UNSUPPORTED, d)
@@ -87,20 +95,41 @@ pub fn to_attestation(b: &Value) -> Result<Value, Failure> {
             object(c, "verificationMaterial.certificate", &["rawBytes"])?;
             c["rawBytes"].clone()
         }
+        // A chain is v0.2's form only, as sigstore-js and sigstore-python
+        // read bundles (code review 8.2 F120).
+        (None, Some(_)) if media != BUNDLE_V02 => {
+            return Err(malformed(
+                "a v0.3 bundle names one certificate, not a chain",
+            ));
+        }
         (None, Some(chain)) => {
             object(
                 chain,
                 "verificationMaterial.x509CertificateChain",
                 &["certificates"],
             )?;
-            // The leaf comes first; the authorities after it are the
-            // trust root's to name, never the bundle's.
-            let first = chain["certificates"]
+            let certs = chain["certificates"]
                 .as_array()
-                .and_then(|a| a.first())
-                .ok_or_else(|| malformed("the certificate chain is empty"))?;
-            object(first, "a chain certificate", &["rawBytes"])?;
-            first["rawBytes"].clone()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if certs.is_empty() {
+                return Err(malformed("the certificate chain is empty"));
+            }
+            if certs.len() > MAX_CHAIN {
+                return Err(malformed(format!(
+                    "the certificate chain names more than {MAX_CHAIN} certificates"
+                )));
+            }
+            // Every entry is a certificate; the leaf comes first, and the
+            // authorities after it are the trust root's to name, never
+            // the bundle's.
+            for c in certs {
+                object(c, "a chain certificate", &["rawBytes"])?;
+                if !c["rawBytes"].as_str().is_some_and(|t| !t.is_empty()) {
+                    return Err(malformed("a chain certificate's rawBytes is not text"));
+                }
+            }
+            certs[0]["rawBytes"].clone()
         }
         _ => {
             return Err(malformed(
@@ -250,5 +279,58 @@ mod tests {
                 json!({"certificates": []})),
             reason::MALFORMED
         );
+    }
+
+    /// Code review 8.2 F120: a chain is v0.2's form only, and every
+    /// entry of it is a certificate, as sigstore-js reads bundles.
+    #[test]
+    fn a_chain_is_v0_2_s_and_names_certificates_only() {
+        let chained = |media: &str, certs: Value| {
+            let mut b = to_bundle(&att());
+            b["mediaType"] = json!(media);
+            let vm = b["verificationMaterial"].as_object_mut().unwrap();
+            vm.remove("certificate");
+            vm.insert(
+                "x509CertificateChain".into(),
+                json!({ "certificates": certs }),
+            );
+            b
+        };
+        let good = json!([{"rawBytes": "Y2VydA=="}, {"rawBytes": "Y2E="}]);
+        assert_eq!(
+            to_attestation(&chained(BUNDLE_V02, good.clone())).unwrap(),
+            att()
+        );
+        for media in [
+            BUNDLE_V03,
+            "application/vnd.dev.sigstore.bundle+json;version=0.3",
+        ] {
+            assert_eq!(
+                to_attestation(&chained(media, good.clone()))
+                    .unwrap_err()
+                    .reason,
+                reason::MALFORMED,
+                "{media}"
+            );
+        }
+        let many: Vec<Value> = (0..=MAX_CHAIN)
+            .map(|_| json!({"rawBytes": "Y2E="}))
+            .collect();
+        for bad in [
+            json!([{"rawBytes": "Y2VydA=="}, 42]),
+            json!([{"rawBytes": "Y2VydA=="}, "junk"]),
+            json!([{"rawBytes": "Y2VydA=="}, {"evil": true}]),
+            json!([{"rawBytes": "Y2VydA=="}, {"rawBytes": ""}]),
+            json!([{"rawBytes": "Y2VydA=="}, {"rawBytes": 1}]),
+            Value::Array(many),
+        ] {
+            assert_eq!(
+                to_attestation(&chained(BUNDLE_V02, bad.clone()))
+                    .unwrap_err()
+                    .reason,
+                reason::MALFORMED,
+                "{bad}"
+            );
+        }
     }
 }

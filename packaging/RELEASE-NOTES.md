@@ -11,6 +11,19 @@
   preview until an external security review (ADR-006).
   `[attestations] enabled = false` turns it off. See README.md,
   "Attestations".
+- **npm provenance (preview).** `npm publish --provenance` bundles are
+  verified at publish by the same verifier and served at
+  `/-/npm/v1/attestations/…` (`x-openseat-preview: npm-provenance`), under
+  the same switch. GitHub Actions provenance from npm 11 and later only;
+  see README.md, "Attestations".
+
+### Changed
+
+- **`limits.max_package_doc` (new, default 64 MiB) applies to every
+  repository type.** An upload that would grow its package's index
+  documents past it is refused `413 request.too_large`; npm deprecation
+  messages and dist-tags count too. See README.md, "Limits: package
+  documents".
 
 ### Known limitations
 

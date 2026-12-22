@@ -21,10 +21,47 @@ use std::collections::BTreeMap;
 /// A package's tags and deprecation messages, as of a view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackageState {
-    /// tag → version.
-    pub tags: BTreeMap<String, String>,
-    /// version → message (never empty).
+    /// tag → its writes since it was last set with `npm dist-tag` (or
+    /// removed).
+    pub tags: BTreeMap<String, TagState>,
+    /// version → message; `""` when a client cleared it (which also
+    /// hides a message the version's own manifest carries; code review
+    /// 8.2 F97).
     pub deprecated: BTreeMap<String, String>,
+}
+
+/// One tag's writes (code review 8.2 F93): what `npm dist-tag add` last
+/// pointed it at, and the publishes that named it since. A publish's tag
+/// applies only once its version is listed: while that version is held,
+/// scanned, refused or quarantined the tag keeps naming what it named.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagState {
+    /// The version `npm dist-tag add` pointed it at last.
+    pub set: Option<String>,
+    /// The versions publishes named it for after that, oldest first.
+    pub on_publish: Vec<String>,
+}
+
+impl TagState {
+    /// The version the tag names in a view listing (and not yanking) the
+    /// versions `live` holds: the newest publish's whose version is
+    /// listed, else the one `npm dist-tag` set.
+    pub fn resolve(&self, live: impl Fn(&str) -> bool) -> Option<&str> {
+        self.on_publish
+            .iter()
+            .rev()
+            .find(|v| live(v))
+            .or(self.set.as_ref())
+            .map(String::as_str)
+    }
+
+    /// The version its last write named (an audit record's `previous`).
+    pub fn last(&self) -> Option<&str> {
+        self.on_publish
+            .last()
+            .or(self.set.as_ref())
+            .map(String::as_str)
+    }
 }
 
 impl PackageState {
@@ -32,16 +69,16 @@ impl PackageState {
         self.tags.is_empty() && self.deprecated.is_empty()
     }
 
-    /// The tags naming `version`, and its message.
-    pub fn of(&self, version: &str) -> (Vec<String>, Option<String>) {
-        (
-            self.tags
-                .iter()
-                .filter(|(_, v)| v.as_str() == version)
-                .map(|(t, _)| t.clone())
-                .collect(),
-            self.deprecated.get(version).cloned(),
-        )
+    /// version → the tags naming it, in a view whose listed, unyanked
+    /// versions `live` holds.
+    pub fn tags_by_version(&self, live: impl Fn(&str) -> bool) -> BTreeMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (tag, st) in &self.tags {
+            if let Some(v) = st.resolve(&live) {
+                out.entry(v.to_owned()).or_default().push(tag.clone());
+            }
+        }
+        out
     }
 }
 
@@ -78,7 +115,17 @@ impl<S: Store + Send + Sync> Repos<S> {
                 match e.event_type.as_str() {
                     event::PACKAGE_DIST_TAG_SET => {
                         if let (Some(t), Some(v)) = (text("tag"), text("version")) {
-                            st.tags.insert(t, v);
+                            if e.payload.get("on_publish") == Some(&json!(true)) {
+                                st.tags.entry(t).or_default().on_publish.push(v);
+                            } else {
+                                st.tags.insert(
+                                    t,
+                                    TagState {
+                                        set: Some(v),
+                                        on_publish: Vec::new(),
+                                    },
+                                );
+                            }
                         }
                     }
                     event::PACKAGE_DIST_TAG_REMOVED => {
@@ -88,10 +135,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     }
                     event::PACKAGE_DEPRECATED => {
                         if let Some(v) = text("version") {
-                            match text("message").filter(|m| !m.is_empty()) {
-                                Some(m) => st.deprecated.insert(v, m),
-                                None => st.deprecated.remove(&v),
-                            };
+                            st.deprecated.insert(v, text("message").unwrap_or_default());
                         }
                     }
                     _ => {}
@@ -194,34 +238,64 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
+    /// The bytes a JSON string of `s` takes.
+    fn json_len(s: &str) -> u64 {
+        serde_json::to_string(s).map_or(0, |j| j.len() as u64)
+    }
+
+    /// Code review 8.2 F108: what a tag or message adds to the
+    /// package's documents counts against `limits.max_package_doc`, as an
+    /// upload's manifest does.
+    async fn check_budget(&self, repo: &Repository, pkg: &str, added: u64) -> Result<()> {
+        if added == 0 {
+            return Ok(());
+        }
+        let t = self.repo_type(repo)?;
+        self.check_package_budget(repo, &t, pkg, added).await
+    }
+
     /// Points `tag` of `pkg` at `version`, audited; `false` when it named
-    /// it already.
+    /// it already. With `on_publish` (the tags of a publish's document)
+    /// the tag names `version` only once that version is listed (code
+    /// review 8.2 F93): until then, and for good if it never is, the
+    /// tag keeps naming what it named.
     pub async fn set_tag(
         &self,
         p: &Principal,
         repo: &Repository,
         pkg: &str,
-        tag: &str,
-        version: &str,
+        (tag, version): (&str, &str),
+        on_publish: bool,
     ) -> Result<bool> {
         Self::writable(repo)?;
         let st = self.package_state(repo.id, pkg, None).await?;
-        let previous = st.tags.get(tag);
-        if previous.map(String::as_str) == Some(version) {
-            return Ok(false);
-        }
-        let e = Self::package_event(
-            p,
-            repo,
-            pkg,
-            event::PACKAGE_DIST_TAG_SET,
-            json!({ "tag": tag, "version": version, "previous": previous }),
-        );
+        let current = st.tags.get(tag);
+        let previous = current.and_then(TagState::last);
+        let payload = if on_publish {
+            if previous == Some(version) {
+                return Ok(false);
+            }
+            json!({ "tag": tag, "version": version, "previous": previous, "on_publish": true })
+        } else {
+            if current.is_some_and(|c| c.on_publish.is_empty() && c.set.as_deref() == Some(version))
+            {
+                return Ok(false);
+            }
+            let added = if current.is_none() {
+                Self::json_len(tag) + Self::json_len(version) + 2
+            } else {
+                0
+            };
+            self.check_budget(repo, pkg, added).await?;
+            json!({ "tag": tag, "version": version, "previous": previous })
+        };
+        let e = Self::package_event(p, repo, pkg, event::PACKAGE_DIST_TAG_SET, payload);
         self.write_package_events(repo, pkg, vec![e]).await?;
         Ok(true)
     }
 
-    /// Removes `tag` of `pkg`, audited; the version it named, or `None`
+    /// Removes `tag` of `pkg` (and the publishes' writes of it not yet
+    /// applied), audited; the version its last write named, or `None`
     /// when it was not set.
     pub async fn remove_tag(
         &self,
@@ -232,7 +306,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     ) -> Result<Option<String>> {
         Self::writable(repo)?;
         let st = self.package_state(repo.id, pkg, None).await?;
-        let Some(previous) = st.tags.get(tag).cloned() else {
+        let Some(previous) = st.tags.get(tag).and_then(TagState::last).map(str::to_owned) else {
             return Ok(None);
         };
         let e = Self::package_event(
@@ -246,8 +320,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(Some(previous))
     }
 
-    /// Sets each version's deprecation message (`""` clears it), audited
-    /// one event per version whose message changes.
+    /// Sets each version's deprecation message (`""` clears it, and hides
+    /// one the version's own manifest carries), audited one event per
+    /// version whose stored message changes. The type sends only the
+    /// versions whose rendered message changes.
     pub async fn deprecate(
         &self,
         p: &Principal,
@@ -258,10 +334,16 @@ impl<S: Store + Send + Sync> Repos<S> {
         Self::writable(repo)?;
         let st = self.package_state(repo.id, pkg, None).await?;
         let mut events = Vec::new();
+        let mut added = 0u64;
         for (version, message) in changes {
             let previous = st.deprecated.get(version);
-            if previous.map_or("", String::as_str) == message.as_str() {
+            if previous.map(String::as_str) == Some(message.as_str()) {
                 continue;
+            }
+            let was = previous.map_or(0, |m| Self::json_len(m));
+            if !message.is_empty() {
+                // `,"deprecated":` and the text, in each document variant.
+                added += (Self::json_len(message) + 14).saturating_sub(was);
             }
             events.push(Self::package_event(
                 p,
@@ -271,17 +353,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 json!({ "version": version, "message": message, "previous": previous }),
             ));
         }
+        self.check_budget(repo, pkg, added).await?;
         let n = events.len();
         self.write_package_events(repo, pkg, events).await?;
         Ok(n)
-    }
-
-    /// The live tags clients set on `pkg`.
-    pub async fn package_tags(
-        &self,
-        repo: &Repository,
-        pkg: &str,
-    ) -> Result<BTreeMap<String, String>> {
-        Ok(self.package_state(repo.id, pkg, None).await?.tags)
     }
 }

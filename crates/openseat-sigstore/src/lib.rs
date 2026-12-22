@@ -709,7 +709,7 @@ pub fn verify(att: &Value, root: &TrustRoot, expect: &Expect<'_>) -> Result<Veri
         return Err(fail(
             reason::SUBJECT,
             format!(
-                "the subject `{}` is not the file `{}`",
+                "the subject `{}` is not `{}`",
                 subject["name"].as_str().unwrap_or_default(),
                 expect.filename
             ),
@@ -719,7 +719,7 @@ pub fn verify(att: &Value, root: &TrustRoot, expect: &Expect<'_>) -> Result<Veri
     if subject["digest"][alg].as_str() != Some(want.as_str()) {
         return Err(fail(
             reason::SUBJECT,
-            format!("the subject's {alg} is not the file's"),
+            format!("the subject's {alg} is not that of the uploaded bytes"),
         ));
     }
 

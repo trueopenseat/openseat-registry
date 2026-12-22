@@ -121,6 +121,9 @@ async fn crit1_npm_publish_stages_a_version_through_the_gate() {
         let held = r.json()["decision_id"].as_str().unwrap().to_owned();
         let d = reg.wait_state(&held, "awaiting_review").await;
         assert_eq!(d["reason"], "auth.publish_required");
+        // Read once the render its tag queued is done (code review 8.2
+        // F114: read before it, the check proved nothing).
+        reg.settle().await;
         let d = packument(&reg, &path, NPM_ACCEPT).await.json();
         assert_eq!(versions(&d), ["1.0.0"]);
         assert_eq!(d["dist-tags"], json!({"latest": "1.0.0"}));
@@ -191,13 +194,17 @@ async fn crit2_versions_are_immutable() {
             reg.http
                 .delete(format!("{base}/@acme/utils/-/utils-1.0.0.tgz")),
         ];
-        for rb in refused {
+        for (i, rb) in refused.into_iter().enumerate() {
             let r = reg.send(rb.bearer_auth(&reg.token)).await;
             npm_error(
                 &r,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "artifact.unpublish_unsupported",
             );
+            // Code review 8.2 F111: a revision `PUT` is also what `npm
+            // owner` sends; its refusal says owners are grants.
+            let says = r.json()["error"].as_str().unwrap().contains("grants");
+            assert_eq!(says, i == 0, "{}", r.json());
         }
         // A packument sent back without a listed version is one too.
         let r = put_doc(
@@ -719,6 +726,12 @@ async fn f48_both_upload_routes_publish_alike() {
                 json!({"name": "jsonstream"}),
                 "{route:?}"
             );
+            // Code review 8.2 F100: nothing in the refusal names the
+            // twin or the member holding it.
+            let text = String::from_utf8_lossy(&r.body);
+            for leak in ["JSONStream", "npmjs"] {
+                assert!(!text.contains(leak), "{route:?}: {text}");
+            }
             // F52: a version whose manifest would take the package's
             // documents past the limit stages nothing.
             let big = Pkg::new(&name, "2.0.0").description(&"x".repeat(4000));
@@ -731,6 +744,23 @@ async fn f48_both_upload_routes_publish_alike() {
                 "{route:?}"
             );
             assert!(events_of(&reg, seq, "artifact.staged").await.is_empty());
+        }
+        // Code review 8.2 F100 (8.1 F50): an existing name stays
+        // publishable after a co-member comes to hold a case twin of it.
+        npm::publish_doc(&reg, "js", &Pkg::new("acme-up", "1.0.0"), &["latest"]).await;
+        up.add(&Pkg::new("Acme-Up", "1.0.0"));
+        let t = reg.get("/default/npmjs/Acme-Up/-/Acme-Up-1.0.0.tgz").await;
+        assert_eq!(t.status, StatusCode::OK);
+        for (i, route) in [Route::Document, Route::Tarball].into_iter().enumerate() {
+            let r = send(
+                &reg,
+                route,
+                "js",
+                &reg.token,
+                &Pkg::new("acme-up", &format!("1.{}.0", i + 1)),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{route:?}: {}", r.json());
         }
         // A raw upload moves no tag: `beta` and `latest` stay where the
         // document's publish and the tagger put them.
@@ -812,6 +842,515 @@ async fn f48_a_trusted_publisher_publishes_through_the_document_only() {
         )
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.2 F93: a publish's tags name its version only once
+/// it is listed. A stage-only publish's `latest` leaves a tagger's pin in
+/// place while the version is held, and applies when it is released; a
+/// tag other than `latest` in a publish is a tag move, under `dist_tag`,
+/// refused before anything is staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn document_tags_apply_once_the_version_is_listed() {
+    for b in backends() {
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        npm::publish_doc(&reg, "js", &Pkg::new("@acme/utils", "1.0.0"), &["latest"]).await;
+        npm::publish_doc(&reg, "js", &Pkg::new("@acme/utils", "1.1.0"), &["latest"]).await;
+        let tagger = token(&reg, "ada", &["read", "dist_tag"]).await;
+        let stager = token(&reg, "bob", &["read", "stage"]).await;
+        let stage_tagger = token(&reg, "cy", &["read", "stage", "dist_tag"]).await;
+        let path = doc_path("js", "@acme/utils");
+        let r = dist_tag(&reg, "js", &tagger, "@acme/utils", "latest", Some("1.0.0")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        wait_packument(&reg, &path, |d| d["dist-tags"]["latest"] == "1.0.0").await;
+        // Held: the pin stays (not the computed 1.1.0).
+        let p = Pkg::new("@acme/utils", "2.0.0");
+        let r = put_doc(
+            &reg,
+            "js",
+            &stager,
+            &p.name,
+            &p.publish_body(&["latest"], None),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let held = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&held, "awaiting_review").await;
+        reg.settle().await;
+        let d = packument(&reg, &path, NPM_ACCEPT).await.json();
+        assert_eq!(d["dist-tags"], json!({"latest": "1.0.0"}));
+        // `beta` without `dist_tag`: refused, nothing staged.
+        let seq = reg.last_seq().await;
+        let q = Pkg::new("@acme/utils", "2.1.0");
+        let r = put_doc(
+            &reg,
+            "js",
+            &stager,
+            &q.name,
+            &q.publish_body(&["beta"], None),
+        )
+        .await;
+        npm_error(&r, StatusCode::FORBIDDEN, "auth.forbidden");
+        assert_eq!(r.json()["openseat"]["action"], "dist_tag");
+        assert!(events_of(&reg, seq, "artifact.staged").await.is_empty());
+        // With it: held too, and `beta` waits for the release.
+        let r = put_doc(
+            &reg,
+            "js",
+            &stage_tagger,
+            &q.name,
+            &q.publish_body(&["beta"], None),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let beta = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&beta, "awaiting_review").await;
+        reg.settle().await;
+        let d = packument(&reg, &path, NPM_ACCEPT).await.json();
+        assert_eq!(d["dist-tags"], json!({"latest": "1.0.0"}));
+        // Released: each tag names its version.
+        let r = reg.transition(&held, "publish").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        wait_packument(&reg, &path, |d| d["dist-tags"]["latest"] == "2.0.0").await;
+        let r = reg.transition(&beta, "publish").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let d = wait_packument(&reg, &path, |d| d["dist-tags"]["beta"] == "2.1.0").await;
+        assert_eq!(d["dist-tags"], json!({"latest": "2.0.0", "beta": "2.1.0"}));
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.2 F96: where trusted publishing is enforced, a
+/// personal token holding `dist_tag` moves no tag either.
+#[tokio::test(flavor = "multi_thread")]
+async fn dist_tags_pass_the_trusted_publishing_gate() {
+    for b in backends() {
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        npm::publish_doc(&reg, "js", &Pkg::new("@acme/utils", "1.0.0"), &["latest"]).await;
+        let tagger = token(&reg, "ada", &["read", "dist_tag"]).await;
+        let repo = reg.admin_get("/api/v1/orgs/default/repos/js").await.json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/js",
+                json!({ "revision": repo["revision"], "config": { "trusted_publishing": { "enforce": true } } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let seq = reg.last_seq().await;
+        for version in [Some("1.0.0"), None] {
+            npm_error(
+                &dist_tag(&reg, "js", &tagger, "@acme/utils", "beta", version).await,
+                StatusCode::FORBIDDEN,
+                "auth.trusted_publishing_required",
+            );
+        }
+        assert!(
+            events_of(&reg, seq, "package.dist_tag_set")
+                .await
+                .is_empty()
+        );
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.2 F94: a package document takes its upload's permit
+/// before its body is read, from the one pool raw uploads take theirs
+/// from: over `limits.max_concurrent_uploads` it is told to come back
+/// (503 `request.busy`, Retry-After) at once, never queued; and a
+/// repository taking no writes refuses it before reading it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_takes_its_upload_permit_before_its_body() {
+    let b = backends()[0];
+    let (reg, _scan) = npm::start(
+        b,
+        true,
+        "[limits]\nmax_concurrent_uploads = 1\nmax_upload = \"1KiB\"\nmax_package_doc = \"2KiB\"\n",
+    )
+    .await;
+    npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    tx.send(Ok(b"{\"name\":".to_vec())).await.unwrap();
+    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|c| (c, rx))
+    }));
+    let slow = {
+        let req = reg
+            .http
+            .put(format!("{}{}", reg.base, doc_path("js", "slow")))
+            .bearer_auth(&reg.token)
+            .header("content-type", "application/json")
+            .body(body);
+        tokio::spawn(async move { req.send().await.unwrap().status() })
+    };
+    let state = reg.state();
+    for _ in 0..400 {
+        if state.repos.uploads_in_progress() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.repos.uploads_in_progress(),
+        1,
+        "the slow document holds the permit"
+    );
+    let p = Pkg::new("fast", "1.0.0");
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        put_doc(
+            &reg,
+            "js",
+            &reg.token,
+            &p.name,
+            &p.publish_body(&["latest"], None),
+        ),
+    )
+    .await
+    .expect("answered at once, not queued");
+    npm_error(&r, StatusCode::SERVICE_UNAVAILABLE, "request.busy");
+    assert!(r.header("retry-after").is_some());
+    drop(tx);
+    assert_eq!(slow.await.unwrap(), StatusCode::BAD_REQUEST);
+    let r = put_doc(
+        &reg,
+        "js",
+        &reg.token,
+        &p.name,
+        &p.publish_body(&["latest"], None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    // Read-only: refused as such, before a body over the limit is read.
+    let repo = reg.admin_get("/api/v1/orgs/default/repos/js").await.json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/js",
+            json!({ "revision": repo["revision"], "state": "read_only" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let big = json!({ "name": "fast", "readme": "x".repeat(16 << 10) });
+    npm_error(
+        &put_doc(&reg, "js", &reg.token, "fast", &big).await,
+        StatusCode::CONFLICT,
+        "repo.read_only",
+    );
+    reg.stop().await;
+}
+
+/// The largest variant of a stored packument, in bytes.
+async fn largest(reg: &Reg, path: &str) -> usize {
+    let full = packument(reg, path, "application/json").await.body.len();
+    let short = packument(reg, path, NPM_ACCEPT).await.body.len();
+    full.max(short)
+}
+
+/// Code review 8.2 F108: a deprecation message and a new tag count
+/// against `limits.max_package_doc` as an upload's manifest does: one
+/// that would take the package's documents past it is `413
+/// request.too_large`, and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_and_tags_count_against_the_package_budget() {
+    for b in backends() {
+        let (reg, _scan) = npm::start(b, true, "[limits]\nmax_package_doc = \"3KiB\"\n").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let p = Pkg::new("@acme/utils", "1.0.0");
+        npm::publish_doc(&reg, "js", &p, &["latest"]).await;
+        let path = doc_path("js", &p.name);
+        let doc = wait_packument(&reg, &path, |d| versions(d).len() == 1).await;
+        let size = largest(&reg, &path).await;
+        let with = |msg: String| {
+            let mut d = doc.clone();
+            d["versions"]["1.0.0"]["deprecated"] = json!(msg);
+            d
+        };
+        let seq = reg.last_seq().await;
+        let r = put_doc(&reg, "js", &reg.token, &p.name, &with("x".repeat(2500))).await;
+        npm_error(&r, StatusCode::PAYLOAD_TOO_LARGE, "request.too_large");
+        assert_eq!(
+            r.json()["openseat"],
+            json!({"limit": 3072, "package": "@acme/utils"})
+        );
+        assert!(events_of(&reg, seq, "package.deprecated").await.is_empty());
+        // A message leaving 40 bytes: taken; then a tag needing more is
+        // refused, a short one taken.
+        let fits = 3072 - 1024 - 40 - 16 - size;
+        let r = put_doc(&reg, "js", &reg.token, &p.name, &with("y".repeat(fits))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        wait_packument(&reg, &path, |d| {
+            d["versions"]["1.0.0"]["deprecated"].is_string()
+        })
+        .await;
+        let now = largest(&reg, &path).await;
+        assert!(now <= 3072 - 1024 - 40, "{now}");
+        let long = "t".repeat(60);
+        npm_error(
+            &dist_tag(&reg, "js", &reg.token, &p.name, &long, Some("1.0.0")).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request.too_large",
+        );
+        assert!(
+            events_of(&reg, seq, "package.dist_tag_set")
+                .await
+                .is_empty()
+        );
+        let r = dist_tag(&reg, "js", &reg.token, &p.name, "beta", Some("1.0.0")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.2 F97: `npm deprecate pkg@v ""` clears a
+/// message the version's own `package.json` carries.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_message_clears_the_manifest_s_own() {
+    for b in backends() {
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let p = Pkg::new("@acme/utils", "1.0.0").extra(json!({"deprecated": "old"}));
+        npm::publish_doc(&reg, "js", &p, &["latest"]).await;
+        let path = doc_path("js", &p.name);
+        let mut doc = wait_packument(&reg, &path, |d| versions(d).len() == 1).await;
+        assert_eq!(doc["versions"]["1.0.0"]["deprecated"], "old");
+        let full = packument(&reg, &path, "application/json").await.json();
+        assert_eq!(full["versions"]["1.0.0"]["deprecated"], "old");
+        doc = full;
+        doc["versions"]["1.0.0"]["deprecated"] = json!("");
+        let seq = reg.last_seq().await;
+        let r = put_doc(&reg, "js", &reg.token, &p.name, &doc).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["changed"], 1);
+        for accept in [NPM_ACCEPT, "application/json"] {
+            let path = path.clone();
+            wait_packument(&reg, &path, |d| {
+                d["versions"]["1.0.0"].get("deprecated").is_none()
+            })
+            .await;
+            let d = packument(&reg, &path, accept).await.json();
+            assert!(d["versions"]["1.0.0"].get("deprecated").is_none(), "{d}");
+        }
+        let e = events_of(&reg, seq, "package.deprecated").await;
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0]["payload"]["message"], "");
+        // Set again, then cleared again: the client's message goes too.
+        doc["versions"]["1.0.0"]["deprecated"] = json!("use 2.x");
+        let r = put_doc(&reg, "js", &reg.token, &p.name, &doc).await;
+        assert_eq!(r.json()["changed"], 1);
+        wait_packument(&reg, &path, |d| {
+            d["versions"]["1.0.0"]["deprecated"] == "use 2.x"
+        })
+        .await;
+        doc["versions"]["1.0.0"]["deprecated"] = json!("");
+        let r = put_doc(&reg, "js", &reg.token, &p.name, &doc).await;
+        assert_eq!(r.json()["changed"], 1);
+        wait_packument(&reg, &path, |d| {
+            d["versions"]["1.0.0"].get("deprecated").is_none()
+        })
+        .await;
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.2 F98 (8.1 F52): the stored documents count. Small
+/// versions, each well under the limit alone, are taken until the
+/// package's packument has grown to it; the next is `413` and stages
+/// nothing. And the rule is the host's, for every type (a stub upload).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_package_budget_counts_the_stored_documents() {
+    for b in backends() {
+        let (reg, _scan) = npm::start(b, true, "[limits]\nmax_package_doc = \"4KiB\"\n").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let desc = "d".repeat(200);
+        let mut taken = 0;
+        let mut refused = None;
+        for minor in 0..40 {
+            let p = Pkg::new("grows", &format!("1.{minor}.0")).description(&desc);
+            assert!(p.manifest().to_string().len() < 1024, "small by itself");
+            let seq = reg.last_seq().await;
+            let r = put_doc(
+                &reg,
+                "js",
+                &reg.token,
+                &p.name,
+                &p.publish_body(&["latest"], None),
+            )
+            .await;
+            if r.status == StatusCode::PAYLOAD_TOO_LARGE {
+                npm_error(&r, StatusCode::PAYLOAD_TOO_LARGE, "request.too_large");
+                assert!(events_of(&reg, seq, "artifact.staged").await.is_empty());
+                refused = Some(minor);
+                break;
+            }
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+            reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+                .await;
+            // The next check reads the documents this one leads to.
+            reg.settle().await;
+            taken += 1;
+        }
+        assert!(
+            taken >= 2 && refused.is_some(),
+            "taken {taken}, refused {refused:?}"
+        );
+        reg.stop().await;
+    }
+    // Every type: a stub upload past the limit, nothing staged.
+    let reg = common::start_with(backends()[0], "[limits]\nmax_package_doc = \"1KiB\"\n").await;
+    reg.repo("stubs").await;
+    let seq = reg.last_seq().await;
+    let r = reg
+        .upload(
+            "stubs",
+            "demo",
+            "1.0",
+            registry_testkit::stub_archive("demo", "1.0", None, None),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.json());
+    assert_eq!(r.header("x-openseat-error"), Some("request.too_large"));
+    assert_eq!(
+        r.json()["detail"],
+        json!({"limit": 1024, "package": "demo"})
+    );
+    assert!(events_of(&reg, seq, "artifact.staged").await.is_empty());
+    reg.stop().await;
+}
+
+/// Code review 8.2 F99: a dated view shows the tags and deprecation
+/// messages of its day, the live view today's (AD-14).
+#[tokio::test(flavor = "multi_thread")]
+async fn dated_views_keep_the_day_s_tags_and_messages() {
+    use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
+    const DAY: &str = "2030-03-10";
+    const HOUR: i64 = 3_600_000;
+    for b in backends() {
+        let midnight = parse_utc_date(DAY).unwrap();
+        let clock = std::sync::Arc::new(OffsetClock::at(midnight + 22 * HOUR));
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), &npm::scanner()).await;
+        let reg = common::start_text_clocked(
+            b,
+            dir,
+            &text,
+            registry_server::app::type_registry(),
+            clock.clone(),
+        )
+        .await;
+        let _scan = npm::scan(&reg);
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        for v in ["1.0.0", "1.1.0"] {
+            npm::publish_doc(&reg, "js", &Pkg::new("@acme/utils", v), &["latest"]).await;
+        }
+        let path = doc_path("js", "@acme/utils");
+        let deprecate = |msg: &'static str| {
+            let reg = &reg;
+            let path = path.clone();
+            async move {
+                let mut doc = packument(reg, &path, "application/json").await.json();
+                doc["versions"]["1.0.0"]["deprecated"] = json!(msg);
+                let r = put_doc(reg, "js", &reg.token, "@acme/utils", &doc).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+                wait_packument(reg, &path, |d| d["versions"]["1.0.0"]["deprecated"] == msg).await;
+            }
+        };
+        let r = dist_tag(&reg, "js", &reg.token, "@acme/utils", "beta", Some("1.0.0")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        wait_packument(&reg, &path, |d| d["dist-tags"]["beta"] == "1.0.0").await;
+        deprecate("old").await;
+        // After midnight: both change; the day closes.
+        clock.set(midnight + DAY_MS + HOUR);
+        let r = dist_tag(&reg, "js", &reg.token, "@acme/utils", "beta", Some("1.1.0")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        wait_packument(&reg, &path, |d| d["dist-tags"]["beta"] == "1.1.0").await;
+        deprecate("new").await;
+        reg.wait_closed(DAY).await;
+        let dated = packument(
+            &reg,
+            &format!("/default/js@{DAY}/@acme%2futils"),
+            NPM_ACCEPT,
+        )
+        .await;
+        assert_eq!(
+            dated.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&dated.body)
+        );
+        let d = dated.json();
+        assert_eq!(d["dist-tags"], json!({"latest": "1.1.0", "beta": "1.0.0"}));
+        assert_eq!(d["versions"]["1.0.0"]["deprecated"], "old");
+        let live = packument(&reg, &path, NPM_ACCEPT).await.json();
+        assert_eq!(
+            live["dist-tags"],
+            json!({"latest": "1.1.0", "beta": "1.1.0"})
+        );
+        assert_eq!(live["versions"]["1.0.0"]["deprecated"], "new");
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.2 F102 (ADR-006): with the preview off, a stored npm
+/// provenance record is neither served nor pointed at by a new render.
+#[tokio::test(flavor = "multi_thread")]
+async fn provenance_turned_off_is_neither_served_nor_listed() {
+    use registry_store::{Attestation, FileKey, LifecycleRepo, Outbox, TrustWrite};
+    for b in backends() {
+        let sig = TestSigstore::new();
+        let ci = CiIssuer::start().await;
+        let (reg, _scan) = start_attested(b, &sig, &ci, "enabled = false").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let p = Pkg::new("@acme/utils", "1.0.0");
+        npm::publish_doc(&reg, "js", &p, &["latest"]).await;
+        let files = reg.files("js", "@acme/utils").await;
+        let f = files
+            .iter()
+            .find(|f| {
+                f["artifact"]["filename"] == "utils-1.0.0.tgz" || f["filename"] == "utils-1.0.0.tgz"
+            })
+            .unwrap_or_else(|| panic!("{files:?}"));
+        let digest: registry_types::Digest =
+            f["artifact"]["digest"].as_str().unwrap().parse().unwrap();
+        let repo = reg.admin_get("/api/v1/orgs/default/repos/js").await.json();
+        let mut ob = Outbox::new();
+        ob.trust(TrustWrite::Attestation(Attestation {
+            id: registry_types::id::RowId::new(),
+            created_at: 1,
+            file: FileKey {
+                repo_id: repo["id"].as_str().unwrap().parse().unwrap(),
+                package: "@acme/utils".into(),
+                version: "1.0.0".into(),
+                filename: "utils-1.0.0.tgz".into(),
+                digest,
+            },
+            predicate_type: openseat_sigstore::SLSA_PROVENANCE_V1.into(),
+            bundle_digest: digest,
+            publisher: json!({ "kind": "GitHub" }),
+            verified_at: 1,
+            integrated_time: 1,
+            log_index: 1,
+            created_by_kind: "system".into(),
+            created_by_id: None,
+        }));
+        reg.state().store.write_outbox(ob, 1).await.unwrap();
+        let r = reg
+            .get("/default/js/-/npm/v1/attestations/@acme%2futils@1.0.0")
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        npm::publish_doc(&reg, "js", &Pkg::new("@acme/utils", "2.0.0"), &["latest"]).await;
+        let path = doc_path("js", "@acme/utils");
+        let d = wait_packument(&reg, &path, |d| versions(d).len() == 2).await;
+        assert!(
+            d["versions"]["1.0.0"]["dist"].get("attestations").is_none(),
+            "{d}"
+        );
         reg.stop().await;
     }
 }

@@ -467,7 +467,9 @@ jobs:
   # test fails here if the job has no id-token.
   # ADR-006 (story 7.2, decision D1): the Sigstore verifier's fuzz targets
   # (DER reader, certificate reader, transparency-log checks, `verify` over
-  # mutants of the real sampleproject attestation), 60 s each from the
+  # mutants of the real sampleproject attestation, and the bundle adapter
+  # over mutants of the real npm provenance bundle: code review 8.2
+  # F103), 60 s each from the
   # committed seeds (crash regressions among them). A crash fails the job
   # and uploads its input.
   fuzz-smoke:
@@ -478,10 +480,10 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Fuzz der, cert, tlog and verify for 60 s each
+      - name: Fuzz der, cert, tlog, verify and bundle for 60 s each
         working-directory: crates/openseat-sigstore
         run: |
-          for t in der cert tlog verify; do
+          for t in der cert tlog verify bundle; do
             mkdir -p "$RUNNER_TEMP/corpus/$t"
             cargo +nightly fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=60
           done

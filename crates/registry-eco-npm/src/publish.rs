@@ -14,7 +14,9 @@
 use crate::{name, render, version};
 use base64::Engine as _;
 use registry_repo::types::{MemberFileView, NewVersion, PackageWrite, TypeError};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// The longest deprecation message taken: it is rendered into every
@@ -40,23 +42,43 @@ pub fn check_tag(tag: &str) -> Result<(), TypeError> {
         return bad("a dist-tag holds letters, digits, `.`, `_` and `-` only");
     }
     let rest = tag.trim_start_matches(['v', 'V', '=']);
-    if rest.starts_with(|c: char| c.is_ascii_digit()) || matches!(tag, "x" | "X") {
+    // `x`, `X.1`, `vx.x`: an X-range (code review 8.2 F110).
+    let x_range =
+        rest.starts_with(['x', 'X']) && matches!(rest.as_bytes().get(1), None | Some(b'.'));
+    if rest.starts_with(|c: char| c.is_ascii_digit()) || x_range {
         return bad("a dist-tag may not be a SemVer range");
     }
     Ok(())
 }
 
+/// An attachment of the document, read without copying its base64 text
+/// (code review 8.2 F94: a tarball near `limits.max_upload` is held
+/// once as the body and once decoded, never also as a parsed string).
+type Attachment<'a> = BTreeMap<String, &'a RawValue>;
+
+/// The text of an attachment's `data`, borrowed from the body unless
+/// the client escaped some of it.
+fn data_text<'a>(a: &Attachment<'a>) -> Option<Cow<'a, str>> {
+    let raw = a.get("data")?;
+    serde_json::from_str::<&str>(raw.get())
+        .map(Cow::Borrowed)
+        .or_else(|_| serde_json::from_str::<String>(raw.get()).map(Cow::Owned))
+        .ok()
+}
+
 /// The tarball or bundle bytes of an attachment.
-fn attachment_bytes(a: &Value, what: &str) -> Result<Vec<u8>, TypeError> {
-    let data = a["data"]
-        .as_str()
-        .ok_or_else(|| invalid(format!("the attachment `{what}` has no data")))?;
+fn attachment_bytes(a: &Attachment<'_>, what: &str) -> Result<Vec<u8>, TypeError> {
+    let data =
+        data_text(a).ok_or_else(|| invalid(format!("the attachment `{what}` has no data")))?;
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
+        .decode(data.as_bytes())
         .map_err(|_| invalid(format!("the attachment `{what}` is not base64")))?;
-    if let Some(n) = a.get("length").filter(|v| !v.is_null())
-        && n.as_u64() != Some(bytes.len() as u64)
-    {
+    drop(data);
+    let length = match a.get("length") {
+        Some(raw) => serde_json::from_str::<Value>(raw.get()).unwrap_or(Value::Null),
+        None => Value::Null,
+    };
+    if !length.is_null() && length.as_u64() != Some(bytes.len() as u64) {
         return Err(invalid(format!(
             "the attachment `{what}` is not of its declared length"
         )));
@@ -65,16 +87,19 @@ fn attachment_bytes(a: &Value, what: &str) -> Result<Vec<u8>, TypeError> {
 }
 
 /// A Sigstore bundle attachment: an object, or JSON text of one.
-fn attachment_bundle(a: &Value, what: &str) -> Result<Value, TypeError> {
-    match &a["data"] {
-        Value::Object(_) => Ok(a["data"].clone()),
-        Value::String(s) => serde_json::from_str::<Value>(s)
+fn attachment_bundle(a: &Attachment<'_>, what: &str) -> Result<Value, TypeError> {
+    let not = || invalid(format!("the attachment `{what}` is not a Sigstore bundle"));
+    let data: Value = a
+        .get("data")
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .ok_or_else(not)?;
+    match data {
+        Value::Object(_) => Ok(data),
+        Value::String(s) => serde_json::from_str::<Value>(&s)
             .ok()
             .filter(Value::is_object)
-            .ok_or_else(|| invalid(format!("the attachment `{what}` is not a Sigstore bundle"))),
-        _ => Err(invalid(format!(
-            "the attachment `{what}` is not a Sigstore bundle"
-        ))),
+            .ok_or_else(not),
+        _ => Err(not()),
     }
 }
 
@@ -85,11 +110,25 @@ pub fn package_write(
     body: &[u8],
     current: &[MemberFileView],
 ) -> Result<PackageWrite, TypeError> {
-    let doc: Value =
-        serde_json::from_slice(body).map_err(|_| invalid("the document is not JSON"))?;
-    let Some(doc) = doc.as_object() else {
-        return Err(invalid("the document is not a JSON object"));
+    let top: BTreeMap<String, &RawValue> = match serde_json::from_slice(body) {
+        Ok(t) => t,
+        Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() => {
+            return Err(invalid("the document is not a JSON object"));
+        }
+        Err(_) => return Err(invalid("the document is not JSON")),
     };
+    let mut doc = Map::new();
+    let mut raw_attachments = None;
+    for (k, raw) in top {
+        if k == "_attachments" {
+            raw_attachments = Some(raw);
+        } else {
+            let v: Value =
+                serde_json::from_str(raw.get()).map_err(|_| invalid("the document is not JSON"))?;
+            doc.insert(k, v);
+        }
+    }
+    let doc = &doc;
     for k in ["name", "_id"] {
         if let Some(n) = doc.get(k)
             && n.as_str() != Some(package)
@@ -106,15 +145,26 @@ pub fn package_write(
         Some(Value::Object(v)) => v,
         Some(_) => return Err(invalid("`versions` is not an object")),
     };
-    let attachments = match doc.get("_attachments") {
-        None | Some(Value::Null) => &empty,
-        Some(Value::Object(a)) => a,
-        Some(_) => return Err(invalid("`_attachments` is not an object")),
+    let not_object = || invalid("`_attachments` is not an object");
+    let attachments: BTreeMap<String, Attachment<'_>> = match raw_attachments {
+        None => BTreeMap::new(),
+        Some(raw) if raw.get() == "null" => BTreeMap::new(),
+        Some(raw) => {
+            let each: BTreeMap<String, &RawValue> =
+                serde_json::from_str(raw.get()).map_err(|_| not_object())?;
+            let mut out = BTreeMap::new();
+            for (name, a) in each {
+                let a: Attachment<'_> = serde_json::from_str(a.get())
+                    .map_err(|_| invalid(format!("the attachment `{name}` is not an object")))?;
+                out.insert(name, a);
+            }
+            out
+        }
     };
     if attachments.is_empty() {
-        update(package, versions, current)
+        update(package, doc, versions, current)
     } else {
-        publish(package, doc, versions, attachments).map(|v| PackageWrite::Publish(Box::new(v)))
+        publish(package, doc, versions, &attachments).map(|v| PackageWrite::Publish(Box::new(v)))
     }
 }
 
@@ -122,7 +172,7 @@ fn publish(
     package: &str,
     doc: &Map<String, Value>,
     versions: &Map<String, Value>,
-    attachments: &Map<String, Value>,
+    attachments: &BTreeMap<String, Attachment<'_>>,
 ) -> Result<NewVersion, TypeError> {
     let mut it = versions.iter();
     let (Some((v, manifest)), None) = (it.next(), it.next()) else {
@@ -213,7 +263,10 @@ fn check_dist(v: &str, manifest: &Value, bytes: &[u8]) -> Result<(), TypeError> 
             base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
         );
         // An SRI may list several hashes; one sha512 of them must match.
-        let text = i.as_str().unwrap_or_default();
+        // Anything but text is no SRI (code review 8.2 F109).
+        let Some(text) = i.as_str() else {
+            return bad("integrity");
+        };
         let sha512s: Vec<&str> = text
             .split_whitespace()
             .filter(|h| h.starts_with("sha512-"))
@@ -232,9 +285,14 @@ fn check_dist(v: &str, manifest: &Value, bytes: &[u8]) -> Result<(), TypeError> 
 }
 
 /// A document without attachments: deprecation messages, or an
-/// unpublish when it drops a listed version.
+/// unpublish when it drops a listed version. A listed version the
+/// document names nowhere, neither in `versions` nor in `time` (npm sends
+/// back the full packument it read, `time` included), was published
+/// after the client read it: left as it is, never read as an unpublish
+/// (code review 8.2 F95).
 fn update(
     package: &str,
+    doc: &Map<String, Value>,
     versions: &Map<String, Value>,
     current: &[MemberFileView],
 ) -> Result<PackageWrite, TypeError> {
@@ -244,7 +302,11 @@ fn update(
             listed.entry(f.version.as_str()).or_insert(f);
         }
     }
-    if listed.keys().any(|v| !versions.contains_key(*v)) {
+    let seen = |v: &str| match doc.get("time") {
+        Some(Value::Object(t)) => t.contains_key(v),
+        _ => true,
+    };
+    if listed.keys().any(|v| !versions.contains_key(*v) && seen(v)) {
         return Ok(PackageWrite::Unpublish);
     }
     let mut changes = Vec::new();
@@ -430,13 +492,77 @@ mod tests {
 
     #[test]
     fn tags_that_read_as_versions_are_refused() {
-        for ok in ["latest", "beta", "next-2", "v-next", "legacy_1"] {
+        for ok in [
+            "latest", "beta", "next-2", "v-next", "legacy_1", "xtra", "x-1",
+        ] {
             assert!(check_tag(ok).is_ok(), "{ok}");
         }
         for bad in [
             "", "1", "1.x", "v1", "=1.2.3", "x", "a b", "a/b", "^1", ">=1",
+            // Code review 8.2 F110: X-ranges.
+            "X", "x.1", "X.x", "x.x.x", "vx.1", "Vx",
         ] {
             assert!(check_tag(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Code review 8.2 F95: `npm deprecate` sends back the
+    /// packument it read, `time` included; a version listed since is in
+    /// neither, so it is left alone, never read as an unpublish. One the
+    /// client read (its `time` names it) and dropped is still one.
+    #[test]
+    fn a_version_published_after_the_client_read_is_no_unpublish() {
+        let current = [listed("1.0.0", None, false), listed("1.3.0", None, false)];
+        let read = json!({"created": "x", "modified": "x", "1.0.0": "x"});
+        let doc = json!({"name": "@acme/utils", "time": read,
+                         "versions": {"1.0.0": {"deprecated": "old"}}});
+        assert_eq!(
+            package_write("@acme/utils", doc.to_string().as_bytes(), &current).unwrap(),
+            PackageWrite::Deprecate(vec![("1.0.0".into(), "old".into())])
+        );
+        let mut dropped = doc.clone();
+        dropped["time"]["1.3.0"] = json!("x");
+        assert_eq!(
+            package_write("@acme/utils", dropped.to_string().as_bytes(), &current).unwrap(),
+            PackageWrite::Unpublish
+        );
+        let mut no_time = doc;
+        no_time.as_object_mut().unwrap().remove("time");
+        assert_eq!(
+            package_write("@acme/utils", no_time.to_string().as_bytes(), &current).unwrap(),
+            PackageWrite::Unpublish
+        );
+    }
+
+    /// Code review 8.2 F109: an `integrity` that is not text is no
+    /// SRI of the tarball.
+    #[test]
+    fn an_integrity_that_is_not_text_is_refused() {
+        let p = Pkg::new("@acme/utils", "1.0.0");
+        for bad in [json!(1), json!({"sha512": "x"}), json!(["sha512-x"])] {
+            let mut b = p.publish_body(&["latest"], None);
+            b["versions"]["1.0.0"]["dist"]["integrity"] = bad;
+            assert_eq!(
+                code(package_write("@acme/utils", b.to_string().as_bytes(), &[])),
+                "npm.integrity_mismatch"
+            );
+        }
+    }
+
+    /// Code review 8.2 F94: the tarball's base64 is read from the body
+    /// as it is, escaped or not.
+    #[test]
+    fn an_attachment_s_data_may_be_escaped() {
+        let p = Pkg::new("@acme/utils", "1.0.0");
+        let body = p.publish_body(&["latest"], None).to_string();
+        let escaped = body.replace('/', "\\/");
+        assert_ne!(body, escaped);
+        for b in [body, escaped] {
+            let PackageWrite::Publish(v) = package_write("@acme/utils", b.as_bytes(), &[]).unwrap()
+            else {
+                panic!("a publish")
+            };
+            assert_eq!(v.bytes, p.tarball());
         }
     }
 }

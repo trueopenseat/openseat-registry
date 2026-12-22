@@ -136,11 +136,6 @@ pub struct AppState {
     /// Attestation verifications that may run at once, off the async
     /// runtime (story 7.2 code review F15): one per core.
     pub attest_permits: Arc<tokio::sync::Semaphore>,
-    /// Package documents (`npm publish`, E08 story 8.2) read at once: each
-    /// holds its tarball in memory, base64 and decoded, so they wait for
-    /// one of `limits.max_concurrent_uploads` permits before their body is
-    /// read.
-    pub doc_permits: Arc<tokio::sync::Semaphore>,
     /// `download_log.trust_forwarded`, parsed.
     pub trusted_proxies: Vec<crate::config::Cidr>,
     /// The embedded OSV adapters running in this process (an operator's
@@ -893,15 +888,9 @@ pub async fn start_with_apis(
     let attest_permits = Arc::new(tokio::sync::Semaphore::new(
         std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
     ));
-    let doc_permits = Arc::new(tokio::sync::Semaphore::new(
-        usize::try_from(config.limits.max_concurrent_uploads)
-            .unwrap_or(1)
-            .max(1),
-    ));
     let state = Arc::new(AppState {
         trust_root,
         attest_permits,
-        doc_permits,
         config: config.clone(),
         store: store.clone(),
         blobs,

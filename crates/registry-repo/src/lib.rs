@@ -17,7 +17,7 @@ pub mod views;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
-pub use publish::PackageState;
+pub use publish::{PackageState, TagState};
 use registry_blob::signed::Signer;
 use registry_blob::{BlobBody, BlobStore, ByteRange, ByteStream, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
@@ -151,6 +151,13 @@ pub struct PendingAttestation {
 pub enum ProvenanceShape {
     Pep740,
     Bundles,
+}
+
+/// One of the upload permits ([`Repos::upload_permit`]), released when
+/// dropped.
+#[derive(Debug)]
+pub struct UploadPermit {
+    _held: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// The outcome of an upload.
@@ -432,6 +439,55 @@ impl<S: Store + Send + Sync> Repos<S> {
         publish_allowed: bool,
         attestations: Vec<PendingAttestation>,
     ) -> Result<Uploaded> {
+        self.upload_permitted(
+            p,
+            repo,
+            up,
+            body,
+            declared,
+            publish_allowed,
+            attestations,
+            None,
+        )
+        .await
+    }
+
+    /// One of the `limits.max_concurrent_uploads` permits, or the 503
+    /// (with Retry-After) an upload over the limit gets. A package
+    /// document holds its tarball in memory before it is uploaded, so it
+    /// takes its upload's permit before its body is read (code review 8.2
+    /// F94): one bound for both upload routes, never a queue.
+    pub fn upload_permit(&self) -> Result<UploadPermit> {
+        self.uploads
+            .clone()
+            .try_acquire_owned()
+            .map(|held| UploadPermit { _held: held })
+            .map_err(|_| {
+                Error::new(
+                    RegistryCode::RequestBusy,
+                    "too many uploads are in progress; retry shortly",
+                )
+                .with_detail(serde_json::json!({
+                    "limit": self.max_concurrent_uploads,
+                    "retry_after": UPLOAD_RETRY_AFTER_SECS,
+                }))
+            })
+    }
+
+    /// [`Repos::upload_attested`] under `permit` when the caller took one
+    /// ([`Repos::upload_permit`]), else under one it takes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_permitted(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        up: (&str, &str, &str),
+        body: ByteStream,
+        declared: Option<Digest>,
+        publish_allowed: bool,
+        attestations: Vec<PendingAttestation>,
+        permit: Option<UploadPermit>,
+    ) -> Result<Uploaded> {
         if !attestations.is_empty() && declared.is_none() {
             return Err(Error::new(
                 RegistryCode::RequestInvalid,
@@ -475,16 +531,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         // Held until the upload is decided; over the limit the caller is
         // told to come back (503 + Retry-After).
-        let _permit = self.uploads.clone().try_acquire_owned().map_err(|_| {
-            Error::new(
-                RegistryCode::RequestBusy,
-                "too many uploads are in progress; retry shortly",
-            )
-            .with_detail(serde_json::json!({
-                "limit": self.max_concurrent_uploads,
-                "retry_after": UPLOAD_RETRY_AFTER_SECS,
-            }))
-        })?;
+        let _permit = match permit {
+            Some(p) => p,
+            None => self.upload_permit()?,
+        };
         let staged = self.blobs.stage(body, self.max_upload).await?;
         let blob = self.blobs.promote(staged, declared).await?;
         self.ingest_attested(
@@ -820,8 +870,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         if source == Source::Upload
             && let Ok((v, facts)) = &judged
         {
-            self.check_package_budget(repo, t, &v.package, facts)
-                .await?;
+            let new = serde_json::to_vec(facts).map_or(0, |b| b.len() as u64);
+            self.check_package_budget(repo, t, &v.package, new).await?;
         }
         let checked = judged
             .as_ref()
@@ -956,14 +1006,16 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Code review 8.1 F52 (a host rule for every type): the package's
-    /// largest stored document variant, plus the new file's facts (its
-    /// manifest), plus 1 KiB, must fit `limits.max_package_doc`.
+    /// largest stored document variant, plus what the write adds (`new`
+    /// bytes: an upload's facts, its manifest; a tag or a deprecation
+    /// message, code review 8.2 F108), plus 1 KiB, must fit
+    /// `limits.max_package_doc`.
     async fn check_package_budget(
         &self,
         repo: &Repository,
         t: &Arc<dyn RepoType>,
         package: &str,
-        facts: &serde_json::Value,
+        new: u64,
     ) -> Result<()> {
         let mut largest = 0u64;
         let mut keys: Vec<String> = t
@@ -982,7 +1034,6 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }
             }
         }
-        let new = serde_json::to_vec(facts).map_or(0, |b| b.len() as u64);
         if largest.saturating_add(new).saturating_add(1024) > self.max_package_doc {
             return Err(Error::new(
                 RegistryCode::RequestTooLarge,
@@ -1825,13 +1876,25 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         // Tags and deprecations a client set (E08 story 8.2): the
         // package's events, as of the view.
-        let mut written: BTreeMap<(registry_types::id::RepoId, String), publish::PackageState> =
-            BTreeMap::new();
+        // A publish's tag names its version once the view lists it (code
+        // review 8.2 F93).
+        type Written = (BTreeMap<String, Vec<String>>, BTreeMap<String, String>);
+        let mut written: BTreeMap<(registry_types::id::RepoId, String), Written> = BTreeMap::new();
         for (repo_id, pkg) in &seen {
             if documented.contains(repo_id) {
                 let st = self.package_state(*repo_id, pkg, upto).await?;
                 if !st.is_empty() {
-                    written.insert((*repo_id, pkg.clone()), st);
+                    let live: std::collections::BTreeSet<&str> = files
+                        .iter()
+                        .filter(|f| {
+                            f.membership.repo_id == *repo_id
+                                && f.membership.package == *pkg
+                                && !f.membership.yanked
+                        })
+                        .map(|f| f.membership.version.as_str())
+                        .collect();
+                    let tags = st.tags_by_version(|v| live.contains(v));
+                    written.insert((*repo_id, pkg.clone()), (tags, st.deprecated));
                 }
             }
         }
@@ -1841,7 +1904,12 @@ impl<S: Store + Send + Sync> Repos<S> {
                 !proxies.contains(&f.membership.repo_id) && attested.contains(&key(&f));
             let (tags, deprecated) = written
                 .get(&(f.membership.repo_id, f.membership.package.clone()))
-                .map(|st| st.of(&f.membership.version))
+                .map(|(tags, deprecated)| {
+                    (
+                        tags.get(&f.membership.version).cloned().unwrap_or_default(),
+                        deprecated.get(&f.membership.version).cloned(),
+                    )
+                })
                 .unwrap_or_default();
             let up = upstream.get(&(f.membership.version.clone(), f.membership.filename.clone()));
             let decided = match created.get(&f.membership.decision_id) {

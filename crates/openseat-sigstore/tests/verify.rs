@@ -724,6 +724,15 @@ fn real_npm_provenance_verifies_as_a_bundle() {
         ..e.clone()
     };
     assert_eq!(refused(&att, &public_good(), &bad), reason::SUBJECT);
+    // Code review 8.2 F121: the refusal names the subject asked
+    // for, not a "file" an npm publisher never named.
+    let f = failure(&att, &public_good(), &bad);
+    assert!(
+        f.detail.contains("pkg:npm/%40sigstore/core@4.0.3"),
+        "{}",
+        f.detail
+    );
+    assert!(!f.detail.contains("file"), "{}", f.detail);
     // A sha256 subject check of an npm statement finds none.
     let bad = Expect {
         digest: SubjectDigest::Sha256(Sha256::digest(&tgz).into()),

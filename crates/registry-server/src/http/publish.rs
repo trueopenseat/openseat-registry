@@ -20,7 +20,7 @@ use registry_auth::{Action, Caller, Target};
 use registry_blob::ByteStream;
 use registry_repo::types::{Matched, PackageWrite, RepoType, RouteKind};
 use registry_store::{Organisation, Repository};
-use registry_types::{Digest, Error, OrgState, RegistryCode, RepoKind, Visibility};
+use registry_types::{Digest, Error, OrgState, RegistryCode, RepoKind, RepoState, Visibility};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -73,6 +73,30 @@ fn hosted(r: &Repository) -> Result<(), Error> {
     Ok(())
 }
 
+fn repo_writable(r: &Repository) -> Result<(), Error> {
+    if r.state != RepoState::Active {
+        return Err(
+            Error::new(RegistryCode::RepoReadOnly, "the repository takes no writes")
+                .with_detail(json!({ "state": r.state.as_str() })),
+        );
+    }
+    Ok(())
+}
+
+/// The most bytes of a package document: its tarball of at most
+/// `max_upload` bytes in base64 (rounded up), and the rest of the
+/// document, whose manifest `max_package_doc` bounds (code review 8.2
+/// F112).
+fn doc_limit(max_upload: u64, max_package_doc: u64) -> usize {
+    usize::try_from(
+        max_upload
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(max_package_doc),
+    )
+    .unwrap_or(usize::MAX)
+}
+
 /// The body, at most `limit` bytes.
 async fn body_of(req: Request, limit: usize) -> Result<bytes::Bytes, Error> {
     axum::body::to_bytes(req.into_body(), limit)
@@ -92,6 +116,8 @@ pub(super) struct FileUp {
     /// `Some` for a package document (`npm publish`): the tags it names,
     /// its attestation bundles, their subject and the tarball's sha512.
     pub document: Option<DocumentUp>,
+    /// The upload permit a document took before its body was read.
+    pub permit: Option<registry_repo::UploadPermit>,
 }
 
 pub(super) struct DocumentUp {
@@ -174,7 +200,7 @@ pub(super) async fn publish_file(
     };
     let uploaded = state
         .repos
-        .upload_attested(
+        .upload_permitted(
             &c.principal,
             r,
             (&package, &up.version, &up.filename),
@@ -182,17 +208,18 @@ pub(super) async fn publish_file(
             up.declared,
             publish_allowed,
             attestations,
+            up.permit,
         )
         .await?;
-    // The document's tags name the version (a stage-only one's apply
-    // once it is released: a tag of a version not listed is not shown).
-    // A raw upload moves no tag: the computed `latest` applies until a
-    // client sets one.
+    // The document's tags name the version once it is listed (code
+    // review 8.2 F93): while it is held, scanned, refused or
+    // quarantined they keep naming what they named. A raw upload moves
+    // no tag: the computed `latest` applies until a client sets one.
     if let Some(d) = &up.document {
         for tag in &d.tags {
             state
                 .repos
-                .set_tag(&c.principal, r, &package, tag, &up.version)
+                .set_tag(&c.principal, r, &package, (tag, &up.version), true)
                 .await?;
         }
     }
@@ -236,6 +263,7 @@ pub(super) async fn raw_upload(
         body,
         declared,
         document: None,
+        permit: None,
     };
     publish_file(state, c, (o, r), t, m, up).await
 }
@@ -261,20 +289,19 @@ pub(super) async fn package_doc(
     }
     hosted(r)?;
     // Both a publish and a deprecation pass these: refused before the
-    // body is read.
+    // body is read (a repository taking no writes too: code review 8.2
+    // F113).
     trusted_publishing_gate(c, o, r)?;
     org_writable(o)?;
+    repo_writable(r)?;
     // The document holds its tarball in memory (base64, then decoded):
-    // as many at once as uploads are validated.
-    let _permit = state
-        .doc_permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| Error::new(RegistryCode::RequestBusy, "the registry is shutting down"))?;
-    // The tarball travels base64 inside the document, with its bundle.
-    let max = state.config.limits.max_upload.0;
-    let limit = usize::try_from(max / 3 * 4 + (4 << 20)).unwrap_or(usize::MAX);
+    // it takes its upload's permit first, or is told to come back (503
+    // with Retry-After), as a raw upload is.
+    let permit = state.repos.upload_permit()?;
+    let limit = doc_limit(
+        state.config.limits.max_upload.0,
+        state.config.limits.max_package_doc.0,
+    );
     let body = body_of(req, limit).await?;
     let current = state.repos.listed_files(r, &package).await?;
     let (tt, pkg) = (t.clone(), package.clone());
@@ -284,6 +311,12 @@ pub(super) async fn package_doc(
         .map_err(registry_repo::types::TypeError::into_error)?;
     match write {
         PackageWrite::Publish(v) => {
+            // Code review 8.2 F93: a publish names `latest` (npm's
+            // default) under its own grants; any other tag is a tag
+            // move, under `dist_tag`, refused before anything is staged.
+            if v.tags.iter().any(|t| t != "latest") {
+                c.require(Action::DistTag, &tgt)?;
+            }
             use sha2::Digest as _;
             let sha256 = Digest::from_bytes(sha2::Sha256::digest(&v.bytes).into());
             let sha512: [u8; 64] = sha2::Sha512::digest(&v.bytes).into();
@@ -299,10 +332,12 @@ pub(super) async fn package_doc(
                     subject: v.subject,
                     sha512,
                 }),
+                permit: Some(permit),
             };
             publish_file(state, c, (o, r), t.as_ref(), m, up).await
         }
         PackageWrite::Deprecate(changes) => {
+            drop(permit);
             // A message is the publisher's (as on npmjs).
             c.require(Action::Publish, &tgt)?;
             let n = state
@@ -327,13 +362,29 @@ fn unpublish_refused(package: &str) -> Error {
     .with_detail(json!({ "package": package }))
 }
 
-/// An unpublish request (`npm unpublish`): refused (INV-3).
-pub(super) fn unpublish(c: &Caller, t: &dyn RepoType, m: &Matched) -> Result<Response, Error> {
+/// An unpublish request (`npm unpublish`): refused (INV-3). A `PUT` of a
+/// packument revision is also what `npm owner` and `npm access` send: the
+/// refusal says that owners are managed by grants (code review 8.2
+/// F111).
+pub(super) fn unpublish(
+    c: &Caller,
+    t: &dyn RepoType,
+    m: &Matched,
+    method: &axum::http::Method,
+) -> Result<Response, Error> {
     if c.is_anonymous() {
         return Err(super::unauthorized());
     }
     let package = package_of(c, t, m)?;
-    Err(unpublish_refused(&package))
+    let mut e = unpublish_refused(&package);
+    if method == axum::http::Method::PUT {
+        e = Error::new(
+            RegistryCode::ArtifactUnpublishUnsupported,
+            "this registry takes no packument revisions: it never unpublishes (deprecate instead), and a package's owners and access are its grants",
+        )
+        .with_detail(json!({ "package": package }));
+    }
+    Err(e)
 }
 
 /// `PUT` or `DELETE` of `-/package/{package}/dist-tags/{tag}` under the
@@ -349,6 +400,9 @@ pub(super) async fn dist_tag(
     let package = package_of(c, t, m)?;
     let tgt = target(o, r, &package);
     c.require(Action::DistTag, &tgt)?;
+    // Code review 8.2 F96: moving a tag changes what every
+    // unpinned install gets, as a publish does.
+    trusted_publishing_gate(c, o, r)?;
     org_writable(o)?;
     hosted(r)?;
     let tag = m.param("tag").to_owned();
@@ -399,7 +453,7 @@ pub(super) async fn dist_tag(
     }
     let changed = state
         .repos
-        .set_tag(&c.principal, r, &package, &tag, &version)
+        .set_tag(&c.principal, r, &package, (&tag, &version), false)
         .await?;
     let status = if changed {
         StatusCode::CREATED
@@ -411,4 +465,25 @@ pub(super) async fn dist_tag(
         axum::Json(json!({ "ok": true, "tag": tag, "version": version })),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::doc_limit;
+
+    /// Code review 8.2 F112: a tarball of `max_upload` bytes fits in
+    /// base64 (rounded up, never down), beside a manifest the package
+    /// budget would take.
+    #[test]
+    fn a_document_fits_its_largest_tarball_and_manifest() {
+        use base64::Engine as _;
+        for max in [1u64, 2, 3, 4, 1000, 1001, 1 << 20] {
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(vec![0u8; usize::try_from(max).unwrap()])
+                .len() as u64;
+            assert_eq!(doc_limit(max, 0) as u64, encoded, "{max}");
+            assert_eq!(doc_limit(max, 64 << 20) as u64, encoded + (64 << 20));
+        }
+        assert_eq!(doc_limit(u64::MAX, u64::MAX), usize::MAX);
+    }
 }

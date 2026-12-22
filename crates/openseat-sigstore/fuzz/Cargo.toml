@@ -1,5 +1,6 @@
 # ADR-006 (story 7.2): fuzz targets for openseat-sigstore's DER reader,
-# certificate reader, transparency-log checks and `verify`. Nightly only
+# certificate reader, transparency-log checks and `verify`, and (code
+# review 8.2 F103) the Sigstore bundle adapter. Nightly only
 # (`cargo +nightly fuzz run <target>`); a workspace of its own, excluded
 # from the main one. CI runs each for 60 s (`fuzz-smoke` job).
 [package]
@@ -44,6 +45,13 @@ bench = false
 [[bin]]
 name = "verify"
 path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
 test = false
 doc = false
 bench = false

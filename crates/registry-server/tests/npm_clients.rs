@@ -488,10 +488,29 @@ async fn publish_dist_tag_deprecate_and_unpublish_with_npm() {
         // Again: refused, the version stays.
         let r = npm_in(src.clone(), &["publish", "--access", "public"]).await;
         check(b, "npm", "republish-refused", &r, false);
-        // npm 12 reads the packument first and stops itself; the
-        // registry's own 409 is the protocol suite's (npm_publish.rs).
+        // npm 12 reads the packument first and stops itself here.
         assert!(
             out(&r).contains("409") || out(&r).contains("cannot publish over"),
+            "{}",
+            out(&r)
+        );
+        // Code review 8.2 F101: a version npm cannot see (held for a
+        // publisher) passes npm's own check, so the registry's 409 is
+        // what npm prints.
+        let stager = publisher_token(&reg, "cy", &["read", "stage"]).await;
+        let held_src = package_dir(home, "@acme/heldtest", "1.0.0");
+        let nerf = url.trim_start_matches("http:");
+        std::fs::write(
+            held_src.join(".npmrc"),
+            format!("registry={url}\n{nerf}:_authToken={stager}\n"),
+        )
+        .unwrap();
+        let r = npm_in(held_src.clone(), &["publish", "--access", "public"]).await;
+        check(b, "npm", "publish-held", &r, true);
+        let r = npm_in(held_src.clone(), &["publish", "--access", "public"]).await;
+        check(b, "npm", "republish-of-held-refused-by-registry", &r, false);
+        assert!(
+            out(&r).contains("409") && out(&r).contains("never replaced"),
             "{}",
             out(&r)
         );
@@ -510,6 +529,7 @@ async fn publish_dist_tag_deprecate_and_unpublish_with_npm() {
         rc(&publisher);
         let r = npm_in(src.clone(), &["dist-tag", "rm", name, "beta"]).await;
         check(b, "npm", "dist-tag-rm-without-grant", &r, false);
+        assert!(out(&r).contains("403"), "{}", out(&r));
         rc(&tagger);
         let r = npm_in(src.clone(), &["dist-tag", "rm", name, "beta"]).await;
         check(b, "npm", "dist-tag-rm", &r, true);
@@ -541,6 +561,7 @@ async fn publish_dist_tag_deprecate_and_unpublish_with_npm() {
         assert!(out(&r).contains("405"), "{}", out(&r));
         let r = npm_in(src.clone(), &["unpublish", name, "--force"]).await;
         check(b, "npm", "unpublish-force-refused", &r, false);
+        assert!(out(&r).contains("405"), "{}", out(&r));
         let fresh = project(home, "npm", &url, None);
         let r = install(home, &fresh, "npm", &spec).await;
         check(b, "npm", "install-after-unpublish-refused", &r, true);
