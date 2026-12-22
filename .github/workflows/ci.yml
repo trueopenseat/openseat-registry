@@ -297,12 +297,16 @@ jobs:
       # names, proxy hold, virtuals and dated views, search.
       - name: npm repositories (story 8.1) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm --locked
+      # Story 8.2 crit 1-5 (E08 R4, R5) and code review 8.1 F48-F52: npm
+      # publish, immutability, dist-tags, deprecate, provenance.
+      - name: npm publish, dist-tags and provenance (story 8.2) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test npm_publish --locked
       # Story 8.1 crit 6 (E08 R7): the pinned npm, pnpm and yarn, as real
       # programs, on Postgres (the SQLite runs are in test-sqlite).
       - uses: actions/setup-node@v4
         with:
           node-version: "22.23.5"
-      - name: npm, pnpm and yarn (story 8.1) on Postgres ${{ matrix.postgres }}
+      - name: npm, pnpm and yarn (stories 8.1, 8.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
       - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
