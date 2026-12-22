@@ -1032,6 +1032,12 @@ pub struct TokensCfg {
     /// set, a personal token issued without `expires_in` gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub personal_max_ttl: Option<Dur>,
+    /// E09 story 9.1 (code review F152): the longest a `julia_refresh`
+    /// token may live; absent = `personal_max_ttl` applies, as for a
+    /// personal token. When set, a `julia_refresh` token issued without
+    /// `expires_in` gets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub julia_refresh_max_ttl: Option<Dur>,
 }
 
 fn default_scopes() -> Vec<String> {
@@ -1426,18 +1432,21 @@ impl Config {
                 return Err(invalid("blobs.s3.endpoint", "an http:// or https:// URL"));
             }
         }
-        if self
-            .auth
-            .tokens
-            .personal_max_ttl
-            .is_some_and(|d| d.0 < Duration::from_secs(60))
-        {
-            // expires_in counts in minutes at least; a shorter maximum
-            // would issue every default personal token already expired.
-            return Err(invalid(
+        for (key, max) in [
+            (
                 "auth.tokens.personal_max_ttl",
-                "at least 1m (or absent for no maximum)",
-            ));
+                self.auth.tokens.personal_max_ttl,
+            ),
+            (
+                "auth.tokens.julia_refresh_max_ttl",
+                self.auth.tokens.julia_refresh_max_ttl,
+            ),
+        ] {
+            if max.is_some_and(|d| d.0 < Duration::from_secs(60)) {
+                // expires_in counts in minutes at least; a shorter maximum
+                // would issue every default token already expired.
+                return Err(invalid(key, "at least 1m (or absent for no maximum)"));
+            }
         }
         let f = &self.auth.federation;
         if f.ci_max_ttl.0 < Duration::from_secs(60) || f.ci_max_ttl.0 > Duration::from_secs(15 * 60)
@@ -1997,6 +2006,13 @@ mod tests {
             );
         }
         let ok = parse("[auth.tokens]\npersonal_max_ttl = \"1m\"\n").unwrap();
+        assert!(ok.check(&[]).is_ok());
+        // Code review 9.1 F152: the julia_refresh maximum likewise.
+        assert_eq!(
+            refused_key("[auth.tokens]\njulia_refresh_max_ttl = \"30s\"\n"),
+            "auth.tokens.julia_refresh_max_ttl"
+        );
+        let ok = parse("[auth.tokens]\njulia_refresh_max_ttl = \"720h\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
     }
 

@@ -482,6 +482,14 @@ pub enum RouteKind {
     /// rendered by the host from the attestations stored for the file's
     /// digest, served through the file's own live gate.
     Provenance,
+    /// A file named by an alias the type rendered (story 9.1: Julia's
+    /// `package/{uuid}/{tree-hash}`): the package that stored an
+    /// [`ALIAS_VARIANT`] document under `key`, its placeholders filled
+    /// from the path, names the version and file, served through
+    /// membership and the live gate as `Blob` is (AD-5: an alias, never a
+    /// key). No such document, or more than one package's, answers as an
+    /// unknown path. Native types only (not in a Starlark manifest).
+    Alias { key: String },
     /// Native only (E08 story 8.2): the Sigstore bundles stored for a
     /// file, by `{package}` and `{version}`, its file name the template
     /// `filename` filled from the path; served as
@@ -1373,6 +1381,10 @@ pub struct RenderCtx {
     /// `/{org}/{repo}` (or `…@date` in story 1.3).
     pub base_path: String,
     pub public_url: String,
+    /// The repository's id, which a rename does not change (story 9.1: a
+    /// Julia registry's UUID derives from it). Native types only: a
+    /// Starlark render's `ctx` does not carry it.
+    pub repo_id: String,
     /// The repository's parameters (story 5.2; [`Manifest::params`]);
     /// empty for a type that declares none.
     pub params: BTreeMap<String, String>,
@@ -1449,6 +1461,26 @@ pub struct Sidecar {
 pub struct NotAcceptable {
     /// The media types the document has.
     pub available: Vec<String>,
+}
+
+/// The variant of a package render's alias documents (story 9.1; native
+/// types only): the host stores one as `@alias:<package>`, removes it when
+/// the package's next render no longer returns it, and serves the file it
+/// names on an [`RouteKind::Alias`] route. Its body is JSON
+/// `{"version": …, "filename": …}`.
+/// `@` keeps it out of every manifest's reach: a declared variant name
+/// matches `[a-z][a-z0-9-]{0,31}`, so a Starlark type declaring `alias`
+/// renders as it did before story 9.1 (code review 9.1 F158).
+pub const ALIAS_VARIANT: &str = "@alias";
+
+/// A document key pattern of a type's derived root documents
+/// ([`RepoType::derive_root`]) and how long one a later root render no
+/// longer derives is kept before it is deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedKeys {
+    /// `{name}` placeholders match one segment each.
+    pub pattern: String,
+    pub grace_ms: i64,
 }
 
 /// A rendered document.
@@ -1530,6 +1562,47 @@ pub trait RepoType: Send + Sync + 'static {
         _archive: &ArchiveReader,
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
+    }
+    /// Whether uploads are checked against the identities the repository's
+    /// claimed files carry ([`RepoType::identity_conflict`]; story 9.1
+    /// code review F150; native types only). Only then does an upload
+    /// read the repository's claimed purls.
+    fn checks_identity(&self) -> bool {
+        false
+    }
+    /// Why an upload of `package` whose purl is `purl` may not be
+    /// claimed, given the `(package, purl)` of every file the repository
+    /// claims (a current decision that is not `rejected`), if it may not.
+    /// The refusal is `400 artifact.invalid` with the type's code; nothing
+    /// is staged. Julia: a package's UUID never changes once a file is
+    /// claimed, and one UUID names one package.
+    fn identity_conflict(
+        &self,
+        _package: &str,
+        _purl: &str,
+        _claimed: &[(String, String)],
+    ) -> Option<TypeError> {
+        None
+    }
+    /// Whether the type's package renders return [`ALIAS_VARIANT`]
+    /// documents (story 9.1; native types only): only then does a package
+    /// render look its stored aliases up, and an alias document from any
+    /// other type is `ext.bad_result`.
+    fn renders_aliases(&self) -> bool {
+        false
+    }
+    /// Root documents derived from the assembled aggregate documents of a
+    /// live root render (story 9.1: Julia's registry tarball, named by its
+    /// own tree hash, and `registries`, which names it). Native types
+    /// only; none by default.
+    fn derive_root(&self, _ctx: &RenderCtx, _assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
+        Ok(Vec::new())
+    }
+    /// The keys [`RepoType::derive_root`] writes: a stored document whose
+    /// key matches one and that a root render no longer derives is
+    /// deleted once older than the pattern's grace.
+    fn derived_doc_keys(&self) -> Vec<DerivedKeys> {
+        Vec::new()
     }
     /// Native only (E08 story 8.2): what the package document `body` a
     /// client sent for `package` asks, given the versions the repository

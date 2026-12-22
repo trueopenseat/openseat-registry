@@ -21,6 +21,14 @@ pub mod kinds {
     pub const TRUSTED_PUBLISHING: &str = "trusted_publishing";
     /// Minted from a `hub` rule (E02: read only; E11 profiles it).
     pub const HUB_JOB: &str = "hub_job";
+    /// E09 story 9.1: a user's read-only token that a Julia depot's
+    /// `auth.toml` holds as `refresh_token`. It is never a caller: it
+    /// only mints [`JULIA_ACCESS`] tokens at `refresh_url`.
+    pub const JULIA_REFRESH: &str = "julia_refresh";
+    /// E09 story 9.1: a short-lived token minted from a `julia_refresh`
+    /// one (its owner, `owner_kind = "token"`): the refresh token's grants,
+    /// cut off when it is revoked or expires.
+    pub const JULIA_ACCESS: &str = "julia_access";
 }
 
 /// Resolves credentials against the store, per request (no cache).
@@ -298,9 +306,108 @@ impl<S: IdentityRepo + BootstrapRepo + FederationRepo> Authn<S> {
                 };
                 Ok(Caller::federated(kind, principal, grants, owner).expiring(row.expires_at))
             }
-            // `julia_refresh` arrives with E09.
+            (kinds::JULIA_ACCESS, "token") => {
+                let parent = self.live_refresh(row.owner_id.as_deref(), now).await?;
+                let (principal, owner) = self.refresh_owner(&parent).await?;
+                let principal =
+                    Principal::user(principal.id.as_deref().unwrap_or_default(), Some(&token_id));
+                let expires = match (row.expires_at, parent.expires_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                Ok(Caller::julia_access(principal, grants, owner).expiring(expires))
+            }
+            // A `julia_refresh` token only mints access tokens (story 9.1).
             _ => Err(Ok(Refusal::Unknown)),
         }
+    }
+
+    /// The live `julia_refresh` row with this id.
+    async fn live_refresh(
+        &self,
+        id: Option<&str>,
+        now: Millis,
+    ) -> Result<TokenRow, Result<Refusal, Error>> {
+        let id: RowId = id
+            .and_then(|i| i.parse().ok())
+            .ok_or(Ok(Refusal::Disabled))?;
+        let row = self
+            .store
+            .token(id)
+            .await
+            .map_err(|e| Err(e.into()))?
+            .filter(|r| r.kind == kinds::JULIA_REFRESH && r.owner_kind == "user")
+            .ok_or(Ok(Refusal::Disabled))?;
+        if row.revoked_at.is_some() {
+            return Err(Ok(Refusal::Revoked));
+        }
+        if row.expires_at.is_some_and(|e| now >= e) {
+            return Err(Ok(Refusal::Expired));
+        }
+        Ok(row)
+    }
+
+    /// A refresh token's owner (an active user) and the owner's current
+    /// rights.
+    async fn refresh_owner(
+        &self,
+        row: &TokenRow,
+    ) -> Result<(Principal, Vec<Grant>), Result<Refusal, Error>> {
+        let user_id: RowId = row
+            .owner_id
+            .as_deref()
+            .and_then(|i| i.parse().ok())
+            .ok_or(Ok(Refusal::Disabled))?;
+        let user = self
+            .store
+            .user(user_id)
+            .await
+            .map_err(|e| Err(e.into()))?
+            .filter(|u| u.state == "active")
+            .ok_or(Ok(Refusal::Disabled))?;
+        let bindings = self
+            .store
+            .role_bindings(user.id)
+            .await
+            .map_err(|e| Err(e.into()))?;
+        Ok((
+            Principal::user(&user.id.to_string(), Some(&row.id.to_string())),
+            owner_rights(&bindings),
+        ))
+    }
+
+    /// The live `julia_refresh` token presented at `refresh_url` (story
+    /// 9.1), as `Authorization` (Bearer, or Basic with it as password):
+    /// its row and its principal (the owner, through it). Anything else
+    /// (another kind, revoked, expired, a disabled owner) is the one `401`.
+    pub async fn julia_refresh(
+        &self,
+        authorization: Option<&[u8]>,
+        now: Millis,
+    ) -> Result<(TokenRow, Principal), Error> {
+        let out = async {
+            let token = authorization
+                .and_then(credential)
+                .ok_or(Ok(Refusal::Malformed))?;
+            let row = self
+                .store
+                .token_by_hash(&openseat_token::hash(&token))
+                .await
+                .map_err(|e| Err(e.into()))?
+                .filter(|r| r.kind == kinds::JULIA_REFRESH)
+                .ok_or(Ok(Refusal::Unknown))?;
+            let row = self.live_refresh(Some(&row.id.to_string()), now).await?;
+            let (principal, _) = self.refresh_owner(&row).await?;
+            Ok::<_, Result<Refusal, Error>>((row, principal))
+        }
+        .await;
+        if let Err(Ok(r)) = &out {
+            self.metrics.auth_failed(r.as_str());
+        }
+        out.map_err(|e| match e {
+            Ok(_) => unauthorized(),
+            Err(e) => e,
+        })
     }
 }
 

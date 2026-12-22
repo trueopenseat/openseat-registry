@@ -816,6 +816,22 @@ impl LifecycleRepo for SqlStore {
         rows.iter().map(|r| get(r, "filename")).collect()
     }
 
+    async fn claimed_purls(&self, repo: RepoId) -> StoreResult<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT d.package AS package, a.purl AS purl
+             FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+             WHERE d.repo_id = $1 AND d.current = 1 AND d.state <> 'rejected'
+             ORDER BY d.package, a.purl",
+        )
+        .bind(repo.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| Ok((get(r, "package")?, get(r, "purl")?)))
+            .collect()
+    }
+
     async fn derived_source_state(
         &self,
         decision: DecisionId,

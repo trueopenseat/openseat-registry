@@ -21,6 +21,119 @@ pub fn router() -> Router<State> {
         .route("/oauth/logout", post(logout))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke))
+        .route(
+            "/oauth/julia/refresh",
+            get(julia_refresh).post(julia_refresh),
+        )
+}
+
+/// How long a `julia_access` token lives (story 9.1): Pkg refreshes when
+/// `auth.toml` has less than ten minutes left, so well past that.
+pub const JULIA_ACCESS_TTL_MS: i64 = 60 * 60 * 1000;
+
+/// `GET /oauth/julia/refresh` (story 9.1; E09 R4): the `refresh_url` of a
+/// Julia depot's `auth.toml`. Pkg sends the refresh token as a Bearer
+/// token and replaces `auth.toml` with the answer, so the answer is a
+/// whole `auth.toml`: a new access token with `expires_at` and
+/// `expires_in`, and the refresh token and URL it came with. A refresh
+/// token that is revoked, expired or unknown, or a token of another kind,
+/// gets the one `401`.
+async fn julia_refresh(St(state): St<State>, req: Request) -> Response {
+    let now = state.clock.now();
+    let ip = super::eco::source_ip(&state, &req);
+    if let Some(wait) = state.exchange_limit.check(&ip, now) {
+        let mut resp = super::eco::envelope_response(
+            &registry_types::Error::new(
+                registry_types::RegistryCode::RequestRateLimited,
+                "too many token requests from this address; retry later",
+            ),
+            None,
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(wait));
+        return resp;
+    }
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(HeaderValue::as_bytes);
+    let (refresh, principal) = match state.auth.julia_refresh(auth, now).await {
+        Ok(found) => found,
+        Err(e) => return super::eco::envelope_response(&e, None),
+    };
+    let presented = auth
+        .and_then(registry_auth::authn::credential)
+        .unwrap_or_default();
+    let expires_at = match refresh.expires_at {
+        Some(e) => e.min(now.saturating_add(JULIA_ACCESS_TTL_MS)),
+        None => now.saturating_add(JULIA_ACCESS_TTL_MS),
+    };
+    let value = match openseat_token::generate() {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiError(registry_types::Error::new(
+                registry_types::RegistryCode::StoreUnavailable,
+                e.to_string(),
+            ))
+            .into_response();
+        }
+    };
+    let row = registry_store::TokenRow {
+        id: registry_types::id::RowId::new(),
+        created_at: now,
+        kind: registry_auth::authn::kinds::JULIA_ACCESS.to_owned(),
+        name: refresh.name.clone(),
+        hash: openseat_token::hash(&value),
+        hint: openseat_token::hint(&value),
+        grants: refresh.grants.clone(),
+        owner_kind: "token".to_owned(),
+        owner_id: Some(refresh.id.to_string()),
+        expires_at: Some(expires_at),
+        revoked_at: None,
+        revoked_by_kind: None,
+        revoked_by_id: None,
+        created_by_kind: principal.kind.as_str().to_owned(),
+        created_by_id: principal.id.clone(),
+        fed_issuer: None,
+        fed_subject: None,
+        fed_jti: None,
+        fed_claims: None,
+        fed_binding: None,
+    };
+    let mut ob = Outbox::new();
+    ob.event(NewEvent::new(
+        ev::TOKEN_ISSUED,
+        &principal,
+        subject::TOKEN,
+        row.id,
+        serde_json::json!({
+            "kind": row.kind,
+            "name": row.name,
+            "hint": row.hint,
+            "owner": { "kind": "token", "id": row.owner_id },
+            "grants": row.grants,
+            "expires_at": expires_at,
+            "federated": null,
+            "via": "julia_refresh",
+        }),
+    ));
+    if let Err(e) = state.store.insert_token(&row, ob, now).await {
+        return ApiError(e.into()).into_response();
+    }
+    let expires_in = (expires_at - now) / 1000;
+    let body = format!(
+        "access_token = \"{value}\"\nexpires_at = {}\nexpires_in = {expires_in}\nrefresh_token = \"{presented}\"\nrefresh_url = \"{}\"\n",
+        expires_at / 1000,
+        super::identity::julia_refresh_url(state.repos.public_url()),
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/toml; charset=utf-8"),
+    );
+    resp
 }
 
 /// The largest `/oauth/*` form read.
@@ -187,6 +300,14 @@ async fn revoke(St(state): St<State>, req: Request) -> Response {
     };
     let (principal, row) = match (resolved, row) {
         (Ok(c), Some(row)) => (c.principal, row),
+        // A live Julia refresh token is never a caller (story 9.1), but
+        // its holder may revoke it.
+        (Err(_), Some(row)) if row.kind == registry_auth::authn::kinds::JULIA_REFRESH => {
+            match state.auth.julia_refresh(Some(bearer.as_bytes()), now).await {
+                Ok((_, p)) => (p, row),
+                Err(_) => return StatusCode::OK.into_response(),
+            }
+        }
         // Garbage, expired, revoked (a disabled rule's tokens are revoked
         // with it), or the bootstrap admin token (revoked by replacing its
         // file): a silent 200.

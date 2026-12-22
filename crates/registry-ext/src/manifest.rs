@@ -1282,6 +1282,20 @@ mod tests {
         )
         .unwrap();
         let m = &d.manifest;
+        // Code review 9.1 F158: `alias` is an ordinary variant name; the
+        // host's own alias variant (`@alias`) is no name a manifest takes.
+        let aliased = parse(
+            &declared(json!({"variants": [
+                {"name": "alias", "media_types": ["a/b"], "default": true}]})),
+            &Apis::HOST,
+        )
+        .unwrap();
+        assert_eq!(aliased.manifest.default_variant(), "alias");
+        assert!(
+            refused(json!({"variants": [
+                {"name": registry_repo::types::ALIAS_VARIANT, "media_types": ["a/b"], "default": true}]}))
+            .contains("is not a name")
+        );
         assert!(m.redirect_unnormalised);
         assert_eq!(m.default_variant(), "html");
         assert_eq!(m.negotiate(Some("application/vnd.x+json")).unwrap(), "json");

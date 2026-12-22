@@ -332,6 +332,15 @@ pub trait LifecycleRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+    /// Story 9.1 (code review F150): the distinct `(package, purl)` of
+    /// every file the repository claims (a current decision that is not
+    /// `rejected`: quarantined and held files count), sorted. A type that
+    /// names an identity in its purls (Julia's UUID) checks an upload
+    /// against it.
+    fn claimed_purls(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, String)>>> + Send;
     /// Every membership row of a decision, open or closed, by `added_seq`.
     fn memberships_of_decision(
         &self,
@@ -675,6 +684,13 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
         package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// Every doc of one variant (story 9.1: a package's alias docs,
+    /// `alias:<package>`), by key.
+    fn index_docs_of_variant(
+        &self,
+        repo: RepoId,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// The variants stored under one doc key, by name.
     fn index_doc_variants(
@@ -1157,8 +1173,10 @@ pub trait IdentityRepo: Send + Sync {
         after: Option<RowId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<TokenRow>>> + Send;
-    /// Marks the token revoked at `now` by `by`, writing `outbox` with it.
-    /// `false` (and nothing written) when it was revoked already;
+    /// Marks the token revoked at `now` by `by`, writing `outbox` with it,
+    /// and every live token it owns (`owner_kind = "token"`: story 9.1's
+    /// `julia_access`). `false` (and nothing written) when it was revoked
+    /// already;
     /// [`StoreError::NotFound`] when there is no such token.
     fn revoke_token(
         &self,

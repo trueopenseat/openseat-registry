@@ -388,6 +388,20 @@ impl IdentityRepo for SqlStore {
                 Err(StoreError::NotFound)
             };
         }
+        // Story 9.1 (code review F137): the tokens it owns (`julia_access`
+        // tokens of a `julia_refresh` one) go with it, as a disabled
+        // rule's do: refused from now on, and listed so.
+        sqlx::query(
+            "UPDATE tokens SET revoked_at = $1, revoked_by_kind = $2, revoked_by_id = $3
+             WHERE owner_kind = 'token' AND owner_id = $4 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(by.kind.as_str())
+        .bind(by.id.clone())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(true)
