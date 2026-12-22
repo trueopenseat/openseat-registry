@@ -1,29 +1,38 @@
 //! The cache key (spine AD-18): `(source sha256, R minor, distro, arch,
-//! image digest, LinkingTo versions)`. A key is built at most once.
+//! image digest, LinkingTo versions)`, each LinkingTo version identified by
+//! its source sha256 (story 6.1 review F67: two sources of one version
+//! with other bytes compile other headers in). A key is built at most once.
 
 use registry_store::kinds::key_part;
 use registry_types::Digest;
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
+/// A LinkingTo package's version and its source's sha256 hex (`?` when
+/// the repository holds none).
+pub type LinkingTo = BTreeMap<String, (String, String)>;
+
 /// `build:<source hex>:<r_minor>:<distro>:<arch>:<image digest>:<linking_to>`,
-/// each part through [`key_part`]; `linking_to` is `<pkg>@<version>` joined
-/// by `,` in name order, or `-` when there is none.
+/// each part through [`key_part`]; `linking_to` is `-` when there is none,
+/// else the lowercase sha256 hex of the lines `<pkg>@<version>@<source
+/// sha256 hex>\n` in name order (hashed, so a long list keeps the key
+/// within an index row on every backend).
 pub fn cache_key(
     source: Digest,
     r_minor: &str,
     distro: &str,
     arch: &str,
     image_digest: &str,
-    linking_to: &BTreeMap<String, String>,
+    linking_to: &LinkingTo,
 ) -> String {
     let lt = if linking_to.is_empty() {
         "-".to_owned()
     } else {
-        linking_to
-            .iter()
-            .map(|(p, v)| format!("{}@{}", key_part(p), key_part(v)))
-            .collect::<Vec<_>>()
-            .join(",")
+        let mut h = Sha256::new();
+        for (p, (v, d)) in linking_to {
+            h.update(format!("{p}@{v}@{d}\n").as_bytes());
+        }
+        hex::encode(h.finalize())
     };
     let hex = source.to_string();
     let hex = hex.strip_prefix("sha256:").unwrap_or(&hex).to_owned();
@@ -45,9 +54,13 @@ mod tests {
     fn every_input_changes_the_key() {
         let src = registry_types::Digest::from_bytes([1; 32]);
         let other = registry_types::Digest::from_bytes([2; 32]);
-        let none = BTreeMap::new();
-        let rcpp: BTreeMap<String, String> = [("Rcpp".into(), "1.0.12".into())].into();
-        let rcpp2: BTreeMap<String, String> = [("Rcpp".into(), "1.0.13".into())].into();
+        let none = LinkingTo::new();
+        let lt = |v: &str, d: &str| -> LinkingTo { [("Rcpp".into(), (v.into(), d.into()))].into() };
+        let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+        let rcpp = lt("1.0.12", &a);
+        let rcpp2 = lt("1.0.13", &a);
+        // The same version from other bytes (story 6.1 review F67).
+        let rcpp_other = lt("1.0.12", &b);
         let base = cache_key(src, "4.5", "ubuntu-24.04", "x86_64", "sha256:aa", &none);
         assert!(base.starts_with("build:0101"), "{base}");
         assert!(base.ends_with(":sha256%3Aaa:-"), "{base}");
@@ -59,7 +72,24 @@ mod tests {
             cache_key(src, "4.5", "ubuntu-24.04", "x86_64", "sha256:bb", &none),
             cache_key(src, "4.5", "ubuntu-24.04", "x86_64", "sha256:aa", &rcpp),
             cache_key(src, "4.5", "ubuntu-24.04", "x86_64", "sha256:aa", &rcpp2),
+            cache_key(
+                src,
+                "4.5",
+                "ubuntu-24.04",
+                "x86_64",
+                "sha256:aa",
+                &rcpp_other,
+            ),
         ];
+        let k = &keys[5];
+        let part = k.rsplit(':').next().unwrap();
+        assert!(
+            part.len() == 64
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{k}"
+        );
         for (i, k) in keys.iter().enumerate() {
             assert_ne!(k, &base, "input {i}");
             for (j, l) in keys.iter().enumerate() {

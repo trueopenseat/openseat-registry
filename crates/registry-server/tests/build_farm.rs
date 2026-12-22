@@ -387,15 +387,15 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
         )
         .await;
         assert!(index.contains("nosuchpkg"));
-        // The first repository holds the same published bytes: the key's
-        // binary is published there too.
-        wait_text(
-            &reg,
-            &format!("{}/PACKAGES", bin_base("internal-r", m)),
-            60,
-            |t| t.contains("orphan"),
-        )
-        .await;
+        // The first repository holds the same published bytes but not the
+        // dependency the binary was built with: the binary is not
+        // published there; it serves the source (story 6.1 review F91).
+        reg.wait_jobs("build", |j| j.iter().all(|j| j["state"] == "done"))
+            .await;
+        assert!(
+            binaries(&reg, "internal-r", "orphan").await.is_empty(),
+            "no binary where its dependency is not published"
+        );
         if engine.is_real() {
             // Package code at install time that reaches the network, or
             // writes outside /build, fails the build.
@@ -1099,7 +1099,7 @@ async fn binaries_reach_each_repository_once_its_source_is_published() {
 async fn linking_to_versions_key_the_build_and_cycles_stop_at_the_package() {
     for b in backends() {
         let (reg, _, _) = start(b, &["4.5"], None, "").await;
-        for r in ["one", "two"] {
+        for r in ["one", "two", "three"] {
             hosted(&reg, r).await;
         }
         let user = source_package("linker", "1.0.0", "LinkingTo: rcpplike\n");
@@ -1108,23 +1108,26 @@ async fn linking_to_versions_key_the_build_and_cycles_stop_at_the_package() {
         let jobs = wait_builds(&reg, 30, |j| of_package(j, "linker", "1.0.0").len() == 1).await;
         let first = of_package(&jobs, "linker", "1.0.0")[0].clone();
         assert_eq!(first["payload"]["linking_to"], json!({ "rcpplike": "1.0" }));
-        assert!(
-            first["payload"]["cache_key"]
-                .as_str()
-                .unwrap()
-                .ends_with("rcpplike@1.0"),
-            "{}",
-            first["payload"]["cache_key"]
-        );
+        let first_key = first["payload"]["cache_key"].as_str().unwrap().to_owned();
+        assert!(!first_key.ends_with(":-"), "{first_key}");
         publish(&reg, "two", "rcpplike", "1.1", "").await;
-        publish_bytes(&reg, "two", "linker", "1.0.0", user).await;
+        publish_bytes(&reg, "two", "linker", "1.0.0", user.clone()).await;
         let jobs = wait_builds(&reg, 30, |j| of_package(j, "linker", "1.0.0").len() == 2).await;
-        let keys: std::collections::BTreeSet<_> = of_package(&jobs, "linker", "1.0.0")
+        // The same LinkingTo version from other bytes is another key too
+        // (story 6.1 review F67).
+        publish(&reg, "three", "rcpplike", "1.0", "Note: other bytes\n").await;
+        publish_bytes(&reg, "three", "linker", "1.0.0", user).await;
+        let jobs3 = wait_builds(&reg, 30, |j| of_package(j, "linker", "1.0.0").len() == 3).await;
+        let keys: std::collections::BTreeSet<_> = of_package(&jobs3, "linker", "1.0.0")
             .iter()
             .map(|j| j["payload"]["cache_key"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(keys.len(), 2, "a new LinkingTo version is a new key");
-
+        assert_eq!(
+            keys.len(),
+            3,
+            "a new LinkingTo version, or its other bytes, is a new key"
+        );
+        let _ = jobs;
         publish(&reg, "one", "cycb", "1.0.0", "Imports: cyc\n").await;
         publish(&reg, "one", "cyc", "1.0.0", "Imports: cycb\n").await;
         let jobs = wait_builds(&reg, 30, |j| of_package(j, "cyc", "1.0.0").len() == 1).await;
@@ -1190,6 +1193,103 @@ async fn a_binary_no_repository_takes_fails_its_key() {
             "the failed key is not rebuilt"
         );
         assert!(binaries(&reg, "two", "bigpkg").await.is_empty());
+        reg.stop().await;
+    }
+}
+
+/// Story 6.1 review F91, F69: a built key's binary is published only into
+/// a repository holding, published, every dependency it was built with
+/// (elsewhere the source is served); a build whose dependency is
+/// quarantined while it waits or runs records nothing: the job goes dead
+/// with `build.inputs_unpublished`, at lease or at its result, and the
+/// source's plan, run again, builds nothing while the dependency is out.
+#[tokio::test(flavor = "multi_thread")]
+async fn binaries_need_their_dependencies_published() {
+    for b in backends() {
+        let fake = registry_runner::fake::FakeEngine::new();
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        for r in ["one", "two"] {
+            hosted(&reg, r).await;
+        }
+        let base = publish(&reg, "one", "basepkg", "1.0.0", "").await;
+        let top = source_package("toppkg", "1.0.0", "Imports: basepkg\n");
+        publish_bytes(&reg, "one", "toppkg", "1.0.0", top.clone()).await;
+        wait_builds(&reg, 30, |j| j.len() == 2).await;
+        let token = worker_token(&reg, "runner-1").await;
+        let work = tempfile::tempdir().unwrap();
+        let runner = Arc::new(build::runner(
+            &reg,
+            &token,
+            Arc::new(fake.clone()),
+            &["4.5"],
+            "runner-1",
+            work.path(),
+        ));
+        for _ in 0..2 {
+            runner.run_once("5s").await.unwrap().unwrap();
+        }
+        wait_text(
+            &reg,
+            &format!("{}/PACKAGES", bin_base("one", "4.5")),
+            60,
+            |t| t.contains("toppkg"),
+        )
+        .await;
+        // Repository two holds the source but not the dependency.
+        let top_two = publish_bytes(&reg, "two", "toppkg", "1.0.0", top).await;
+        reg.wait_jobs("build.plan", |j| {
+            j.iter()
+                .any(|j| j["payload"]["decision_id"] == top_two.as_str() && j["state"] == "done")
+        })
+        .await;
+        assert!(
+            binaries(&reg, "two", "toppkg").await.is_empty(),
+            "reuse refused"
+        );
+        assert_eq!(reg.jobs("build").await.len(), 2, "no new build");
+
+        // Two builds wait on basepkg; it is quarantined while the first
+        // runs (its result is refused) and before the second is leased.
+        publish(&reg, "one", "midpkg", "1.0.0", "Imports: basepkg\n").await;
+        publish(&reg, "one", "lastpkg", "1.0.0", "Imports: basepkg\n").await;
+        wait_builds(&reg, 30, |j| j.len() == 4).await;
+        fake.hold();
+        let r2 = runner.clone();
+        let first = tokio::spawn(async move { r2.run_once("5s").await });
+        while fake.waiting() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let r = reg.transition(&base, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", build::text(&r));
+        fake.release();
+        let end = first.await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            end,
+            registry_runner::JobEnd::Posted(
+                registry_runner::BuildStatusOrRetry::Built,
+                registry_worker_kit::ResultStatus::Recorded
+            )
+        );
+        assert!(
+            runner.run_once("1s").await.unwrap().is_none(),
+            "not handed out"
+        );
+        reg.wait_jobs("build.plan", |j| j.iter().all(|j| j["state"] == "done"))
+            .await;
+        let jobs = reg.jobs("build").await;
+        for p in ["midpkg", "lastpkg"] {
+            let j = of_package(&jobs, p, "1.0.0");
+            assert_eq!(j.len(), 1);
+            assert_eq!(j[0]["state"], "dead", "{p}: {}", j[0]);
+            assert!(
+                j[0]["last_error"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("build.inputs_unpublished")),
+                "{p}: {}",
+                j[0]
+            );
+            assert!(binaries(&reg, "one", p).await.is_empty(), "{p}");
+        }
         reg.stop().await;
     }
 }

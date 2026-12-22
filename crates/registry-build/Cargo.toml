@@ -9,6 +9,8 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+sha2.workspace = true
+hex.workspace = true
 registry-types.workspace = true
 registry-store.workspace = true
 registry-repo.workspace = true

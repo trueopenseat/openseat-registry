@@ -188,10 +188,17 @@ impl LeaseBackend {
             JobOutcome::Done if job.kind == kind::BUILD => {
                 // Checked and published before the completion: a crash in
                 // between re-runs the job, whose result finds the key.
-                let registry_build::Accepted::Complete(stored) = self
+                let stored = match self
                     .builds
                     .accept(&job, r.fencing, r.result.as_ref())
-                    .await?;
+                    .await?
+                {
+                    registry_build::Accepted::Complete(stored) => stored,
+                    registry_build::Accepted::InputsUnpublished(digests) => {
+                        self.inputs_unpublished(&job, r.fencing, &digests).await?;
+                        return Ok(ResultStatus::Recorded);
+                    }
+                };
                 let done = self
                     .jobs
                     .complete(
@@ -522,6 +529,43 @@ impl LeaseBackend {
         Ok(true)
     }
 
+    /// A build job whose inputs are no longer published where its source is
+    /// (a dependency quarantined while it waited; story 6.1 review F69):
+    /// moved to `dead` with `build.inputs_unpublished` (nothing is recorded
+    /// against its key) and its source planned again, whose fresh closure
+    /// re-arms the key's job.
+    async fn inputs_unpublished(&self, j: &Job, fencing: i64, digests: &[String]) -> Result<()> {
+        let error = format!(
+            "{} {}",
+            RegistryCode::BuildInputsUnpublished.as_str(),
+            serde_json::json!({ "digests": digests })
+        );
+        self.store
+            .kill_job(j.id, fencing, &error, self.clock.now())
+            .await?;
+        tracing::warn!(job = %j.id, ?digests, "a build's inputs are no longer published; moved to dead and planned again");
+        if let Some(source) = j.subject_digest {
+            let ob = self.builds.replan(source).await?;
+            self.store.write_outbox(ob, self.clock.now()).await?;
+        }
+        Ok(())
+    }
+
+    /// The lease-time check of a build job's inputs (F69): `true` when it
+    /// was moved to `dead` instead of being handed out.
+    async fn build_inputs_refused(&self, j: &Job) -> Result<bool> {
+        if j.kind != kind::BUILD {
+            return Ok(false);
+        }
+        match self.builds.unpublished_inputs(j).await? {
+            None => Ok(false),
+            Some(digests) => {
+                self.inputs_unpublished(j, j.fencing, &digests).await?;
+                Ok(true)
+            }
+        }
+    }
+
     /// A rescan of an epoch the adapter has moved past (AD-62: a newer
     /// epoch supersedes a run; its unstarted jobs are skipped at lease):
     /// completed `skipped` instead of handed out. Returns whether it was.
@@ -626,7 +670,13 @@ impl LeaseBackend {
             }
             match self.egress_refused(&j).await {
                 Ok(true) => {}
-                Ok(false) => granted.push(j),
+                Ok(false) => match self.build_inputs_refused(&j).await {
+                    Ok(true) => {}
+                    Ok(false) => granted.push(j),
+                    Err(e) => {
+                        tracing::warn!(job = %j.id, code = %e.code, error = %e.message, "the build inputs check failed; the job is held back");
+                    }
+                },
                 // Not handed out (egress fails closed), and not the whole
                 // batch's error: the others are leased already. This one's
                 // lease runs out and it is checked again (review F17).

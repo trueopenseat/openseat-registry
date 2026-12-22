@@ -28,7 +28,7 @@ use registry_store::kinds::{build_job, build_plan_job};
 use registry_store::{
     Blob, BuildKey, BuildState, Decision, Job, NewJob, Outbox, Repository, Store,
 };
-use registry_types::id::DecisionId;
+use registry_types::id::{DecisionId, RepoId};
 use registry_types::time::SharedClock;
 use registry_types::{
     DecisionState, Digest, Error, JobState, RegistryCode, RepoKind, RepoState, Result,
@@ -104,6 +104,10 @@ fn lease_lost(job: &Job) -> Error {
 pub enum Accepted {
     /// Complete the job, storing this result.
     Complete(Value),
+    /// Nothing recorded: these inputs are no longer published where the
+    /// source is (F69); the job goes `dead` and its source is planned
+    /// again.
+    InputsUnpublished(Vec<String>),
 }
 
 /// The build service.
@@ -165,16 +169,25 @@ impl<S: Store + Send + Sync> Builds<S> {
         // holding these bytes, is made then; build-job.yaml `build.plan`).
         let minors = self.cfg.releases.window(a.created_at);
         let (inputs, unresolved) = self.closure(&repo, &a.package, desc).await?;
-        let versions: HashMap<&str, &str> = inputs
+        let resolved: HashMap<&str, (&str, &str)> = inputs
             .iter()
-            .map(|i| (i.package.as_str(), i.version.as_str()))
+            .map(|i| {
+                let hex = i.digest.strip_prefix("sha256:").unwrap_or(&i.digest);
+                (i.package.as_str(), (i.version.as_str(), hex))
+            })
             .collect();
-        let linking_to: BTreeMap<String, String> = deps::linking_to(desc)
+        // The key's LinkingTo part names each version's bytes (F67); the
+        // payload keeps `{pkg: version}` (the digests are in `deps`).
+        let key_linking_to: key::LinkingTo = deps::linking_to(desc)
             .into_iter()
             .map(|n| {
-                let v = versions.get(n.as_str()).map_or("?", |v| v).to_owned();
-                (n, v)
+                let (v, d) = resolved.get(n.as_str()).copied().unwrap_or(("?", "?"));
+                (n, (v.to_owned(), d.to_owned()))
             })
+            .collect();
+        let linking_to: BTreeMap<String, String> = key_linking_to
+            .iter()
+            .map(|(n, (v, _))| (n.clone(), v.clone()))
             .collect();
         let text = a.facts["extra"][sysreqs::FACTS_KEY].as_str().unwrap_or("");
         let rules = sysreqs::rules();
@@ -206,7 +219,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     &t.distro,
                     &t.arch,
                     &image.digest,
-                    &linking_to,
+                    &key_linking_to,
                 );
                 match self.store.build_key(&key).await? {
                     Some(k) if k.state == BuildState::Built => {
@@ -254,34 +267,49 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
-    /// The newest published source of `package` in `repo`.
+    /// The newest published source of `package` in `repo`: its current
+    /// decision there is `published` (a quarantined or staged version is
+    /// not a dependency; story 6.1 review F69).
     async fn newest_source(
         &self,
         repo: &Repository,
         package: &str,
     ) -> Result<Option<(BuildInput, Value)>> {
-        let files = self.store.open_member_files(repo.id, package).await?;
-        Ok(files
+        let mut files: Vec<_> = self
+            .store
+            .open_member_files(repo.id, package)
+            .await?
             .into_iter()
             .filter(|f| {
                 let m = &f.membership;
                 !m.yanked && m.filename == source_filename(&m.package, &m.version)
             })
-            .max_by(|a, b| compare_r_versions(&a.membership.version, &b.membership.version))
-            .map(|f| {
-                let m = f.membership;
-                (
-                    BuildInput {
-                        package: m.package,
-                        version: m.version,
-                        filename: m.filename,
-                        digest: f.digest.to_string(),
-                        size: u64::try_from(f.size).unwrap_or(0),
-                        blob_url: None,
-                    },
-                    f.facts,
-                )
-            }))
+            .collect();
+        files.sort_by(|a, b| compare_r_versions(&b.membership.version, &a.membership.version));
+        for f in files {
+            let published = self
+                .store
+                .current_for_digest(f.digest)
+                .await?
+                .into_iter()
+                .any(|(d, _)| d.repo_id == repo.id && d.state == DecisionState::Published);
+            if !published {
+                continue;
+            }
+            let m = f.membership;
+            return Ok(Some((
+                BuildInput {
+                    package: m.package,
+                    version: m.version,
+                    filename: m.filename,
+                    digest: f.digest.to_string(),
+                    size: u64::try_from(f.size).unwrap_or(0),
+                    blob_url: None,
+                },
+                f.facts,
+            )));
+        }
+        Ok(None)
     }
 
     /// The dependency closure of `desc` among `repo`'s published sources,
@@ -349,18 +377,24 @@ impl<S: Store + Send + Sync> Builds<S> {
         };
         let source_file = source_filename(&k.package, &k.version);
         let filename = format!("{}/{}/{source_file}", k.target, k.r_minor);
+        // Only where every dependency the binary was built with is
+        // published too (story 6.1 review F91): elsewhere the repository
+        // serves the source.
+        let deps: Vec<Digest> = k
+            .provenance
+            .as_ref()
+            .and_then(|p| p["deps"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|d| d["digest"].as_str().and_then(|d| d.parse().ok()))
+            .collect();
+        let (publishable, refused) = self.publishable(k.source_digest, &deps).await?;
+        for repo in refused {
+            tracing::info!(key = %k.cache_key, %repo, event = "build.reuse_refused", "a dependency the binary was built with is not published in this repository; it serves the source");
+        }
         let mut held = 0;
-        for (d, _) in self.store.current_for_digest(k.source_digest).await? {
-            if d.state != DecisionState::Published
-                || d.derived_from.is_some()
-                || d.filename != source_file
-            {
-                continue;
-            }
-            let Some(repo) = self.store.repository(d.repo_id).await? else {
-                continue;
-            };
-            if !hosts_builds(&repo) {
+        for (d, repo) in publishable {
+            if d.filename != source_file {
                 continue;
             }
             match self
@@ -404,6 +438,109 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         Ok(held)
+    }
+
+    /// The active hosted `cran` repositories whose current decision of
+    /// `source` is `published` and in which every one of `deps` has a
+    /// current `published` decision too (with that decision), and the
+    /// repositories where the source is published but a dependency is not
+    /// (story 6.1 review F69, F91).
+    pub async fn publishable(
+        &self,
+        source: Digest,
+        deps: &[Digest],
+    ) -> Result<(Vec<(Decision, Repository)>, Vec<RepoId>)> {
+        let mut with_deps: Option<HashSet<RepoId>> = None;
+        for dep in deps {
+            let here: HashSet<RepoId> = self
+                .store
+                .current_for_digest(*dep)
+                .await?
+                .into_iter()
+                .filter(|(d, _)| d.state == DecisionState::Published)
+                .map(|(d, _)| d.repo_id)
+                .collect();
+            with_deps = Some(match with_deps {
+                None => here,
+                Some(all) => all.intersection(&here).copied().collect(),
+            });
+        }
+        let (mut ok, mut refused) = (Vec::new(), Vec::new());
+        for (d, _) in self.store.current_for_digest(source).await? {
+            if d.state != DecisionState::Published || d.derived_from.is_some() {
+                continue;
+            }
+            let Some(repo) = self.store.repository(d.repo_id).await? else {
+                continue;
+            };
+            if !hosts_builds(&repo) {
+                continue;
+            }
+            if with_deps.as_ref().is_some_and(|w| !w.contains(&repo.id)) {
+                refused.push(repo.id);
+            } else {
+                ok.push((d, repo));
+            }
+        }
+        Ok((ok, refused))
+    }
+
+    /// The inputs of a build job no repository could publish its binary
+    /// with (the source's or a dependency's decision was quarantined or
+    /// left `published` while the job waited; story 6.1 review F69): the
+    /// digests of the inputs not published where the source is, or `None`
+    /// when some repository has them all.
+    pub async fn unpublished_inputs(&self, job: &Job) -> Result<Option<Vec<String>>> {
+        let Ok(p) = serde_json::from_value::<BuildPayload>(job.payload.clone()) else {
+            return Ok(None);
+        };
+        let Ok(source) = p.source.digest.parse::<Digest>() else {
+            return Ok(None);
+        };
+        let deps: Vec<Digest> = p
+            .deps
+            .iter()
+            .filter_map(|d| d.digest.parse().ok())
+            .collect();
+        let (ok, refused) = self.publishable(source, &deps).await?;
+        if !ok.is_empty() {
+            return Ok(None);
+        }
+        if refused.is_empty() {
+            return Ok(Some(vec![p.source.digest]));
+        }
+        let mut missing = Vec::new();
+        for (dep, text) in deps.iter().zip(p.deps.iter().map(|d| &d.digest)) {
+            let here: HashSet<RepoId> = self
+                .store
+                .current_for_digest(*dep)
+                .await?
+                .into_iter()
+                .filter(|(d, _)| d.state == DecisionState::Published)
+                .map(|(d, _)| d.repo_id)
+                .collect();
+            if refused.iter().any(|r| !here.contains(r)) {
+                missing.push(text.clone());
+            }
+        }
+        Ok(Some(missing))
+    }
+
+    /// A `build.plan` for each current published decision of `source` in a
+    /// repository that gets binaries: planned again with a fresh closure.
+    pub async fn replan(&self, source: Digest) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        for (d, _) in self.store.current_for_digest(source).await? {
+            if d.state != DecisionState::Published || d.derived_from.is_some() {
+                continue;
+            }
+            if let Some(repo) = self.store.repository(d.repo_id).await?
+                && hosts_builds(&repo)
+            {
+                ob.job(build_plan_job(repo.id, d.id));
+            }
+        }
+        Ok(ob)
     }
 
     /// The job as the holder of `fencing` may use it: a leased `build` job
@@ -577,6 +714,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                     "log": { "digest": r.log.digest, "size": r.log.size },
                 }));
             }
+        }
+        // Inputs quarantined (or no longer published) while the build ran:
+        // nothing is recorded or published (story 6.1 review F69).
+        if let Some(digests) = self.unpublished_inputs(job).await? {
+            return Ok(Accepted::InputsUnpublished(digests));
         }
         // Written only while this job's lease is held under `fencing`, in
         // the writing transaction (story 6.1 review F59).
