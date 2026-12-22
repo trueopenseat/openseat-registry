@@ -477,10 +477,24 @@ pub async fn run(h: &mut dyn Harness, subject: &Subject, work: &Path, out: &Path
             subject.clean("kit-late", "1.0"),
         )
         .await;
-    let first = c.lease(&subject.name, "5s").await;
+    // Earlier scenarios can leave scan jobs of their own queued (a rescan,
+    // another fixture's retry) that the stopped adapter never took, so the
+    // kit leases everything on offer and holds kit-late's job: leasing one
+    // job got whichever came first and failed at random.
+    let first = c.lease_up_to(&subject.name, "5s", 32).await;
     tokio::time::sleep(Duration::from_millis(1600)).await;
-    let second = c.lease(&subject.name, "5s").await;
-    let (fencing, timeout_held) = match (first.first(), second.first()) {
+    let second = c.lease_up_to(&subject.name, "5s", 32).await;
+    let of_late = |jobs: &[Value]| {
+        jobs.iter()
+            .find(|j| {
+                j["idempotency_key"]
+                    .as_str()
+                    .is_some_and(|k| k.contains(late_digest.as_str()))
+            })
+            .cloned()
+    };
+    let (first_late, second_late) = (of_late(&first), of_late(&second));
+    let (fencing, timeout_held) = match (first_late.as_ref(), second_late.as_ref()) {
         (Some(a), Some(b)) if a["id"] == b["id"] => {
             let stale = c
                 .post_result(
