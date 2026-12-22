@@ -1492,6 +1492,13 @@ pub trait RepoType: Send + Sync + 'static {
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
     }
+    /// Whether the type's package renders return [`ALIAS_VARIANT`]
+    /// documents (story 9.1; native types only): only then does a package
+    /// render look its stored aliases up, and an alias document from any
+    /// other type is `ext.bad_result`.
+    fn renders_aliases(&self) -> bool {
+        false
+    }
     /// Root documents derived from the assembled aggregate documents of a
     /// live root render (story 9.1: Julia's registry tarball, named by its
     /// own tree hash, and `registries`, which names it). Native types

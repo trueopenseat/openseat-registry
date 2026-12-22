@@ -1518,10 +1518,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Story 9.1: the package's alias docs, kept only while its render
         // returns them.
         let alias_variant = format!("alias:{pkg}");
-        let old_aliases = self
-            .store
-            .index_docs_of_variant(repo.id, &alias_variant)
-            .await?;
+        let old_aliases = if t.renders_aliases() {
+            self.store
+                .index_docs_of_variant(repo.id, &alias_variant)
+                .await?
+        } else {
+            Vec::new()
+        };
         let old_parts: Vec<String> = if t.manifest().aggregates.is_empty() {
             Vec::new()
         } else {
@@ -2125,10 +2128,10 @@ pub(crate) fn qualify_parts(
                 }
                 d.variant = format!("part:{pkg}");
             } else if d.variant == types::ALIAS_VARIANT {
-                if t.script_digest().is_some() {
+                if t.script_digest().is_some() || !t.renders_aliases() {
                     return Err(Error::new(
                         RegistryCode::ExtBadResult,
-                        "alias documents are for native types only",
+                        "alias documents are for native types that render them only",
                     )
                     .with_detail(serde_json::json!({ "key": d.key })));
                 }

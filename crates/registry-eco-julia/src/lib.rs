@@ -282,6 +282,10 @@ impl RepoType for JuliaType {
         Some("julia.case_twin")
     }
 
+    fn renders_aliases(&self) -> bool {
+        true
+    }
+
     fn derive_root(&self, ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
         render::derive(ctx, assembled).map_err(|m| refuse("julia.render", m))
     }
