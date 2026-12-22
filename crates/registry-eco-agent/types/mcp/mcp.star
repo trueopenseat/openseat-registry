@@ -112,6 +112,8 @@ def _shape(s):
         if len(stack) + len(children) > MAX_VALUES:
             break
         stack += [(c[0], c[1], c[2], depth + 1) for c in children]
+    if not stack:
+        return None
     return ("mcp.too_large", "server.json holds more than %d values" % MAX_VALUES)
 
 def _url(v, https_only = False):

@@ -743,6 +743,14 @@ fn hostile_server_json_fails_with_a_type_code_never_a_panic() {
     );
     assert!(many.len() < 32 << 10);
     assert_eq!(judge(many.as_bytes()), "mcp.too_large");
+    // Exactly the bound is read: the server object, its four fields,
+    // `icons` and n icons of two values each (the object and its `src`).
+    let n = (1000 - 6) / 2;
+    let at_bound = format!(
+        "{base},\"icons\":[{}]}}",
+        vec!["{\"src\":\"https://a.example/i.png\"}"; n].join(",")
+    );
+    assert_eq!(judge(at_bound.as_bytes()), "ok");
     // Not UTF-8, a byte-order mark, floats and nulls where strings go.
     assert_eq!(judge(&[0xff, 0xfe, b'{', b'}']), "mcp.bad_json");
     assert_eq!(
