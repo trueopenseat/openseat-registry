@@ -461,7 +461,12 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             let Some(body) = self
                 .upstream
-                .get_doc(base, &url, self.proxy.max_doc, codec.accept())
+                .get_doc(
+                    base,
+                    &url,
+                    codec.max_doc().unwrap_or(0).max(self.proxy.max_doc),
+                    codec.accept(),
+                )
                 .await?
             else {
                 continue;
@@ -612,7 +617,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         for url in &urls {
             let Some(body) = self
                 .upstream
-                .get_doc(base, url, self.proxy.max_doc, codec.accept())
+                .get_doc(
+                    base,
+                    url,
+                    codec.max_doc().unwrap_or(0).max(self.proxy.max_doc),
+                    codec.accept(),
+                )
                 .await?
             else {
                 missing.push(url.rsplit_once('/').map_or(url.as_str(), |(dir, _)| dir));
@@ -1381,7 +1391,12 @@ impl<S: Store + Send + Sync> Repos<S> {
                 (Some(url), _) => {
                     let body = self
                         .upstream
-                        .get_doc(base, &url, self.proxy.max_doc, codec.accept())
+                        .get_doc(
+                            base,
+                            &url,
+                            codec.max_doc().unwrap_or(0).max(self.proxy.max_doc),
+                            codec.accept(),
+                        )
                         .await?
                         .ok_or_else(|| unreachable(&url, "no top list"))?;
                     codec

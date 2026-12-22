@@ -1,0 +1,34 @@
+# Load suite for the `npm` repository type (E08 story 8.1 crit 6, R7;
+# OKR-6): first fetches of never-seen tarballs through an npm proxy at the
+# type's 30 s default hold, measured per outcome; the suite asserts the
+# served p95 is at most 30 s by the client's clock and the server's
+# `registry.first_fetch.duration{repo_type="npm"}` histogram. Each run
+# gets a registry of its own whose scanner answers after `scan_delay`.
+
+repo_type = "npm"
+
+[[runs]]
+name = "first-fetch-within-hold"
+files = 24
+concurrency = 6
+hold = "30s"
+scan_delay = "200ms"
+
+# Scans that straddle a short hold: those under it are served within it,
+# those over it get a 503 at the hold and are served on a retry after
+# Retry-After (npm retries a 503, `fetch-retries` 2).
+[[runs]]
+name = "first-fetch-straddling-hold"
+files = 8
+concurrency = 8
+hold = "3s"
+scan_delay = "200ms"
+scan_delays = ["1s", "2s", "4s", "5s"]
+retry = true
+
+[[runs]]
+name = "first-fetch-past-hold"
+files = 12
+concurrency = 6
+hold = "300ms"
+scan_delay = "2s"

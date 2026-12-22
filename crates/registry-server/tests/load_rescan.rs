@@ -107,9 +107,21 @@ async fn rescans_follow_the_epoch_within_the_rate_and_never_slow_first_fetches()
         "[scanners.osv]\nrequired = true\nmedia_types = [\"{STUB}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\n[scanners.osv.settings.ecosystems]\ngeneric = \"OpenSeat-Stub\"\n",
         db.display()
     );
+    let one_tick = common::TIMINGS.replace("tick = \"500ms\"", "tick = \"1h\"");
+    assert_ne!(one_tick, common::TIMINGS, "the shared tick changed");
     let text = format!(
         "{}\n[first_fetch]\nretry_after = \"1s\"\n[rescan]\nmax_rate = {MAX_RATE}\npage_size = 250\n",
-        common::config_text_with(common::Backend::Sqlite, dir.path(), &scanners).await
+        common::config_text_timed(
+            common::Backend::Sqlite,
+            dir.path(),
+            &scanners,
+            // One scheduler tick, at start: its sweeps would otherwise race
+            // the check below that a request never sets the 30-day gauge
+            // (a sweep every 3 s at the shared 500 ms tick). The test runs
+            // housekeeping itself when it needs it.
+            &one_tick,
+        )
+        .await
     );
     let reg = Arc::new(common::start_text(common::Backend::Sqlite, dir, &text).await);
     reg.repo("apps").await;

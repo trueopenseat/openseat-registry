@@ -116,6 +116,7 @@
         "kind",
         "method",
         "name",
+        "package",
         "pattern",
         "prefer"
       ],

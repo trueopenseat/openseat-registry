@@ -534,21 +534,40 @@ impl<S: Store + Send + Sync> Repos<S> {
         let view = View::Dated(day.clone());
         let ctx = self.view_ctx(repo, &view).await?;
         let key = self.dated_key(repo, &day, &ctx).await?;
-        let probe = match package {
-            Some(p) => t.package_doc_keys(p).into_iter().next(),
-            None => root_doc_key(t.as_ref()).map(|k| {
-                // The variant a request without `Accept` reads.
-                let v = t.manifest().default_variant();
-                (k, v)
-            }),
+        let mut probes: Vec<(String, String)> = match package {
+            Some(p) => t.package_doc_keys(p).into_iter().take(1).collect(),
+            None => root_doc_key(t.as_ref())
+                .map(|k| {
+                    // The variant a request without `Accept` reads.
+                    let v = t.manifest().default_variant();
+                    (k, v)
+                })
+                .into_iter()
+                .collect(),
         };
-        if let Some((doc_key, variant)) = probe
-            && self
+        if package.is_none() {
+            // The root's fixed aggregates too (a search corpus): one lost
+            // is rendered again with the root (code review 8.1 F47; docs
+            // already stored are kept).
+            for a in &t.manifest().aggregates {
+                if !a.key.contains('{') {
+                    probes.push((a.key.clone(), crate::DEFAULT_VARIANT.to_owned()));
+                }
+            }
+        }
+        let mut stored = !probes.is_empty();
+        for (doc_key, variant) in &probes {
+            if self
                 .store
-                .view_doc(repo.id, &key, &doc_key, &variant)
+                .view_doc(repo.id, &key, doc_key, variant)
                 .await?
-                .is_some()
-        {
+                .is_none()
+            {
+                stored = false;
+                break;
+            }
+        }
+        if stored {
             return Ok(ob);
         }
         let input = match package {
@@ -707,6 +726,83 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         Ok(out)
+    }
+
+    /// The host's `json_api` `search` (story 8.1 R3): `q` over the view's
+    /// search corpus ([`crate::search::CORPUS_KEY`]), as last rendered. A
+    /// dated view whose corpus is not rendered yet while the day lists
+    /// packages queues its render and answers `snapshot.render_pending`
+    /// (F47); a day listing none, and a live or virtual view with no
+    /// corpus, answers no match.
+    pub async fn search_view(
+        &self,
+        repo: &Repository,
+        view: &View,
+        q: &crate::search::Query,
+    ) -> Result<serde_json::Value> {
+        let key = crate::search::CORPUS_KEY;
+        let digest = match view {
+            View::Live => self
+                .store
+                .index_doc(repo.id, key, crate::DEFAULT_VARIANT)
+                .await?
+                .map(|d| d.digest),
+            View::Dated(d) => {
+                let ctx = self.view_ctx(repo, view).await?;
+                let dated = self.dated_key(repo, d, &ctx).await?;
+                match self
+                    .store
+                    .view_doc(repo.id, &dated, key, crate::DEFAULT_VARIANT)
+                    .await?
+                {
+                    Some(hit) => {
+                        self.touch(&hit).await;
+                        Some(hit.digest)
+                    }
+                    None => {
+                        if self.dated_names(repo, d.last_seq).await?.is_empty() {
+                            None
+                        } else {
+                            self.enqueue(vec![kinds::dated_render_job(repo.id, &d.date, None)])
+                                .await?;
+                            return Err(Error::new(
+                                RegistryCode::SnapshotRenderPending,
+                                "the day's search corpus is being rendered",
+                            ));
+                        }
+                    }
+                }
+            }
+            // Story 5.3: an import's corpus is rendered with its root under
+            // the import's view key (the current generation, as its
+            // documents are read); none yet answers no match.
+            View::Imported(i) => {
+                let mut vk = i.view_key.clone();
+                if let Some(now) = self.store.snapshot_import(i.id).await?
+                    && now.view_key.is_some()
+                {
+                    vk = now.view_key;
+                }
+                match vk {
+                    Some(k) => self
+                        .store
+                        .view_doc(repo.id, &k, key, crate::DEFAULT_VARIANT)
+                        .await?
+                        .map(|hit| hit.digest),
+                    None => None,
+                }
+            }
+        };
+        let entries = match digest {
+            Some(d) => self.search_cache.get(d, || self.doc_bytes(d)).await?,
+            None => Default::default(),
+        };
+        Ok(crate::search::search(&entries, q))
+    }
+
+    /// How many search corpora this process parsed (cache misses).
+    pub fn search_parses(&self) -> u64 {
+        self.search_cache.parses()
     }
 
     /// Downloads a file through a view: a dated path reads the membership

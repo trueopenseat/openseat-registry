@@ -167,8 +167,8 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         if types.get(&file.repo_type).is_none() {
             continue;
         }
-        if file.repo_type == "pypi" {
-            runs.extend(pypi_runs(&file, &mut samples).await);
+        if matches!(file.repo_type.as_str(), "pypi" | "npm") {
+            runs.extend(native_runs(&file, &mut samples).await);
             continue;
         }
         let cran = file.repo_type == "cran";
@@ -362,6 +362,25 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             .any(|r| r["repo_type"] == "pypi" && r["outcome"] == "pending_503"),
         "{p95s:?}"
     );
+    // E08 story 8.1 crit 6 (OKR-6): npm first fetches served within the
+    // 30 s hold, p95 at most 30 s by either clock, and the past-hold run
+    // answered 503.
+    let npm = p95s
+        .iter()
+        .find(|r| r["repo_type"] == "npm" && r["outcome"] == "served")
+        .cloned()
+        .unwrap_or_else(|| panic!("no npm served samples: {p95s:?}"));
+    assert!(npm["p95_ms"].as_u64().unwrap() <= 30_000, "{npm}");
+    assert!(npm["server_samples"].as_u64().unwrap() >= npm["samples"].as_u64().unwrap());
+    assert!(
+        npm["server_p95_ms"].as_u64().expect("a bounded bucket") <= 30_000,
+        "{npm}"
+    );
+    assert!(
+        p95s.iter()
+            .any(|r| r["repo_type"] == "npm" && r["outcome"] == "pending_503"),
+        "{p95s:?}"
+    );
 }
 
 /// Both outcomes measured for `t`, by the client and by the server; a
@@ -388,22 +407,67 @@ fn check_type(p95s: &[Value], t: &str) {
     assert!(pending["server_p95_ms"].as_u64().is_some(), "{pending}");
 }
 
-/// The runs of the `pypi` file: each on a registry of its own over a
-/// PyPI-shaped upstream, its scanner answering after the run's delay.
-async fn pypi_runs(
+/// The upstream of a native type's runs.
+enum NativeUp {
+    Pypi(common::pypi::FakePypi),
+    Npm(common::npm::FakeNpm),
+}
+
+impl NativeUp {
+    async fn start(repo_type: &str) -> Self {
+        match repo_type {
+            "pypi" => NativeUp::Pypi(common::pypi::FakePypi::start().await),
+            _ => NativeUp::Npm(common::npm::FakeNpm::start().await),
+        }
+    }
+
+    fn url(&self) -> &str {
+        match self {
+            NativeUp::Pypi(u) => &u.url,
+            NativeUp::Npm(u) => &u.url,
+        }
+    }
+
+    /// Publishes `name` 1.0 upstream; the path of its file in `/default/load`.
+    fn add(&self, name: &str) -> String {
+        match self {
+            NativeUp::Pypi(u) => {
+                let d = registry_eco_pypi::fixture::Dist::new(name, "1.0");
+                u.add(&d);
+                format!("/default/load/files/{}/1.0/{}", d.name, d.wheel_name())
+            }
+            NativeUp::Npm(u) => {
+                let p = registry_eco_npm::fixture::Pkg::new(name, "1.0.0");
+                u.add(&p);
+                common::npm::tarball_path("load", &p)
+            }
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            NativeUp::Pypi(u) => u.stop(),
+            NativeUp::Npm(u) => u.stop(),
+        }
+    }
+}
+
+/// The runs of a native type's file (`pypi` E07 story 7.1, `npm` E08
+/// story 8.1): each on a registry of its own over an upstream shaped as
+/// the ecosystem's, its scanner answering after the run's delay.
+async fn native_runs(
     file: &LoadFile,
     samples: &mut BTreeMap<(String, String), Vec<u64>>,
 ) -> Vec<Value> {
-    use common::pypi::{self, FakePypi};
     let mut out = Vec::new();
     for (i, run) in file.runs.iter().enumerate() {
-        let up = FakePypi::start().await;
-        let (reg, _) = pypi::start(
-            common::Backend::Sqlite,
-            false,
-            "[first_fetch]\nretry_after = \"1s\"\n",
-        )
-        .await;
+        let up = NativeUp::start(&file.repo_type).await;
+        let fast = "[first_fetch]\nretry_after = \"1s\"\n";
+        let (reg, _) = if file.repo_type == "pypi" {
+            common::pypi::start(common::Backend::Sqlite, false, fast).await
+        } else {
+            common::npm::start(common::Backend::Sqlite, false, fast).await
+        };
         let reg = Arc::new(reg);
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
             &reg.base, &reg.token,
@@ -427,7 +491,7 @@ async fn pypi_runs(
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
         for k in 0..fleet {
-            let instance = format!("load-pypi-{k}");
+            let instance = format!("load-{}-{k}", file.repo_type);
             let adapter =
                 registry_testkit::StubAdapter::new(client.clone(), "stub", "1", &instance)
                     .leasing(if fleet > 1 { 1 } else { 4 })
@@ -438,29 +502,21 @@ async fn pypi_runs(
                     });
             tokio::spawn(adapter.run(rx.clone()));
         }
-        pypi::repo(
-            &reg,
-            "load",
-            "proxy",
-            "public",
-            json!({ "upstream": { "url": up.url }, "first_fetch": { "hold": run.hold } }),
-        )
-        .await;
-        let dists: Vec<_> = names
-            .iter()
-            .map(|n| registry_eco_pypi::fixture::Dist::new(n, "1.0"))
-            .collect();
-        for d in &dists {
-            up.add(d);
+        let config =
+            json!({ "upstream": { "url": up.url() }, "first_fetch": { "hold": run.hold } });
+        if file.repo_type == "pypi" {
+            common::pypi::repo(&reg, "load", "proxy", "public", config).await;
+        } else {
+            common::npm::repo(&reg, "load", "proxy", "public", config).await;
         }
+        let paths: Vec<String> = names.iter().map(|n| up.add(n)).collect();
         let sem = Arc::new(tokio::sync::Semaphore::new(run.concurrency.max(1)));
         let started = Instant::now();
         let retry = run.retry;
-        let tasks: Vec<_> = dists
-            .iter()
-            .map(|d| {
+        let tasks: Vec<_> = paths
+            .into_iter()
+            .map(|path| {
                 let (reg, sem) = (reg.clone(), sem.clone());
-                let path = format!("/default/load/files/{}/1.0/{}", d.name, d.wheel_name());
                 tokio::spawn(async move {
                     let _p = sem.acquire_owned().await.unwrap();
                     let t0 = Instant::now();
@@ -504,6 +560,27 @@ async fn pypi_runs(
                     .or_default()
                     .push(ms);
             }
+        }
+        if run.scan_delays.is_empty() && dur(&run.hold) > dur(&run.scan_delay) {
+            // Code review 8.1 (G2): a run whose scans all end inside the
+            // hold serves every file there, none past it, and each within
+            // a bound the code can miss (its scan, plus 10 s of queueing),
+            // not only the hold it is cut off at.
+            assert_eq!(
+                counts.get("served").copied(),
+                Some(run.files),
+                "{} {}: {counts:?}",
+                file.repo_type,
+                run.name
+            );
+            assert!(!counts.contains_key("pending_503"), "{counts:?}");
+            let bound = u64::try_from(dur(&run.scan_delay).as_millis()).unwrap() + 10_000;
+            assert!(
+                this_run["served"].iter().all(|ms| *ms <= bound),
+                "{} {}: served past {bound} ms: {this_run:?}",
+                file.repo_type,
+                run.name
+            );
         }
         if !run.scan_delays.is_empty() {
             // The gate's own check on the run built to fail it: a scan

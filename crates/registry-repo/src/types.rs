@@ -149,6 +149,12 @@ pub trait UpstreamCodec: Send + Sync {
     fn check_base(&self, _base: &str, _params: &BTreeMap<String, String>) -> Result<(), String> {
         Ok(())
     }
+    /// The largest metadata document read from this type's upstreams,
+    /// when it needs more than the host's default (`[proxy]` 16 MiB): an
+    /// npm packument of a busy package is tens of MiB (story 8.1).
+    fn max_doc(&self) -> Option<u64> {
+        None
+    }
     /// The check a fetch of a file observed with `meta` runs over its
     /// bytes before they are kept; `None`: none.
     fn fetch_check(&self, _meta: &Value) -> Option<Box<dyn FetchCheck>> {
@@ -789,6 +795,11 @@ pub struct Route {
     /// `/` is significant.
     pub pattern: String,
     pub kind: RouteKind,
+    /// The package the route names, a template over its placeholders, for
+    /// a path that spells the name in parts (npm's `@{scope}/{name}`):
+    /// filled after matching into the `package` parameter. `None`: the
+    /// `{package}` placeholder, if any (Host API 1 route key `package`).
+    pub package: Option<String>,
 }
 
 /// A route that matched a request path.
@@ -877,9 +888,13 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
         };
         // A client may percent-encode a segment (pip writes `+` as `%2B`,
         // `!` as `%21`): the route sees what it names.
-        let Some(params) = decode_params(params) else {
+        let Some(mut params) = decode_params(params) else {
             continue;
         };
+        if let Some(t) = &r.package {
+            let package = fill(t, &params);
+            params.insert("package".to_owned(), package);
+        }
         if r.method != method {
             path_matched = true;
             continue;
@@ -893,9 +908,10 @@ pub fn match_route(routes: &[Route], method: Method, path: &str) -> Result<Match
 }
 
 /// Percent-decodes each parameter; `None` for a malformed escape, a
-/// value that is not UTF-8, or one that decodes to an empty, `.` or `..`
-/// segment or holds a `/` or `\` (review F1: a placeholder fills file
-/// names and document keys, one segment each).
+/// value that is not UTF-8, one that decodes to an empty, `.` or `..`
+/// segment, or one holding a `/`, `\` or NUL (story 5.3 review F1: a
+/// placeholder fills file names and document keys, one segment each;
+/// code review 8.1 added NUL and the scoped-name spelling).
 fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (k, v) in params {
@@ -916,7 +932,7 @@ fn decode_params(params: BTreeMap<String, String>) -> Option<BTreeMap<String, St
             }
         }
         let d = String::from_utf8(bytes).ok()?;
-        if d.is_empty() || d == "." || d == ".." || d.contains(['/', '\\']) {
+        if d.is_empty() || d == "." || d == ".." || d.contains(['/', '\\', '\0']) {
             return None;
         }
         out.insert(k, d);
@@ -1007,6 +1023,16 @@ fn match_segment(pattern: &str, seg: &str, params: &mut BTreeMap<String, String>
                 at += t.len();
             }
             Piece::Hole(name) => {
+                // A placeholder taken in an earlier segment (or piece)
+                // matches exactly that text here: `{package}-{version}.tgz`
+                // under `lodash-es` takes `lodash-es`, not `lodash`.
+                if let Some(prev) = params.get(*name) {
+                    if prev.is_empty() || !seg[at..].starts_with(prev.as_str()) {
+                        return false;
+                    }
+                    at += prev.len();
+                    continue;
+                }
                 let end = match ps.get(i + 1) {
                     None => seg.len(),
                     // The last text piece ends the segment.
@@ -1029,13 +1055,7 @@ fn match_segment(pattern: &str, seg: &str, params: &mut BTreeMap<String, String>
                 if v == "." || v == ".." {
                     return false;
                 }
-                if let Some(prev) = params.get(*name) {
-                    if prev != v {
-                        return false;
-                    }
-                } else {
-                    params.insert((*name).to_owned(), v.to_owned());
-                }
+                params.insert((*name).to_owned(), v.to_owned());
                 at = end;
             }
         }
@@ -1479,6 +1499,7 @@ mod tests {
     fn routes() -> Vec<Route> {
         vec![
             Route {
+                package: None,
                 method: Method::Get,
                 pattern: "simple/".into(),
                 kind: RouteKind::IndexDoc {
@@ -1486,6 +1507,7 @@ mod tests {
                 },
             },
             Route {
+                package: None,
                 method: Method::Get,
                 pattern: "simple/{package}/".into(),
                 kind: RouteKind::IndexDoc {
@@ -1493,6 +1515,7 @@ mod tests {
                 },
             },
             Route {
+                package: None,
                 method: Method::Get,
                 pattern: "files/{package}/{version}/{filename}".into(),
                 kind: RouteKind::Blob,
@@ -1504,6 +1527,7 @@ mod tests {
     fn segment_templates_match_cran_file_names() {
         let routes = vec![
             Route {
+                package: None,
                 method: Method::Get,
                 pattern: "src/contrib/{package}_{version}.tar.gz".into(),
                 kind: RouteKind::BlobAt {
@@ -1511,6 +1535,7 @@ mod tests {
                 },
             },
             Route {
+                package: None,
                 method: Method::Get,
                 pattern: "src/contrib/Archive/{package}/{package}_{version}.tar.gz".into(),
                 kind: RouteKind::BlobAt {
@@ -1518,6 +1543,7 @@ mod tests {
                 },
             },
             Route {
+                package: None,
                 method: Method::Get,
                 pattern: "bin/{target}/{rminor}/{package}_{version}.tar.gz".into(),
                 kind: RouteKind::BlobAt {
@@ -1568,6 +1594,62 @@ mod tests {
         assert!(segment_is_valid("plain"));
         for bad in ["{a}{b}", "{a", "a}", "{}", "x{a{b}}"] {
             assert!(!segment_is_valid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn package_templates_and_bound_placeholders() {
+        let routes = vec![
+            Route {
+                package: Some("@{scope}/{name}".into()),
+                method: Method::Get,
+                pattern: "@{scope}/{name}/-/{name}-{version}.tgz".into(),
+                kind: RouteKind::BlobAt {
+                    filename: "{name}-{version}.tgz".into(),
+                },
+            },
+            Route {
+                package: None,
+                method: Method::Get,
+                pattern: "{package}/-/{package}-{version}.tgz".into(),
+                kind: RouteKind::BlobAt {
+                    filename: "{package}-{version}.tgz".into(),
+                },
+            },
+        ];
+        // A placeholder taken before matches its own text: names holding
+        // the separator split where the name ends, not at its first `-`.
+        let m = match_route(&routes, Method::Get, "lodash-es/-/lodash-es-4.17.21.tgz").unwrap();
+        assert_eq!(
+            (m.param("package"), m.param("version")),
+            ("lodash-es", "4.17.21")
+        );
+        let m = match_route(&routes, Method::Get, "@a/b-c/-/b-c-1.0.0-rc.1.tgz").unwrap();
+        assert_eq!(
+            (
+                m.param("package"),
+                m.param("version"),
+                m.filename().as_str()
+            ),
+            ("@a/b-c", "1.0.0-rc.1", "b-c-1.0.0-rc.1.tgz")
+        );
+        // A placeholder never decodes to a path: no `..` climbs out of a
+        // file name, and no unscoped route spells a scoped name.
+        for bad in [
+            "utils/-/utils-1.0.0%2f..%2f..%2fx.tgz",
+            "utils/-/utils-1.0.0%5c..%5cx.tgz",
+            "utils/-/utils-1.0.0%00.tgz",
+            "%40acme%2futils/-/%40acme%2futils-1.0.0.tgz",
+        ] {
+            assert_eq!(match_route(&routes, Method::Get, bad), Err(false), "{bad}");
+        }
+        for bad in [
+            "lodash/-/lodash-.tgz",
+            "lodash/-/lodas-1.0.0.tgz",
+            "lodash/-/lodash1.0.0.tgz",
+            "@a/b/-/c-1.0.0.tgz",
+        ] {
+            assert_eq!(match_route(&routes, Method::Get, bad), Err(false), "{bad}");
         }
     }
 

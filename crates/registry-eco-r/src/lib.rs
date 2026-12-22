@@ -372,6 +372,7 @@ impl CranType {
             method,
             pattern: pattern.to_owned(),
             kind,
+            package: None,
         };
         let doc = |key: &str| RouteKind::IndexDoc {
             key: key.to_owned(),
