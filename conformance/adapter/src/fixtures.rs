@@ -640,7 +640,9 @@ case "$dir" in
   *.zip)
     if [ "$stage" != static ]; then echo "replay: no semantic recording of a zip" >&2; exit 2; fi
     shape=skillzip
-    if unzip -l "$dir" | grep -q '\.claude-plugin/plugin\.json'; then shape=plugin; fi
+    # A plugin's manifest is at its root or under its one directory
+    # (code review 10.2 E10: not anywhere a path holds the text).
+    if unzip -Z1 "$dir" | grep -qE '^([^/]+/)?\.claude-plugin/plugin\.json$'; then shape=plugin; fi
     if unzip -p "$dir" | grep -aq 198.51.100.7; then
       cat "$here/skillspector-static-$shape-net.json"; exit 1
     fi
@@ -771,5 +773,54 @@ mod tests {
         }
         assert!(t.star.contains("not in (\"tar.gz\", \"zip\")"));
         assert!(t.star.contains(PYPI_WHEEL_MEDIA_TYPE));
+    }
+    /// Code review 10.2 (E10): the SkillSpector replay answers a zip as a
+    /// plugin only when its manifest is at the root or under the one
+    /// directory, not when a skill holds that path deeper.
+    #[test]
+    #[cfg(unix)]
+    fn the_skillspector_replay_tells_a_plugin_zip_by_its_manifest_path() {
+        let dir = std::env::temp_dir().join(format!("replay-plugin-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = &dir;
+        let script = replay("skillspector", &root.join("tool"));
+        let run = |entries: &[(&str, &[u8])]| -> String {
+            let zip = root.join("job.zip");
+            std::fs::write(&zip, zip_stored(entries)).unwrap();
+            let out = std::process::Command::new("sh")
+                .arg(&script)
+                .arg("scan")
+                .arg(&zip)
+                .arg("--format")
+                .arg("json")
+                .arg("--no-llm")
+                .env("HTTPS_PROXY", "http://127.0.0.1:9")
+                .env("HTTP_PROXY", "http://127.0.0.1:9")
+                .env("TMPDIR", root)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let recorded = |name: &str| std::fs::read_to_string(root.join("tool").join(name)).unwrap();
+        let md: &[u8] = b"---\nname: data-tools\ndescription: d\n---\n";
+        let manifest: &[u8] = br#"{"name":"data-tools"}"#;
+        let nested = run(&[
+            ("data-tools/SKILL.md", md),
+            ("data-tools/references/.claude-plugin/plugin.json", manifest),
+        ]);
+        assert_eq!(nested, recorded("skillspector-static-skillzip-clean.json"));
+        for path in [
+            ".claude-plugin/plugin.json",
+            "data-tools/.claude-plugin/plugin.json",
+        ] {
+            let plugin = run(&[(path, manifest)]);
+            assert_eq!(
+                plugin,
+                recorded("skillspector-static-plugin-clean.json"),
+                "{path}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
