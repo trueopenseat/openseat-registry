@@ -118,6 +118,8 @@ pub struct AppState {
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
+    /// R binary builds (E06): planning, results, provenance.
+    pub builds: registry_build::Builds<SqlStore>,
     /// The credential resolver (E02 AD-46).
     pub auth: registry_auth::Authn<SqlStore>,
     /// Starlark repository types loaded without a release (E04).
@@ -733,6 +735,10 @@ pub async fn start_with_apis(
     // One extension pool for the process: scripted types and policy
     // decide() scripts share its threads (E04 story 4.4).
     let ext_pool = registry_repo::ext_pool::ExtPool::new(config.extensions.threads());
+    // E06 story 6.1: a hosted R source's publication plans its builds in
+    // the same transaction.
+    let build_cfg = config.build.parsed()?;
+    let plan_cfg = Arc::new(build_cfg.clone());
     let lifecycle = Lifecycle::new(store.clone(), blobs.clone(), scanners, clock.clone())
         .rescan_cfg(registry_lifecycle::RescanCfg {
             max_rate: i64::from(config.rescan.max_rate),
@@ -747,6 +753,11 @@ pub async fn start_with_apis(
         .on_change(Arc::new(move || woken.notify_waiters()))
         .name_normaliser(Arc::new(move |ty, n| {
             names.get(ty).and_then(|t| t.normalise_name(n).ok())
+        }))
+        .publish_jobs(Arc::new(move |repo, d| {
+            registry_build::plan_job_for(&plan_cfg, repo, d)
+                .into_iter()
+                .collect()
         }));
 
     policies_name_registered_adapters(&store, &lifecycle).await?;
@@ -837,7 +848,10 @@ pub async fn start_with_apis(
     // Story 7.2 (preview): provenance listed and served only when on.
     .with_provenance(config.attestations.enabled);
     extensions.start(&repos, &store, &clock).await?;
+    let builds =
+        registry_build::Builds::new(store.clone(), repos.clone(), build_cfg, clock.clone());
     let lease = Arc::new(crate::lease::LeaseBackend {
+        builds: builds.clone(),
         store: store.clone(),
         jobs: jobs.clone(),
         lifecycle: repos.lifecycle().clone(),
@@ -910,6 +924,7 @@ pub async fn start_with_apis(
         trusted_proxies,
         token_file: token_file.clone(),
         lease,
+        builds,
         extensions,
         #[cfg(feature = "embedded-osv")]
         embedded_osv: std::sync::Mutex::default(),

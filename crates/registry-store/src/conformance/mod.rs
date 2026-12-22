@@ -5,6 +5,7 @@
 //!
 //! Failures are panics, as in any test.
 
+pub mod build;
 pub mod concurrency;
 pub mod crud;
 pub mod federation;
@@ -77,6 +78,8 @@ where
     views::memberships_at_a_seq(&open().await).await;
     views::view_cache(&open().await).await;
     views::days_close_once_and_exactly(&open().await).await;
+    build::build_keys_are_written_once(&open().await).await;
+    build::build_writes_are_fenced(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

@@ -108,6 +108,9 @@ openseat_error::codes! {
         PolicyExemptionTooLong => "policy.exemption_too_long", Some(400), Caller;
         PolicyFindingUnknown => "policy.finding_unknown", Some(400), Caller;
         JobsEgressRefused => "jobs.egress_refused", None, Registry;
+        // E06 story 6.1 (code review F69): a build job's inputs are no
+        // longer published where its source is.
+        BuildInputsUnpublished => "build.inputs_unpublished", None, Registry;
     }
 }
 
@@ -118,7 +121,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(90));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(91));
     }
 
     #[test]

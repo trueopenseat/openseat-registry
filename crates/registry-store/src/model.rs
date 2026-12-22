@@ -1120,3 +1120,51 @@ pub struct AuditFilter {
     /// `at < to`.
     pub to: Option<Millis>,
 }
+
+/// What a build of a cache key came to (E06 AD-18; `build_keys.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildState {
+    Built,
+    /// The negative cache: not built again until an input changes.
+    Failed,
+}
+
+impl BuildState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BuildState::Built => "built",
+            BuildState::Failed => "failed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "built" => Some(BuildState::Built),
+            "failed" => Some(BuildState::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One cache key's outcome (E06 build-job.yaml; migration 0019), written
+/// once by the first result for the key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildKey {
+    pub cache_key: String,
+    pub source_digest: Digest,
+    pub package: String,
+    pub version: String,
+    pub target: String,
+    pub r_minor: String,
+    pub image_digest: String,
+    pub state: BuildState,
+    /// The binary of a `built` key.
+    pub binary: Option<(Digest, i64)>,
+    /// The provenance record (build-job.yaml `Provenance`) of a built key.
+    pub provenance: Option<Value>,
+    /// What failed (build-job.yaml `Failure`) for a `failed` key.
+    pub failure: Option<Value>,
+    pub job_id: Option<JobId>,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+}

@@ -478,6 +478,60 @@ pub trait UpstreamRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
 }
 
+/// R binary builds (E06 AD-18; migration 0019): the outcome of each cache
+/// key, and the outputs runners uploaded for their jobs.
+pub trait BuildRepo: Send + Sync {
+    /// Records `key` unless its cache key is recorded already (the first
+    /// result wins), and returns the row as it now is; only while its job
+    /// (`key.job_id`) is leased under `fencing` with its lease running at
+    /// `now`, checked in the writing transaction, else
+    /// [`StoreError::LeaseLost`] and nothing is written.
+    fn record_build_key(
+        &self,
+        key: &BuildKey,
+        fencing: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<BuildKey>> + Send;
+    fn build_key(
+        &self,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Option<BuildKey>>> + Send;
+    /// Moves a `built` key to `failed` with `failure` (its binary was
+    /// refused when published); `false` when it was not `built`.
+    fn fail_build_key(
+        &self,
+        cache_key: &str,
+        failure: &Value,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The built key whose binary is `digest`, if any.
+    fn build_by_binary(
+        &self,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Option<BuildKey>>> + Send;
+    /// Every key of a source, by cache key.
+    fn builds_of_source(
+        &self,
+        source: Digest,
+    ) -> impl Future<Output = StoreResult<Vec<BuildKey>>> + Send;
+    /// Records that the worker holding `job` under `fencing` uploaded
+    /// `blob` for it (the blob row is written too, as for scan reports);
+    /// fenced as [`Self::record_build_key`] is.
+    fn put_job_output(
+        &self,
+        job: JobId,
+        fencing: i64,
+        blob: &Blob,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The size of `digest` when it was uploaded for `job`.
+    fn job_output(
+        &self,
+        job: JobId,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Option<i64>>> + Send;
+}
+
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
 pub trait SeedRepo: Send + Sync {
     /// Records a new, unplanned seed with its outbox (its planning job).
@@ -1299,6 +1353,7 @@ pub trait Store:
     + IdentityRepo
     + FederationRepo
     + DownloadRepo
+    + BuildRepo
     + StoreMeta
     + Clone
     + 'static
@@ -1324,6 +1379,7 @@ impl<T> Store for T where
         + IdentityRepo
         + FederationRepo
         + DownloadRepo
+        + BuildRepo
         + StoreMeta
         + Clone
         + 'static

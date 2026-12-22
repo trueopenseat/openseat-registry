@@ -7,6 +7,7 @@
 //! `/api/v1/jobs/*` from another process. Both speak the same wire types,
 //! so an adapter is the same code either way.
 
+pub mod build;
 pub mod envelope;
 pub mod isolation;
 pub mod scan_worker;
@@ -180,6 +181,23 @@ pub trait LeaseClient: Send + Sync {
         version: &str,
         db_epoch: &str,
     ) -> BoxFuture<'_, Result<Announced>>;
+    /// Uploads a job output (E06: a build's binary or log; build-job.yaml
+    /// `PUT /jobs/{id}/outputs`), fenced as a result is. Clients that run
+    /// no build need not offer it.
+    fn put_output(
+        &self,
+        job_id: &str,
+        fencing: i64,
+        file: std::fs::File,
+    ) -> BoxFuture<'_, Result<build::Output>> {
+        let _ = (job_id, fencing, file);
+        Box::pin(async {
+            Err(Error::new(
+                RegistryCode::RequestMethodNotAllowed,
+                "this lease client uploads no job outputs",
+            ))
+        })
+    }
 }
 
 /// A lease client for an adapter embedded in the server: calls go to the
@@ -220,6 +238,15 @@ impl LeaseClient for InProcessLeaseClient {
         db_epoch: &str,
     ) -> BoxFuture<'_, Result<Announced>> {
         self.backend.announce(name, version, db_epoch)
+    }
+
+    fn put_output(
+        &self,
+        job_id: &str,
+        fencing: i64,
+        file: std::fs::File,
+    ) -> BoxFuture<'_, Result<build::Output>> {
+        self.backend.put_output(job_id, fencing, file)
     }
 }
 
@@ -383,6 +410,31 @@ impl LeaseClient for HttpLeaseClient {
                     .put(&format!("{base}/api/v1/scanners/{name}/state"))
                     .header("Authorization", &format!("Bearer {token}"))
                     .send_json(&body),
+            )
+        })
+    }
+
+    fn put_output(
+        &self,
+        job_id: &str,
+        fencing: i64,
+        file: std::fs::File,
+    ) -> BoxFuture<'_, Result<build::Output>> {
+        let id = job_id.to_owned();
+        // Streamed from the file; a binary may take longer than an API
+        // call's 90 s on a slow link.
+        self.off_thread(move |agent, base, token| {
+            answer(
+                agent
+                    .put(&format!(
+                        "{base}/api/v1/jobs/{id}/outputs?fencing={fencing}"
+                    ))
+                    .config()
+                    .timeout_global(Some(std::time::Duration::from_secs(3600)))
+                    .build()
+                    .header("Authorization", &format!("Bearer {token}"))
+                    .header("Content-Type", "application/octet-stream")
+                    .send(file),
             )
         })
     }

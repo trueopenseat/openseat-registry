@@ -305,8 +305,9 @@ impl LifecycleRepo for SqlStore {
         }
         sqlx::query(
             "INSERT INTO decisions (id, created_at, updated_at, revision, repo_id, artifact_id,
-                policy_revision, current, state, reason, flagged, package, version, filename)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                policy_revision, current, state, reason, flagged, package, version, filename,
+                derived_from_decision_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(d.id.to_string())
         .bind(d.created_at)
@@ -322,6 +323,8 @@ impl LifecycleRepo for SqlStore {
         .bind(d.package.clone())
         .bind(d.version.clone())
         .bind(d.filename.clone())
+        // E06: a derived binary's source decision, written with it.
+        .bind(d.derived_from.map(|s| s.to_string()))
         .execute(&mut *tx)
         .await
         .map_err(|e| match map_error(e) {
