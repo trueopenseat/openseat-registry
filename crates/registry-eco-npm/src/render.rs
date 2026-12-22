@@ -195,10 +195,10 @@ fn row<'a>(ctx: &RenderCtx, package: &str, f: &'a MemberFileView) -> Option<Row<
     manifest.insert("dist".to_owned(), Value::Object(dist));
     // A yank keeps exact pins installable and steers ranges away, as an
     // npm deprecation does; a client's message (story 8.2) says why.
-    if f.deprecated.is_some() || f.yanked {
-        if let Some(why) = deprecation(f) {
-            manifest.insert("deprecated".to_owned(), json!(why));
-        }
+    if (f.deprecated.is_some() || f.yanked)
+        && let Some(why) = deprecation(f)
+    {
+        manifest.insert("deprecated".to_owned(), json!(why));
     }
     Some(Row {
         f,
