@@ -11,6 +11,11 @@
 //! ticket's Notes, the server's tree hash of 50 package tarballs of the
 //! General registry (conformance/client/julia/general-sample.toml) against
 //! the hash General names, fetched from pkg.julialang.org with `curl`.
+//! Story 9.2 (R5-R7): `Pkg.add` through a proxy of a fixture Pkg server
+//! (an artifact, a build version), from each member of a virtual (no
+//! General package standing in for a hosted one), from a dated view, the
+//! hold versus Pkg's own tries, a quarantined artifact, and the proxy's
+//! mirror of a recorded General sample read by Pkg as General itself.
 //!
 //! The client is `REGISTRY_TEST_JULIA` (else `julia` on `PATH`). With
 //! `REGISTRY_TEST_REQUIRE_JULIA=1` (the `julia-clients` CI job) a missing
