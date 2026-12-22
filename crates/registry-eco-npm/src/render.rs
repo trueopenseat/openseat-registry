@@ -23,6 +23,14 @@ pub const SEARCH_CORPUS_TYPE: &str = "application/x-ndjson";
 /// What `meta` carries of the upstream's dist-tags: the tags naming the
 /// version (the codec writes it; renders read it and never list it).
 pub const UPSTREAM_TAGS: &str = "osr_dist_tags";
+/// The keys document (`npm audit signatures` reads `/-/npm/v1/keys`): no
+/// registry signing keys until OQ-8 (epic Notes).
+pub const KEYS_KEY: &str = "-/npm/v1/keys";
+/// What `dist.attestations.provenance` names: the one predicate type the
+/// registry takes from npm clients (story 8.2).
+pub const PROVENANCE_PREDICATE: &str = "https://slsa.dev/provenance/v1";
+/// The yank's text of a version yanked without a note.
+pub const YANKED: &str = "this version was yanked";
 
 /// The fields of a version an installer reads (npm's abbreviated
 /// metadata, registry/docs/responses/package-metadata.md).
@@ -54,6 +62,45 @@ const ABBREVIATED_FIELDS: &[&str] = &[
 /// The doc key of a package's packument: its name.
 pub fn package_key(package: &str) -> String {
     package.to_owned()
+}
+
+/// The doc key of a package's dist-tags (`npm dist-tag ls` reads
+/// `/-/package/{name}/dist-tags`; story 8.2).
+pub fn dist_tags_key(package: &str) -> String {
+    format!("-/package/{package}/dist-tags")
+}
+
+/// A version's attestations URL (`dist.attestations.url`):
+/// `/{org}/{repo}/-/npm/v1/attestations/@scope%2fname@1.0.0`.
+pub fn attestations_url(ctx: &RenderCtx, package: &str, version: &str) -> String {
+    format!(
+        "{}{}/-/npm/v1/attestations/{}@{version}",
+        ctx.public_url.trim_end_matches('/'),
+        ctx.base_path,
+        name::encoded(package)
+    )
+}
+
+/// The `deprecated` text a version renders with: the message a client
+/// set, else the yank's note, else its own manifest's.
+pub fn deprecation(f: &MemberFileView) -> Option<String> {
+    if let Some(m) = &f.deprecated {
+        return Some(m.clone());
+    }
+    if f.yanked {
+        return Some(f.yank_reason.clone().unwrap_or_else(|| YANKED.to_owned()));
+    }
+    let own = |v: &Value| {
+        v.get("deprecated")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    own(&f.facts["extra"]["manifest"]).or_else(|| {
+        f.facts["extra"]["manifest"]
+            .is_null()
+            .then(|| own(&f.facts["upstream"]))
+            .flatten()
+    })
 }
 
 /// A tarball's URL: the registry's own, conventional path
@@ -132,18 +179,26 @@ fn row<'a>(ctx: &RenderCtx, package: &str, f: &'a MemberFileView) -> Option<Row<
         "tarball".to_owned(),
         json!(tarball_url(ctx, package, &f.filename)),
     );
+    // Story 8.2: a verified provenance bundle is stored for the file.
+    if f.provenance {
+        dist.insert(
+            "attestations".to_owned(),
+            json!({
+                "url": attestations_url(ctx, package, &f.version),
+                "provenance": { "predicateType": PROVENANCE_PREDICATE },
+            }),
+        );
+    }
     manifest.insert("name".to_owned(), json!(package));
     manifest.insert("version".to_owned(), json!(f.version));
     manifest.insert("_id".to_owned(), json!(format!("{package}@{}", f.version)));
     manifest.insert("dist".to_owned(), Value::Object(dist));
     // A yank keeps exact pins installable and steers ranges away, as an
-    // npm deprecation does.
-    if f.yanked {
-        let why = f
-            .yank_reason
-            .clone()
-            .unwrap_or_else(|| "this version was yanked".to_owned());
-        manifest.insert("deprecated".to_owned(), json!(why));
+    // npm deprecation does; a client's message (story 8.2) says why.
+    if f.deprecated.is_some() || f.yanked {
+        if let Some(why) = deprecation(f) {
+            manifest.insert("deprecated".to_owned(), json!(why));
+        }
     }
     Some(Row {
         f,
@@ -193,6 +248,15 @@ fn dist_tags(rows: &[Row<'_>]) -> Map<String, Value> {
             // observation from before the upstream moved it) names the
             // newer.
             tags.insert(t.clone(), &r.f.version);
+        }
+    }
+    // Story 8.2: the tags a client set name their versions, over the
+    // upstream's; one naming a version not listed is not shown.
+    for r in rows {
+        if !r.f.yanked {
+            for t in &r.f.tags {
+                tags.insert(t.clone(), &r.f.version);
+            }
         }
     }
     if !tags.contains_key("latest") {
@@ -291,6 +355,16 @@ pub fn package(ctx: &RenderCtx, package: &str, files: &[MemberFileView]) -> Vec<
             bytes: serde_json::to_vec(&abbreviated_doc).unwrap_or_default(),
         },
     ];
+    // Story 8.2: `npm dist-tag ls` reads the tags on their own.
+    let tags_doc = serde_json::to_vec(&abbreviated_doc["dist-tags"]).unwrap_or_default();
+    for variant in [VARIANT_FULL, VARIANT_ABBREVIATED] {
+        docs.push(Doc {
+            key: dist_tags_key(package),
+            variant: variant.to_owned(),
+            media_type: FULL_TYPE.to_owned(),
+            bytes: tags_doc.clone(),
+        });
+    }
     if let Some(line) = search_line(&rows, package, latest) {
         docs.push(Doc {
             key: SEARCH_CORPUS_KEY.to_owned(),
@@ -335,12 +409,23 @@ fn search_line(rows: &[Row<'_>], package: &str, latest: &Row<'_>) -> Option<Vec<
 
 /// The root document: `/-/ping`'s `{}`. npm has no package list.
 pub fn root() -> Vec<Doc> {
-    vec![Doc {
+    let mut docs = vec![Doc {
         key: PING_KEY.to_owned(),
         variant: VARIANT_FULL.to_owned(),
         media_type: FULL_TYPE.to_owned(),
         bytes: b"{}".to_vec(),
-    }]
+    }];
+    // Story 8.2: no registry signing keys (OQ-8); both variants, as the
+    // client's `Accept` may name either.
+    for variant in [VARIANT_FULL, VARIANT_ABBREVIATED] {
+        docs.push(Doc {
+            key: KEYS_KEY.to_owned(),
+            variant: variant.to_owned(),
+            media_type: FULL_TYPE.to_owned(),
+            bytes: br#"{"keys":[]}"#.to_vec(),
+        });
+    }
+    docs
 }
 
 #[cfg(test)]
@@ -372,6 +457,8 @@ mod tests {
             uploaded_at: Some(1_765_000_000_000),
             yank_reason: None,
             provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
         }
     }
 
@@ -397,7 +484,14 @@ mod tests {
             ),
         ];
         let docs = package(&ctx(), "@acme/utils", &files);
-        assert_eq!(docs.len(), 3);
+        // Both packument variants, the dist-tags in both, the search part.
+        assert_eq!(docs.len(), 5);
+        let tags = docs
+            .iter()
+            .filter(|d| d.key == "-/package/@acme/utils/dist-tags")
+            .collect::<Vec<_>>();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].bytes, br#"{"latest":"1.0.1"}"#);
         let a = json_of(&docs, VARIANT_ABBREVIATED);
         assert_eq!(a["name"], "@acme/utils");
         assert_eq!(a["dist-tags"], json!({"latest": "1.0.1"}));
@@ -479,5 +573,42 @@ mod tests {
                 .all(|d| d.variant != PART_VARIANT)
         );
         assert!(package(&ctx(), "p", &[]).is_empty());
+    }
+
+    /// Story 8.2: tags a client set win over the computed `latest` and
+    /// the upstream's, except on a version yanked or not listed; a
+    /// deprecation message shows on the version; a stored provenance
+    /// bundle is pointed at; a file with none of these renders as before.
+    #[test]
+    fn client_tags_messages_and_provenance_render() {
+        let m = |v: &str| json!({"name": "@acme/utils", "version": v});
+        let plain = vec![file("1.0.0", m("1.0.0")), file("2.0.0", m("2.0.0"))];
+        let before = package(&ctx(), "@acme/utils", &plain);
+        let mut files = plain.clone();
+        files[0].tags = vec!["latest".into(), "legacy".into()];
+        files[0].deprecated = Some("use 2.x".into());
+        files[1].tags = vec!["next".into()];
+        files[1].provenance = true;
+        let docs = package(&ctx(), "@acme/utils", &files);
+        let a = json_of(&docs, VARIANT_ABBREVIATED);
+        assert_eq!(
+            a["dist-tags"],
+            json!({"latest": "1.0.0", "legacy": "1.0.0", "next": "2.0.0"})
+        );
+        assert_eq!(a["versions"]["1.0.0"]["deprecated"], "use 2.x");
+        assert!(a["versions"]["2.0.0"].get("deprecated").is_none());
+        assert_eq!(
+            a["versions"]["2.0.0"]["dist"]["attestations"],
+            json!({"url": "http://reg.test/default/npm/-/npm/v1/attestations/@acme%2futils@2.0.0",
+                   "provenance": {"predicateType": PROVENANCE_PREDICATE}})
+        );
+        assert!(a["versions"]["1.0.0"]["dist"].get("attestations").is_none());
+        // A yanked version keeps no tag: `latest` falls back.
+        files[0].yanked = true;
+        let a = json_of(&package(&ctx(), "@acme/utils", &files), VARIANT_ABBREVIATED);
+        assert_eq!(a["dist-tags"], json!({"latest": "2.0.0", "next": "2.0.0"}));
+        assert_eq!(a["versions"]["1.0.0"]["deprecated"], "use 2.x");
+        // Nothing set: the same bytes as a render without the fields.
+        assert_eq!(package(&ctx(), "@acme/utils", &plain), before);
     }
 }

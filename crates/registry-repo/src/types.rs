@@ -444,6 +444,9 @@ pub enum Method {
     Get,
     Put,
     Post,
+    /// Native types only (E08 story 8.2: `npm dist-tag rm`, and the
+    /// unpublish requests a type refuses).
+    Delete,
 }
 
 /// What a matched route serves.
@@ -479,6 +482,25 @@ pub enum RouteKind {
     /// rendered by the host from the attestations stored for the file's
     /// digest, served through the file's own live gate.
     Provenance,
+    /// Native only (E08 story 8.2): the Sigstore bundles stored for a
+    /// file, by `{package}` and `{version}`, its file name the template
+    /// `filename` filled from the path; served as
+    /// `{"attestations": [{"predicateType", "bundle"}]}` (npm's
+    /// `/-/npm/v1/attestations/{name}@{version}`) through the file's gate.
+    Attestations { filename: String },
+    /// Native only (E08 story 8.2): a client's package document (`PUT
+    /// {package}`, as `npm publish` and `npm deprecate` send it), read by
+    /// [`RepoType::package_write`]: a new version with its file, tags and
+    /// attestations; deprecation messages; or a refused removal.
+    PackageDoc,
+    /// Native only (E08 story 8.2): one tag of a package, `{tag}`; `PUT`
+    /// names the version (a JSON string) under the `dist_tag` grant,
+    /// `DELETE` removes it. Its listing is an index doc of the package.
+    DistTag,
+    /// Native only (E08 story 8.2): a request to remove a published
+    /// version or package; refused `artifact.unpublish_unsupported`
+    /// (INV-3).
+    Unpublish,
 }
 
 /// The path placeholder that selects a view (story 5.3; Host API 1):
@@ -817,9 +839,9 @@ impl Matched {
     /// The stored file name a blob or upload route names.
     pub fn filename(&self) -> String {
         match &self.kind {
-            RouteKind::BlobAt { filename } | RouteKind::UploadAt { filename } => {
-                fill(filename, &self.params)
-            }
+            RouteKind::BlobAt { filename }
+            | RouteKind::UploadAt { filename }
+            | RouteKind::Attestations { filename } => fill(filename, &self.params),
             RouteKind::BlobChoice(c) => fill(&c.filename, &self.params),
             _ => self.param("filename").to_owned(),
         }
@@ -839,6 +861,16 @@ impl Matched {
             self.kind,
             RouteKind::Upload | RouteKind::UploadAt { .. } | RouteKind::FormUpload(_)
         )
+    }
+
+    /// Whether the route writes (an upload, a package document, a tag or
+    /// a refused removal): it takes a write-only caller and no dated view.
+    pub fn is_write(&self) -> bool {
+        self.is_upload()
+            || matches!(
+                self.kind,
+                RouteKind::PackageDoc | RouteKind::DistTag | RouteKind::Unpublish
+            )
     }
 
     /// The doc key of an index route, its template filled.
@@ -1364,6 +1396,40 @@ pub struct MemberFileView {
     /// A verified attestation about the file is stored (story 7.2): the
     /// type's `provenance` route serves it.
     pub provenance: bool,
+    /// The tags a client set on the package naming this version (E08
+    /// story 8.2; native only), as of the view.
+    pub tags: Vec<String>,
+    /// The deprecation message a client set on this version (E08 story
+    /// 8.2; native only), as of the view; never empty.
+    pub deprecated: Option<String>,
+}
+
+/// What a client's package document asks (E08 story 8.2;
+/// [`RepoType::package_write`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PackageWrite {
+    /// A new version: its file, the tags to point at it and the
+    /// attestation bundles sent with it.
+    Publish(Box<NewVersion>),
+    /// Deprecation messages of listed versions, `""` clearing one; only
+    /// the versions whose message changes.
+    Deprecate(Vec<(String, String)>),
+    /// The document drops a listed version: refused (INV-3).
+    Unpublish,
+}
+
+/// A version a package document publishes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewVersion {
+    pub version: String,
+    /// The stored file name.
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub tags: Vec<String>,
+    /// Sigstore bundles about the file, as sent.
+    pub attestations: Vec<Value>,
+    /// The name the attestations' subject must carry (npm: the purl).
+    pub subject: String,
 }
 
 /// One extra file a type derives from an upload and the host serves at
@@ -1462,6 +1528,26 @@ pub trait RepoType: Send + Sync + 'static {
         _archive: &ArchiveReader,
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
+    }
+    /// Native only (E08 story 8.2): what the package document `body` a
+    /// client sent for `package` asks, given the versions the repository
+    /// lists (`current`). Only a type declaring a `PackageDoc` route is
+    /// asked.
+    fn package_write(
+        &self,
+        _package: &str,
+        _body: &[u8],
+        _current: &[MemberFileView],
+    ) -> Result<PackageWrite, TypeError> {
+        Err(TypeError::new(
+            "type.no_package_documents",
+            "this repository type takes no package documents",
+        ))
+    }
+    /// Native only (E08 story 8.2): why `tag` may not name a version of a
+    /// package, if it may not.
+    fn check_tag(&self, _tag: &str) -> Result<(), TypeError> {
+        Ok(())
     }
 }
 

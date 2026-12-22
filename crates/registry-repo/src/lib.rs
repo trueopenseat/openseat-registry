@@ -6,6 +6,7 @@
 
 pub mod ext_pool;
 pub mod proxy;
+pub mod publish;
 pub mod sbom;
 pub mod search;
 pub mod settings;
@@ -16,6 +17,7 @@ pub mod views;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
+pub use publish::PackageState;
 use registry_blob::signed::Signer;
 use registry_blob::{BlobBody, BlobStore, ByteRange, ByteStream, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
@@ -143,6 +145,14 @@ pub struct PendingAttestation {
     pub log_index: i64,
 }
 
+/// How [`Repos::download_provenance`] answers: PEP 740's provenance
+/// object (story 7.2), or npm's list of Sigstore bundles (story 8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProvenanceShape {
+    Pep740,
+    Bundles,
+}
+
 /// The outcome of an upload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Uploaded {
@@ -223,7 +233,13 @@ pub struct Repos<S> {
     /// are listed (`provenance`) and served (Integrity API). Off, pages
     /// list none and the Integrity API answers not found.
     provenance: bool,
+    /// `limits.max_package_doc` (code review 8.1 F52): the largest a
+    /// package's documents may grow by an upload.
+    max_package_doc: u64,
 }
+
+/// `limits.max_package_doc`'s default (code review 8.1 F52).
+pub const DEFAULT_MAX_PACKAGE_DOC: u64 = 64 << 20;
 
 /// How long a root render with aggregates waits after a package render
 /// asked for it, so the package renders meanwhile share it (review F17).
@@ -272,7 +288,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
             provenance: true,
+            max_package_doc: DEFAULT_MAX_PACKAGE_DOC,
         }
+    }
+
+    /// `limits.max_package_doc` (code review 8.1 F52).
+    #[must_use]
+    pub fn with_max_package_doc(mut self, limit: u64) -> Self {
+        self.max_package_doc = limit;
+        self
     }
 
     /// Whether provenance is listed and served (`[attestations] enabled`;
@@ -555,6 +579,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         version: &str,
         filename: &str,
         if_none_match: Option<&str>,
+        shape: ProvenanceShape,
     ) -> Result<(IndexResponse, Digest)> {
         let served = self
             .download_view(repo, view, package, version, filename, None, true)
@@ -604,16 +629,39 @@ impl<S: Store + Send + Sync> Repos<S> {
                 None => bundles.push((a.publisher.clone(), vec![att])),
             }
         }
-        let body = serde_json::json!({
-            "version": 1,
-            "attestation_bundles": bundles
-                .into_iter()
-                .map(|(publisher, attestations)| serde_json::json!({
-                    "publisher": publisher,
-                    "attestations": attestations,
-                }))
-                .collect::<Vec<_>>(),
-        });
+        let (body, media_type) = match shape {
+            ProvenanceShape::Pep740 => (
+                serde_json::json!({
+                    "version": 1,
+                    "attestation_bundles": bundles
+                        .into_iter()
+                        .map(|(publisher, attestations)| serde_json::json!({
+                            "publisher": publisher,
+                            "attestations": attestations,
+                        }))
+                        .collect::<Vec<_>>(),
+                }),
+                PROVENANCE_MEDIA_TYPE,
+            ),
+            // E08 story 8.2: npm's attestations endpoint, one Sigstore
+            // bundle per predicate type, as stored.
+            ProvenanceShape::Bundles => {
+                let mut list = Vec::new();
+                for a in &records {
+                    let bundle: serde_json::Value =
+                        serde_json::from_slice(&self.doc_bytes(a.bundle_digest).await?)
+                            .unwrap_or_default();
+                    list.push(serde_json::json!({
+                        "predicateType": a.predicate_type,
+                        "bundle": bundle,
+                    }));
+                }
+                (
+                    serde_json::json!({ "attestations": list }),
+                    "application/json",
+                )
+            }
+        };
         // Rendered in memory, never written: a read writes nothing to the
         // blob store (code review F16). The ETag is its content digest.
         let bytes = Bytes::from(
@@ -628,7 +676,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             let total = bytes.len() as u64;
             IndexResponse::Body {
                 etag: tag,
-                media_type: PROVENANCE_MEDIA_TYPE.to_owned(),
+                media_type: media_type.to_owned(),
                 body: BlobBody {
                     digest,
                     total,
@@ -767,6 +815,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Err(e) => Err(e),
         };
+        // Code review 8.1 F52: an upload may not grow its package's
+        // documents past `limits.max_package_doc`; nothing is staged.
+        if source == Source::Upload
+            && let Ok((v, facts)) = &judged
+        {
+            self.check_package_budget(repo, t, &v.package, facts)
+                .await?;
+        }
         let checked = judged
             .as_ref()
             .map(|(v, _)| v.clone())
@@ -897,6 +953,47 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Code review 8.1 F52 (a host rule for every type): the package's
+    /// largest stored document variant, plus the new file's facts (its
+    /// manifest), plus 1 KiB, must fit `limits.max_package_doc`.
+    async fn check_package_budget(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        package: &str,
+        facts: &serde_json::Value,
+    ) -> Result<()> {
+        let mut largest = 0u64;
+        let mut keys: Vec<String> = t
+            .package_doc_keys(package)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            for variant in self.store.index_doc_variants(repo.id, &key).await? {
+                if let Some(d) = self.store.index_doc(repo.id, &key, &variant).await?
+                    && let Some(b) = self.store.blob(d.digest).await?
+                {
+                    largest = largest.max(u64::try_from(b.size).unwrap_or(0));
+                }
+            }
+        }
+        let new = serde_json::to_vec(facts).map_or(0, |b| b.len() as u64);
+        if largest.saturating_add(new).saturating_add(1024) > self.max_package_doc {
+            return Err(Error::new(
+                RegistryCode::RequestTooLarge,
+                format!("the documents of `{package}` would grow past this registry's limit"),
+            )
+            .with_detail(serde_json::json!({
+                "limit": self.max_package_doc,
+                "package": package,
+            })));
+        }
+        Ok(())
     }
 
     /// The blob store's read counts ([`BlobStore::read_counts`]).
@@ -1717,10 +1814,26 @@ impl<S: Store + Send + Sync> Repos<S> {
                 created.insert(d.id, d.created_at);
             }
         }
+        // Tags and deprecations a client set (E08 story 8.2): the
+        // package's events, as of the view.
+        let mut written: BTreeMap<(registry_types::id::RepoId, String), publish::PackageState> =
+            BTreeMap::new();
+        for (repo_id, pkg) in &seen {
+            if !proxies.contains(repo_id) {
+                let st = self.package_state(*repo_id, pkg, upto).await?;
+                if !st.is_empty() {
+                    written.insert((*repo_id, pkg.clone()), st);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             let provenance =
                 !proxies.contains(&f.membership.repo_id) && attested.contains(&key(&f));
+            let (tags, deprecated) = written
+                .get(&(f.membership.repo_id, f.membership.package.clone()))
+                .map(|st| st.of(&f.membership.version))
+                .unwrap_or_default();
             let up = upstream.get(&(f.membership.version.clone(), f.membership.filename.clone()));
             let decided = match created.get(&f.membership.decision_id) {
                 Some(t) => Some(*t),
@@ -1764,6 +1877,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                 uploaded_at,
                 yank_reason,
                 provenance,
+                tags,
+                deprecated,
             });
         }
         Ok(out)
@@ -1896,6 +2011,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                     uploaded_at: u.announced.upload_time,
                     yank_reason: u.announced.yanked.filter(|r| !r.is_empty()),
                     provenance: false,
+                    tags: Vec::new(),
+                    deprecated: None,
                 },
             );
         }
