@@ -382,12 +382,14 @@ pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
 /// A build scheduler write of an outbox (E06 story 6.2; migration 0021).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildWrite {
-    /// The parked build job of `cache_key` waits on these dependency keys:
-    /// blocked when one is failed, released when every one is built. Only
-    /// a job still queued and parked is touched.
+    /// The parked build job of `cache_key` waits on these dependency keys
+    /// (and builds with `payload`, the plan's latest): blocked when one is
+    /// failed, released when every one is built (none: now). Only a job
+    /// still queued and parked is touched.
     Wait {
         cache_key: String,
         deps: Vec<BuildDep>,
+        payload: Value,
     },
     /// Plan `decision` again when a source of `package` is published in
     /// `repo`.

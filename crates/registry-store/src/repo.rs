@@ -592,6 +592,13 @@ pub trait BuildRepo: Send + Sync {
         &self,
         decision: DecisionId,
     ) -> impl Future<Output = StoreResult<Option<Digest>>> + Send;
+    /// The packages of `repo` holding a current derived binary built with
+    /// the dependency `digest` (their listings follow its quarantine).
+    fn derived_packages_built_with(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
 }
 
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).

@@ -258,6 +258,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             tracing::warn!(job = %job.id, "build.plan without a decision");
             return Ok(ob);
         };
+        ob.extend(self.held_listings(id).await?);
         let Some((d, repo, a)) = self.published_source(id).await? else {
             return Ok(ob);
         };
@@ -273,6 +274,38 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let wants = self.wants(&repo, &a).await?;
         ob.extend(self.plan_wants(&repo, &d, &a, &wants).await?);
+        Ok(ob)
+    }
+
+    /// Re-renders of the packages holding binaries built with the file of
+    /// decision `id`, just quarantined or published again (owner decision
+    /// F92: their gate follows the dependency, and so do their listings).
+    async fn held_listings(&self, id: DecisionId) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        let Some(d) = self.store.decision(id).await? else {
+            return Ok(ob);
+        };
+        if !d.current
+            || !matches!(
+                d.state,
+                DecisionState::Published | DecisionState::Quarantined
+            )
+        {
+            return Ok(ob);
+        }
+        let Some(a) = self.store.artifact(d.artifact_id).await? else {
+            return Ok(ob);
+        };
+        let packages = self
+            .store
+            .derived_packages_built_with(d.repo_id, a.digest)
+            .await?;
+        for p in &packages {
+            ob.job(registry_store::kinds::render_job(d.repo_id, Some(p)));
+        }
+        if !packages.is_empty() {
+            ob.job(registry_store::kinds::render_job(d.repo_id, None));
+        }
         Ok(ob)
     }
 
@@ -455,12 +488,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                         let mut waits: Vec<BuildDep> = Vec::new();
                         for p in g.order.iter().filter(|p| reach.contains(p.as_str())) {
                             let (k, s) = &keys[p.as_str()];
-                            if *s == Some(BuildState::Failed) {
-                                // A new version of the failed dependency
-                                // plans this again (R2: inputs changed).
-                                watch(&mut ob, p);
-                            }
                             if *s != Some(BuildState::Built) {
+                                // A new version of a dependency not built
+                                // (yet, or failed: R2 "until its inputs
+                                // change") plans this again.
+                                watch(&mut ob, p);
                                 let x = &g.nodes[p.as_str()].input;
                                 waits.push(BuildDep {
                                     cache_key: k.clone(),
@@ -498,22 +530,24 @@ impl<S: Store + Send + Sync> Builds<S> {
                         let payload = serde_json::to_value(&payload).map_err(|e| {
                             Error::new(RegistryCode::StoreUnavailable, e.to_string())
                         })?;
+                        let parked = !waits.is_empty();
                         ob.job(build_job(
                             &key,
                             digest,
                             &t.pool,
                             &capability(&t.name, minor, &image.digest),
-                            payload,
+                            payload.clone(),
                             self.cfg.timeout_ms,
                             tier.priority(),
-                            !waits.is_empty(),
+                            parked,
                         ));
-                        if !waits.is_empty() {
-                            ob.build(BuildWrite::Wait {
-                                cache_key: key.clone(),
-                                deps: waits,
-                            });
-                        }
+                        // Always: a job parked by an earlier plan is
+                        // released (or blocked) by this one's view.
+                        ob.build(BuildWrite::Wait {
+                            cache_key: key.clone(),
+                            deps: waits,
+                            payload,
+                        });
                     }
                 }
                 keys.insert(name, (key, state));

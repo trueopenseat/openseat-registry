@@ -137,6 +137,7 @@ pub async fn build_waits_release_and_block<S: Store>(s: &S) {
     ob.build(BuildWrite::Wait {
         cache_key: "build:w".into(),
         deps: vec![dep("build:d1"), dep("build:d2")],
+        payload: serde_json::json!({}),
     });
     s.write_outbox(ob, T0).await.unwrap();
     let got = s
@@ -179,6 +180,7 @@ pub async fn build_waits_release_and_block<S: Store>(s: &S) {
     ob.build(BuildWrite::Wait {
         cache_key: "build:w2".into(),
         deps: vec![dep("build:d3")],
+        payload: serde_json::json!({}),
     });
     s.write_outbox(ob, T0).await.unwrap();
     let d3 = s
@@ -217,16 +219,19 @@ pub async fn build_waits_release_and_block<S: Store>(s: &S) {
     ob.build(BuildWrite::Wait {
         cache_key: "build:w3".into(),
         deps: vec![dep("build:d1"), dep("build:d3")],
+        payload: serde_json::json!({}),
     });
     ob.job(parked_job("build:w4"));
     ob.build(BuildWrite::Wait {
         cache_key: "build:w4".into(),
         deps: vec![dep("build:d1"), dep("build:d2")],
+        payload: serde_json::json!({}),
     });
     ob.job(new_job("build", "build:w5", 60, Dedupe::RearmOnDead));
     ob.build(BuildWrite::Wait {
         cache_key: "build:w5".into(),
         deps: vec![dep("build:never")],
+        payload: serde_json::json!({}),
     });
     s.write_outbox(ob, T0 + 5).await.unwrap();
     let w3 = s.job_by_key("build", "build:w3").await.unwrap().unwrap();

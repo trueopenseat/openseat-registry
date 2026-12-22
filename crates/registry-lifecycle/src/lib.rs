@@ -215,7 +215,8 @@ pub struct Lifecycle<S> {
     publish_jobs: PublishJobs,
 }
 
-/// The jobs to enqueue with a decision's publication (see
+/// The jobs to enqueue with a decision's publication, or its quarantine
+/// (E06 story 6.2: the binaries built with it are held) (see
 /// [`Lifecycle::publish_jobs`]).
 pub type PublishJobs =
     Arc<dyn Fn(&Repository, &Decision) -> Vec<registry_store::NewJob> + Send + Sync>;
@@ -3413,6 +3414,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     json!({ "decision_id": id, "from": from, "policy_revision": pol }),
                 ));
                 let e = ob.event(removed("quarantined"));
+                // E06 story 6.2 (owner decision F92): the binaries built
+                // with this file are held now; their listings follow.
+                if d.derived_from.is_none() {
+                    ob.jobs.extend((self.publish_jobs)(repo, d));
+                }
                 MembershipOp::Close { event: e }
             }
             Transition::Yank | Transition::Unyank => {

@@ -25,7 +25,11 @@ pub(crate) async fn apply(
 ) -> StoreResult<()> {
     for w in writes {
         match w {
-            BuildWrite::Wait { cache_key, deps } => wait(tx, cache_key, deps, now).await?,
+            BuildWrite::Wait {
+                cache_key,
+                deps,
+                payload,
+            } => wait(tx, cache_key, deps, payload, now).await?,
             BuildWrite::Watch {
                 repo,
                 package,
@@ -96,12 +100,24 @@ async fn wait(
     tx: &mut Transaction<'static, Any>,
     key: &str,
     deps: &[BuildDep],
+    payload: &Value,
     now: Millis,
 ) -> StoreResult<()> {
     // A job already released, running or finished is left as it is.
     if !parked(tx, key).await? {
         return Ok(());
     }
+    // A parked job builds with what the latest plan resolved.
+    sqlx::query(
+        "UPDATE jobs SET payload = $1, updated_at = $2, revision = revision + 1
+         WHERE kind = 'build' AND idempotency_key = $3 AND state = 'queued'",
+    )
+    .bind(payload.to_string())
+    .bind(now)
+    .bind(key.to_owned())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
     sqlx::query("DELETE FROM build_waits WHERE cache_key = $1")
         .bind(key.to_owned())
         .execute(&mut **tx)
@@ -629,5 +645,25 @@ impl BuildRepo for SqlStore {
         digest
             .map(|d| d.parse().map_err(|_| super::corrupt("digest", &d)))
             .transpose()
+    }
+
+    async fn derived_packages_built_with(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+    ) -> StoreResult<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT d.package FROM build_deps bd
+             JOIN build_keys k ON k.cache_key = bd.cache_key AND k.state = 'built'
+             JOIN artifacts a ON a.digest = k.binary_digest
+             JOIN decisions d ON d.artifact_id = a.id AND d.repo_id = $1 AND d.current = 1
+                AND d.derived_from_decision_id IS NOT NULL
+             WHERE bd.digest = $2 ORDER BY d.package",
+        )
+        .bind(repo.to_string())
+        .bind(digest.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)
     }
 }
