@@ -12,7 +12,9 @@ use crate::engine::{Engine, EngineInfo, RunOutcome, RunSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 #[derive(Default)]
 struct State {
@@ -23,6 +25,8 @@ struct State {
     held: bool,
     /// Builds now waiting on the hold.
     waiting: usize,
+    /// Containers left by an earlier run (`leftover`), until removed.
+    leftovers: BTreeSet<String>,
 }
 
 /// The fake engine.
@@ -37,6 +41,26 @@ pub struct FakeEngine {
     /// binary-shaped tarball (a test whose clients load the binary, on a
     /// host with no container engine; never isolated).
     host_r: bool,
+    /// Packages whose build run exits with this code (an engine's exit,
+    /// e.g. 125), whatever the package.
+    exits: Arc<BTreeMap<String, i32>>,
+    /// The system-requirements run's exit code (default 0) and how long it
+    /// takes.
+    sysreqs_exit: i32,
+    sysreqs_delay: Duration,
+    /// What a build leaves at the binary's name instead of the binary.
+    plant: Option<Plant>,
+    /// Incompressible bytes added to each binary (a large binary).
+    padding: usize,
+}
+
+/// Something package code may leave at the binary's name in `/build/out`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plant {
+    /// A FIFO, which blocks whoever opens it to read.
+    Fifo,
+    /// A symbolic link to a file of the host.
+    Symlink(std::path::PathBuf),
 }
 
 /// The packages every R image has.
@@ -100,6 +124,53 @@ impl FakeEngine {
         self
     }
 
+    /// The build run of `package` exits `code` (an engine failure such as
+    /// podman's 125, or 137 for a kill).
+    #[must_use]
+    pub fn exit_code(mut self, package: &str, code: i32) -> Self {
+        let mut e = (*self.exits).clone();
+        e.insert(package.to_owned(), code);
+        self.exits = Arc::new(e);
+        self
+    }
+
+    /// The system-requirements run exits `code` after `delay`.
+    #[must_use]
+    pub fn sysreqs(mut self, code: i32, delay: Duration) -> Self {
+        self.sysreqs_exit = code;
+        self.sysreqs_delay = delay;
+        self
+    }
+
+    /// Builds leave `plant` at the binary's name.
+    #[must_use]
+    pub fn plant(mut self, plant: Plant) -> Self {
+        self.plant = Some(plant);
+        self
+    }
+
+    /// Each binary carries `bytes` more (incompressible).
+    #[must_use]
+    pub fn pad_binary(mut self, bytes: usize) -> Self {
+        self.padding = bytes;
+        self
+    }
+
+    /// A container named `name` left behind (a runner that died).
+    pub fn leftover(&self, name: &str) {
+        self.state
+            .0
+            .lock()
+            .unwrap()
+            .leftovers
+            .insert(name.to_owned());
+    }
+
+    /// The containers removed so far.
+    pub fn removed(&self) -> BTreeSet<String> {
+        self.state.0.lock().unwrap().killed.clone()
+    }
+
     /// Every run so far.
     pub fn runs(&self) -> Vec<RunSpec> {
         self.state.0.lock().unwrap().runs.clone()
@@ -120,7 +191,7 @@ impl FakeEngine {
         self.state.0.lock().unwrap().waiting
     }
 
-    fn build(&self, spec: &RunSpec) -> Result<RunOutcome, String> {
+    fn build(&self, spec: &RunSpec, cancel: &AtomicBool) -> Result<RunOutcome, String> {
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -128,10 +199,7 @@ impl FakeEngine {
             .map_err(|e| e.to_string())?;
         let fail = |log: &mut std::fs::File, msg: &str| {
             let _ = writeln!(log, "{msg}");
-            Ok(RunOutcome {
-                exit: Some(1),
-                timed_out: false,
-            })
+            Ok(RunOutcome::exited(1))
         };
         if spec.network || !spec.locked_down {
             return fail(&mut log, "fake: a build must run offline and read-only");
@@ -149,14 +217,21 @@ impl FakeEngine {
             let mut s = lock.lock().unwrap();
             if s.held {
                 s.waiting += 1;
-                while s.held && !s.killed.contains(&spec.name) {
-                    s = cv.wait(s).unwrap();
+                while s.held && !s.killed.contains(&spec.name) && !cancel.load(Ordering::SeqCst) {
+                    s = cv.wait_timeout(s, Duration::from_millis(50)).unwrap().0;
                 }
                 s.waiting -= 1;
-                if s.killed.contains(&spec.name) {
+                if cancel.load(Ordering::SeqCst) {
                     return Ok(RunOutcome {
                         exit: None,
-                        timed_out: false,
+                        cancelled: true,
+                        ..RunOutcome::exited(0)
+                    });
+                }
+                if s.killed.contains(&spec.name) {
+                    return Ok(RunOutcome {
+                        exit: Some(137),
+                        ..RunOutcome::exited(0)
                     });
                 }
             }
@@ -194,6 +269,10 @@ impl FakeEngine {
                 }
             }
         }
+        if let Some(code) = self.exits.get(&name) {
+            let _ = writeln!(log, "fake: the engine exits {code}");
+            return Ok(RunOutcome::exited(*code));
+        }
         if self.failing.contains(&name) {
             return fail(
                 &mut log,
@@ -211,16 +290,41 @@ impl FakeEngine {
         let out = dir
             .join("out")
             .join(format!("{name}_{version}_R_x86_64-pc-linux-gnu.tar.gz"));
+        match &self.plant {
+            Some(Plant::Fifo) => {
+                nix::unistd::mkfifo(&out, nix::sys::stat::Mode::S_IRWXU)
+                    .map_err(|e| e.to_string())?;
+                return Ok(RunOutcome::exited(0));
+            }
+            Some(Plant::Symlink(to)) => {
+                std::os::unix::fs::symlink(to, &out).map_err(|e| e.to_string())?;
+                return Ok(RunOutcome::exited(0));
+            }
+            None => {}
+        }
         let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             file,
             flate2::Compression::default(),
         ));
-        for (path, data) in [
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let padding: Vec<u8> = (0..self.padding)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        let mut files = vec![
             (format!("{name}/DESCRIPTION"), built.as_bytes().to_vec()),
             (format!("{name}/NAMESPACE"), b"# fake binary\n".to_vec()),
             (format!("{name}/R/{name}"), b"binary".to_vec()),
-        ] {
+        ];
+        if !padding.is_empty() {
+            files.push((format!("{name}/libs/{name}.so"), padding));
+        }
+        for (path, data) in files {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
             h.set_entry_type(tar::EntryType::Regular);
@@ -234,10 +338,7 @@ impl FakeEngine {
             .and_then(|gz| gz.finish())
             .map_err(|e| e.to_string())?;
         let _ = writeln!(log, "== built {} (fake)", out.display());
-        Ok(RunOutcome {
-            exit: Some(0),
-            timed_out: false,
-        })
+        Ok(RunOutcome::exited(0))
     }
 }
 
@@ -276,10 +377,7 @@ fn host_build(dir: &Path, name: &str, log: &mut std::fs::File) -> Result<RunOutc
             || !lib.join(&dep).join("DESCRIPTION").is_file()
         {
             let _ = writeln!(log, "fake: {dep} was not installed into {}", lib.display());
-            return Ok(RunOutcome {
-                exit: Some(1),
-                timed_out: false,
-            });
+            return Ok(RunOutcome::exited(1));
         }
     }
     let src = dir.join("in/source.tar.gz").display().to_string();
@@ -288,10 +386,7 @@ fn host_build(dir: &Path, name: &str, log: &mut std::fs::File) -> Result<RunOutc
     if !landed {
         let _ = writeln!(log, "fake: {name} was not installed into {}", lib.display());
     }
-    Ok(RunOutcome {
-        exit: Some(if ok && landed { 0 } else { 1 }),
-        timed_out: false,
-    })
+    Ok(RunOutcome::exited(if ok && landed { 0 } else { 1 }))
 }
 
 /// A package tarball's name and `DESCRIPTION`.
@@ -351,6 +446,7 @@ impl Engine for FakeEngine {
             name: "fake".into(),
             version: "0".into(),
             rootless: true,
+            cgroup_limits: false,
         })
     }
 
@@ -363,8 +459,15 @@ impl Engine for FakeEngine {
         Ok(self.state.0.lock().unwrap().images.contains(image))
     }
 
-    fn run(&self, spec: &RunSpec) -> Result<RunOutcome, String> {
+    fn run(&self, spec: &RunSpec, cancel: &AtomicBool) -> Result<RunOutcome, String> {
         self.state.0.lock().unwrap().runs.push(spec.clone());
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(RunOutcome {
+                exit: None,
+                cancelled: true,
+                ..RunOutcome::exited(0)
+            });
+        }
         if spec.network {
             // The system-requirements phase: the package manager only.
             let mut log = std::fs::OpenOptions::new()
@@ -373,12 +476,10 @@ impl Engine for FakeEngine {
                 .open(&spec.log)
                 .map_err(|e| e.to_string())?;
             let _ = writeln!(log, "== {} (fake)", spec.argv.join(" "));
-            return Ok(RunOutcome {
-                exit: Some(0),
-                timed_out: false,
-            });
+            std::thread::sleep(self.sysreqs_delay);
+            return Ok(RunOutcome::exited(self.sysreqs_exit));
         }
-        self.build(spec)
+        self.build(spec, cancel)
     }
 
     fn commit(&self, _name: &str, image: &str) -> Result<(), String> {
@@ -387,7 +488,19 @@ impl Engine for FakeEngine {
     }
 
     fn remove(&self, name: &str) {
-        self.state.0.lock().unwrap().killed.insert(name.to_owned());
+        let mut s = self.state.0.lock().unwrap();
+        s.killed.insert(name.to_owned());
+        s.leftovers.remove(name);
+        drop(s);
         self.state.1.notify_all();
+    }
+
+    fn containers(&self, prefix: &str) -> Vec<String> {
+        let s = self.state.0.lock().unwrap();
+        s.leftovers
+            .iter()
+            .filter(|n| n.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 }

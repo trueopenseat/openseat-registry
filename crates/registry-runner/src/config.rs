@@ -54,6 +54,12 @@ impl RunnerConfig {
         if c.targets.is_empty() {
             return Err("targets: at least one".into());
         }
+        // The job directory goes into a `--volume host:container:opts`
+        // argument (story 6.1 review F82).
+        let dir = c.work_dir.to_string_lossy();
+        if dir.contains([':', ',']) {
+            return Err(format!("work_dir `{dir}`: no `:` or `,`"));
+        }
         for t in &c.targets {
             for (minor, image) in &t.images {
                 if image_digest(image).is_none() {
@@ -80,12 +86,18 @@ impl RunnerConfig {
             .collect()
     }
 
-    /// Whether this host was configured with `image` for the target and
-    /// R minor (a payload naming another is refused).
-    pub fn has_image(&self, target: &str, minor: &str, image: &str) -> bool {
+    /// The image this host was configured with for the target and R minor
+    /// when it is pinned by `digest` (a payload naming another is refused).
+    /// Matched by digest, as the capabilities it leases by are: the
+    /// registry may name the same image another way (`docker.io/x@D` and
+    /// `x@D`; story 6.1 review F66), and the runner runs its own reference.
+    pub fn image_for(&self, target: &str, minor: &str, digest: &str) -> Option<&str> {
         self.targets
             .iter()
-            .any(|t| t.name == target && t.images.get(minor).is_some_and(|i| i == image))
+            .filter(|t| t.name == target)
+            .filter_map(|t| t.images.get(minor))
+            .find(|i| image_digest(i) == Some(digest))
+            .map(String::as_str)
     }
 }
 
@@ -117,8 +129,16 @@ mod tests {
             c.capabilities(),
             [format!("build:ubuntu-24.04-x86_64:4.5:{D}")]
         );
-        assert!(c.has_image("ubuntu-24.04-x86_64", "4.5", &format!("r@{D}")));
-        assert!(!c.has_image("ubuntu-24.04-x86_64", "4.4", &format!("r@{D}")));
+        let r = format!("r@{D}");
+        assert_eq!(
+            c.image_for("ubuntu-24.04-x86_64", "4.5", D),
+            Some(r.as_str())
+        );
+        assert_eq!(c.image_for("ubuntu-24.04-x86_64", "4.4", D), None);
+        assert_eq!(
+            c.image_for("ubuntu-24.04-x86_64", "4.5", &D.replace('7', "8")),
+            None
+        );
         assert!(
             RunnerConfig::parse(
                 "registry = \"x\"\nwork_dir = \"/w\"\n[[targets]]\nname = \"t\"\n[targets.images]\n\"4.5\" = \"r:4.5\"\n"
@@ -128,5 +148,16 @@ mod tests {
         assert!(
             RunnerConfig::parse("registry = \"x\"\nwork_dir = \"/w\"\ntargets = []\n").is_err()
         );
+    }
+
+    #[test]
+    fn a_work_dir_cannot_change_the_mount_options() {
+        for dir in ["/w:ro", "/w,z"] {
+            let e = RunnerConfig::parse(&format!(
+                "registry = \"x\"\nwork_dir = \"{dir}\"\n[[targets]]\nname = \"t\"\n[targets.images]\n\"4.5\" = \"r@{D}\"\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains("work_dir"), "{e}");
+        }
     }
 }

@@ -1,4 +1,5 @@
-//! `openseat-registry-runner`: `run` leases and builds until stopped;
+//! `openseat-registry-runner`: `run` leases and builds until stopped
+//! (SIGINT or SIGTERM);
 //! `check` reads the config, the token and the engine (rootless podman)
 //! and exits.
 
@@ -95,9 +96,25 @@ fn main() -> ExitCode {
         }
     };
     rt.block_on(async move {
+        // SIGINT or SIGTERM (systemd's stop) stops the runner: a build
+        // running then has its containers removed and is posted for a
+        // retry before the runner exits (story 6.1 review F62).
         let (tx, rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let terminated = async {
+                match term.as_mut() {
+                    Some(t) => {
+                        t.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                () = terminated => {}
+            }
             let _ = tx.send(true);
         });
         runner.run(rx).await;

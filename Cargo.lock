@@ -3074,6 +3074,7 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "nix 0.31.4",
  "registry-runner",
  "registry-types",
  "registry-worker-kit",
