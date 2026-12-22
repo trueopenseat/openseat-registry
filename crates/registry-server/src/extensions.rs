@@ -213,12 +213,7 @@ impl Extensions {
                 ExtLimits::default(),
                 self.apis,
             )
-            .map_err(|e| {
-                config_error(
-                    &format!("bundled repository type {}", b.name),
-                    e.message,
-                )
-            })?;
+            .map_err(|e| config_error(&format!("bundled repository type {}", b.name), e.message))?;
             tracing::debug!(repo_type = %b.name, script_digest = %t.digest(), "loaded a bundled Starlark repository type");
             types.replace(Arc::new(t));
             self.bundled_set().insert(b.name.to_owned());

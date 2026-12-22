@@ -86,6 +86,11 @@ registry-eco-r = { workspace = true, features = ["test-fixtures"] }
 flate2.workspace = true
 md-5.workspace = true
 sha1.workspace = true
+# Story 10.1: the TLS front Claude Code installs through (claude_clients.rs).
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true

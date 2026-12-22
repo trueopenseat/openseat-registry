@@ -45,6 +45,11 @@ pub const REPORT_MEDIA_TYPE: &str = "application/vnd.skillspector.report+json";
 /// The agent skill archive media type it covers unless configured.
 pub const DEFAULT_MEDIA_TYPE: &str = "application/vnd.openseat.agent.skill";
 
+/// The agent plugin archive media type (E10 story 10.1, the bundled
+/// `agent-plugin` type), also covered unless configured: a plugin is a
+/// zip SkillSpector reads whole, its skills, commands and hooks included.
+pub const PLUGIN_MEDIA_TYPE: &str = "application/vnd.openseat.agent.plugin";
+
 /// A closed local port: the static stage's proxies (egress none).
 pub const NO_NETWORK: &str = "http://127.0.0.1:9";
 
@@ -411,7 +416,7 @@ impl SkillSpector {
     pub fn new(tool: PathBuf) -> Self {
         Self {
             tool,
-            media_types: [DEFAULT_MEDIA_TYPE.to_owned()].into(),
+            media_types: [DEFAULT_MEDIA_TYPE.to_owned(), PLUGIN_MEDIA_TYPE.to_owned()].into(),
             stages: BTreeMap::new(),
             model: None,
             isolation: Isolation::Unisolated,

@@ -2363,7 +2363,10 @@ fn assemble_one(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> Vec<u8>
 /// A type's aggregates framed for the view rendered with `ctx` (their
 /// `{org}` and `{repo}` filled, story 10.1).
 pub(crate) fn framed(aggregates: &[types::Aggregate], ctx: &RenderCtx) -> Vec<types::Aggregate> {
-    aggregates.iter().map(|a| a.framed(&ctx.base_path)).collect()
+    aggregates
+        .iter()
+        .map(|a| a.framed(&ctx.base_path))
+        .collect()
 }
 
 /// A gzip of `bytes` with no name and mtime 0: deterministic.

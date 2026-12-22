@@ -227,7 +227,10 @@ fn hostile_archives_fail_with_a_type_code_never_a_panic() {
         (".claude-plugin/plugin.json", "./.claude-plugin/plugin.json"),
         (".claude-plugin/plugin.json", ".claude-plugin//plugin.json"),
     ] {
-        let z = zip(&[(a, MANIFEST, FILE), (b, br#"{"name":"evil"}"#, FILE)], false);
+        let z = zip(
+            &[(a, MANIFEST, FILE), (b, br#"{"name":"evil"}"#, FILE)],
+            false,
+        );
         assert_eq!(judge(&t, z), "agent-plugin.unreadable", "{b}");
     }
     // Garbage and truncations of a valid zip.
