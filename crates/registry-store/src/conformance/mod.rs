@@ -61,6 +61,7 @@ where
     trust::attestations_and_sboms_are_keyed_by_file(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
+    identity::expired_tokens_are_swept_by_kind(&open().await).await;
     federation::rules_tokens_and_replays(&open().await).await;
     federation::publish_holds_are_written_with_the_decision(&open().await).await;
     signin_logs::sign_in_writes_user_bindings_and_session_together(&open().await).await;

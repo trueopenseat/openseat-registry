@@ -768,6 +768,19 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .observe_upstream_listed(repo.id, &name, &files, ob, self.clock.now())
                 .await?;
         }
+        // The root rendered before the sync counts as done (story 9.2): a
+        // read that finds the proxy synced finds what the sync listed, not
+        // the root rendered before it (a Julia registry's identity is its
+        // upstream's, known only from what the sync listed).
+        if changed
+            || self
+                .store
+                .upstream_checked_at(repo.id, SYNC_KEY)
+                .await?
+                .is_none()
+        {
+            self.render_docs(repo, None).await?;
+        }
         // The sync itself, recorded as a check of the reserved name "".
         let mut ob = Outbox::new();
         ob.job(registry_store::kinds::render_job(repo.id, None));
@@ -908,16 +921,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         let repo_c = repo.clone();
         self.shared(repo, SYNC_KEY, async move {
             let changed = this.sync_index(&repo_c).await?;
-            if changed
-                || this
-                    .store
-                    .index_doc(
-                        repo_c.id,
-                        &root_key(&this, &repo_c)?,
-                        crate::DEFAULT_VARIANT,
-                    )
-                    .await?
-                    .is_none()
+            if this
+                .store
+                .index_doc(
+                    repo_c.id,
+                    &root_key(&this, &repo_c)?,
+                    crate::DEFAULT_VARIANT,
+                )
+                .await?
+                .is_none()
             {
                 this.render_docs(&repo_c, None).await?;
             }

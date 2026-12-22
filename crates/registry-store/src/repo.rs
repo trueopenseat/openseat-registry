@@ -1186,6 +1186,15 @@ pub trait IdentityRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 
+    /// Story 9.2 (code review 9.1 F152): deletes the tokens of `kinds`
+    /// whose expiry is before `before` (`auth.tokens.expired_retention`
+    /// ago), revoked or not; their events stay. How many went.
+    fn sweep_expired_tokens(
+        &self,
+        kinds: &[&str],
+        before: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+
     // ---- story 2.2: console sign-in (AD-49, AD-51) ----
 
     /// The user linked to this IdP subject.

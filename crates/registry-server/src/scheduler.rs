@@ -5,7 +5,7 @@
 use crate::app::AppState;
 use registry_jobs::InternalHandler;
 use registry_repo::Repos;
-use registry_store::{Job, JobRepo, LeaseRepo, Outbox, SqlStore};
+use registry_store::{IdentityRepo, Job, JobRepo, LeaseRepo, Outbox, SqlStore};
 use registry_types::Result;
 use registry_types::event::kind;
 use std::future::Future;
@@ -294,6 +294,7 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
         sweep_federation_jti(state).await;
+        sweep_expired_tokens(state).await;
         queue_proxy_syncs(state).await;
     }
     Ok(())
@@ -347,6 +348,31 @@ async fn sweep_dead_scans(state: &AppState) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "listing dead scans failed"),
+    }
+}
+
+/// The token kinds whose expiry is mandatory, swept once expired past
+/// `auth.tokens.expired_retention` (story 9.2; code review 9.1 F152).
+pub const SWEPT_TOKEN_KINDS: &[&str] = &[
+    registry_auth::authn::kinds::JULIA_ACCESS,
+    registry_auth::authn::kinds::TRUSTED_PUBLISHING,
+    registry_auth::authn::kinds::HUB_JOB,
+];
+
+/// Deletes the rows of short-lived tokens expired longer than the
+/// retention; their events stay (audit keeps the token id).
+async fn sweep_expired_tokens(state: &AppState) {
+    let keep =
+        i64::try_from(state.config.auth.tokens.expired_retention.0.as_millis()).unwrap_or(i64::MAX);
+    let before = state.clock.now().saturating_sub(keep);
+    match state
+        .store
+        .sweep_expired_tokens(SWEPT_TOKEN_KINDS, before)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(tokens = n, "swept expired token rows"),
+        Err(e) => tracing::warn!(error = %e, "sweeping expired tokens failed"),
     }
 }
 

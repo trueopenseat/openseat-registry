@@ -1010,3 +1010,63 @@ async fn crit4_nothing_is_hosted_as_git() {
         }
     }
 }
+
+/// Story 9.2 (code review 9.1 F152): the scheduler deletes the rows of
+/// access tokens expired longer than `auth.tokens.expired_retention`
+/// (30 days by default); younger ones stay, and so do the events of
+/// every token issued.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_expired_access_tokens_are_swept_after_their_retention() {
+    for b in backends() {
+        let clock = Arc::new(OffsetClock::default());
+        let (reg, _scan) = julia::start_clocked(b, "", clock.clone()).await;
+        julia::repo(&reg, "internal-jl", "private").await;
+        let seq = reg.last_seq().await;
+        let (_, created) = julia::refresh_token(&reg, "ada", "internal-jl").await;
+        let refresh = created["token"].as_str().unwrap().to_owned();
+        mint(&reg, &refresh).await;
+        let ids = |v: Value| -> Vec<String> {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let old = ids(reg
+            .admin_get("/api/v1/tokens?kind=julia_access")
+            .await
+            .json());
+        assert_eq!(old.len(), 1, "{b:?}");
+        // 30 days and 2 hours on: the first expired 30 days and an hour
+        // ago; one minted now is fresh.
+        let later = registry_types::time::now_ms() + 30 * 86_400_000 + 2 * 3_600_000;
+        clock.set(later);
+        mint(&reg, &refresh).await;
+        let state = reg.state();
+        let mut left = Vec::new();
+        for _ in 0..400 {
+            // The scheduler's own sweep, run now (it runs about once a
+            // minute); a moment after the jump it holds its lease again.
+            let _ = registry_server::scheduler::housekeeping(&state, true).await;
+            left = ids(reg
+                .admin_get("/api/v1/tokens?kind=julia_access")
+                .await
+                .json());
+            if !left.contains(&old[0]) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(left.len(), 1, "{b:?}: {left:?}");
+        assert_ne!(left[0], old[0]);
+        let issued: Vec<Value> = reg
+            .events(seq)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "token.issued" && e["payload"]["kind"] == "julia_access")
+            .collect();
+        assert_eq!(issued.len(), 2, "{b:?}: events stay");
+        assert!(issued.iter().any(|e| e["subject"]["id"] == old[0].as_str()));
+    }
+}
