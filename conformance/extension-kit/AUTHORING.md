@@ -123,12 +123,13 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 |---|---|
 | `archive.format()` | `"tar.gz"`, `"zip"` or `None` |
 | `archive.read(path, max = None, inflate = None)` | text of the member; `None` if missing, not a file or not UTF-8 (over 1 MiB without `max`) |
-| `archive.entries(limit = None, until = None, inflate = None)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error` |
+| `archive.entries(limit = None, until = None, inflate = None, verify = False)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error`; `verify = True` reads every file to its end, so a zip member that is not the size and CRC it declares ends in `error` |
 | `archive.list()` | every member, or `None` past a bound |
 | `archive.sha256(path)`, `archive.git_tree_hash(prefix = "")` | hex digests; `None` as for `read` |
 | `parse.toml(text)`, `parse.json(text)`, `parse.dcf(text)`, `parse.yaml_frontmatter(text)` | the parsed value; `None` on bad input |
 | `semver.parse(v)`, `semver.compare(a, b)`, `pep440.normalise(v)`, `pep440.compare(a, b)` | parsed versions, -1/0/1; `None` on bad input |
 | `sha256(text)`, `name.normalise(raw)` | hex digest; the normalised name or `None` |
+| `name.fold(text)` | the key two names share when a case- and normalisation-insensitive file system (APFS, NTFS) makes them one file: NFC, Unicode lowercase, NFC |
 
 `archive.*` works only in `validate` and `facts`, on the current upload.
 Parsers return `None` rather than failing, so you choose the refusal code.
@@ -260,12 +261,14 @@ run on the registry.
 
 A `decide()` script (Policy API v1) declares `policy(api = 1)` and defines
 `decide(ctx)`, answering `allow`, `deny` or `needs_review` from
-`ctx{api, verdicts, facts, exemptions}`. Its project is laid out the same
-way; every case is a `decide` case:
+`ctx{api, verdicts, facts, exemptions, published}`. `published` is true
+when the decision is a published file's (a re-evaluation, where `deny`
+quarantines it, and the rules an approval must pass) and false for a new
+one. Its project is laid out the same way; every case is a `decide` case:
 
 ```json
 {"name": "copyleft-needs-review", "function": "decide",
- "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": []}}}
+ "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": [], "published": false}}}
 ```
 
 `ext golden` and `ext check` work on it unchanged; a golden file holds

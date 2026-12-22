@@ -696,8 +696,12 @@ impl StarlarkType {
                         return Err(bad(function, "a doc's variant must be a non-empty string"));
                     }
                 };
-                // A variant no request can select would never be served.
-                let declared = if self.manifest.variants.is_empty() {
+                // A variant no request can select would never be served;
+                // a part is never served, the host joins it (story 10.1:
+                // a scripted type's parts were refused here).
+                let declared = if part {
+                    true
+                } else if self.manifest.variants.is_empty() {
                     variant == "default"
                 } else {
                     self.manifest.variants.iter().any(|v| v.name == variant)

@@ -432,6 +432,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             input.verdicts,
             &artifact.facts,
             input.exemptions,
+            published,
         );
         let answer = self.scripts.decide(&script, ctx).await;
         if let Err(f) = &answer {
@@ -444,6 +445,41 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             );
         }
         policy::refine(out, answer)
+    }
+
+    /// AD-66 (c), code review 10.1 F282: an approval or a publish is
+    /// refused (`409 policy.approval_blocked`, `detail.published = true`)
+    /// when the rules for a published file would deny or quarantine it,
+    /// so no approval publishes a file the next re-evaluation takes back
+    /// (`vulnerabilities.on_published = "quarantine"`, or a `decide()`
+    /// script that denies on `ctx["published"]`). An exemption that
+    /// covers the finding lets it through.
+    async fn published_rules_allow(
+        &self,
+        set: &PolicySet,
+        input: &PolicyInput<'_>,
+        artifact: &Artifact,
+        verb: &str,
+    ) -> Result<()> {
+        match self.decide(set, input, true, artifact).await {
+            o @ Outcome::Failed { .. } => Err(script_blocks(&o, verb)),
+            o @ (Outcome::Deny { .. } | Outcome::Quarantine { .. }) => {
+                let findings = match &o {
+                    Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
+                        ids(findings)
+                    }
+                    _ => Vec::new(),
+                };
+                Err(Error::new(
+                    RegistryCode::PolicyApprovalBlocked,
+                    format!(
+                        "the policy would take this file back once published: it cannot be {verb} (an exemption for its findings releases it)"
+                    ),
+                )
+                .with_detail(json!({ "outcome": o.name(), "findings": findings, "published": true })))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// How each repository type normalises a package name: policy globs
@@ -2478,6 +2514,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
                 Outcome::NeedsReview { flags, .. } | Outcome::Allow { flags } => flags,
             };
+            self.published_rules_allow(&set, &input, &artifact, "approved")
+                .await?;
             let mut people: Vec<String> = prior
                 .into_iter()
                 .filter(|a| a.action == "approve")
@@ -3010,6 +3048,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             exemptions: &exemptions,
         };
         let exempted = !PolicySet::exempted(&input).is_empty();
+        self.published_rules_allow(&set, &input, &artifact, "published")
+            .await?;
         let flags = match self.decide(&set, &input, false, &artifact).await {
             o @ Outcome::Failed { .. } => return Err(script_blocks(&o, "published")),
             Outcome::Pending => {

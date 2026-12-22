@@ -105,7 +105,17 @@ pub const PREFER_KEYS: &[&str] = &["user_agent", "filename", "headers", "demand"
 /// The keys of a repository parameter (story 5.2, `params = [...]`).
 pub const PARAM_KEYS: &[&str] = &["name", "form"];
 /// The keys of an aggregate root document (story 5.1, `aggregates = [...]`).
-pub const AGGREGATE_KEYS: &[&str] = &["key", "gzip_key", "media_type", "separator"];
+/// `prefix` and `suffix` (story 10.1) frame the joined parts.
+pub const AGGREGATE_KEYS: &[&str] = &[
+    "key",
+    "gzip_key",
+    "media_type",
+    "separator",
+    "prefix",
+    "suffix",
+];
+/// The longest `prefix` or `suffix` of an aggregate.
+pub const MAX_AGGREGATE_FRAME: usize = 4096;
 /// The route kinds.
 pub const ROUTE_KINDS: &[&str] = &[
     "index_doc",
@@ -447,16 +457,26 @@ fn aggregates(list: Option<&Json>) -> Result<Vec<Aggregate>, String> {
             }
             Some(_) => return Err("repo_type(): `gzip_key` must be a string".to_owned()),
         };
-        let separator = match a.get("separator") {
-            None | Some(Json::Null) => String::new(),
-            Some(Json::String(s)) => s.clone(),
-            Some(_) => return Err("repo_type(): `separator` must be a string".to_owned()),
+        let text = |name: &str, max: usize| match a.get(name) {
+            None | Some(Json::Null) => Ok(String::new()),
+            Some(Json::String(s)) if s.len() <= max => Ok(s.clone()),
+            Some(Json::String(_)) => Err(format!(
+                "repo_type(): aggregate `{key}`: `{name}` is longer than {max} bytes"
+            )),
+            Some(_) => Err(format!("repo_type(): `{name}` must be a string")),
         };
+        let separator = text("separator", usize::MAX)?;
+        // Story 10.1: text around the joined parts, `{org}` and `{repo}`
+        // replaced at assembly.
+        let prefix = text("prefix", MAX_AGGREGATE_FRAME)?;
+        let suffix = text("suffix", MAX_AGGREGATE_FRAME)?;
         out.push(Aggregate {
             key,
             gzip_key,
             media_type: str_of(a, "media_type")?.to_owned(),
             separator,
+            prefix,
+            suffix,
         });
     }
     Ok(out)
@@ -984,6 +1004,31 @@ mod tests {
         }
     }
 
+    /// Story 10.1: an aggregate's prefix and suffix are strings of at most
+    /// 4 KiB.
+    #[test]
+    fn aggregate_frames_are_bounded_strings() {
+        let agg = |prefix: Json| {
+            declared(
+                json!({ "aggregates": [{"key": "a.json", "media_type": "t", "prefix": prefix}] }),
+            )
+        };
+        let m = parse(
+            &agg(json!("{\"name\":\"{org}-{repo}\",\"plugins\":[")),
+            &Apis::HOST,
+        )
+        .unwrap();
+        assert_eq!(m.manifest.aggregates[0].suffix, "");
+        assert!(parse(&agg(json!(1)), &Apis::HOST).is_err());
+        assert!(
+            parse(
+                &agg(json!("x".repeat(MAX_AGGREGATE_FRAME + 1))),
+                &Apis::HOST
+            )
+            .is_err()
+        );
+    }
+
     /// The key lists the surface check records are the ones the parser
     /// takes: every method and kind parses, every name key is known.
     #[test]
@@ -1022,7 +1067,9 @@ mod tests {
         assert_eq!(all.len(), MANIFEST_KEYS.len());
         parse(&all, &Apis::HOST).unwrap();
         // Story 5.1: a blob route's `filename`, an aggregate's every key.
-        let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n"});
+        // Story 10.1: its frame.
+        let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n",
+                         "prefix": "[{org}/{repo}:", "suffix": "]"});
         assert_eq!(agg.as_object().unwrap().len(), AGGREGATE_KEYS.len());
         let blob = json!({"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
                           "filename": "{package}_{version}.tgz"});

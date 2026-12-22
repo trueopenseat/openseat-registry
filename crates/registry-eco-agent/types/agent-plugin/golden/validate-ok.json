@@ -1,0 +1,9 @@
+{
+  "ok": {
+    "filename": "data-tools-1.0.0.zip",
+    "media_type": "application/vnd.openseat.agent.plugin",
+    "package": "data-tools",
+    "purl": "pkg:generic/data-tools@1.0.0",
+    "version": "1.0.0"
+  }
+}

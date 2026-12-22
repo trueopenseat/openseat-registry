@@ -392,18 +392,21 @@ impl CranType {
                         gzip_key: Some(format!("{PACKAGES}.gz")),
                         media_type: PACKAGES_MEDIA_TYPE.to_owned(),
                         separator: "\n".to_owned(),
+                        ..Aggregate::default()
                     },
                     Aggregate {
                         key: BIN_PACKAGES.to_owned(),
                         gzip_key: Some(format!("{BIN_PACKAGES}.gz")),
                         media_type: PACKAGES_MEDIA_TYPE.to_owned(),
                         separator: "\n".to_owned(),
+                        ..Aggregate::default()
                     },
                     Aggregate {
                         key: ppm::PPM_PACKAGES.to_owned(),
                         gzip_key: Some(format!("{}.gz", ppm::PPM_PACKAGES)),
                         media_type: PACKAGES_MEDIA_TYPE.to_owned(),
                         separator: "\n".to_owned(),
+                        ..Aggregate::default()
                     },
                 ],
                 params: Vec::new(),

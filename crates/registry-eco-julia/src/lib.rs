@@ -109,6 +109,7 @@ impl JuliaType {
                     gzip_key: None,
                     media_type: render::PARTS_TYPE.to_owned(),
                     separator: "\n".to_owned(),
+                    ..Aggregate::default()
                 }],
                 params: Vec::new(),
             },

@@ -244,7 +244,7 @@ impl Host for RegistryHost {
                         ))
                     }
                     "archive.entries" => {
-                        known_kwargs(n, &kwargs, &["limit", "until", "inflate"])?;
+                        known_kwargs(n, &kwargs, &["limit", "until", "inflate", "verify"])?;
                         if !args.is_empty() {
                             return Err(HostFault::Error(
                                 "archive.entries() takes keyword arguments only".into(),
@@ -263,8 +263,19 @@ impl Host for RegistryHost {
                         };
                         let inflate =
                             opt_int(n, &kwargs, "inflate")?.unwrap_or(archive::MAX_UNPACKED);
+                        // Story 10.1: `verify = True` reads every regular
+                        // file to its end (sizes and CRCs as declared).
+                        let verify = match kwargs.get("verify") {
+                            None | Some(Json::Null) => false,
+                            Some(Json::Bool(v)) => *v,
+                            Some(_) => {
+                                return Err(HostFault::Error(
+                                    "archive.entries(): `verify` must be a bool".into(),
+                                ));
+                            }
+                        };
                         let (entries, end) =
-                            a.entries(limit, until.as_deref(), inflate, &mut charge)?;
+                            a.entries(limit, until.as_deref(), inflate, verify, &mut charge)?;
                         meter.charge(entries.iter().map(|e| e.path.len() as u64 + 64).sum())?;
                         Ok(serde_json::json!({
                             "entries": entries.iter().map(archive::Entry::to_json).collect::<Vec<_>>(),
@@ -372,9 +383,36 @@ impl Host for RegistryHost {
                 };
                 Ok(rule.normalise(&raw).map_or(Json::Null, Json::String))
             }
+            // Code review 10.1 F285: the key under which two names are
+            // one file on a case- and normalisation-insensitive file
+            // system (APFS, NTFS): NFC, Unicode lowercase, NFC again.
+            "name.fold" => {
+                let t = text_arg(name, &args)?;
+                meter.charge(t.len() as u64 * 4)?;
+                Ok(Json::String(fold(&t)))
+            }
             other => Err(HostFault::Error(format!(
                 "there is no host function `{other}`"
             ))),
         }
+    }
+}
+
+/// `name.fold`: NFC, Unicode lowercase, NFC again (code review 10.1 F285).
+pub(crate) fn fold(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let lower: String = text.nfc().collect::<String>().to_lowercase();
+    lower.nfc().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Code review 10.1 F285: the two forms of `é`, and letter case, fold
+    /// to one key; other names stay apart.
+    #[test]
+    fn fold_joins_case_and_normalisation_forms() {
+        assert_eq!(super::fold("Caf\u{e9}"), super::fold("cafe\u{301}"));
+        assert_eq!(super::fold("CAFE\u{301}/X"), "caf\u{e9}/x");
+        assert_ne!(super::fold("cafe"), super::fold("caf\u{e9}"));
     }
 }

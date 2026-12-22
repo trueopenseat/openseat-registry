@@ -2007,7 +2007,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         names: &[String],
         seq: i64,
     ) -> Result<Vec<types::Doc>> {
-        let aggregates = &t.manifest().aggregates;
+        let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
             return Ok(Vec::new());
         }
@@ -2646,7 +2646,8 @@ pub(crate) fn layouts(
         let Some(a) = aggregates.iter().find(|a| a.matches(key).is_some()) else {
             continue;
         };
-        let mut offset = 0usize;
+        // Parts sit after the prefix (story 10.1).
+        let mut offset = a.prefix.len();
         let mut rows = Vec::new();
         for (i, (pkg, bytes)) in ps.iter().enumerate() {
             if i > 0 {
@@ -2679,16 +2680,32 @@ fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
     body.get(at.offset..end).map(<[u8]>::to_vec)
 }
 
-/// One aggregate doc's body: its parts in package order, joined.
+/// One aggregate doc's body: its prefix, its parts in package order
+/// joined, its suffix (story 10.1; both empty for a type without).
 fn assemble_one(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let mut body = Vec::new();
+    let mut body = a.prefix.as_bytes().to_vec();
     for (i, part) in ps.values().enumerate() {
         if i > 0 {
             body.extend_from_slice(a.separator.as_bytes());
         }
         body.extend_from_slice(part);
     }
+    body.extend_from_slice(a.suffix.as_bytes());
     body
+}
+
+/// A type's aggregates framed for the view of `repo` rendered with `ctx`
+/// (their `{org}`, `{repo}` and `{repo_id}` filled, story 10.1).
+pub(crate) fn framed(
+    aggregates: &[types::Aggregate],
+    ctx: &RenderCtx,
+    repo: &Repository,
+) -> Vec<types::Aggregate> {
+    let id = repo.id.as_uuid().simple().to_string();
+    aggregates
+        .iter()
+        .map(|a| a.framed(&ctx.base_path, &id))
+        .collect()
 }
 
 /// A gzip of `bytes` with no name and mtime 0: deterministic.

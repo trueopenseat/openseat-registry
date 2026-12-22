@@ -40,6 +40,7 @@ registry-eco-julia = { path = "crates/registry-eco-julia" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-eco-r = { path = "crates/registry-eco-r" }
+registry-eco-agent = { path = "crates/registry-eco-agent" }
 registry-adapter-kit = { path = "conformance/adapter" }
 registry-adapter-guarddog = { path = "crates/registry-adapter-guarddog" }
 registry-adapter-skillspector = { path = "crates/registry-adapter-skillspector" }
@@ -84,6 +85,8 @@ opentelemetry-otlp = { version = "=0.33.1", default-features = false, features =
 tracing = "=0.1.44"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# Story 10.1: the TLS front of the Claude Code conformance test (tests only).
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["stream", "json"] }
 bytes = "1"

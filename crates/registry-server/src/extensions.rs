@@ -44,6 +44,9 @@ pub const MAX_SCRIPT: usize = 1 << 20;
 pub enum Source {
     Config,
     Api,
+    /// A script compiled into the binary (story 10.1: the agent types),
+    /// loaded at start before `[extensions.repo_types]`.
+    Bundled,
 }
 
 impl Source {
@@ -51,6 +54,7 @@ impl Source {
         match self {
             Source::Config => "config",
             Source::Api => "api",
+            Source::Bundled => "bundled",
         }
     }
 }
@@ -63,6 +67,20 @@ pub struct Extensions {
     apis: Apis,
     /// Types `[extensions.repo_types]` declares: the API leaves them be.
     config_types: BTreeSet<String>,
+    /// Bundled types this process serves its own script of (story
+    /// 10.1): neither the configuration nor, so far, the API replaced
+    /// them. Config and the API may replace a bundled type, so a format
+    /// changes without a release.
+    bundled: std::sync::Mutex<BTreeSet<String>>,
+    /// This release's bundled types, to serve again when a record says so
+    /// (code review 10.1 F260).
+    bundled_types: std::sync::Mutex<BTreeMap<String, Arc<dyn RepoType>>>,
+    /// Bundled types serving in place of an admin-API script that could
+    /// not be loaded, with that script's digest: recorded as bundled loads
+    /// (F260), so the audit trail names the script that runs.
+    fallbacks: std::sync::Mutex<Vec<(String, String)>>,
+    /// The clock `start` ran with, for the records `follow` writes.
+    clock: std::sync::OnceLock<SharedClock>,
     /// Types compiled into the binary.
     native: BTreeSet<String>,
     /// The last `repo_type.loaded` event applied here.
@@ -134,6 +152,10 @@ impl Extensions {
             pool: Pool::new(config.extensions.threads()),
             apis,
             config_types: config.extensions.repo_types.keys().cloned().collect(),
+            bundled: Default::default(),
+            bundled_types: Default::default(),
+            fallbacks: Default::default(),
+            clock: Default::default(),
             native: types
                 .all()
                 .iter()
@@ -176,10 +198,38 @@ impl Extensions {
         &self.pool
     }
 
-    /// Adds the types of `[extensions.repo_types]` to `types`: each script
-    /// is read and loaded now, so a bad one stops the start
-    /// (`config.invalid`).
+    fn bundled_set(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.bundled.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Adds the bundled types (story 10.1), then the types of
+    /// `[extensions.repo_types]`, to `types`: each script is loaded now, so
+    /// a bad one stops the start (`config.invalid`). A config type named
+    /// like a bundled one replaces it.
     pub fn load_config(&self, config: &Config, types: &TypeRegistry) -> Result<(), Error> {
+        for b in registry_eco_agent::BUNDLED {
+            if self.config_types.contains(b.name) {
+                continue;
+            }
+            let t = load_named(
+                &self.pool,
+                &self.native,
+                b.name,
+                b.file_name,
+                b.text,
+                ExtLimits::default(),
+                self.apis,
+            )
+            .map_err(|e| config_error(&format!("bundled repository type {}", b.name), e.message))?;
+            tracing::debug!(repo_type = %b.name, script_digest = %t.digest(), "loaded a bundled Starlark repository type");
+            let t: Arc<dyn RepoType> = Arc::new(t);
+            types.replace(t.clone());
+            self.bundled_set().insert(b.name.to_owned());
+            self.bundled_types
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(b.name.to_owned(), t);
+        }
         for (name, ext) in &config.extensions.repo_types {
             let key = format!("extensions.repo_types.{name}.script");
             let text = std::fs::read_to_string(&ext.script).map_err(|e| {
@@ -241,7 +291,8 @@ impl Extensions {
         store: &SqlStore,
         clock: &SharedClock,
     ) -> Result<(), Error> {
-        let (latest, seq) = Self::latest_loads(store, 0).await?;
+        let _ = self.clock.set(clock.clone());
+        let (mut latest, seq) = Self::latest_loads(store, 0).await?;
         for name in &self.config_types {
             let Some(t) = repos.types().get(name) else {
                 continue;
@@ -266,12 +317,90 @@ impl Extensions {
                 .await?;
             }
         }
+        // Story 10.1: a bundled script that differs from the last one
+        // recorded is recorded (and re-renders its repositories: a release
+        // with a new format script), unless an admin-API load is the last
+        // record, which `apply` restores below.
+        let bundled: Vec<String> = self.bundled_set().iter().cloned().collect();
+        for name in &bundled {
+            let Some(t) = repos.types().get(name) else {
+                continue;
+            };
+            let digest = t.script_digest().unwrap_or_default().to_owned();
+            let last = latest.get(name);
+            let previous = last
+                .and_then(|p| p.get("script_digest"))
+                .and_then(Value::as_str);
+            let source = last.and_then(|p| p.get("source")).and_then(Value::as_str);
+            if source == Some(Source::Api.as_str()) {
+                // Code review 10.1 F260: an admin's script stays in force
+                // across releases; say so when this release ships another.
+                if previous != Some(digest.as_str()) {
+                    tracing::warn!(repo_type = %name, bundled_digest = %digest, api_digest = previous.unwrap_or_default(), "an admin-API script replaces this bundled repository type: this release's bundled script is not used");
+                }
+                continue;
+            }
+            if previous != Some(digest.as_str()) {
+                let previous = previous.map(str::to_owned);
+                self.record(
+                    repos,
+                    store,
+                    clock,
+                    &Principal::system(),
+                    name,
+                    &digest,
+                    previous.as_deref(),
+                    Source::Bundled,
+                )
+                .await?;
+                // What `apply` sees is this record, not the one it
+                // follows (F261: an earlier config record is no mismatch).
+                latest.insert(
+                    name.clone(),
+                    json!({ "name": name, "script_digest": digest, "source": Source::Bundled.as_str() }),
+                );
+            }
+        }
         // This process's config wins at its own start (recorded above): an
         // earlier record of a type it configures is no mismatch.
         let mut others = latest;
         others.retain(|name, _| !self.config_types.contains(name));
         if self.apply(repos, &others).await {
             self.seen.fetch_max(seq, Ordering::SeqCst);
+        }
+        self.record_fallbacks(repos, store).await
+    }
+
+    /// Records, as bundled loads, the bundled types serving in place of an
+    /// admin-API script that could not be loaded (code review 10.1 F260):
+    /// the audit trail then names the script that runs, and the next start
+    /// does not try the failed script again.
+    async fn record_fallbacks(
+        &self,
+        repos: &Repos<SqlStore>,
+        store: &SqlStore,
+    ) -> Result<(), Error> {
+        let pending: Vec<(String, String)> =
+            std::mem::take(&mut *self.fallbacks.lock().unwrap_or_else(|p| p.into_inner()));
+        let Some(clock) = self.clock.get() else {
+            return Ok(());
+        };
+        for (name, failed) in pending {
+            let Some(t) = repos.types().get(&name) else {
+                continue;
+            };
+            let digest = t.script_digest().unwrap_or_default().to_owned();
+            self.record(
+                repos,
+                store,
+                clock,
+                &Principal::system(),
+                &name,
+                &digest,
+                Some(&failed),
+                Source::Bundled,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -293,6 +422,28 @@ impl Extensions {
                 let held = held.as_ref().and_then(|t| t.script_digest());
                 if held != Some(digest) {
                     self.mismatch(name, digest, held);
+                }
+                continue;
+            }
+            // Code review 10.1 F260: a bundled load recorded since (a
+            // release, or another process's fallback) is served again here
+            // when it is this release's script.
+            if source == Some(Source::Bundled.as_str()) {
+                let own = self
+                    .bundled_types
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(name)
+                    .cloned();
+                let held = repos.types().get(name);
+                let held = held.as_ref().and_then(|t| t.script_digest());
+                if let Some(t) = own
+                    && t.script_digest() == Some(digest)
+                    && held != Some(digest)
+                {
+                    tracing::info!(repo_type = %name, script_digest = %digest, "serving the bundled Starlark repository type again, as recorded");
+                    repos.types().replace(t);
+                    self.bundled_set().insert(name.clone());
                 }
                 continue;
             }
@@ -351,16 +502,32 @@ impl Extensions {
                 Ok(t) => {
                     tracing::info!(repo_type = %name, script_digest = %digest, "loaded a Starlark repository type recorded by the admin API");
                     repos.types().replace(Arc::new(t));
+                    self.bundled_set().remove(name);
                     self.attempts_of(digest, false);
                 }
                 Err(e) => {
                     tracing::error!(repo_type = %name, script_digest = %digest, error = %e, "a recorded Starlark repository type could not be loaded");
+                    let mut given_up = !passing;
                     if passing {
                         if self.attempts_of(digest, true) >= MAX_APPLY_ATTEMPTS {
                             tracing::error!(repo_type = %name, script_digest = %digest, attempts = MAX_APPLY_ATTEMPTS, "giving up on a recorded Starlark repository type until the next load or restart");
                             self.attempts_of(digest, false);
+                            given_up = true;
                         } else {
                             done = false;
+                        }
+                    }
+                    // Code review 10.1 F260: the bundled script serves in
+                    // its place; say so, and record it once given up.
+                    if self.bundled_set().contains(name) {
+                        if given_up {
+                            tracing::error!(repo_type = %name, script_digest = %digest, "serving the bundled script in place of the admin-API script that could not be loaded; recorded as a bundled load");
+                            self.fallbacks
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push((name.clone(), digest.to_owned()));
+                        } else {
+                            tracing::warn!(repo_type = %name, script_digest = %digest, "serving the bundled script until the admin-API script loads");
                         }
                     }
                 }
@@ -394,7 +561,9 @@ impl Extensions {
         let head = store.last_seq().await?;
         let after = self.seen.load(Ordering::SeqCst);
         let (latest, seq) = Self::latest_loads(store, after).await?;
-        if !latest.is_empty() && !self.apply(repos, &latest).await {
+        let applied = latest.is_empty() || self.apply(repos, &latest).await;
+        self.record_fallbacks(repos, store).await?;
+        if !applied {
             return Err(Error::new(
                 RegistryCode::RequestBusy,
                 "a recorded repository type load is not applied here yet",
@@ -540,6 +709,7 @@ impl Extensions {
             .await?
         };
         repos.types().replace(t.clone());
+        self.bundled_set().remove(name);
         Ok((t, previous, queued))
     }
 

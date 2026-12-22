@@ -19,7 +19,8 @@
         "archive.entries": [
           "limit=None",
           "until=None",
-          "inflate=None"
+          "inflate=None",
+          "verify=False"
         ],
         "archive.format": [],
         "archive.git_tree_hash": [
@@ -52,6 +53,9 @@
         "fail": [
           "code",
           "message"
+        ],
+        "name.fold": [
+          "text"
         ],
         "name.normalise": [
           "raw"
@@ -217,7 +221,9 @@
         "gzip_key",
         "key",
         "media_type",
-        "separator"
+        "prefix",
+        "separator",
+        "suffix"
       ],
       "param_keys": [
         "form",
@@ -255,6 +261,7 @@
           "api",
           "exemptions",
           "facts",
+          "published",
           "verdicts"
         ],
         "finding": [

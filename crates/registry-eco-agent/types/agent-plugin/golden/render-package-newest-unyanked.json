@@ -1,0 +1,16 @@
+{
+  "ok": [
+    {
+      "body": "{\"name\":\"data-tools\",\"versions\":[{\"commands\":[\"clean\",\"summarise\"],\"filename\":\"data-tools-1.0.0.zip\",\"hooks\":[\"PostToolUse\"],\"mcp_servers\":[\"weather\"],\"sha256\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"size\":310,\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/1.0.0/data-tools-1.0.0.zip\",\"version\":\"1.0.0\",\"yanked\":false},{\"commands\":[\"summarise\"],\"filename\":\"data-tools-1.2.0.zip\",\"hooks\":[],\"mcp_servers\":[],\"sha256\":\"abababababababababababababababababababababababababababababababab\",\"size\":412,\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/1.2.0/data-tools-1.2.0.zip\",\"version\":\"1.2.0\",\"yanked\":false},{\"commands\":[],\"filename\":\"data-tools-2.0.0.zip\",\"hooks\":[],\"mcp_servers\":[],\"sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"size\":500,\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/2.0.0/data-tools-2.0.0.zip\",\"version\":\"2.0.0\",\"yanked\":true}]}",
+      "key": "plugins/data-tools/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    },
+    {
+      "body": "{\"description\":\"Tools for CSV data, faster\",\"name\":\"data-tools\",\"source\":{\"sha256\":\"abababababababababababababababababababababababababababababababab\",\"source\":\"archive\",\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/1.2.0/data-tools-1.2.0.zip\"},\"version\":\"1.2.0\"}",
+      "key": ".claude-plugin/marketplace.json",
+      "media_type": "application/json",
+      "variant": "part"
+    }
+  ]
+}

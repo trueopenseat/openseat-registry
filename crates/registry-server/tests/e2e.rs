@@ -119,11 +119,12 @@ async fn crit3_orgs_and_repositories_through_the_api() {
             .map(|e| e["type"].as_str().unwrap().to_owned())
             .collect();
         // The scanner registration was recorded at the first start (story
-        // 3.1 crit 1).
+        // 3.1 crit 1), and the bundled agent type's script (story 10.1).
         assert_eq!(
             types,
             [
                 "scanner.registered",
+                "repo_type.loaded",
                 "organisation.created",
                 "repository.created"
             ]

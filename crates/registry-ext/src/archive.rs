@@ -128,6 +128,8 @@ struct ZipMember {
     local_offset: u64,
     /// The name's bytes, which the local header must repeat.
     name: Vec<u8>,
+    /// General-purpose bit 3: a data descriptor follows the data.
+    descriptor: bool,
 }
 
 /// One call's view of the upload.
@@ -510,7 +512,10 @@ impl Archive {
             let name = cd[name_at..name_at + n].to_vec();
             let (path, lossy) = text_of(&name);
             let unix = if made_by_unix { external >> 16 } else { 0 };
-            let kind = match unix & 0o170_000 {
+            // The kind follows the mode's upper half whatever "made by"
+            // says: extractors that test it without "made by" (yauzl,
+            // extract-zip) make a link of any member whose mode is one.
+            let kind = match (external >> 16) & 0o170_000 {
                 0o040_000 => "dir",
                 0o120_000 => "link",
                 0o100_000 => "file",
@@ -533,6 +538,7 @@ impl Archive {
                 },
                 method,
                 encrypted: flags & 1 != 0,
+                descriptor: flags & 8 != 0,
                 compressed,
                 crc,
                 local_offset,
@@ -545,20 +551,46 @@ impl Archive {
         if !out.iter().all(|m| seen.insert(normalised(&m.entry.path))) {
             return Ok(None);
         }
-        // Members never share or overlap their bytes, and all sit before
-        // the central directory: a reader that walks the local headers
-        // then sees the same members as this one.
-        let mut spans: Vec<(u64, u64)> = out
-            .iter()
-            .map(|m| {
-                let end = m.local_offset + 30 + m.name.len() as u64 + m.compressed;
-                (m.local_offset, end)
-            })
-            .collect();
+        // The members tile the archive from its first byte to the central
+        // directory: none shares or overlaps another's bytes, and no
+        // bytes lie between them (a gap could hold a local header this
+        // directory does not list), so a reader that walks the local
+        // headers sees the same members as this one. Each span is the
+        // local header (with its own extra field), the data and, when
+        // bit 3 is set, a data descriptor of 12 or 16 bytes.
+        let mut spans = Vec::with_capacity(out.len());
+        for m in &out {
+            let Some(h) = read_exact_at(&self.reader, m.local_offset, 30) else {
+                return Ok(None);
+            };
+            if le32(&h, 0) != 0x0403_4b50 {
+                return Ok(None);
+            }
+            let end = m.local_offset
+                + 30
+                + u64::from(le16(&h, 26))
+                + u64::from(le16(&h, 28))
+                + m.compressed;
+            spans.push((m.local_offset, end, m.descriptor));
+        }
+        charge.read(30 * out.len() as u64)?;
         spans.sort_unstable();
-        if spans.windows(2).any(|w| w[1].0 < w[0].1)
-            || spans.last().is_some_and(|&(_, end)| end > cd_offset)
-        {
+        let mut at = 0u64;
+        for (i, &(start, end, descriptor)) in spans.iter().enumerate() {
+            let next = spans.get(i + 1).map_or(cd_offset, |s| s.0);
+            let after = next.checked_sub(end);
+            let tiles = start == at
+                && match after {
+                    Some(0) => !descriptor,
+                    Some(12 | 16) => descriptor,
+                    _ => false,
+                };
+            if !tiles {
+                return Ok(None);
+            }
+            at = next;
+        }
+        if spans.is_empty() && cd_offset != 0 {
             return Ok(None);
         }
         Ok(Some(out))
@@ -594,7 +626,7 @@ impl Archive {
             return None;
         }
         let raw = Timed {
-            inner: reader.stream_from(data_at).take(m.compressed),
+            inner: reader.stream_range(data_at, m.compressed),
             clock,
         };
         Some(if m.method == 8 {
@@ -683,11 +715,19 @@ impl Archive {
     /// `limit` of them, or the end: the early stop a type needs to read
     /// no further than a native type would. `End::Error` carries the
     /// members read before the archive could not be read on.
+    ///
+    /// With `verify` (story 10.1, code review F252), each regular file is
+    /// also read to its end within the walk's bound, so a zip member whose
+    /// bytes are not the size and CRC its central directory declares (a
+    /// bomb that lies about its size), or that cannot be read at all
+    /// (encrypted, an unknown method), ends the walk with `"error"`.
+    /// Without it a zip listing unpacks nothing.
     pub fn entries(
         &mut self,
         limit: Option<usize>,
         until: Option<&str>,
         inflate: u64,
+        verify: bool,
         charge: &mut dyn Charge,
     ) -> Result<(Vec<Entry>, &'static str), HostFault> {
         if limit == Some(0) {
@@ -695,7 +735,15 @@ impl Archive {
         }
         let mut out = Vec::new();
         let mut why = "complete";
-        let end = self.walk(inflate, charge, &mut |e, _| {
+        let mut bad = false;
+        let end = self.walk(inflate, charge, &mut |e, r| {
+            if verify
+                && e.kind == "file"
+                && std::io::copy(r, &mut std::io::sink()).ok() != Some(e.size)
+            {
+                bad = true;
+                return Step::Stop;
+            }
             out.push(e.clone());
             if until.is_some_and(|u| u == e.path) {
                 why = "until";
@@ -708,6 +756,7 @@ impl Archive {
             Step::Next
         })?;
         Ok(match end {
+            _ if bad => (out, "error"),
             End::Complete => (out, "complete"),
             End::Stopped => (out, why),
             End::Error => (out, "error"),
@@ -1137,7 +1186,9 @@ mod tests {
     #[test]
     fn a_walk_that_stops_early_within_the_cap_is_complete() {
         let bytes = tar_gz(&[("a", 512), ("b", 512)]);
-        let (seen, why) = open(bytes).entries(Some(1), None, 1024, &mut Free).unwrap();
+        let (seen, why) = open(bytes)
+            .entries(Some(1), None, 1024, false, &mut Free)
+            .unwrap();
         assert_eq!((seen.len(), why), (1, "limit"));
     }
 
@@ -1361,6 +1412,114 @@ mod tests {
         assert_eq!(open(shared).list(&mut Free).unwrap(), None);
     }
 
+    /// A stored zip of `(name, data)` members, each followed by a data
+    /// descriptor of `descriptor` bytes (0: none; 12 or 16 with general
+    /// bit 3, as Go and Java write them) and preceded by `pad` bytes.
+    fn zip_with(members: &[(&str, &[u8])], descriptor: usize, pad: &[u8]) -> Vec<u8> {
+        let mut out = pad.to_vec();
+        let mut cd = Vec::new();
+        for (name, data) in members {
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let at = out.len() as u32;
+            let flags: u16 = if descriptor > 0 { 8 } else { 0 };
+            let head = |b: &mut Vec<u8>| {
+                b.extend_from_slice(&20u16.to_le_bytes());
+                b.extend_from_slice(&flags.to_le_bytes());
+                b.extend_from_slice(&[0; 6]);
+                b.extend_from_slice(&crc.sum().to_le_bytes());
+                b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+            };
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            head(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            if descriptor == 16 {
+                out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+            }
+            if descriptor > 0 {
+                out.extend_from_slice(&crc.sum().to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            }
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            head(&mut cd);
+            // Comment length, disk, internal and external attributes.
+            cd.extend_from_slice(&[0; 10]);
+            cd.extend_from_slice(&at.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_at = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_at.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Code review 10.1 F254: the members tile the archive up to the
+    /// central directory, so a local header it does not list (a gap, or
+    /// bytes before the first member) makes the zip unreadable; a data
+    /// descriptor (bit 3) is not a gap.
+    #[test]
+    fn zip_members_tile_the_archive() {
+        let members: &[(&str, &[u8])] = &[("a.txt", b"one"), ("b.txt", b"two")];
+        for d in [0, 12, 16] {
+            let mut a = open(zip_with(members, d, b""));
+            assert_eq!(
+                a.list(&mut Free).unwrap().map(|l| l.len()),
+                Some(2),
+                "descriptor {d}"
+            );
+            assert_eq!(
+                a.entries(None, None, MAX_UNPACKED, true, &mut Free)
+                    .unwrap()
+                    .1,
+                "complete",
+                "descriptor {d}"
+            );
+        }
+        // Bytes before the first member: a hidden local header, or a stub.
+        let hidden = zip_with(&[("evil", b"x")], 0, b"");
+        // Its local header, name and data only.
+        let lfh = &hidden[..30 + 4 + 1];
+        assert_eq!(
+            open(zip_with(members, 0, lfh)).list(&mut Free).unwrap(),
+            None
+        );
+        assert_eq!(
+            open(zip_with(members, 0, b"MZ")).list(&mut Free).unwrap(),
+            None
+        );
+        // A descriptor's bytes where none is declared is a gap.
+        let mut gap = zip_with(members, 12, b"");
+        patch_cd(&mut gap, "a.txt", |e| {
+            e[8..10].copy_from_slice(&0u16.to_le_bytes())
+        });
+        assert_eq!(open(gap).list(&mut Free).unwrap(), None);
+    }
+
+    /// Code review 10.1 F253: a member whose mode is a link is a link,
+    /// whatever "made by" says (extract-zip and yauzl read the mode alone).
+    #[test]
+    fn a_link_mode_is_a_link_whatever_made_by_says() {
+        let mut bytes = crate::kit::zip(&[("l", b"/etc/passwd")]);
+        patch_cd(&mut bytes, "l", |e| {
+            e[4..6].copy_from_slice(&20u16.to_le_bytes());
+            e[38..42].copy_from_slice(&((0o120_777u32) << 16).to_le_bytes());
+        });
+        let l = open(bytes).list(&mut Free).unwrap().unwrap();
+        assert_eq!(l[0].kind, "link");
+    }
+
     #[test]
     fn a_zip_member_is_inflated_only_as_far_as_it_is_read() {
         let big = vec![b'x'; 8 << 20];
@@ -1420,14 +1579,14 @@ mod tests {
             crate::kit::zip(&[("a", b"1"), ("b", b"2")]),
         ] {
             let (seen, why) = open(bytes)
-                .entries(Some(0), None, MAX_UNPACKED, &mut Free)
+                .entries(Some(0), None, MAX_UNPACKED, false, &mut Free)
                 .unwrap();
             assert_eq!((seen.len(), why), (0, "limit"));
         }
         // A zip is listed from its central directory: a small `inflate`
         // does not stop a walk that reads no member.
         let zip = crate::kit::zip(&[("a", &[0u8; 4096]), ("b", b"2")]);
-        let (seen, why) = open(zip).entries(None, None, 16, &mut Free).unwrap();
+        let (seen, why) = open(zip).entries(None, None, 16, false, &mut Free).unwrap();
         assert_eq!((seen.len(), why), (2, "complete"));
     }
 
@@ -1486,7 +1645,7 @@ mod tests {
                 assert_eq!(read(&mut a), None, "{format} {second}");
                 assert_eq!(a.sha256("a", &mut Free).unwrap(), None, "{format} {second}");
                 let (_, why) = open(bytes.clone())
-                    .entries(None, None, MAX_UNPACKED, &mut Free)
+                    .entries(None, None, MAX_UNPACKED, false, &mut Free)
                     .unwrap();
                 assert_eq!(why, "error", "{format} {second}");
                 assert_eq!(tree(bytes, ""), None, "{format} {second}");
@@ -1534,7 +1693,7 @@ mod tests {
                     .is_some()
             );
             assert!(a.list(&mut c).unwrap().is_some());
-            a.entries(None, None, MAX_UNPACKED, &mut c).unwrap();
+            a.entries(None, None, MAX_UNPACKED, false, &mut c).unwrap();
             assert_eq!(c.0, once, "{format}: a re-walk was charged again");
             // A new call is charged afresh.
             let mut fresh = Count::default();
@@ -1623,7 +1782,7 @@ mod tests {
                 ..Late::default()
             };
             assert_eq!(
-                a.entries(None, None, MAX_UNPACKED, &mut c),
+                a.entries(None, None, MAX_UNPACKED, false, &mut c),
                 Err(HostFault::Limit("late".into())),
                 "{format}"
             );

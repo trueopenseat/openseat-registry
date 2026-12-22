@@ -19,7 +19,8 @@
           "licence": "MIT",
           "extra": {}
         },
-        "exemptions": []
+        "exemptions": [],
+        "published": false
       }
     }
   },
@@ -43,7 +44,8 @@
           "licence": "GPL-3.0-only",
           "extra": {}
         },
-        "exemptions": []
+        "exemptions": [],
+        "published": false
       }
     }
   },
@@ -74,7 +76,8 @@
           "licence": "MIT",
           "extra": {}
         },
-        "exemptions": []
+        "exemptions": [],
+        "published": false
       }
     }
   },
@@ -94,7 +97,33 @@
         "facts": {
           "purl": "pkg:generic/demo@1.0"
         },
-        "exemptions": []
+        "exemptions": [],
+        "published": false
+      }
+    }
+  },
+  {
+    "name": "decide-copyleft-published-allowed",
+    "function": "decide",
+    "input": {
+      "ctx": {
+        "api": 1,
+        "verdicts": [
+          {
+            "adapter": "osv",
+            "verdict": "clean",
+            "findings": []
+          }
+        ],
+        "facts": {
+          "purl": "pkg:generic/demo@1.0",
+          "name": "demo",
+          "version": "1.0",
+          "licence": "GPL-3.0-only",
+          "extra": {}
+        },
+        "exemptions": [],
+        "published": true
       }
     }
   }

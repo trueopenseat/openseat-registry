@@ -1,0 +1,23 @@
+{
+  "ok": {
+    "extra": {
+      "agents": [],
+      "commands": [
+        "clean",
+        "summarise"
+      ],
+      "description": "Tools for CSV data",
+      "hooks": [],
+      "mcp_servers": [
+        "csv-db"
+      ],
+      "root": "data-tools/",
+      "scripts": [],
+      "skills": []
+    },
+    "licence": "MIT",
+    "name": "data-tools",
+    "purl": "pkg:generic/data-tools@1.0.0",
+    "version": "1.0.0"
+  }
+}
