@@ -62,8 +62,21 @@ async fn start(
     at: Option<i64>,
     extra: &str,
 ) -> (Reg, Arc<OffsetClock>, String) {
+    start_leasing(b, minors, at, extra, "2s").await
+}
+
+/// [`start`] with leases of `ttl` (a test that holds a build while the
+/// host is loaded needs more than 2 s between heartbeats).
+async fn start_leasing(
+    b: Backend,
+    minors: &[&str],
+    at: Option<i64>,
+    extra: &str,
+    ttl: &str,
+) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
-    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
+    let timed = FAST.replace("lease_ttl = \"2s\"", &format!("lease_ttl = \"{ttl}\""));
+    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), &timed).await;
     text.push_str(&build_section(minors, extra));
     let now = registry_types::time::now_ms();
     let clock = Arc::new(OffsetClock::at(at.unwrap_or(now)));
@@ -670,7 +683,7 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start(b, &[m], Some(at), "").await;
+        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "15s").await;
         hosted(&reg, "internal-r").await;
         for p in ["xmltool", "xmltool2"] {
             let src = build::source_with(p, "1.0.0", "SystemRequirements: libxml2\n", code);
@@ -1231,7 +1244,7 @@ async fn a_binary_no_repository_takes_fails_its_key() {
 async fn binaries_need_their_dependencies_published() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start(b, &["4.5"], None, "").await;
+        let (reg, _, _) = start_leasing(b, &["4.5"], None, "", "15s").await;
         for r in ["one", "two"] {
             hosted(&reg, r).await;
         }
@@ -1280,8 +1293,18 @@ async fn binaries_need_their_dependencies_published() {
         fake.hold();
         let r2 = runner.clone();
         let first = tokio::spawn(async move { r2.run_once("5s").await });
-        while fake.waiting() == 0 {
+        for _ in 0..500 {
+            if fake.waiting() == 1 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if fake.waiting() != 1 {
+            fake.release();
+            panic!(
+                "the first build never started: {:?}",
+                reg.jobs("build").await
+            );
         }
         let r = reg.transition(&base, "quarantine").await;
         assert_eq!(r.status, StatusCode::OK, "{}", build::text(&r));
