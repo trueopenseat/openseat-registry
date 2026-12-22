@@ -32,6 +32,7 @@
 //! OpenSSL or aws-lc-rs as its crypto backend (the workspace is on ring)
 //! and does not check the inclusion proof or SET (story 7.2 plan).
 
+pub mod bundle;
 pub mod cert;
 pub mod der;
 pub mod root;
@@ -111,9 +112,29 @@ fn malformed(d: impl Into<String>) -> Failure {
 /// What the attestation must be about.
 #[derive(Clone, Debug)]
 pub struct Expect<'a> {
+    /// The subject's name: the file name (PEP 740), or the package URL
+    /// npm provenance names (`pkg:npm/%40acme/utils@1.0.0`; E08 story 8.2).
     pub filename: &'a str,
-    pub sha256: [u8; 32],
+    pub digest: SubjectDigest,
     pub predicate_types: &'a [&'a str],
+}
+
+/// The digest the statement's one subject must carry: PEP 740 names a
+/// file by `sha256`, npm provenance a tarball by `sha512` (E08 story 8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubjectDigest {
+    Sha256([u8; 32]),
+    Sha512([u8; 64]),
+}
+
+impl SubjectDigest {
+    /// The in-toto `digest` key and the lowercase hex value.
+    fn key_and_hex(&self) -> (&'static str, String) {
+        match self {
+            SubjectDigest::Sha256(d) => ("sha256", hex::encode(d)),
+            SubjectDigest::Sha512(d) => ("sha512", hex::encode(d)),
+        }
+    }
 }
 
 /// Who signed, as Fulcio recorded it in the certificate.
@@ -688,16 +709,17 @@ pub fn verify(att: &Value, root: &TrustRoot, expect: &Expect<'_>) -> Result<Veri
         return Err(fail(
             reason::SUBJECT,
             format!(
-                "the subject `{}` is not the file `{}`",
+                "the subject `{}` is not `{}`",
                 subject["name"].as_str().unwrap_or_default(),
                 expect.filename
             ),
         ));
     }
-    if subject["digest"]["sha256"].as_str() != Some(hex::encode(expect.sha256).as_str()) {
+    let (alg, want) = expect.digest.key_and_hex();
+    if subject["digest"][alg].as_str() != Some(want.as_str()) {
         return Err(fail(
             reason::SUBJECT,
-            "the subject's sha256 is not the file's",
+            format!("the subject's {alg} is not that of the uploaded bytes"),
         ));
     }
 

@@ -86,13 +86,61 @@ from time to time (`aws s3api list-multipart-uploads`,
 
 ## Attestations (preview): the Sigstore trust root
 
-PEP 740 attestation verification is a **preview** in 1.0 (owner decision,
-ADR-006). It stays a preview until an external security review is done.
-The Integrity API marks every response with
-`x-openseat-preview: pep740-attestations`. To turn it off, set
-`[attestations] enabled = false`. Uploads that carry attestations are then
-refused (`attestation.invalid`, reason `disabled`), and no `provenance` is
-listed or served.
+PEP 740 attestation verification and npm provenance (`npm publish
+--provenance`) are a **preview** in 1.0 (owner decision, ADR-006). They
+stay a preview until an external security review is done. The Integrity
+API marks every response with `x-openseat-preview: pep740-attestations`,
+and npm's attestations endpoint (`/-/npm/v1/attestations/…`) with
+`x-openseat-preview: npm-provenance`. To turn both off, set
+`[attestations] enabled = false`. Uploads and `npm publish` requests that
+carry attestations are then refused (`attestation.invalid`, reason
+`disabled`), and no `provenance` is listed or served.
+
+Turning the switch off (or on) changes what new renders list, not what
+is already rendered. Index pages and packuments rendered before keep
+pointing at provenance (an npm version's `dist.attestations`, a Simple API
+file's `provenance`) until their package is rendered again (its next
+upload, dist-tag or deprecation). Until then the link answers 404, and
+`npm audit signatures` reports that package's attestation as missing.
+
+npm provenance in this preview (code review 8.2): bundles from GitHub
+Actions jobs, predicate `https://slsa.dev/provenance/v1`, Rekor `dsse`
+entries (npm 11 and later; npm 12 is tested). npm 10 and earlier send
+Rekor `intoto` entries, and a GitLab CI job sends an SLSA v0.2 statement:
+both are refused (`attestation.invalid`, reasons `unsupported` and
+`malformed`), and the refusal refuses the whole publish. Publish without
+`--provenance` from those.
+
+**Trusted publishing from GitHub Actions with npm.** This release exchanges
+a job's OIDC id-token at `/oauth/token`; npm itself is given the result as
+its token:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write          # the job may request an id-token
+steps:
+  - uses: actions/setup-node@v4
+    with: { node-version: 22 }
+  - run: npm install -g npm@11   # provenance needs npm 11 or later
+  - name: Exchange the id-token for a registry token
+    run: |
+      ID_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+        "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=openseat-registry" | jq -r .value)
+      TOKEN=$(curl -sS -X POST https://registry.example.org/oauth/token \
+        -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+        -d subject_token_type=urn:ietf:params:oauth:token-type:id_token \
+        --data-urlencode "subject_token=$ID_TOKEN" | jq -r .access_token)
+      echo "::add-mask::$TOKEN"
+      echo "NODE_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+  - run: npm publish --provenance
+    # .npmrc: registry=https://registry.example.org/<org>/<repo>/
+    #         //registry.example.org/<org>/<repo>/:_authToken=${NODE_AUTH_TOKEN}
+```
+
+npm 11.5 and later, run with no token, try npm's own tokenless exchange
+(`/-/npm/v1/oidc/token/exchange/package/{name}`), which this release does
+not serve: give npm the token as above.
 
 Verification is offline. It runs against a Sigstore `trusted_root.json`
 pinned in the release, read from `tuf-repo-cdn.sigstore.dev` on 2026-12-21.
@@ -131,6 +179,23 @@ it once a minute.
   pass: that is the sign of a rotation the root does not know yet.
 
 An automatic TUF refresh is deferred (it would never run at upload time).
+
+## Limits: package documents
+
+`[limits] max_package_doc` (default `64MiB`; `0B` is refused at load)
+bounds every package's index documents, for every repository type: an
+upload whose manifest would take its package's largest stored document
+past it is refused `413 request.too_large`, detail `{limit, package}`, and
+nothing is staged. An npm deprecation message (`npm deprecate`) or a new
+dist-tag counts against it too. Existing PyPI, CRAN, Bioconductor and
+Starlark repositories get the rule as well: raise it before upgrading if a
+package's documents are larger.
+
+A package document (`npm publish`) holds its tarball in memory, base64 and
+decoded (about 2.4 times `limits.max_upload`), so it takes one of the
+`limits.max_concurrent_uploads` permits before its body is read, as a raw
+upload does; over the limit the client is told to retry (`503
+request.busy`, `Retry-After`).
 
 ## CI
 

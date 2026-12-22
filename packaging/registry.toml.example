@@ -66,10 +66,20 @@ roles = ["serve", "scheduler"]
 # ]
 # refresh = "6h"
 
-# --- PEP 740 attestations (preview; packaging/README.md, "Attestations") ----
+# --- Limits (packaging/README.md, "Limits: package documents") ------------
+# [limits]
+# max_upload = "1GiB"
+# max_concurrent_uploads = 4
+# # Every type: an upload, npm deprecation message or dist-tag that would
+# # grow a package's documents past this is refused 413.
+# max_package_doc = "64MiB"
+
+# --- PEP 740 attestations and npm provenance (preview; packaging/README.md,
+# "Attestations") ---------------------------------------------------------
 # [attestations]
-# # Preview in 1.0 (ADR-006). On by default; off refuses uploads carrying
-# # attestations and serves no provenance.
+# # Preview in 1.0 (ADR-006). On by default; off refuses uploads and npm
+# # publishes carrying attestations and serves no provenance (pages
+# # rendered before keep their links until re-rendered; see the README).
 # enabled = true
 # # A newer Sigstore trust root after a key rotation (see the README).
 # # trusted_root = "/etc/openseat-registry/sigstore-trusted-root.json"

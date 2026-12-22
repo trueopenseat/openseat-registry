@@ -791,14 +791,26 @@ mod tests {
     /// A stand-in for podman: `run` does what `$FAKE_RUN` says, every
     /// other command succeeds.
     fn fake_cli(dir: &std::path::Path, run: &str) -> CliEngine {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
         let path = dir.join("podman");
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\nif [ \"$1\" = run ]; then\n{run}\nfi\nexit 0\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A child shell writes the script: had this process opened it for
+        // writing, another test thread's fork could inherit that descriptor
+        // and running the script would fail with ETXTBSY ("Text file busy",
+        // seen on CI).
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat >\"$0\" && chmod 755 \"$0\""])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                format!("#!/bin/sh\nif [ \"$1\" = run ]; then\n{run}\nfi\nexit 0\n").as_bytes(),
+            )
+            .unwrap();
+        assert!(sh.wait().unwrap().success(), "writing {}", path.display());
         CliEngine::podman(path)
     }
 
