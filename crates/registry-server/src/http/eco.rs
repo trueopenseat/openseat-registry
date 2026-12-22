@@ -1236,7 +1236,14 @@ async fn form_upload(
             Ok(a) => a,
             Err(super::attest::Refusal::Attestation(f)) => {
                 return Err(attestation_rejected(
-                    state, c, r, &package, version, &filename, declared, &f,
+                    state,
+                    c,
+                    r,
+                    &package,
+                    version,
+                    &filename,
+                    declared,
+                    (&f, None),
                 )
                 .await);
             }
@@ -1360,14 +1367,18 @@ pub(super) async fn attestation_rejected(
     version: &str,
     filename: &str,
     declared: Option<Digest>,
-    f: &openseat_sigstore::Failure,
+    (f, hint): (&openseat_sigstore::Failure, Option<&str>),
 ) -> Error {
-    let detail = serde_json::json!({
+    let mut detail = serde_json::json!({
         "filename": filename,
         "version": version,
         "reason": f.reason,
         "problem": f.detail,
     });
+    // What to do about it, when the refusal knows (code review 8.2 F105).
+    if let Some(h) = hint {
+        detail["hint"] = serde_json::json!(h);
+    }
     // The subject is the artifact's declared digest, as
     // `attestation.recorded`'s is; without one, the repository (code
     // review F32).
@@ -1398,10 +1409,16 @@ pub(super) async fn attestation_rejected(
     }
     Error::new(
         RegistryCode::AttestationInvalid,
-        format!(
-            "the attestation of `{filename}` does not verify: {}",
-            f.detail
-        ),
+        match hint {
+            Some(h) => format!(
+                "the attestation of `{filename}` does not verify: {}; {h}",
+                f.detail
+            ),
+            None => format!(
+                "the attestation of `{filename}` does not verify: {}",
+                f.detail
+            ),
+        },
     )
     .with_detail(detail)
 }

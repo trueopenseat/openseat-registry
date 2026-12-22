@@ -370,6 +370,22 @@ pub(super) async fn verify_npm(
     .await
 }
 
+/// What a refusal of npm 9.5–10.x provenance says to do (code review
+/// 8.2 F105): those clients sign with Rekor `intoto` entries, which this
+/// release does not verify.
+pub(super) const NPM_INTOTO_HINT: &str = "provenance signed by npm older than 11 (Rekor intoto entries) is not verified by this release; upgrade npm to 11 or later, or publish without --provenance";
+
+/// The hint a refusal `f` of `bundles` carries: [`NPM_INTOTO_HINT`] when
+/// it is `unsupported` and a bundle's transparency entry is `intoto`.
+pub(super) fn npm_hint(bundles: &[Value], f: &Failure) -> Option<&'static str> {
+    let intoto = bundles.iter().any(|b| {
+        b["verificationMaterial"]["tlogEntries"]
+            .as_array()
+            .is_some_and(|es| es.iter().any(|e| e["kindVersion"]["kind"] == "intoto"))
+    });
+    (f.reason == reason::UNSUPPORTED && intoto).then_some(NPM_INTOTO_HINT)
+}
+
 /// npm provenance's predicate type (npm 9.5 and later).
 pub(super) const NPM_PREDICATE_TYPES: &[&str] = &[SLSA_PROVENANCE_V1];
 

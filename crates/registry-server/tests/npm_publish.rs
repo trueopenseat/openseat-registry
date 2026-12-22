@@ -1354,3 +1354,66 @@ async fn provenance_turned_off_is_neither_served_nor_listed() {
         reg.stop().await;
     }
 }
+
+/// Code review 8.2 F105: provenance from npm 9.5–10.x (Rekor `intoto`
+/// entries; the fuzz seed `intoto-0.0.2`) refuses the whole publish
+/// `400 attestation.invalid`, reason `unsupported`, audited, nothing
+/// staged, and says what to do (`detail.hint`, also in the message). An
+/// unsupported bundle of another kind carries no hint.
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_10_provenance_is_refused_with_a_hint() {
+    for b in backends() {
+        let sig = TestSigstore::new();
+        let ci = CiIssuer::start().await;
+        let (reg, _scan) = start_attested(b, &sig, &ci, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../openseat-sigstore");
+        let tgz = std::fs::read(root.join("tests/data/sigstore-core-4.0.2.tgz")).unwrap();
+        let seed = std::fs::read(root.join("fuzz/seeds/bundle/intoto-0.0.2")).unwrap();
+        // The seed's first byte is the fuzz target's mode.
+        let intoto: Value = serde_json::from_slice(&seed[1..]).unwrap();
+        assert_eq!(
+            intoto["verificationMaterial"]["tlogEntries"][0]["kindVersion"]["kind"],
+            "intoto"
+        );
+        let manifest = registry_eco_npm::tarball::read(
+            &registry_repo::types::ArchiveReader::from_bytes(tgz.clone()),
+        )
+        .unwrap()
+        .manifest;
+        let gh = attest::github_token_for(&reg, &attest::sigstore_js_claims()).await;
+        let send = |bundle: Value| {
+            let body = registry_eco_npm::fixture::publish_body(
+                &Value::Object(manifest.clone()),
+                &tgz,
+                &["latest"],
+                Some(&bundle),
+            );
+            let (reg, gh) = (&reg, gh.clone());
+            async move { put_doc(reg, "js", &gh, "@sigstore/core", &body).await }
+        };
+        let seq = reg.last_seq().await;
+        let r = send(intoto.clone()).await;
+        npm_error(&r, StatusCode::BAD_REQUEST, "attestation.invalid");
+        let o = &r.json()["openseat"];
+        assert_eq!(o["reason"], "unsupported", "{o}");
+        let hint = o["hint"].as_str().unwrap_or_else(|| panic!("no hint: {o}"));
+        assert!(hint.contains("npm older than 11"), "{hint}");
+        assert!(r.json()["error"].as_str().unwrap().contains(hint));
+        assert!(events_of(&reg, seq, "artifact.staged").await.is_empty());
+        let rejected = events_of(&reg, seq, "attestation.rejected").await;
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert_eq!(rejected[0]["payload"]["reason"], "unsupported");
+        // Another unsupported bundle: no hint.
+        let mut v01 = intoto;
+        v01["verificationMaterial"]["tlogEntries"][0]["kindVersion"] =
+            json!({"kind": "dsse", "version": "0.0.1"});
+        v01["mediaType"] = json!("application/vnd.dev.sigstore.bundle+json;version=0.1");
+        let r = send(v01).await;
+        npm_error(&r, StatusCode::BAD_REQUEST, "attestation.invalid");
+        assert_eq!(r.json()["openseat"]["reason"], "unsupported");
+        assert!(r.json()["openseat"].get("hint").is_none(), "{}", r.json());
+        reg.stop().await;
+    }
+}

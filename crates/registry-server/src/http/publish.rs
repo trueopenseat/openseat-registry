@@ -189,7 +189,7 @@ pub(super) async fn publish_file(
                         &up.version,
                         &up.filename,
                         up.declared,
-                        &f,
+                        (&f, super::attest::npm_hint(&d.attestations, &f)),
                     )
                     .await);
                 }

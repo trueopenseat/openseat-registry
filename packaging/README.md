@@ -111,6 +111,37 @@ both are refused (`attestation.invalid`, reasons `unsupported` and
 `malformed`), and the refusal refuses the whole publish. Publish without
 `--provenance` from those.
 
+**Trusted publishing from GitHub Actions with npm.** This release exchanges
+a job's OIDC id-token at `/oauth/token`; npm itself is given the result as
+its token:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write          # the job may request an id-token
+steps:
+  - uses: actions/setup-node@v4
+    with: { node-version: 22 }
+  - run: npm install -g npm@11   # provenance needs npm 11 or later
+  - name: Exchange the id-token for a registry token
+    run: |
+      ID_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+        "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=openseat-registry" | jq -r .value)
+      TOKEN=$(curl -sS -X POST https://registry.example.org/oauth/token \
+        -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+        -d subject_token_type=urn:ietf:params:oauth:token-type:id_token \
+        --data-urlencode "subject_token=$ID_TOKEN" | jq -r .access_token)
+      echo "::add-mask::$TOKEN"
+      echo "NODE_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+  - run: npm publish --provenance
+    # .npmrc: registry=https://registry.example.org/<org>/<repo>/
+    #         //registry.example.org/<org>/<repo>/:_authToken=${NODE_AUTH_TOKEN}
+```
+
+npm 11.5 and later, run with no token, try npm's own tokenless exchange
+(`/-/npm/v1/oidc/token/exchange/package/{name}`), which this release does
+not serve: give npm the token as above.
+
 Verification is offline. It runs against a Sigstore `trusted_root.json`
 pinned in the release, read from `tuf-repo-cdn.sigstore.dev` on 2026-12-21.
 A Sigstore key rotation (Fulcio, Rekor or CT) makes every attestation signed
