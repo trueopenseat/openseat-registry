@@ -534,7 +534,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // once per plan, and not again where this
                         // repository holds it already (story 6.2 review
                         // F204).
-                        if published.insert(key.clone()) && !self.holds_binary(repo, &k).await? {
+                        if published.insert(key.clone())
+                            && !self
+                                .holds_binary(repo, (&k.package, &k.version, &k.target, &k.r_minor))
+                                .await?
+                        {
                             match self.publish_key(&k).await {
                                 Ok(_) => {}
                                 // A dependency's reuse failing leaves the
@@ -550,6 +554,21 @@ impl<S: Store + Send + Sync> Builds<S> {
                     }
                     Some(_) => {
                         tracing::info!(%key, "a failed build key is not built again until an input changes");
+                    }
+                    None if self
+                        .holds_binary(repo, (&n.input.package, &n.input.version, &t.name, minor))
+                        .await? =>
+                    {
+                        // Story 6.2 review F243 (interim for owner item
+                        // F244): this repository holds a binary under the
+                        // file name already, which keeps its first binary
+                        // (INV-3), so a new key here (a LinkingTo change, a
+                        // new image) would be built and never served. It
+                        // counts as built for its dependants: their
+                        // dependencies install from source.
+                        tracing::info!(repo = %repo.id, %key, package = %n.input.package, event = "build.rebuild_skipped", "not rebuilt: the file name holds a binary already");
+                        keys.insert(name, (key, Some(BuildState::Built)));
+                        continue;
                     }
                     None => {
                         let mut waits: Vec<BuildDep> = Vec::new();
@@ -639,16 +658,15 @@ impl<S: Store + Send + Sync> Builds<S> {
 
     /// Whether `repo` holds `k`'s binary file already (any state: a file
     /// name keeps its first binary, INV-3).
-    async fn holds_binary(&self, repo: &Repository, k: &BuildKey) -> Result<bool> {
-        let file = format!(
-            "{}/{}/{}",
-            k.target,
-            k.r_minor,
-            source_filename(&k.package, &k.version)
-        );
+    async fn holds_binary(
+        &self,
+        repo: &Repository,
+        (package, version, target, minor): (&str, &str, &str, &str),
+    ) -> Result<bool> {
+        let file = format!("{target}/{minor}/{}", source_filename(package, version));
         Ok(self
             .store
-            .current_decision_for_file(repo.id, &k.package, &k.version, &file)
+            .current_decision_for_file(repo.id, package, version, &file)
             .await?
             .is_some())
     }

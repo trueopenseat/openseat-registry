@@ -37,8 +37,9 @@
 
 - **A rebuilt R binary does not replace a published one.** A binary's file
   name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
-  new version, its dependants are built again under new cache keys, and the
-  new binaries reach only repositories that do not hold one yet. A binary
+  new version, its dependants get new cache keys, which are built only for
+  repositories that do not hold a binary under that file name yet (a
+  repository that holds one is not rebuilt: `build.rebuild_skipped`). A binary
   built with a dependency quarantined since is refused (`403
   artifact.quarantined`) until that dependency is cleared: a rebuild of a
   package that only `Depends` on or `Imports` the dependency has the same

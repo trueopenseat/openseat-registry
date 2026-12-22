@@ -444,7 +444,10 @@ async fn crit3_failures_propagate_instead_of_retrying() {
 
 /// Crit 4 (R2): binaries of `linker` (LinkingTo `rcpplike`) and
 /// `importer` (Imports it) exist; `rcpplike` 1.1 is published: `linker`
-/// is built again under a new cache key, `importer` is not.
+/// gets a new cache key, `importer` does not. Where its file name holds a
+/// binary already the new key is not built (INV-3; story 6.2 review F243,
+/// owner item F244) and a dependant counts it as built; where the name is
+/// free (a second repository) it is built and published.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
     for b in backends() {
@@ -484,6 +487,40 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
         assert_eq!(replans(&st.builds.plan(&replan).await.unwrap()), 0);
 
         publish(&reg, "internal-r", "rcpplike", "1.1", "").await;
+        wait_builds(&reg, 30, |j| of(j, "rcpplike").len() == 2).await;
+        quiet(&reg).await;
+        let jobs = reg.jobs("build").await;
+        // Story 6.2 review F243: internal-r holds linker's binary under its
+        // file name, which keeps its first binary (INV-3): the new key
+        // would never be served there, so it is not built there.
+        assert_eq!(of(&jobs, "linker").len(), 1, "{jobs:#?}");
+        assert_eq!(
+            of(&jobs, "importer").len(),
+            1,
+            "an Imports dependant is not rebuilt"
+        );
+        // A dependant published now: the skipped key counts as built for
+        // it (its dependencies install from source), so it waits only on
+        // rcpplike 1.1, not blocked by a key nobody builds; it is built
+        // below.
+        publish(&reg, "internal-r", "linkuser", "1.0", "Imports: linker\n").await;
+        let jobs = wait_builds(&reg, 30, |j| of(j, "linkuser").len() == 1).await;
+        quiet(&reg).await;
+        let jobs = if of(&jobs, "linkuser")[0]["state"] == "queued" {
+            jobs
+        } else {
+            reg.jobs("build").await
+        };
+        let user = one(&jobs, "linkuser");
+        assert_eq!(user["state"], "queued", "{user}");
+        assert!(user["result"].is_null(), "{user}");
+
+        // Where the file name is free (a second repository holding the
+        // same sources), linker is built under the new cache key and
+        // published.
+        hosted(&reg, "second-r").await;
+        publish(&reg, "second-r", "rcpplike", "1.1", "").await;
+        publish(&reg, "second-r", "linker", "1.0", "LinkingTo: rcpplike\n").await;
         wait_builds(&reg, 30, |j| of(j, "linker").len() == 2).await;
         quiet(&reg).await;
         let jobs = reg.jobs("build").await;
@@ -494,18 +531,19 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
             .find(|j| j["idempotency_key"] != linker_key)
             .unwrap();
         assert_eq!(new["payload"]["linking_to"]["rcpplike"], "1.1");
-        assert_eq!(
-            of(&jobs, "importer").len(),
-            1,
-            "an Imports dependant is not rebuilt"
-        );
+        assert_eq!(of(&jobs, "importer").len(), 1);
         assert_eq!(of(&jobs, "rcpplike").len(), 2);
         // The new key is built after rcpplike 1.1.
-        assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("rcpplike"));
-        assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("linker"));
-        assert!(run_one(&reg, &runner).await.is_none());
-        // INV-3: the file name keeps its first binary; the new key's binary
-        // is recorded (provenance) but not published over it.
+        let mut built = Vec::new();
+        while let Some(p) = run_one(&reg, &runner).await {
+            built.push(p);
+        }
+        let at = |p: &str| built.iter().position(|b| b == p).unwrap();
+        assert!(at("rcpplike") < at("linker"), "{built:?}");
+        assert!(built.contains(&"linkuser".to_owned()), "{built:?}");
+        let canonical = binary_path("second-r", "4.5", "linker", "1.0");
+        wait_text(&reg, &canonical, 30, |_| true).await;
+        // INV-3: internal-r keeps its first binary.
         assert_eq!(binaries(&reg, "internal-r", "linker").await.len(), 1);
         reg.stop().await;
     }
