@@ -217,7 +217,9 @@
         "gzip_key",
         "key",
         "media_type",
-        "separator"
+        "prefix",
+        "separator",
+        "suffix"
       ],
       "param_keys": [
         "form",

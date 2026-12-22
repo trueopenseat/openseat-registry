@@ -1007,6 +1007,17 @@ mod tests {
     /// The key lists the surface check records are the ones the parser
     /// takes: every method and kind parses, every name key is known.
     #[test]
+    fn aggregate_frames_are_bounded_strings() {
+        let agg = |prefix: Json| {
+            declared(json!({ "aggregates": [{"key": "a.json", "media_type": "t", "prefix": prefix}] }))
+        };
+        let m = parse(&agg(json!("{\"name\":\"{org}-{repo}\",\"plugins\":[")), &Apis::HOST).unwrap();
+        assert_eq!(m.manifest.aggregates[0].suffix, "");
+        assert!(parse(&agg(json!(1)), &Apis::HOST).is_err());
+        assert!(parse(&agg(json!("x".repeat(MAX_AGGREGATE_FRAME + 1))), &Apis::HOST).is_err());
+    }
+
+    #[test]
     fn the_recorded_keys_are_the_parsers() {
         for m in ROUTE_METHODS {
             for k in ROUTE_KINDS {
@@ -1042,7 +1053,9 @@ mod tests {
         assert_eq!(all.len(), MANIFEST_KEYS.len());
         parse(&all, &Apis::HOST).unwrap();
         // Story 5.1: a blob route's `filename`, an aggregate's every key.
-        let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n"});
+        // Story 10.1: its frame.
+        let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n",
+                         "prefix": "[{org}/{repo}:", "suffix": "]"});
         assert_eq!(agg.as_object().unwrap().len(), AGGREGATE_KEYS.len());
         let blob = json!({"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
                           "filename": "{package}_{version}.tgz"});
