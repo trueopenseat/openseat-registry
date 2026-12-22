@@ -13,6 +13,7 @@ archive = struct(
     read = lambda path, max = None, inflate = None: _host("archive.read", path, max = max, inflate = inflate),
     sha256 = lambda path: _host("archive.sha256", path),
     git_tree_hash = lambda prefix = "": _host("archive.git_tree_hash", prefix),
+    text = lambda max = None: _host("archive.text", max = max),
 )
 
 parse = struct(

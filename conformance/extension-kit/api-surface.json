@@ -35,6 +35,9 @@
         "archive.sha256": [
           "path"
         ],
+        "archive.text": [
+          "max=None"
+        ],
         "artifact": [
           "package",
           "version",
@@ -110,7 +113,8 @@
         "code",
         "extra",
         "lowercase",
-        "max_len"
+        "max_len",
+        "namespace"
       ],
       "route_keys": [
         "filename",
