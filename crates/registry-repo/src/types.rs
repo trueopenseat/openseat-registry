@@ -160,10 +160,6 @@ pub trait UpstreamCodec: Send + Sync {
     fn fetch_check(&self, _meta: &Value) -> Option<Box<dyn FetchCheck>> {
         None
     }
-    /// What one package's observations become after an index sync:
-    /// `current` from the index, `known` as recorded before. The default
-    /// keeps what the index lists; a type whose index omits older files
-    /// that stay downloadable (CRAN's `Archive/`) carries them over.
     /// Native only (story 9.2): an index document that only names the
     /// indexes to read (a Pkg server's `registries`: one registry tarball
     /// path per line). `Some(hrefs)`, each resolved against `url` and read
@@ -179,6 +175,10 @@ pub trait UpstreamCodec: Send + Sync {
     fn synthesize(&self, _base: &str, _package: &str) -> Option<Vec<UpstreamEntry>> {
         None
     }
+    /// What one package's observations become after an index sync:
+    /// `current` from the index, `known` as recorded before. The default
+    /// keeps what the index lists; a type whose index omits older files
+    /// that stay downloadable (CRAN's `Archive/`) carries them over.
     fn sync_merge(
         &self,
         _base: &str,
