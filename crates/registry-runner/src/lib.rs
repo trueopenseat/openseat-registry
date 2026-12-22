@@ -1341,6 +1341,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_lease_lost_while_system_requirements_install_starts_no_build() {
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &["libxml2-dev"], 60_000).with(|s| {
+            s.beat = Beat::LeaseLost;
+            s.after = 2;
+        });
+        let engine = fake::FakeEngine::new().sysreqs(0, Duration::from_millis(1500));
+        let end = one(&stub, &engine).await;
+        assert_eq!(end, JobEnd::LeaseLost);
+        // Whatever the install phase was doing, no build starts after the
+        // runner left the job.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let runs = engine.runs();
+        assert_eq!(runs.len(), 1, "only the install phase ran: {runs:#?}");
+        assert!(runs[0].network);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_build_the_registry_calls_off_is_stopped_and_posted_cancelled() {
         let stub = Stub::new("held", &format!("r@{DIGEST}"), &[], 60_000).with(|s| {
             s.beat = Beat::CallOff;
