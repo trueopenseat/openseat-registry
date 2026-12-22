@@ -216,8 +216,8 @@ pub struct Lifecycle<S> {
 }
 
 /// The jobs to enqueue with a decision's publication, or its quarantine
-/// (E06 story 6.2: the binaries built with it are held) (see
-/// [`Lifecycle::publish_jobs`]).
+/// (E06 story 6.2: the binaries built with it are held), given the decision
+/// in the state the transition leaves it in (see [`Lifecycle::publish_jobs`]).
 pub type PublishJobs =
     Arc<dyn Fn(&Repository, &Decision) -> Vec<registry_store::NewJob> + Send + Sync>;
 
@@ -3379,7 +3379,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let m = MembershipId::new();
                 let e = ob.event(added(m, false));
                 if d.derived_from.is_none() {
-                    ob.jobs.extend((self.publish_jobs)(repo, d));
+                    // The hook sees the decision as this transition leaves
+                    // it (story 6.2 review F233).
+                    let after = Decision {
+                        state: DecisionState::Published,
+                        ..d.clone()
+                    };
+                    ob.jobs.extend((self.publish_jobs)(repo, &after));
                 }
                 MembershipOp::Open {
                     id: m,
@@ -3417,7 +3423,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 // E06 story 6.2 (owner decision F92): the binaries built
                 // with this file are held now; their listings follow.
                 if d.derived_from.is_none() {
-                    ob.jobs.extend((self.publish_jobs)(repo, d));
+                    let after = Decision {
+                        state: DecisionState::Quarantined,
+                        ..d.clone()
+                    };
+                    ob.jobs.extend((self.publish_jobs)(repo, &after));
                 }
                 MembershipOp::Close { event: e }
             }

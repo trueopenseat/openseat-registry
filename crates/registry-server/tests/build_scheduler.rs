@@ -22,9 +22,29 @@ use common::sched::{
     wait_builds,
 };
 use registry_runner::fake::FakeEngine;
+use registry_store::{BuildRepo, JobRepo};
 use registry_types::event::priority;
 use registry_types::time::parse_utc_date;
 use reqwest::StatusCode;
+use serde_json::json;
+
+/// The `build.plan` job of a published `decision`, as its publication
+/// queued it, and as a re-plan (a watch, the ranking) would.
+async fn plan_jobs(
+    reg: &common::Reg,
+    decision: &str,
+) -> (registry_store::Job, registry_store::Job) {
+    let job = reg
+        .state()
+        .store
+        .job_by_key("build.plan", &format!("build.plan:{decision}"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut replan = job.clone();
+    replan.payload["replan"] = json!(true);
+    (job, replan)
+}
 
 /// Crit 1 (R5): a client falls back to the source of `appr` on a CRAN
 /// proxy (it Imports `depa` and `depb`, which the proxy has not fetched).
@@ -69,6 +89,23 @@ async fn crit1_a_source_fallback_builds_on_demand_dependencies_first() {
             assert_eq!(j["priority"], priority::BUILD_ON_DEMAND, "{p}");
             assert_eq!(j["payload"]["r_minor"], "4.5", "{p}");
             assert_eq!(parked(j), p == "appr", "{p}: {j}");
+        }
+        // Story 6.2 review F227 (Boundary): what the build planned to
+        // fetch is pre-scan work, below the client's own first fetch.
+        let fetches = reg.jobs("proxy.fetch").await;
+        for p in ["depa", "depb", "appr"] {
+            let f: Vec<_> = fetches
+                .iter()
+                .filter(|j| j["payload"]["package"] == p)
+                .collect();
+            assert!(!f.is_empty(), "{p}: {fetches:#?}");
+            for j in f {
+                if p == "appr" {
+                    assert!(j["priority"].as_i64().unwrap() < priority::PRESCAN, "{j}");
+                } else {
+                    assert_eq!(j["priority"], priority::PRESCAN, "{p}: {j}");
+                }
+            }
         }
         let app = one(&jobs, "appr");
         let deps: Vec<&str> = app["payload"]["deps"]
@@ -116,7 +153,10 @@ async fn crit1_a_source_fallback_builds_on_demand_dependencies_first() {
 /// and the closure of the first (a dependency nobody downloaded, fetched
 /// for it) at the ranked band, the dependency before its dependant; a
 /// hosted build queued meanwhile is leased first. Before 30 days of
-/// downloads exist the configured top list ranks (empty here: nothing).
+/// downloads exist the configured top list ranks (a cranlogs CSV here,
+/// naming `toptwo` only: story 6.2 review F234); each ranking records its
+/// source (F240); downloads older than 30 days no longer rank (F226), and
+/// a package no longer ranked loses its ranked requests (F232).
 #[tokio::test(flavor = "multi_thread")]
 async fn crit2_demand_ranking_builds_the_top_n_plus_closure() {
     for b in backends() {
@@ -126,6 +166,7 @@ async fn crit2_demand_ranking_builds_the_top_n_plus_closure() {
         up.add_package("toptwo", "1.0", "");
         up.add_package("lowone", "1.0", "");
         let top_list = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(top_list.path(), "package,count\n\"toptwo\",1234\n").unwrap();
         let extra = format!(
             "\n[cran.proxy]\ntop_list = \"{}\"\n",
             top_list.path().display()
@@ -176,18 +217,42 @@ async fn crit2_demand_ranking_builds_the_top_n_plus_closure() {
             Some("topone"),
             "{counted:?}"
         );
-        assert!(
-            reg.jobs("build").await.is_empty(),
-            "the empty top list ranked nothing"
+        let rank = |day: &'static str| {
+            let reg = &reg;
+            async move {
+                let jobs = reg
+                    .wait_jobs("build.rank", |j| {
+                        j.iter()
+                            .any(|j| j["payload"]["day"] == day && j["state"] == "done")
+                    })
+                    .await;
+                jobs.into_iter()
+                    .find(|j| j["payload"]["day"] == day)
+                    .unwrap()["result"]
+                    .clone()
+            }
+        };
+        let day0 = rank("2030-03-01").await;
+        assert_eq!(day0["source"], "top_list", "{day0}");
+        assert_eq!(day0["ranked"], 1, "{day0}");
+        let jobs = wait_builds(&reg, 30, |j| of(j, "toptwo").len() == 1).await;
+        quiet(&reg).await;
+        let jobs = if jobs.len() == 1 {
+            jobs
+        } else {
+            reg.jobs("build").await
+        };
+        assert_eq!(
+            jobs.len(),
+            1,
+            "the top list ranked, not the downloads: {jobs:#?}"
         );
 
         // 30 days on: the downloads rank.
         clock.set(t0 + 30 * DAY_MS);
-        reg.wait_jobs("build.rank", |j| {
-            j.iter()
-                .any(|j| j["payload"]["day"] == "2030-03-31" && j["state"] == "done")
-        })
-        .await;
+        let day30 = rank("2030-03-31").await;
+        assert_eq!(day30["source"], "downloads", "{day30}");
+        assert_eq!(day30["ranked"], 2, "{day30}");
         publish(&reg, "internal-r", "hostpkg", "1.0", "").await;
         let jobs = wait_builds(&reg, 60, |j| {
             ["rdep", "topone", "toptwo", "hostpkg"]
@@ -226,6 +291,26 @@ async fn crit2_demand_ranking_builds_the_top_n_plus_closure() {
             |_| true,
         )
         .await;
+        // Day 31: the day-0 downloads left the window; toptwo (downloaded
+        // then only) is no longer ranked and its ranked requests go.
+        assert!(
+            !store
+                .build_requests(repo, "toptwo")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        clock.set(t0 + 31 * DAY_MS);
+        let day31 = rank("2030-04-01").await;
+        assert_eq!(day31["source"], "downloads", "{day31}");
+        assert!(
+            store
+                .build_requests(repo, "toptwo")
+                .await
+                .unwrap()
+                .is_empty(),
+            "{day31}"
+        );
         reg.stop().await;
         up.stop();
     }
@@ -241,8 +326,9 @@ async fn crit3_failures_propagate_instead_of_retrying() {
         let (reg, _clock) = sched::start(b, &["4.5"], "", "", None).await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "brokendep", "1.0", "").await;
+        let mut users = Vec::new();
         for p in ["usera", "userb"] {
-            publish(&reg, "internal-r", p, "1.0", "Imports: brokendep\n").await;
+            users.push(publish(&reg, "internal-r", p, "1.0", "Imports: brokendep\n").await);
         }
         wait_builds(&reg, 30, |j| j.len() == 3).await;
         quiet(&reg).await;
@@ -274,6 +360,22 @@ async fn crit3_failures_propagate_instead_of_retrying() {
         assert!(
             run_one(&reg, &runner).await.is_none(),
             "nothing is attempted"
+        );
+        // Story 6.2 review F241: planned again with the same failed
+        // dependency (the daily ranking re-plans), it is left as it was,
+        // not re-armed and blocked again.
+        let usera_key = one(&jobs, "usera")["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (_, replan) = plan_jobs(&reg, &users[0]).await;
+        let ob = reg.state().builds.plan(&replan).await.unwrap();
+        assert!(
+            !ob.jobs
+                .iter()
+                .any(|j| j.kind == "build" && j.idempotency_key == usera_key),
+            "{:#?}",
+            ob.jobs
         );
         // A dependant published now is blocked at once.
         publish(&reg, "internal-r", "userc", "1.0", "Imports: brokendep\n").await;
@@ -331,7 +433,7 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
     for b in backends() {
         let (reg, _clock) = sched::start(b, &["4.5"], "", "", None).await;
         hosted(&reg, "internal-r").await;
-        publish(&reg, "internal-r", "rcpplike", "1.0", "").await;
+        let rcpplike = publish(&reg, "internal-r", "rcpplike", "1.0", "").await;
         publish(&reg, "internal-r", "linker", "1.0", "LinkingTo: rcpplike\n").await;
         publish(&reg, "internal-r", "importer", "1.0", "Imports: rcpplike\n").await;
         wait_builds(&reg, 30, |j| j.len() == 3).await;
@@ -352,6 +454,17 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
         }
         let before = reg.jobs("build").await;
         let linker_key = one(&before, "linker")["idempotency_key"].clone();
+        // Story 6.2 review F205: only a publication fires the watches (here
+        // linker's, on its LinkingTo dependency); a re-plan of rcpplike
+        // (the daily ranking, a watch of its own) plans nobody else, so
+        // two packages watching each other never re-plan each other.
+        let (published, replan) = plan_jobs(&reg, &rcpplike).await;
+        let replans =
+            |ob: &registry_store::Outbox| ob.jobs.iter().filter(|j| j.kind == "build.plan").count();
+        let st = reg.state();
+        // linker's and importer's (it waited on rcpplike 1.0, unbuilt then).
+        assert_eq!(replans(&st.builds.plan(&published).await.unwrap()), 2);
+        assert_eq!(replans(&st.builds.plan(&replan).await.unwrap()), 0);
 
         publish(&reg, "internal-r", "rcpplike", "1.1", "").await;
         wait_builds(&reg, 30, |j| of(j, "linker").len() == 2).await;
@@ -441,6 +554,30 @@ async fn a_quarantined_dependency_holds_the_binaries_built_with_it() {
             Some("binary")
         );
 
+        // Story 6.2 review F203: a re-plan of depq (the ranking, a watch)
+        // re-renders nobody's listing; its publication does.
+        let (published, replan) = plan_jobs(&reg, &depq).await;
+        let renders = |ob: &registry_store::Outbox| {
+            ob.jobs.iter().filter(|j| j.kind == "index.render").count()
+        };
+        let st = reg.state();
+        assert!(renders(&st.builds.plan(&published).await.unwrap()) > 0);
+        assert_eq!(renders(&st.builds.plan(&replan).await.unwrap()), 0);
+        // Story 6.2 review F200: app's key turns failed after its binary
+        // was published (a repository refused it later): the binary
+        // already published is held all the same.
+        let app_key = one(&reg.jobs("build").await, "app")["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            st.store
+                .fail_build_key(&app_key, &json!({ "class": "compile" }), 0)
+                .await
+                .unwrap()
+        );
+        assert_eq!(reg.get(&canonical).await.status, StatusCode::OK);
+
         let r = reg.transition(&depq, "quarantine").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         for got in [reg.get(&canonical).await, ua_get(&reg, &ppm).await] {
@@ -476,6 +613,322 @@ async fn a_quarantined_dependency_holds_the_binaries_built_with_it() {
             Some("binary")
         );
         wait_text(&reg, &packages, 30, |t| t.contains("Package: app")).await;
+        reg.stop().await;
+    }
+}
+
+/// Story 6.2 review F222 (owner decision F92): the hold reaches a binary
+/// built with the quarantined digest through another package (app ->
+/// mid -> depq), answers with the dependency it holds for, and only a
+/// quarantine in the binary's own repository holds it: the same depq
+/// quarantined in another repository changes nothing here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependency_hold_is_transitive_detailed_and_per_repository() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], "", "", None).await;
+        hosted(&reg, "internal-r").await;
+        hosted(&reg, "other-r").await;
+        let depq = publish(&reg, "internal-r", "depq", "1.0", "").await;
+        let elsewhere = publish(&reg, "other-r", "depq", "1.0", "").await;
+        publish(&reg, "internal-r", "mid", "1.0", "Imports: depq\n").await;
+        publish(&reg, "internal-r", "app", "1.0", "Imports: mid\n").await;
+        wait_builds(&reg, 30, |j| {
+            of(j, "app").len() == 1 && of(j, "mid").len() == 1
+        })
+        .await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        while run_one(&reg, &runner).await.is_some() {}
+        let canonical = binary_path("internal-r", "4.5", "app", "1.0");
+        wait_text(&reg, &canonical, 30, |_| true).await;
+
+        let r = reg.transition(&elsewhere, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(
+            reg.get(&canonical).await.status,
+            StatusCode::OK,
+            "another tenant's quarantine"
+        );
+
+        let r = reg.transition(&depq, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::FORBIDDEN);
+        assert_eq!(got.header("x-openseat-error"), Some("artifact.quarantined"));
+        // The gate's detail (an ecosystem route answers in the type's
+        // text shape): the reason, and the dependency held for.
+        let st = reg.state();
+        let id = reg
+            .admin_get("/api/v1/orgs/default/repos/internal-r")
+            .await
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let repo = registry_store::RepositoryRepo::repository(&st.store, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let gate = |p: &'static str, f: String| {
+            let (st, repo) = (st.clone(), repo.clone());
+            async move {
+                st.lifecycle()
+                    .resolve_download(&repo, p, "1.0", &f, None)
+                    .await
+                    .err()
+                    .unwrap()
+                    .detail
+                    .unwrap()
+            }
+        };
+        let held = gate(
+            "app",
+            format!("{}/4.5/app_1.0.tar.gz", common::build::TARGET),
+        )
+        .await;
+        let src = gate("depq", "depq_1.0.tar.gz".to_owned()).await;
+        assert_eq!(held["reason"], "dependency_quarantined", "{held}");
+        assert_eq!(held["dependency"], src["digest"], "{held} {src}");
+        assert!(held["dependency"].as_str().unwrap().starts_with("sha256:"));
+        // mid's binary is held too (built with depq directly).
+        let mid = reg
+            .get(&binary_path("internal-r", "4.5", "mid", "1.0"))
+            .await;
+        assert_eq!(mid.status, StatusCode::FORBIDDEN);
+        reg.stop().await;
+    }
+}
+
+/// A client falls back to the source of `p` 1.0 on `cran-proxy` (E05's
+/// demand record).
+async fn fallback(reg: &common::Reg, p: &str) {
+    let ppm = ppm_path("cran-proxy", p, "1.0");
+    reg.wait_text(&ppm, |_| true).await;
+    let got = ua_get(reg, &ppm).await;
+    assert_eq!(got.header("x-package-type"), Some("source"), "{p}");
+}
+
+/// Story 6.2 review F210, F209: a proxy plans `appy` and `appx` on demand
+/// with dependencies built earlier in a hosted repository. `depy`'s
+/// binary cannot be published into the proxy (its blob is gone): the plan
+/// goes on and `appy` is built without it. `depx`'s binary is refused by
+/// the proxy (larger than `limits.max_upload`, lowered since), which turns
+/// its key failed in the middle of `appx`'s plan: `appx` is blocked by
+/// it, not built as if it were there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependency_binary_refused_while_planning() {
+    use registry_eco_r::fixture::source_package;
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        for d in ["depx", "depy"] {
+            up.add_package(d, "1.0", "");
+        }
+        up.add_package("appx", "1.0", "Imports: depx\n");
+        up.add_package("appy", "1.0", "Imports: depy\n");
+        let (reg, _clock, text) = sched::start_text(b, &["4.5"], "", "", None).await;
+        hosted(&reg, "internal-r").await;
+        for d in ["depx", "depy"] {
+            sched::publish_bytes(&reg, "internal-r", d, "1.0", source_package(d, "1.0", "")).await;
+        }
+        wait_builds(&reg, 30, |j| j.len() == 2).await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new().pad_binary(64 << 10);
+        let (runner, work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        for _ in 0..2 {
+            run_one(&reg, &runner).await.unwrap();
+        }
+        drop((runner, work));
+        for d in ["depx", "depy"] {
+            wait_text(
+                &reg,
+                &binary_path("internal-r", "4.5", d, "1.0"),
+                30,
+                |_| true,
+            )
+            .await;
+        }
+        let key_of = |jobs: &[serde_json::Value], p: &str| {
+            one(jobs, p)["idempotency_key"].as_str().unwrap().to_owned()
+        };
+        let jobs = reg.jobs("build").await;
+        let (depx, depy) = (key_of(&jobs, "depx"), key_of(&jobs, "depy"));
+        let st = reg.state();
+        let blob = st
+            .store
+            .build_key(&depy)
+            .await
+            .unwrap()
+            .unwrap()
+            .binary
+            .unwrap()
+            .0;
+        let hex = blob.to_string().trim_start_matches("sha256:").to_owned();
+        std::fs::remove_file(
+            reg.blob_dir()
+                .join("sha256")
+                .join(&hex[0..2])
+                .join(&hex[2..4])
+                .join(&hex),
+        )
+        .unwrap();
+        sched::proxy(&reg, "cran-proxy", &up.url).await;
+        fallback(&reg, "appy").await;
+        let jobs = wait_builds(&reg, 60, |j| of(j, "appy").len() == 1).await;
+        let appy = one(&jobs, "appy");
+        assert!(!parked(appy) && appy["state"] == "queued", "{appy}");
+        drop(st);
+
+        // A lower limit from now on.
+        let reg = reg
+            .restart(&format!("{text}\n[limits]\nmax_upload = \"16KiB\"\n"))
+            .await;
+        fallback(&reg, "appx").await;
+        let jobs = wait_builds(&reg, 60, |j| {
+            of(j, "appx").first().is_some_and(|j| j["state"] == "dead")
+        })
+        .await;
+        let appx = one(&jobs, "appx");
+        assert_eq!(
+            appx["result"]["blocked_by"]["cache_key"],
+            depx.as_str(),
+            "{appx}"
+        );
+        assert_eq!(
+            appx["result"]["blocked_by"]["reason"], "key_failed",
+            "{appx}"
+        );
+        assert_eq!(appx["attempts"], 0);
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Story 6.2 review F218 (the story's high-risk check, through the real
+/// planner, the store's waits and a runner): a CRAN-shaped closure — a
+/// LinkingTo hub with a dozen reverse dependencies, an Imports chain, a
+/// dependency cycle and a meta-package over all of them — published in an
+/// order that has dependants before their dependencies. Every key gets
+/// one job, the runner leases each only after the keys of what it needs
+/// are built (cycle members excepted: they are installed, never waited
+/// on), and the queue drains with nothing left parked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cran_shaped_closure_is_built_in_topological_order() {
+    use std::collections::BTreeMap;
+    let mut graph: Vec<(String, String)> = vec![
+        ("meta".into(), String::new()),
+        ("usescyc".into(), "Imports: cyca\n".into()),
+        ("cyca".into(), "Imports: cycb\n".into()),
+        ("cycb".into(), "Imports: cyca\n".into()),
+        (
+            "dplyrish".into(),
+            "Imports: tibbleish, vctrsish, rlangish\nLinkingTo: rcppish\n".into(),
+        ),
+        ("tibbleish".into(), "Imports: vctrsish, rlangish\n".into()),
+        ("vctrsish".into(), "Imports: rlangish\n".into()),
+        ("rlangish".into(), String::new()),
+        ("rcppish".into(), String::new()),
+    ];
+    let mut revs = Vec::new();
+    for i in 0..12 {
+        let name = format!("rev{i}");
+        let extra = if i % 3 == 0 {
+            "Imports: dplyrish\nLinkingTo: rcppish\n".to_owned()
+        } else {
+            "LinkingTo: rcppish\n".to_owned()
+        };
+        graph.insert(1, (name.clone(), extra));
+        revs.push(name);
+    }
+    revs.push("usescyc".into());
+    graph[0].1 = format!("Imports: {}\n", revs.join(", "));
+    let needs: BTreeMap<String, Vec<String>> = graph
+        .iter()
+        .map(|(n, extra)| {
+            let deps = extra
+                .lines()
+                .filter_map(|l| l.split_once(": "))
+                .flat_map(|(_, v)| v.split(", ").map(str::to_owned))
+                .collect::<Vec<_>>();
+            (n.clone(), deps)
+        })
+        .collect();
+    let cycle = |a: &str, b: &str| matches!((a, b), ("cyca", "cycb") | ("cycb", "cyca"));
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], "", "", None).await;
+        hosted(&reg, "cran-like").await;
+        // Dependants first: the meta-package and the reverse dependencies
+        // wait (watches) for what they need.
+        for (name, extra) in &graph {
+            publish(&reg, "cran-like", name, "1.0", extra).await;
+        }
+        let n = graph.len();
+        wait_builds(&reg, 120, |j| {
+            graph.iter().all(|(p, _)| of(j, p).len() == 1)
+        })
+        .await;
+        quiet(&reg).await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), n, "one job per key: {jobs:#?}");
+        // Leasable exactly when everything it needs is built: at the
+        // start, and after each build.
+        // Everything a package reaches (its waits are on all of it).
+        let reach = |p: &str| {
+            let mut seen: Vec<String> = Vec::new();
+            let mut todo: Vec<String> = needs[p].clone();
+            while let Some(q) = todo.pop() {
+                if q != p && !seen.contains(&q) {
+                    todo.extend(needs[&q].iter().cloned());
+                    seen.push(q);
+                }
+            }
+            seen
+        };
+        let released_only_when_ready = |jobs: &[serde_json::Value], built: &[String]| {
+            for p in needs.keys() {
+                let j = one(jobs, p);
+                if j["state"] != "queued" {
+                    continue;
+                }
+                let ready = reach(p).iter().all(|d| built.contains(d) || cycle(p, d));
+                assert_eq!(!parked(j), ready, "{p}: built {built:?}");
+            }
+        };
+        released_only_when_ready(&jobs, &[]);
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        let mut built: Vec<String> = Vec::new();
+        for _ in 0..n {
+            let Some(p) = run_one(&reg, &runner).await else {
+                break;
+            };
+            for d in &needs[&p] {
+                assert!(
+                    built.contains(d) || cycle(&p, d),
+                    "{p} leased before {d}: {built:?}"
+                );
+            }
+            built.push(p);
+            released_only_when_ready(&reg.jobs("build").await, &built);
+        }
+        assert_eq!(built.len(), n, "the queue stalled: {built:?}");
+        assert!(run_one(&reg, &runner).await.is_none());
+        let jobs = reg.jobs("build").await;
+        assert!(
+            jobs.iter().all(|j| j["state"] == "done"),
+            "{:#?}",
+            jobs.iter()
+                .filter(|j| j["state"] != "done")
+                .collect::<Vec<_>>()
+        );
+        wait_text(
+            &reg,
+            &binary_path("cran-like", "4.5", "meta", "1.0"),
+            30,
+            |_| true,
+        )
+        .await;
         reg.stop().await;
     }
 }

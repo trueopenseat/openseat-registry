@@ -103,9 +103,10 @@ async fn crit5_cost_caps_hold() {
             "\n[cran.proxy]\ntop_list = \"{}\"\n",
             top_list.path().display()
         );
-        // A day starting at 10:00 UTC; one CPU-hour a day, one CPU a build.
+        // A day starting at 10:00 UTC; one CPU-hour a day, two CPUs a
+        // build (story 6.2 review F223: the multiplier shows).
         let t0 = parse_utc_date("2030-03-01").unwrap() + 10 * 3_600_000;
-        let build = "max_concurrent = 4\ndaily_cpu_hours = 1.0\ncpus = 1\nranked_top = 2";
+        let build = "max_concurrent = 4\ndaily_cpu_hours = 1.0\ncpus = 2\nranked_top = 2";
         let (reg, clock) = sched::start(b, &["4.5"], build, &extra, Some(t0)).await;
         sched::proxy(&reg, "cran-proxy", &up.url).await;
         hosted(&reg, "internal-r").await;
@@ -130,10 +131,25 @@ async fn crit5_cost_caps_hold() {
         assert!(got.iter().all(|j| package(j).starts_with("hosted")));
         assert!(lease(&reg, 10, "1s").await.is_empty(), "four run at once");
 
-        // An hour on, those four attempts (20 min each, their timeout:
-        // their leases ran out) spent 80 CPU-minutes: past the budget.
+        // Ten seconds on they end (4 x 10 s x 2 CPUs): some spend, below
+        // the budget: the ranked builds lease (F223).
+        clock.set(t0 + 10_000);
+        for j in &got {
+            cancel(&reg, j).await;
+        }
+        let got = lease(&reg, 10, "1s").await;
+        let mut names: Vec<String> = got.iter().map(package).collect();
+        names.sort();
+        assert_eq!(names, ["hosted5", "rankone", "ranktwo"], "below the budget");
+        for j in got.iter().filter(|j| package(j) == "hosted5") {
+            cancel(&reg, j).await;
+        }
+        // An hour on, the two ranked attempts (their leases ran out; each
+        // counts up to its 20 min timeout, at 2 CPUs) bring the day past
+        // 80 CPU-minutes: past the budget (at one CPU each, 40: not).
         clock.set(t0 + 3_600_000);
-        // On demand lifts rankone above the ranked band.
+        // On demand lifts rankone above the ranked band; a hosted build
+        // published now is leased too.
         let ppm = ppm_path("cran-proxy", "rankone", "1.0");
         reg.wait_text(&ppm, |_| true).await;
         assert_eq!(
@@ -144,6 +160,8 @@ async fn crit5_cost_caps_hold() {
             one(j, "rankone")["priority"] == priority::BUILD_ON_DEMAND
         })
         .await;
+        publish(&reg, "internal-r", "hosted6", "1.0", "").await;
+        wait_builds(&reg, 30, |j| !of(j, "hosted6").is_empty()).await;
         // Every hosted and on-demand build is still leased (each is ended
         // at once), the ranked one is not.
         let mut seen: Vec<String> = Vec::new();
@@ -161,11 +179,11 @@ async fn crit5_cost_caps_hold() {
                 seen.push(package(j));
                 cancel(&reg, j).await;
             }
-            // The four leased before the budget ran out end when their
-            // leases do (15 s): let the clock pass them.
+            // Leases taken before end when they run out (15 s): let the
+            // clock pass them.
             clock.set(clock_now(&clock) + 20_000);
         }
-        for p in ["hosted1", "hosted5", "rankone"] {
+        for p in ["hosted6", "rankone"] {
             assert!(seen.contains(&p.to_owned()), "{p}: {seen:?}");
         }
         assert!(
@@ -173,18 +191,38 @@ async fn crit5_cost_caps_hold() {
             "ranked work stops for the day: {seen:?}"
         );
         let jobs = reg.jobs("build").await;
-        assert_eq!(one(&jobs, "ranktwo")["state"], "queued");
-        // The waiting work shows in the queue depth.
-        let mut depth = None;
+        let state = one(&jobs, "ranktwo")["state"].clone();
+        assert!(state == "queued" || state == "failed", "{state}");
+
+        // The waiting work shows in the queue depth (story 6.2 review
+        // F224): queued (a parked one included) and failed build jobs.
+        publish(&reg, "internal-r", "latedep", "1.0", "").await;
+        publish(&reg, "internal-r", "lateapp", "1.0", "Imports: latedep\n").await;
+        wait_builds(&reg, 30, |j| {
+            of(j, "lateapp").first().is_some_and(|j| sched::parked(j))
+        })
+        .await;
+        quiet(&reg).await;
+        let mut last = (None, 0);
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(400)).await;
             provider.force_flush().unwrap();
-            depth = build_queue_depth(&exporter);
-            if depth.is_some_and(|d| d >= 1) {
+            let waiting = reg
+                .jobs("build")
+                .await
+                .iter()
+                .filter(|j| j["state"] == "queued" || j["state"] == "failed")
+                .count();
+            last = (
+                build_queue_depth(&exporter),
+                i64::try_from(waiting).unwrap(),
+            );
+            if last.0 == Some(last.1) {
                 break;
             }
         }
-        assert!(depth.is_some_and(|d| d >= 1), "queue depth {depth:?}");
+        assert!(last.1 >= 3, "ranktwo, latedep, lateapp: {last:?}");
+        assert_eq!(last.0, Some(last.1), "queue depth (gauge, jobs)");
 
         // The next UTC day: ranked builds lease again.
         clock.set(parse_utc_date("2030-03-02").unwrap() + 60_000);

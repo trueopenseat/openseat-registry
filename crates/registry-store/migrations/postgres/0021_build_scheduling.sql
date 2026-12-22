@@ -12,7 +12,8 @@
 -- daily_cpu_hours`). `build_deps` are the dependency digests each built key
 -- was built with (its provenance `deps`), read by the gate: a derived binary
 -- is held while one of them is quarantined in its repository (owner
--- decision F92), filled here from the keys already built.
+-- decision F92), filled here from every key with a provenance (built, or
+-- turned failed after its binary was published: story 6.2 review F200).
 -- Additive: new tables a binary of an older schema ignores. Forward-only:
 -- never edit after a release contains it. The other backend's file of the
 -- same number holds the same logical schema (AD-27). 0018 is reserved;
@@ -62,5 +63,5 @@ INSERT INTO build_deps (cache_key, digest)
     SELECT k.cache_key, d->>'digest'
     FROM build_keys k
     CROSS JOIN LATERAL jsonb_array_elements(COALESCE(k.provenance::jsonb->'deps', '[]'::jsonb)) d
-    WHERE k.state = 'built' AND k.provenance IS NOT NULL AND d->>'digest' IS NOT NULL
+    WHERE k.provenance IS NOT NULL AND d->>'digest' IS NOT NULL
     ON CONFLICT DO NOTHING;

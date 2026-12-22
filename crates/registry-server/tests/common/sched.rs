@@ -65,6 +65,18 @@ pub async fn start(
     extra: &str,
     at: Option<i64>,
 ) -> (Reg, Arc<OffsetClock>) {
+    let (reg, clock, _) = start_text(b, minors, build, extra, at).await;
+    (reg, clock)
+}
+
+/// As [`start`], with the config text (for [`Reg::restart`]).
+pub async fn start_text(
+    b: Backend,
+    minors: &[&str],
+    build: &str,
+    extra: &str,
+    at: Option<i64>,
+) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
     let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
     text.push_str(extra);
@@ -80,7 +92,7 @@ pub async fn start(
         clock.clone(),
     )
     .await;
-    (reg, clock)
+    (reg, clock, text)
 }
 
 async fn create(reg: &Reg, name: &str, kind: &str, config: Value) {

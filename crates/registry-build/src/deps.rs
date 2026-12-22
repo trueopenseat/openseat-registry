@@ -146,6 +146,50 @@ pub fn reach(
     out
 }
 
+/// What [`walk`] found: each package looked up and found, with what it
+/// needs, and the names it never looked up because `max` were found.
+pub struct Walk<T> {
+    pub found: std::collections::BTreeMap<String, (T, Vec<String>)>,
+    pub cut: std::collections::BTreeSet<String>,
+}
+
+/// The dependency closure of `root` (needing `root_needs`), breadth first:
+/// `lookup` gives a package and what it needs, or `None` when the
+/// repository holds none. At most `max` packages are found; the names
+/// reached past that are `cut`, not missing (story 6.2 review F231): a
+/// missing name is one `lookup` answered `None` for, and is in neither.
+pub async fn walk<T, E, F, Fut>(
+    root: &str,
+    root_needs: &[String],
+    max: usize,
+    mut lookup: F,
+) -> Result<Walk<T>, E>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<(T, Vec<String>)>, E>>,
+{
+    let mut found = std::collections::BTreeMap::new();
+    let mut cut = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = root_needs.iter().cloned().collect();
+    let mut asked: std::collections::HashSet<String> =
+        std::collections::HashSet::from([root.to_owned()]);
+    while let Some(name) = queue.pop_front() {
+        if asked.contains(&name) {
+            continue;
+        }
+        if found.len() >= max {
+            cut.insert(name);
+            continue;
+        }
+        asked.insert(name.clone());
+        if let Some((t, n)) = lookup(name.clone()).await? {
+            queue.extend(n.iter().filter(|d| !asked.contains(*d)).cloned());
+            found.insert(name, (t, n));
+        }
+    }
+    Ok(Walk { found, cut })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +286,51 @@ mod tests {
                 assert!(at[d.as_str()] < at[p.as_str()], "{d} built before {p}");
             }
         }
+    }
+
+    /// Story 6.2 review F231: a closure larger than the cap lists the
+    /// names past it as cut, apart from the ones the repository lacks.
+    #[test]
+    fn a_closure_past_the_cap_is_cut_not_missing() {
+        let mut held: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        // root needs p0..p9 and `gone` (not held); each p needs the next.
+        for i in 0..10 {
+            held.insert(format!("p{i}"), vec![format!("p{}", i + 1)]);
+        }
+        let root_needs: Vec<String> = vec!["p0".into(), "gone".into()];
+        let lookup = |n: String| {
+            let got = held.get(&n).map(|d| ((), d.clone()));
+            async move { Ok::<_, ()>(got) }
+        };
+        let w = futures_lite_block_on(super::walk("root", &root_needs, 4, lookup)).unwrap();
+        assert_eq!(w.found.len(), 4);
+        assert!(!w.cut.is_empty());
+        assert!(!w.cut.contains("gone"), "{:?}", w.cut);
+        let (_, unresolved) = super::install_order(
+            "root",
+            &root_needs,
+            &w.found
+                .iter()
+                .map(|(k, (_, n))| (k.clone(), n.clone()))
+                .collect(),
+        );
+        assert!(unresolved.contains(&"gone".to_owned()));
+        let missing: Vec<&String> = unresolved.iter().filter(|n| !w.cut.contains(*n)).collect();
+        assert_eq!(
+            missing,
+            [&"gone".to_owned()],
+            "only what the repository lacks"
+        );
+        let all = futures_lite_block_on(super::walk("root", &root_needs, 500, lookup)).unwrap();
+        assert!(all.cut.is_empty());
+        assert_eq!(all.found.len(), 10);
+    }
+
+    fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
     }
 }

@@ -260,8 +260,12 @@ impl SqlStore {
                 jobs: vec![],
                 trust: vec![],
                 builds: vec![],
+                result: None,
             };
             write_outbox(self, tx, &outbox, now).await?;
+            if job.kind == registry_types::event::kind::BUILD {
+                super::build::build_job_ended(tx, &job.idempotency_key, now).await?;
+            }
         }
         Self::job_in(tx, job.id).await?.ok_or(StoreError::NotFound)
     }
@@ -293,14 +297,29 @@ impl JobRepo for SqlStore {
         } else {
             String::new()
         };
-        let page_sql = format!(
-            "SELECT id, kind, priority, not_before, capabilities_required FROM jobs
-             WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({}){pool_filter}
-                AND ($2 = 0 OR priority > $3 OR (priority = $3 AND (not_before > $4
-                    OR (not_before = $4 AND id > $5))))
-             ORDER BY priority, not_before, id LIMIT {PAGE}",
-            kinds.join(", ")
-        );
+        // E06 story 6.2 review F207: what the cap excludes is left out of
+        // the page itself, so a full cap never pages through every queued
+        // job of its kind under the lock. `$n` after the pools.
+        let cap_at = 6 + q.kinds.len() + q.pools.as_ref().map_or(0, Vec::len);
+        let page_sql = |exclude_kind: bool, max_priority: bool| {
+            let mut cap_filter = String::new();
+            if exclude_kind {
+                cap_filter.push_str(&format!(" AND kind <> ${cap_at}"));
+            } else if max_priority {
+                cap_filter.push_str(&format!(
+                    " AND NOT (kind = ${cap_at} AND priority > ${})",
+                    cap_at + 1
+                ));
+            }
+            format!(
+                "SELECT id, kind, priority, not_before, capabilities_required FROM jobs
+                 WHERE state IN ('queued', 'failed') AND not_before <= $1 AND kind IN ({}){pool_filter}
+                    AND ($2 = 0 OR priority > $3 OR (priority = $3 AND (not_before > $4
+                        OR (not_before = $4 AND id > $5)))){cap_filter}
+                 ORDER BY priority, not_before, id LIMIT {PAGE}",
+                kinds.join(", ")
+            )
+        };
         let claim_target = match self.backend {
             Backend::Postgres => {
                 "(SELECT id FROM jobs WHERE id = $4 AND state IN ('queued', 'failed')
@@ -343,7 +362,14 @@ impl JobRepo for SqlStore {
         let mut after: Option<(i64, i64, String)> = None;
         'pages: loop {
             let (p, nb, id) = after.clone().unwrap_or((0, 0, String::new()));
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(page_sql.clone()))
+            let cap = q.cap.as_ref();
+            let full = cap.is_some_and(|c| c.max_leased.is_some_and(|m| capped_leased >= m));
+            let banded = cap.is_some_and(|c| c.max_priority.is_some());
+            if full && q.kinds.iter().all(|k| cap.is_some_and(|c| &c.kind == k)) {
+                break;
+            }
+            let sql = page_sql(full, banded);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(now)
                 .bind(i64::from(after.is_some()))
                 .bind(p)
@@ -354,6 +380,12 @@ impl JobRepo for SqlStore {
             }
             for p in q.pools.iter().flatten() {
                 query = query.bind(p.clone());
+            }
+            if let Some(c) = cap.filter(|_| full || banded) {
+                query = query.bind(c.kind.clone());
+                if !full {
+                    query = query.bind(c.max_priority.unwrap_or(i64::MAX));
+                }
             }
             let candidates = query.fetch_all(&mut *tx).await.map_err(map_error)?;
             for row in &candidates {
@@ -468,6 +500,10 @@ impl JobRepo for SqlStore {
         .await
         .map_err(map_error)?;
         write_outbox(self, &mut tx, &outbox, now).await?;
+        if state == JobState::Done && job.kind == registry_types::event::kind::BUILD {
+            // Done with no key (a cancelled build): story 6.2 review F201.
+            super::build::build_job_ended(&mut tx, &job.idempotency_key, now).await?;
+        }
         tx.commit().await.map_err(map_error)?;
         Ok(Completion::Recorded)
     }

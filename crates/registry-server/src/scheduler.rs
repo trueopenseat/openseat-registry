@@ -567,8 +567,15 @@ fn start_workers(
             let handler = handler.clone();
             let rx = rx.clone();
             let holder = format!("{}/{name}-{i}", state.instance);
+            // E06 story 6.2 review F206: with two fetch workers or more,
+            // the first is kept for fetches above the pre-scan band (a
+            // client's first fetch), so seeds and build-driven prefetches
+            // never take every fetch worker.
+            let up_to = (k == kind::PROXY_FETCH && n >= 2 && i == 0)
+                .then_some(registry_types::event::priority::PRESCAN - 1);
             handles.push(tokio::spawn(async move {
-                jobs.run_internal(k, &holder, handler, rx).await;
+                jobs.run_internal_up_to(k, &holder, handler, rx, up_to)
+                    .await;
             }));
         }
     }

@@ -532,6 +532,10 @@ impl Runner {
             // Story 6.2: the CPUs the server budgets the build at.
             if self.info.cpu_limit {
                 limits.cpus = p.cpus;
+            } else if let Some(c) = p.cpus {
+                // Story 6.2 review F230: the server's CPU-hour budget
+                // counts `c` CPUs for this build, which may use more.
+                tracing::warn!(job = %job.id, cpus = c, event = "build.cpus_unbounded", "the engine has no cpu controller: the build runs without --cpus and the daily budget undercounts it");
             }
             let dir_limit = config::parse_size(&self.cfg.job_dir_limit).unwrap_or(16 << 30);
             let sysreqs_ttl = config::parse_age(&self.cfg.sysreqs_image_ttl)

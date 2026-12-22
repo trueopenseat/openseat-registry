@@ -219,6 +219,9 @@ impl LeaseBackend {
                         Outbox::new(),
                     )
                     .await?;
+                // The key may have released parked builds (story 6.2
+                // review F239): waiting runners lease them now.
+                self.jobs.notify_enqueued();
                 Ok(match done {
                     Completion::Recorded => ResultStatus::Recorded,
                     Completion::AlreadyDone => ResultStatus::AlreadyDone,
@@ -664,6 +667,8 @@ impl LeaseBackend {
         let cfg = self.builds.config();
         let max_leased = cfg.max_concurrent.and_then(|m| usize::try_from(m).ok());
         let budget_ms = cfg.daily_cpu_hours.map(|h| (h * 3_600_000.0) as i64);
+        // An attempt begun the day before counts from midnight (F229).
+        let lookback = cfg.timeout_ms;
         move || {
             let (store, clock) = (store.clone(), clock.clone());
             Box::pin(async move {
@@ -671,7 +676,8 @@ impl LeaseBackend {
                 if let Some(budget) = budget_ms {
                     let now = clock.now();
                     let day = registry_types::time::utc_midnight(now);
-                    match registry_store::BuildRepo::build_cpu_ms(&store, day, now).await {
+                    match registry_store::BuildRepo::build_cpu_ms(&store, day, now, lookback).await
+                    {
                         Ok(used) if used >= budget => {
                             max_priority = Some(registry_types::event::priority::BUILD_ON_DEMAND);
                         }

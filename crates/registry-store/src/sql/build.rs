@@ -34,7 +34,21 @@ pub(crate) async fn apply(
                 repo,
                 package,
                 decision,
+                missing,
             } => {
+                // The plan read the repository outside this transaction:
+                // a source published since then would find no watch to
+                // fire (its plan read the watches already), so the plan is
+                // queued now instead (story 6.2 review F202).
+                if *missing && holds_source(tx, *repo, package).await? {
+                    super::jobs::enqueue(
+                        tx,
+                        &crate::kinds::build_replan_job(*repo, *decision),
+                        now,
+                    )
+                    .await?;
+                    continue;
+                }
                 sqlx::query(
                     "INSERT INTO build_watches (repo_id, package, decision_id, created_at)
                      VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -47,13 +61,36 @@ pub(crate) async fn apply(
                 .await
                 .map_err(map_error)?;
             }
-            BuildWrite::Unwatch { repo, package } => {
-                sqlx::query("DELETE FROM build_watches WHERE repo_id = $1 AND package = $2")
+            BuildWrite::Unwatch {
+                repo,
+                package,
+                decisions,
+            } => {
+                // Only the watches the plan read (and queued): one written
+                // since stays for the next publication.
+                for d in decisions {
+                    sqlx::query(
+                        "DELETE FROM build_watches
+                         WHERE repo_id = $1 AND package = $2 AND decision_id = $3",
+                    )
                     .bind(repo.to_string())
                     .bind(package.clone())
+                    .bind(d.to_string())
                     .execute(&mut **tx)
                     .await
                     .map_err(map_error)?;
+                }
+            }
+            BuildWrite::PruneRequests { repo, tier, before } => {
+                sqlx::query(
+                    "DELETE FROM build_requests WHERE repo_id = $1 AND tier = $2 AND updated_at < $3",
+                )
+                .bind(repo.to_string())
+                .bind(tier.clone())
+                .bind(*before)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_error)?;
             }
             BuildWrite::Request(r) => {
                 // `on_demand` sorts before `ranked`: the better band stays.
@@ -80,6 +117,34 @@ pub(crate) async fn apply(
         }
     }
     Ok(())
+}
+
+/// Whether `repo` holds an open, non-yanked source file of `package`.
+async fn holds_source(
+    tx: &mut Transaction<'static, Any>,
+    repo: RepoId,
+    package: &str,
+) -> StoreResult<bool> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM membership
+         WHERE repo_id = $1 AND package = $2 AND removed_seq IS NULL AND yanked = 0
+            AND filename = package || '_' || version || '.tar.gz'",
+    )
+    .bind(repo.to_string())
+    .bind(package.to_owned())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(n > 0)
+}
+
+/// The state of the build job of `key`, `None` when there is none.
+async fn job_state(tx: &mut Transaction<'static, Any>, key: &str) -> StoreResult<Option<String>> {
+    sqlx::query_scalar("SELECT state FROM jobs WHERE kind = 'build' AND idempotency_key = $1")
+        .bind(key.to_owned())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)
 }
 
 /// Whether the build job of `key` is queued and parked.
@@ -139,7 +204,28 @@ async fn wait(
                     .execute(&mut **tx)
                     .await
                     .map_err(map_error)?;
-                return block(tx, key, d, now).await;
+                if block(tx, key, d, Blocked::KeyFailed, now).await? {
+                    end_waiters(tx, vec![key.to_owned()], now).await?;
+                }
+                return Ok(());
+            }
+            // No key and no live job to record one (story 6.2 review F201):
+            // its job went dead or finished without a result, and nothing
+            // would ever release this one.
+            None if matches!(
+                job_state(tx, &d.cache_key).await?.as_deref(),
+                None | Some("dead" | "done")
+            ) =>
+            {
+                sqlx::query("DELETE FROM build_waits WHERE cache_key = $1")
+                    .bind(key.to_owned())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_error)?;
+                if block(tx, key, d, Blocked::JobEnded, now).await? {
+                    end_waiters(tx, vec![key.to_owned()], now).await?;
+                }
+                return Ok(());
             }
             None => {
                 sqlx::query(
@@ -177,28 +263,54 @@ async fn release(tx: &mut Transaction<'static, Any>, key: &str, now: Millis) -> 
     Ok(())
 }
 
-/// A parked build job is blocked by the failed `dep`: dead, never
-/// attempted, its result naming the key (E06 R5 `blocked_by`).
+/// Why a parked build job is blocked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    /// The dependency's key failed (the negative cache).
+    KeyFailed,
+    /// The dependency's build job ended (dead, or done) without a key:
+    /// its attempts ran out, its inputs left `published`, it was itself
+    /// blocked, or it was cancelled (story 6.2 review F201).
+    JobEnded,
+}
+
+impl Blocked {
+    fn as_str(self) -> &'static str {
+        match self {
+            Blocked::KeyFailed => "key_failed",
+            Blocked::JobEnded => "job_ended",
+        }
+    }
+}
+
+/// A parked build job is blocked by `dep`: dead, never attempted, its
+/// result naming the key (E06 R5 `blocked_by`). Whether it was.
 async fn block(
     tx: &mut Transaction<'static, Any>,
     key: &str,
     dep: &BuildDep,
+    why: Blocked,
     now: Millis,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let result = json!({
         "blocked_by": {
             "cache_key": dep.cache_key,
             "package": dep.package,
             "version": dep.version,
+            "reason": why.as_str(),
         }
     });
-    sqlx::query(
+    let suffix = match why {
+        Blocked::KeyFailed => "",
+        Blocked::JobEnded => ": its build ended without a result",
+    };
+    let n = sqlx::query(
         "UPDATE jobs SET state = 'dead', last_error = $1, result = $2, finished_at = $3,
             not_before = $3, updated_at = $3, revision = revision + 1
          WHERE kind = 'build' AND idempotency_key = $4 AND state = 'queued' AND not_before >= $5",
     )
     .bind(format!(
-        "{BUILD_BLOCKED_BY}: {} {} ({})",
+        "{BUILD_BLOCKED_BY}: {} {} ({}){suffix}",
         dep.package, dep.version, dep.cache_key
     ))
     .bind(result.to_string())
@@ -207,7 +319,84 @@ async fn block(
     .bind(PARKED)
     .execute(&mut **tx)
     .await
+    .map_err(map_error)?
+    .rows_affected();
+    Ok(n > 0)
+}
+
+/// The package and version the build job of `key` builds.
+async fn dep_of_job(tx: &mut Transaction<'static, Any>, key: &str) -> StoreResult<BuildDep> {
+    let payload: Option<String> = sqlx::query_scalar(
+        "SELECT payload FROM jobs WHERE kind = 'build' AND idempotency_key = $1",
+    )
+    .bind(key.to_owned())
+    .fetch_optional(&mut **tx)
+    .await
     .map_err(map_error)?;
+    let p: Value = payload
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or(Value::Null);
+    let text = |f: &str| p["source"][f].as_str().unwrap_or("?").to_owned();
+    Ok(BuildDep {
+        cache_key: key.to_owned(),
+        package: text("package"),
+        version: text("version"),
+    })
+}
+
+/// Blocks the jobs still waiting on any of `ended` (keys whose job ended
+/// with no key recorded, or was blocked), and in turn those waiting on
+/// them. Edges are transitive, so this is mostly one level; the work list
+/// covers waits written by another repository's view of a closure.
+async fn end_waiters(
+    tx: &mut Transaction<'static, Any>,
+    mut ended: Vec<String>,
+    now: Millis,
+) -> StoreResult<()> {
+    let mut seen: std::collections::HashSet<String> = ended.iter().cloned().collect();
+    while let Some(k) = ended.pop() {
+        let waiters: Vec<String> = sqlx::query_scalar(
+            "SELECT cache_key FROM build_waits WHERE dep_key = $1 ORDER BY cache_key",
+        )
+        .bind(k.clone())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        if waiters.is_empty() {
+            continue;
+        }
+        let dep = dep_of_job(tx, &k).await?;
+        for w in waiters {
+            sqlx::query("DELETE FROM build_waits WHERE cache_key = $1")
+                .bind(w.clone())
+                .execute(&mut **tx)
+                .await
+                .map_err(map_error)?;
+            if block(tx, &w, &dep, Blocked::JobEnded, now).await? && seen.insert(w.clone()) {
+                ended.push(w);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The build job of `key` just ended (dead, or done) in `tx` (story 6.2
+/// review F201): with no key recorded, the jobs waiting on it are blocked, as
+/// they would be by a failed key, instead of staying parked for good.
+pub(crate) async fn build_job_ended(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    now: Millis,
+) -> StoreResult<()> {
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT state FROM build_keys WHERE cache_key = $1")
+            .bind(key.to_owned())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_error)?;
+    if recorded.is_none() {
+        end_waiters(tx, vec![key.to_owned()], now).await?;
+    }
     Ok(())
 }
 
@@ -235,6 +424,7 @@ async fn resolve(
         package: key.package.clone(),
         version: key.version.clone(),
     };
+    let mut blocked = Vec::new();
     for w in waiters {
         if key.state == BuildState::Failed {
             sqlx::query("DELETE FROM build_waits WHERE cache_key = $1")
@@ -242,7 +432,9 @@ async fn resolve(
                 .execute(&mut **tx)
                 .await
                 .map_err(map_error)?;
-            block(tx, &w, &dep, now).await?;
+            if block(tx, &w, &dep, Blocked::KeyFailed, now).await? {
+                blocked.push(w);
+            }
             continue;
         }
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_waits WHERE cache_key = $1")
@@ -254,7 +446,9 @@ async fn resolve(
             release(tx, &w, now).await?;
         }
     }
-    Ok(())
+    // Their own waiters that did not wait on `key` too (another
+    // repository's view of a shared key) are blocked by them.
+    end_waiters(tx, blocked, now).await
 }
 
 /// The dependency digests of a built key's provenance, for the gate.
@@ -550,12 +744,16 @@ impl BuildRepo for SqlStore {
         Ok(())
     }
 
-    async fn build_cpu_ms(&self, since: Millis, now: Millis) -> StoreResult<i64> {
+    async fn build_cpu_ms(&self, since: Millis, now: Millis, lookback: Millis) -> StoreResult<i64> {
+        // An attempt counts from its grant, or from `since` when it began
+        // the day before (story 6.2 review F229), to its end, never past its
+        // timeout (an attempt whose runner died is ended only by its next
+        // grant, hours later) nor `now`.
         let rows = sqlx::query(
             "SELECT started_at, finished_at, cpus, timeout_ms FROM build_attempts
              WHERE started_at >= $1",
         )
-        .bind(since)
+        .bind(since.saturating_sub(lookback.max(0)))
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
@@ -565,7 +763,11 @@ impl BuildRepo for SqlStore {
             let end: Option<i64> = get(r, "finished_at")?;
             let cpus: i64 = get(r, "cpus")?;
             let timeout: i64 = get(r, "timeout_ms")?;
-            let end = end.unwrap_or_else(|| now.min(start.saturating_add(timeout)));
+            let end = end
+                .unwrap_or(now)
+                .min(start.saturating_add(timeout))
+                .min(now);
+            let start = start.max(since);
             total = total.saturating_add(end.saturating_sub(start).max(0).saturating_mul(cpus));
         }
         Ok(total)
@@ -630,7 +832,7 @@ impl BuildRepo for SqlStore {
         let digest: Option<String> = sqlx::query_scalar(
             "SELECT bd.digest FROM decisions d
              JOIN artifacts a ON a.id = d.artifact_id
-             JOIN build_keys k ON k.binary_digest = a.digest AND k.state = 'built'
+             JOIN build_keys k ON k.binary_digest = a.digest
              JOIN build_deps bd ON bd.cache_key = k.cache_key
              JOIN artifacts da ON da.digest = bd.digest
              JOIN decisions dd ON dd.artifact_id = da.id AND dd.repo_id = d.repo_id
@@ -654,7 +856,7 @@ impl BuildRepo for SqlStore {
     ) -> StoreResult<Vec<String>> {
         sqlx::query_scalar(
             "SELECT DISTINCT d.package FROM build_deps bd
-             JOIN build_keys k ON k.cache_key = bd.cache_key AND k.state = 'built'
+             JOIN build_keys k ON k.cache_key = bd.cache_key
              JOIN artifacts a ON a.digest = k.binary_digest
              JOIN decisions d ON d.artifact_id = a.id AND d.repo_id = $1 AND d.current = 1
                 AND d.derived_from_decision_id IS NOT NULL

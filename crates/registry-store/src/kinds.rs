@@ -445,6 +445,19 @@ pub fn build_plan_job(repo: RepoId, decision: registry_types::id::DecisionId) ->
     }
 }
 
+/// Plans the builds of a source decision again (key
+/// `build.plan:<decision_id>:replan`; E06 story 6.2 review F203, F205): a watch that
+/// fired, the daily ranking, or inputs no longer published (F69). Unlike
+/// [`build_plan_job`] (a publication or quarantine), it neither re-plans the
+/// decisions watching the package nor re-renders the listings of the
+/// binaries built with the file: neither changed.
+pub fn build_replan_job(repo: RepoId, decision: registry_types::id::DecisionId) -> NewJob {
+    let mut j = build_plan_job(repo, decision);
+    j.idempotency_key = format!("build.plan:{decision}:replan");
+    j.payload["replan"] = serde_json::Value::Bool(true);
+    j
+}
+
 /// A build of one cache key (E06 build-job.yaml): keyed by the cache key
 /// itself, so a key is built once installation-wide; leased from `pool`
 /// by a runner offering `capability` (its target, R minor and image), at

@@ -29,7 +29,7 @@ pub mod target;
 
 use registry_eco_r::{compare_r_versions, source_filename};
 use registry_repo::{Repos, sysreqs};
-use registry_store::kinds::{build_job, build_plan_job};
+use registry_store::kinds::{build_job, build_plan_job, build_replan_job};
 use registry_store::{
     Blob, BuildDep, BuildKey, BuildRequest, BuildState, BuildWrite, Decision, Job, NewJob, Outbox,
     Repository, Store,
@@ -156,12 +156,18 @@ pub fn hosts_builds(repo: &Repository) -> bool {
         && repo.state == RepoState::Active
 }
 
-/// The `build.plan` job of a decision just published, when it is a
-/// source in a repository that gets binaries and a target is enabled.
+/// The `build.plan` job of a decision just published or quarantined, when
+/// it is a source in a repository that gets binaries and a target is
+/// enabled. A quarantine gets one whatever the build configuration is now
+/// (story 6.2 review F233): the binaries built with the file, published
+/// while builds were on, are held and their listings re-render.
 pub fn plan_job_for(cfg: &BuildConfig, repo: &Repository, d: &Decision) -> Option<NewJob> {
     let source = !d.filename.contains('/') && d.filename == source_filename(&d.package, &d.version);
-    (!cfg.targets.is_empty() && hosts_builds(repo) && source && d.derived_from.is_none())
-        .then(|| build_plan_job(repo.id, d.id))
+    if !source || d.derived_from.is_some() || repo.repo_type != CRAN {
+        return None;
+    }
+    let builds = !cfg.targets.is_empty() && hosts_builds(repo);
+    (builds || d.state == DecisionState::Quarantined).then(|| build_plan_job(repo.id, d.id))
 }
 
 /// The `build.demand` job of a binary demand record (E05), when the
@@ -198,7 +204,11 @@ struct Graph {
     needs: BTreeMap<String, Vec<String>>,
     /// The closure in install order (the source not included).
     order: Vec<String>,
+    /// Names the repository holds no source of.
     unresolved: Vec<String>,
+    /// Names left out because the closure reached [`MAX_CLOSURE`]
+    /// (story 6.2 review F231): held, perhaps, but never looked up.
+    cut: Vec<String>,
 }
 
 fn hex_of(digest: &str) -> String {
@@ -258,6 +268,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// to: story 6.2); then its wants are planned: the OQ-3 window on every
     /// target in a hosted repository (tier 1), and the repository's
     /// on-demand and ranked requests of this version (or of the newest).
+    /// A re-plan (payload `replan`: a watch, the ranking, F69) plans the
+    /// wants only (story 6.2 review F203, F205): nothing was published, so
+    /// no watch fires and no listing changes.
     pub async fn plan(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         let Some(id) = job.payload["decision_id"]
@@ -267,18 +280,26 @@ impl<S: Store + Send + Sync> Builds<S> {
             tracing::warn!(job = %job.id, "build.plan without a decision");
             return Ok(ob);
         };
-        ob.extend(self.held_listings(id).await?);
+        let replan = job.payload["replan"].as_bool().unwrap_or(false);
+        if !replan {
+            ob.extend(self.held_listings(id).await?);
+        }
         let Some((d, repo, a)) = self.published_source(id).await? else {
             return Ok(ob);
         };
-        let watching = self.store.build_watches(repo.id, &a.package).await?;
+        let watching = if replan {
+            Vec::new()
+        } else {
+            self.store.build_watches(repo.id, &a.package).await?
+        };
         if !watching.is_empty() {
-            for w in watching.into_iter().filter(|w| *w != d.id) {
-                ob.job(build_plan_job(repo.id, w));
+            for w in watching.iter().filter(|w| **w != d.id) {
+                ob.job(build_replan_job(repo.id, *w));
             }
             ob.build(BuildWrite::Unwatch {
                 repo: repo.id,
                 package: a.package.clone(),
+                decisions: watching,
             });
         }
         let wants = self.wants(&repo, &a).await?;
@@ -409,13 +430,15 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(ob);
         }
         let g = self.graph(repo, a).await?;
-        let watch = |ob: &mut Outbox, package: &str| {
+        let watch_as = |ob: &mut Outbox, package: &str, missing: bool| {
             ob.build(BuildWrite::Watch {
                 repo: repo.id,
                 package: package.to_owned(),
                 decision: d.id,
+                missing,
             });
         };
+        let watch = |ob: &mut Outbox, package: &str| watch_as(ob, package, false);
         // A new version of a LinkingTo dependency anywhere in the closure
         // changes keys (R2): planned again when one is published.
         let linked: BTreeSet<String> = g
@@ -426,18 +449,25 @@ impl<S: Store + Send + Sync> Builds<S> {
         for l in &linked {
             watch(&mut ob, l);
         }
+        if !g.cut.is_empty() {
+            // Story 6.2 review F231: too large to build; the names cut are
+            // not missing, so they are neither watched nor fetched.
+            tracing::warn!(repo = %repo.id, package = %a.package, max = MAX_CLOSURE, cut = g.cut.len(), event = "build.closure_too_large", "not built: the dependency closure is larger than a build takes");
+        }
         if !g.unresolved.is_empty() {
             // Story 6.1 review F58: never the negative cache; built once
             // the repository holds them.
             tracing::info!(repo = %repo.id, package = %a.package, missing = ?g.unresolved, "not built yet: the repository holds no source of some dependencies");
             for m in &g.unresolved {
-                watch(&mut ob, m);
+                watch_as(&mut ob, m, true);
             }
             if repo.kind == RepoKind::Proxy {
                 // A bounded round: each publication plans the next.
                 let round = &g.unresolved[..g.unresolved.len().min(MAX_PREFETCH)];
                 ob.extend(self.repos.prefetch_sources(repo, round).await?);
             }
+        }
+        if !g.cut.is_empty() || !g.unresolved.is_empty() {
             return Ok(ob);
         }
         let rules = sysreqs::rules();
@@ -458,6 +488,8 @@ impl<S: Store + Send + Sync> Builds<S> {
             };
             // (key, state) of each package planned so far, by name.
             let mut keys: HashMap<&str, (String, Option<BuildState>)> = HashMap::new();
+            // Keys published (or found held here) by this plan already.
+            let mut published: HashSet<String> = HashSet::new();
             for name in &order {
                 let n = &g.nodes[*name];
                 // Everything it reaches, in install order (the planned
@@ -493,11 +525,26 @@ impl<S: Store + Send + Sync> Builds<S> {
                     &key_linking_to,
                 );
                 let stored = self.store.build_key(&key).await?;
-                let state = stored.as_ref().map(|k| k.state);
+                let mut state = stored.as_ref().map(|k| k.state);
                 match stored {
                     Some(k) if k.state == BuildState::Built => {
-                        // Reuse (R2): published wherever its inputs are.
-                        self.publish_key(&k).await?;
+                        // Reuse (R2): published wherever its inputs are;
+                        // once per plan, and not again where this
+                        // repository holds it already (story 6.2 review
+                        // F204).
+                        if published.insert(key.clone()) && !self.holds_binary(repo, &k).await? {
+                            match self.publish_key(&k).await {
+                                Ok(_) => {}
+                                // A dependency's reuse failing leaves the
+                                // rest of the plan to run (review F210).
+                                Err(e) if *name != a.package.as_str() => {
+                                    tracing::warn!(key = %key, code = %e.code, error = %e.message, "publishing a dependency's binary failed; planned without it");
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            // Refused, it turned failed (review F209).
+                            state = self.store.build_key(&key).await?.map(|k| k.state);
+                        }
                     }
                     Some(_) => {
                         tracing::info!(%key, "a failed build key is not built again until an input changes");
@@ -555,6 +602,13 @@ impl<S: Store + Send + Sync> Builds<S> {
                         let payload = serde_json::to_value(&payload).map_err(|e| {
                             Error::new(RegistryCode::StoreUnavailable, e.to_string())
                         })?;
+                        if self.blocked_already(&key, &waits, &keys).await? {
+                            // Planned again with the same failed
+                            // dependency (the daily ranking): left dead as
+                            // it was (story 6.2 review F241).
+                            keys.insert(name, (key, state));
+                            continue;
+                        }
                         let parked = !waits.is_empty();
                         ob.job(build_job(
                             &key,
@@ -581,6 +635,53 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
+    /// Whether `repo` holds `k`'s binary file already (any state: a file
+    /// name keeps its first binary, INV-3).
+    async fn holds_binary(&self, repo: &Repository, k: &BuildKey) -> Result<bool> {
+        let file = format!(
+            "{}/{}/{}",
+            k.target,
+            k.r_minor,
+            source_filename(&k.package, &k.version)
+        );
+        Ok(self
+            .store
+            .current_decision_for_file(repo.id, &k.package, &k.version, &file)
+            .await?
+            .is_some())
+    }
+
+    /// Whether the build job of `key` is dead, blocked by one of the
+    /// failed keys among `waits` (story 6.2 review F241).
+    async fn blocked_already(
+        &self,
+        key: &str,
+        waits: &[BuildDep],
+        keys: &HashMap<&str, (String, Option<BuildState>)>,
+    ) -> Result<bool> {
+        let failed: HashSet<&str> = keys
+            .values()
+            .filter(|(_, s)| *s == Some(BuildState::Failed))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        if !waits.iter().any(|w| failed.contains(w.cache_key.as_str())) {
+            return Ok(false);
+        }
+        let Some(j) = self
+            .store
+            .job_by_key(registry_types::event::kind::BUILD, key)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(j.state == JobState::Dead
+            && j.result.as_ref().is_some_and(|r| {
+                r["blocked_by"]["cache_key"]
+                    .as_str()
+                    .is_some_and(|b| failed.contains(b))
+            }))
+    }
+
     /// `build.demand` (story 6.2, tier 2): a client fell back to the source
     /// of `package` `version` in a repository that gets binaries where it
     /// wanted the binary of (target, R minor). Records the on-demand
@@ -599,6 +700,12 @@ impl<S: Store + Send + Sync> Builds<S> {
             tracing::warn!(job = %job.id, "build.demand without a repository");
             return Ok(ob);
         };
+        // Story 6.2 review F236: a request names one version; `*` is the
+        // ranking's (the newest), never a client's.
+        if package.is_empty() || version.is_empty() || version == ANY_VERSION {
+            tracing::warn!(job = %job.id, %package, %version, "build.demand without a package version");
+            return Ok(ob);
+        }
         if !self.cfg.policy.contains(&Tier::OnDemand) {
             return Ok(ob);
         }
@@ -662,7 +769,8 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(ob);
         };
         let (names, source) = self.ranking(&repo).await?;
-        tracing::info!(repo = %repo.id, source, ranked = names.len(), "build ranking");
+        let ranked = names.len();
+        tracing::info!(repo = %repo.id, source, ranked, "build ranking");
         let mut missing = Vec::new();
         for name in names {
             let held = self.newest_source(&repo, &name).await?;
@@ -678,7 +786,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     }) else {
                         continue;
                     };
-                    ob.job(build_plan_job(repo.id, d.id));
+                    ob.job(build_replan_job(repo.id, d.id));
                     (
                         input.version.clone(),
                         self.cfg.releases.window(a.created_at),
@@ -705,9 +813,30 @@ impl<S: Store + Send + Sync> Builds<S> {
                 }
             }
         }
-        if !missing.is_empty() {
-            ob.extend(self.repos.prefetch_sources(&repo, &missing).await?);
+        // Story 6.2 review F232: a package no longer ranked is no longer
+        // wanted at the ranked band.
+        ob.build(BuildWrite::PruneRequests {
+            repo: repo.id,
+            tier: Tier::Ranked.as_str().to_owned(),
+            before: self.clock.now(),
+        });
+        // Story 6.2 review F206: a bounded round, as a plan's; the next
+        // day's ranking (and each publication's plan) takes the next.
+        let fetched = missing.len().min(MAX_PREFETCH);
+        if fetched > 0 {
+            ob.extend(
+                self.repos
+                    .prefetch_sources(&repo, &missing[..fetched])
+                    .await?,
+            );
         }
+        // Story 6.2 review F240: what 6.3's coverage report reads.
+        ob.result = Some(json!({
+            "source": source,
+            "ranked": ranked,
+            "missing": missing.len(),
+            "fetched": fetched,
+        }));
         Ok(ob)
     }
 
@@ -777,22 +906,34 @@ impl<S: Store + Send + Sync> Builds<S> {
     async fn graph(&self, repo: &Repository, a: &registry_store::Artifact) -> Result<Graph> {
         let root_facts = a.facts.clone();
         let root_needs = deps::needed(&root_facts["extra"]["description"]);
+        let walked = deps::walk(
+            &a.package,
+            &root_needs,
+            MAX_CLOSURE,
+            |name: String| async move {
+                Ok::<_, Error>(
+                    self.newest_source(repo, &name)
+                        .await?
+                        .map(|(input, facts)| {
+                            let n = deps::needed(&facts["extra"]["description"]);
+                            (Node { input, facts }, n)
+                        }),
+                )
+            },
+        )
+        .await?;
         let mut needs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
-        let mut queue: std::collections::VecDeque<String> = root_needs.iter().cloned().collect();
-        let mut asked: HashSet<String> = HashSet::from([a.package.clone()]);
-        while let Some(name) = queue.pop_front() {
-            if !asked.insert(name.clone()) || nodes.len() >= MAX_CLOSURE {
-                continue;
-            }
-            if let Some((input, facts)) = self.newest_source(repo, &name).await? {
-                let n = deps::needed(&facts["extra"]["description"]);
-                queue.extend(n.iter().filter(|d| !asked.contains(*d)).cloned());
-                needs.insert(name.clone(), n);
-                nodes.insert(name, Node { input, facts });
-            }
+        for (name, (node, n)) in walked.found {
+            needs.insert(name.clone(), n);
+            nodes.insert(name, node);
         }
+        let cut = walked.cut;
         let (order, unresolved) = deps::install_order(&a.package, &root_needs, &needs);
+        let unresolved: Vec<String> = unresolved
+            .into_iter()
+            .filter(|n| !cut.contains(n))
+            .collect();
         needs.insert(a.package.clone(), root_needs);
         nodes.insert(
             a.package.clone(),
@@ -813,6 +954,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             needs,
             order,
             unresolved,
+            cut: cut.into_iter().collect(),
         })
     }
 
@@ -987,7 +1129,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             if let Some(repo) = self.store.repository(d.repo_id).await?
                 && hosts_builds(&repo)
             {
-                ob.job(build_plan_job(repo.id, d.id));
+                ob.job(build_replan_job(repo.id, d.id));
             }
         }
         Ok(ob)
@@ -1198,5 +1340,74 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// The keys of a source (admin views and tests).
     pub async fn keys_of_source(&self, source: Digest) -> Result<Vec<BuildKey>> {
         Ok(self.store.builds_of_source(source).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_types::Visibility;
+    use registry_types::id::{ArtifactId, OrgId};
+
+    fn repo(state: RepoState) -> Repository {
+        Repository {
+            id: RepoId::new(),
+            created_at: 0,
+            updated_at: 0,
+            revision: 1,
+            org_id: OrgId::new(),
+            name: "internal-r".into(),
+            kind: RepoKind::Hosted,
+            repo_type: CRAN.into(),
+            visibility: Visibility::Public,
+            state,
+            config: json!({}),
+            head_seq: 0,
+            observed_from: None,
+        }
+    }
+
+    fn decision(repo: &Repository, state: DecisionState) -> Decision {
+        Decision {
+            id: DecisionId::new(),
+            created_at: 0,
+            updated_at: 0,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: ArtifactId::new(),
+            policy_revision: "builtin".into(),
+            current: true,
+            state,
+            reason: None,
+            flagged: false,
+            package: "depq".into(),
+            version: "1.0".into(),
+            filename: "depq_1.0.tar.gz".into(),
+            not_before: None,
+            publish_basis: None,
+            published_required: None,
+            derived_from: None,
+        }
+    }
+
+    /// Story 6.2 review F233: a quarantine plans (its listings re-render)
+    /// whatever the build configuration is now; a publication only where
+    /// binaries are built.
+    #[test]
+    fn a_quarantine_is_planned_whatever_builds_are_on() {
+        let off = BuildConfig::default();
+        for r in [repo(RepoState::Active), repo(RepoState::ReadOnly)] {
+            let q = decision(&r, DecisionState::Quarantined);
+            assert!(plan_job_for(&off, &r, &q).is_some(), "{:?}", r.state);
+            let p = decision(&r, DecisionState::Published);
+            assert!(plan_job_for(&off, &r, &p).is_none(), "nothing is built");
+        }
+        let mut stub = repo(RepoState::Active);
+        stub.repo_type = "stub".into();
+        let q = decision(&stub, DecisionState::Quarantined);
+        assert!(
+            plan_job_for(&off, &stub, &q).is_none(),
+            "not an R repository"
+        );
     }
 }

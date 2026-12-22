@@ -642,13 +642,23 @@ impl BuildCfg {
         if self.cpus == 0 {
             return Err(invalid("build.cpus", "must be at least 1"));
         }
+        // Story 6.2 review F237: a budget under a CPU-second would round to
+        // none and stop the ranked tier for good.
         if self
             .daily_cpu_hours
-            .is_some_and(|h| !h.is_finite() || h <= 0.0)
+            .is_some_and(|h| !h.is_finite() || h * 3_600.0 < 1.0)
         {
             return Err(invalid(
                 "build.daily_cpu_hours",
-                "must be a positive number",
+                "must be at least one CPU-second (1/3600)",
+            ));
+        }
+        // Story 6.2 review F238: the ranked tier is turned off in
+        // `build.policy`, not with an empty ranking.
+        if policy.contains(&registry_build::Tier::Ranked) && self.ranked_top == 0 {
+            return Err(invalid(
+                "build.ranked_top",
+                "must be at least 1 (leave ranked out of build.policy to build none)",
             ));
         }
         Ok(registry_build::BuildConfig {
@@ -1893,6 +1903,18 @@ mod tests {
         let e = c.check(&["stub"]).unwrap_err();
         assert_eq!(e.code, RegistryCode::ConfigInvalid, "{text}");
         e.detail.unwrap()["key"].as_str().unwrap().to_owned()
+    }
+
+    /// Story 6.2 review F237, F238.
+    #[test]
+    fn a_budget_that_rounds_to_nothing_and_an_empty_ranking_are_refused() {
+        assert_eq!(
+            refused_key("[build]\ndaily_cpu_hours = 0.0000001\n"),
+            "build.daily_cpu_hours"
+        );
+        assert_eq!(refused_key("[build]\nranked_top = 0\n"), "build.ranked_top");
+        let c = parse("[build]\nranked_top = 0\npolicy = [\"hosted\"]\n").unwrap();
+        assert!(c.check(&["stub"]).is_ok(), "no ranked tier: any N");
     }
 
     #[test]

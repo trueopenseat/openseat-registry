@@ -369,6 +369,10 @@ pub struct Outbox {
     /// E06 story 6.2: build scheduler rows (waits, watches, requests),
     /// applied after the jobs.
     pub builds: Vec<BuildWrite>,
+    /// The result an internal job's handler stores with its completion
+    /// (story 6.2 review F240: `build.rank` records its ranking source); `None`
+    /// elsewhere.
+    pub result: Option<Value>,
 }
 
 /// `not_before` of a parked build job (2286-11-20): leased only once
@@ -392,18 +396,34 @@ pub enum BuildWrite {
         payload: Value,
     },
     /// Plan `decision` again when a source of `package` is published in
-    /// `repo`.
+    /// `repo`. `missing`: the plan found no source of `package` there; when
+    /// one is published by the time this is written (the plan read an
+    /// older state), the decision's re-plan is queued at once instead
+    /// (story 6.2 review F202).
     Watch {
         repo: RepoId,
         package: String,
         decision: DecisionId,
+        missing: bool,
     },
-    /// Every watch on (`repo`, `package`) is done (their plans are queued
-    /// in the same outbox).
-    Unwatch { repo: RepoId, package: String },
+    /// The watches of `decisions` on (`repo`, `package`) are done (their
+    /// plans are queued in the same outbox); a watch written since the
+    /// plan read them stays.
+    Unwatch {
+        repo: RepoId,
+        package: String,
+        decisions: Vec<DecisionId>,
+    },
     /// A want of the on-demand or ranked tier; an existing one keeps the
     /// better (lower) band.
     Request(BuildRequest),
+    /// The `tier` requests of `repo` not written again since `before` are
+    /// gone (story 6.2 review F232: a package that left the ranking).
+    PruneRequests {
+        repo: RepoId,
+        tier: String,
+        before: Millis,
+    },
 }
 
 /// A dependency key a parked build waits on.
@@ -459,6 +479,9 @@ impl Outbox {
         self.jobs.extend(other.jobs);
         self.trust.extend(other.trust);
         self.builds.extend(other.builds);
+        if other.result.is_some() {
+            self.result = other.result;
+        }
     }
 }
 

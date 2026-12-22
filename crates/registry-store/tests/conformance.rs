@@ -234,6 +234,95 @@ async fn postgres_upgrade_to_0006_puts_queued_scans_in_the_scanners_pool() {
     queued_scans_join_the_scanners_pool(&s).await;
 }
 
+/// Story 6.2 review F221: a store upgraded to migration 0021 holds the
+/// dependency digests of the keys built before it (their provenance
+/// `deps`), as the gate's dependency hold reads them; a key without a
+/// provenance has none. `s` is at the newest schema: 0021's tables are
+/// dropped and its row removed, keys written as an older binary wrote
+/// them, and the store is opened again by `reopen`, which applies 0021.
+async fn build_deps_are_backfilled<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    let pool = s.writer_pool();
+    for sql in [
+        "DROP TABLE build_waits",
+        "DROP TABLE build_watches",
+        "DROP TABLE build_requests",
+        "DROP TABLE build_attempts",
+        "DROP TABLE build_deps",
+        "DELETE FROM schema_migrations WHERE number = 21",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let deps = r#"{"r_version":"4.5.1","deps":[{"package":"a","digest":"sha256:aa"},{"package":"b","digest":"sha256:bb"}]}"#;
+    for (key, state, provenance) in [
+        ("k-built", "built", Some(deps)),
+        // Built, published, then refused by another repository (F200).
+        ("k-failed", "failed", Some(deps)),
+        ("k-none", "failed", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
+                image_digest, state, binary_digest, binary_size, provenance, failure, job_id,
+                created_at, updated_at)
+             VALUES ($1, 'sha256:11', 'p', '1.0', 't', '4.5', 'sha256:ee', $2, NULL, NULL, $3,
+                NULL, NULL, $4, $4)",
+        )
+        .bind(key)
+        .bind(state)
+        .bind(provenance)
+        .bind(T0)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT cache_key, digest FROM build_deps ORDER BY cache_key, digest")
+            .fetch_all(s.writer_pool())
+            .await
+            .unwrap();
+    let want = [
+        ("k-built", "sha256:aa"),
+        ("k-built", "sha256:bb"),
+        ("k-failed", "sha256:aa"),
+        ("k-failed", "sha256:bb"),
+    ];
+    assert_eq!(
+        rows,
+        want.map(|(k, d)| (k.to_owned(), d.to_owned())).to_vec()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0021_backfills_build_deps() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    build_deps_are_backfilled(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0021_backfills_build_deps() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    build_deps_are_backfilled(s, || open_postgres(url)).await;
+}
+
 fn postgres_url() -> Option<String> {
     std::env::var("REGISTRY_TEST_POSTGRES_URL")
         .ok()

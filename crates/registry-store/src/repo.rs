@@ -560,13 +560,16 @@ pub trait BuildRepo: Send + Sync {
         job: JobId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// CPU-milliseconds of the build attempts started at or after `since`:
-    /// each attempt's (end, or `min(now, start + timeout)`) minus its start,
-    /// times its CPUs.
+    /// CPU-milliseconds spent since `since` by build attempts (story 6.2;
+    /// review F228, F229): each attempt from its start, or `since` when it
+    /// began earlier, to its end, never past `start + timeout` nor `now`,
+    /// times its CPUs. Attempts that started more than `lookback` (the
+    /// longest build timeout) before `since` are not read.
     fn build_cpu_ms(
         &self,
         since: Millis,
         now: Millis,
+        lookback: Millis,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
     /// Downloads per package of a `repo_type` repository: the aggregates
     /// of days `>= since_day` plus the logged downloads at or after

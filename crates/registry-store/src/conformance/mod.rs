@@ -83,6 +83,11 @@ where
     build::build_waits_release_and_block(&open().await).await;
     build::build_lease_caps_hold(&open().await).await;
     build::build_requests_watches_and_attempts(&open().await).await;
+    build::build_waits_end_with_a_dead_dependency(&open().await).await;
+    build::build_watches_are_not_lost(&open().await).await;
+    build::build_attempts_are_clamped(&open().await).await;
+    build::build_ranked_requests_are_pruned(&open().await).await;
+    build::build_lease_caps_hold_concurrently(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
@@ -238,7 +243,23 @@ pub(crate) async fn publish<S: Store>(
     version: &str,
     d: Digest,
 ) -> Decision {
-    let w = stage_write(repo, package, version, d);
+    publish_file(s, repo, package, version, None, d).await
+}
+
+/// As [`publish`], as file `filename` when given.
+pub(crate) async fn publish_file<S: Store>(
+    s: &S,
+    repo: &Repository,
+    package: &str,
+    version: &str,
+    filename: Option<&str>,
+    d: Digest,
+) -> Decision {
+    let mut w = stage_write(repo, package, version, d);
+    if let Some(f) = filename {
+        w.artifact.filename = f.to_owned();
+        w.decision.filename = f.to_owned();
+    }
     let StageOutcome::Created(dec) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
         panic!("expected a new decision");
     };
@@ -313,6 +334,7 @@ pub(crate) async fn enqueue<S: Store>(s: &S, jobs: Vec<NewJob>, now: i64) {
             jobs,
             trust: vec![],
             builds: vec![],
+            result: None,
         },
         now,
     )
