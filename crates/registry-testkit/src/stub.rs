@@ -43,6 +43,7 @@ impl StubType {
             method,
             pattern: pattern.to_owned(),
             kind,
+            package: None,
         };
         Self {
             manifest: Manifest {

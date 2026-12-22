@@ -416,6 +416,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cap"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f125eb85b84a24c36b02ed1d22c9dd8632f53b3cde6e4d23512f94021030003"
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2965,6 +2971,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "registry-eco-npm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cap",
+ "flate2",
+ "hex",
+ "registry-eco-npm",
+ "registry-repo",
+ "registry-types",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tar",
+]
+
+[[package]]
 name = "registry-eco-pypi"
 version = "0.1.0"
 dependencies = [
@@ -3117,6 +3142,7 @@ dependencies = [
  "registry-blob",
  "registry-build",
  "registry-cli",
+ "registry-eco-npm",
  "registry-eco-pypi",
  "registry-eco-r",
  "registry-ext",
@@ -3133,6 +3159,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha1",
  "sha2",
  "sqlx",
  "tempfile",

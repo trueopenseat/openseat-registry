@@ -35,6 +35,7 @@ registry-testkit = { path = "crates/registry-testkit" }
 registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }
 registry-eco-pypi = { path = "crates/registry-eco-pypi" }
+registry-eco-npm = { path = "crates/registry-eco-npm" }
 registry-server = { path = "crates/registry-server" }
 registry-adapter-osv = { path = "crates/registry-adapter-osv" }
 registry-eco-r = { path = "crates/registry-eco-r" }
@@ -72,6 +73,8 @@ tar = { version = "=0.4.46", default-features = false }
 clap = { version = "=4.6.10", features = ["derive", "env"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
+# Test-only: a counting allocator (story 8.1 review: packument memory).
+cap = { version = "0.1.2", features = ["stats"] }
 opentelemetry = "=0.33.1"
 opentelemetry_sdk = "=0.33.1"
 opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }

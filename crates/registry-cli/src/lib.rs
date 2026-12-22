@@ -118,6 +118,9 @@ pub fn parse_lockfile_for(repo_type: &str, file_name: &str, text: &str) -> Resul
     match repo_type {
         "pypi" if file_name == "uv.lock" => parse_uv_lock(text),
         "pypi" => parse_requirements(text),
+        // E08 story 8.1: npm's `package-lock.json` (and its
+        // `npm-shrinkwrap.json` twin).
+        "npm" => parse_package_lock(text),
         _ => parse_any_lockfile(std::path::Path::new(file_name), text),
     }
 }
@@ -283,6 +286,89 @@ pub fn parse_renv_lock(text: &str) -> Result<Vec<Value>> {
         out.push(json!({ "name": name, "version": version }));
     }
     Ok(out)
+}
+
+/// Parses an npm `package-lock.json` (lockfile versions 1, 2 and 3):
+/// every package it locks from a registry, at its version, once. The
+/// project itself, linked workspaces, bundled dependencies and packages
+/// from git, a file or a URL other than a registry tarball are not this
+/// proxy's to seed and are left out. An alias (`"x": "npm:y@1"`) seeds
+/// the real name.
+pub fn parse_package_lock(text: &str) -> Result<Vec<Value>> {
+    let bad = |why: &str| {
+        Error::new(
+            RegistryCode::RequestInvalid,
+            format!("package-lock.json: {why}"),
+        )
+    };
+    let doc: Value = serde_json::from_str(text).map_err(|e| bad(&e.to_string()))?;
+    let doc = doc.as_object().ok_or_else(|| bad("not a JSON object"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push = |name: &str, version: &str, entry: &Value| {
+        let from_registry = match entry.get("resolved").and_then(Value::as_str) {
+            Some(r) => {
+                // A registry may sign its tarball URLs (`….tgz?token=…`).
+                let path = r.split(['?', '#']).next().unwrap_or(r);
+                (r.starts_with("https://") || r.starts_with("http://")) && path.ends_with(".tgz")
+            }
+            // Lockfile v1 without `resolved` (an offline install): a
+            // plain version is a registry one.
+            None => true,
+        };
+        let plain = !version.is_empty()
+            && version.starts_with(|c: char| c.is_ascii_digit())
+            && !version.contains([':', '/', ' ']);
+        if from_registry && plain && seen.insert((name.to_owned(), version.to_owned())) {
+            out.push(json!({ "name": name, "version": version }));
+        }
+    };
+    if let Some(packages) = doc.get("packages").and_then(Value::as_object) {
+        for (path, p) in packages {
+            let Some(at) = path.rfind("node_modules/") else {
+                // "" is the project; other paths are workspaces.
+                continue;
+            };
+            if p.get("link") == Some(&Value::Bool(true))
+                || p.get("inBundle") == Some(&Value::Bool(true))
+            {
+                continue;
+            }
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&path[at + "node_modules/".len()..]);
+            let Some(version) = p.get("version").and_then(Value::as_str) else {
+                continue;
+            };
+            push(name, version, p);
+        }
+        return Ok(out);
+    }
+    if let Some(deps) = doc.get("dependencies").and_then(Value::as_object) {
+        let mut todo: Vec<&serde_json::Map<String, Value>> = vec![deps];
+        while let Some(deps) = todo.pop() {
+            for (name, d) in deps {
+                if d.get("bundled") == Some(&Value::Bool(true)) {
+                    continue;
+                }
+                let version = d.get("version").and_then(Value::as_str).unwrap_or("");
+                // `npm:real@1.0.0`: an alias of another package.
+                match version
+                    .strip_prefix("npm:")
+                    .and_then(|a| a.rsplit_once('@'))
+                {
+                    Some((real, v)) if !real.is_empty() => push(real, v, d),
+                    _ => push(name, version, d),
+                }
+                if let Some(inner) = d.get("dependencies").and_then(Value::as_object) {
+                    todo.push(inner);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Err(bad("no `packages` or `dependencies` object"))
 }
 
 /// Parses a lockfile by its format: an `renv.lock` (JSON), else the stub
@@ -603,6 +689,61 @@ source = { git = "https://example/v.git" }
         );
         assert!(parse_uv_lock("[[package]\n").is_err());
         assert!(parse_uv_lock("[[package]]\nversion = \"1\"\n").is_err());
+    }
+
+    #[test]
+    fn package_locks_seed_registry_packages() {
+        let v3 = r#"{"name": "app", "lockfileVersion": 3, "packages": {
+            "": {"name": "app", "dependencies": {"left-pad": "^1"}},
+            "node_modules/left-pad": {"version": "1.3.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"},
+            "node_modules/a/node_modules/@acme/utils": {"version": "2.0.0-rc.1",
+                "resolved": "https://registry.npmjs.org/@acme/utils/-/utils-2.0.0-rc.1.tgz"},
+            "node_modules/alias": {"name": "real", "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/real/-/real-1.0.0.tgz"},
+            "node_modules/gitdep": {"version": "1.0.0", "resolved": "git+ssh://git@github.com/x/y.git#abc"},
+            "node_modules/local": {"resolved": "packages/local", "link": true},
+            "node_modules/bundled": {"version": "1.0.0", "inBundle": true},
+            "packages/local": {"version": "0.0.1"},
+            "node_modules/signed": {"version": "1.0.0", "resolved": "https://r/signed/-/signed-1.0.0.tgz?token=x#f"},
+            "node_modules/dup": {"version": "1.0.0", "resolved": "https://r/dup/-/dup-1.0.0.tgz"},
+            "node_modules/x/node_modules/dup": {"version": "1.0.0", "resolved": "https://r/dup/-/dup-1.0.0.tgz"}
+        }}"#;
+        let got = parse_lockfile_for("npm", "package-lock.json", v3).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                json!({"name": "@acme/utils", "version": "2.0.0-rc.1"}),
+                json!({"name": "real", "version": "1.0.0"}),
+                json!({"name": "dup", "version": "1.0.0"}),
+                json!({"name": "left-pad", "version": "1.3.0"}),
+                json!({"name": "signed", "version": "1.0.0"}),
+            ]
+        );
+        let v1 = r#"{"lockfileVersion": 1, "dependencies": {
+            "a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+                  "dependencies": {"b": {"version": "2.0.0"}}},
+            "c": {"version": "file:../c"},
+            "d": {"version": "npm:e@3.0.0"},
+            "f": {"version": "1.0.0", "bundled": true}
+        }}"#;
+        let mut got = parse_package_lock(v1).unwrap();
+        got.sort_by_key(|v| v["name"].as_str().unwrap().to_owned());
+        assert_eq!(
+            got,
+            vec![
+                json!({"name": "a", "version": "1.0.0"}),
+                json!({"name": "b", "version": "2.0.0"}),
+                json!({"name": "e", "version": "3.0.0"}),
+            ]
+        );
+        for bad in ["[]", "{", "{}"] {
+            assert_eq!(
+                parse_package_lock(bad).unwrap_err().code,
+                RegistryCode::RequestInvalid,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

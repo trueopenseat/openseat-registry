@@ -244,6 +244,7 @@ pub fn retry_after(resp: &mut Response, e: &Error, pending: Option<u64>) {
     let secs = match e.code {
         RegistryCode::RequestBusy => Some(registry_repo::UPLOAD_RETRY_AFTER_SECS),
         RegistryCode::ProxyFirstFetchPending => Some(pending.unwrap_or(5)),
+        RegistryCode::SnapshotRenderPending => Some(registry_repo::RENDER_PENDING_RETRY_AFTER_SECS),
         _ => None,
     };
     if let Some(secs) = secs {

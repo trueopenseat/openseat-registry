@@ -7,6 +7,7 @@
 pub mod ext_pool;
 pub mod proxy;
 pub mod sbom;
+pub mod search;
 pub mod settings;
 pub mod sysreqs;
 pub mod types;
@@ -212,6 +213,8 @@ pub struct Repos<S> {
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
     /// Virtual and dated documents rendered by this process.
     view_renders: Arc<std::sync::atomic::AtomicU64>,
+    /// Parsed search corpora by digest (code review 8.1 F49).
+    search_cache: Arc<search::CorpusCache>,
     /// Aggregate parts root renders read from the blob store, and copied
     /// from the previous document (story 5.3 splice).
     parts_read: Arc<std::sync::atomic::AtomicU64>,
@@ -266,6 +269,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            search_cache: Arc::default(),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
@@ -1799,17 +1803,39 @@ impl<S: Store + Send + Sync> Repos<S> {
             .into_iter()
             .map(|a| a.file)
             .collect();
+        // Decision times, one listing per (repository, package) rather
+        // than a query per file (story 8.1: packuments of thousands of
+        // versions; 7.1 code review F21).
+        let mut created: std::collections::HashMap<registry_types::id::DecisionId, i64> =
+            std::collections::HashMap::new();
+        for (repo_id, pkg) in &seen {
+            for d in self.package_decisions(*repo_id, pkg).await? {
+                created.insert(d.id, d.created_at);
+            }
+        }
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             let provenance =
                 !proxies.contains(&f.membership.repo_id) && attested.contains(&key(&f));
             let up = upstream.get(&(f.membership.version.clone(), f.membership.filename.clone()));
-            let decided = self
-                .store
-                .decision(f.membership.decision_id)
-                .await?
-                .map(|d| d.created_at);
-            let uploaded_at = up.and_then(|u| u.upload_time).or(decided);
+            let decided = match created.get(&f.membership.decision_id) {
+                Some(t) => Some(*t),
+                // A membership under an earlier policy revision's decision.
+                None => self
+                    .store
+                    .decision(f.membership.decision_id)
+                    .await?
+                    .map(|d| d.created_at),
+            };
+            // Code review 8.1 F45: the registry never invents a publish
+            // time. A proxied file's is the upstream's, or none (the
+            // decision time says when this registry fetched it); a hosted
+            // file's is its decision's.
+            let uploaded_at = if proxies.contains(&f.membership.repo_id) {
+                up.and_then(|u| u.upload_time)
+            } else {
+                up.and_then(|u| u.upload_time).or(decided)
+            };
             let mut yanked = f.membership.yanked;
             let mut yank_reason = if yanked {
                 self.yank_reason(f.membership.decision_id, upto).await?
@@ -1873,6 +1899,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(note)
     }
 
+    /// Every current decision of one package of a repository, in pages.
+    async fn package_decisions(&self, repo: RepoId, pkg: &str) -> Result<Vec<Decision>> {
+        Ok(all_pages(
+            DECISION_PAGE,
+            |d: &Decision| d.id,
+            |after, n| {
+                self.store
+                    .list_decisions(repo, Some(pkg), None, after, n as i64)
+            },
+        )
+        .await?)
+    }
+
     /// A proxy package in `upstream` index mode (INV-4 v1.4.5): every file
     /// observed upstream or held, minus those whose current decision is
     /// rejected or quarantined. An observed file not yet fetched is listed
@@ -1890,6 +1929,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             .into_iter()
             .map(|f| ((f.version.clone(), f.filename.clone()), f))
             .collect();
+        // The current decisions of the package's files, listed once
+        // (story 8.1; 7.1 code review F21): for each file, the one holding
+        // its claim, else whether a rejected one exists, as
+        // `current_decision_for_file` answers.
+        let mut claim: BTreeMap<(String, String), DecisionState> = BTreeMap::new();
+        let mut rejected: std::collections::BTreeSet<(String, String)> = Default::default();
+        for d in self.package_decisions(repo.id, pkg).await? {
+            let k = (d.version, d.filename);
+            if d.state == DecisionState::Rejected {
+                rejected.insert(k);
+            } else {
+                claim.insert(k, d.state);
+            }
+        }
         for u in self.store.upstream_files(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
             if let Some(member) = out.get_mut(&key) {
@@ -1904,16 +1957,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }
                 continue;
             }
-            let refused = self
-                .store
-                .current_decision_for_file(repo.id, pkg, &u.version, &u.filename)
-                .await?
-                .is_some_and(|d| {
-                    matches!(
-                        d.state,
-                        DecisionState::Rejected | DecisionState::Quarantined
-                    )
-                });
+            let refused = match claim.get(&key) {
+                Some(state) => *state == DecisionState::Quarantined,
+                None => rejected.contains(&key),
+            };
             let digest = u.upstream_sha256.as_deref().and_then(Digest::from_hex);
             if refused {
                 continue;
@@ -2144,9 +2191,68 @@ pub enum Served {
     },
 }
 
+/// `Retry-After` of `snapshot.render_pending`: a dated view's search
+/// corpus is queued for its render (code review 8.1 F47).
+pub const RENDER_PENDING_RETRY_AFTER_SECS: u64 = 5;
+
+/// Decisions read per page by [`Repos::package_decisions`].
+const DECISION_PAGE: usize = 1000;
+
+/// Every item of a listing read `size` at a time, each page after the
+/// last item's key, until a page comes back short.
+async fn all_pages<T, K, F, Fut, E>(
+    size: usize,
+    key: impl Fn(&T) -> K,
+    mut page: F,
+) -> std::result::Result<Vec<T>, E>
+where
+    F: FnMut(Option<K>, usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<T>, E>>,
+{
+    let mut out: Vec<T> = Vec::new();
+    loop {
+        let got = page(out.last().map(&key), size).await?;
+        let full = got.len() == size;
+        out.extend(got);
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listings_are_read_to_their_end_page_by_page() {
+        let items: Vec<u32> = (1..=7).collect();
+        for size in [1, 2, 3, 7, 8] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let got = all_pages(
+                size,
+                |i: &u32| *i,
+                |after, n| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let page: Vec<u32> = items
+                        .iter()
+                        .copied()
+                        .filter(|i| after.is_none_or(|a| *i > a))
+                        .take(n)
+                        .collect();
+                    async move { Ok::<_, ()>(page) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, items, "pages of {size}");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                items.len() / size + 1,
+                "pages of {size}"
+            );
+        }
+    }
 
     /// A store that fails every read past the first `ok` bytes.
     struct Failing(Vec<u8>, u64);

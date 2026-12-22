@@ -265,6 +265,25 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             super::sysreqs::answer(&state, &r, &view, req).await
         }
         RouteKind::Provenance => provenance(&state, &r, &view, &matched, req.headers(), head).await,
+        // E08 story 8.1: the host's search over the type's corpus.
+        RouteKind::JsonApi { name } if name == "search" && method == Method::Get => {
+            let q = registry_repo::search::Query::parse(req.uri().query());
+            state.repos.search_view(&r, &view, &q).await.map(|v| {
+                // As the corpus it reads: a private repository's
+                // answer is never kept by a shared cache.
+                let cache = if r.visibility == Visibility::Public {
+                    "no-cache"
+                } else {
+                    "private, no-cache"
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, cache)],
+                    axum::Json(v),
+                )
+                    .into_response()
+            })
+        }
         RouteKind::JsonApi { .. } => Err(no_route()),
     };
     let pending = Some(state.repos.retry_after_secs());

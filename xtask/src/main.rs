@@ -119,6 +119,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-cli",
             "registry-ext",
             "registry-eco-pypi",
+            "registry-eco-npm",
             "registry-eco-r",
             "registry-build",
             "registry-testkit",
@@ -164,6 +165,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // E05 story 5.1: native ecosystem types sit on the RepoType contract
     // alone (ADR-003), as the stub does.
     ("registry-eco-r", &["registry-repo", "registry-types"]),
+    // E08 story 8.1: the native `npm` type, on the RepoType contract alone.
+    ("registry-eco-npm", &["registry-repo", "registry-types"]),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",

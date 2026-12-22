@@ -1,0 +1,10 @@
+{
+  "name": "osr-npm-client-conformance",
+  "private": true,
+  "description": "E08 story 8.1 crit 6: the npm clients the conformance run pins (registry-server tests/npm_clients.rs). Installed with the system npm into the test's temporary directory; Node itself is the runner's (CI pins it in ci.yml).",
+  "dependencies": {
+    "npm": "12.2.3",
+    "pnpm": "12.25.1",
+    "@yarnpkg/cli-dist": "4.19.0"
+  }
+}

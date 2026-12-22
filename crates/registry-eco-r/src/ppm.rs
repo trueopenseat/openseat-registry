@@ -108,6 +108,7 @@ fn choice(distro: &str, target: &str) -> BlobChoice {
 pub fn routes() -> Vec<Route> {
     let mut out = Vec::new();
     let get = |pattern: String, kind| Route {
+        package: None,
         method: Method::Get,
         pattern,
         kind,
@@ -163,6 +164,7 @@ pub fn routes() -> Vec<Route> {
     };
     for method in [Method::Get, Method::Post] {
         out.push(Route {
+            package: None,
             method,
             pattern: "__api__/repos/{repo_id}/sysreqs".to_owned(),
             kind: api.clone(),
