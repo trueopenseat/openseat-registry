@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "[{\"_meta\":{\"io.modelcontextprotocol.registry/official\":{\"isLatest\":true,\"publishedAt\":\"2025-12-22T10:00:00.000Z\",\"status\":\"active\",\"statusChangedAt\":\"2025-12-22T10:00:00.000Z\",\"updatedAt\":\"2025-12-22T10:00:00.000Z\"}},\"server\":{\"$schema\":\"https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json\",\"description\":\"Weather forecasts for agents.\",\"name\":\"io.github.acme/weather\",\"version\":\"1.10.0\"}},{\"_meta\":{\"io.modelcontextprotocol.registry/official\":{\"isLatest\":false,\"publishedAt\":\"2025-12-23T10:00:00.000Z\",\"status\":\"active\",\"statusChangedAt\":\"2025-12-23T10:00:00.000Z\",\"updatedAt\":\"2025-12-23T10:00:00.000Z\"}},\"server\":{\"$schema\":\"https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json\",\"description\":\"Weather forecasts for agents.\",\"name\":\"io.github.acme/weather\",\"version\":\"1.9.0\"}}]",
+      "key": "-/mcp/v0.1/servers/corpus",
+      "media_type": "application/x-ndjson",
+      "variant": "part"
+    }
+  ]
+}

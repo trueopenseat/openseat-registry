@@ -45,13 +45,18 @@ pub struct Entry {
     object: Value,
 }
 
-/// The entries of a corpus, in answer order: one `ServerResponse` with a
-/// string `server.name` and `server.version` per line (any other line is
-/// skipped), sorted by name then version as text.
+/// The entries of a corpus, in answer order: each line one
+/// `ServerResponse` with a string `server.name` and `server.version`, or a
+/// JSON list of them (a type's part for one server, all its versions);
+/// anything else is skipped. Sorted by name then version as text.
 pub fn parse_corpus(corpus: &[u8]) -> Vec<Entry> {
     let mut out: Vec<Entry> = corpus
         .split(|b| *b == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .flat_map(|v| match v {
+            Value::Array(items) => items,
+            one => vec![one],
+        })
         .filter_map(|o| {
             let name = o["server"]["name"].as_str()?.to_owned();
             let version = o["server"]["version"].as_str()?.to_owned();
@@ -338,7 +343,11 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
         o if o.len() == 6 && matches!(o.as_bytes()[0], b'+' | b'-') && o.as_bytes()[3] == b':' => {
             let oh = o[1..3].parse::<i64>().ok().filter(|n| *n <= 23)?;
             let om = o[4..6].parse::<i64>().ok().filter(|n| *n <= 59)?;
-            if !o[1..3].bytes().chain(o[4..6].bytes()).all(|c| c.is_ascii_digit()) {
+            if !o[1..3]
+                .bytes()
+                .chain(o[4..6].bytes())
+                .all(|c| c.is_ascii_digit())
+            {
                 return None;
             }
             let sign = if o.starts_with('-') { -1 } else { 1 };
@@ -364,11 +373,30 @@ mod tests {
 
     fn corpus() -> Vec<Entry> {
         // Out of order, with a line that is not a server: the host sorts.
+        let weather = format!(
+            "[{},{}]",
+            line(
+                "io.github.acme/weather",
+                "1.1.0",
+                true,
+                "2026-12-22T10:00:00.000Z"
+            ),
+            line(
+                "io.github.acme/weather",
+                "1.0.0",
+                false,
+                "2026-12-21T10:00:00.000Z"
+            )
+        );
         let lines = [
-            line("io.github.acme/weather", "1.1.0", true, "2026-12-22T10:00:00.000Z"),
-            line("com.example/files", "2.0.0", true, "2026-12-20T10:00:00.000Z"),
+            line(
+                "com.example/files",
+                "2.0.0",
+                true,
+                "2026-12-20T10:00:00.000Z",
+            ),
+            weather,
             "not json".to_owned(),
-            line("io.github.acme/weather", "1.0.0", false, "2026-12-21T10:00:00.000Z"),
             line("dev.tools/ci", "0.1.0", true, "2026-12-19T10:00:00.000Z"),
         ];
         parse_corpus(lines.join("\n").as_bytes())
@@ -379,7 +407,13 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| format!("{}:{}", s["server"]["name"].as_str().unwrap(), s["server"]["version"].as_str().unwrap()))
+            .map(|s| {
+                format!(
+                    "{}:{}",
+                    s["server"]["name"].as_str().unwrap(),
+                    s["server"]["version"].as_str().unwrap()
+                )
+            })
             .collect()
     }
 
@@ -389,13 +423,23 @@ mod tests {
         let q = |s: &str| Query::parse(Some(s)).unwrap();
         let p1 = list(&e, &q("limit=2"));
         assert_eq!(keys(&p1), ["com.example/files:2.0.0", "dev.tools/ci:0.1.0"]);
-        assert_eq!(p1["metadata"], json!({"count": 2, "nextCursor": "dev.tools/ci:0.1.0"}));
+        assert_eq!(
+            p1["metadata"],
+            json!({"count": 2, "nextCursor": "dev.tools/ci:0.1.0"})
+        );
         let p2 = list(&e, &q("limit=2&cursor=dev.tools%2Fci%3A0.1.0"));
         assert_eq!(
             keys(&p2),
-            ["io.github.acme/weather:1.0.0", "io.github.acme/weather:1.1.0"]
+            [
+                "io.github.acme/weather:1.0.0",
+                "io.github.acme/weather:1.1.0"
+            ]
         );
-        assert_eq!(p2["metadata"], json!({"count": 2}), "the last page has no cursor");
+        assert_eq!(
+            p2["metadata"],
+            json!({"count": 2}),
+            "the last page has no cursor"
+        );
         // A cursor whose entry is gone resumes after its key.
         let p = list(&e, &q("cursor=dev.tools/ca:9"));
         assert_eq!(keys(&p)[0], "dev.tools/ci:0.1.0");
@@ -404,9 +448,15 @@ mod tests {
         let since = list(&e, &q("updated_since=2026-12-21T00:00:00Z"));
         assert_eq!(
             keys(&since),
-            ["io.github.acme/weather:1.0.0", "io.github.acme/weather:1.1.0"]
+            [
+                "io.github.acme/weather:1.0.0",
+                "io.github.acme/weather:1.1.0"
+            ]
         );
-        assert_eq!(keys(&list(&e, &q("version=2.0.0"))), ["com.example/files:2.0.0"]);
+        assert_eq!(
+            keys(&list(&e, &q("version=2.0.0"))),
+            ["com.example/files:2.0.0"]
+        );
     }
 
     #[test]
@@ -437,15 +487,28 @@ mod tests {
         let v = versions(&e, "io.github.acme/weather", None).unwrap();
         assert_eq!(
             keys(&v),
-            ["io.github.acme/weather:1.0.0", "io.github.acme/weather:1.1.0"]
+            [
+                "io.github.acme/weather:1.0.0",
+                "io.github.acme/weather:1.1.0"
+            ]
         );
         assert_eq!(v["metadata"], json!({"count": 2}));
         let l = version(&e, "io.github.acme/weather", "latest", None).unwrap();
         assert_eq!(l["server"]["version"], "1.1.0");
         let one = version(&e, "io.github.acme/weather", "1.0.0", None).unwrap();
         assert_eq!(one["_meta"][OFFICIAL]["isLatest"], false);
-        assert_eq!(versions(&e, "io.github.acme/nope", None).unwrap_err().status(), 404);
-        assert_eq!(version(&e, "io.github.acme/weather", "9", None).unwrap_err().status(), 404);
+        assert_eq!(
+            versions(&e, "io.github.acme/nope", None)
+                .unwrap_err()
+                .status(),
+            404
+        );
+        assert_eq!(
+            version(&e, "io.github.acme/weather", "9", None)
+                .unwrap_err()
+                .status(),
+            404
+        );
         assert_eq!(
             Refusal::NotFound("x".into()).body(),
             json!({"title": "Not Found", "status": 404, "detail": "x"})
@@ -457,8 +520,19 @@ mod tests {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339("1970-01-01T00:00:01.5Z"), Some(1500));
         assert_eq!(parse_rfc3339("1970-01-01T01:00:00+01:00"), Some(0));
-        assert_eq!(parse_rfc3339("2025-08-07T13:15:04.280Z"), Some(1_754_572_504_280));
-        for bad in ["", "1970-01-01", "1970-01-01T00:00:00", "1970-01-01T24:00:00Z", "1970-13-01T00:00:00Z", "1970-01-01T00:00:00.Z", "1970-01-01T00:00:00+1:00"] {
+        assert_eq!(
+            parse_rfc3339("2025-08-07T13:15:04.280Z"),
+            Some(1_754_572_504_280)
+        );
+        for bad in [
+            "",
+            "1970-01-01",
+            "1970-01-01T00:00:00",
+            "1970-01-01T24:00:00Z",
+            "1970-13-01T00:00:00Z",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:00+1:00",
+        ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
     }

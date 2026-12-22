@@ -1,0 +1,13 @@
+{
+  "ok": {
+    "extra": {
+      "description": "Cleans CSV files.",
+      "files": 1,
+      "has_scripts": false,
+      "scripts": []
+    },
+    "name": "data-tools",
+    "purl": "pkg:generic/data-tools@1.0.0",
+    "version": "1.0.0"
+  }
+}

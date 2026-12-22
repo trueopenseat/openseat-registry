@@ -1,0 +1,27 @@
+{
+  "ok": {
+    "extra": {
+      "allowed_tools": [
+        "Bash(python:*)",
+        "Read"
+      ],
+      "compatibility": "Requires Python 3.12",
+      "description": "Cleans CSV files. Use when the user mentions CSV data.",
+      "files": 4,
+      "has_scripts": true,
+      "license": "Apache-2.0",
+      "metadata": {
+        "author": "acme",
+        "version": "1.0"
+      },
+      "scripts": [
+        "scripts/lib/util.sh",
+        "scripts/run.py"
+      ]
+    },
+    "licence": "Apache-2.0",
+    "name": "data-tools",
+    "purl": "pkg:generic/data-tools@1.0.0",
+    "version": "1.0.0"
+  }
+}

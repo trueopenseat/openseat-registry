@@ -6,7 +6,7 @@
 //! a type code or `ext.limit_exceeded`, never a panic.
 //! `UPDATE_GOLDEN=1` rewrites the golden files from the release host.
 
-use registry_eco_agent::{AGENT_PLUGIN, kit_dir};
+use registry_eco_agent::{AGENT_PLUGIN, AGENT_SKILLS, Bundled, MCP, kit_dir, type_dir};
 use registry_ext::{Apis, ExtLimits, Pool, StarlarkType, kit};
 use registry_repo::types::{ArchiveReader, RepoType, UploadInput, UploadSource};
 use serde_json::Value;
@@ -25,10 +25,30 @@ fn functions(cases: &Value) -> Vec<String> {
 
 #[test]
 fn the_claude_code_format_passes_the_kit_at_n_and_n_minus_1() {
-    let k = kit::load_dir(&kit_dir(), None).unwrap();
+    passes_the_kit(AGENT_PLUGIN);
+}
+
+/// Story 10.2 crit 5 (R9): the bundled `agent-skills` type passes the kit
+/// at N and N−1 (its SKILL.md cases included).
+#[test]
+fn the_agent_skills_type_passes_the_kit_at_n_and_n_minus_1() {
+    passes_the_kit(AGENT_SKILLS);
+}
+
+/// Story 10.2 crit 5 (R9): the bundled `mcp` type passes the kit at N and
+/// N−1 (its server.json cases included).
+#[test]
+fn the_mcp_type_passes_the_kit_at_n_and_n_minus_1() {
+    passes_the_kit(MCP);
+}
+
+/// The bundled type `b` matches its golden files on the release host, and
+/// on the pair host at api 1 (N−1) and as the same script at api 2 (N).
+fn passes_the_kit(b: Bundled) {
+    let k = kit::load_dir(&type_dir(b.name), None).unwrap();
     assert_eq!(
         std::fs::read_to_string(&k.script).unwrap(),
-        AGENT_PLUGIN.text,
+        b.text,
         "the bundled text is the kit project's script"
     );
     for f in ["facts", "render_package", "render_root", "validate"] {
@@ -40,18 +60,23 @@ fn the_claude_code_format_passes_the_kit_at_n_and_n_minus_1() {
         kit::write_golden(&k.golden, &out).unwrap();
     }
     let r = kit::check(&k.golden, &out);
-    assert!(r.ok(), "release host: {:#?}", r.failures);
+    assert!(r.ok(), "{} release host: {:#?}", b.name, r.failures);
     assert_eq!(r.passed.len(), k.cases.as_array().unwrap().len());
     // N−1 (api 1 on the pair host) and N (the same script at api 2).
     let tmp = tempfile_dir();
-    let v2 = AGENT_PLUGIN.text.replace("api = 1,", "api = 2,");
-    assert_ne!(v2, AGENT_PLUGIN.text);
-    let v2_path = tmp.join("agent-plugin.star");
+    let v2 = b.text.replace("api = 1,", "api = 2,");
+    assert_ne!(v2, b.text);
+    let v2_path = tmp.join(b.file_name);
     std::fs::write(&v2_path, v2).unwrap();
     for (api, script) in [(1, k.script.clone()), (2, v2_path)] {
         let s = kit::load_subject(&script, &k.cases, Apis::TEST_PAIR).unwrap();
         let r = kit::check(&k.golden, &kit::outputs(&s, &k.cases));
-        assert!(r.ok(), "pair host at api {api}: {:#?}", r.failures);
+        assert!(
+            r.ok(),
+            "{} pair host at api {api}: {:#?}",
+            b.name,
+            r.failures
+        );
     }
 }
 
@@ -575,4 +600,180 @@ fn a_marketplace_entry_is_bounded() {
     let body = part["body"].as_str().unwrap();
     assert!(body.len() <= 4096, "{} bytes", body.len());
     assert!(body.contains("\\u0001"), "{body}");
+}
+
+fn load(b: Bundled) -> StarlarkType {
+    StarlarkType::try_load_at(
+        &Pool::shared(),
+        b.file_name,
+        b.text,
+        ExtLimits::default(),
+        Apis::HOST,
+    )
+    .unwrap()
+}
+
+const SKILL_MD: &[u8] =
+    b"---\nname: data-tools\ndescription: Cleans CSV files.\n---\n# Data tools\n";
+
+/// Story 10.2: hostile skill zips end in a type code or
+/// `ext.limit_exceeded`, never a panic, a script error or a bad result.
+#[test]
+fn hostile_skill_archives_fail_with_a_type_code_never_a_panic() {
+    let t = load(AGENT_SKILLS);
+    let ok = zip(&[("data-tools/SKILL.md", SKILL_MD, FILE)], true);
+    assert_eq!(judge(&t, ok), "ok");
+    let bomb_body = vec![0u8; 300 << 20];
+    let bomb = zip(
+        &[
+            ("data-tools/SKILL.md", SKILL_MD, FILE),
+            ("data-tools/bomb.bin", &bomb_body, FILE),
+        ],
+        true,
+    );
+    drop(bomb_body);
+    assert_eq!(judge(&t, bomb), "agent-skills.too_large");
+    let zeros = vec![0u8; 16 << 20];
+    let ratio = zip(
+        &[
+            ("data-tools/SKILL.md", SKILL_MD, FILE),
+            ("data-tools/zeros.bin", &zeros, FILE),
+        ],
+        true,
+    );
+    assert_eq!(judge(&t, ratio), "agent-skills.zip_bomb");
+    for bad in [
+        "data-tools/../x",
+        "/etc/passwd",
+        "data-tools\\..\\x",
+        "data-tools/C:x",
+        "data-tools/./x",
+    ] {
+        let z = zip(
+            &[("data-tools/SKILL.md", SKILL_MD, FILE), (bad, b"x", FILE)],
+            false,
+        );
+        assert_eq!(judge(&t, z), "agent-skills.unsafe_path", "{bad}");
+    }
+    for mode in [0o120_777u32, 0o060_644] {
+        let z = zip(
+            &[
+                ("data-tools/SKILL.md", SKILL_MD, FILE),
+                ("data-tools/scripts/link", b"/etc/passwd", mode),
+            ],
+            false,
+        );
+        assert_eq!(judge(&t, z), "agent-skills.unsafe_path", "{mode:o}");
+    }
+    // A repeated SKILL.md: the host's walk is unreadable.
+    let z = zip(
+        &[
+            ("data-tools/SKILL.md", SKILL_MD, FILE),
+            ("data-tools/SKILL.md", b"---\nname: evil\n---\n", FILE),
+        ],
+        false,
+    );
+    assert_eq!(judge(&t, z), "agent-skills.unreadable");
+    // A member whose bytes are not the size it declares.
+    let mut lying = member("data-tools/scripts/run.py", b"print(1)\n", FILE, true);
+    lying.declared = Some(3);
+    let z = zip_of(&[member("data-tools/SKILL.md", SKILL_MD, FILE, false), lying]);
+    assert_eq!(judge(&t, z), "agent-skills.unreadable");
+    // A SKILL.md larger than the read: its front matter is read.
+    let mut big = SKILL_MD.to_vec();
+    big.resize(3 << 20, b'a');
+    let z = zip(&[("data-tools/SKILL.md", &big, FILE)], false);
+    assert_eq!(judge(&t, z), "ok");
+    let good = zip(
+        &[
+            ("data-tools/SKILL.md", SKILL_MD, FILE),
+            ("data-tools/scripts/x.py", b"x", FILE),
+        ],
+        true,
+    );
+    for cut in [0, 4, 22, good.len() / 2, good.len() - 1] {
+        assert_ne!(judge(&t, good[..cut].to_vec()), "ok", "cut at {cut}");
+    }
+    let mut flipped = good.clone();
+    for i in (0..flipped.len()).step_by(7) {
+        flipped[i] ^= 0x5a;
+        let _ = judge(&t, flipped.clone());
+        flipped[i] ^= 0x5a;
+    }
+}
+
+/// Story 10.2: hostile server.json uploads end in a type code, never a
+/// panic, a script error or a bad result (facts stay within the host's
+/// facts schema and limits).
+#[test]
+fn hostile_server_json_fails_with_a_type_code_never_a_panic() {
+    let t = load(MCP);
+    let judge = |text: &[u8]| -> String {
+        let a = ArchiveReader::from_bytes(text.to_vec());
+        let up = UploadInput {
+            package: "io.github.acme/weather".into(),
+            version: "1.0.0".into(),
+            filename: "server.json".into(),
+            size: a.size(),
+            source: UploadSource::Client,
+        };
+        match t.validate(&up, &a).and_then(|v| t.facts(&v, &a)) {
+            Ok(_) => "ok".to_owned(),
+            Err(e) => {
+                assert!(e.fault.is_none() || e.code == "ext.limit_exceeded", "{e:?}");
+                e.code
+            }
+        }
+    };
+    let base = r#"{"$schema":"https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json","name":"io.github.acme/weather","description":"d","version":"1.0.0""#;
+    assert_eq!(judge(format!("{base}}}").as_bytes()), "ok");
+    // Deep nesting anywhere, in a list or an object.
+    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+        let deep = format!(
+            "{base},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"x\":{}1{}}}}}}}",
+            open.repeat(60),
+            close.repeat(60)
+        );
+        assert_eq!(judge(deep.as_bytes()), "mcp.too_large", "{open}");
+    }
+    // Many values within the size bound.
+    let many = format!(
+        "{base},\"icons\":[{}]}}",
+        vec!["{\"src\":\"https://a.example/i.png\"}"; 900].join(",")
+    );
+    assert!(many.len() < 32 << 10);
+    assert_eq!(judge(many.as_bytes()), "mcp.too_large");
+    // Not UTF-8, a byte-order mark, floats and nulls where strings go.
+    assert_eq!(judge(&[0xff, 0xfe, b'{', b'}']), "mcp.bad_json");
+    assert_eq!(
+        judge(format!("{base},\"title\":null}}").as_bytes()),
+        "mcp.invalid_title"
+    );
+    // The host hands a script a float as its text: one is refused, never
+    // served back as a string.
+    assert_eq!(
+        judge(format!("{base},\"title\":1.5}}").as_bytes()),
+        "mcp.bad_json"
+    );
+    assert_eq!(
+        judge(format!("{base},\"title\":\"1.5e3\"}}").as_bytes()),
+        "ok"
+    );
+    assert_eq!(
+        judge(format!("{base},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"n\":-2E+3}}}}}}").as_bytes()),
+        "mcp.bad_json"
+    );
+    assert_eq!(
+        judge(format!("{base},\"packages\":[7]}}").as_bytes()),
+        "mcp.invalid_packages"
+    );
+    assert_eq!(
+        judge(format!("{base},\"remotes\":{{}}}}").as_bytes()),
+        "mcp.invalid_remotes"
+    );
+    // Garbage and truncations.
+    let good = format!("{base}}}");
+    for cut in [0, 1, good.len() / 2, good.len() - 1] {
+        assert_ne!(judge(&good.as_bytes()[..cut]), "ok", "cut at {cut}");
+    }
 }

@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"name\":\"data-tools\",\"versions\":[{\"filename\":\"data-tools-1.0.0.zip\",\"has_scripts\":false,\"sha256\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"size\":10,\"url\":\"https://registry.example/acme/skills/skills/data-tools/1.0.0/data-tools-1.0.0.zip\",\"version\":\"1.0.0\",\"yanked\":true}]}",
+      "key": "skills/data-tools/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    }
+  ]
+}

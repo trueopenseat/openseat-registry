@@ -1,0 +1,16 @@
+{
+  "ok": [
+    {
+      "body": "{\"name\":\"data-tools\",\"versions\":[{\"filename\":\"data-tools-1.0.0.zip\",\"has_scripts\":false,\"sha256\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"size\":10,\"url\":\"https://registry.example/acme/skills/skills/data-tools/1.0.0/data-tools-1.0.0.zip\",\"version\":\"1.0.0\",\"yanked\":false},{\"filename\":\"data-tools-1.1.0.zip\",\"has_scripts\":true,\"sha256\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"size\":10,\"url\":\"https://registry.example/acme/skills/skills/data-tools/1.1.0/data-tools-1.1.0.zip\",\"version\":\"1.1.0\",\"yanked\":false},{\"filename\":\"data-tools-2.0.0.zip\",\"has_scripts\":false,\"sha256\":\"0303030303030303030303030303030303030303030303030303030303030303\",\"size\":10,\"url\":\"https://registry.example/acme/skills/skills/data-tools/2.0.0/data-tools-2.0.0.zip\",\"version\":\"2.0.0\",\"yanked\":true},{\"filename\":\"data-tools-2.1.0-rc.1.zip\",\"has_scripts\":false,\"sha256\":\"0404040404040404040404040404040404040404040404040404040404040404\",\"size\":10,\"url\":\"https://registry.example/acme/skills/skills/data-tools/2.1.0-rc.1/data-tools-2.1.0-rc.1.zip\",\"version\":\"2.1.0-rc.1\",\"yanked\":false}]}",
+      "key": "skills/data-tools/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    },
+    {
+      "body": "{\"description\":\"Cleans CSV files.\",\"has_scripts\":true,\"license\":\"MIT\",\"name\":\"data-tools\",\"sha256\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"url\":\"https://registry.example/acme/skills/skills/data-tools/1.1.0/data-tools-1.1.0.zip\",\"version\":\"1.1.0\"}",
+      "key": "skills/index.json",
+      "media_type": "application/json",
+      "variant": "part"
+    }
+  ]
+}
