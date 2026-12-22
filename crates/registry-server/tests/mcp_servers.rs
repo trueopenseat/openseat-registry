@@ -70,14 +70,23 @@ fn pinned(file: &str) -> Value {
 }
 
 /// Validators of the official OpenAPI document's schema `name` (its
-/// `#/components/schemas/...` references resolve in the document).
+/// `#/components/schemas/...` references resolve in the document);
+/// `format` is asserted (code review 10.2 V4: the 2020-12 default only
+/// annotates it, so a malformed `date-time` would pass).
 fn openapi(name: &str) -> jsonschema::Validator {
     let doc = pinned("openapi.json");
     let schema = json!({
         "$ref": format!("#/components/schemas/{name}"),
         "components": doc["components"],
     });
-    jsonschema::validator_for(&schema).unwrap()
+    validator(&schema)
+}
+
+fn validator(schema: &Value) -> jsonschema::Validator {
+    jsonschema::options()
+        .should_validate_formats(true)
+        .build(schema)
+        .unwrap()
 }
 
 fn valid(v: &jsonschema::Validator, what: &str, value: &Value) {
@@ -425,11 +434,15 @@ async fn mcp_client_reads(c: &Client<'_>) {
         &errors,
     )
     .await;
-    // A name without a namespace matches no route of the API.
-    assert_eq!(
-        c.get("/v0.1/servers/weather/versions").await.status,
-        StatusCode::NOT_FOUND
-    );
+    // A name without a namespace is no server: a 404 problem too (code
+    // review 10.2 E2), not the registry's own 404.
+    for path in [
+        "/v0.1/servers/weather/versions",
+        "/v0.1/servers/weather/versions/1.0.0",
+        "/v0.1/servers/weather/versions/latest",
+    ] {
+        c.problem(path, StatusCode::NOT_FOUND, &errors).await;
+    }
     for bad in [
         "limit=0",
         "limit=101",
@@ -460,7 +473,7 @@ fn url_encode(s: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() {
     let detail = pinned("server.schema.2025-10-17.json");
-    let detail = jsonschema::validator_for(&detail).unwrap();
+    let detail = validator(&detail);
     let (trap_url, hits) = trap().await;
     let fixture = server_json("io.github.acme/weather", "1.0.0", "d", &trap_url);
     valid(&detail, "the fixture server.json", &fixture);
@@ -576,13 +589,41 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
             );
             assert_eq!(r.json()["code"], "artifact.invalid", "{}", r.json());
             assert_eq!(r.json()["detail"]["type_code"], code, "{}", r.json());
+            // Code review 10.2 (V6): the message names the JSON field.
+            let field = match code {
+                "mcp.invalid_description" => "`description`",
+                "mcp.invalid_packages" => "`packages[0].transport`",
+                "mcp.name_mismatch" => "`name`",
+                _ => "`status`",
+            };
+            let message = r.json()["detail"]["type_message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(message.contains(field), "{code}: {message}");
         }
-        let r = upload(&reg, "mcp", "io.github.acme/bad", "latest", b"{}".to_vec()).await;
+        // Code review 10.2 (V7): `latest` is no version to upload, refused
+        // for that reason (a valid server.json otherwise).
+        let latest = server_json("io.github.acme/bad", "latest", "d", &trap_url);
+        let r = upload(
+            &reg,
+            "mcp",
+            "io.github.acme/bad",
+            "latest",
+            latest.to_string().into_bytes(),
+        )
+        .await;
         assert_eq!(
             r.status,
             StatusCode::BAD_REQUEST,
             "{}",
             String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(
+            r.json()["detail"]["type_code"],
+            "mcp.invalid_version",
+            "{}",
+            r.json()
         );
 
         // Crit 4: a re-tag is refused, the served version keeps its bytes.
@@ -629,10 +670,58 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
         assert_eq!(registry_ext::calls(), calls, "serving ran Starlark");
         reg.stop().await;
     }
+    an_mcp_repository_no_adapter_covers_needs_allow_unscanned().await;
     // Metadata only: nothing a server.json names was ever fetched.
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
         "the registry fetched a named URL"
     );
+}
+
+/// Code review 10.2 (V10): the reason SkillSpector covers MCP metadata
+/// (Plan Change Log): with no required adapter covering the media type an
+/// `mcp` repository behind the default gate cannot be made at all
+/// (`repo.no_required_scanner`), and one that sets `allow_unscanned`
+/// publishes unscanned. Run from the main test: this binary's serving
+/// check counts every Starlark call in the process.
+async fn an_mcp_repository_no_adapter_covers_needs_allow_unscanned() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = config_text_timed(b, dir.path(), "", FAST).await;
+        let clock = Arc::new(OffsetClock::at(registry_types::time::now_ms()));
+        let reg =
+            start_text_clocked(b, dir, &text, registry_server::app::type_registry(), clock).await;
+        let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+        assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+        let create = |name: &'static str, config: Value| {
+            reg.post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": name, "kind": "hosted", "repo_type": "mcp",
+                        "visibility": "public", "config": config }),
+            )
+        };
+        let r = create("gated", json!({})).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(r.json()["code"], "repo.no_required_scanner", "{}", r.json());
+        assert_eq!(
+            r.json()["detail"]["media_types"],
+            json!(["application/vnd.openseat.mcp.server+json"])
+        );
+        let r = create("open", json!({ "allow_unscanned": true })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let body = server_json(
+            "io.github.acme/weather",
+            "1.0.0",
+            "d",
+            "https://acme.example",
+        )
+        .to_string()
+        .into_bytes();
+        let r = upload(&reg, "open", "io.github.acme/weather", "1.0.0", body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&id, "published").await;
+        reg.stop().await;
+    }
 }

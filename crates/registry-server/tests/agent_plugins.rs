@@ -786,6 +786,43 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
     // and its renders would count against the serving check above.
     a_configured_script_replaces_the_bundled_type().await;
     an_admin_api_script_replaces_the_bundled_type_across_restarts().await;
+    configured_scripts_replace_the_other_bundled_types().await;
+}
+
+/// Code review 10.2 (V9): each of the other bundled types yields to a
+/// config script of its name as `agent-plugin` does, recorded as the
+/// configuration's (ADR-003 §2026-12-22).
+async fn configured_scripts_replace_the_other_bundled_types() {
+    let b = Backend::Sqlite;
+    let dir = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let plain = config_text_timed(b, dir2.path(), SCANNERS, FAST).await;
+    let mut text = plain.clone();
+    for bundled in [registry_eco_agent::AGENT_SKILLS, registry_eco_agent::MCP] {
+        let script = dir.path().join(bundled.file_name);
+        std::fs::write(&script, format!("# replaced\n{}", bundled.text)).unwrap();
+        text.push_str(&format!(
+            "\n[extensions.repo_types.{}]\nscript = \"{}\"\n",
+            bundled.name,
+            script.display()
+        ));
+    }
+    let reg = common::start_text(b, dir2, &text).await;
+    let loaded = events_of(&reg, "repo_type.loaded").await;
+    for name in ["agent-skills", "mcp"] {
+        let of: Vec<&Value> = loaded
+            .iter()
+            .filter(|e| e["payload"]["name"] == name)
+            .collect();
+        assert_eq!(of.len(), 1, "{name}: {of:?}");
+        assert_eq!(of[0]["payload"]["source"], "config", "{name}: {of:?}");
+    }
+    let plugin = loaded
+        .iter()
+        .find(|e| e["payload"]["name"] == "agent-plugin")
+        .unwrap();
+    assert_eq!(plugin["payload"]["source"], "bundled");
+    reg.stop().await;
 }
 
 /// A script of the bundled type's name in `[extensions.repo_types]`

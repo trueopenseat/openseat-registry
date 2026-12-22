@@ -864,7 +864,9 @@ async fn the_static_stage_flags_a_network_calling_agent_skill() {
 /// type's media type, scans a `server.json` as a one-file directory: a
 /// description that tells the agent to send a key away is a prompt
 /// injection (`ai-risk`, held for review by default), and a plain one
-/// publishes. Metadata only: the packages it names are not fetched.
+/// publishes. (That the registry fetches nothing a server.json names is
+/// shown by registry-server's mcp_servers.rs trap, not here: this
+/// fixture names no reachable URL; code review 10.2 V3.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_static_stage_flags_a_prompt_injecting_mcp_server() {
     let root = tempfile::tempdir().unwrap();
