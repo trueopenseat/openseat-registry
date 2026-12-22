@@ -29,6 +29,8 @@ registry-jobs = { path = "crates/registry-jobs" }
 registry-lifecycle = { path = "crates/registry-lifecycle" }
 registry-repo = { path = "crates/registry-repo" }
 registry-worker-kit = { path = "crates/registry-worker-kit" }
+registry-build = { path = "crates/registry-build" }
+registry-runner = { path = "crates/registry-runner" }
 registry-testkit = { path = "crates/registry-testkit" }
 registry-cli = { path = "crates/registry-cli" }
 registry-ext = { path = "crates/registry-ext" }
@@ -91,8 +93,9 @@ hex = "0.4"
 ring = "0.17"
 tempfile = "3"
 # Process groups of the tools scanner adapters run (registry-worker-kit
-# scan_worker; story 3.4 review): killpg without unsafe code.
-nix = { version = "=0.31.4", default-features = false, features = ["signal", "process"] }
+# scan_worker; story 3.4 review): killpg without unsafe code. `fs`: the
+# build runner opens what a build left with O_NOFOLLOW (story 6.1 review).
+nix = { version = "=0.31.4", default-features = false, features = ["signal", "process", "fs"] }
 serde_path_to_error = "=0.1.20"
 # Exact: no stability promise across 0.x; imported only by
 # openseat-starlark-host (AD-11, AD-24; `xtask check-deps`).

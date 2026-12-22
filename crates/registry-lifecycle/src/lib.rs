@@ -210,7 +210,15 @@ pub struct Lifecycle<S> {
     rescan: RescanCfg,
     /// Runs `[decide]` scripts (E04 story 4.4); none by default.
     scripts: Arc<dyn DecideRunner>,
+    /// Jobs enqueued in the transaction that publishes a decision (E06:
+    /// the build plan of a hosted R source); none by default.
+    publish_jobs: PublishJobs,
 }
+
+/// The jobs to enqueue with a decision's publication (see
+/// [`Lifecycle::publish_jobs`]).
+pub type PublishJobs =
+    Arc<dyn Fn(&Repository, &Decision) -> Vec<registry_store::NewJob> + Send + Sync>;
 
 /// The rescan throttle (config-schema.json `[rescan]`, AD-62).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,7 +350,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             on_released_clean: Arc::new(|_| {}),
             rescan: RescanCfg::default(),
             scripts: Arc::new(policy::NoScripts),
+            publish_jobs: Arc::new(|_, _| Vec::new()),
         }
+    }
+
+    /// Jobs to enqueue in the same transaction as each publication
+    /// (`allow`, `approve`, `clear`) of a decision that is not derived
+    /// (E06: a hosted R source's `build.plan`).
+    #[must_use]
+    pub fn publish_jobs(mut self, f: PublishJobs) -> Self {
+        self.publish_jobs = f;
+        self
     }
 
     /// Called with how many policy quarantines a newer verdict released
@@ -803,6 +821,48 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         hold: bool,
         extra: Outbox,
     ) -> Result<Staged> {
+        self.stage_inner(p, repo, a, blob, facts, source, hold, extra, None)
+            .await
+    }
+
+    /// Stages a derived file (an E06 binary) of `source`'s artifact, linked
+    /// to that decision (OQ-21): publish it with [`Self::publish_derived`].
+    pub async fn stage_derived(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        a: NewArtifact,
+        blob: &PromotedBlob,
+        facts: Value,
+        source: DecisionId,
+    ) -> Result<Staged> {
+        self.stage_inner(
+            p,
+            repo,
+            a,
+            blob,
+            facts,
+            Source::Upload,
+            false,
+            Outbox::new(),
+            Some(source),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_inner(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        a: NewArtifact,
+        blob: &PromotedBlob,
+        facts: Value,
+        source: Source,
+        hold: bool,
+        extra: Outbox,
+        derived_from: Option<DecisionId>,
+    ) -> Result<Staged> {
         let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
         // The staged file claims its name in every virtual listing the
         // repository (story 1.3 F2): their pre-rendered views follow.
@@ -862,7 +922,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 not_before: None,
                 publish_basis: None,
                 published_required: None,
-                derived_from: None,
+                derived_from,
             };
             let mut ob = Outbox::new();
             ob.event(
@@ -2708,6 +2768,77 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or_else(|| StoreError::NotFound.into())
     }
 
+    /// Publishes a staged derived file (an E06 binary, staged with
+    /// [`Self::stage_derived`]): `staged → scanning → published` in one
+    /// commit, basis `derived`, with no scan and no review (OQ-21: it
+    /// follows its source's decision, which the gate checks on every read).
+    /// Refused unless the source decision is `published` now.
+    pub async fn publish_derived(&self, repo: &Repository, d: &Decision) -> Result<Decision> {
+        let source = d.derived_from.ok_or_else(|| {
+            invalid_transition(d.state, Transition::Allow, "the decision is not derived")
+        })?;
+        match self.store.derived_source_state(d.id).await? {
+            Some(DecisionState::Published) => {}
+            _ => {
+                return Err(Error::new(
+                    RegistryCode::LifecycleInvalidTransition,
+                    "the source of a derived file is not published",
+                )
+                .with_detail(json!({ "source_decision_id": source.to_string() })));
+            }
+        }
+        let p = Principal::system();
+        let mut ob = Outbox::new();
+        ob.event(ev_for(
+            ev::ARTIFACT_VALIDATED,
+            &p,
+            repo,
+            d,
+            json!({
+                "decision_id": d.id.to_string(),
+                "required_adapters": [],
+                "derived_from": source.to_string(),
+            }),
+        ));
+        let validate = TransitionWrite {
+            decision_id: d.id,
+            from: DecisionState::Staged,
+            to: DecisionState::Scanning,
+            reason: None,
+            expected_revision: None,
+            membership: MembershipOp::None,
+            extra: Default::default(),
+        };
+        let scanning = Decision {
+            state: DecisionState::Scanning,
+            ..d.clone()
+        };
+        let mut w = self.plan(
+            &p,
+            repo,
+            &scanning,
+            Transition::Allow,
+            None,
+            None,
+            Some(BASIS_DERIVED),
+            None,
+            None,
+            &mut ob,
+        )?;
+        w.extra.publish_basis = Some(BASIS_DERIVED.to_owned());
+        w.extra.published_required = Some(Vec::new());
+        let enqueued = !ob.jobs.is_empty();
+        let out = self
+            .store
+            .transition(&[validate, w], ob, self.clock.now())
+            .await
+            .map_err(conflict_or)?;
+        self.changed(enqueued);
+        out.into_iter()
+            .last()
+            .ok_or_else(|| StoreError::NotFound.into())
+    }
+
     /// Fails closed every `scanning` decision of `repo` that no required
     /// adapter covers any more (the scanner config changed while it was
     /// waiting; OQ-28, INV-6). Returns how many were quarantined.
@@ -3246,6 +3377,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 ));
                 let m = MembershipId::new();
                 let e = ob.event(added(m, false));
+                if d.derived_from.is_none() {
+                    ob.jobs.extend((self.publish_jobs)(repo, d));
+                }
                 MembershipOp::Open {
                     id: m,
                     event: e,
@@ -4481,6 +4615,9 @@ fn current_epoch_first(verdicts: &mut Vec<Verdict>, at: &Epochs) {
 pub const BASIS_EXEMPTION: &str = "exemption";
 /// The basis of a decision published without a scan (`allow_unscanned`).
 pub const BASIS_UNSCANNED: &str = "unscanned";
+/// `publish_basis` of a derived file (an E06 binary, OQ-21): it rests on
+/// its source decision.
+pub const BASIS_DERIVED: &str = "derived";
 /// The `released` detail of a policy quarantine a newer verdict cleared.
 pub const RELEASED_CLEAN: &str = "clean";
 

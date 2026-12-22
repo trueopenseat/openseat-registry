@@ -382,6 +382,103 @@ jobs:
             target/tmp/conformance/r-client-report-bioconductor.json
           if-no-files-found: warn
 
+  # Story 6.1 (E06 R1-R4, R6; E05 R5 UJ-7): the build farm with real
+  # builds. openseat-registry-runner builds in rootless podman (the
+  # runner's ordinary user) with --network=none and a read-only root, from
+  # Posit's R images pinned by digest: the window of R minors and each
+  # binary installed with install.packages on its R (crit 1), the network
+  # and write probes failing (crit 2), provenance and the source's gate
+  # (crit 4), system requirements installed and committed (crit 5), a
+  # killed runner's late result refused (crit 6), and story
+  # 5.3's PPM crit 1 and UJ-7 on the binaries built here (crit 7), on
+  # SQLite and Postgres. Crit 3, the outputs route and the tests of the
+  # server's own handling run the fake engine here too.
+  # REGISTRY_TEST_REQUIRE_PODMAN makes a missing or rootful podman a
+  # failure rather than a fake-engine run.
+  runner-podman:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      REGISTRY_TEST_CONTAINER_ENGINE: podman
+      REGISTRY_TEST_REQUIRE_PODMAN: "1"
+      REGISTRY_TEST_REQUIRE_R: "1"
+      REGISTRY_TEST_R_LIBS: ${{ github.workspace }}/../r-libs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Not root, podman rootless
+        run: |
+          test "$(id -u)" -ne 0
+          podman version
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+      # The images the tests pin (tests/common/build.rs IMAGES), pulled
+      # once by digest before the runs. Docker Hub limits anonymous pulls,
+      # so they are cached (OCI archives, keyed by the four digests) and a
+      # pull is retried; a cached archive is used only if the image it loads
+      # answers to its digest (story 6.1 review F88).
+      # Pulled by digest with retries. No image cache: `podman save` writes a
+      # new manifest, so a loaded image no longer matches its pinned digest
+      # (the GHCR mirror is an owner chore, story 6.1 review F88).
+      - name: R images
+        run: |
+          for d in 422c63402d426349304a7b9d38f42687ec8ab92b8ee427e805f8d931bd77b781 dd0753f50198214a321e5f7a16dc9be87225672f3fb45d1406f362baf7cc488d 74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae 1cf551bf5e2ac4995e57355a4899191d9e958d481630a9ef5927fef922b2142e; do
+            ref="docker.io/rstudio/r-base@sha256:$d"
+            pulled=0
+            for wait in 0 30 60; do
+              sleep "$wait"
+              if podman pull --quiet "$ref"; then pulled=1; break; fi
+            done
+            if [ "$pulled" -ne 1 ]; then
+              echo "Docker Hub pull failed: infrastructure, not this change" >&2
+              exit 1
+            fi
+          done
+      # UJ-7's clients, pinned as in the r-clients job.
+      - name: R and pak
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core=4.3.3-2build2 r-base-dev=4.3.3-2build2 libcurl4-openssl-dev
+          mkdir -p "$REGISTRY_TEST_R_LIBS"
+          for u in https://cloud.r-project.org/src/contrib/pak_0.11.2.tar.gz https://cloud.r-project.org/src/contrib/Archive/pak/pak_0.11.2.tar.gz; do
+            curl -fsSL -o pak_0.11.2.tar.gz "$u" && break
+          done
+          R CMD INSTALL --library="$REGISTRY_TEST_R_LIBS" pak_0.11.2.tar.gz
+          Rscript -e 'stopifnot(R.version.string == "R version 4.3.3 (2024-02-29)", format(packageVersion("pak", lib.loc = Sys.getenv("REGISTRY_TEST_R_LIBS"))) == "0.11.2")'
+      # Crits 1, 2, 4, 5 (the system-requirements phase: apt-get in a
+      # networked container, podman commit, the offline build from the
+      # committed image) and 6 build in podman; crit 3 and the outputs
+      # route are server-side and use the fake engine (story 6.1 review
+      # F73, F87).
+      - name: Build farm on podman
+        timeout-minutes: 40
+        run: cargo test -p registry-server --features test-fixtures --locked --test build_farm -- --nocapture
+      # Exact names, and exactly one test must pass: a renamed test would
+      # otherwise be filtered out and the step pass with none run (story
+      # 6.1 review F74).
+      - name: PPM crit 1 and UJ-7 on built binaries
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          one() { # one <test file> <test name>
+            cargo test -p registry-server --features test-fixtures --locked --test "$1" -- --exact --nocapture "$2" 2>&1 | tee "$RUNNER_TEMP/$1.log"
+            grep -q '^test result: ok\. 1 passed;' "$RUNNER_TEMP/$1.log" || { echo "$1: not exactly one test passed" >&2; exit 1; }
+          }
+          one ppm crit1_binaries_arrive_by_user_agent_on_ppm_paths
+          one r_clients r_clients_pass_uj7_leaving_ppm
+
   # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,
   # "Extension golden-file kit (N and N−1)"): the kit over the Starlark
   # stub, E01's native stub through the RepoType adapter, the third-party
@@ -646,8 +743,8 @@ jobs:
       - name: Static binary as the runner's user
         run: |
           test "$(id -u)" -ne 0
-          tar -xzf dist/openseat-registry-*-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
-          bin="$(ls -d "$RUNNER_TEMP"/openseat-registry-*/)openseat-registry"
+          tar -xzf dist/openseat-registry-[0-9]*-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
+          bin="$(ls -d "$RUNNER_TEMP"/openseat-registry-[0-9]*/)openseat-registry"
           "$bin" serve --data "$RUNNER_TEMP/static-data" --listen 127.0.0.1:18470 &
           for i in $(seq 1 50); do curl -fsS http://127.0.0.1:18470/readyz && break; sleep 0.2; done
           curl -fsS http://127.0.0.1:18470/readyz
@@ -657,6 +754,16 @@ jobs:
           test -s "$(dirname "$bin")/AUTHORING-EXTENSIONS.md"
           cp -r conformance/extension-kit/sample "$RUNNER_TEMP/static-sample"
           (cd "$RUNNER_TEMP/static-sample" && "$bin" ext check .)
+      # The build runner ships in its own static archive (story 6.1 review
+      # F70): it reports its version and refuses an engine that is not
+      # rootless podman (none here).
+      - name: Build runner archive
+        run: |
+          tar -xzf dist/openseat-registry-runner-*-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
+          dir="$(ls -d "$RUNNER_TEMP"/openseat-registry-runner-*/)"
+          "$dir/openseat-registry-runner" --version
+          test -s "$dir/runner.toml.example" && test -s "$dir/openseat-registry-runner.service"
+          desc="$(file -b "$dir/openseat-registry-runner")"; case "$desc" in *"dynamically linked"*) echo "$desc" >&2; exit 1 ;; esac
       - name: .deb on Ubuntu 22.04 and 24.04 (non-root)
         run: |
           for v in 22.04 24.04; do

@@ -71,6 +71,11 @@ async fn start_at_day(b: Backend) -> (Reg, Arc<OffsetClock>) {
 
 /// A registry whose clock starts at `at`, with the OSV adapter required.
 async fn start_at(b: Backend, at: i64) -> (Reg, Arc<OffsetClock>) {
+    start_building(b, at, "").await
+}
+
+/// As [`start_at`], with `build` (a `[build]` section) appended.
+async fn start_building(b: Backend, at: i64, build: &str) -> (Reg, Arc<OffsetClock>) {
     let clock = Arc::new(OffsetClock::at(at));
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("osv-db");
@@ -79,7 +84,7 @@ async fn start_at(b: Backend, at: i64) -> (Reg, Arc<OffsetClock>) {
         "[scanners.osv]\nrequired = true\nmedia_types = [\"{SRC}\", \"{BIN_MT}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\n",
         db.display()
     );
-    let text = config_text_timed(b, dir.path(), &scanners, FAST).await;
+    let text = config_text_timed(b, dir.path(), &scanners, FAST).await + build;
     let reg = start_text_clocked(
         b,
         dir,
@@ -238,22 +243,55 @@ async fn wait_demands(reg: &Reg, after: i64, n: usize) -> Vec<Value> {
 /// paths are unchanged; a quarantined source refuses its binary there too.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit1_binaries_arrive_by_user_agent_on_ppm_paths() {
+    // E06 story 6.1 crit 7: the binary is built by openseat-registry-runner
+    // from the published source (a real container build when
+    // REGISTRY_TEST_CONTAINER_ENGINE names an engine), not a stand-in.
+    let engine = common::build::TestEngine::from_env();
     for b in backends() {
-        let (reg, clock) = start_at_day(b).await;
+        let (reg, clock) = start_building(
+            b,
+            midnight() + 22 * HOUR,
+            &common::build::build_section(&["4.5"], ""),
+        )
+        .await;
         hosted(&reg, "internal-r").await;
         let r = create(&reg, "r", "virtual", json!({ "members": ["internal-r"] })).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         let (source_id, source) = publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
-        let bin = binary_package("acmeutils", "1.2.0", "4.5.1");
-        derived_binary(
+        let token = common::build::worker_token(&reg, "runner-1").await;
+        let work = tempfile::tempdir().unwrap();
+        let runner = common::build::runner(
             &reg,
-            "internal-r",
-            "acmeutils",
-            "ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz",
-            bin.clone(),
-            &source_id,
-        )
+            &token,
+            engine.engine(),
+            &["4.5"],
+            "runner-1",
+            work.path(),
+        );
+        let canonical = common::build::bin_base("internal-r", "4.5");
+        let end = runner.run_once("10s").await.unwrap();
+        assert!(
+            matches!(
+                end,
+                Some(registry_runner::JobEnd::Posted(
+                    registry_runner::BuildStatusOrRetry::Built,
+                    _
+                ))
+            ),
+            "{end:?}"
+        );
+        common::build::wait_text(&reg, &format!("{canonical}/PACKAGES"), 60, |t| {
+            t.contains("acmeutils")
+        })
         .await;
+        let bin = reg
+            .get(&format!("{canonical}/acmeutils_1.2.0.tar.gz"))
+            .await
+            .body;
+        let built = common::build::binaries(&reg, "internal-r", "acmeutils").await;
+        assert_eq!(built.len(), 1, "{built:#?}");
+        assert_eq!(built[0]["derived_from"], source_id.as_str());
+        assert_eq!(built[0]["publish_basis"], "derived");
         reg.settle().await;
         for repo in ["r", "internal-r"] {
             let base = format!("/default/{repo}/__linux__/noble/latest/src/contrib");

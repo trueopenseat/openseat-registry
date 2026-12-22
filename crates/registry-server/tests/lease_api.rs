@@ -70,8 +70,9 @@ async fn crit6_leases_are_fenced_and_results_at_least_once() {
             .post_anonymous("/api/v1/jobs/lease", lease_body("w", "1s"))
             .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-        // Internal or unknown kinds are not leasable over HTTP.
-        for k in ["index.render", "proxy.fetch", "build"] {
+        // Internal or unknown kinds are not leasable over HTTP (E06 story
+        // 6.1 registered `build`, an external kind; its plan is internal).
+        for k in ["index.render", "proxy.fetch", "build.plan", "no.such.kind"] {
             let r = reg
                 .post("/api/v1/jobs/lease", json!({ "kinds": [k], "worker": "w" }))
                 .await;

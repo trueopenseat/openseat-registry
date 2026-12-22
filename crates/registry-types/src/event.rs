@@ -152,6 +152,13 @@ pub mod kind {
     pub const POLICY_REEVALUATE: &str = "policy.reevaluate";
     /// E03 (AD-62): one page of a rescan run's scans, at rescan priority.
     pub const RESCAN_FANOUT: &str = "rescan.fanout";
+    /// E06 (AD-18): one R binary build of a cache key, leased by
+    /// `openseat-registry-runner` from its target's pool.
+    pub const BUILD: &str = "build";
+    /// E06: plans the builds of a hosted R source just published (its
+    /// R-minor window, cache keys, dependencies and system requirements),
+    /// in process; it never builds.
+    pub const BUILD_PLAN: &str = "build.plan";
 }
 
 /// Job priority bands: lower runs first (AD-32).
@@ -160,6 +167,9 @@ pub mod priority {
     pub const HOSTED_UPLOAD: i64 = 10;
     pub const RENDER: i64 = 20;
     pub const PRESCAN: i64 = 50;
+    /// E06 tier 1 (hosted packages): below first fetches, hosted uploads
+    /// and pre-scans, so builds never delay serving (AD-32).
+    pub const BUILD: i64 = 60;
     pub const RESCAN: i64 = 80;
     pub const HOUSEKEEPING: i64 = 90;
 }

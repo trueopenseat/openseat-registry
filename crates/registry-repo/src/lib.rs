@@ -16,8 +16,10 @@ pub mod views;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
+/// A body of bytes arriving (uploads, job outputs).
+pub use registry_blob::ByteStream;
 use registry_blob::signed::Signer;
-use registry_blob::{BlobBody, BlobStore, ByteRange, ByteStream, PromotedBlob, ReadGrant};
+use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
 use registry_store::{Blob, Decision, IndexDoc, Job, Outbox, Repository, Store, StoreError};
 use registry_types::event::priority;
@@ -475,6 +477,100 @@ impl<S: Store + Send + Sync> Repos<S> {
             attestations,
         )
         .await
+    }
+
+    /// Stores a job output a worker streams up (E06: a runner's binary or
+    /// build log, `PUT /api/v1/jobs/{id}/outputs`): staged, hashed and
+    /// promoted, at most `limit` bytes. The caller records whose it is.
+    pub async fn put_output(&self, body: ByteStream, limit: u64) -> Result<PromotedBlob> {
+        let staged = self.blobs.stage(body, limit).await?;
+        self.blobs.promote(staged, None).await
+    }
+
+    /// Publishes the stored blob `digest` as `names` (package, version,
+    /// file name) in the hosted `repo`, derived from the published decision
+    /// `source` (an E06 binary; OQ-21): the repository type validates it
+    /// as it does an upload, then it is staged linked to `source` and
+    /// published with basis `derived`, with no scan and no review. The
+    /// same bytes already there are returned as they are; a refusal by the
+    /// type stages nothing.
+    pub async fn ingest_derived(
+        &self,
+        repo: &Repository,
+        source: &Decision,
+        digest: Digest,
+        names: (&str, &str, &str),
+    ) -> Result<Decision> {
+        if repo.kind != RepoKind::Hosted {
+            return Err(Error::new(
+                RegistryCode::RepoKindMismatch,
+                "derived files are published into hosted repositories only",
+            ));
+        }
+        let blob = self.blobs.promoted(digest).await?.ok_or_else(|| {
+            Error::new(
+                RegistryCode::BlobUnavailable,
+                "the derived file's blob is not stored",
+            )
+            .with_detail(serde_json::json!({ "digest": digest.to_string() }))
+        })?;
+        let t = self.repo_type(repo)?;
+        let input = UploadInput {
+            package: names.0.to_owned(),
+            version: names.1.to_owned(),
+            filename: names.2.to_owned(),
+            size: blob.size(),
+            source: types::UploadSource::Upstream,
+        };
+        let archive = ArchiveReader::new(Arc::new(
+            self.blobs.read_promoted(&blob, self.max_upload).await?,
+        ));
+        let probe = archive.clone();
+        let judged = self
+            .with_type(&t, move |t| {
+                let v = t.validate(&input, &archive)?;
+                let facts = t.facts(&v, &archive)?;
+                Ok((v, facts))
+            })
+            .await;
+        let (v, facts) =
+            unless_unreadable(judged, &probe)?.map_err(types::TypeError::into_error)?;
+        let manifest = t.manifest();
+        let artifact = NewArtifact {
+            repo_type: manifest.name.clone(),
+            package: v.package.clone(),
+            version: v.version.clone(),
+            filename: v.filename.clone(),
+            media_type: v.media_type.clone(),
+            purl: v.purl.clone(),
+            script_digest: t.script_digest().map(str::to_owned),
+        };
+        let d = match self
+            .lifecycle
+            .stage_derived(
+                &Principal::system(),
+                repo,
+                artifact,
+                &blob,
+                facts,
+                source.id,
+            )
+            .await?
+        {
+            Staged::New(d, _) => d,
+            Staged::Existing(d) if d.state == DecisionState::Staged => d,
+            Staged::Existing(d) => return Ok(d),
+        };
+        match self.lifecycle.publish_derived(repo, &d).await {
+            Ok(d) => Ok(d),
+            // Another result published the same bytes first.
+            Err(e) if e.code == RegistryCode::ConflictRevision => Ok(self
+                .store
+                .decision(d.id)
+                .await?
+                .ok_or(StoreError::NotFound)?),
+            Err(e) => Err(e),
+        }
     }
 
     /// The rows and event of `attestations` about `file`, for the stage's

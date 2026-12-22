@@ -1223,102 +1223,27 @@ const BIN_MT: &str = "application/vnd.openseat.cran.binary";
 const PPM_USER_AGENT: &str = r#"options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(),
     paste(getRversion(), R.version["platform"], R.version["arch"], R.version["os"])))"#;
 
-/// Builds `pkg` from `source` with the runner's R (`R CMD INSTALL
-/// --build`): a real binary for this platform, as E06 would publish it.
-fn build_binary(work: &Path, pkg: &str, version: &str, source: &[u8]) -> Vec<u8> {
-    let dir = work.join(format!("build-{pkg}"));
-    let lib = dir.join("lib");
-    std::fs::create_dir_all(&lib).unwrap();
-    let tarball = dir.join(format!("{pkg}_{version}.tar.gz"));
-    std::fs::write(&tarball, source).unwrap();
-    let out = std::process::Command::new("R")
-        .args(["CMD", "INSTALL", "--build"])
-        // `R CMD INSTALL` only takes `--library=DIR` (or `-l DIR`): a bare
-        // `--library DIR` is ignored with a warning and falls back to the
-        // site library.
-        .arg(format!("--library={}", lib.display()))
-        .arg(&tarball)
-        .current_dir(&dir)
-        .env("R_LIBS_USER", "")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // The package must land in our library, not wherever R falls back to
-    // (as root the site library is writable, so a misread flag would pass).
-    assert!(
-        lib.join(pkg).join("DESCRIPTION").is_file(),
-        "{pkg} was not installed into {}: {}",
-        lib.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let built = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| {
-            p.file_name().is_some_and(|n| {
-                n.to_string_lossy()
-                    .starts_with(&format!("{pkg}_{version}_R_"))
-            })
-        })
-        .expect("R CMD INSTALL --build wrote a binary");
-    std::fs::read(built).unwrap()
+/// E06 story 6.1 crit 7: the `[build]` section of UJ-7's registry. Its
+/// clients run R 4.3 (the pinned 4.3.3), so R 4.3 is the current minor of
+/// this installation's release table, and the target builds 4.3 only.
+fn uj7_build() -> String {
+    common::build::build_section(
+        &["4.3"],
+        r#"r_releases = { "4.1" = "2021-05-18", "4.2" = "2022-04-22", "4.3" = "2023-04-21" }"#,
+    )
 }
 
-/// Publishes `bytes` as the derived binary `file` of `source` (E06's
-/// build publishes binaries so; no HTTP route uploads one).
-async fn derived_binary(
-    reg: &Reg,
-    repo: &str,
-    pkg: &str,
-    file: &str,
-    bytes: Vec<u8>,
-    source: &str,
-) {
-    use registry_store::{OrgRepo, RepositoryRepo};
-    use sqlx::Connection;
-    let state = reg.state();
-    let org = state.store.org_by_name("default").await.unwrap().unwrap();
-    let r = state
-        .store
-        .repository_by_name(org.id, repo)
-        .await
-        .unwrap()
-        .unwrap();
-    let version = file
-        .rsplit('_')
-        .next()
-        .unwrap()
-        .trim_end_matches(".tar.gz")
-        .to_owned();
-    let body: registry_blob::ByteStream = Box::pin(futures_util::stream::once(async move {
-        Ok(bytes::Bytes::from(bytes))
-    }));
-    let up = state
-        .repos
-        .upload(
-            &registry_types::Principal::system(),
-            &r,
-            (pkg, &version, file),
-            body,
-            None,
-            true,
-        )
-        .await
-        .unwrap();
-    let id = up.decision.id.to_string();
-    let mut db = common::writable_db(reg).await;
-    sqlx::query("UPDATE decisions SET derived_from_decision_id = $1 WHERE id = $2")
-        .bind(source.to_owned())
-        .bind(id.clone())
-        .execute(&mut db)
-        .await
-        .unwrap();
-    db.close().await.unwrap();
-    reg.wait_state(&id, "published").await;
+/// The engine UJ-7's binary is built with: a real one when
+/// `REGISTRY_TEST_CONTAINER_ENGINE` names one, else the fake engine
+/// building with this host's R (the clients load the binary, so it must be
+/// a real build).
+fn uj7_engine() -> std::sync::Arc<dyn registry_runner::engine::Engine> {
+    match common::build::TestEngine::from_env() {
+        common::build::TestEngine::Fake(_) => {
+            std::sync::Arc::new(registry_runner::fake::FakeEngine::new().host_r())
+        }
+        real => real.engine(),
+    }
 }
 
 async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
@@ -1330,7 +1255,7 @@ async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
         &format!("media_types = [\"{SRC}\"]"),
         &format!("media_types = [\"{SRC}\", \"{BIN_MT}\"]"),
     );
-    let text = config_text_timed(b, dir.path(), &scanners, FAST).await;
+    let text = config_text_timed(b, dir.path(), &scanners, FAST).await + &uj7_build();
     let reg = start_text_clocked(
         b,
         dir,
@@ -1380,18 +1305,37 @@ async fn uj7_scenarios(b: Backend, work: &Path, report: &mut Report) {
         json!({ "members": ["internal-r", "cran-proxy"] }),
     )
     .await;
-    let source = registry_eco_r::fixture::source_package("acmeutils", "1.2.0", "");
     let source_id = publish(&reg, "internal-r", "acmeutils", "1.2.0").await;
-    let binary = build_binary(work, "acmeutils", "1.2.0", &source);
-    derived_binary(
+    // E06 story 6.1 crit 7: openseat-registry-runner builds the binary from
+    // the published source, and publishes it derived from it.
+    let token = common::build::worker_token(&reg, "runner-uj7").await;
+    let runner_work = work.join(format!("{b:?}-uj7-runner"));
+    let runner = common::build::runner(
         &reg,
-        "internal-r",
-        "acmeutils",
-        "ubuntu-24.04-x86_64/4.3/acmeutils_1.2.0.tar.gz",
-        binary,
-        &source_id,
-    )
-    .await;
+        &token,
+        uj7_engine(),
+        &["4.3"],
+        "runner-uj7",
+        &runner_work,
+    );
+    let end = runner.run_once("10s").await.unwrap();
+    assert!(
+        matches!(
+            end,
+            Some(registry_runner::JobEnd::Posted(
+                registry_runner::BuildStatusOrRetry::Built,
+                _
+            ))
+        ),
+        "{end:?}"
+    );
+    let built = common::build::binaries(&reg, "internal-r", "acmeutils").await;
+    assert_eq!(built.len(), 1, "{built:#?}");
+    assert_eq!(built[0]["derived_from"], source_id.as_str());
+    assert_eq!(
+        built[0]["artifact"]["filename"],
+        "ubuntu-24.04-x86_64/4.3/acmeutils_1.2.0.tar.gz"
+    );
     let xml = registry_eco_r::fixture::source_package(
         "xmltool",
         "1.0.0",

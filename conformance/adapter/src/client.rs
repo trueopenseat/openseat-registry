@@ -244,11 +244,16 @@ impl Client {
     /// Leases scan jobs of `adapter` as the admin (the kit standing in for
     /// a worker that crashes or answers late).
     pub async fn lease(&self, adapter: &str, wait: &str) -> Vec<Value> {
+        self.lease_up_to(adapter, wait, 1).await
+    }
+
+    /// Leases up to `max` scan jobs for `adapter` at once.
+    pub async fn lease_up_to(&self, adapter: &str, wait: &str, max: u32) -> Vec<Value> {
         let r = self
             .post(
                 "/api/v1/jobs/lease",
                 json!({ "kinds": ["scan"], "capabilities": [format!("adapter:{adapter}")],
-                        "max": 1, "wait": wait, "worker": "conformance-kit" }),
+                        "max": max, "wait": wait, "worker": "conformance-kit" }),
             )
             .await;
         r.body["jobs"].as_array().cloned().unwrap_or_default()
