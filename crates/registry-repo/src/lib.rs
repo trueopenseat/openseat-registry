@@ -1797,7 +1797,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         names: &[String],
         seq: i64,
     ) -> Result<Vec<types::Doc>> {
-        let aggregates = &framed(&t.manifest().aggregates, ctx);
+        let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
             return Ok(Vec::new());
         }
@@ -2387,12 +2387,17 @@ fn assemble_one(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> Vec<u8>
     body
 }
 
-/// A type's aggregates framed for the view rendered with `ctx` (their
-/// `{org}` and `{repo}` filled, story 10.1).
-pub(crate) fn framed(aggregates: &[types::Aggregate], ctx: &RenderCtx) -> Vec<types::Aggregate> {
+/// A type's aggregates framed for the view of `repo` rendered with `ctx`
+/// (their `{org}`, `{repo}` and `{repo_id}` filled, story 10.1).
+pub(crate) fn framed(
+    aggregates: &[types::Aggregate],
+    ctx: &RenderCtx,
+    repo: &Repository,
+) -> Vec<types::Aggregate> {
+    let id = repo.id.as_uuid().simple().to_string();
     aggregates
         .iter()
-        .map(|a| a.framed(&ctx.base_path))
+        .map(|a| a.framed(&ctx.base_path, &id))
         .collect()
 }
 

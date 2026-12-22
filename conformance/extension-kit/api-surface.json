@@ -19,7 +19,8 @@
         "archive.entries": [
           "limit=None",
           "until=None",
-          "inflate=None"
+          "inflate=None",
+          "verify=False"
         ],
         "archive.format": [],
         "archive.git_tree_hash": [

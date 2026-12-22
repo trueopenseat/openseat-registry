@@ -443,17 +443,25 @@ impl Aggregate {
         self.gzip_key.as_ref().map(|g| fill(g, &params))
     }
 
-    /// This aggregate with `{org}` and `{repo}` replaced in its prefix
-    /// and suffix (story 10.1), for the view whose render context has
-    /// `base_path` (`/<org>/<repo>`, or `/<org>/<repo>@<date>` for a
-    /// dated view, whose `{repo}` is `<repo>-<date>`). Nothing else in
-    /// the text is a placeholder. Organisation and repository names are
+    /// This aggregate with `{org}`, `{repo}` and `{repo_id}` replaced in
+    /// its prefix and suffix (story 10.1), for the view whose render
+    /// context has `base_path` (`/<org>/<repo>`, or `/<org>/<repo>@<date>`
+    /// for a dated view, whose `{repo}` is `<repo>-<date>`) of the
+    /// repository `repo_id` (its last 8 hex digits: random in a v7 UUID,
+    /// so a name built from all three is unique per repository even where
+    /// `-` joins names that hold `-`; code review 10.1 F262). Nothing else
+    /// in the text is a placeholder. Organisation and repository names are
     /// `[a-z0-9._-]`, so the text needs no escaping.
-    pub fn framed(&self, base_path: &str) -> Aggregate {
+    pub fn framed(&self, base_path: &str, repo_id: &str) -> Aggregate {
         let mut parts = base_path.trim_start_matches('/').splitn(2, '/');
         let org = parts.next().unwrap_or_default();
         let repo = parts.next().unwrap_or_default().replace('@', "-");
-        let fill = |t: &str| t.replace("{org}", org).replace("{repo}", &repo);
+        let id = &repo_id[repo_id.len().saturating_sub(8)..];
+        let fill = |t: &str| {
+            t.replace("{org}", org)
+                .replace("{repo_id}", id)
+                .replace("{repo}", &repo)
+        };
         Aggregate {
             prefix: fill(&self.prefix),
             suffix: fill(&self.suffix),
@@ -1246,10 +1254,18 @@ impl ArchiveReader {
 
     /// The bytes from `offset` on, read sequentially in chunks.
     pub fn stream_from(&self, offset: u64) -> ArchiveStream {
+        self.stream_range(offset, u64::MAX)
+    }
+
+    /// At most `len` bytes from `offset` on: no ranged read asks past
+    /// them (a zip member's data, story 10.1: reading every member of a
+    /// 10 000-member zip asks for its bytes, not a chunk per member).
+    pub fn stream_range(&self, offset: u64, len: u64) -> ArchiveStream {
         ArchiveStream {
             source: self.source(),
             failed: std::sync::Arc::clone(&self.failed),
             pos: offset,
+            end: offset.saturating_add(len),
             buf: Vec::new(),
             at: 0,
         }
@@ -1278,6 +1294,8 @@ pub struct ArchiveStream {
     source: std::sync::Arc<dyn RangeSource>,
     failed: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pos: u64,
+    /// Where the stream ends (exclusive).
+    end: u64,
     buf: Vec<u8>,
     at: usize,
 }
@@ -1285,7 +1303,14 @@ pub struct ArchiveStream {
 impl std::io::Read for ArchiveStream {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.at >= self.buf.len() {
-            self.buf.resize(RANGE_CHUNK, 0);
+            let left = self.end.saturating_sub(self.pos);
+            if left == 0 {
+                return Ok(0);
+            }
+            self.buf.resize(
+                RANGE_CHUNK.min(usize::try_from(left).unwrap_or(usize::MAX)),
+                0,
+            );
             let n = self
                 .source
                 .read_at(self.pos, &mut self.buf)

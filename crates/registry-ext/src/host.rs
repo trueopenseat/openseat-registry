@@ -244,7 +244,7 @@ impl Host for RegistryHost {
                         ))
                     }
                     "archive.entries" => {
-                        known_kwargs(n, &kwargs, &["limit", "until", "inflate"])?;
+                        known_kwargs(n, &kwargs, &["limit", "until", "inflate", "verify"])?;
                         if !args.is_empty() {
                             return Err(HostFault::Error(
                                 "archive.entries() takes keyword arguments only".into(),
@@ -263,8 +263,19 @@ impl Host for RegistryHost {
                         };
                         let inflate =
                             opt_int(n, &kwargs, "inflate")?.unwrap_or(archive::MAX_UNPACKED);
+                        // Story 10.1: `verify = True` reads every regular
+                        // file to its end (sizes and CRCs as declared).
+                        let verify = match kwargs.get("verify") {
+                            None | Some(Json::Null) => false,
+                            Some(Json::Bool(v)) => *v,
+                            Some(_) => {
+                                return Err(HostFault::Error(
+                                    "archive.entries(): `verify` must be a bool".into(),
+                                ));
+                            }
+                        };
                         let (entries, end) =
-                            a.entries(limit, until.as_deref(), inflate, &mut charge)?;
+                            a.entries(limit, until.as_deref(), inflate, verify, &mut charge)?;
                         meter.charge(entries.iter().map(|e| e.path.len() as u64 + 64).sum())?;
                         Ok(serde_json::json!({
                             "entries": entries.iter().map(archive::Entry::to_json).collect::<Vec<_>>(),

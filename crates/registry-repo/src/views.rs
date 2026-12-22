@@ -639,7 +639,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         if let Some(parts) = parts {
             docs.extend(crate::assemble(
-                &crate::framed(&t.manifest().aggregates, ctx),
+                &crate::framed(&t.manifest().aggregates, ctx, repo),
                 &parts,
             ));
         }
