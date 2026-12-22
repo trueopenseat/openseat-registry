@@ -18,7 +18,23 @@
   `build` job whose runner infrastructure failed every attempt is queued
   again only when its source is planned again (a scheduled retry comes with
   the build scheduler). To retry one now, quarantine and then clear the
-  source decision: clearing plans its builds again.
+  source decision: clearing plans its builds again. Builds waiting on such
+  a dependency stay parked until then.
+
+- **A rebuilt R binary does not replace a published one.** A binary's file
+  name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
+  new version, its dependants are built again under new cache keys, and the
+  new binaries reach only repositories that do not hold one yet. A binary
+  built with a dependency quarantined since is refused (`403
+  artifact.quarantined`) until that dependency is cleared.
+
+- **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
+  `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
+  `daily_cpu_hours` (no budget by default) and `cpus` (2, each build's
+  container limit and the unit the budget counts). Past the day's budget,
+  ranked builds wait for the next UTC day; hosted and on-demand builds go on.
+  The ranking reads the download aggregates once 30 days exist, before that
+  the `[cran.proxy] top_list` file when one is configured.
 
 - **A release can be half-published.** An attestation that fails verification
   refuses the one upload request that carried it, never the whole release.
