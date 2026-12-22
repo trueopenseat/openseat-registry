@@ -1043,6 +1043,7 @@ fn the_starlark_manifest_takes_the_cran_layout() {
                 Method::Get => "GET",
                 Method::Put => "PUT",
                 Method::Post => "POST",
+                Method::Delete => "DELETE",
             };
             match &r.kind {
                 RouteKind::IndexDoc { key } => {

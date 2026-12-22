@@ -276,6 +276,25 @@ fn is_none(raw: &str) -> bool {
             .is_some_and(|r| r.trim().is_empty())
 }
 
+/// Whether `c` may attest at all: the registry takes attestations
+/// (preview, owner decision D1) and the caller is a trusted publisher
+/// (review F31: decided before anything is parsed).
+fn may_attest(state: &super::State, c: &Caller, what: &str) -> Result<(), Failure> {
+    if !state.config.attestations.enabled {
+        return Err(fail(
+            DISABLED,
+            format!("this registry does not take {what} (`[attestations] enabled = false`)"),
+        ));
+    }
+    if c.kind != CallerKind::Federated {
+        return Err(fail(
+            NOT_TRUSTED_PUBLISHING,
+            "attestations are taken only from trusted-publishing uploads",
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies the `attestations` field of an upload of `filename` with the
 /// declared `sha256`; an empty array is no attestation.
 pub(super) async fn verify(
@@ -288,22 +307,7 @@ pub(super) async fn verify(
     if is_none(raw) {
         return Ok(Vec::new());
     }
-    // Preview (owner decision D1): an operator may turn it off.
-    if !state.config.attestations.enabled {
-        return Err(fail(
-            DISABLED,
-            "this registry does not take PEP 740 attestations (`[attestations] enabled = false`)",
-        )
-        .into());
-    }
-    // Review F31: who may attest is decided before the field is parsed.
-    if c.kind != CallerKind::Federated {
-        return Err(fail(
-            NOT_TRUSTED_PUBLISHING,
-            "attestations are taken only from trusted-publishing uploads",
-        )
-        .into());
-    }
+    may_attest(state, c, "PEP 740 attestations")?;
     let list = parse(raw)?;
     if list.is_empty() {
         return Ok(Vec::new());
@@ -318,6 +322,74 @@ pub(super) async fn verify(
         )
         .into());
     };
+    let sha256 = *digest.bytes();
+    let name = filename.to_owned();
+    verify_all(state, c, list, move |att, root| {
+        let expect = Expect {
+            filename: &name,
+            digest: openseat_sigstore::SubjectDigest::Sha256(sha256),
+            predicate_types: PREDICATE_TYPES,
+        };
+        let v = openseat_sigstore::verify(att, root, &expect)?;
+        let stored = v.attestation.clone();
+        Ok((v, stored))
+    })
+    .await
+}
+
+/// E08 story 8.2 (preview, ADR-006): the Sigstore provenance bundles of
+/// an npm publish, about the package URL `subject` and the tarball's
+/// `sha512`, through the same verifier and publisher binding; each is
+/// stored as the bundle rebuilt from its verified fields.
+pub(super) async fn verify_npm(
+    state: &super::State,
+    c: &Caller,
+    bundles: Vec<Value>,
+    subject: &str,
+    sha512: [u8; 64],
+) -> Result<Vec<PendingAttestation>, Refusal> {
+    if bundles.is_empty() {
+        return Ok(Vec::new());
+    }
+    may_attest(state, c, "npm provenance")?;
+    if bundles.len() > MAX_ATTESTATIONS {
+        return Err(fail(reason::MALFORMED, "too many attestations").into());
+    }
+    let name = subject.to_owned();
+    verify_all(state, c, bundles, move |b, root| {
+        let att = openseat_sigstore::bundle::to_attestation(b)?;
+        let expect = Expect {
+            filename: &name,
+            digest: openseat_sigstore::SubjectDigest::Sha512(sha512),
+            predicate_types: NPM_PREDICATE_TYPES,
+        };
+        let v = openseat_sigstore::verify(&att, root, &expect)?;
+        let stored = openseat_sigstore::bundle::to_bundle(&v.attestation);
+        Ok((v, stored))
+    })
+    .await
+}
+
+/// npm provenance's predicate type (npm 9.5 and later).
+pub(super) const NPM_PREDICATE_TYPES: &[&str] = &[SLSA_PROVENANCE_V1];
+
+/// Verifies each of `list` with `check` (which also says what to store)
+/// off the async runtime, then binds each signer to the caller's
+/// trusted-publishing token; one predicate type once.
+async fn verify_all<F>(
+    state: &super::State,
+    c: &Caller,
+    list: Vec<Value>,
+    check: F,
+) -> Result<Vec<PendingAttestation>, Refusal>
+where
+    F: Fn(
+            &Value,
+            &openseat_sigstore::TrustRoot,
+        ) -> Result<(openseat_sigstore::Verified, Value), Failure>
+        + Send
+        + 'static,
+{
     let unreadable = || fail(reason::PUBLISHER, "the upload's token cannot be read");
     let tok = match c.principal.token_id.as_deref().and_then(|t| t.parse().ok()) {
         // Review F18: a store that fails is the registry's, not the
@@ -330,7 +402,6 @@ pub(super) async fn verify(
         None => None,
     }
     .ok_or_else(unreadable)?;
-    let sha256 = *digest.bytes();
     // Off the async runtime, a core each at most (review F15).
     let permit = state
         .attest_permits
@@ -344,16 +415,10 @@ pub(super) async fn verify(
             ))
         })?;
     let root = state.trust_root.clone();
-    let name = filename.to_owned();
     let verified = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let expect = Expect {
-            filename: &name,
-            digest: openseat_sigstore::SubjectDigest::Sha256(sha256),
-            predicate_types: PREDICATE_TYPES,
-        };
         list.iter()
-            .map(|att| openseat_sigstore::verify(att, &root, &expect))
+            .map(|att| check(att, &root))
             .collect::<Result<Vec<_>, Failure>>()
     })
     .await
@@ -364,7 +429,7 @@ pub(super) async fn verify(
         ))
     })??;
     let mut out: Vec<PendingAttestation> = Vec::with_capacity(verified.len());
-    for v in verified {
+    for (v, stored) in verified {
         if out.iter().any(|o| o.predicate_type == v.predicate_type) {
             return Err(fail(
                 reason::MALFORMED,
@@ -379,7 +444,7 @@ pub(super) async fn verify(
         out.push(PendingAttestation {
             predicate_type: v.predicate_type,
             // Review F7: the verified fields only, never the upload's JSON.
-            bundle: v.attestation,
+            bundle: stored,
             publisher,
             integrated_time: v.integrated_time,
             log_index: v.log_index,

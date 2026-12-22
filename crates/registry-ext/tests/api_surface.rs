@@ -85,6 +85,8 @@ def render_root(ctx, names):
         uploaded_at: Some(1),
         yank_reason: None,
         provenance: false,
+        tags: Vec::new(),
+        deprecated: None,
     };
     let upload = keys(t.validate(&up, &a).map(|_| ()));
     let artifact = keys(t.facts(&art, &a).map(|_| ()));

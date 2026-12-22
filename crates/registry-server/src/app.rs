@@ -784,6 +784,7 @@ pub async fn start_with_apis(
         usize::try_from(config.limits.max_concurrent_uploads).unwrap_or(usize::MAX),
         public_url.clone(),
     )
+    .with_max_package_doc(config.limits.max_package_doc.0)
     .with_proxy(
         ProxyConfig {
             max_held: usize::try_from(config.first_fetch.max_held).unwrap_or(usize::MAX),
