@@ -4,6 +4,7 @@
 //! envelope (management API) or the repository type's native shape with
 //! `X-OpenSeat-Error` (ecosystem routes).
 
+mod advisories;
 mod api;
 mod attest;
 mod audit;

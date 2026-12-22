@@ -15,6 +15,7 @@
 //! | PUT, DELETE | `{name}/-rev/{rev}`, the packument and tarball paths | unpublish: refused (INV-3) |
 //! | GET | `-/npm/v1/attestations/{name}@{version}` | the version's provenance bundle (preview) |
 //! | GET | `-/npm/v1/keys` | `{"keys":[]}`: no registry signatures (OQ-8) |
+//! | POST | `-/npm/v1/security/advisories/bulk` | `npm audit`: advisories from recorded OSV verdicts (host `json_api` `advisories`, story 8.3) |
 //!
 //! The type is pure (ADR-003): it reads tarballs, never extracts or runs
 //! them, and renders documents from what the host hands it.
@@ -39,6 +40,9 @@ pub const TARBALL_MEDIA_TYPE: &str = "application/vnd.openseat.npm.tarball";
 /// The `json_api` name of the search route (host-api-v1: the host's
 /// behaviour over [`render::SEARCH_CORPUS_KEY`]).
 pub const SEARCH_API: &str = "search";
+/// The `json_api` name of the bulk advisory route (host-api-v1: the
+/// host's projection of recorded OSV verdicts; story 8.3).
+pub const ADVISORIES_API: &str = "advisories";
 
 /// The `npm` repository type.
 pub struct NpmType {
@@ -80,6 +84,15 @@ impl NpmType {
                 "-/v1/search",
                 RouteKind::JsonApi {
                     name: SEARCH_API.to_owned(),
+                },
+                None,
+            ),
+            // Story 8.3: `npm audit` (host `json_api` `advisories`).
+            route(
+                Method::Post,
+                "-/npm/v1/security/advisories/bulk",
+                RouteKind::JsonApi {
+                    name: ADVISORIES_API.to_owned(),
                 },
                 None,
             ),
