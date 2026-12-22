@@ -175,7 +175,7 @@ mod tests {
     fn a_five_thousand_package_closure_schedules_in_topological_order() {
         use std::collections::{BTreeMap, BTreeSet, HashMap};
         let n = 5_000usize;
-        let mut seed: u64 = 0x6f73_725f_362e_32;
+        let mut seed: u64 = 0x006f_7372_5f36_2e32;
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;

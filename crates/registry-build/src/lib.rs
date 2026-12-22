@@ -371,10 +371,10 @@ impl<S: Store + Send + Sync> Builds<S> {
             false
         };
         for r in requests {
-            if r.version == a.version || (r.version == ANY_VERSION && newest) {
-                if let Some(tier) = Tier::parse(&r.tier) {
-                    want(&r.target, &r.r_minor, tier);
-                }
+            if (r.version == a.version || (r.version == ANY_VERSION && newest))
+                && let Some(tier) = Tier::parse(&r.tier)
+            {
+                want(&r.target, &r.r_minor, tier);
             }
         }
         Ok(wants)

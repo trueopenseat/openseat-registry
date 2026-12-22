@@ -365,12 +365,11 @@ impl JobRepo for SqlStore {
                 after = Some((priority, get(row, "not_before")?, id.clone()));
                 let kind: String = get(row, "kind")?;
                 let capped = q.cap.as_ref().filter(|c| c.kind == kind);
-                if let Some(cap) = capped {
-                    if cap.max_priority.is_some_and(|m| priority > m)
-                        || cap.max_leased.is_some_and(|m| capped_leased >= m)
-                    {
-                        continue;
-                    }
+                if let Some(cap) = capped
+                    && (cap.max_priority.is_some_and(|m| priority > m)
+                        || cap.max_leased.is_some_and(|m| capped_leased >= m))
+                {
+                    continue;
                 }
                 let caps = json(row, "capabilities_required")?;
                 let fits = caps
