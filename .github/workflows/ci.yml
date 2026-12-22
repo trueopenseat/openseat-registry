@@ -297,12 +297,16 @@ jobs:
       # names, proxy hold, virtuals and dated views, search.
       - name: npm repositories (story 8.1) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm --locked
+      # Story 8.2 crit 1-5 (E08 R4, R5) and code review 8.1 F48-F52: npm
+      # publish, immutability, dist-tags, deprecate, provenance.
+      - name: npm publish, dist-tags and provenance (story 8.2) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test npm_publish --locked
       # Story 8.1 crit 6 (E08 R7): the pinned npm, pnpm and yarn, as real
       # programs, on Postgres (the SQLite runs are in test-sqlite).
       - uses: actions/setup-node@v4
         with:
           node-version: "22.23.5"
-      - name: npm, pnpm and yarn (story 8.1) on Postgres ${{ matrix.postgres }}
+      - name: npm, pnpm and yarn (stories 8.1, 8.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
       - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
@@ -560,7 +564,9 @@ jobs:
   # test fails here if the job has no id-token.
   # ADR-006 (story 7.2, decision D1): the Sigstore verifier's fuzz targets
   # (DER reader, certificate reader, transparency-log checks, `verify` over
-  # mutants of the real sampleproject attestation), 60 s each from the
+  # mutants of the real sampleproject attestation, and the bundle adapter
+  # over mutants of the real npm provenance bundle: code review 8.2
+  # F103), 60 s each from the
   # committed seeds (crash regressions among them). A crash fails the job
   # and uploads its input.
   fuzz-smoke:
@@ -571,10 +577,10 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Fuzz der, cert, tlog and verify for 60 s each
+      - name: Fuzz der, cert, tlog, verify and bundle for 60 s each
         working-directory: crates/openseat-sigstore
         run: |
-          for t in der cert tlog verify; do
+          for t in der cert tlog verify bundle; do
             mkdir -p "$RUNNER_TEMP/corpus/$t"
             cargo +nightly fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=60
           done

@@ -211,6 +211,35 @@ pub fn sampleproject_claims() -> Value {
 /// exchange's own functions (review F21). Grants `stage` and `publish`
 /// on `default/*`.
 pub async fn github_token(reg: &Reg) -> String {
+    github_token_for(reg, &sampleproject_claims()).await
+}
+
+/// The id-token claims GitHub Actions issued to `sigstore/sigstore-js`'s
+/// release job on `main` that signed `@sigstore/core` 4.0.2's npm
+/// provenance (the values its Fulcio certificate records; E08 story 8.2).
+pub fn sigstore_js_claims() -> Value {
+    let wf = "sigstore/sigstore-js/.github/workflows/release.yml@refs/heads/main";
+    json!({
+        "iss": GITHUB_ISSUER,
+        "aud": AUDIENCE,
+        "sub": "repo:sigstore/sigstore-js:ref:refs/heads/main",
+        "repository": "sigstore/sigstore-js",
+        "repository_owner": "sigstore",
+        "repository_id": "495574555",
+        "repository_owner_id": "71096353",
+        "ref": "refs/heads/main",
+        "ref_type": "branch",
+        "workflow": "Release",
+        "workflow_ref": wf,
+        "job_workflow_ref": wf,
+        "event_name": "push",
+        "jti": "jti-sigstore-js",
+    })
+}
+
+/// [`github_token`] for the GitHub Actions job whose id-token `claims`
+/// are given (its rule matches the claims' `repository`).
+pub async fn github_token_for(reg: &Reg, claims: &Value) -> String {
     use registry_store::{
         FederationRepo, FederationRule, IdentityRepo, IssuerJwks, Outbox, TokenRow,
     };
@@ -223,16 +252,22 @@ pub async fn github_token(reg: &Reg) -> String {
         { "action": "stage", "resource": "default/*" },
         { "action": "publish", "resource": "default/*" },
     ]);
-    let matchers = json!([{ "claim": "repository", "equals": "pypa/sampleproject" }]);
-    let claims = sampleproject_claims();
-    let matched = registry_auth::federation::matched_claims(&matchers, &claims)
+    let matchers = json!([{ "claim": "repository", "equals": claims["repository"] }]);
+    let matched = registry_auth::federation::matched_claims(&matchers, claims)
         .expect("the rule matches the job");
     let rule = FederationRule {
         id: registry_types::id::RowId::new(),
         created_at: now,
         updated_at: now,
         revision: 1,
-        name: format!("sampleproject-{}", registry_types::id::RowId::new()),
+        name: format!(
+            "{}-{}",
+            claims["repository"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('/', "-"),
+            registry_types::id::RowId::new()
+        ),
         kind: "ci".into(),
         issuer: GITHUB_ISSUER.into(),
         audience: AUDIENCE.into(),
@@ -262,7 +297,10 @@ pub async fn github_token(reg: &Reg) -> String {
         id: registry_types::id::RowId::new(),
         created_at: now,
         kind: "trusted_publishing".into(),
-        name: "sampleproject release".into(),
+        name: format!(
+            "{} release",
+            claims["repository"].as_str().unwrap_or_default()
+        ),
         hash: openseat_token::hash(&value),
         hint: openseat_token::hint(&value),
         grants,
@@ -278,7 +316,7 @@ pub async fn github_token(reg: &Reg) -> String {
         fed_subject: claims["sub"].as_str().map(str::to_owned),
         fed_jti: Some(format!("jti-{}", rule.id)),
         fed_claims: Some(Value::Object(matched)),
-        fed_binding: registry_auth::federation::binding_claims(&claims),
+        fed_binding: registry_auth::federation::binding_claims(claims),
     };
     state
         .store

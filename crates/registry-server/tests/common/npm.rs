@@ -119,6 +119,68 @@ pub async fn publish(reg: &Reg, repo: &str, p: &Pkg) -> String {
     id
 }
 
+/// A package's path in `repo` as npm writes it: `/default/{repo}/@s%2fn`
+/// (story 8.2).
+pub fn doc_path(repo: &str, name: &str) -> String {
+    format!("/default/{repo}/{}", registry_eco_npm::name::encoded(name))
+}
+
+/// `PUT`s a package document (`npm publish`, `npm deprecate`) with `token`.
+pub async fn put_doc(reg: &Reg, repo: &str, token: &str, name: &str, body: &Value) -> Resp {
+    reg.send(
+        reg.http
+            .put(format!("{}{}", reg.base, doc_path(repo, name)))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(body.to_string()),
+    )
+    .await
+}
+
+/// `npm publish` of `p` as the admin with `tags`; waits until published.
+pub async fn publish_doc(reg: &Reg, repo: &str, p: &Pkg, tags: &[&str]) -> String {
+    let r = put_doc(reg, repo, &reg.token, &p.name, &p.publish_body(tags, None)).await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+    reg.wait_state(&id, "published").await;
+    // As `publish`: wait for the render to list the version.
+    wait_packument(reg, &doc_path(repo, &p.name), |d| {
+        d["versions"].get(&p.version).is_some()
+    })
+    .await;
+    id
+}
+
+/// `npm dist-tag add` (`Some(version)`) or `rm` (`None`) with `token`.
+pub async fn dist_tag(
+    reg: &Reg,
+    repo: &str,
+    token: &str,
+    name: &str,
+    tag: &str,
+    version: Option<&str>,
+) -> Resp {
+    let url = format!(
+        "{}/default/{repo}/-/package/{}/dist-tags/{tag}",
+        reg.base,
+        registry_eco_npm::name::encoded(name)
+    );
+    let rb = match version {
+        Some(v) => reg
+            .http
+            .put(url)
+            .header("content-type", "application/json")
+            .body(json!(v).to_string()),
+        None => reg.http.delete(url),
+    };
+    reg.send(rb.bearer_auth(token)).await
+}
+
 /// A packument read as the admin with `accept`.
 pub async fn packument(reg: &Reg, path: &str, accept: &str) -> Resp {
     reg.send(

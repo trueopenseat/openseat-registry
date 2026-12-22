@@ -16,6 +16,7 @@ mod jobs;
 mod multipart;
 mod oauth;
 mod policy;
+mod publish;
 mod sysreqs;
 mod trust;
 

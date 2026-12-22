@@ -527,6 +527,8 @@ fn a_file_input_carries_its_upload_time_and_yank_note() {
         uploaded_at: Some(1_764_720_000_123),
         yank_reason: Some("broken".into()),
         provenance: false,
+        tags: Vec::new(),
+        deprecated: None,
     };
     let e = t.render_package(&ctx(), "demo", &[f]).unwrap_err();
     assert_eq!(

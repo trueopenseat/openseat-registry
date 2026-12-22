@@ -56,6 +56,8 @@ fn files(n: usize) -> Vec<MemberFileView> {
             uploaded_at: None,
             yank_reason: None,
             provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
         })
         .collect()
 }

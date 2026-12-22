@@ -646,6 +646,10 @@ pub struct LimitsCfg {
     /// Uploads validated at once; more get `503 request.busy` with
     /// `Retry-After`. Each may hold its whole archive in memory.
     pub max_concurrent_uploads: u32,
+    /// Code review 8.1 F52: the largest a package's documents may grow
+    /// by an upload (its largest stored variant, the new file's facts and
+    /// 1 KiB); more is `413 request.too_large`, nothing staged.
+    pub max_package_doc: Size,
 }
 
 impl Default for LimitsCfg {
@@ -653,6 +657,7 @@ impl Default for LimitsCfg {
         Self {
             max_upload: Size(1 << 30),
             max_concurrent_uploads: 4,
+            max_package_doc: Size(registry_repo::DEFAULT_MAX_PACKAGE_DOC),
         }
     }
 }
@@ -1262,6 +1267,9 @@ impl Config {
         if self.limits.max_upload.0 == 0 {
             return Err(invalid("limits.max_upload", "must be larger than 0B"));
         }
+        if self.limits.max_package_doc.0 == 0 {
+            return Err(invalid("limits.max_package_doc", "must be larger than 0B"));
+        }
         if self.limits.max_concurrent_uploads == 0 {
             return Err(invalid("limits.max_concurrent_uploads", "at least 1"));
         }
@@ -1661,6 +1669,7 @@ mod tests {
         assert_eq!(c.server.listen, "127.0.0.1:8470");
         assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
         assert_eq!(c.limits.max_upload, Size(1 << 30));
+        assert_eq!(c.limits.max_package_doc, Size(64 << 20));
         assert_eq!(c.limits.max_concurrent_uploads, 4);
         assert!(c.check(&[]).is_ok());
         assert_eq!(
@@ -1861,7 +1870,11 @@ mod tests {
         }
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
-            "limits.max_upload"
+            "limits.max_upload",
+        );
+        assert_eq!(
+            refused_key("[limits]\nmax_package_doc = \"0B\"\n"),
+            "limits.max_package_doc"
         );
         assert_eq!(
             refused_key("[limits]\nmax_concurrent_uploads = 0\n"),
