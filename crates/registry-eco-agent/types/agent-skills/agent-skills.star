@@ -101,6 +101,8 @@ def _walk(size):
         check = archive.entries(limit = MAX_MEMBERS + 1, verify = True)
         if check["end"] != "complete":
             return ("agent-skills.unreadable", "a member of the zip cannot be read whole: its bytes are not the size and checksum the zip declares, or it is encrypted or compressed other than by deflate")
+    if len(tops) != 1 and "__MACOSX" in tops:
+        return ("agent-skills.missing_skill", "the zip must hold one directory, the skill's, and it also holds __MACOSX/, which macOS Finder adds; zip the skill directory without it")
     if len(tops) != 1 or (list(tops)[0] + "/SKILL.md") not in files:
         return ("agent-skills.missing_skill", "the zip must hold one directory, the skill's, with SKILL.md in it (<name>/SKILL.md)")
     return (files, list(tops)[0])
@@ -170,7 +172,7 @@ def validate(upload):
         fail("agent-skills.too_large", "an agent skill archive is at most 256 MiB")
     expected = "%s-%s.zip" % (upload["package"], upload["version"])
     if upload["filename"] != expected:
-        fail("agent-skills.invalid_filename", "the file must be named " + expected)
+        fail("agent-skills.invalid_filename", "the file must be named " + expected + " (a skill's name is lower case)")
     if semver.parse(upload["version"]) == None:
         fail("agent-skills.invalid_version", "an agent skill version is a semantic version")
     r = _skill(upload["size"])

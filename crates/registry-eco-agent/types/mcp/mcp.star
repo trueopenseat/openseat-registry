@@ -29,8 +29,9 @@ VERSION_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.
 HEX = "0123456789abcdef"
 
 # The closed shape of a server.json (the official OpenAPI's ServerJSON):
-# a kind maps each key to "s" (string), "b" (bool), "any" (an object of
-# anything), a kind name, ["<kind>"] (a list of it) or {"map": kind}.
+# a kind maps each key to "s" (string), "b" (bool), "any" (any JSON),
+# "object" (an object of any JSON), a kind name, ["<kind>"] (a list of
+# it) or {"map": kind}.
 _INPUT = {"choices": ["s"], "default": "s", "description": "s", "format": "s", "isRequired": "b", "isSecret": "b", "placeholder": "s", "value": "s"}
 SHAPES = {
     "server": {"$schema": "s", "name": "s", "description": "s", "title": "s", "version": "s", "websiteUrl": "s", "repository": "repository", "icons": ["icon"], "packages": ["package"], "remotes": ["transport"], "_meta": "meta"},
@@ -41,7 +42,9 @@ SHAPES = {
     "argument": dict(_INPUT, type = "s", name = "s", valueHint = "s", isRepeated = "b", variables = {"map": "input"}),
     "kv": dict(_INPUT, name = "s", variables = {"map": "input"}),
     "input": _INPUT,
-    "meta": {"io.modelcontextprotocol.registry/publisher-provided": "any"},
+    # The official schema's publisher-provided metadata is an object
+    # (code review 10.2: a scalar there breaks every page that lists it).
+    "meta": {"io.modelcontextprotocol.registry/publisher-provided": "object"},
 }
 # The type code of each top-level field.
 CODES = {"$schema": "mcp.unsupported_schema", "websiteUrl": "mcp.invalid_website_url", "_meta": "mcp.invalid_meta"}
@@ -62,6 +65,10 @@ repo_type(
         {"method": "GET", "pattern": "v0.1/servers/{ns}%2f{name}/versions", "kind": "json_api", "name": "mcp_servers", "package": "{ns}/{name}"},
         {"method": "GET", "pattern": "v0.1/servers/{ns}%2F{name}/versions/{version}", "kind": "json_api", "name": "mcp_servers", "package": "{ns}/{name}"},
         {"method": "GET", "pattern": "v0.1/servers/{ns}%2f{name}/versions/{version}", "kind": "json_api", "name": "mcp_servers", "package": "{ns}/{name}"},
+        # A name without a namespace is no server: the host answers it as
+        # the official registry does, a 404 problem (code review 10.2).
+        {"method": "GET", "pattern": "v0.1/servers/{name}/versions", "kind": "json_api", "name": "mcp_servers", "package": "{name}"},
+        {"method": "GET", "pattern": "v0.1/servers/{name}/versions/{version}", "kind": "json_api", "name": "mcp_servers", "package": "{name}"},
     ],
     aggregates = [{"key": CORPUS, "media_type": "application/x-ndjson", "separator": "\n"}],
 )
@@ -86,8 +93,10 @@ def _shape(s):
         if kind == "s" or kind == "b":
             if type(v) != ("string" if kind == "s" else "bool"):
                 return (code, "`%s` must be a %s" % (path[:200], "string" if kind == "s" else "boolean"))
-        elif kind == "any":
+        elif kind == "any" or kind == "object":
             # Publisher-provided metadata: any JSON, walked for its size.
+            if kind == "object" and type(v) != "dict":
+                return (code, "`%s` must be an object" % path[:200])
             if type(v) == "dict":
                 children = [("%s.%s" % (path, k[:64]), "any", v[k]) for k in v]
             elif type(v) == "list":
@@ -217,26 +226,45 @@ def _check(s, upload):
     return None
 
 def _server(size):
+    """(server, None) or (code, message). `size` is the upload's size in
+    bytes (None in `facts`, which reads an upload `validate` accepted)."""
     if archive.format() != None:
         return ("mcp.bad_json", "an MCP server version is uploaded as its server.json, not an archive")
+    # The bound is in bytes, checked before the text is read: Starlark's
+    # `len` counts characters (code review 10.2).
+    if size != None and size > MAX_JSON:
+        return ("mcp.too_large", "server.json is at most 32 KiB")
     text = archive.text(max = MAX_JSON + 1)
     if text == None:
         return ("mcp.bad_json", "server.json is not UTF-8 text")
     if len(text) > MAX_JSON:
         return ("mcp.too_large", "server.json is at most 32 KiB")
+    if text.startswith("\ufeff"):
+        return ("mcp.bad_json", "server.json starts with a byte-order mark; save it as UTF-8 without one")
     s = parse.json(text)
     if type(s) != "dict":
-        return ("mcp.bad_json", "server.json is not a JSON object")
-    if _has_fraction(text):
-        return ("mcp.bad_json", "server.json holds a number that is not an integer; no field of the schema takes one (the registry would serve it back as text)")
+        return ("mcp.bad_json", "server.json is not a JSON object (or nests more than 64 levels deep)")
+    if _inexact_number(text):
+        return ("mcp.bad_json", "server.json holds a number that is not an integer within 64 bits; no field of the schema takes one (the registry would serve it back as text)")
     return (s, None)
 
-def _has_fraction(text):
-    """Whether JSON `text` holds a number with a fraction or exponent
-    outside its strings (the host hands a script such a number as text)."""
+I64_MAX = "9223372036854775807"
+I64_MIN = "9223372036854775808"
+
+def _outside_i64(digits, negative):
+    """Whether the integer of decimal `digits` (no leading zero, as JSON
+    writes it) is outside the 64-bit range."""
+    bound = I64_MIN if negative else I64_MAX
+    return len(digits) > len(bound) or (len(digits) == len(bound) and digits > bound)
+
+def _inexact_number(text):
+    """Whether JSON `text` holds, outside its strings, a number with a
+    fraction or exponent, or an integer outside the 64-bit range: the host
+    hands a script any such number as its text (code review 10.2)."""
     in_string = False
     escaped = False
-    number = False
+    digits = None
+    negative = False
     for c in text.elems():
         if in_string:
             if escaped:
@@ -245,16 +273,24 @@ def _has_fraction(text):
                 escaped = True
             elif c == "\"":
                 in_string = False
-        elif c == "\"":
+            continue
+        if c in "0123456789":
+            # Kept to one digit past the bound: nothing read sizes a loop.
+            if digits == None:
+                digits = c
+            elif len(digits) <= len(I64_MIN):
+                digits += c
+            continue
+        if c == "-":
+            digits, negative = "", True
+            continue
+        if digits != None:
+            if c in ".eE" or _outside_i64(digits, negative):
+                return True
+            digits, negative = None, False
+        if c == "\"":
             in_string = True
-            number = False
-        elif c in "-0123456789":
-            number = True
-        elif number and c in ".eE":
-            return True
-        elif c not in "+":
-            number = False
-    return False
+    return digits != None and _outside_i64(digits, negative)
 
 def validate(upload):
     r = _server(upload["size"])
@@ -313,7 +349,8 @@ def _pad(n, width):
 def _newer(a, b):
     """Whether file `a` is a later version than `b`, as the MCP Registry
     marks its latest: by semantic version when both are one, else by
-    publication time (then version text)."""
+    publication time (then version text). Not transitive when semantic
+    and other versions mix, so `_latest` applies it in a fixed order."""
     if semver.parse(a["version"]) != None and semver.parse(b["version"]) != None:
         c = semver.compare(a["version"], b["version"])
         if c != 0:
@@ -323,11 +360,24 @@ def _newer(a, b):
         return ta > tb
     return a["version"] > b["version"]
 
+def _latest(files):
+    """The index of the file marked latest, or None: as the MCP Registry
+    moves its latest on each publication, `_newer` applied in publication
+    order (then version text), whatever order the host lists the files in.
+    A yanked version is latest only when every version is yanked: a yank
+    moves clients off it (code review 10.2)."""
+    order = sorted(range(len(files)), key = lambda i: (files[i].get("uploaded_at") or 0, files[i]["version"]))
+    for pick in [[i for i in order if not files[i]["yanked"]], order]:
+        latest = None
+        for i in pick:
+            if latest == None or _newer(files[i], files[latest]):
+                latest = i
+        if latest != None:
+            return latest
+    return None
+
 def render_package(ctx, package, files):
-    latest = None
-    for i in range(len(files)):
-        if latest == None or _newer(files[i], files[latest]):
-            latest = i
+    latest = _latest(files)
     lines = []
     for i in range(len(files)):
         f = files[i]

@@ -785,3 +785,236 @@ fn hostile_server_json_fails_with_a_type_code_never_a_panic() {
         assert_ne!(judge(&good.as_bytes()[..cut]), "ok", "cut at {cut}");
     }
 }
+
+/// The refusal of a server.json upload: (code, message), or "ok".
+fn mcp_refusal(t: &StarlarkType, text: &[u8]) -> (String, String) {
+    let a = ArchiveReader::from_bytes(text.to_vec());
+    let up = UploadInput {
+        package: "io.github.acme/weather".into(),
+        version: "1.0.0".into(),
+        filename: "server.json".into(),
+        size: a.size(),
+        source: UploadSource::Client,
+    };
+    match t.validate(&up, &a).and_then(|v| t.facts(&v, &a)) {
+        Ok(_) => ("ok".to_owned(), String::new()),
+        Err(e) => (e.code, e.message),
+    }
+}
+
+const MCP_BASE: &str = r#"{"$schema":"https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json","name":"io.github.acme/weather","description":"d","version":"1.0.0""#;
+
+/// Code review 10.2 (B4, I1, V2): the 32 KiB bound is in bytes, checked on
+/// the upload's size before its text is read: multibyte text one byte
+/// over it is refused `mcp.too_large` (it was accepted, its tail never
+/// read but served), and so is a larger one (it was `mcp.bad_json`).
+#[test]
+fn a_server_json_over_32_kib_of_bytes_is_too_large() {
+    let t = load(MCP);
+    let with = |description: &str, total: usize| -> Vec<u8> {
+        let mut v = format!("{MCP_BASE},\"title\":\"{description}\"}}").into_bytes();
+        assert!(v.len() <= total);
+        v.resize(total, b' ');
+        v
+    };
+    assert_eq!(mcp_refusal(&t, &with("é", 32 << 10)).0, "ok");
+    let over = with("é", (32 << 10) + 1);
+    assert_eq!(
+        std::str::from_utf8(&over).unwrap().chars().count(),
+        32 << 10
+    );
+    assert_eq!(mcp_refusal(&t, &over).0, "mcp.too_large");
+    let mut cjk = format!("{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"notes\":\"{}\"}}}}}}", "気".repeat(13_000)).into_bytes();
+    cjk.resize(40_000.max(cjk.len()), b' ');
+    assert_eq!(mcp_refusal(&t, &cjk).0, "mcp.too_large");
+}
+
+/// Code review 10.2 (B1, I2): an integer outside the 64-bit range would
+/// reach the script as its text and be served back as a string; it is
+/// refused as a fraction is. Inside a string, digits are text.
+#[test]
+fn an_integer_outside_64_bits_is_refused() {
+    let t = load(MCP);
+    let with = |n: &str| {
+        let text = format!(
+            "{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"n\":{n},\"m\":[1,{n}]}}}}}}"
+        );
+        mcp_refusal(&t, text.as_bytes()).0
+    };
+    for ok in [
+        "9223372036854775807",
+        "-9223372036854775808",
+        "0",
+        "-0",
+        "1000000000000000000",
+        "\"99999999999999999999\"",
+    ] {
+        assert_eq!(with(ok), "ok", "{ok}");
+    }
+    for bad in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "18446744073709551615",
+        "100000000000000000000",
+        &"9".repeat(400),
+    ] {
+        assert_eq!(with(bad), "mcp.bad_json", "{bad}");
+    }
+    // The refusal says why.
+    let (code, message) = mcp_refusal(&t, format!("{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"n\":9223372036854775808}}}}}}").as_bytes());
+    assert_eq!(code, "mcp.bad_json");
+    assert!(message.contains("64 bits"), "{message}");
+}
+
+/// Code review 10.2 (I3): publisher-provided metadata is an object, as the
+/// official schema says; a scalar or a list there would make every page
+/// that lists the server fail a strict client's schema.
+#[test]
+fn publisher_provided_metadata_is_an_object() {
+    let t = load(MCP);
+    for (v, code) in [
+        ("{}", "ok"),
+        ("{\"a\":[1,\"x\"]}", "ok"),
+        ("\"x\"", "mcp.invalid_meta"),
+        ("7", "mcp.invalid_meta"),
+        ("[1]", "mcp.invalid_meta"),
+        ("true", "mcp.invalid_meta"),
+    ] {
+        let text = format!(
+            "{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{v}}}}}"
+        );
+        assert_eq!(mcp_refusal(&t, text.as_bytes()).0, code, "{v}");
+    }
+}
+
+/// Code review 10.2 (E3, E4): a byte-order mark, and nesting past the
+/// host's JSON bound, are named in the refusal.
+#[test]
+fn a_byte_order_mark_and_the_hosts_nesting_bound_are_named() {
+    let t = load(MCP);
+    let (code, message) = mcp_refusal(&t, format!("\u{feff}{MCP_BASE}}}").as_bytes());
+    assert_eq!(code, "mcp.bad_json");
+    assert!(message.contains("byte-order mark"), "{message}");
+    let deep = format!(
+        "{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"x\":{}1{}}}}}}}",
+        "[".repeat(65),
+        "]".repeat(65)
+    );
+    let (code, message) = mcp_refusal(&t, deep.as_bytes());
+    assert_eq!(code, "mcp.bad_json");
+    assert!(message.contains("64 levels"), "{message}");
+}
+
+/// The file the render marks latest, by version.
+fn latest_of(files: &Value) -> Vec<String> {
+    let k = kit::load_dir(&type_dir(MCP.name), None).unwrap();
+    let s = kit::load_subject(&k.script, &k.cases, Apis::HOST).unwrap();
+    let case = serde_json::json!([{
+        "name": "latest", "function": "render_package",
+        "input": {"ctx": {"base_path": "/acme/mcp", "public_url": "https://registry.example/"},
+                  "package": "io.github.acme/weather", "files": files},
+    }]);
+    let out = kit::outputs(&s, &case);
+    let body = out[0].1["ok"][0]["body"].as_str().unwrap();
+    let lines: Vec<Value> = serde_json::from_str(body).unwrap();
+    lines
+        .iter()
+        .filter(|l| l["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"] == true)
+        .map(|l| l["server"]["version"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn mcp_file(version: &str, at: i64, yanked: bool) -> Value {
+    serde_json::json!({
+        "version": version, "filename": "server.json", "sha256": "ab".repeat(32), "size": 100,
+        "yanked": yanked, "uploaded_at": at, "yank_reason": null,
+        "facts": {"extra": {"server": {"name": "io.github.acme/weather", "version": version}}},
+    })
+}
+
+/// Code review 10.2 (E6, B2): the latest is the same whatever order the
+/// host lists the files in, even when semantic and other versions mix
+/// (`_newer` is not transitive then: it is applied in publication order,
+/// as the MCP Registry moves its latest on each publication); and a
+/// yanked version is latest only when every version is yanked.
+#[test]
+fn the_latest_does_not_depend_on_the_file_order_and_skips_a_yanked_version() {
+    let files = [
+        mcp_file("2.0.0", 1, false),
+        mcp_file("1.0.0", 3, false),
+        mcp_file("nightly", 2, false),
+    ];
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for o in orders {
+        let listed: Vec<Value> = o.iter().map(|i| files[*i].clone()).collect();
+        let latest = latest_of(&Value::Array(listed));
+        assert_eq!(latest.len(), 1, "{o:?}");
+        seen.insert(latest[0].clone());
+    }
+    // In publication order: 2.0.0, then nightly (newer by time), then
+    // 1.0.0 (newer than nightly by time).
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["1.0.0"]);
+    let yanked = [mcp_file("1.0.0", 1, false), mcp_file("1.1.0", 2, true)];
+    assert_eq!(latest_of(&serde_json::json!(yanked)), ["1.0.0"]);
+    let all = [mcp_file("1.0.0", 1, true), mcp_file("1.1.0", 2, true)];
+    assert_eq!(latest_of(&serde_json::json!(all)), ["1.1.0"]);
+}
+
+/// Code review 10.2 (E1): a Finder zip's `__MACOSX/` beside the skill
+/// directory is named in the refusal, as `agent-plugin` names it (10.1
+/// F259); a zip with another stray top-level entry keeps the general one.
+#[test]
+fn a_finder_skill_zip_is_refused_naming_macosx() {
+    let t = load(AGENT_SKILLS);
+    let refusal = |extra: &str| {
+        let z = zip(
+            &[("data-tools/SKILL.md", SKILL_MD, FILE), (extra, b"x", FILE)],
+            false,
+        );
+        let a = ArchiveReader::from_bytes(z);
+        t.validate(&upload(a.size()), &a).unwrap_err()
+    };
+    let e = refusal("__MACOSX/data-tools/._SKILL.md");
+    assert_eq!(e.code, "agent-skills.missing_skill");
+    assert!(e.message.contains("__MACOSX"), "{}", e.message);
+    let e = refusal(".DS_Store");
+    assert_eq!(e.code, "agent-skills.missing_skill");
+    assert!(!e.message.contains("__MACOSX"), "{}", e.message);
+}
+
+/// Code review 10.2 (E9): an upload path spelled in upper case is
+/// normalised to the lower-case name, and the file-name refusal says so.
+#[test]
+fn a_skill_file_name_refusal_says_names_are_lower_case() {
+    let t = load(AGENT_SKILLS);
+    let a = ArchiveReader::from_bytes(zip(&[("data-tools/SKILL.md", SKILL_MD, FILE)], false));
+    let mut up = upload(a.size());
+    up.filename = "Data-Tools-1.0.0.zip".into();
+    let e = t.validate(&up, &a).unwrap_err();
+    assert_eq!(e.code, "agent-skills.invalid_filename");
+    assert!(e.message.contains("data-tools-1.0.0.zip"), "{}", e.message);
+    assert!(e.message.contains("lower case"), "{}", e.message);
+}
+
+/// Code review 10.2 (V11): the plan's "> 10 000 members" row for skills:
+/// exactly the host's 10 000 members are read, one more is unreadable.
+#[test]
+fn a_skill_zip_of_more_than_ten_thousand_members_is_unreadable() {
+    let t = load(AGENT_SKILLS);
+    let with = |n: usize| {
+        let names: Vec<String> = (1..n).map(|i| format!("data-tools/f{i}.txt")).collect();
+        let mut entries: Vec<(&str, &[u8], u32)> = vec![("data-tools/SKILL.md", SKILL_MD, FILE)];
+        entries.extend(names.iter().map(|n| (n.as_str(), &b"x"[..], FILE)));
+        judge(&t, zip(&entries, false))
+    };
+    assert_eq!(with(10_000), "ok");
+    assert_eq!(with(10_001), "agent-skills.unreadable");
+}
