@@ -1,20 +1,25 @@
-//! Server-side R binary builds (E06 story 6.1; spine AD-18, ADR-002;
-//! build-job.yaml). This crate plans and records; it never builds:
-//! `openseat-registry-runner` leases the `build` jobs it enqueues and runs
-//! them in rootless containers (INV-2).
+//! Server-side R binary builds (E06 stories 6.1, 6.2; spine AD-18, ADR-002;
+//! build-job.yaml). This crate plans, schedules and records; it never
+//! builds: `openseat-registry-runner` leases the `build` jobs it enqueues
+//! and runs them in rootless containers (INV-2).
 //!
-//! - A hosted `cran` source just published gets a `build.plan` job in the
-//!   publishing transaction ([`plan_job_for`], through the lifecycle's
-//!   `publish_jobs` hook).
-//! - [`Builds::plan`] computes the R-minor window ([`releases`]), each
-//!   configured target image's cache key ([`key`]), the dependency closure
-//!   in the repository ([`deps`]) and the system requirements (the vendored
-//!   r-hub rules of `registry_repo::sysreqs`), then for each key reuses a
-//!   built binary, skips a failed one (the negative cache) or enqueues a
-//!   `build` job in the target's pool.
+//! - A source published (or quarantined) in a hosted or proxy `cran`
+//!   repository gets a `build.plan` job in that transaction
+//!   ([`plan_job_for`], through the lifecycle's `publish_jobs` hook); a
+//!   binary demand record gets a `build.demand` ([`demand_job_for`]); the
+//!   scheduler queues a daily `build.rank` per proxy.
+//! - [`Builds::plan`] plans the source's wants (tier 1 hosted: the R-minor
+//!   window of [`releases`] on every target; tiers 2 and 3: the
+//!   repository's on-demand and ranked requests) over its dependency graph
+//!   ([`deps`]): every key ([`key`]) of the closure is reused, skipped (the
+//!   negative cache) or enqueued at its tier's band, parked until the keys
+//!   it reaches are built and blocked (`blocked_by`) by one that failed;
+//!   watches plan it again when a missing, blocking or LinkingTo
+//!   dependency is published.
 //! - [`Builds::accept`] checks a runner's result against its job and its
-//!   uploaded outputs, records the key (first result wins) and publishes the
-//!   key's binary into every hosted repository holding the published source
+//!   uploaded outputs, records the key (first result wins; waiting builds
+//!   are released or blocked there) and publishes the key's binary into
+//!   every repository holding the published source and its dependencies,
 //!   as a derived artifact ([`Builds::publish_key`]).
 
 pub mod deps;
@@ -805,8 +810,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         })
     }
 
-    /// Publishes a built key's binary into every active hosted `cran`
-    /// repository whose current decision of the source is `published`, as
+    /// Publishes a built key's binary into every active hosted or proxy
+    /// `cran` repository whose current decision of the source is `published`, as
     /// `<target>/<r_minor>/<package>_<version>.tar.gz` derived from that
     /// decision. A binary the repository type refuses turns the key
     /// `failed`. Returns how many repositories hold it now.
