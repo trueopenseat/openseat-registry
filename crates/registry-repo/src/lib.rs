@@ -6,6 +6,7 @@
 
 pub mod advisories;
 pub mod ext_pool;
+pub mod mcp;
 pub mod proxy;
 pub mod publish;
 pub mod sbom;
@@ -233,6 +234,8 @@ pub struct Repos<S> {
     view_renders: Arc<std::sync::atomic::AtomicU64>,
     /// Parsed search corpora by digest (code review 8.1 F49).
     search_cache: Arc<search::CorpusCache>,
+    /// Story 10.2: the parsed MCP server corpora (`json_api` `mcp_servers`).
+    mcp_cache: Arc<search::CorpusCache<mcp::Entry>>,
     /// Aggregate parts root renders read from the blob store, and copied
     /// from the previous document (story 5.3 splice).
     parts_read: Arc<std::sync::atomic::AtomicU64>,
@@ -305,6 +308,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_cache: Arc::default(),
+            mcp_cache: Arc::new(search::CorpusCache::new(mcp::parse_corpus)),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
