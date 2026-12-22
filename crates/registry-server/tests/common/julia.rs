@@ -61,6 +61,12 @@ pub async fn start_clocked(
     (reg, stop)
 }
 
+/// The clean stub scanner over `reg` again (after the one [`start`]
+/// runs was stopped).
+pub fn scanner_for(reg: &Reg) -> tokio::sync::watch::Sender<bool> {
+    super::npm::scan(reg)
+}
+
 /// Creates org `default` (once) and a hosted `julia` repository.
 pub async fn repo(reg: &Reg, name: &str, visibility: &str) -> Value {
     let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;

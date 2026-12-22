@@ -22,6 +22,7 @@ pub mod fixture;
 pub mod name;
 pub mod project;
 pub mod render;
+pub mod stdlib;
 pub mod tree;
 
 use registry_repo::types::*;
@@ -179,6 +180,15 @@ impl RepoType for JuliaType {
                 format!("Project.toml names `{}`, the upload `{package}`", p.name),
             ));
         }
+        if let Some((n, u)) = stdlib::stdlib(&p.name, &p.uuid) {
+            return Err(refuse(
+                "julia.reserved_stdlib",
+                format!(
+                    "`{}` ({}) is the Julia standard library `{n}` ({u}): a registry may not offer it",
+                    p.name, p.uuid
+                ),
+            ));
+        }
         if p.version != up.version {
             return Err(refuse(
                 "julia.metadata_mismatch",
@@ -284,6 +294,44 @@ impl RepoType for JuliaType {
 
     fn renders_aliases(&self) -> bool {
         true
+    }
+
+    fn checks_identity(&self) -> bool {
+        true
+    }
+
+    /// Code review 9.1 F150: a package's UUID is the one its claimed
+    /// files carry and never changes (quarantined and held files count,
+    /// so the gate cannot move it); a UUID another name holds is that
+    /// package's. Read from the purls (`?uuid=`), which every Julia file's
+    /// carries.
+    fn identity_conflict(
+        &self,
+        package: &str,
+        purl: &str,
+        claimed: &[(String, String)],
+    ) -> Option<TypeError> {
+        let mine = name::purl_uuid(purl)?;
+        for (p, other) in claimed {
+            let Some(theirs) = name::purl_uuid(other) else {
+                continue;
+            };
+            if p == package && theirs != mine {
+                return Some(refuse(
+                    "julia.uuid_conflict",
+                    format!(
+                        "`{package}` is the package with UUID {theirs} in this repository, not {mine}"
+                    ),
+                ));
+            }
+            if p != package && theirs == mine {
+                return Some(refuse(
+                    "julia.uuid_conflict",
+                    format!("UUID {mine} is the package `{p}`'s in this repository"),
+                ));
+            }
+        }
+        None
     }
 
     fn derive_root(&self, ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {

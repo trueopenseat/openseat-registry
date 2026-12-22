@@ -448,6 +448,126 @@ exit(bad == 0 ? 0 : 1)
     assert!(registry_eco_julia::name::version("1.0.0-rc.1").is_none());
 }
 
+/// Code review 9.1 F154: the registries of `a-b/c` and `a/b-c`, whose
+/// names fold alike, both stay installed in one depot (Pkg replaces an
+/// installed registry of the same name), and `pkg> registry rm <name>`
+/// takes the name (the REPL reads a registry name as `\w+`).
+#[tokio::test(flavor = "multi_thread")]
+async fn registries_whose_names_fold_alike_both_stay_installed() {
+    let Some(bin) = julia_bin() else { return };
+    for b in backends() {
+        let (reg, _scan) = julia::start(b, "").await;
+        let mut regs = Vec::new();
+        for (org, repo) in [("a-b", "c"), ("a", "b-c")] {
+            let r = reg.post("/api/v1/orgs", json!({ "name": org })).await;
+            assert!(r.status.is_success(), "{}", r.json());
+            let r = reg
+                .post(
+                    &format!("/api/v1/orgs/{org}/repos"),
+                    json!({ "name": repo, "kind": "hosted", "repo_type": "julia",
+                            "visibility": "public" }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+            let path = format!("/{org}/{repo}/registries");
+            let mut line = String::new();
+            for _ in 0..800 {
+                let got = reg.get(&path).await;
+                if got.status == StatusCode::OK {
+                    line = String::from_utf8_lossy(&got.body).trim().to_owned();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let uuid = line
+                .strip_prefix("/registry/")
+                .and_then(|r| r.split('/').next())
+                .unwrap_or_else(|| panic!("{path}: {line:?}"))
+                .to_owned();
+            regs.push((format!("{}/{org}/{repo}", reg.base), uuid));
+        }
+        let work = tempfile::tempdir().unwrap();
+        let depot = work.path().join("depot");
+        let add = "using Pkg, UUIDs\nPkg.Registry.add(Pkg.RegistrySpec(uuid = UUID(ARGS[1])))\n";
+        for (server, uuid) in &regs {
+            let r = run_julia(&bin, &depot, server, add, &[uuid]).await;
+            assert!(r.ok, "{b:?}: {}", r.out);
+        }
+        let list = r#"
+using Pkg
+for r in Pkg.Registry.reachable_registries()
+    println("REG ", r.name, " ", r.uuid)
+end
+"#;
+        let installed = |out: &str| -> Vec<(String, String)> {
+            out.lines()
+                .filter_map(|l| l.strip_prefix("REG "))
+                .filter_map(|l| l.split_once(' '))
+                .map(|(n, u)| (n.to_owned(), u.to_owned()))
+                .collect()
+        };
+        let r = run_julia(&bin, &depot, &regs[0].0, list, &[]).await;
+        let both = installed(&r.out);
+        for (_, uuid) in &regs {
+            assert!(
+                both.iter().any(|(_, u)| u == uuid),
+                "{b:?}: {both:?} {}",
+                r.out
+            );
+        }
+        let first = both
+            .iter()
+            .find(|(_, u)| *u == regs[0].1)
+            .map(|(n, _)| n.clone())
+            .unwrap();
+        let rm = "using Pkg\nPkg.REPLMode.pkgstr(\"registry rm \" * ARGS[1])\n";
+        let r = run_julia(&bin, &depot, &regs[0].0, rm, &[&first]).await;
+        assert!(r.ok, "{b:?}: registry rm {first}: {}", r.out);
+        let r = run_julia(&bin, &depot, &regs[0].0, list, &[]).await;
+        let left = installed(&r.out);
+        assert!(!left.iter().any(|(_, u)| *u == regs[0].1), "{left:?}");
+        assert!(left.iter().any(|(_, u)| *u == regs[1].1), "{left:?}");
+        record(
+            json!({ "backend": format!("{b:?}"), "scenario": "registry names fold apart", "ok": true }),
+        );
+    }
+}
+
+/// Code review 9.1 F151: the type's standard-library table is what the
+/// pinned Julia ships in `Sys.STDLIB`, name and UUID: the upgradable ones
+/// (DelimitedFiles, Statistics, which `Pkg.Types.stdlibs()` leaves out)
+/// included.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stdlib_table_is_the_pinned_julias() {
+    let Some(bin) = julia_bin() else { return };
+    let script = r#"
+using TOML
+for d in readdir(Sys.STDLIB)
+    f = joinpath(Sys.STDLIB, d, "Project.toml")
+    isfile(f) || continue
+    p = TOML.parsefile(f)
+    println("STDLIB ", p["name"], " ", p["uuid"])
+end
+"#;
+    let work = tempfile::tempdir().unwrap();
+    let r = run_julia(&bin, &work.path().join("depot"), "", script, &[]).await;
+    assert!(r.ok, "{}", r.out);
+    let mut theirs: Vec<(String, String)> = r
+        .out
+        .lines()
+        .filter_map(|l| l.strip_prefix("STDLIB "))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(n, u)| (n.to_owned(), u.to_owned()))
+        .collect();
+    theirs.sort();
+    let ours: Vec<(String, String)> = registry_eco_julia::stdlib::STDLIBS
+        .iter()
+        .map(|(n, u)| ((*n).to_owned(), (*u).to_owned()))
+        .collect();
+    record(json!({ "scenario": "stdlib table", "ok": ours == theirs, "count": ours.len() }));
+    assert_eq!(ours, theirs);
+}
+
 /// Code review 9.1 F128: the member kinds an uploaded tarball may hold
 /// that General's never do (hard links, directory entries, `./` names,
 /// mode 0744), hashed by the pinned Pkg (`Tar.tree_hash`, and

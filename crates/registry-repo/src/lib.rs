@@ -968,6 +968,17 @@ impl<S: Store + Send + Sync> Repos<S> {
         {
             let new = serde_json::to_vec(facts).map_or(0, |b| b.len() as u64);
             self.check_package_budget(repo, t, &v.package, new).await?;
+            // Story 9.1 (code review F150): an identity the repository's
+            // claimed files already give another package, or a package
+            // another identity, is refused; nothing is staged. Not atomic
+            // with the claim: two concurrent first uploads can both pass
+            // (deferred-work; the type's render keeps excluding a loser).
+            if t.checks_identity() {
+                let claimed = self.store.claimed_purls(repo.id).await?;
+                if let Some(e) = t.identity_conflict(&v.package, &v.purl, &claimed) {
+                    return Err(e.into_error());
+                }
+            }
         }
         let checked = judged
             .as_ref()
@@ -1652,7 +1663,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             .index_doc_variants(repo.id, key)
             .await?
             .into_iter()
-            .filter_map(|v| v.strip_prefix("alias:").map(str::to_owned))
+            .filter_map(|v| {
+                v.strip_prefix(types::ALIAS_VARIANT)
+                    .and_then(|r| r.strip_prefix(':'))
+                    .map(str::to_owned)
+            })
             .collect();
         let [pkg] = owners.as_slice() else {
             if owners.len() > 1 {
@@ -1662,7 +1677,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let Some(doc) = self
             .store
-            .index_doc(repo.id, key, &format!("alias:{pkg}"))
+            .index_doc(repo.id, key, &format!("{}:{pkg}", types::ALIAS_VARIANT))
             .await?
         else {
             return Ok(None);
@@ -1746,7 +1761,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let part_variant = format!("part:{pkg}");
         // Story 9.1: the package's alias docs, kept only while its render
         // returns them.
-        let alias_variant = format!("alias:{pkg}");
+        let alias_variant = format!("{}:{pkg}", types::ALIAS_VARIANT);
         let old_aliases = if t.renders_aliases() {
             self.store
                 .index_docs_of_variant(repo.id, &alias_variant)
@@ -2410,7 +2425,7 @@ pub(crate) fn qualify_parts(
                     )
                     .with_detail(serde_json::json!({ "key": d.key })));
                 }
-                d.variant = format!("alias:{pkg}");
+                d.variant = format!("{}:{pkg}", types::ALIAS_VARIANT);
             }
             Ok(d)
         })
@@ -2761,6 +2776,112 @@ mod tests {
         assert_eq!(part_bytes(body, &at(12, 99)), None);
         assert_eq!(part_bytes(body, &at(usize::MAX, 2)), None);
     }
+    /// Code review 9.1 F158: the host's alias variant is a name no manifest
+    /// can declare. A scripted type's own `alias` variant is an ordinary
+    /// document; a scripted type's `@alias` document is `ext.bad_result`.
+    mod alias_variant {
+        use super::super::*;
+        use types::*;
+
+        struct Stub {
+            m: Manifest,
+            scripted: bool,
+        }
+
+        impl RepoType for Stub {
+            fn manifest(&self) -> &Manifest {
+                &self.m
+            }
+            fn routes(&self) -> &[Route] {
+                &[]
+            }
+            fn normalise_name(&self, raw: &str) -> std::result::Result<String, TypeError> {
+                Ok(raw.to_owned())
+            }
+            fn validate(
+                &self,
+                _up: &UploadInput,
+                _a: &ArchiveReader,
+            ) -> std::result::Result<ValidatedArtifact, TypeError> {
+                Err(TypeError::new("stub.none", "none"))
+            }
+            fn facts(
+                &self,
+                _a: &ValidatedArtifact,
+                _r: &ArchiveReader,
+            ) -> std::result::Result<serde_json::Value, TypeError> {
+                Ok(serde_json::Value::Null)
+            }
+            fn render_package(
+                &self,
+                _c: &RenderCtx,
+                _p: &str,
+                _f: &[MemberFileView],
+            ) -> std::result::Result<Vec<Doc>, TypeError> {
+                Ok(Vec::new())
+            }
+            fn render_root(
+                &self,
+                _c: &RenderCtx,
+                _p: &[String],
+            ) -> std::result::Result<Vec<Doc>, TypeError> {
+                Ok(Vec::new())
+            }
+            fn package_doc_keys(&self, _p: &str) -> Vec<(String, String)> {
+                Vec::new()
+            }
+            fn shape_error(&self, _e: &Error) -> ShapedError {
+                ShapedError {
+                    content_type: "text/plain".to_owned(),
+                    body: Vec::new(),
+                }
+            }
+            fn script_digest(&self) -> Option<&str> {
+                self.scripted.then_some("sha256:00")
+            }
+            fn renders_aliases(&self) -> bool {
+                !self.scripted
+            }
+        }
+
+        fn stub(scripted: bool) -> Stub {
+            Stub {
+                m: Manifest {
+                    name: "probe".to_owned(),
+                    api: 1,
+                    media_types: vec!["application/x-probe".to_owned()],
+                    default_hold: std::time::Duration::ZERO,
+                    purl_type: "generic".to_owned(),
+                    variants: Vec::new(),
+                    redirect_unnormalised: false,
+                    sidecars: Vec::new(),
+                    aggregates: Vec::new(),
+                    params: Vec::new(),
+                },
+                scripted,
+            }
+        }
+
+        fn doc(variant: &str) -> Doc {
+            Doc {
+                key: "simple/demo/".to_owned(),
+                variant: variant.to_owned(),
+                media_type: "text/html".to_owned(),
+                bytes: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn a_scripted_alias_variant_is_an_ordinary_document() {
+            let out = qualify_parts(&stub(true), "demo", vec![doc("alias")]).unwrap();
+            assert_eq!(out[0].variant, "alias");
+            let e = qualify_parts(&stub(true), "demo", vec![doc(ALIAS_VARIANT)]).unwrap_err();
+            assert_eq!(e.code, RegistryCode::ExtBadResult);
+            let out = qualify_parts(&stub(false), "demo", vec![doc(ALIAS_VARIANT)]).unwrap();
+            assert_eq!(out[0].variant, "@alias:demo");
+        }
+    }
+
     /// Story 9.1 (code review F131, F133): the superseded sweep.
     mod superseded {
         use super::super::*;

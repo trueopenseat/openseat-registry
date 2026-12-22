@@ -332,6 +332,15 @@ pub trait LifecycleRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+    /// Story 9.1 (code review F150): the distinct `(package, purl)` of
+    /// every file the repository claims (a current decision that is not
+    /// `rejected`: quarantined and held files count), sorted. A type that
+    /// names an identity in its purls (Julia's UUID) checks an upload
+    /// against it.
+    fn claimed_purls(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, String)>>> + Send;
     /// Every membership row of a decision, open or closed, by `added_seq`.
     fn memberships_of_decision(
         &self,

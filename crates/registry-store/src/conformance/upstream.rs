@@ -431,9 +431,9 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
         ("bin/linux/t/4.5/src/contrib/PACKAGES", "part:praise", 43),
         ("src/contrib/Archive/praise/", "default", 44),
         // Story 9.1: alias docs are neither parts nor another package's.
-        ("package/u/t1", "alias:praise", 46),
-        ("package/u/t0", "alias:praise", 47),
-        ("package/u/t2", "alias:Rcpp", 48),
+        ("package/u/t1", "@alias:praise", 46),
+        ("package/u/t0", "@alias:praise", 47),
+        ("package/u/t2", "@alias:Rcpp", 48),
     ] {
         s.put_index_doc(&doc(key, variant, digest(n)), &blob(digest(n)))
             .await
@@ -472,7 +472,7 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
         "one package's parts only"
     );
     let aliases: Vec<String> = s
-        .index_docs_of_variant(r.id, "alias:praise")
+        .index_docs_of_variant(r.id, "@alias:praise")
         .await
         .unwrap()
         .into_iter()
@@ -490,6 +490,12 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
         panic!("staged");
     };
     assert_eq!(s.derived_source_state(d.id).await.unwrap(), None);
+    // Story 9.1 (code review F150): what the repository claims, by purl.
+    assert_eq!(
+        s.claimed_purls(h.id).await.unwrap(),
+        [("pkg".to_owned(), "pkg:generic/pkg@1.0".to_owned())]
+    );
+    assert!(s.claimed_purls(r.id).await.unwrap().is_empty());
 }
 
 /// Story 5.3: a historical import's seed and row are written together;

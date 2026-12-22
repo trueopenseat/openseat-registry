@@ -180,14 +180,38 @@ pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
     docs
 }
 
-/// The registry name: `<org>-<repo>` of the base path (Pkg names the
-/// installed registry file after it, so two repositories' never clash).
-fn registry_name(ctx: &RenderCtx) -> String {
-    let name = ctx.base_path.trim_start_matches('/').replace('/', "-");
-    if name.is_empty() {
-        "registry".to_owned()
+/// The registry name (code review 9.1 F154): the base path's org and
+/// repo with every character outside `[A-Za-z0-9_]` folded to `_`, joined
+/// by `_`, then `_` and the registry UUID's first 8 hex digits
+/// (`acme-data/internal-jl` → `acme_data_internal_jl_1f3a9c2e`). Pkg's REPL
+/// takes a registry name only as `\w+` (`registry rm <name>`), and Pkg
+/// silently replaces an installed registry of the same name, so the name
+/// is a word and the suffix keeps two repositories' apart (`a-b/c` and
+/// `a/b-c` fold alike); the UUID, like the suffix, survives a rename.
+pub fn registry_name(ctx: &RenderCtx) -> String {
+    let fold = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let words: Vec<String> = ctx
+        .base_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(fold)
+        .collect();
+    let uuid = registry_uuid(ctx);
+    let suffix = &uuid[..8];
+    if words.is_empty() {
+        format!("registry_{suffix}")
     } else {
-        name
+        format!("{}_{suffix}", words.join("_"))
     }
 }
 

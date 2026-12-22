@@ -204,7 +204,12 @@ fn a_package_renders_a_part_and_aliases() {
     assert!(files["Registry.toml"].contains(&format!(
         "\"{U}\" = {{ name = \"AcmeUtils\", path = \"A/AcmeUtils\" }}"
     )));
-    assert!(files["Registry.toml"].contains("name = \"default-internal-jl\""));
+    let name = render::registry_name(&ctx());
+    assert!(
+        files["Registry.toml"].contains(&format!("name = \"{name}\"")),
+        "{}",
+        files["Registry.toml"]
+    );
     // The same parts give the same bytes; the registry UUID follows the
     // repository id, not its path.
     let again = t
@@ -305,4 +310,29 @@ fn routes_cover_the_pkg_protocol() {
     assert_eq!(m.filename(), "AcmeUtils-0.3.0.tar.gz");
     assert!(get("info/refs").is_err());
     assert!(get("artifact/abc").is_err(), "story 9.2");
+}
+
+/// Code review 9.1 F154: a registry name is one `\w+` word, folded from
+/// the org and repo, with the registry UUID's first 8 hex digits; two
+/// repositories whose names fold alike get two names.
+#[test]
+fn registry_names_are_words_that_do_not_collide() {
+    let at = |base: &str, id: &str| RenderCtx {
+        base_path: base.into(),
+        public_url: "http://127.0.0.1:1".into(),
+        repo_id: id.into(),
+        params: Default::default(),
+    };
+    let one = at("/a-b/c", "0190a000-0000-7000-8000-000000000001");
+    let two = at("/a/b-c", "0190a000-0000-7000-8000-000000000002");
+    let (n1, n2) = (render::registry_name(&one), render::registry_name(&two));
+    assert_ne!(n1, n2);
+    for (n, ctx) in [(&n1, &one), (&n2, &two)] {
+        assert!(n.starts_with("a_b_c_"), "{n}");
+        assert!(
+            n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "{n}"
+        );
+        assert_eq!(&n[n.len() - 8..], &render::registry_uuid(ctx)[..8]);
+    }
 }

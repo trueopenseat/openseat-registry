@@ -98,6 +98,14 @@ pub fn purl(name: &str, version: &str, uuid: &str) -> String {
     format!("pkg:julia/{name}@{version}?uuid={uuid}")
 }
 
+/// The UUID a Julia purl qualifies its name with (`?uuid=`), canonical.
+pub fn purl_uuid(purl: &str) -> Option<String> {
+    let (_, q) = purl.split_once('?')?;
+    q.split('&')
+        .find_map(|kv| kv.strip_prefix("uuid="))
+        .and_then(uuid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

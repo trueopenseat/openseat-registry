@@ -538,6 +538,16 @@ async fn list_tokens(
                 kind,
             }
         }
+        // Code review 9.1 F152: a user's own access tokens, those whose
+        // refresh token the user owns (below; an admin sees all).
+        (None, Some(_))
+            if kind.as_deref() == Some("julia_access") && !is_installation_admin(&c) =>
+        {
+            TokenFilter {
+                kind,
+                ..TokenFilter::default()
+            }
+        }
         // An access token's owner is its refresh token (story 9.1).
         (None, _) if matches!(kind.as_deref(), Some("worker" | "julia_access")) => {
             require_admin(&c)?;
@@ -554,6 +564,36 @@ async fn list_tokens(
             kind,
         },
         (None, None) => return Ok(page(Vec::new(), None)),
+    };
+    // Code review 9.1 F152: a user (not an admin) listing `julia_access`
+    // sees those minted from a refresh token the user owns.
+    let parents: Option<std::collections::HashSet<String>> = match own_user(&c) {
+        Some(me)
+            if filter.kind.as_deref() == Some(kinds::JULIA_ACCESS)
+                && filter.owner_kind.is_none()
+                && !is_installation_admin(&c) =>
+        {
+            let mut ids = std::collections::HashSet::new();
+            let mine = TokenFilter {
+                owner_kind: Some("user".to_owned()),
+                owner_id: Some(me.to_owned()),
+                kind: Some(kinds::JULIA_REFRESH.to_owned()),
+            };
+            let mut after = None;
+            loop {
+                let batch = state.store.list_tokens(&mine, after, 500).await?;
+                let done = batch.len() < 500;
+                for t in batch {
+                    after = Some(t.id);
+                    ids.insert(t.id.to_string());
+                }
+                if done {
+                    break;
+                }
+            }
+            Some(ids)
+        }
+        _ => None,
     };
     let lim = limit(&q)?;
     let mut after: Option<RowId> = cursor(&q)?
@@ -575,6 +615,12 @@ async fn list_tokens(
         let exhausted = batch.len() <= lim;
         for t in batch {
             after = Some(t.id);
+            if parents
+                .as_ref()
+                .is_some_and(|p| !t.owner_id.as_ref().is_some_and(|o| p.contains(o)))
+            {
+                continue;
+            }
             if want_state
                 .as_deref()
                 .is_some_and(|s| s != token_state(&t, now))
@@ -702,7 +748,13 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
             let bindings = state.store.role_bindings(owner.id).await?;
             within(&owner_rights(&bindings), &grants)?;
             c.covers(&grants)?;
-            let max_cfg = state.config.auth.tokens.personal_max_ttl;
+            // Code review 9.1 F152: a julia_refresh token's own maximum
+            // when set, else the personal one.
+            let tokens = &state.config.auth.tokens;
+            let (max_key, max_cfg) = match (req.kind.as_str(), tokens.julia_refresh_max_ttl) {
+                (kinds::JULIA_REFRESH, Some(m)) => ("julia_refresh_max_ttl", Some(m)),
+                _ => ("personal_max_ttl", tokens.personal_max_ttl),
+            };
             let max = max_cfg.map(|d| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX));
             let ttl = match (ttl, max) {
                 (Some(t), Some(m)) if t > m => {
@@ -712,7 +764,7 @@ async fn create_token(St(state): St<State>, headers: HeaderMap, raw: Bytes) -> A
                         .unwrap_or_default();
                     return Err(invalid(
                         "expires_in",
-                        &format!("at most auth.tokens.personal_max_ttl ({shown})"),
+                        &format!("at most auth.tokens.{max_key} ({shown})"),
                     )
                     .into());
                 }

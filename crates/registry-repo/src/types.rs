@@ -1464,11 +1464,14 @@ pub struct NotAcceptable {
 }
 
 /// The variant of a package render's alias documents (story 9.1; native
-/// types only): the host stores one as `alias:<package>`, removes it when
+/// types only): the host stores one as `@alias:<package>`, removes it when
 /// the package's next render no longer returns it, and serves the file it
 /// names on an [`RouteKind::Alias`] route. Its body is JSON
 /// `{"version": …, "filename": …}`.
-pub const ALIAS_VARIANT: &str = "alias";
+/// `@` keeps it out of every manifest's reach: a declared variant name
+/// matches `[a-z][a-z0-9-]{0,31}`, so a Starlark type declaring `alias`
+/// renders as it did before story 9.1 (code review 9.1 F158).
+pub const ALIAS_VARIANT: &str = "@alias";
 
 /// A document key pattern of a type's derived root documents
 /// ([`RepoType::derive_root`]) and how long one a later root render no
@@ -1559,6 +1562,27 @@ pub trait RepoType: Send + Sync + 'static {
         _archive: &ArchiveReader,
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
+    }
+    /// Whether uploads are checked against the identities the repository's
+    /// claimed files carry ([`RepoType::identity_conflict`]; story 9.1
+    /// code review F150; native types only). Only then does an upload
+    /// read the repository's claimed purls.
+    fn checks_identity(&self) -> bool {
+        false
+    }
+    /// Why an upload of `package` whose purl is `purl` may not be
+    /// claimed, given the `(package, purl)` of every file the repository
+    /// claims (a current decision that is not `rejected`), if it may not.
+    /// The refusal is `400 artifact.invalid` with the type's code; nothing
+    /// is staged. Julia: a package's UUID never changes once a file is
+    /// claimed, and one UUID names one package.
+    fn identity_conflict(
+        &self,
+        _package: &str,
+        _purl: &str,
+        _claimed: &[(String, String)],
+    ) -> Option<TypeError> {
+        None
     }
     /// Whether the type's package renders return [`ALIAS_VARIANT`]
     /// documents (story 9.1; native types only): only then does a package

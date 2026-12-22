@@ -555,6 +555,22 @@ async fn review_access_tokens_only_read() {
             julia::refresh(&reg, &refresh).await.status.is_success(),
             "{b:?}: the refresh token is not revoked"
         );
+        // Code review 9.1 F153: owner kind `token` comes only from
+        // refresh_url; createToken takes neither the kind nor a token owner.
+        for body in [
+            serde_json::json!({ "kind": "julia_access", "name": "x", "owner": user, "grants": read }),
+            serde_json::json!({ "kind": "personal", "name": "x", "owner": rid, "grants": read }),
+            serde_json::json!({ "kind": "personal", "name": "x", "owner_kind": "token",
+                "owner": rid, "grants": read }),
+        ] {
+            let r = reg.post("/api/v1/tokens", body.clone()).await;
+            assert!(
+                r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::NOT_FOUND,
+                "{b:?} {body}: {} {}",
+                r.status,
+                text(&r)
+            );
+        }
         // No write, even where the owner could (a publisher's token).
         let w = julia::upload(&reg, "internal-jl", &access, &core("0.2.0")).await;
         assert!(
@@ -579,6 +595,51 @@ async fn review_access_tokens_only_read() {
         };
         // Three: `access`, the refresh above, `access2`.
         assert_eq!(listed("active").await, 3, "{b:?}");
+        // Code review 9.1 F152: the owner lists them with a personal
+        // token; another user sees none of them.
+        let personal = |owner: String| {
+            let reg = &reg;
+            async move {
+                let t = reg
+                    .post(
+                        "/api/v1/tokens",
+                        serde_json::json!({ "kind": "personal", "name": "me", "owner": owner,
+                            "grants": [{ "action": "read", "resource": "default/internal-jl" }] }),
+                    )
+                    .await;
+                assert_eq!(t.status, StatusCode::CREATED, "{}", t.json());
+                t.json()["token"].as_str().unwrap().to_owned()
+            }
+        };
+        let own = |token: String| {
+            let reg = &reg;
+            async move {
+                let r = reg
+                    .send(
+                        reg.http
+                            .get(format!("{}/api/v1/tokens?kind=julia_access", reg.base))
+                            .bearer_auth(token),
+                    )
+                    .await;
+                assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+                r.json()["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["owner"]["id"].as_str().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let ada_lists = own(personal(user.clone()).await).await;
+        assert_eq!(ada_lists, vec![rid.clone(); 3], "{b:?}");
+        let (bob, bob_refresh) = julia::refresh_token(&reg, "bob", "internal-jl").await;
+        mint(&reg, bob_refresh["token"].as_str().unwrap()).await;
+        let bob_lists = own(personal(bob).await).await;
+        assert_eq!(
+            bob_lists,
+            vec![bob_refresh["id"].as_str().unwrap().to_owned()],
+            "{b:?}"
+        );
         let rv = reg
             .send(
                 reg.http
@@ -587,7 +648,12 @@ async fn review_access_tokens_only_read() {
             )
             .await;
         assert_eq!(rv.status, StatusCode::NO_CONTENT, "{}", text(&rv));
-        assert_eq!(listed("active").await, 0, "{b:?}: none listed active");
+        // Only bob's, minted from his own refresh token, is still active.
+        assert_eq!(
+            listed("active").await,
+            1,
+            "{b:?}: none of ada's listed active"
+        );
         assert_eq!(listed("revoked").await, 3, "{b:?}");
         for a in [&access, &access2] {
             assert!(julia::registry(&reg, "internal-jl", a).await.is_none());
@@ -695,6 +761,201 @@ async fn review_access_tokens_follow_their_owner_and_refresh_token() {
             uniform,
             "{b:?}: past the refresh token's expiry"
         );
+    }
+}
+
+/// Code review 9.1 F152: `auth.tokens.julia_refresh_max_ttl` bounds a
+/// `julia_refresh` token (refused past it, given it by default) and leaves
+/// personal tokens to `personal_max_ttl`.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_the_julia_refresh_maximum() {
+    for b in backends() {
+        let (reg, _scan) =
+            julia::start(b, "[auth.tokens]\njulia_refresh_max_ttl = \"30m\"\n").await;
+        julia::repo(&reg, "internal-jl", "private").await;
+        let (user, created) = julia::refresh_token(&reg, "ada", "internal-jl").await;
+        // RFC 3339 UTC texts of one format order as their times.
+        let exp = created["expires_at"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let now = registry_types::time::now_ms();
+        let (lo, hi) = (
+            registry_types::time::rfc3339(now + 25 * 60_000),
+            registry_types::time::rfc3339(now + 30 * 60_000),
+        );
+        assert!(lo <= exp && exp <= hi, "{b:?}: {exp} not in {lo}..{hi}");
+        let make = |kind: &str, expires_in: Option<&str>| {
+            let mut body = serde_json::json!({ "kind": kind, "name": "t", "owner": user,
+                "grants": [{ "action": "read", "resource": "default/internal-jl" }] });
+            if let Some(e) = expires_in {
+                body["expires_in"] = serde_json::json!(e);
+            }
+            body
+        };
+        let r = reg
+            .post("/api/v1/tokens", make("julia_refresh", Some("1h")))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert!(
+            r.json().to_string().contains("julia_refresh_max_ttl"),
+            "{}",
+            r.json()
+        );
+        let r = reg.post("/api/v1/tokens", make("personal", None)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        assert_eq!(
+            r.json()["expires_at"],
+            Value::Null,
+            "{b:?}: personal unbounded"
+        );
+        let r = reg
+            .post("/api/v1/tokens", make("personal", Some("1h")))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    }
+}
+
+/// Runs the stub scanner with `verdict` for every tarball.
+fn scanner_with(reg: &common::Reg, verdict: &str) -> tokio::sync::watch::Sender<bool> {
+    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
+        &reg.base, &reg.token,
+    ));
+    let adapter = registry_testkit::StubAdapter::new(client, "stub", "1", "julia-test").scripted(
+        registry_testkit::Script {
+            verdict: Some(verdict.to_owned()),
+            ..Default::default()
+        },
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(adapter.run(rx));
+    tx
+}
+
+/// Code review 9.1 F150: a package keeps the UUID its claimed files carry
+/// (quarantined and held files count) and one UUID names one package; a
+/// conflicting upload is `400 artifact.invalid` (`julia.uuid_conflict`)
+/// and stages nothing. A name whose only file was rejected is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_package_keeps_one_uuid() {
+    const OTHER: &str = "22222222-2222-4222-8222-222222222222";
+    const FRESH: &str = "33333333-3333-4333-8333-333333333333";
+    use registry_eco_julia::fixture::Pkg;
+    for b in backends() {
+        let (reg, scan) = julia::start(b, "").await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        let first = julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let refused = |r: &common::Resp, why: &str| {
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{b:?} {why}: {}",
+                text(r)
+            );
+            assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
+            assert!(text(r).contains("UUID"), "{why}: {}", text(r));
+        };
+        let staged = |package: &'static str| {
+            let reg = &reg;
+            async move { reg.files("internal-jl", package).await.len() }
+        };
+        // Another UUID for the name.
+        let r = julia::upload(
+            &reg,
+            "internal-jl",
+            &reg.token,
+            &Pkg::new("AcmeCore", OTHER, "0.2.0"),
+        )
+        .await;
+        refused(&r, "mismatched version");
+        // The UUID under another name, while its file is held (scanning).
+        scan.send(true).unwrap();
+        // Past the stopped adapter's last 1 s lease poll: nothing it asked
+        // for can be handed to it any more.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let held = julia::upload(&reg, "internal-jl", &reg.token, &utils("0.3.0")).await;
+        assert_eq!(held.status, StatusCode::CREATED, "{}", text(&held));
+        let r = julia::upload(
+            &reg,
+            "internal-jl",
+            &reg.token,
+            &Pkg::new("Other", UTILS, "0.1.0"),
+        )
+        .await;
+        refused(&r, "a held file's UUID");
+        assert_eq!(
+            staged("Other").await,
+            0,
+            "{b:?}: nothing staged for a refusal"
+        );
+        assert_eq!(
+            staged("AcmeCore").await,
+            1,
+            "{b:?}: nor for the mismatched version"
+        );
+        let _scan = julia::scanner_for(&reg);
+        reg.wait_state(held.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+        // Quarantining the first version changes nothing about identity.
+        let q = reg.transition(&first, "quarantine").await;
+        assert!(q.status.is_success(), "{}", q.json());
+        let r = julia::upload(
+            &reg,
+            "internal-jl",
+            &reg.token,
+            &Pkg::new("AcmeCore", OTHER, "0.3.0"),
+        )
+        .await;
+        refused(&r, "a quarantined file's UUID");
+        julia::publish(&reg, "internal-jl", &core("0.2.0")).await;
+        let reg_now = julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            r.lists("AcmeCore", "0.2.0") && !r.lists("AcmeCore", "0.1.0")
+        })
+        .await;
+        let registry_toml: toml::Table = reg_now.files["Registry.toml"].parse().unwrap();
+        assert_eq!(
+            registry_toml["packages"][CORE]["name"].as_str(),
+            Some("AcmeCore")
+        );
+        // Code review 9.1 F151: a standard library's UUID or name.
+        for (pkg, why) in [
+            (Pkg::new("Dates", FRESH, "9.0.0"), "a stdlib's name"),
+            (
+                Pkg::new("MyDates", "ade2ca70-3891-5945-98fb-dc099432e06a", "9.0.0"),
+                "a stdlib's UUID",
+            ),
+        ] {
+            let r = julia::upload(&reg, "internal-jl", &reg.token, &pkg).await;
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{b:?} {why}: {}",
+                text(&r)
+            );
+            assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
+            assert!(text(&r).contains("standard library"), "{why}: {}", text(&r));
+        }
+        // A name whose only file was rejected holds no UUID.
+        _scan.send(true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let deny = scanner_with(&reg, "findings");
+        let r = julia::upload(
+            &reg,
+            "internal-jl",
+            &reg.token,
+            &Pkg::new("Fresh", FRESH, "0.1.0"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", text(&r));
+        let fresh = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&fresh, "awaiting_review").await;
+        let rr = reg.transition(&fresh, "review_reject").await;
+        assert!(rr.status.is_success(), "{}", text(&rr));
+        reg.wait_state(&fresh, "rejected").await;
+        deny.send(true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::publish(&reg, "internal-jl", &Pkg::new("Fresh", OTHER, "0.2.0")).await;
     }
 }
 
