@@ -964,6 +964,15 @@ async fn uj4_with_npm() {
         let p = project(&cold, "npm", &registry_url(&reg, "js"), None);
         let r = install(&cold, &p, "npm", "@acme/utils@1.0.0").await;
         check(b, "npm", "uj4-install-live-unlisted", &r, false);
+        // Code review 8.3 F176: npm's own "no such version" (the live
+        // packument lists 1.0.0 no more), not some other failure.
+        let text = out(&r);
+        assert!(
+            (text.contains("ETARGET") || text.contains("E404"))
+                && !text.contains("E403")
+                && !text.contains("E500"),
+            "live: {text}"
+        );
         // The downloaders, with times.
         let who = reg
             .wait_json_admin(&format!("/api/v1/downloads?digest={digest}"), |v| {
@@ -1002,38 +1011,83 @@ async fn uj4_with_npm() {
 }
 
 /// Story 8.3 high-risk check: `npm audit --json` of a project of 300
-/// dependencies reports exactly what the OSV adapter's own data matches
-/// for the lockfile's versions (ranges of every shape: fixed, a window
-/// around or beside the version, `last_affected`, open, exact versions,
-/// two advisories on one package, CVSS and severity words).
+/// dependencies reports exactly what a hand-written table of OSV's range
+/// semantics says (code review 8.3 F173: independent of the adapter's own
+/// matcher, which is checked against the same table). Ranges of every
+/// shape (fixed, a window above or beside the version, `last_affected`,
+/// open, exact versions, two windows), two advisories on some packages,
+/// CVSS and severity words; every advisory package is installed at two
+/// versions (the second through an npm alias), so npm itself evaluates
+/// each `vulnerable_versions` against a version the registry was not
+/// asked about by that advisory's verdict, and the severity npm reports
+/// is checked.
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_of_300_dependencies_matches_osv() {
+    use std::collections::{BTreeMap, BTreeSet};
     clients();
-    for b in backends() {
-        let db = tempfile::tempdir().unwrap();
-        let ranges = |events: Value| json!({ "ranges": [{ "type": "SEMVER", "events": events }] });
-        let shapes = [
+    // The second version every advisory package is installed at too.
+    const SECOND: &str = "1.1.5";
+    let ranges = |events: Value| json!({ "ranges": [{ "type": "SEMVER", "events": events }] });
+    // Each shape, and whether it affects 1.0.0 and SECOND (OSV's own
+    // semantics, worked by hand).
+    let shapes = [
+        (
             ranges(json!([{ "introduced": "0" }, { "fixed": "2.0.0" }])),
+            [true, true],
+        ),
+        (
             ranges(json!([{ "introduced": "1.1.0" }, { "fixed": "1.2.0" }])),
-            json!({ "versions": ["1.0.0"] }),
+            [false, true],
+        ),
+        (json!({ "versions": ["1.0.0"] }), [true, false]),
+        (
             ranges(json!([{ "introduced": "0" }, { "last_affected": "1.0.0" }])),
-            json!({ "versions": ["0.9.0"] }),
-            ranges(json!([{ "introduced": "1.0.0" }])),
+            [true, false],
+        ),
+        (json!({ "versions": ["0.9.0"] }), [false, false]),
+        (ranges(json!([{ "introduced": "1.0.0" }])), [true, true]),
+        (
             ranges(
                 json!([{ "introduced": "0.5.0" }, { "fixed": "0.9.0" }, { "introduced": "1.0.0-rc.1" }, { "fixed": "1.0.1" }]),
             ),
-        ];
-        let severities = [
+            [true, false],
+        ),
+    ];
+    // Each severity form and npm's severity for it.
+    let severities = [
+        (
             json!({ "database_specific": { "severity": "CRITICAL" } }),
+            "critical",
+        ),
+        (
             json!({ "database_specific": { "severity": "MODERATE" } }),
+            "moderate",
+        ),
+        (
             json!({ "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N" }] }),
-            json!({}),
-        ];
+            "moderate",
+        ),
+        (json!({}), "high"),
+    ];
+    let rank = |s: &str| {
+        ["low", "moderate", "high", "critical"]
+            .iter()
+            .position(|x| *x == s)
+    };
+    for b in backends() {
+        let db = tempfile::tempdir().unwrap();
+        // name → (lockfile paths affected, advisory ids, severity).
+        let mut expected: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, &str)> =
+            BTreeMap::new();
+        // (name, version) → the advisory ids OSV's data affects it with.
+        let mut by_version: BTreeMap<(String, &str), BTreeSet<String>> = BTreeMap::new();
+        let mut advised = Vec::new();
         let mut n = 0;
         for i in (0..300).step_by(4) {
             let name = format!("dep-{i:03}");
-            let shape = &shapes[(i / 4) % shapes.len()];
-            let extra = &severities[(i / 4) % severities.len()];
+            advised.push(name.clone());
+            let (shape, affects) = &shapes[(i / 4) % shapes.len()];
+            let (extra, severity) = &severities[(i / 4) % severities.len()];
             let id = format!("GHSA-test-{i:03}");
             let rec = common::osv::record(
                 &id,
@@ -1044,6 +1098,7 @@ async fn audit_of_300_dependencies_matches_osv() {
             );
             common::osv::write_entry(db.path(), &format!("{id}.json"), &rec);
             n += 1;
+            let mut advisories = vec![(id, *affects, *severity)];
             if i % 40 == 0 {
                 let id = format!("GHSA-second-{i:03}");
                 let rec = common::osv::record(
@@ -1055,16 +1110,62 @@ async fn audit_of_300_dependencies_matches_osv() {
                 );
                 common::osv::write_entry(db.path(), &format!("{id}.json"), &rec);
                 n += 1;
+                advisories.push((id, [true, false], "high"));
+            }
+            for (id, affects, severity) in advisories {
+                for (k, (path, version)) in [
+                    (format!("node_modules/{name}"), "1.0.0"),
+                    (format!("node_modules/{name}-b"), SECOND),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if !affects[k] {
+                        continue;
+                    }
+                    by_version
+                        .entry((name.clone(), version))
+                        .or_default()
+                        .insert(id.clone());
+                    let e = expected
+                        .entry(name.clone())
+                        .or_insert_with(|| (BTreeSet::new(), BTreeSet::new(), "low"));
+                    e.0.insert(path);
+                    e.1.insert(id.clone());
+                    if rank(severity) > rank(e.2) {
+                        e.2 = severity;
+                    }
+                }
             }
         }
         assert!(n > 75);
+        // The adapter's own matcher agrees with the table.
+        let osv = registry_adapter_osv::db::OsvDb::load(db.path()).unwrap();
+        for name in &advised {
+            for version in ["1.0.0", SECOND] {
+                let ids: BTreeSet<String> = osv
+                    .matches("npm", name, version)
+                    .iter()
+                    .map(|a| a.id.clone())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    by_version
+                        .get(&(name.clone(), version))
+                        .cloned()
+                        .unwrap_or_default(),
+                    "{name}@{version}: the adapter's matcher against the table"
+                );
+            }
+        }
         let feed = common::osv::Feed::start().await;
         let (reg, _clock) =
             common::osv::start(b, db.path(), &feed, registry_types::time::now_ms(), "").await;
         npm::repo(&reg, "js", "hosted", "public", json!({})).await;
-        let pkgs: Vec<Pkg> = (0..300)
+        let mut pkgs: Vec<Pkg> = (0..300)
             .map(|i| Pkg::new(&format!("dep-{i:03}"), "1.0.0"))
             .collect();
+        pkgs.extend(advised.iter().map(|name| Pkg::new(name, SECOND)));
         let mut ids = Vec::new();
         for p in &pkgs {
             let r = npm::upload(&reg, "js", &reg.token, p).await;
@@ -1080,18 +1181,21 @@ async fn audit_of_300_dependencies_matches_osv() {
             reg.wait_state(id, "published").await;
         }
         for p in &pkgs {
-            wait_packument(&reg, &format!("/default/js/{}", p.name), |d| {
-                d["versions"].get("1.0.0").is_some()
+            let v = p.version.clone();
+            wait_packument(&reg, &format!("/default/js/{}", p.name), move |d| {
+                d["versions"].get(&v).is_some()
             })
             .await;
         }
         let work = tempfile::tempdir().unwrap();
         let home = work.path();
         let p = project(home, "npm", &registry_url(&reg, "js"), None);
-        let deps: serde_json::Map<String, Value> = pkgs
-            .iter()
-            .map(|p| (p.name.clone(), json!("1.0.0")))
+        let mut deps: serde_json::Map<String, Value> = (0..300)
+            .map(|i| (format!("dep-{i:03}"), json!("1.0.0")))
             .collect();
+        for name in &advised {
+            deps.insert(format!("{name}-b"), json!(format!("npm:{name}@{SECOND}")));
+        }
         std::fs::write(
             p.join("package.json"),
             json!({ "name": "app", "version": "1.0.0", "private": true, "dependencies": deps })
@@ -1109,28 +1213,41 @@ async fn audit_of_300_dependencies_matches_osv() {
         let started = Instant::now();
         let r = npm_audit(home, &p, true, &[]).await;
         let took = started.elapsed();
-        let found = audit_sources(&r);
-        // OSV's own answer for the same lockfile.
-        let osv = registry_adapter_osv::db::OsvDb::load(db.path()).unwrap();
-        let lock: Value = serde_json::from_str(&lockfile(&p, "npm")).unwrap();
-        let mut expected = std::collections::BTreeMap::new();
-        for (path, entry) in lock["packages"].as_object().unwrap() {
-            let Some(name) = path.strip_prefix("node_modules/") else {
-                continue;
-            };
-            let version = entry["version"].as_str().unwrap();
-            let ids: std::collections::BTreeSet<String> = osv
-                .matches("npm", name, version)
-                .iter()
-                .map(|a| a.id.clone())
+        let v: Value = serde_json::from_str(&r.stdout)
+            .unwrap_or_else(|e| panic!("npm audit --json: {e}\n{}", out(&r)));
+        let mut found: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, &str)> =
+            BTreeMap::new();
+        for (name, vuln) in v["vulnerabilities"].as_object().into_iter().flatten() {
+            let nodes = vuln["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
                 .collect();
-            if !ids.is_empty() {
-                expected.insert(name.to_owned(), ids);
-            }
+            let sources = vuln["via"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|via| via["source"].as_str())
+                .map(str::to_owned)
+                .collect();
+            let severity = ["low", "moderate", "high", "critical"]
+                .into_iter()
+                .find(|s| vuln["severity"] == *s)
+                .unwrap_or("?");
+            found.insert(name.clone(), (nodes, sources, severity));
         }
         record(b, "npm", "audit300-matches-osv", &r, found == expected);
         assert!(expected.len() > 30, "{expected:?}");
-        assert_eq!(found, expected, "npm audit vs OSV ({} advisories)", n);
+        assert!(
+            expected.values().any(|e| e.0.len() == 2)
+                && expected
+                    .values()
+                    .any(|e| { e.0.len() == 1 && e.0.iter().all(|p| p.ends_with("-b")) }),
+            "both versions and the second alone are affected somewhere"
+        );
+        assert_eq!(found, expected, "npm audit vs the table ({n} advisories)");
         eprintln!("npm audit of 300 dependencies took {took:?} ({b:?})");
         reg.stop().await;
     }

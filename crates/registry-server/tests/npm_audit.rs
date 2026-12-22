@@ -225,6 +225,30 @@ async fn crit1_crit2_bulk_advisories_project_recorded_osv_verdicts() {
         reg.settle().await;
         assert_eq!(reg.last_seq().await, seq, "no event written");
 
+        // Code review 8.3 F175: an exempted finding is still reported (the
+        // exemption accepts the risk for the repository; the vulnerability
+        // stays), and the decision stays as the exemption made it.
+        let digest = reg.decision(&vulnerable).await["artifact"]["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/js/exemptions",
+                json!({ "digest": digest, "finding": GHSA,
+                        "reason": "accepted for this repository", "expires_in": "7d" }),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.json());
+        reg.settle().await;
+        let d = reg.decision(&vulnerable).await;
+        assert_eq!(d["state"], "published", "{d}");
+        let v = ok(&osv::bulk(&reg, "/default/js", None, &json!({ "lodash": ["4.17.20"] })).await);
+        let lodash = advisories(&v, "lodash");
+        assert_eq!(lodash.len(), 1, "{v}");
+        assert_eq!(lodash[0]["id"], GHSA);
+        assert_eq!(lodash[0]["severity"], "high");
+
         // Refusals, npm-shaped.
         let url = format!("{}/default/js/-/npm/v1/security/advisories/bulk", reg.base);
         let r = reg.send(reg.http.post(&url).body("not json")).await;
@@ -406,6 +430,254 @@ async fn crit3_crit4_a_feed_hit_quarantines_an_npm_version_everywhere() {
             assert_eq!(a[0]["severity"], "critical");
             assert_eq!(a[0]["vulnerable_versions"], "* || 1.0.0");
         }
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.3 F172 (V1): a version the view lists that only another
+/// adapter scanned (the stub: completed, clean, no OSV report) has no OSV
+/// verdict, so it is answered not scanned, never clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_version_scanned_only_by_another_adapter_is_not_scanned() {
+    use registry_store::LifecycleRepo as _;
+    for b in backends() {
+        let (reg, _scan) = npm::start(b, true, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let id = npm::publish(&reg, "js", &Pkg::new("only-stub", "1.0.0")).await;
+        let digest = reg.decision(&id).await["artifact"]["digest"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let verdicts = reg.state().store.verdicts_for_digest(digest).await.unwrap();
+        assert!(
+            verdicts
+                .iter()
+                .any(|v| v.adapter == "stub" && v.status == "completed" && v.verdict == "clean"),
+            "{verdicts:?}"
+        );
+        let r = osv::bulk(
+            &reg,
+            "/default/js",
+            None,
+            &json!({ "only-stub": ["1.0.0"] }),
+        )
+        .await;
+        let v = ok(&r);
+        let a = advisories(&v, "only-stub");
+        assert_eq!(a.len(), 1, "{v}");
+        assert_eq!(a[0]["id"], "OPENSEAT-UNSCANNED-only-stub@1.0.0");
+        assert_eq!(a[0]["severity"], "low");
+        assert_eq!(a[0]["vulnerable_versions"], "1.0.0");
+        assert_eq!(
+            r.header("npm-notice"),
+            Some(
+                "OpenSeat: 1 package version without an OSV verdict here, reported as not scanned: only-stub@1.0.0"
+            )
+        );
+        reg.stop().await;
+    }
+}
+
+/// A malicious-packages entry listing every version of each of `names`.
+fn malicious_many(id: &str, names: &[&str]) -> Vec<u8> {
+    let affected: Vec<Value> = names
+        .iter()
+        .map(|n| {
+            json!({ "package": { "ecosystem": "npm", "name": n },
+                         "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "0" }] }] })
+        })
+        .collect();
+    serde_json::to_vec(&json!({ "id": id, "summary": "Malicious code", "affected": affected }))
+        .unwrap()
+}
+
+/// Code review 8.3 F161, F166 and F167: a version the view does not list
+/// is answered from its file's verdicts when its current decision holds
+/// it back, rejected included (F166), on a closed day too (F167); and
+/// only from the repository the view routes the name to: never a virtual
+/// member its allowlist hides or one behind the member holding the name
+/// (F161).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_back_versions_answer_where_the_view_routes_the_name() {
+    for b in backends() {
+        let db = tempfile::tempdir().unwrap();
+        osv::write_entry(db.path(), "lodash.json", &osv::lodash_advisory());
+        let feed = Feed::start().await;
+        let (reg, clock) = osv::start(b, db.path(), &feed, midnight() + 22 * HOUR, "").await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        npm::repo(&reg, "secret", "hosted", "private", json!({})).await;
+        npm::repo(&reg, "strict", "hosted", "public", json!({})).await;
+        npm::repo(&reg, "other", "hosted", "public", json!({})).await;
+        // A private virtual whose allowlist hides the private member's
+        // `internal-secret` (a public virtual cannot list a private
+        // member), read by a reader of the virtual only; and one where
+        // `js` holds `shared` before `other`.
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "pub", "kind": "virtual", "repo_type": "npm",
+                        "visibility": "private",
+                        "config": { "members": ["secret", "js"], "allowlist": ["lodash", "@acme/held"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let (_, pub_reader) = reader(&reg, "carol", "default/pub").await;
+        virtual_npm(&reg, "both", &["js", "other"]).await;
+        // `strict` denies high vulnerabilities: lodash 4.17.20 is rejected
+        // on its first scan, never listed.
+        let policy =
+            "api = 1\nrequired_adapters = [\"osv\"]\n[vulnerabilities]\ndeny_at = \"high\"\n";
+        let r = reg
+            .send(
+                reg.http
+                    .put(format!(
+                        "{}/api/v1/orgs/default/repos/strict/policy",
+                        reg.base
+                    ))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/toml")
+                    .body(policy),
+            )
+            .await;
+        assert!(
+            r.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let up = npm::upload(&reg, "strict", &reg.token, &Pkg::new("lodash", "4.17.20")).await;
+        assert_eq!(
+            up.status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&up.body)
+        );
+        let denied = up.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&denied, "rejected").await;
+
+        let mut held = Vec::new();
+        held.push(npm::publish(&reg, "secret", &Pkg::new("internal-secret", "1.2.0")).await);
+        held.push(npm::publish(&reg, "js", &Pkg::new("shared", "1.0.0")).await);
+        held.push(npm::publish(&reg, "other", &Pkg::new("shared", "2.0.0")).await);
+        held.push(npm::publish(&reg, "js", &Pkg::new("@acme/held", "1.0.0")).await);
+        feed.list(malicious_many(
+            "MAL-2026-8302",
+            &["internal-secret", "shared", "@acme/held"],
+        ));
+        osv::refresh_feeds(&reg).await;
+        for id in &held {
+            wait_decision(&reg, id, "quarantined", |d| d["state"] == "quarantined").await;
+        }
+        // The day closes after the quarantine: it lists `@acme/held` no
+        // more.
+        clock.set(midnight() + DAY_MS + HOUR);
+        npm::publish(&reg, "js", &Pkg::new("later", "1.0.0")).await;
+        reg.wait_closed(DAY).await;
+        let doc =
+            npm::packument(&reg, &format!("/default/js@{DAY}/@acme%2fheld"), NPM_ACCEPT).await;
+        assert!(
+            doc.status == StatusCode::NOT_FOUND
+                || !npm::versions(&doc.json()).contains(&"1.0.0".to_owned()),
+            "the day lists the quarantined version"
+        );
+
+        let bulk = |base: String, name: &'static str, version: &'static str| {
+            let reg = &reg;
+            let token = (base == "/default/pub").then(|| pub_reader.clone());
+            async move {
+                ok(&osv::bulk(reg, &base, token.as_deref(), &json!({ name: [version] })).await)
+            }
+        };
+        // F166: rejected, reported as its verdict says (not "not scanned").
+        let v = bulk("/default/strict".into(), "lodash", "4.17.20").await;
+        let a = advisories(&v, "lodash");
+        assert_eq!(a.len(), 1, "{v}");
+        assert_eq!(
+            (a[0]["id"].as_str(), a[0]["severity"].as_str()),
+            (Some(GHSA), Some("high"))
+        );
+        // F167: quarantined before the day closed, on the dated view.
+        let v = bulk(format!("/default/js@{DAY}"), "@acme/held", "1.0.0").await;
+        let a = advisories(&v, "@acme/held");
+        assert_eq!(a.len(), 1, "{v}");
+        assert_eq!(
+            (a[0]["id"].as_str(), a[0]["severity"].as_str()),
+            (Some("MAL-2026-8302"), Some("critical"))
+        );
+        // Live too, and through the virtual that lists the name.
+        for base in ["/default/js", "/default/pub", "/default/both"] {
+            let v = bulk(base.into(), "@acme/held", "1.0.0").await;
+            assert_eq!(
+                advisories(&v, "@acme/held")[0]["id"],
+                "MAL-2026-8302",
+                "{base}: {v}"
+            );
+        }
+        // F161: the allowlist hides `internal-secret` behind `pub`: not a
+        // word of the private member's verdicts.
+        let v = bulk("/default/pub".into(), "internal-secret", "1.2.0").await;
+        let a = advisories(&v, "internal-secret");
+        assert_eq!(a.len(), 1, "{v}");
+        assert_eq!(
+            a[0]["id"], "OPENSEAT-UNSCANNED-internal-secret@1.2.0",
+            "{v}"
+        );
+        assert!(!v.to_string().contains("MAL-2026-8302"), "{v}");
+        // F161: `js` holds `shared` in `both`; `other`'s 2.0.0 is behind it.
+        let v = bulk("/default/both".into(), "shared", "2.0.0").await;
+        assert_eq!(
+            advisories(&v, "shared")[0]["id"],
+            "OPENSEAT-UNSCANNED-shared@2.0.0",
+            "{v}"
+        );
+        let v = bulk("/default/both".into(), "shared", "1.0.0").await;
+        assert_eq!(advisories(&v, "shared")[0]["id"], "MAL-2026-8302", "{v}");
+        // The private member itself, read by its reader, answers.
+        let r = osv::bulk(
+            &reg,
+            "/default/secret",
+            Some(&reg.token),
+            &json!({ "internal-secret": ["1.2.0"] }),
+        )
+        .await;
+        assert_eq!(
+            advisories(&ok(&r), "internal-secret")[0]["id"],
+            "MAL-2026-8302"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Code review 8.3 F163 and F183: the request limits are the operator's
+/// `[limits]`, and audits are answered a bounded number at once, each
+/// within `limits.audit_timeout` (its wait for a permit included): past
+/// it, `503 request.busy` with `Retry-After`.
+#[tokio::test(flavor = "multi_thread")]
+async fn audits_are_bounded_by_the_operators_limits() {
+    for b in backends() {
+        let (reg, _scan) = npm::start(
+            b,
+            true,
+            "[limits]\nmax_audit_versions = 2\nmax_concurrent_audits = 1\naudit_timeout = \"300ms\"\n",
+        )
+        .await;
+        npm::repo(&reg, "js", "hosted", "public", json!({})).await;
+        let two = json!({ "a": ["1.0.0"], "b": ["1.0.0"] });
+        ok(&osv::bulk(&reg, "/default/js", None, &two).await);
+        let three = json!({ "a": ["1.0.0", "1.0.1"], "b": ["1.0.0"] });
+        let r = osv::bulk(&reg, "/default/js", None, &three).await;
+        npm_error(&r, StatusCode::PAYLOAD_TOO_LARGE, "request.too_large");
+        assert_eq!(r.json()["openseat"]["limit"], 2, "{}", r.json());
+        // Every permit taken: the audit waits, then is told to retry.
+        let permits = reg.state().audit_permits.clone();
+        let held = permits.acquire_owned().await.unwrap();
+        let r = osv::bulk(&reg, "/default/js", None, &two).await;
+        npm_error(&r, StatusCode::SERVICE_UNAVAILABLE, "request.busy");
+        assert_eq!(r.header("retry-after"), Some("1"));
+        assert_eq!(r.json()["openseat"]["limit"], 1, "{}", r.json());
+        assert_eq!(r.json()["openseat"]["retry_after"], 1, "{}", r.json());
+        drop(held);
+        ok(&osv::bulk(&reg, "/default/js", None, &two).await);
         reg.stop().await;
     }
 }

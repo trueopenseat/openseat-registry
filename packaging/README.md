@@ -197,6 +197,19 @@ decoded (about 2.4 times `limits.max_upload`), so it takes one of the
 upload does; over the limit the client is told to retry (`503
 request.busy`, `Retry-After`).
 
+## Limits: npm audit
+
+`npm audit` sends one bulk advisory request per project. `[limits]
+max_audit_body` (default `4MiB` as sent), `max_audit_decoded` (`16MiB`
+once gzip is decoded) and `max_audit_versions` (`10000`: at most that many
+package names and that many versions) bound it; past them the request is
+`413 request.too_large`, detail `{limit}`, which npm reports as an audit
+endpoint error. Raise them for monorepo-sized lockfiles.
+`max_concurrent_audits` (default `4`) are answered at once; another waits
+for a permit, and one that has not finished within `audit_timeout`
+(default `60s`, the wait included) is `503 request.busy` with
+`Retry-After`. Zero values are refused at load.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

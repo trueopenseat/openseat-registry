@@ -6,37 +6,52 @@
 //! verdicts of the files the view lists.
 //!
 //! - The request is npm's: a JSON object of package name → versions,
-//!   gzip-compressed as npm sends it, or plain.
+//!   gzip-compressed as npm sends it, or plain, read within
+//!   [`AuditLimits`] (`[limits]` `max_audit_*`; names and versions both
+//!   count, so no request makes more lookups than the limit allows).
 //! - An *OSV verdict* is a completed verdict whose stored envelope keeps a
 //!   report of media type [`OSV_REPORT`] (the OSV adapter's, whatever name
-//!   it is registered under). Per adapter its latest one counts, after the
-//!   epoch rule policy uses (AD-62, `current_epoch_first`).
+//!   it is registered under). Per adapter its latest completed one counts,
+//!   after the epoch rule policy uses (AD-62, `current_epoch_first`), ties
+//!   broken by id as policy's: when that one keeps no OSV report the
+//!   adapter gives no OSV answer.
 //! - Each finding of those verdicts is an advisory: its id, title (the
 //!   finding's message), URL, severity, and `vulnerable_versions` read from
 //!   the OSV record in the verdict's own report (`affected` ranges and
 //!   versions of the package), always including the requested versions
 //!   the verdict found affected, so a range read wrongly never makes a
-//!   client drop a finding. Flagged and exempted findings are reported
-//!   (a flag is an annotation, an exemption a repository's acceptance:
-//!   the vulnerability is still there).
+//!   client drop a finding. Every part is a version node-semver 7 parses
+//!   ([`SemVer`]); an event it cannot read widens the range (never
+//!   narrows it). Flagged and exempted findings are reported (a flag is
+//!   an annotation, an exemption a repository's acceptance: the
+//!   vulnerability is still there).
 //! - A requested version with no OSV verdict here (not scanned, only a
-//!   failed or erroring scan, not listed by the view, an unfetched proxy
-//!   file) is never reported clean: it gets a `low` advisory
-//!   [`UNSCANNED_PREFIX`]`<name>@<version>`, and the answer names those
-//!   versions in an `npm-notice` header, which npm prints as a notice.
-//!   `low` fails `npm audit` at its default level; `--audit-level
-//!   moderate` keeps it a warning. (`info` would be npm's warning level,
-//!   but npm 12's report crashes when every advisory is `info`.)
-//! - A version the live view no longer lists because its current
-//!   decision is quarantined is answered from that file's verdicts, so a
-//!   malicious version already installed is reported as such.
+//!   failed or unsupported scan, which records no verdict, not listed by
+//!   the view, an unfetched proxy file) is never reported clean: it gets
+//!   a `low` advisory [`UNSCANNED_PREFIX`]`<name>@<version>`, and the
+//!   answer names those versions in an `npm-notice` header, which npm
+//!   prints as a notice. `low` fails `npm audit` at its default level;
+//!   `--audit-level moderate` keeps it a warning. (`info` would be npm's
+//!   warning level, but npm 12's report crashes when every advisory is
+//!   `info`.)
+//! - A version the view does not list because its file's current
+//!   decision holds it back (scanning, awaiting review, quarantined,
+//!   rejected) is answered from that file's verdicts, so a version
+//!   already installed is reported as what the registry knows it is. The
+//!   file is looked up only where the view would list the name: the
+//!   repository, or the virtual member the view routes it to.
 
 use crate::Repos;
 use crate::views::View;
 use registry_lifecycle::Epochs;
-use registry_store::{Repository, Store};
-use registry_types::{DecisionState, Digest, Error, RegistryCode, RepoKind, Result};
+use registry_store::{Repository, Store, Verdict};
+use registry_types::{DecisionState, Digest, Error, RegistryCode, Result};
+use serde::Deserializer as _;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 
@@ -49,6 +64,9 @@ pub const OSV_REPORT: &str = "application/vnd.osv+json";
 pub const UNSCANNED_PREFIX: &str = "OPENSEAT-UNSCANNED-";
 /// The npm severity of a not-scanned advisory.
 pub const UNSCANNED_SEVERITY: &str = "low";
+
+/// A bulk request: package name → versions.
+pub type AuditRequest = BTreeMap<String, BTreeSet<String>>;
 
 /// A bulk answer: npm's body, and the `name@version`s it reports as not
 /// scanned (in request order).
@@ -83,17 +101,49 @@ impl Answer {
         )
     }
 }
-/// The largest request body read (as sent, compressed or not).
-pub const MAX_BODY: usize = 4 << 20;
-/// The largest decoded request.
-pub const MAX_DECODED: usize = 16 << 20;
-/// The most package versions one request may ask about.
-pub const MAX_VERSIONS: usize = 10_000;
-/// The longest name or version read.
-const MAX_TEXT: usize = 214;
-/// The longest range text an OSV record may make (a longer one falls back
-/// to the requested versions).
+
+/// `limits.max_audit_body`'s default: the largest request body read (as
+/// sent, compressed or not).
+pub const DEFAULT_MAX_BODY: usize = 4 << 20;
+/// `limits.max_audit_decoded`'s default: the largest decoded request.
+pub const DEFAULT_MAX_DECODED: usize = 16 << 20;
+/// `limits.max_audit_versions`'s default: the most package names, and the
+/// most package versions, one request may ask about.
+pub const DEFAULT_MAX_VERSIONS: usize = 10_000;
+
+/// The request limits of the bulk API (code review 8.3 F183: operator
+/// `[limits]`, raisable): `max_body` bytes sent, `max_decoded` bytes
+/// decoded, and at most `max_versions` names and `max_versions` versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditLimits {
+    pub max_body: usize,
+    pub max_decoded: usize,
+    pub max_versions: usize,
+}
+
+impl Default for AuditLimits {
+    fn default() -> Self {
+        Self {
+            max_body: DEFAULT_MAX_BODY,
+            max_decoded: DEFAULT_MAX_DECODED,
+            max_versions: DEFAULT_MAX_VERSIONS,
+        }
+    }
+}
+
+/// The longest package name read (npm's limit).
+const MAX_NAME: usize = 214;
+/// The longest version read (node-semver `MAX_LENGTH`).
+const MAX_VERSION: usize = 256;
+/// The longest range text an OSV record may make; a longer one keeps its
+/// ranges only, or is `*` (wider, never narrower).
 const MAX_RANGE: usize = 4096;
+/// The largest stored OSV report read for an audit; a larger one leaves
+/// the advisory its requested versions.
+const MAX_REPORT: usize = 8 << 20;
+/// JavaScript's `Number.MAX_SAFE_INTEGER`: node-semver refuses a larger
+/// version number.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 fn invalid(problem: &str) -> Error {
     Error::new(
@@ -112,59 +162,143 @@ fn too_large(limit: usize) -> Error {
 }
 
 /// Reads npm's bulk request: `{name: [version, …]}`, as sent with
-/// `encoding` (`Content-Encoding`: `gzip`, `identity` or none).
+/// `encoding` (`Content-Encoding`: `gzip`, `identity` or none), within
+/// `limits`. Names and versions are counted as they are read, and a name
+/// with no versions is dropped (it asks nothing). CPU-bound: callers run
+/// it off the async runtime.
 pub fn parse_request(
     body: &[u8],
     encoding: Option<&str>,
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    if body.len() > MAX_BODY {
-        return Err(too_large(MAX_BODY));
+    limits: AuditLimits,
+) -> Result<AuditRequest> {
+    if body.len() > limits.max_body {
+        return Err(too_large(limits.max_body));
     }
-    let decoded: Vec<u8> = match encoding.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("identity") => body.to_vec(),
+    let decoded: Cow<'_, [u8]> = match encoding.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("identity") => Cow::Borrowed(body),
         Some("gzip") | Some("x-gzip") => {
             let mut out = Vec::new();
-            flate2::read::GzDecoder::new(body)
-                .take(MAX_DECODED as u64 + 1)
+            // Every member of the stream (RFC 1952 allows several).
+            flate2::read::MultiGzDecoder::new(body)
+                .take(limits.max_decoded as u64 + 1)
                 .read_to_end(&mut out)
                 .map_err(|_| invalid("not a gzip stream"))?;
-            if out.len() > MAX_DECODED {
-                return Err(too_large(MAX_DECODED));
-            }
-            out
+            Cow::Owned(out)
         }
         Some(_) => return Err(invalid("Content-Encoding is neither gzip nor identity")),
     };
-    let v: Value = serde_json::from_slice(&decoded).map_err(|_| invalid("not JSON"))?;
-    let Value::Object(obj) = v else {
-        return Err(invalid("not an object of package names"));
-    };
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut count = 0usize;
-    for (name, versions) in obj {
-        if name.is_empty() || name.len() > MAX_TEXT {
-            return Err(invalid("a package name is empty or too long"));
+    if decoded.len() > limits.max_decoded {
+        return Err(too_large(limits.max_decoded));
+    }
+    let refused = Cell::new(None);
+    let mut de = serde_json::Deserializer::from_slice(&decoded);
+    let read = (&mut de)
+        .deserialize_map(RequestVisitor {
+            limits,
+            refused: &refused,
+        })
+        .and_then(|r| de.end().map(|()| r));
+    read.map_err(|_| {
+        refused.take().unwrap_or_else(|| {
+            invalid("not a JSON object of package names, each with a list of versions")
+        })
+    })
+}
+
+/// Records why a request is refused and stops the parse.
+fn refuse<E: de::Error>(refused: &Cell<Option<Error>>, e: Error) -> E {
+    refused.set(Some(e));
+    E::custom("refused")
+}
+
+struct RequestVisitor<'a> {
+    limits: AuditLimits,
+    refused: &'a Cell<Option<Error>>,
+}
+
+impl<'de> Visitor<'de> for RequestVisitor<'_> {
+    type Value = AuditRequest;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object of package names")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<AuditRequest, A::Error> {
+        let mut out = AuditRequest::new();
+        let (mut names, mut versions) = (0usize, 0usize);
+        while let Some(name) = map.next_key::<String>()? {
+            if name.is_empty() || name.len() > MAX_NAME {
+                return Err(refuse(
+                    self.refused,
+                    invalid("a package name is empty or too long"),
+                ));
+            }
+            names += 1;
+            if names > self.limits.max_versions {
+                return Err(refuse(self.refused, too_large(self.limits.max_versions)));
+            }
+            let set = map.next_value_seed(VersionsSeed {
+                limits: self.limits,
+                refused: self.refused,
+                count: &mut versions,
+            })?;
+            if !set.is_empty() {
+                out.entry(name).or_default().extend(set);
+            }
         }
-        let Value::Array(versions) = versions else {
-            return Err(invalid("versions are not a list"));
-        };
-        let set = out.entry(name).or_default();
-        for v in versions {
-            let Value::String(v) = v else {
-                return Err(invalid("a version is not text"));
-            };
-            if v.is_empty() || v.len() > MAX_TEXT {
-                return Err(invalid("a version is empty or too long"));
+        Ok(out)
+    }
+}
+
+/// One name's versions, counted into `count` as they are read.
+struct VersionsSeed<'a, 'b> {
+    limits: AuditLimits,
+    refused: &'a Cell<Option<Error>>,
+    count: &'b mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for VersionsSeed<'_, '_> {
+    type Value = BTreeSet<String>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> std::result::Result<BTreeSet<String>, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for VersionsSeed<'_, '_> {
+    type Value = BTreeSet<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of versions")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<BTreeSet<String>, A::Error> {
+        let mut set = BTreeSet::new();
+        while let Some(v) = seq.next_element::<String>()? {
+            if v.is_empty() || v.len() > MAX_VERSION {
+                return Err(refuse(
+                    self.refused,
+                    invalid("a version is empty or too long"),
+                ));
             }
             if set.insert(v) {
-                count += 1;
-                if count > MAX_VERSIONS {
-                    return Err(too_large(MAX_VERSIONS));
+                *self.count += 1;
+                if *self.count > self.limits.max_versions {
+                    return Err(refuse(self.refused, too_large(self.limits.max_versions)));
                 }
             }
         }
+        Ok(set)
     }
-    Ok(out)
 }
 
 /// npm's severity for a finding: `medium` is `moderate`; `none` is `low`
@@ -183,92 +317,233 @@ pub fn npm_severity(kind: &str, severity: &str) -> &'static str {
     }
 }
 
-/// Whether `v` is a SemVer version npm's range grammar takes as is.
-fn is_semver(v: &str) -> bool {
-    let (core, rest) = match v.find(['-', '+']) {
-        Some(i) => (&v[..i], &v[i..]),
-        None => (v, ""),
+/// A version as node-semver 7 reads it in a range, in its strict form
+/// (code review 8.3 F162): `MAJOR.MINOR.PATCH`, numbers without leading
+/// zeros up to `Number.MAX_SAFE_INTEGER`, then optionally `-` and
+/// pre-release identifiers and `+` and build identifiers, none of them
+/// empty; at most 256 characters. Ordered by SemVer precedence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemVer {
+    core: [u64; 3],
+    pre: Vec<Ident>,
+}
+
+/// A pre-release identifier: numbers sort before words.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Ident {
+    Num(u64),
+    Text(String),
+}
+
+fn number(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u64>().ok().filter(|n| *n <= MAX_SAFE_INTEGER)
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+impl SemVer {
+    pub fn parse(v: &str) -> Option<SemVer> {
+        if v.len() > MAX_VERSION {
+            return None;
+        }
+        let (v, build) = match v.split_once('+') {
+            Some((v, b)) => (v, Some(b)),
+            None => (v, None),
+        };
+        if build.is_some_and(|b| !b.split('.').all(identifier)) {
+            return None;
+        }
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (v, None),
+        };
+        let mut nums = core.split('.').map(number);
+        let core = [nums.next()??, nums.next()??, nums.next()??];
+        if nums.next().is_some() {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for id in pre.into_iter().flat_map(|p| p.split('.')) {
+            if !identifier(id) {
+                return None;
+            }
+            ids.push(if id.bytes().all(|b| b.is_ascii_digit()) {
+                Ident::Num(number(id)?)
+            } else {
+                Ident::Text(id.to_owned())
+            });
+        }
+        Some(SemVer { core, pre: ids })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.core
+            .cmp(&o.core)
+            .then_with(|| match (self.pre.is_empty(), o.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&o.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// One event of an OSV range, read: `None` is `introduced: "0"`.
+enum Event {
+    Introduced(Option<(SemVer, String)>),
+    LastAffected(SemVer, String),
+    Fixed(SemVer, String),
+}
+
+impl Event {
+    /// OSV's evaluation order: `introduced: "0"` first, then by version,
+    /// an `introduced` before a `last_affected` before a `fixed` at equal
+    /// versions (as registry-adapter-osv's matcher).
+    fn key(&self) -> (Option<&SemVer>, u8) {
+        match self {
+            Event::Introduced(v) => (v.as_ref().map(|(s, _)| s), 0),
+            Event::LastAffected(s, _) => (Some(s), 1),
+            Event::Fixed(s, _) => (Some(s), 2),
+        }
+    }
+}
+
+/// The npm ranges of one OSV range's events, sorted as OSV evaluates
+/// them (code review 8.3 F169); `*` when an event is not a version
+/// [`SemVer`] reads (code review 8.3 F168: where it falls is unknown, so
+/// the range is widened, never narrowed).
+fn range_parts(events: &[Value]) -> Vec<String> {
+    let mut read = Vec::new();
+    for e in events {
+        // `limit` and anything else bound nothing here.
+        let Some((kind, text)) = ["introduced", "last_affected", "fixed"]
+            .into_iter()
+            .enumerate()
+            .find_map(|(k, key)| e[key].as_str().map(|t| (k, t)))
+        else {
+            continue;
+        };
+        if kind == 0 && text == "0" {
+            read.push(Event::Introduced(None));
+            continue;
+        }
+        let Some(s) = SemVer::parse(text) else {
+            return vec!["*".to_owned()];
+        };
+        let t = text.to_owned();
+        read.push(match kind {
+            0 => Event::Introduced(Some((s, t))),
+            1 => Event::LastAffected(s, t),
+            _ => Event::Fixed(s, t),
+        });
+    }
+    read.sort_by(|a, b| {
+        let (va, ra) = a.key();
+        let (vb, rb) = b.key();
+        va.cmp(&vb).then(ra.cmp(&rb))
+    });
+    let lower = |s: &Option<String>| match s {
+        None => String::new(),
+        Some(t) => format!(">={t} "),
     };
-    let nums: Vec<&str> = core.split('.').collect();
-    nums.len() == 3
-        && nums
-            .iter()
-            .all(|n| !n.is_empty() && n.len() <= 16 && n.bytes().all(|b| b.is_ascii_digit()))
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'+')
+    let mut parts = Vec::new();
+    // `Some(None)`: affected from the start.
+    let mut start: Option<Option<String>> = None;
+    for e in read {
+        match e {
+            Event::Introduced(v) => {
+                // An `introduced` inside an open interval keeps it open.
+                if start.is_none() {
+                    start = Some(v.map(|(_, t)| t));
+                }
+            }
+            Event::Fixed(_, t) => {
+                if let Some(s) = start.take() {
+                    parts.push(format!("{}<{t}", lower(&s)));
+                }
+            }
+            Event::LastAffected(_, t) => {
+                if let Some(s) = start.take() {
+                    parts.push(format!("{}<={t}", lower(&s)));
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        parts.push(match s {
+            None => "*".to_owned(),
+            Some(t) => format!(">={t}"),
+        });
+    }
+    parts
 }
 
 /// The npm range of one OSV record for `name` in `ecosystem`: its
-/// `affected[].versions` and its `ECOSYSTEM`/`SEMVER` ranges' events
-/// (`introduced`, `fixed`, `last_affected`), as alternatives joined by
-/// `||`. `None` when the record names nothing usable for the package
+/// `ECOSYSTEM`/`SEMVER` ranges' events (`introduced`, `fixed`,
+/// `last_affected`) and its `affected[].versions`, as alternatives joined
+/// by `||`. `None` when the record names nothing usable for the package
 /// (another ecosystem, `GIT` ranges only, versions that are not SemVer).
 pub fn npm_range(record: &Value, ecosystem: &str, name: &str) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut ranges: Vec<String> = Vec::new();
+    let mut versions: Vec<String> = Vec::new();
     for a in record["affected"].as_array().into_iter().flatten() {
         let p = &a["package"];
         if p["ecosystem"].as_str() != Some(ecosystem) || p["name"].as_str() != Some(name) {
             continue;
         }
+        // A listed version npm cannot read cannot be named; the requested
+        // versions the verdict found affected are added in any case.
         for v in a["versions"].as_array().into_iter().flatten() {
-            if let Some(v) = v.as_str().filter(|v| is_semver(v)) {
-                parts.push(v.to_owned());
+            if let Some(v) = v.as_str().filter(|v| SemVer::parse(v).is_some()) {
+                versions.push(v.to_owned());
             }
         }
         for r in a["ranges"].as_array().into_iter().flatten() {
-            if !matches!(r["type"].as_str(), Some("ECOSYSTEM") | Some("SEMVER")) {
-                continue;
-            }
-            let mut start: Option<String> = None;
-            let ok = |v: &str| v == "0" || is_semver(v);
-            let lower = |s: &str| {
-                if s == "0" {
-                    String::new()
-                } else {
-                    format!(">={s} ")
-                }
-            };
-            for e in r["events"].as_array().into_iter().flatten() {
-                if let Some(i) = e["introduced"].as_str() {
-                    // An open interval before another `introduced` stays
-                    // open (OSV: affected from there on).
-                    if let Some(s) = start.take() {
-                        parts.push(if s == "0" {
-                            "*".to_owned()
-                        } else {
-                            format!(">={s}")
-                        });
-                    }
-                    if ok(i) {
-                        start = Some(i.to_owned());
-                    }
-                } else if let Some(f) = e["fixed"].as_str() {
-                    if let Some(s) = start.take()
-                        && is_semver(f)
-                    {
-                        parts.push(format!("{}<{f}", lower(&s)));
-                    }
-                } else if let Some(l) = e["last_affected"].as_str()
-                    && let Some(s) = start.take()
-                    && is_semver(l)
-                {
-                    parts.push(format!("{}<={l}", lower(&s)));
-                }
-            }
-            if let Some(s) = start {
-                parts.push(if s == "0" {
-                    "*".to_owned()
-                } else {
-                    format!(">={s}")
-                });
+            if matches!(r["type"].as_str(), Some("ECOSYSTEM") | Some("SEMVER")) {
+                ranges.extend(range_parts(
+                    r["events"].as_array().map_or(&[][..], Vec::as_slice),
+                ));
             }
         }
     }
-    let mut seen = BTreeSet::new();
-    parts.retain(|p| seen.insert(p.clone()));
-    let text = parts.join(" || ");
-    (!text.is_empty() && text.len() <= MAX_RANGE).then_some(text)
+    let unique = |parts: Vec<String>| {
+        let mut seen = BTreeSet::new();
+        parts
+            .into_iter()
+            .filter(|p| seen.insert(p.clone()))
+            .collect::<Vec<_>>()
+    };
+    let ranges = unique(ranges);
+    let all = unique(ranges.iter().chain(&versions).cloned().collect());
+    if all.is_empty() {
+        return None;
+    }
+    let text = all.join(" || ");
+    if text.len() <= MAX_RANGE {
+        return Some(text);
+    }
+    // Too long (code review 8.3 F170): the ranges alone, else every
+    // version; never only the requested ones.
+    let text = ranges.join(" || ");
+    Some(if ranges.is_empty() || text.len() > MAX_RANGE {
+        "*".to_owned()
+    } else {
+        text
+    })
 }
 
 /// One advisory being assembled.
@@ -281,22 +556,39 @@ struct Advisory {
 impl Advisory {
     fn finish(self) -> Value {
         let mut parts: Vec<String> = self.range.into_iter().collect();
-        parts.extend(self.versions);
+        // A requested version npm cannot read would make the whole range
+        // unreadable to npm (code review 8.3 F162).
+        parts.extend(
+            self.versions
+                .into_iter()
+                .filter(|v| SemVer::parse(v).is_some()),
+        );
         let mut seen = BTreeSet::new();
         parts.retain(|p| seen.insert(p.clone()));
+        let text = if parts.is_empty() {
+            "*".to_owned()
+        } else {
+            parts.join(" || ")
+        };
         let mut body = self.body;
-        body.insert("vulnerable_versions".to_owned(), parts.join(" || ").into());
+        body.insert("vulnerable_versions".to_owned(), text.into());
         Value::Object(body)
     }
 }
 
-/// A stored OSV report, parsed: its ecosystem, package name and matched
-/// records by id.
-struct OsvReport {
-    ecosystem: String,
-    name: String,
-    records: HashMap<String, Value>,
-}
+/// The npm range of each OSV record of a stored report, by record id: all
+/// an audit keeps of a report.
+type ReportRanges = HashMap<String, Option<String>>;
+
+/// The decision states whose file no view lists: an unlisted version's
+/// file in one of them is answered from its verdicts (code review 8.3
+/// F166).
+const HELD_BACK: [DecisionState; 4] = [
+    DecisionState::Scanning,
+    DecisionState::AwaitingReview,
+    DecisionState::Quarantined,
+    DecisionState::Rejected,
+];
 
 impl<S: Store + Send + Sync> Repos<S> {
     /// The bulk advisory answer for `request` on `repo` as `view` lists
@@ -306,18 +598,20 @@ impl<S: Store + Send + Sync> Repos<S> {
         &self,
         repo: &Repository,
         view: &View,
-        request: &BTreeMap<String, BTreeSet<String>>,
+        request: &AuditRequest,
         package_url: &(dyn Fn(&str) -> String + Send + Sync),
     ) -> Result<Answer> {
+        let t = self.repo_type(repo)?;
         let mut out = Map::new();
         let mut unscanned = Vec::new();
-        let mut reports: HashMap<Digest, Option<OsvReport>> = HashMap::new();
+        let mut reports: HashMap<Digest, Option<ReportRanges>> = HashMap::new();
         // Read once: the epoch rule of every verdict below.
         let epochs = self.lifecycle.epochs().await?;
         for (name, versions) in request {
             let files = self.view_files(repo, view, name).await?;
+            let package = t.normalise_name(name).ok();
             // Read at most once per package, for its first unlisted version.
-            let mut quarantined: Option<Vec<BTreeMap<String, Vec<Digest>>>> = None;
+            let mut held: Option<BTreeMap<String, Vec<Digest>>> = None;
             let mut advisories: BTreeMap<String, Advisory> = BTreeMap::new();
             for version in versions {
                 let mut digests: Vec<Digest> = files
@@ -325,15 +619,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .filter(|f| &f.version == version)
                     .filter_map(|f| f.digest)
                     .collect();
-                if digests.is_empty() && *view == View::Live {
-                    if quarantined.is_none() {
-                        quarantined = Some(self.quarantined_digests(repo, name).await?);
+                if digests.is_empty()
+                    && let Some(package) = &package
+                {
+                    if held.is_none() {
+                        held = Some(self.held_back_digests(repo, view, package).await?);
                     }
-                    // The first member holding a quarantined file of it.
-                    digests = quarantined
-                        .iter()
-                        .flatten()
-                        .find_map(|m| m.get(version))
+                    digests = held
+                        .as_ref()
+                        .and_then(|h| h.get(version))
                         .cloned()
                         .unwrap_or_default();
                 }
@@ -393,26 +687,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         digest: Digest,
         epochs: &Epochs,
         (name, version): (&str, &str),
-        reports: &mut HashMap<Digest, Option<OsvReport>>,
+        reports: &mut HashMap<Digest, Option<ReportRanges>>,
         advisories: &mut BTreeMap<String, Advisory>,
     ) -> Result<bool> {
-        let mut verdicts = self.store.verdicts_for_digest(digest).await?;
-        registry_lifecycle::current_epoch_first(&mut verdicts, epochs);
-        verdicts.retain(|v| v.status == "completed");
-        verdicts.sort_by_key(|v| std::cmp::Reverse(v.created_at));
-        let mut seen_adapter = BTreeSet::new();
-        let mut scanned = false;
-        for v in verdicts {
-            let Some(report) = osv_report_of(&v.envelope) else {
-                continue;
-            };
-            if !seen_adapter.insert(v.adapter.clone()) {
-                continue;
-            }
-            if v.verdict == "error" {
-                continue;
-            }
-            scanned = true;
+        let verdicts = osv_verdicts(self.store.verdicts_for_digest(digest).await?, epochs);
+        let scanned = !verdicts.is_empty();
+        for (v, report) in verdicts {
             let findings = v.envelope["findings"]
                 .as_array()
                 .cloned()
@@ -421,18 +701,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(e) = reports.entry(report) {
-                e.insert(self.read_osv_report(report).await);
+                e.insert(self.report_ranges(report).await);
             }
-            let parsed = reports.get(&report).and_then(Option::as_ref);
+            let ranges = reports.get(&report).and_then(Option::as_ref);
             for f in findings {
+                // Every stored finding has an id (the result envelope's
+                // check refuses one without).
                 let Some(id) = f["id"].as_str().filter(|i| !i.is_empty()) else {
                     continue;
                 };
-                let range = parsed.and_then(|r| {
-                    r.records
-                        .get(id)
-                        .and_then(|rec| npm_range(rec, &r.ecosystem, &r.name))
-                });
+                let range = ranges.and_then(|r| r.get(id).cloned().flatten());
                 let a = advisories.entry(id.to_owned()).or_insert_with(|| {
                     let kind = f["kind"].as_str().unwrap_or("vuln");
                     let mut body = Map::new();
@@ -480,56 +758,38 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(scanned)
     }
 
-    /// The stored OSV report at `digest`, parsed; `None` when it cannot be
-    /// read (the advisory's range is then its requested versions).
-    async fn read_osv_report(&self, digest: Digest) -> Option<OsvReport> {
-        let bytes = self.doc_bytes(digest).await.ok()?;
-        let v: Value = serde_json::from_slice(&bytes).ok()?;
-        let mut records = HashMap::new();
-        for m in v["matches"].as_array().into_iter().flatten() {
-            if let Some(id) = m["id"].as_str() {
-                records.insert(id.to_owned(), m.clone());
-            }
-        }
-        Some(OsvReport {
-            ecosystem: v["ecosystem"].as_str()?.to_owned(),
-            name: v["name"].as_str()?.to_owned(),
-            records,
-        })
+    /// The npm ranges of the stored OSV report at `digest`, by record id;
+    /// `None` when it cannot be read, is larger than [`MAX_REPORT`] or is
+    /// not an OSV report (the advisory's range is then its requested
+    /// versions). The report is parsed off the async runtime and dropped
+    /// (code review 8.3 F165).
+    async fn report_ranges(&self, digest: Digest) -> Option<ReportRanges> {
+        let bytes = self.doc_bytes_within(digest, MAX_REPORT).await.ok()??;
+        tokio::task::spawn_blocking(move || ranges_of_report(&bytes))
+            .await
+            .ok()?
     }
 
-    /// The digests of `name`'s files, by version, whose current decision
-    /// is quarantined, in the repository (for a virtual, in each member,
-    /// in order): the live view lists them no more, yet a client that
-    /// installed one is told what it holds.
-    async fn quarantined_digests(
+    /// The digests of `package`'s files, by version, whose current
+    /// decision holds them back ([`HELD_BACK`]) in the repository that
+    /// answers for the name in `view` (`answering_repo`: never a member
+    /// the view does not route the name to; code review 8.3 F161).
+    async fn held_back_digests(
         &self,
         repo: &Repository,
-        name: &str,
-    ) -> Result<Vec<BTreeMap<String, Vec<Digest>>>> {
-        let repos: Vec<Repository> = if repo.kind == RepoKind::Virtual {
-            self.members(repo)
-                .await?
-                .into_iter()
-                .map(|m| m.repo)
-                .collect()
-        } else {
-            vec![repo.clone()]
+        view: &View,
+        package: &str,
+    ) -> Result<BTreeMap<String, Vec<Digest>>> {
+        let mut out: BTreeMap<String, Vec<Digest>> = BTreeMap::new();
+        let Some(r) = self.answering_repo(repo, view, package).await? else {
+            return Ok(out);
         };
-        let mut all = Vec::new();
-        for r in repos {
-            let mut out: BTreeMap<String, Vec<Digest>> = BTreeMap::new();
+        for state in HELD_BACK {
             let mut after = None;
             loop {
                 let page = self
                     .store
-                    .list_decisions(
-                        r.id,
-                        Some(name),
-                        Some(DecisionState::Quarantined),
-                        after,
-                        200,
-                    )
+                    .list_decisions(r.id, Some(package), Some(state), after, 200)
                     .await?;
                 let Some(last) = page.last() else { break };
                 after = Some(last.id);
@@ -539,10 +799,43 @@ impl<S: Store + Send + Sync> Repos<S> {
                     }
                 }
             }
-            all.push(out);
         }
-        Ok(all)
+        Ok(out)
     }
+}
+
+/// The npm range of each record of an OSV report's bytes, by id.
+fn ranges_of_report(bytes: &[u8]) -> Option<ReportRanges> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let ecosystem = v["ecosystem"].as_str()?;
+    let name = v["name"].as_str()?;
+    let mut out = ReportRanges::new();
+    for m in v["matches"].as_array().into_iter().flatten() {
+        if let Some(id) = m["id"].as_str() {
+            out.insert(id.to_owned(), npm_range(m, ecosystem, name));
+        }
+    }
+    Some(out)
+}
+
+/// The verdicts that answer for a file as OSV verdicts, with their
+/// reports: per adapter its latest completed verdict after the epoch rule
+/// policy uses (`current_epoch_first`), ties on `created_at` broken by the
+/// higher id as policy's `findings_of` does (code review 8.3 F178), kept
+/// when it keeps an OSV report; an older verdict never answers for an
+/// adapter whose latest keeps none (F179). A completed verdict is
+/// `clean`, `findings` or `malicious` (the result envelope's check
+/// refuses `completed` with `error`).
+fn osv_verdicts(mut verdicts: Vec<Verdict>, epochs: &Epochs) -> Vec<(Verdict, Digest)> {
+    registry_lifecycle::current_epoch_first(&mut verdicts, epochs);
+    verdicts.retain(|v| v.status == "completed");
+    verdicts.sort_by_key(|v| std::cmp::Reverse((v.created_at, v.id)));
+    let mut seen = BTreeSet::new();
+    verdicts
+        .into_iter()
+        .filter(|v| seen.insert(v.adapter.clone()))
+        .filter_map(|v| osv_report_of(&v.envelope).map(|r| (v, r)))
+        .collect()
 }
 
 /// The digest of a stored envelope's OSV report (`report_blobs`, written
@@ -567,56 +860,121 @@ mod tests {
         e.finish().unwrap()
     }
 
+    fn parse(body: &[u8], encoding: Option<&str>) -> Result<AuditRequest> {
+        parse_request(body, encoding, AuditLimits::default())
+    }
+
     #[test]
     fn requests_are_read_gzip_or_plain_and_bounded() {
         let body = br#"{"lodash":["4.17.20","4.17.21","4.17.20"],"@acme/utils":["1.0.0"]}"#;
-        let plain = parse_request(body, None).unwrap();
+        let plain = parse(body, None).unwrap();
         assert_eq!(plain["lodash"].len(), 2);
-        assert_eq!(parse_request(&gz(body), Some("gzip")).unwrap(), plain);
-        assert_eq!(parse_request(body, Some("identity")).unwrap(), plain);
+        assert_eq!(parse(&gz(body), Some("gzip")).unwrap(), plain);
+        assert_eq!(parse(body, Some("identity")).unwrap(), plain);
         let code = |r: Result<_>| r.unwrap_err().code;
+        assert_eq!(code(parse(body, Some("br"))), RegistryCode::RequestInvalid);
         assert_eq!(
-            code(parse_request(body, Some("br"))),
+            code(parse(body, Some("gzip"))),
             RegistryCode::RequestInvalid
         );
+        for bad in [
+            &b"[]"[..],
+            br#"{"a":"1"}"#,
+            br#"{"a":[1]}"#,
+            br#"{"":["1"]}"#,
+            br#"{"a":[""]}"#,
+            br#"{"a":["1.0.0"]} trailing"#,
+            b"not json",
+        ] {
+            assert_eq!(
+                code(parse(bad, None)),
+                RegistryCode::RequestInvalid,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
         assert_eq!(
-            code(parse_request(body, Some("gzip"))),
-            RegistryCode::RequestInvalid
-        );
-        assert_eq!(
-            code(parse_request(b"[]", None)),
-            RegistryCode::RequestInvalid
-        );
-        assert_eq!(
-            code(parse_request(br#"{"a":"1"}"#, None)),
-            RegistryCode::RequestInvalid
-        );
-        assert_eq!(
-            code(parse_request(br#"{"a":[1]}"#, None)),
-            RegistryCode::RequestInvalid
-        );
-        assert_eq!(
-            code(parse_request(br#"{"":["1"]}"#, None)),
-            RegistryCode::RequestInvalid
-        );
-        assert_eq!(
-            code(parse_request(&vec![b' '; MAX_BODY + 1], None)),
+            code(parse(&vec![b' '; DEFAULT_MAX_BODY + 1], None)),
             RegistryCode::RequestTooLarge
         );
-        let many: Map<String, Value> = (0..=MAX_VERSIONS)
+        let many: Map<String, Value> = (0..=DEFAULT_MAX_VERSIONS)
             .map(|i| (format!("p{i}"), json!(["1.0.0"])))
             .collect();
         let many = serde_json::to_vec(&Value::Object(many)).unwrap();
+        assert_eq!(code(parse(&many, None)), RegistryCode::RequestTooLarge);
+        // A gzip bomb stops at the decoded limit.
+        let bomb = gz(&vec![b' '; DEFAULT_MAX_DECODED + 10]);
+        assert!(bomb.len() < DEFAULT_MAX_BODY);
         assert_eq!(
-            code(parse_request(&many, None)),
+            code(parse(&bomb, Some("gzip"))),
             RegistryCode::RequestTooLarge
         );
-        // A gzip bomb stops at the decoded limit.
-        let bomb = gz(&vec![b' '; MAX_DECODED + 10]);
-        assert!(bomb.len() < MAX_BODY);
+    }
+
+    /// Code review 8.3 F160: names count toward the limit, so a request
+    /// of names without versions cannot make a lookup per name; a name
+    /// without versions asks nothing and is dropped.
+    #[test]
+    fn names_count_toward_the_limit() {
+        let code = |r: Result<_>| r.unwrap_err().code;
+        let empty: Map<String, Value> = (0..=DEFAULT_MAX_VERSIONS)
+            .map(|i| (format!("n{i}"), json!([])))
+            .collect();
+        let empty = serde_json::to_vec(&Value::Object(empty)).unwrap();
+        assert_eq!(code(parse(&empty, None)), RegistryCode::RequestTooLarge);
+        let r = parse(br#"{"a":[],"b":["1.0.0"]}"#, None).unwrap();
+        assert_eq!(r.keys().collect::<Vec<_>>(), ["b"]);
+        // The operator's limits apply (code review 8.3 F183).
+        let small = AuditLimits {
+            max_body: 1 << 20,
+            max_decoded: 1 << 20,
+            max_versions: 2,
+        };
+        let r = |b: &[u8]| parse_request(b, None, small);
+        assert!(r(br#"{"a":["1.0.0"],"b":["1.0.0"]}"#).is_ok());
         assert_eq!(
-            code(parse_request(&bomb, Some("gzip"))),
+            code(r(br#"{"a":["1.0.0","1.0.1","1.0.2"]}"#)),
             RegistryCode::RequestTooLarge
+        );
+        assert_eq!(
+            code(r(br#"{"a":[],"b":[],"c":[]}"#)),
+            RegistryCode::RequestTooLarge
+        );
+        let tight = AuditLimits {
+            max_body: 8,
+            ..AuditLimits::default()
+        };
+        assert_eq!(
+            code(parse_request(br#"{"a":["1.0.0"]}"#, None, tight)),
+            RegistryCode::RequestTooLarge
+        );
+    }
+
+    /// Code review 8.3 F181 and F171: every gzip member is read; versions
+    /// up to node-semver's 256 characters are taken, names up to 214.
+    #[test]
+    fn gzip_members_and_text_lengths() {
+        let mut two = gz(br#"{"a":["1.0.0"],"#);
+        two.extend(gz(br#""b":["2.0.0"]}"#));
+        let r = parse(&two, Some("gzip")).unwrap();
+        assert_eq!(r.keys().collect::<Vec<_>>(), ["a", "b"]);
+        let v256 = format!("1.0.0-{}", "a".repeat(250));
+        assert_eq!(v256.len(), 256);
+        let ok = parse(json!({ "a": [v256] }).to_string().as_bytes(), None).unwrap();
+        assert!(ok["a"].contains(&v256));
+        let v257 = format!("{v256}b");
+        let code = |r: Result<_>| r.unwrap_err().code;
+        assert_eq!(
+            code(parse(json!({ "a": [v257] }).to_string().as_bytes(), None)),
+            RegistryCode::RequestInvalid
+        );
+        let n215 = "a".repeat(215);
+        assert_eq!(
+            code(parse(
+                json!({ n215: ["1.0.0"] }).to_string().as_bytes(),
+                None
+            )),
+            RegistryCode::RequestInvalid
         );
     }
 
@@ -631,22 +989,95 @@ mod tests {
         assert_eq!(npm_severity("malware", "unknown"), "critical");
     }
 
+    /// Code review 8.3 F162: what node-semver 7 (`semver.valid`) takes,
+    /// and nothing it refuses.
+    #[test]
+    fn versions_are_read_as_node_semver_does() {
+        for good in [
+            "0.0.0",
+            "1.2.3",
+            "1.0.0-rc.1",
+            "1.0.0-0.3.7",
+            "1.0.0-x-y-z.--",
+            "1.0.0+build.1",
+            "1.0.0-alpha+001",
+            "9007199254740991.0.0",
+        ] {
+            assert!(SemVer::parse(good).is_some(), "{good}");
+        }
+        for bad in [
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-a..b",
+            "1.0.0+a..b",
+            "1.0.0-a_b",
+            "9007199254740992.0.0",
+            "1.0.0-9007199254740992",
+            "01.0.0",
+            "1.0.0-01",
+            "1.0",
+            "1.0.0.0",
+            "v1.0.0",
+            "",
+            "4.17 beta",
+        ] {
+            assert!(SemVer::parse(bad).is_none(), "{bad}");
+        }
+        let v = |s: &str| SemVer::parse(s).unwrap();
+        let mut order = [
+            "1.0.0",
+            "1.0.0-rc.1",
+            "1.0.0-alpha.beta",
+            "2.0.0",
+            "1.0.0-alpha",
+            "1.0.0-beta.11",
+            "1.0.0-alpha.1",
+            "1.0.0-beta.2",
+            "1.0.0-beta",
+            "10.0.0",
+        ];
+        order.sort_by_key(|s| v(s));
+        // SemVer 2.0.0 §11's own example, with 2.0.0 and 10.0.0.
+        assert_eq!(
+            order,
+            [
+                "1.0.0-alpha",
+                "1.0.0-alpha.1",
+                "1.0.0-alpha.beta",
+                "1.0.0-beta",
+                "1.0.0-beta.2",
+                "1.0.0-beta.11",
+                "1.0.0-rc.1",
+                "1.0.0",
+                "2.0.0",
+                "10.0.0",
+            ]
+        );
+        assert!(v("1.0.0-alpha") < v("1.0.0-alpha.1"));
+        assert!(v("1.0.0-alpha.1") < v("1.0.0-alpha.beta"));
+        assert!(v("1.0.0-beta.2") < v("1.0.0-beta.11"));
+        assert!(v("1.0.0-rc.1") < v("1.0.0"));
+        assert_eq!(v("1.0.0+a").cmp(&v("1.0.0+b")), Ordering::Equal);
+    }
+
     fn record(affected: Value) -> Value {
         json!({ "id": "GHSA-1", "affected": affected })
+    }
+
+    fn r(events: Value) -> Option<String> {
+        let pkg = json!({ "ecosystem": "npm", "name": "lodash" });
+        npm_range(
+            &record(
+                json!([{ "package": pkg, "ranges": [{ "type": "SEMVER", "events": events }] }]),
+            ),
+            "npm",
+            "lodash",
+        )
     }
 
     #[test]
     fn osv_ranges_become_npm_ranges() {
         let pkg = json!({ "ecosystem": "npm", "name": "lodash" });
-        let r = |events: Value| {
-            npm_range(
-                &record(
-                    json!([{ "package": pkg, "ranges": [{ "type": "SEMVER", "events": events }] }]),
-                ),
-                "npm",
-                "lodash",
-            )
-        };
         assert_eq!(
             r(json!([{"introduced":"0"},{"fixed":"4.17.21"}])).as_deref(),
             Some("<4.17.21")
@@ -661,11 +1092,9 @@ mod tests {
             r(json!([{"introduced":"3.1.0"}])).as_deref(),
             Some(">=3.1.0")
         );
-        // Not SemVer: no range (the requested versions stand).
-        assert_eq!(r(json!([{"introduced":"0"},{"fixed":"4.17 beta"}])), None);
         // Explicit versions; other packages, ecosystems and GIT ranges ignored.
         let rec = record(json!([
-            { "package": pkg, "versions": ["1.0.0", "1.0.1", "not a version"] },
+            { "package": pkg, "versions": ["1.0.0", "1.0.1", "not a version", "1.0.0-"] },
             { "package": { "ecosystem": "npm", "name": "other" }, "versions": ["9.9.9"] },
             { "package": { "ecosystem": "PyPI", "name": "lodash" }, "versions": ["8.8.8"] },
             { "package": pkg, "ranges": [{ "type": "GIT", "events": [{"introduced":"abc"}] }] },
@@ -675,6 +1104,57 @@ mod tests {
             Some("1.0.0 || 1.0.1")
         );
         assert_eq!(npm_range(&record(json!([])), "npm", "lodash"), None);
+    }
+
+    /// Code review 8.3 F168: an event npm cannot read widens its range to
+    /// every version, never drops or narrows it.
+    #[test]
+    fn unreadable_events_widen_the_range() {
+        for events in [
+            json!([{"introduced":"0"},{"fixed":"4.17 beta"}]),
+            json!([{"introduced":"1.0.0"},{"fixed":"v1.4.0"}]),
+            json!([{"introduced":"1.0.0"},{"fixed":"1.4.0-"}]),
+            json!([{"introduced":"1.0.0"},{"last_affected":"1.4.0+"}]),
+            json!([{"introduced":"1.0.0-a..b"},{"fixed":"1.4.0"}]),
+            json!([{"introduced":"9007199254740992.0.0"}]),
+        ] {
+            assert_eq!(r(events.clone()).as_deref(), Some("*"), "{events}");
+        }
+    }
+
+    /// Code review 8.3 F169: OSV does not order events; they are read in
+    /// version order, as the adapter's matcher reads them.
+    #[test]
+    fn events_are_sorted_before_reading() {
+        assert_eq!(
+            r(json!([{"fixed":"1.5.0"},{"introduced":"1.0.0"}])).as_deref(),
+            Some(">=1.0.0 <1.5.0")
+        );
+        assert_eq!(
+            r(json!([{"fixed":"2.1.0"},{"introduced":"2.0.0"},{"fixed":"1.2.0"},{"introduced":"0"}]))
+                .as_deref(),
+            Some("<1.2.0 || >=2.0.0 <2.1.0")
+        );
+        assert_eq!(
+            r(json!([{"fixed":"1.0.0"},{"introduced":"1.0.0-rc.1"}])).as_deref(),
+            Some(">=1.0.0-rc.1 <1.0.0")
+        );
+    }
+
+    /// Code review 8.3 F170: a record too long to name in full keeps its
+    /// ranges, or covers every version; never only the requested ones.
+    #[test]
+    fn long_records_widen() {
+        let pkg = json!({ "ecosystem": "npm", "name": "lodash" });
+        let versions: Vec<String> = (0..600).map(|i| format!("1.0.{i}")).collect();
+        let rec = record(json!([{ "package": pkg, "versions": versions,
+            "ranges": [{ "type": "SEMVER", "events": [{"introduced":"1.0.0"},{"fixed":"1.1.0"}] }] }]));
+        assert_eq!(
+            npm_range(&rec, "npm", "lodash").as_deref(),
+            Some(">=1.0.0 <1.1.0")
+        );
+        let rec = record(json!([{ "package": pkg, "versions": versions }]));
+        assert_eq!(npm_range(&rec, "npm", "lodash").as_deref(), Some("*"));
     }
 
     #[test]
@@ -691,6 +1171,20 @@ mod tests {
             versions: BTreeSet::from(["1.0.0".to_owned(), "1.0.1".to_owned()]),
         };
         assert_eq!(a.finish()["vulnerable_versions"], "1.0.0 || 1.0.1");
+        // A requested version npm cannot read is left out (it would make
+        // npm refuse the whole range); with nothing left, every version.
+        let a = Advisory {
+            body: Map::new(),
+            range: None,
+            versions: BTreeSet::from(["1.0.0".to_owned(), "1.0.0-".to_owned()]),
+        };
+        assert_eq!(a.finish()["vulnerable_versions"], "1.0.0");
+        let a = Advisory {
+            body: Map::new(),
+            range: None,
+            versions: BTreeSet::from(["latest".to_owned()]),
+        };
+        assert_eq!(a.finish()["vulnerable_versions"], "*");
     }
 
     #[test]
@@ -727,5 +1221,67 @@ mod tests {
             osv_report_of(&json!({ "report_blobs": [{ "media_type": "x", "digest": "y" }] })),
             None
         );
+    }
+
+    fn verdict(adapter: &str, at: i64, epoch: &str, verdict: &str, osv: bool) -> Verdict {
+        let report = format!("sha256:{}", "c".repeat(64));
+        Verdict {
+            id: registry_types::id::VerdictId::new(),
+            created_at: at,
+            digest: format!("sha256:{}", "d".repeat(64)).parse().unwrap(),
+            adapter: adapter.to_owned(),
+            adapter_version: "1".to_owned(),
+            db_epoch: epoch.to_owned(),
+            status: "completed".to_owned(),
+            verdict: verdict.to_owned(),
+            job_id: None,
+            envelope: if osv {
+                json!({ "report_blobs": [{ "media_type": OSV_REPORT, "digest": report }] })
+            } else {
+                json!({})
+            },
+        }
+    }
+
+    fn picked(vs: Vec<Verdict>, epochs: &Epochs) -> Vec<(String, String)> {
+        osv_verdicts(vs, epochs)
+            .into_iter()
+            .map(|(v, _)| (v.adapter, v.verdict))
+            .collect()
+    }
+
+    /// Code review 8.3 F174 (the epoch rule), F178 (ties as policy) and
+    /// F179 (the latest verdict speaks for its adapter, report or not).
+    #[test]
+    fn the_verdict_selection_is_policys() {
+        let epochs: Epochs = [("osv".to_owned(), ("1".to_owned(), "B".to_owned()))].into();
+        // A late answer from old data does not replace the current one.
+        let current = verdict("osv", 1_000, "B", "findings", true);
+        let late = verdict("osv", 2_000, "A", "clean", true);
+        assert_eq!(
+            picked(vec![current, late], &epochs),
+            [("osv".to_owned(), "findings".to_owned())]
+        );
+        // Equal times: the higher id, as policy's `max_by_key((created_at, id))`.
+        let mut a = verdict("osv", 1_000, "B", "clean", true);
+        let mut b = verdict("osv", 1_000, "B", "findings", true);
+        if a.id > b.id {
+            std::mem::swap(&mut a.id, &mut b.id);
+        }
+        assert!(a.id < b.id);
+        assert_eq!(
+            picked(vec![b.clone(), a.clone()], &epochs),
+            [("osv".to_owned(), "findings".to_owned())]
+        );
+        assert_eq!(
+            picked(vec![a, b], &epochs),
+            [("osv".to_owned(), "findings".to_owned())]
+        );
+        // The adapter's latest keeps no OSV report: no OSV answer from it.
+        let old = verdict("osv", 1_000, "B", "findings", true);
+        let new = verdict("osv", 2_000, "B", "clean", false);
+        assert!(picked(vec![old, new], &epochs).is_empty());
+        // Another adapter's verdict is no OSV answer.
+        assert!(picked(vec![verdict("stub", 1_000, "x", "clean", false)], &epochs).is_empty());
     }
 }

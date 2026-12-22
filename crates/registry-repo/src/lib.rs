@@ -1760,6 +1760,32 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(out)
     }
 
+    /// [`Self::doc_bytes`], stopping at `limit` bytes: `None` when the
+    /// blob is larger (story 8.3 code review F165: a report read for an
+    /// audit is bounded).
+    pub(crate) async fn doc_bytes_within(
+        &self,
+        digest: Digest,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        use futures_util::StreamExt;
+        let mut body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = body.stream.next().await {
+            let chunk = chunk.map_err(|e| {
+                Error::new(
+                    RegistryCode::BlobUnavailable,
+                    format!("reading an index document: {e}"),
+                )
+            })?;
+            if out.len().saturating_add(chunk.len()) > limit {
+                return Ok(None);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(Some(out))
+    }
+
     /// A live root render's aggregate docs (story 5.1): the listed
     /// packages' stored parts, a package with none rendered first; and the
     /// removal of a placeholder aggregate's docs no part names any more.
