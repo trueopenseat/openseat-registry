@@ -1135,6 +1135,10 @@ mod tests {
         after: usize,
         slow: bool,
         beats: AtomicUsize,
+        /// When each heartbeat came, and when the slow input's bytes
+        /// started and stopped arriving.
+        beat_times: Mutex<Vec<Instant>>,
+        writing: Arc<Mutex<(Option<Instant>, Option<Instant>)>>,
         results: Mutex<Vec<JobResult>>,
         outputs: Mutex<Vec<u64>>,
         dir: tempfile::TempDir,
@@ -1203,6 +1207,8 @@ mod tests {
                 after: 0,
                 slow: false,
                 beats: AtomicUsize::new(0),
+                beat_times: Mutex::new(Vec::new()),
+                writing: Arc::new(Mutex::new((None, None))),
                 results: Mutex::new(Vec::new()),
                 outputs: Mutex::new(Vec::new()),
                 dir: tempfile::tempdir().unwrap(),
@@ -1232,6 +1238,7 @@ mod tests {
         }
         fn heartbeat(&self, _: &str, _: i64) -> BoxFuture<'_, Result<Heartbeat, Error>> {
             let n = self.beats.fetch_add(1, Ordering::SeqCst) + 1;
+            self.beat_times.lock().unwrap().push(Instant::now());
             let beat = if n > self.after {
                 self.beat
             } else {
@@ -1258,6 +1265,7 @@ mod tests {
                 .path()
                 .join(format!("blob-{}", self.beats.load(Ordering::SeqCst)));
             let slow = self.slow;
+            let writing = self.writing.clone();
             Box::pin(async move {
                 if !slow {
                     std::fs::write(&path, &bytes).unwrap();
@@ -1267,10 +1275,12 @@ mod tests {
                 let w = path.clone();
                 std::thread::spawn(move || {
                     let mut f = std::fs::OpenOptions::new().write(true).open(&w).unwrap();
+                    writing.lock().unwrap().0 = Some(Instant::now());
                     for chunk in bytes.chunks(bytes.len().div_ceil(10)) {
                         std::thread::sleep(Duration::from_millis(100));
                         f.write_all(chunk).unwrap();
                     }
+                    writing.lock().unwrap().1 = Some(Instant::now());
                 });
                 Ok(std::fs::File::open(&path).unwrap())
             })
@@ -1522,12 +1532,21 @@ mod tests {
         let engine = fake::FakeEngine::new();
         let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000).with(|s| s.slow = true);
         one(&stub, &engine).await;
-        // About a second of copying at one heartbeat per 100 ms.
-        assert!(
-            stub.beats.load(Ordering::SeqCst) >= 5,
-            "heartbeats while copying: {}",
-            stub.beats.load(Ordering::SeqCst)
-        );
+        // About a second of copying at one heartbeat per 100 ms: they come
+        // while the bytes arrive, not in a burst once the copy is done.
+        let (Some(from), Some(to)) = *stub.writing.lock().unwrap() else {
+            panic!("the input was never written");
+        };
+        let during = stub
+            .beat_times
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| {
+                **t > from + Duration::from_millis(200) && **t + Duration::from_millis(200) < to
+            })
+            .count();
+        assert!(during >= 3, "heartbeats while copying: {during}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
