@@ -1,0 +1,408 @@
+# Story 9.1 (ticket Notes, high-risk check): 50 package versions of the
+# Julia General registry, each fetched from the Pkg server
+# (pkg.julialang.org/package/<uuid>/<tree>) by julia_clients.rs, whose
+# server-computed git tree hash must equal the `tree` General names (the
+# hash Pkg verifies after unpacking). Picked 2026-12-22 from every 37th
+# package of General with Pkg 1.13.5: all five of that spread with
+# symbolic links (under 30 MB), twenty with executable files, then small
+# plain ones. `links` and `executables` count the members.
+
+[[package]]
+name = "QuantumClusterTheories"
+uuid = "097857cb-d914-4df9-ba6d-e02fb595fe10"
+version = "0.4.0"
+tree = "ffa06c33802d8ced2426a45a4da206d67aa9648e"
+links = 1
+executables = 0
+
+[[package]]
+name = "FilePathsBase"
+uuid = "48062228-2e41-5def-b9a4-89aafe57970f"
+version = "0.9.25"
+tree = "1127138be4906b9db67c48daee31237296f9d442"
+links = 1
+executables = 0
+
+[[package]]
+name = "RustCall"
+uuid = "7ac5b1a4-9e37-4f0e-9aa3-3305a66bfb1c"
+version = "0.10.10"
+tree = "a8968268f3ea2486b4c50ff168e3e3ccf27abb62"
+links = 2
+executables = 5
+
+[[package]]
+name = "MillerExtendedHarmonic"
+uuid = "c82744c2-dc08-461a-8c37-87ab04d0f9b8"
+version = "2.1.1"
+tree = "fb29d8cc0f487e8b629af6f009d50d176791adca"
+links = 3
+executables = 0
+
+[[package]]
+name = "CHMMAIRRa"
+uuid = "d8677c85-7479-426e-842e-70dedf0c4b34"
+version = "0.0.3"
+tree = "0dfeeed1c5b8f3d77b3533b7e61a7da1a839a46c"
+links = 1
+executables = 0
+
+[[package]]
+name = "NonconvexCore"
+uuid = "035190e5-69f1-488f-aaab-becca2889735"
+version = "2.3.2"
+tree = "920118aa2f10a68873def7a3848bc562f829d859"
+links = 0
+executables = 7
+
+[[package]]
+name = "MayOptimize"
+uuid = "049513e6-5a5e-4281-9d48-334ebac8954e"
+version = "0.3.3"
+tree = "934df2cb79d4a38eb81b8c47f8833c0ab928f3e4"
+links = 0
+executables = 1
+
+[[package]]
+name = "FusibleBroadcasts"
+uuid = "1183179b-6fd2-4027-9f34-791c8040edc0"
+version = "0.1.0"
+tree = "131a9ca52c79f369e21a4f64fb545899fdbc556a"
+links = 0
+executables = 1
+
+[[package]]
+name = "LocalesForCAP"
+uuid = "1a4f975e-c827-4943-8d73-13a8c91de15b"
+version = "0.1.4"
+tree = "a5fcf32cfd77c4aefc420cdcb8f494cd22e3cda1"
+links = 0
+executables = 1
+
+[[package]]
+name = "QuantNova"
+uuid = "1b0303c1-8819-4d1c-a929-91cb710ac874"
+version = "0.1.0"
+tree = "1bd768335e9ce8bcb2e194a9693f1f3ee61a3f53"
+links = 0
+executables = 1
+
+[[package]]
+name = "Carnot"
+uuid = "28d851de-1e30-436e-90c7-00bd6ee348bb"
+version = "0.3.2"
+tree = "94b4f671629b57b0a01cc9aa0c035538ecf35dd7"
+links = 0
+executables = 1
+
+[[package]]
+name = "MySQL"
+uuid = "39abe10b-433b-5dbd-92d4-e302a9df00cd"
+version = "2.4.0"
+tree = "2b71e5357e83da33faa2c382ae258e6e8b6b9eec"
+links = 0
+executables = 1
+
+[[package]]
+name = "Keldysh"
+uuid = "50f2bc7e-5fd7-11e9-13c7-85fb88b4f34f"
+version = "0.6.4"
+tree = "8a8b1dba67f2d0a7e6583fb701171288627db282"
+links = 0
+executables = 1
+
+[[package]]
+name = "ModernRoboticsBook"
+uuid = "5e1d693a-52d4-54aa-90a0-6f94c7384aed"
+version = "0.4.0"
+tree = "488428f63e97d2cd273f9bc804a3d4f3eaa751ba"
+links = 0
+executables = 1
+
+[[package]]
+name = "CanopyLayers"
+uuid = "677f5362-5107-42e4-8e81-51d9c4a1f96c"
+version = "0.1.15"
+tree = "76ec09e95841bae9210e3580dc344595f526a933"
+links = 0
+executables = 3
+
+[[package]]
+name = "EXIFormat"
+uuid = "6c138e09-6d40-4d74-9105-bc5e8df82c36"
+version = "0.1.0"
+tree = "36505a28fc6e20d7773a730686d066955f2d5711"
+links = 0
+executables = 6
+
+[[package]]
+name = "Scruff"
+uuid = "6c98c146-7a27-4df0-99b1-e6e7c9a81876"
+version = "0.9.1"
+tree = "c37acf4b17c7cb456d581219698e00e83668c79b"
+links = 0
+executables = 1
+
+[[package]]
+name = "GeneralizedMorphismsForCAP"
+uuid = "7d31831b-b58f-4001-85d4-aa36a35a28ea"
+version = "0.1.4"
+tree = "9ece09a180162ba4125badeb2ea464e8a67efa88"
+links = 0
+executables = 1
+
+[[package]]
+name = "VariantVisualization"
+uuid = "7f8bf45c-0ad5-53b5-97e6-33c1305e0aa4"
+version = "0.4.0"
+tree = "2bf4fa7bb9f706bc3829c1a8fab33f01bc22b68d"
+links = 0
+executables = 1
+
+[[package]]
+name = "CubicEoSDatabase"
+uuid = "8742253c-1987-415f-b31d-1ec9670d9ed7"
+version = "0.2.4"
+tree = "c94c0f2db770e0986ac8f1ba956ceb0018b4e695"
+links = 0
+executables = 1
+
+[[package]]
+name = "TreeAMR"
+uuid = "91bc416d-811c-44c1-9bc4-b9c8bbdbbd08"
+version = "0.4.2"
+tree = "84b2ad4c94854fcdc613e747d9d9f0275cc9e742"
+links = 0
+executables = 6
+
+[[package]]
+name = "SP2000Accent"
+uuid = "9453c99f-46b1-4855-9157-f74862a71777"
+version = "0.3.3"
+tree = "c43ccb17cbc14e4ce23af2c917a93aab73bc7f2c"
+links = 0
+executables = 3
+
+[[package]]
+name = "SymbolicAWEModels"
+uuid = "9c9a347c-5289-41db-a9b9-25ccc76c3360"
+version = "0.20.0"
+tree = "b61425ba0aab52a06cf2ae6fb506c1d15a85a0de"
+links = 0
+executables = 9
+
+[[package]]
+name = "GlobalValueChains"
+uuid = "a66a5f9e-45e0-42ef-b84e-3dbef45667d3"
+version = "0.2.0"
+tree = "9bedc417c9b4919c4cba9064bbf577998df9b02c"
+links = 0
+executables = 1
+
+[[package]]
+name = "ReproducibleJobs"
+uuid = "aecc171b-6fa4-4f58-b49a-a8d1f07f0278"
+version = "0.1.2"
+tree = "06c77c4402e0ae5dfb3b8c6a458ad6ac04bb2422"
+links = 0
+executables = 1
+
+[[package]]
+name = "QuadratureCuba"
+uuid = "1e5cbd8a-c439-4026-92c2-98742b2c817b"
+version = "0.1.1"
+tree = "35a2ae3fdb0a188467d6cf2f66d5cd47a790f52c"
+links = 0
+executables = 0
+
+[[package]]
+name = "StorageOrders"
+uuid = "e9177fbf-8fde-426c-9425-4eed0f22262a"
+version = "0.3.2"
+tree = "ab7bc30c8c4a1227953c65be6d997b7cc0c9789d"
+links = 0
+executables = 0
+
+[[package]]
+name = "MicroMamba"
+uuid = "0b3b1443-0f03-428d-bdfb-f27f9c1191ea"
+version = "0.1.15"
+tree = "535656ce55266bfed0575cd051acc4f36dc869a0"
+links = 0
+executables = 0
+
+[[package]]
+name = "SlurmAddAllocatedProcs"
+uuid = "4b0af0f2-a3e4-42c8-afa2-c5af2ee86004"
+version = "0.1.1"
+tree = "78c385af76292e952a1c868b37506b479e6bdbd0"
+links = 0
+executables = 0
+
+[[package]]
+name = "SurrealDB"
+uuid = "0dc7cda7-6a2c-4f49-b8ae-2ed91ee7b183"
+version = "0.1.0"
+tree = "1cc67b837e7dc9f16a85c52ad58ff37e53623ccb"
+links = 0
+executables = 0
+
+[[package]]
+name = "BinaryWrappers"
+uuid = "f01c122e-0ea1-4f85-ad8f-907073ad7a9f"
+version = "0.2.1"
+tree = "218201689a1fd8cebd5494b672f4522ce5320b46"
+links = 0
+executables = 0
+
+[[package]]
+name = "TestNoAllocations"
+uuid = "4f9cea44-66d8-4d7b-9fef-fad96b0e1517"
+version = "0.2.0"
+tree = "b07161c6e505e5780a663a3d3cd52e27eeabc344"
+links = 0
+executables = 0
+
+[[package]]
+name = "LagrangeFourSquares"
+uuid = "da6f7a7f-3cb1-427e-9676-f30883c0caa8"
+version = "0.1.1"
+tree = "0dcb7ecdef6870ac74cb27f16c8611882e171305"
+links = 0
+executables = 0
+
+[[package]]
+name = "DingDingDing"
+uuid = "3926c259-39ba-4d74-9c2f-25ff6470b8c3"
+version = "1.0.1"
+tree = "e772a9c00ab81d432ab79e6a6f26570fd1eb568a"
+links = 0
+executables = 0
+
+[[package]]
+name = "ApproximateRelations"
+uuid = "99331840-cbe1-42a1-a01e-7fb3c709a0a8"
+version = "0.1.1"
+tree = "d528d92d5a0fd256307c12502f28fc6ed229bb33"
+links = 0
+executables = 0
+
+[[package]]
+name = "ConstraintLearning"
+uuid = "4bd09668-9077-4be7-adc9-6307a490e6df"
+version = "0.1.9"
+tree = "fb00568e77176ce5a5e9266277b7a696cbc4e0f3"
+links = 0
+executables = 0
+
+[[package]]
+name = "TextWrap"
+uuid = "b718987f-49a8-5099-9789-dcd902bef87d"
+version = "1.0.2"
+tree = "43044b737fa70bc12f6105061d3da38f881a3e3c"
+links = 0
+executables = 0
+
+[[package]]
+name = "FiftyOneImageAnnotations"
+uuid = "a00f948b-584f-4068-8192-b9768bfe7837"
+version = "0.1.3"
+tree = "45673aedf480a53bf03ed796e43cb7aef9db29b5"
+links = 0
+executables = 0
+
+[[package]]
+name = "PartonShower"
+uuid = "a32c89ae-d023-4659-8493-2353e71a7a82"
+version = "1.0.0"
+tree = "c2b51b53851924826173063a4b15ba12e55e02e2"
+links = 0
+executables = 0
+
+[[package]]
+name = "SymplecticFactorizations"
+uuid = "7425e8e4-4cde-4e45-9b2f-a15679260f9b"
+version = "0.1.6"
+tree = "cf98b18fe5d2f811ae109100ba6009380d8438bd"
+links = 0
+executables = 0
+
+[[package]]
+name = "PolarizedBRF"
+uuid = "0faf9630-b435-4af3-9ecd-94c3fe935dc0"
+version = "0.2.1"
+tree = "014f739d0cc9da31b42009e6b77afea141b7ca67"
+links = 0
+executables = 0
+
+[[package]]
+name = "IsDef"
+uuid = "2704c575-34db-4e2b-9135-fc0075949e5a"
+version = "0.1.0"
+tree = "6bdb85d4107dc4dbc6db94ae25e60217f820d0a9"
+links = 0
+executables = 0
+
+[[package]]
+name = "Thorn"
+uuid = "0ee5c03e-c25f-11e9-3953-ad1d99449e47"
+version = "0.1.0"
+tree = "bc34cadc644e4a8aea27bec89de751618a75a524"
+links = 0
+executables = 0
+
+[[package]]
+name = "DistributedArrays"
+uuid = "aaf54ef3-cdf8-58ed-94cc-d582ad619b94"
+version = "0.6.9"
+tree = "3cba76d48b4daca95c9ba567755f937dda7f002c"
+links = 0
+executables = 0
+
+[[package]]
+name = "DiskArrayEngine"
+uuid = "2d4b2e14-ccd6-4284-b8b0-2378ace7c126"
+version = "0.3.4"
+tree = "2c284d2d257e6a90cfa8623236f35fdc75335266"
+links = 0
+executables = 0
+
+[[package]]
+name = "ONNXNaiveNASflux"
+uuid = "2e935253-ba83-4645-9154-13ffeb13a688"
+version = "0.2.16"
+tree = "e3fdea035e8823939367fab0f45af0541c762e5a"
+links = 0
+executables = 0
+
+[[package]]
+name = "InstantFrame"
+uuid = "d4c411e5-b967-4c36-b61c-e426871b3c50"
+version = "0.1.0"
+tree = "8bbc6c27396367515c9a7c2c19a4a08adf301cbb"
+links = 0
+executables = 0
+
+[[package]]
+name = "GaussianRelations"
+uuid = "8e80e5df-fef1-4887-b628-3eb47b49e5ff"
+version = "0.2.1"
+tree = "78faddd85f10ff840cbaa98533c82581e01a6ac7"
+links = 0
+executables = 0
+
+[[package]]
+name = "RogueWaveInfiniteNLS"
+uuid = "deca77a3-49e2-4fa7-ba04-95ade2bf29f1"
+version = "0.1.4"
+tree = "6e43f0955dc98eadcde404896805b90a3f25374a"
+links = 0
+executables = 0
+
+[[package]]
+name = "CharFuncPricing"
+uuid = "1fb851c3-be98-478b-9657-166436d5cfc1"
+version = "0.11.1"
+tree = "b808253a5db5bc7db210a7a8c2b336f0523461f0"
+links = 0
+executables = 0

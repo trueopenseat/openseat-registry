@@ -138,11 +138,7 @@ async fn crit1_an_uploaded_tarball_becomes_a_registry_entry() {
             );
             assert_eq!(r.header("x-openseat-error"), Some("artifact.invalid"));
             assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
-            assert!(
-                text(&r).contains(&format!("artifact.invalid: ")),
-                "{}",
-                text(&r)
-            );
+            assert!(text(&r).contains("artifact.invalid: "), "{}", text(&r));
         }
         // The same version with other bytes.
         let other = utils("0.3.0").payload(" again");
@@ -245,6 +241,59 @@ async fn crit2_the_pkg_server_protocol_resolves_through_membership() {
         assert_eq!(
             refused.header("x-openseat-error"),
             Some("artifact.quarantined")
+        );
+    }
+}
+
+/// A registry tarball a later render replaced is still served for ten
+/// minutes after it was replaced (a client that just read `registries`
+/// fetches it), then answers as an unknown path.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit2_a_replaced_registry_tarball_is_served_for_a_while() {
+    for b in backends() {
+        let clock = Arc::new(OffsetClock::default());
+        let (reg, _scan) = julia::start_clocked(b, "", clock.clone()).await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let first = julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            r.lists("AcmeCore", "0.1.0")
+        })
+        .await;
+        let first_path = format!(
+            "/default/internal-jl/registry/{}/{}",
+            first.uuid, first.hash
+        );
+        julia::publish(&reg, "internal-jl", &core("0.2.0")).await;
+        let second = julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            r.lists("AcmeCore", "0.2.0")
+        })
+        .await;
+        assert_ne!(first.hash, second.hash);
+        let old = reg.get(&first_path).await;
+        assert_eq!(old.status, StatusCode::OK, "{b:?}: replaced moments ago");
+        assert_eq!(old.body, first.tarball);
+        clock.set(registry_types::time::now_ms() + 11 * 60 * 1000);
+        julia::publish(&reg, "internal-jl", &core("0.3.0")).await;
+        let unknown = answer(&reg.get("/default/internal-jl/no/such").await);
+        for _ in 0..400 {
+            if answer(&reg.get(&first_path).await) == unknown {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            answer(&reg.get(&first_path).await),
+            unknown,
+            "{b:?}: gone after the grace"
+        );
+        let second_path = format!(
+            "/default/internal-jl/registry/{}/{}",
+            second.uuid, second.hash
+        );
+        assert_eq!(
+            reg.get(&second_path).await.status,
+            StatusCode::OK,
+            "{b:?}: just replaced"
         );
     }
 }
