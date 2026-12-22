@@ -476,6 +476,8 @@ pub async fn a_failed_change_writes_no_event_or_job<S: Store>(s: &S) {
         events: vec![event("decision.published", d.id)],
         jobs: vec![new_job("index.render", "render:x", 20, Dedupe::Rearm)],
         trust: vec![],
+        builds: vec![],
+        result: None,
     };
     // Off the stored state: staged, not scanning.
     let r = s

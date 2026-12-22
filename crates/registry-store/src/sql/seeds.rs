@@ -3,7 +3,7 @@
 
 use super::{SqlStore, flag, get, json, map_error, parsed, write_outbox};
 use crate::model::{
-    BinaryDemand, NewEvent, Outbox, Seed, SeedItem, SeedOutcome, SeedProgress, SnapshotImport,
+    BinaryDemand, Outbox, Seed, SeedItem, SeedOutcome, SeedProgress, SnapshotImport,
 };
 use crate::repo::{SeedRepo, StoreResult};
 use registry_types::Millis;
@@ -406,7 +406,7 @@ impl SeedRepo for SqlStore {
     async fn record_binary_demand(
         &self,
         demand: &BinaryDemand,
-        event: NewEvent,
+        ob: Outbox,
         cap: u32,
         now: Millis,
     ) -> StoreResult<bool> {
@@ -465,8 +465,6 @@ impl SeedRepo for SqlStore {
             tx.commit().await.map_err(map_error)?;
             return Ok(false);
         }
-        let mut ob = Outbox::new();
-        ob.event(event);
         write_outbox(self, &mut tx, &ob, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(true)

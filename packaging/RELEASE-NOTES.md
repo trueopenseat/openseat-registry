@@ -45,7 +45,37 @@
   `build` job whose runner infrastructure failed every attempt is queued
   again only when its source is planned again (a scheduled retry comes with
   the build scheduler). To retry one now, quarantine and then clear the
-  source decision: clearing plans its builds again.
+  source decision: clearing plans its builds again. Builds waiting on such
+  a dependency are marked blocked (`build.blocked_by`, reason `job_ended`)
+  rather than left waiting; planning their source again re-queues both.
+
+- **A rebuilt R binary does not replace a published one.** A binary's file
+  name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
+  new version, its dependants get new cache keys, which are built only for
+  repositories that do not hold a binary under that file name yet (a
+  repository that holds one is not rebuilt: `build.rebuild_skipped`). A binary
+  built with a dependency quarantined since is refused (`403
+  artifact.quarantined`) until that dependency is cleared: a rebuild of a
+  package that only `Depends` on or `Imports` the dependency has the same
+  cache key, so it does not end the hold. The hold applies in the binary's
+  own repository only.
+
+- **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
+  `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
+  `daily_cpu_hours` (no budget by default) and `cpus` (2, each build's
+  container limit and the unit the budget counts). Past the day's budget,
+  ranked builds wait for the next UTC day; hosted and on-demand builds go on.
+  The ranking reads the download aggregates once 30 days exist, before that
+  the `[cran.proxy] top_list` file when one is configured (one name per
+  line, or a cranlogs CSV `package,count`; an unreadable or empty file
+  falls back to the downloads). On-demand builds count in the budget but
+  are not stopped by it; `max_concurrent` and the daily cap on demand
+  records bound them. With no `daily_cpu_hours` set, nothing limits the
+  daily spend. The budget assumes each build is held to `cpus`: a runner
+  whose engine has no cpu controller logs `build.cpus_unbounded` and the
+  budget undercounts its builds. `max_concurrent` is one pool for every
+  target and tier. With two `proxy.fetch` workers or more, one is kept for
+  clients' first fetches.
 
 - **A release can be half-published.** An attestation that fails verification
   refuses the one upload request that carried it, never the whole release.

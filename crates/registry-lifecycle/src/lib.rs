@@ -215,8 +215,9 @@ pub struct Lifecycle<S> {
     publish_jobs: PublishJobs,
 }
 
-/// The jobs to enqueue with a decision's publication (see
-/// [`Lifecycle::publish_jobs`]).
+/// The jobs to enqueue with a decision's publication, or its quarantine
+/// (E06 story 6.2: the binaries built with it are held), given the decision
+/// in the state the transition leaves it in (see [`Lifecycle::publish_jobs`]).
 pub type PublishJobs =
     Arc<dyn Fn(&Repository, &Decision) -> Vec<registry_store::NewJob> + Send + Sync>;
 
@@ -3418,7 +3419,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let m = MembershipId::new();
                 let e = ob.event(added(m, false));
                 if d.derived_from.is_none() {
-                    ob.jobs.extend((self.publish_jobs)(repo, d));
+                    // The hook sees the decision as this transition leaves
+                    // it (story 6.2 review F233).
+                    let after = Decision {
+                        state: DecisionState::Published,
+                        ..d.clone()
+                    };
+                    ob.jobs.extend((self.publish_jobs)(repo, &after));
                 }
                 MembershipOp::Open {
                     id: m,
@@ -3453,6 +3460,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     json!({ "decision_id": id, "from": from, "policy_revision": pol }),
                 ));
                 let e = ob.event(removed("quarantined"));
+                // E06 story 6.2 (owner decision F92): the binaries built
+                // with this file are held now; their listings follow.
+                if d.derived_from.is_none() {
+                    let after = Decision {
+                        state: DecisionState::Quarantined,
+                        ..d.clone()
+                    };
+                    ob.jobs.extend((self.publish_jobs)(repo, &after));
+                }
                 MembershipOp::Close { event: e }
             }
             Transition::Yank | Transition::Unyank => {
@@ -3655,7 +3671,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // (OQ-21): it serves only while the source would, and a source
         // quarantined since answers as the file's own quarantine would.
         match self.store.derived_source_state(d.id).await? {
-            None | Some(DecisionState::Published | DecisionState::Yanked) => {}
+            None => {}
+            Some(DecisionState::Published | DecisionState::Yanked) => {
+                // Owner decision F92 (story 6.2): a dependency the binary
+                // was built with, quarantined here since, holds it until it
+                // is cleared.
+                if let Some(dep) = self.store.derived_dependency_quarantined(d.id).await? {
+                    return Err(quarantined(file.digest, &d).with_detail(json!({
+                        "digest": file.digest.to_string(),
+                        "reason": "dependency_quarantined",
+                        "dependency": dep.to_string(),
+                    })));
+                }
+            }
             Some(DecisionState::Quarantined) => {
                 return Err(quarantined(file.digest, &d).with_detail(json!({
                     "digest": file.digest.to_string(),

@@ -243,10 +243,21 @@ pub struct Repos<S> {
     /// are listed (`provenance`) and served (Integrity API). Off, pages
     /// list none and the Integrity API answers not found.
     provenance: bool,
+    /// E06 story 6.2: the jobs written with a binary demand record (the
+    /// on-demand build tier's `build.demand`).
+    demand_jobs: DemandJobs,
     /// `limits.max_package_doc` (code review 8.1 F52): the largest a
     /// package's documents may grow by an upload.
     max_package_doc: u64,
 }
+
+/// The jobs to enqueue with a binary demand record of (repository,
+/// package, version, wanted) (see [`Repos::with_demand_jobs`]).
+pub type DemandJobs = Arc<
+    dyn Fn(&Repository, &str, &str, &BTreeMap<String, String>) -> Vec<registry_store::NewJob>
+        + Send
+        + Sync,
+>;
 
 /// `limits.max_package_doc`'s default (code review 8.1 F52).
 pub const DEFAULT_MAX_PACKAGE_DOC: u64 = 64 << 20;
@@ -298,8 +309,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
             provenance: true,
+            demand_jobs: Arc::new(|_, _, _, _| Vec::new()),
             max_package_doc: DEFAULT_MAX_PACKAGE_DOC,
         }
+    }
+
+    /// The jobs written with each binary demand record (E06 story 6.2).
+    #[must_use]
+    pub fn with_demand_jobs(mut self, f: DemandJobs) -> Self {
+        self.demand_jobs = f;
+        self
     }
 
     /// `limits.max_package_doc` (code review 8.1 F52).
@@ -563,7 +582,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Publishes the stored blob `digest` as `names` (package, version,
-    /// file name) in the hosted `repo`, derived from the published decision
+    /// file name) in the hosted or proxy (story 6.2) `repo`, derived from the published decision
     /// `source` (an E06 binary; OQ-21): the repository type validates it
     /// as it does an upload, then it is staged linked to `source` and
     /// published with basis `derived`, with no scan and no review. The
@@ -576,10 +595,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         digest: Digest,
         names: (&str, &str, &str),
     ) -> Result<Decision> {
-        if repo.kind != RepoKind::Hosted {
+        if !matches!(repo.kind, RepoKind::Hosted | RepoKind::Proxy) {
             return Err(Error::new(
                 RegistryCode::RepoKindMismatch,
-                "derived files are published into hosted repositories only",
+                "derived files are published into hosted and proxy repositories only",
             ));
         }
         let blob = self.blobs.promoted(digest).await?.ok_or_else(|| {
@@ -1387,6 +1406,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         )
         .repo(repo.org_id, repo.id)
         .package(package);
+        let mut ob = registry_store::Outbox::new();
+        ob.event(event);
+        for j in (self.demand_jobs)(repo, package, version, wanted) {
+            ob.job(j);
+        }
         let demand = registry_store::BinaryDemand {
             repo_id: repo.id,
             package: package.to_owned(),
@@ -1397,8 +1421,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         Ok(self
             .store
-            .record_binary_demand(&demand, event, MAX_DEMAND_KEYS_PER_DAY, now)
-            .await?)
+            .record_binary_demand(&demand, ob, MAX_DEMAND_KEYS_PER_DAY, now)
+            .await
+            .inspect(|first| {
+                if *first {
+                    (self.notify_jobs)();
+                }
+            })?)
     }
 
     /// Renders and stores `repo`'s root docs now, in the caller's task
@@ -2087,14 +2116,26 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut files = Vec::new();
         for f in self.store.open_member_files(repo.id, pkg).await? {
             // A derived file (an E06 binary) is listed only while its
-            // source would serve: the gate refuses it otherwise (OQ-21).
-            if let Some(state) = self
+            // source would serve: the gate refuses it otherwise (OQ-21),
+            // and while no dependency it was built with is quarantined
+            // here (owner decision F92, story 6.2).
+            match self
                 .store
                 .derived_source_state(f.membership.decision_id)
                 .await?
-                && !matches!(state, DecisionState::Published | DecisionState::Yanked)
             {
-                continue;
+                None => {}
+                Some(DecisionState::Published | DecisionState::Yanked) => {
+                    if self
+                        .store
+                        .derived_dependency_quarantined(f.membership.decision_id)
+                        .await?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+                Some(_) => continue,
             }
             files.push(f);
         }

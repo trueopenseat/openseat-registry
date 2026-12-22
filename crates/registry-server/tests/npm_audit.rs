@@ -658,7 +658,9 @@ async fn audits_are_bounded_by_the_operators_limits() {
         let (reg, _scan) = npm::start(
             b,
             true,
-            "[limits]\nmax_audit_versions = 2\nmax_concurrent_audits = 1\naudit_timeout = \"300ms\"\n",
+            // 2 s, not less: the audits expected to succeed must finish
+            // within it on a loaded CI runner (300 ms failed on Postgres).
+            "[limits]\nmax_audit_versions = 2\nmax_concurrent_audits = 1\naudit_timeout = \"2s\"\n",
         )
         .await;
         npm::repo(&reg, "js", "hosted", "public", json!({})).await;

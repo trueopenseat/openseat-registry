@@ -101,6 +101,10 @@ pub struct BuildPayload {
     pub linking_to: BTreeMap<String, String>,
     #[serde(default)]
     pub sysreqs: Sysreqs,
+    /// E06 story 6.2: the CPUs the build may use (`[build] cpus`); the
+    /// daily CPU-hour budget counts each attempt's wall time times this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
 }
 
 /// A blob uploaded for the job (`PUT /api/v1/jobs/{id}/outputs`).
@@ -225,6 +229,7 @@ mod tests {
             unresolved: vec![],
             linking_to: BTreeMap::new(),
             sysreqs: Sysreqs::default(),
+            cpus: Some(2),
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v["source"].get("blob_url").is_none());

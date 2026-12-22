@@ -199,6 +199,14 @@ async fn read_top_list(path: &std::path::Path, t: &dyn RepoType) -> Result<Vec<S
         )
         .with_detail(json!({ "field": "top", "problem": "top list unreadable" }))
     })?;
+    Ok(parse_top_list(&text, |n| t.normalise_name(n).ok()))
+}
+
+/// The names of a top list, most downloaded first: one per line, or a CSV
+/// export (`package,count`, a cranlogs ranking: story 6.2 review F234)
+/// whose first field is the name and whose header row is skipped. Blank
+/// lines, `#` comments and names `normalise` refuses are left out.
+fn parse_top_list(text: &str, normalise: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
@@ -206,13 +214,37 @@ async fn read_top_list(path: &std::path::Path, t: &dyn RepoType) -> Result<Vec<S
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Ok(name) = t.normalise_name(line)
+        let mut fields = line.split(',').map(|f| f.trim().trim_matches('"'));
+        let name = fields.next().unwrap_or("");
+        // A header: its count column is not a number.
+        if let Some(count) = fields.next()
+            && count.parse::<f64>().is_err()
+        {
+            continue;
+        }
+        if let Some(name) = normalise(name)
             && seen.insert(name.clone())
         {
             out.push(name);
         }
     }
-    Ok(out)
+    out
+}
+
+/// The ranking a top list gives, `None` (rank by downloads instead) when
+/// it cannot be read or names nothing (story 6.2 review F234, F235).
+fn top_list_ranking(read: Result<Vec<String>>) -> Option<Vec<String>> {
+    match read {
+        Ok(list) if !list.is_empty() => Some(list),
+        Ok(_) => {
+            tracing::warn!("the top list names no package; the ranking uses downloads");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "the top list cannot be read; the ranking uses downloads");
+            None
+        }
+    }
 }
 
 /// An upstream entry as recorded, its URL resolved against `doc_url`.
@@ -1571,6 +1603,52 @@ impl<S: Store + Send + Sync> Repos<S> {
         ))
     }
 
+    /// E06 story 6.2: fetches (and scans) the newest version of each of
+    /// `names` the proxy's upstream lists, as a seed does, at pre-scan
+    /// priority: the dependencies a build waits on. Names the upstream
+    /// does not know are left out; the fetches are in the returned outbox.
+    pub async fn prefetch_sources(&self, repo: &Repository, names: &[String]) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        if repo.kind != RepoKind::Proxy {
+            return Ok(ob);
+        }
+        let t = self.repo_type(repo)?;
+        for raw in names {
+            let Ok(name) = t.normalise_name(raw) else {
+                continue;
+            };
+            if !self
+                .checked_within(repo, &name, self.metadata_refresh(repo))
+                .await?
+                && let Err(e) = self.refresh_package(repo, &name).await
+            {
+                tracing::warn!(package = %name, error = %e, "build prefetch: upstream metadata failed");
+            }
+            let files = self.store.upstream_files(repo.id, &name).await?;
+            let picked = self.newest(&t, &files, 1);
+            if picked.is_empty() {
+                tracing::info!(repo = %repo.id, package = %name, "build prefetch: the upstream lists no such package");
+                continue;
+            }
+            let (fetches, _, _) = self
+                .plan_fetches(repo, &picked, priority::PRESCAN, Source::Prescan, false)
+                .await?;
+            ob.extend(fetches);
+        }
+        Ok(ob)
+    }
+
+    /// E06 story 6.2: the operator's ranking of `repo`'s type (`[<type>.proxy]
+    /// top_list`, e.g. a cranlogs export), most downloaded first; `None`
+    /// when none is configured, or it cannot be read or names nothing.
+    pub async fn top_ranking(&self, repo: &Repository) -> Result<Option<Vec<String>>> {
+        let Some(path) = self.top_list(repo) else {
+            return Ok(None);
+        };
+        let t = self.repo_type(repo)?;
+        Ok(top_list_ranking(read_top_list(&path, t.as_ref()).await))
+    }
+
     /// A seed of `repo` and how far it got (api-v1 `getSeed`).
     pub async fn seed_status(&self, repo: &Repository, id: RowId) -> Result<Option<SeedStatus>> {
         let Some(seed) = self.store.seed(id).await?.filter(|s| s.repo_id == repo.id) else {
@@ -2034,5 +2112,35 @@ impl<S: Store + Send + Sync> Repos<S> {
             .lift_scans(repo, &a, priority::FIRST_FETCH)
             .await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod top_list_tests {
+    use super::*;
+
+    /// Story 6.2 review F234, F235.
+    #[test]
+    fn a_top_list_is_a_name_list_or_a_cranlogs_csv() {
+        let same = |n: &str| (!n.is_empty() && !n.contains(' ')).then(|| n.to_owned());
+        assert_eq!(
+            parse_top_list("Rcpp\n# c\n\nrlang\nRcpp\n", same),
+            ["Rcpp", "rlang"]
+        );
+        assert_eq!(
+            parse_top_list("package,count\n\"Rcpp\",123\nrlang, 99\n", same),
+            ["Rcpp", "rlang"]
+        );
+        assert_eq!(
+            top_list_ranking(Ok(vec!["a".into()])),
+            Some(vec!["a".into()])
+        );
+        assert_eq!(top_list_ranking(Ok(vec![])), None, "empty: downloads rank");
+        let unreadable = Err(Error::new(RegistryCode::RequestInvalid, "gone"));
+        assert_eq!(
+            top_list_ranking(unreadable),
+            None,
+            "unreadable: downloads rank"
+        );
     }
 }

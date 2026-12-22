@@ -306,6 +306,21 @@ pub struct LeaseQuery {
     /// The pools the caller may lease from (E02 AD-56); `None` for an
     /// admin principal, who leases every job, pool-less ones included.
     pub pools: Option<Vec<String>>,
+    /// E06 story 6.2: the build cost caps, applied to the jobs of
+    /// `cap.kind` only.
+    pub cap: Option<LeaseCap>,
+}
+
+/// Limits on leasing one kind (E06 `build.max_concurrent`,
+/// `build.daily_cpu_hours`), checked in the lease transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseCap {
+    pub kind: String,
+    /// At most this many jobs of the kind leased at once (unexpired
+    /// leases), installation-wide.
+    pub max_leased: Option<usize>,
+    /// Only jobs of the kind at this priority or a lower number.
+    pub max_priority: Option<i64>,
 }
 
 /// The outcome of a job result.
@@ -351,6 +366,85 @@ pub struct Outbox {
     /// E03 story 3.3: exemption, scanner-state and rescan-run rows written
     /// in the same transaction (AD-62, AD-67), applied before the events.
     pub trust: Vec<TrustWrite>,
+    /// E06 story 6.2: build scheduler rows (waits, watches, requests),
+    /// applied after the jobs.
+    pub builds: Vec<BuildWrite>,
+    /// The result an internal job's handler stores with its completion
+    /// (story 6.2 review F240: `build.rank` records its ranking source); `None`
+    /// elsewhere.
+    pub result: Option<Value>,
+}
+
+/// `not_before` of a parked build job (2286-11-20): leased only once
+/// released, when every key it waits on is built (E06 story 6.2).
+pub const PARKED: Millis = 9_999_999_999_999;
+
+/// `last_error` of a build job blocked by a failed dependency (E06 story
+/// 6.2): it is never attempted until it is planned again.
+pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
+
+/// A build scheduler write of an outbox (E06 story 6.2; migration 0021).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildWrite {
+    /// The parked build job of `cache_key` waits on these dependency keys
+    /// (and builds with `payload`, the plan's latest): blocked when one is
+    /// failed, released when every one is built (none: now). Only a job
+    /// still queued and parked is touched.
+    Wait {
+        cache_key: String,
+        deps: Vec<BuildDep>,
+        payload: Value,
+    },
+    /// Plan `decision` again when a source of `package` is published in
+    /// `repo`. `missing`: the plan found no source of `package` there; when
+    /// one is published by the time this is written (the plan read an
+    /// older state), the decision's re-plan is queued at once instead
+    /// (story 6.2 review F202).
+    Watch {
+        repo: RepoId,
+        package: String,
+        decision: DecisionId,
+        missing: bool,
+    },
+    /// The watches of `decisions` on (`repo`, `package`) are done (their
+    /// plans are queued in the same outbox); a watch written since the
+    /// plan read them stays.
+    Unwatch {
+        repo: RepoId,
+        package: String,
+        decisions: Vec<DecisionId>,
+    },
+    /// A want of the on-demand or ranked tier; an existing one keeps the
+    /// better (lower) band.
+    Request(BuildRequest),
+    /// The `tier` requests of `repo` not written again since `before` are
+    /// gone (story 6.2 review F232: a package that left the ranking).
+    PruneRequests {
+        repo: RepoId,
+        tier: String,
+        before: Millis,
+    },
+}
+
+/// A dependency key a parked build waits on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildDep {
+    pub cache_key: String,
+    pub package: String,
+    pub version: String,
+}
+
+/// A build want of a repository (`build_requests`): `version` `*` is the
+/// newest published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildRequest {
+    pub repo: RepoId,
+    pub package: String,
+    pub version: String,
+    pub target: String,
+    pub r_minor: String,
+    /// `on_demand` | `ranked`.
+    pub tier: String,
 }
 
 impl Outbox {
@@ -372,6 +466,22 @@ impl Outbox {
     /// Adds an exemption, scanner-state or rescan-run write.
     pub fn trust(&mut self, w: TrustWrite) {
         self.trust.push(w);
+    }
+
+    /// Adds a build scheduler write.
+    pub fn build(&mut self, w: BuildWrite) {
+        self.builds.push(w);
+    }
+
+    /// Appends everything of `other`.
+    pub fn extend(&mut self, other: Outbox) {
+        self.events.extend(other.events);
+        self.jobs.extend(other.jobs);
+        self.trust.extend(other.trust);
+        self.builds.extend(other.builds);
+        if other.result.is_some() {
+            self.result = other.result;
+        }
     }
 }
 
