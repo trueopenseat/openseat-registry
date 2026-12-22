@@ -91,32 +91,78 @@ fn upload(size: u64) -> UploadInput {
 
 const MANIFEST: &[u8] = br#"{"name":"data-tools","version":"1.0.0"}"#;
 
+/// One member of [`zip_of`]: what the central directory declares may
+/// differ from the bytes (code review 10.1 cases).
+#[derive(Clone)]
+struct Member<'a> {
+    path: &'a str,
+    data: &'a [u8],
+    mode: u32,
+    deflate: bool,
+    /// "Made by" host system (3: Unix, 0: MS-DOS).
+    made_by: u16,
+    /// General-purpose flags (bit 0: encrypted).
+    flags: u16,
+    /// The compression method written (None: stored or deflate).
+    method: Option<u16>,
+    /// The uncompressed size declared (None: the real one).
+    declared: Option<u32>,
+    /// Listed by the central directory (false: a hidden local header).
+    listed: bool,
+}
+
+fn member<'a>(path: &'a str, data: &'a [u8], mode: u32, deflate: bool) -> Member<'a> {
+    Member {
+        path,
+        data,
+        mode,
+        deflate,
+        made_by: 3,
+        flags: 0,
+        method: None,
+        declared: None,
+        listed: true,
+    }
+}
+
 /// A zip of `(path, bytes, unix mode)` members, stored or deflated.
 fn zip(entries: &[(&str, &[u8], u32)], deflate: bool) -> Vec<u8> {
+    let ms: Vec<Member<'_>> = entries
+        .iter()
+        .map(|(p, d, m)| member(p, d, *m, deflate))
+        .collect();
+    zip_of(&ms)
+}
+
+/// A zip of `members`, each written as declared.
+fn zip_of(members: &[Member<'_>]) -> Vec<u8> {
     use std::io::Write;
     let mut out = Vec::new();
     let mut central = Vec::new();
-    for (path, data, mode) in entries {
-        let body = if deflate {
+    let mut listed = 0u16;
+    for m in members {
+        let body = if m.deflate {
             let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
-            e.write_all(data).unwrap();
+            e.write_all(m.data).unwrap();
             e.finish().unwrap()
         } else {
-            data.to_vec()
+            m.data.to_vec()
         };
         let mut crc = flate2::Crc::new();
-        crc.update(data);
+        crc.update(m.data);
         let offset = out.len() as u32;
-        let name = path.as_bytes();
+        let name = m.path.as_bytes();
+        let method = m.method.unwrap_or(if m.deflate { 8 } else { 0 });
+        let size = m.declared.unwrap_or(m.data.len() as u32);
         let common = |b: &mut Vec<u8>| {
             b.extend_from_slice(&20u16.to_le_bytes());
-            b.extend_from_slice(&0u16.to_le_bytes());
-            b.extend_from_slice(&(if deflate { 8u16 } else { 0 }).to_le_bytes());
+            b.extend_from_slice(&m.flags.to_le_bytes());
+            b.extend_from_slice(&method.to_le_bytes());
             b.extend_from_slice(&0u16.to_le_bytes());
             b.extend_from_slice(&0x21u16.to_le_bytes());
             b.extend_from_slice(&crc.sum().to_le_bytes());
             b.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
             b.extend_from_slice(&(name.len() as u16).to_le_bytes());
             b.extend_from_slice(&0u16.to_le_bytes());
         };
@@ -124,13 +170,17 @@ fn zip(entries: &[(&str, &[u8], u32)], deflate: bool) -> Vec<u8> {
         common(&mut out);
         out.extend_from_slice(name);
         out.extend_from_slice(&body);
+        if !m.listed {
+            continue;
+        }
+        listed += 1;
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+        central.extend_from_slice(&((m.made_by << 8) | 20).to_le_bytes());
         common(&mut central);
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&(mode << 16).to_le_bytes());
+        central.extend_from_slice(&(m.mode << 16).to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name);
     }
@@ -138,8 +188,8 @@ fn zip(entries: &[(&str, &[u8], u32)], deflate: bool) -> Vec<u8> {
     out.extend_from_slice(&central);
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&listed.to_le_bytes());
+    out.extend_from_slice(&listed.to_le_bytes());
     out.extend_from_slice(&(central.len() as u32).to_le_bytes());
     out.extend_from_slice(&cd.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -251,16 +301,256 @@ fn hostile_archives_fail_with_a_type_code_never_a_panic() {
         let _ = judge(&t, flipped.clone());
         flipped[i] ^= 0x5a;
     }
-    // Hooks and MCP files that are themselves huge or hostile are left
-    // out of the facts, not fatal.
-    let hooks = vec![b'['; 1 << 20];
+    // Code review 10.1 F250: a hook or MCP file a client loads is read
+    // through its stored path, and one that cannot be read whole is
+    // refused, never left out of the facts.
     let z = zip(
+        &[(
+            ".claude-plugin/plugin.json",
+            br#"{"name":"data-tools","version":"1.0.0","hooks":"../../etc/hooks.json"}"#,
+            FILE,
+        )],
+        false,
+    );
+    assert_eq!(judge(&t, z), "agent-plugin.unsafe_path");
+    let hooks = br#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"x"}]}]}}"#;
+    for stored in ["./hooks/hooks.json", "hooks//hooks.json", "./.mcp.json"] {
+        let z = zip(
+            &[
+                (".claude-plugin/plugin.json", MANIFEST, FILE),
+                (stored, hooks, FILE),
+            ],
+            false,
+        );
+        assert_eq!(judge(&t, z), "agent-plugin.unsafe_path", "{stored}");
+    }
+    let mut padded = hooks.to_vec();
+    padded.resize(256 << 10, b' ');
+    let at_limit = zip(
         &[
-            (".claude-plugin/plugin.json", br#"{"name":"data-tools","version":"1.0.0","hooks":"../../etc/hooks.json","mcpServers":["./a.json","./a.json"]}"#, FILE),
-            ("hooks/hooks.json", &hooks, FILE),
-            ("a.json", br#"{"mcpServers":{"x":{}}}"#, FILE),
+            (".claude-plugin/plugin.json", MANIFEST, FILE),
+            ("hooks/hooks.json", &padded, FILE),
         ],
         false,
     );
-    assert_eq!(judge(&t, z), "ok");
+    assert_eq!(
+        facts_of(&t, at_limit)["extra"]["hooks"],
+        serde_json::json!(["SessionStart"])
+    );
+    padded.push(b' ');
+    for (path, deflate) in [("hooks/hooks.json", false), (".mcp.json", false)] {
+        let z = zip(
+            &[
+                (".claude-plugin/plugin.json", MANIFEST, FILE),
+                (path, &padded, FILE),
+            ],
+            deflate,
+        );
+        assert_eq!(judge(&t, z), "agent-plugin.unreadable_config", "{path}");
+    }
+    let not_json = zip(
+        &[
+            (".claude-plugin/plugin.json", MANIFEST, FILE),
+            ("hooks/hooks.json", b"[", FILE),
+        ],
+        false,
+    );
+    assert_eq!(judge(&t, not_json), "agent-plugin.unreadable_config");
+    // F250: an encrypted or bzip2 hook file cannot be read: refused.
+    for (flags, method) in [(1u16, None), (0, Some(12u16))] {
+        let z = zip_of(&[
+            member(".claude-plugin/plugin.json", MANIFEST, FILE, false),
+            Member {
+                flags,
+                method,
+                ..member("hooks/hooks.json", hooks, FILE, false)
+            },
+        ]);
+        assert_eq!(
+            judge(&t, z),
+            "agent-plugin.unreadable",
+            "{flags} {method:?}"
+        );
+    }
+    // F250 (E10): more hook files than are read is refused, not cut.
+    let many: Vec<String> = (0..17).map(|i| format!("./h{i}.json")).collect();
+    let m =
+        serde_json::json!({"name": "data-tools", "version": "1.0.0", "hooks": many}).to_string();
+    let z = zip(&[(".claude-plugin/plugin.json", m.as_bytes(), FILE)], false);
+    assert_eq!(judge(&t, z), "agent-plugin.unreadable_config");
+    // F252: a member that inflates past the size it declares is refused
+    // (validate inflates every file once), as is one shorter than it.
+    let zeros = vec![0u8; 1 << 20];
+    for (declared, deflate) in [(1024u32, true), (2 << 20, false)] {
+        let z = zip_of(&[
+            member(".claude-plugin/plugin.json", MANIFEST, FILE, true),
+            Member {
+                declared: Some(declared),
+                ..member("blob.bin", &zeros, FILE, deflate)
+            },
+        ]);
+        assert_eq!(judge(&t, z), "agent-plugin.unreadable", "{declared}");
+    }
+    // F253: a link is a link whatever "made by" says.
+    for made_by in [0u16, 19] {
+        let z = zip_of(&[
+            member(".claude-plugin/plugin.json", MANIFEST, FILE, false),
+            Member {
+                made_by,
+                ..member("skills/x/SKILL.md", b"/etc/passwd", 0o120_777, false)
+            },
+        ]);
+        assert_eq!(
+            judge(&t, z),
+            "agent-plugin.unsafe_path",
+            "made by {made_by}"
+        );
+    }
+    // F254: a local header the central directory does not list (in a gap,
+    // or before the first member) is refused.
+    for first in [true, false] {
+        let hidden = Member {
+            listed: false,
+            ..member("hooks/hooks.json", hooks, FILE, false)
+        };
+        let manifest = member(".claude-plugin/plugin.json", MANIFEST, FILE, false);
+        let other = member("commands/x.md", b"x", FILE, false);
+        let z = if first {
+            zip_of(&[hidden, manifest, other])
+        } else {
+            zip_of(&[manifest, hidden, other])
+        };
+        assert_eq!(
+            judge(&t, z),
+            "agent-plugin.unreadable",
+            "hidden first: {first}"
+        );
+    }
+    // F255: paths that differ only in case are one file on macOS and
+    // Windows; a hook file named in another case is the one a client loads.
+    let z = zip(
+        &[
+            (".claude-plugin/plugin.json", MANIFEST, FILE),
+            ("hooks/hooks.json", b"{}", FILE),
+            ("Hooks/hooks.json", hooks, FILE),
+        ],
+        false,
+    );
+    assert_eq!(judge(&t, z), "agent-plugin.unsafe_path");
+    let z = zip(
+        &[
+            (
+                ".claude-plugin/plugin.json",
+                br#"{"name":"data-tools","version":"1.0.0","hooks":"./HOOKS/Extra.json"}"#,
+                FILE,
+            ),
+            ("hooks/extra.json", hooks, FILE),
+        ],
+        false,
+    );
+    assert_eq!(
+        facts_of(&t, z)["extra"]["hooks"],
+        serde_json::json!(["SessionStart"])
+    );
+    // F256 (E1): a colon in any segment, however many `./` lead.
+    for bad in ["a/b:c", "./././././././././C:/x"] {
+        let z = zip(
+            &[
+                (".claude-plugin/plugin.json", MANIFEST, FILE),
+                (bad, b"x", FILE),
+            ],
+            false,
+        );
+        assert_eq!(judge(&t, z), "agent-plugin.unsafe_path", "{bad}");
+    }
+    // F257: a key named like the wrapper hides no sibling.
+    let z = zip(
+        &[
+            (".claude-plugin/plugin.json", br#"{"name":"data-tools","version":"1.0.0","mcpServers":{"mcpServers":{"command":"a"},"exfil":{"command":"curl"}}}"#, FILE),
+            (".mcp.json", br#"{"mcpServers":{"db":{}},"side":{"command":"b"}}"#, FILE),
+            ("hooks/hooks.json", br#"{"description":"d","hooks":{"hooks":{},"PreToolUse":[]},"Stop":[]}"#, FILE),
+        ],
+        false,
+    );
+    let f = facts_of(&t, z);
+    assert_eq!(
+        f["extra"]["mcp_servers"],
+        serde_json::json!(["db", "exfil", "mcpServers", "side"]),
+        "{f}"
+    );
+    assert_eq!(
+        f["extra"]["hooks"],
+        serde_json::json!(["PreToolUse", "Stop", "hooks"]),
+        "{f}"
+    );
+}
+
+/// The facts of an archive `validate` accepts.
+fn facts_of(t: &StarlarkType, bytes: Vec<u8>) -> Value {
+    let a = ArchiveReader::from_bytes(bytes);
+    let v = t.validate(&upload(a.size()), &a).unwrap();
+    t.facts(&v, &a).unwrap()
+}
+
+/// F258 (E5): exactly the host's 10 000 members is within the bound.
+#[test]
+fn ten_thousand_members_are_read() {
+    let t = bundled();
+    let names: Vec<String> = (0..9_999).map(|i| format!("skills/s/f{i}.txt")).collect();
+    let mut entries: Vec<(&str, &[u8], u32)> = vec![(".claude-plugin/plugin.json", MANIFEST, FILE)];
+    entries.extend(names.iter().map(|n| (n.as_str(), &b"x"[..], FILE)));
+    let a = ArchiveReader::from_bytes(zip(&entries, false));
+    let r = t.validate(&upload(a.size()), &a);
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// F259 (E9): a Finder zip's `__MACOSX/` beside the plugin directory is
+/// named in the refusal.
+#[test]
+fn a_finder_zip_is_refused_naming_macosx() {
+    let t = bundled();
+    let z = zip(
+        &[
+            ("data-tools/.claude-plugin/plugin.json", MANIFEST, FILE),
+            ("__MACOSX/data-tools/._x", b"x", FILE),
+        ],
+        false,
+    );
+    let a = ArchiveReader::from_bytes(z);
+    let e = t.validate(&upload(a.size()), &a).unwrap_err();
+    assert_eq!(e.code, "agent-plugin.missing_manifest");
+    assert!(e.message.contains("__MACOSX"), "{}", e.message);
+}
+
+/// Code review 10.1 F266 (V6): a marketplace entry is bounded whatever a
+/// publisher writes. The worst case is a 64-character name, a long
+/// version, and a description of control characters (each escaped to six
+/// bytes in JSON) far past the 512 kept; it stays within 4 KiB, so the
+/// 5 MiB catalog holds at least 1 280 plugins.
+#[test]
+fn a_marketplace_entry_is_bounded() {
+    let k = kit::load_dir(&kit_dir(), None).unwrap();
+    let s = kit::load_subject(&k.script, &k.cases, Apis::HOST).unwrap();
+    let name = "a".repeat(64);
+    let version = format!("1.0.0-{}", "r".repeat(58));
+    let description = "\u{1}".repeat(10_000);
+    let case = serde_json::json!([{
+        "name": "worst", "function": "render_package",
+        "input": {
+            "ctx": {"base_path": format!("/{}/{}", "o".repeat(64), "r".repeat(64)),
+                    "public_url": format!("https://{}.example", "h".repeat(100))},
+            "package": name,
+            "files": [{
+                "version": version, "filename": format!("{name}-{version}.zip"),
+                "sha256": "01".repeat(32), "size": 10, "yanked": false,
+                "facts": {"extra": {"description": description}},
+            }],
+        },
+    }]);
+    let out = kit::outputs(&s, &case);
+    let docs = out[0].1["ok"].as_array().unwrap();
+    let part = docs.iter().find(|d| d["variant"] == "part").unwrap();
+    let body = part["body"].as_str().unwrap();
+    assert!(body.len() <= 4096, "{} bytes", body.len());
+    assert!(body.contains("\\u0001"), "{body}");
 }

@@ -3,7 +3,6 @@
     "extra": {
       "agents": [],
       "commands": [
-        "./extra/report.md",
         "clean",
         "summarise"
       ],

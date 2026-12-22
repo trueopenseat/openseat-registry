@@ -220,9 +220,15 @@ async fn start(
         );
         return None;
     };
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0))
-        .await
-        .ok()?;
+    // Code review 10.1 F268 (V5): a front that cannot bind is a failure
+    // when the client is required, not a silent pass.
+    let listener = match tokio::net::TcpListener::bind(SocketAddr::new(ip, 0)).await {
+        Ok(l) => l,
+        Err(e) => {
+            not_run(&format!("binding the TLS front on {ip}: {e}"));
+            return None;
+        }
+    };
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let text = config_text_with(b, dir.path(), "").await.replacen(
@@ -287,8 +293,8 @@ fn plugin(name: &str, version: &str) -> Vec<u8> {
 
 /// Creates repository `name` and publishes `data-tools` 1.0.0 to it
 /// (unscanned: no adapter runs here; audited fail-open); returns the
-/// archive's sha256 once the marketplace lists it.
-async fn publish(reg: &Reg, name: &str, visibility: &str) -> String {
+/// archive's sha256 and the marketplace's name once it lists it.
+async fn publish(reg: &Reg, name: &str, visibility: &str) -> (String, String) {
     let o = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
     assert!(o.status == StatusCode::CREATED || o.status == StatusCode::CONFLICT);
     let r = reg
@@ -315,7 +321,7 @@ async fn publish(reg: &Reg, name: &str, visibility: &str) -> String {
     loop {
         let m = reg.admin_get(&path).await.json();
         if m["plugins"][0]["source"]["sha256"] == sha.as_str() {
-            return sha;
+            return (sha, m["name"].as_str().unwrap().to_owned());
         }
         assert!(Instant::now() < end, "{path} never listed data-tools: {m}");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -362,7 +368,7 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
         let Some((reg, origin, ca, task)) = start(b, work.path()).await else {
             return;
         };
-        let sha = publish(&reg, "plugins", "public").await;
+        let (sha, public) = publish(&reg, "plugins", "public").await;
 
         // Public: add the marketplace by its URL, install, verified.
         let home = work.path().join("public");
@@ -374,54 +380,68 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
             &bin,
             &home,
             &ca,
-            &["plugin", "install", "data-tools@default-plugins"],
+            &["plugin", "install", &format!("data-tools@{public}")],
         )
         .await;
         assert!(o.status.success(), "{b:?} install: {}", show(&o));
-        let m = installed(&home, "default-plugins").expect("the plugin is in the client's cache");
+        let m = installed(&home, &public).expect("the plugin is in the client's cache");
         assert_eq!(m["version"], "1.0.0");
 
-        // The client checks the pin: the same archive URL under a wrong
-        // sha256 is refused.
-        let bad = work.path().join("bad-pin");
-        std::fs::create_dir_all(bad.join(".claude-plugin")).unwrap();
+        // The client checks the pin (code review 10.1 F267, V3): two local
+        // marketplaces of one shape name the same archive URL, one under
+        // its sha256 and one under another; the first installs, the second
+        // is refused for its digest.
         let archive =
             format!("{origin}/default/plugins/plugins/data-tools/1.0.0/data-tools-1.0.0.zip");
-        std::fs::write(
-            bad.join(".claude-plugin/marketplace.json"),
-            json!({ "name": "bad-pin", "owner": { "name": "test" }, "plugins": [{
-                "name": "data-tools",
-                "source": { "source": "archive", "url": archive, "sha256": "0".repeat(64) } }] })
-            .to_string(),
-        )
-        .unwrap();
-        let home2 = work.path().join("bad-home");
-        std::fs::create_dir_all(&home2).unwrap();
-        let o = claude(
-            &bin,
-            &home2,
-            &ca,
-            &["plugin", "marketplace", "add", bad.to_str().unwrap()],
-        )
-        .await;
-        assert!(o.status.success(), "{b:?} add bad-pin: {}", show(&o));
-        let o = claude(
-            &bin,
-            &home2,
-            &ca,
-            &["plugin", "install", "data-tools@bad-pin"],
-        )
-        .await;
-        assert!(
-            !o.status.success(),
-            "{b:?} a wrong pin installed: {}",
-            show(&o)
-        );
-        assert!(installed(&home2, "bad-pin").is_none());
         assert_ne!(sha, "0".repeat(64));
+        for (pin, digest) in [("good-pin", sha.clone()), ("bad-pin", "0".repeat(64))] {
+            let dir = work.path().join(pin);
+            std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+            std::fs::write(
+                dir.join(".claude-plugin/marketplace.json"),
+                json!({ "name": pin, "owner": { "name": "test" }, "plugins": [{
+                    "name": "data-tools", "version": "1.0.0",
+                    "source": { "source": "archive", "url": archive, "sha256": digest } }] })
+                .to_string(),
+            )
+            .unwrap();
+            let home2 = work.path().join(format!("{pin}-home"));
+            std::fs::create_dir_all(&home2).unwrap();
+            let o = claude(
+                &bin,
+                &home2,
+                &ca,
+                &["plugin", "marketplace", "add", dir.to_str().unwrap()],
+            )
+            .await;
+            assert!(o.status.success(), "{b:?} add {pin}: {}", show(&o));
+            let o = claude(
+                &bin,
+                &home2,
+                &ca,
+                &["plugin", "install", &format!("data-tools@{pin}")],
+            )
+            .await;
+            if pin == "good-pin" {
+                assert!(o.status.success(), "{b:?} the right pin: {}", show(&o));
+                assert!(installed(&home2, pin).is_some());
+            } else {
+                assert!(
+                    !o.status.success(),
+                    "{b:?} a wrong pin installed: {}",
+                    show(&o)
+                );
+                assert!(installed(&home2, pin).is_none());
+                let said = show(&o).to_lowercase();
+                assert!(
+                    said.contains("sha256"),
+                    "{b:?} refused, not for its digest: {said}"
+                );
+            }
+        }
 
         // Private: without credentials the uniform 401, to the client too.
-        let secret_sha = publish(&reg, "secret", "private").await;
+        let (secret_sha, private) = publish(&reg, "secret", "private").await;
         let secret = format!("{origin}/default/secret/.claude-plugin/marketplace.json");
         let anon = reg
             .get("/default/secret/.claude-plugin/marketplace.json")
@@ -460,14 +480,13 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
                              "headersHelper": format!("cat {}", headers.display()) });
         std::fs::write(
             home3.join("config/settings.json"),
-            json!({ "extraKnownMarketplaces": { "default-secret": { "source": source } } })
-                .to_string(),
+            json!({ "extraKnownMarketplaces": { &private: { "source": source } } }).to_string(),
         )
         .unwrap();
         std::fs::write(
             home3.join("config/plugins/known_marketplaces.json"),
-            json!({ "default-secret": { "source": source,
-                    "installLocation": home3.join("config/plugins/marketplaces/default-secret"),
+            json!({ &private: { "source": source,
+                    "installLocation": home3.join(format!("config/plugins/marketplaces/{private}")),
                     "lastUpdated": "2026-01-01T00:00:00.000Z" } })
             .to_string(),
         )
@@ -476,7 +495,7 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
             &bin,
             &home3,
             &ca,
-            &["plugin", "marketplace", "update", "default-secret"],
+            &["plugin", "marketplace", "update", &private],
         )
         .await;
         assert!(
@@ -488,14 +507,11 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
             &bin,
             &home3,
             &ca,
-            &["plugin", "install", "data-tools@default-secret"],
+            &["plugin", "install", &format!("data-tools@{private}")],
         )
         .await;
         assert!(o.status.success(), "{b:?} private install: {}", show(&o));
-        assert_eq!(
-            installed(&home3, "default-secret").unwrap()["version"],
-            "1.0.0"
-        );
+        assert_eq!(installed(&home3, &private).unwrap()["version"], "1.0.0");
         assert_eq!(
             secret_sha, sha,
             "the same archive bytes in both repositories"

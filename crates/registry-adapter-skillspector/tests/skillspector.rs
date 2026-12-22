@@ -26,6 +26,31 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// UJ-6's organisation policy (as registry-server's agent_plugins.rs):
+/// `decide()` denies a high or critical `ai-risk` finding no exemption
+/// covers.
+const UJ6_POLICY: &str = r#"api = 1
+[other_findings]
+"ai-risk" = "flag"
+[decide]
+script = '''
+policy(api = 1)
+
+def _exempt(ctx, adapter, f):
+    for e in ctx["exemptions"]:
+        if (e["id"] == f["id"] or e["id"] in f.get("aliases", [])) and e["adapter"] in [None, adapter]:
+            return True
+    return False
+
+def decide(ctx):
+    for v in ctx["verdicts"]:
+        for f in v["findings"]:
+            if f["kind"] == "ai-risk" and f["severity"] in ["high", "critical"] and not _exempt(ctx, v["adapter"], f):
+                return deny
+    return allow
+'''
+"#;
+
 const STATIC: &str = "skillspector-static";
 const SEMANTIC: &str = "skillspector-semantic";
 const MODEL_HOST: &str = "llm.example";
@@ -627,6 +652,16 @@ async fn the_static_stage_flags_a_network_calling_agent_plugin() {
         json!({ "kind": "hosted", "repo_type": "agent-plugin", "config": { "format": "claude-code" } }),
     )
     .await;
+    // Code review 10.1 F269 (V4): UJ-6's policy, which denies a high or
+    // critical ai-risk finding no exemption covers, decides on the
+    // adapter's own mapping of the tool's report.
+    let r = c
+        .put_bytes(
+            &format!("/api/v1/orgs/{}/policy", registry_adapter_kit::client::ORG),
+            UJ6_POLICY.as_bytes().to_vec(),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.body);
     let mut ids = Vec::new();
     for (name, network) in [("kit-plugin", true), ("kit-rhymes", false)] {
         let r = c
@@ -646,20 +681,45 @@ async fn the_static_stage_flags_a_network_calling_agent_plugin() {
         .wait_decision(&ids[0], wait, decided)
         .await
         .expect("the network-calling plugin is decided");
-    assert_eq!(d["state"], "awaiting_review", "{d}");
+    assert_eq!(d["state"], "rejected", "{d}");
+    assert_eq!(d["reason"], "lifecycle.policy_denied", "{d}");
     let st = verdict_of(&d, STATIC).expect("a static verdict");
     registry_adapter_kit::validate_envelope(&st["envelope"]).expect("the one envelope shape");
+    // The network finding keeps the id, location and severity the
+    // recorded 2.13.7 report maps to: an exemption granted by id matches
+    // it on every rescan.
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../conformance/adapter/fixtures/recorded/skillspector-static-plugin-net.json",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let expected = registry_adapter_skillspector::findings(
+        &recorded,
+        registry_adapter_skillspector::StageKind::Static,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|f| f.id.starts_with("skillspector:TT3:"))
+    .expect("the recorded report flags the network call");
+    let tt3 = st["envelope"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == expected.id.as_str())
+        .unwrap_or_else(|| panic!("no finding {}: {d}", expected.id));
+    assert_eq!(tt3["kind"], "ai-risk", "{d}");
+    assert_eq!(tt3["location"], json!(expected.location), "{d}");
     assert!(
-        st["envelope"]["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["kind"] == "ai-risk"
-                && f["id"].as_str().unwrap().starts_with("skillspector:TT3:")
-                && f["location"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("skills/weather/scripts/fetch.py")),
+        tt3["location"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("skills/weather/scripts/fetch.py:"),
+        "{d}"
+    );
+    assert!(
+        tt3["severity"] == "critical" || tt3["severity"] == "high",
         "{d}"
     );
     let d = c

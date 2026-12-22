@@ -5,8 +5,8 @@
         "analyst"
       ],
       "commands": [
-        "./extra/report.md",
         "clean",
+        "report",
         "summarise"
       ],
       "description": "Tools for CSV data",

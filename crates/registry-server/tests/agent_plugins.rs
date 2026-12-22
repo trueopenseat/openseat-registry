@@ -226,6 +226,13 @@ async fn marketplace(reg: &Reg, repo: &str, check: impl Fn(&Value) -> bool) -> V
     .await
 }
 
+/// The marketplace name of the repository `repo` (its creation answer):
+/// `<org>-<repo>-<last 8 hex digits of its id>` (code review 10.1 F262).
+fn market_name(repo: &str, created: &Resp) -> String {
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+    format!("default-{repo}-{}", &id[id.len() - 8..])
+}
+
 fn entry<'a>(m: &'a Value, name: &str) -> Option<&'a Value> {
     m["plugins"].as_array()?.iter().find(|p| p["name"] == name)
 }
@@ -257,7 +264,7 @@ async fn record(reg: &Reg, digest: &str, epoch: &str, findings: Value) {
 /// A finding as the SkillSpector adapter maps a tainted-flow issue.
 fn network_finding() -> Value {
     json!([{
-        "id": "skillspector:TT3:5f1c2a9e", "aliases": [], "kind": "ai-risk", "severity": "high",
+        "id": "skillspector:TT3:5f1c2a9e", "aliases": [], "kind": "ai-risk", "severity": "critical",
         "location": "skills/fetch/scripts/fetch.py:2",
         "message": "Tainted flow: credential from os.environ.get → urllib.request.urlopen (network output)",
         "stage": "static"
@@ -357,6 +364,7 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         assert_eq!(r.json()["effective"]["format"], "claude-code");
+        let plugins_name = market_name("plugins", &r);
         let rev = r.json()["revision"].as_i64().unwrap();
         let r = reg
             .send_patch(
@@ -365,6 +373,20 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
             )
             .await;
         refused(&r, StatusCode::BAD_REQUEST, "request.invalid");
+        // Code review 10.1 F264: an update that leaves the format out
+        // keeps the saved one.
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/plugins",
+                json!({ "revision": rev, "config": {} }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let kept = reg
+            .admin_get("/api/v1/orgs/default/repos/plugins")
+            .await
+            .json();
+        assert_eq!(kept["config"]["format"], "claude-code", "{kept}");
         let r = repo(&reg, "unset", "public", json!({})).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         assert_eq!(r.json()["effective"]["format"], "claude-code");
@@ -476,7 +498,7 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         record(&reg, &digest, "skillspector:2.13.7", json!([])).await;
         decision_state(&reg, &id, "published").await;
         let m = marketplace(&reg, "plugins", |m| entry(m, "data-tools").is_some()).await;
-        assert_eq!(m["name"], "default-plugins", "{m}");
+        assert_eq!(m["name"], plugins_name.as_str(), "{m}");
         assert_eq!(m["owner"]["name"], "default", "{m}");
         assert!(entry(&m, "net-tools").is_none(), "{m}");
         let e = entry(&m, "data-tools").unwrap();
@@ -596,6 +618,7 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         )
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let secret_name = market_name("secret", &r);
         let anon = reg
             .get("/default/secret/.claude-plugin/marketplace.json")
             .await;
@@ -620,18 +643,69 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
         let digest = r.json()["digest"].as_str().unwrap().to_owned();
         record(&reg, &digest, "skillspector:2.13.7", json!([])).await;
         let m = marketplace(&reg, "secret", |m| entry(m, "csv-tools").is_some()).await;
-        assert_eq!(m["name"], "default-secret");
+        assert_eq!(m["name"], secret_name.as_str());
         assert!(
             entry(&m, "csv-tools").unwrap()["source"]["url"]
                 .as_str()
                 .unwrap()
                 .starts_with(&format!("{origin}/default/secret/"))
         );
+
+        // Code review 10.1 F263 (V1): each later publish splices the
+        // parts it keeps out of the framed catalog, which stays JSON
+        // listing every plugin at its pin.
+        let r = repo(&reg, "multi", "public", json!({})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let multi_name = market_name("multi", &r);
+        let spliced = reg.state().repos.aggregate_parts().1;
+        let mut pins = std::collections::BTreeMap::new();
+        for (name, version) in [("alpha", "1.0.0"), ("beta", "1.0.0"), ("beta", "1.0.1")] {
+            let bytes = plugin(name, version, false);
+            let r = upload(&reg, "multi", name, version, bytes.clone()).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+            let digest = r.json()["digest"].as_str().unwrap().to_owned();
+            record(&reg, &digest, "skillspector:2.13.7", json!([])).await;
+            pins.insert(name, (version, sha256_hex(&bytes)));
+            marketplace(&reg, "multi", |m| {
+                entry(m, name).is_some_and(|e| e["version"] == version)
+            })
+            .await;
+        }
+        let m = marketplace(&reg, "multi", |m| {
+            m["plugins"].as_array().is_some_and(|p| p.len() == 2)
+        })
+        .await;
+        assert_eq!(m["name"], multi_name.as_str(), "{m}");
+        for (name, (version, sha)) in &pins {
+            let e = entry(&m, name).unwrap();
+            assert_eq!(e["version"], *version, "{m}");
+            assert_eq!(e["source"]["sha256"], sha.as_str(), "{m}");
+        }
+        assert!(
+            reg.state().repos.aggregate_parts().1 > spliced,
+            "a kept part was spliced"
+        );
+        // F263 (V7): a dated view's catalog is framed too, under a name of
+        // its own.
+        let day = registry_types::time::utc_date(clock.now());
+        clock.set(registry_types::time::utc_midnight(clock.now()) + DAY_MS + HOUR);
+        reg.wait_closed(&day).await;
+        let dated = reg
+            .get(&format!(
+                "/default/multi@{day}/.claude-plugin/marketplace.json"
+            ))
+            .await;
+        assert_eq!(dated.status, StatusCode::OK);
+        let d: Value = serde_json::from_slice(&dated.body).expect("the dated catalog is JSON");
+        let id8 = &multi_name[multi_name.len() - 8..];
+        assert_eq!(d["name"], format!("default-multi-{day}-{id8}"), "{d}");
+        assert_eq!(d["plugins"].as_array().map(Vec::len), Some(2), "{d}");
         reg.stop().await;
     }
     // In this test, not one of its own: tests of one binary run at once,
     // and its renders would count against the serving check above.
     a_configured_script_replaces_the_bundled_type().await;
+    an_admin_api_script_replaces_the_bundled_type_across_restarts().await;
 }
 
 /// A script of the bundled type's name in `[extensions.repo_types]`
@@ -648,14 +722,13 @@ async fn a_configured_script_replaces_the_bundled_type() {
             .replace("vetted by OpenSeat Registry", "vetted by the platform team"),
     )
     .unwrap();
-    let (reg, _clock) = start(
-        b,
-        &format!(
-            "[extensions.repo_types.agent-plugin]\nscript = \"{}\"\n",
-            script.display()
-        ),
-    )
-    .await;
+    let dir2 = tempfile::tempdir().unwrap();
+    let plain = config_text_timed(b, dir2.path(), SCANNERS, FAST).await;
+    let text = format!(
+        "{plain}\n[extensions.repo_types.agent-plugin]\nscript = \"{}\"\n",
+        script.display()
+    );
+    let reg = common::start_text(b, dir2, &text).await;
     let loaded = events_of(&reg, "repo_type.loaded").await;
     assert_eq!(loaded.len(), 1, "{loaded:?}");
     assert_eq!(loaded[0]["payload"]["source"], "config");
@@ -680,5 +753,123 @@ async fn a_configured_script_replaces_the_bundled_type() {
             .contains("the platform team"),
         "{m}"
     );
+    // Code review 10.1 F261 (E18): without the config script the next
+    // start serves and records the bundled one, and an earlier config
+    // record is no mismatch.
+    let reg = reg.restart(&plain).await;
+    let loaded = events_of(&reg, "repo_type.loaded").await;
+    assert_eq!(
+        loaded.last().unwrap()["payload"]["source"],
+        "bundled",
+        "{loaded:?}"
+    );
+    assert!(
+        reg.state().extensions.config_mismatches().is_empty(),
+        "{:?}",
+        reg.state().extensions.config_mismatches()
+    );
     reg.stop().await;
+}
+
+/// Code review 10.1 F260 (V8): a script loaded through the admin API
+/// replaces the bundled type and stays in force across restarts (no
+/// bundled record follows it); one that can no longer be loaded at a
+/// start leaves the bundled script serving, and that is recorded as a
+/// bundled load naming the failed script, once.
+async fn an_admin_api_script_replaces_the_bundled_type_across_restarts() {
+    let b = Backend::Sqlite;
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text_timed(b, dir.path(), SCANNERS, FAST).await;
+    let reg = common::start_text(b, dir, &text).await;
+    let r = repo(&reg, "plugins", "public", json!({})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let script = registry_eco_agent::AGENT_PLUGIN.text.replace(
+        "vetted by OpenSeat Registry",
+        "vetted through the admin API",
+    );
+    let r = reg
+        .send(
+            reg.http
+                .put(format!("{}/api/v1/repo-types/agent-plugin", reg.base))
+                .bearer_auth(&reg.token)
+                .json(&json!({ "script": script })),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.json());
+    publish_clean(&reg, "csv-tools").await;
+    let says = |m: &Value, who: &str| {
+        m["metadata"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains(who))
+    };
+    marketplace(&reg, "plugins", |m| {
+        entry(m, "csv-tools").is_some() && says(m, "the admin API")
+    })
+    .await;
+    // Two restarts: the API script still serves, and nothing is recorded.
+    let before = events_of(&reg, "repo_type.loaded").await;
+    assert_eq!(
+        before.last().unwrap()["payload"]["source"],
+        "api",
+        "{before:?}"
+    );
+    let mut reg = reg;
+    for name in ["json-tools", "yaml-tools"] {
+        reg = reg.restart(&text).await;
+        // A new plugin re-renders the catalog with the type in force.
+        publish_clean(&reg, name).await;
+        let m = marketplace(&reg, "plugins", |m| entry(m, name).is_some()).await;
+        assert!(says(&m, "the admin API"), "{m}");
+        let after = events_of(&reg, "repo_type.loaded").await;
+        assert_eq!(after.len(), before.len(), "{after:?}");
+    }
+    // The recorded API script stops loading (here: a stored script that
+    // is not Starlark, as one an older host API took): the next start
+    // serves the bundled script and records that, naming the failed one.
+    let bad = reg
+        .state()
+        .repos
+        .put_script("this is not a type(")
+        .await
+        .unwrap();
+    {
+        use registry_store::LifecycleRepo;
+        let mut ob = registry_store::Outbox::new();
+        ob.event(registry_store::NewEvent::new(
+            registry_types::event::REPO_TYPE_LOADED,
+            &registry_types::Principal::system(),
+            registry_types::event::subject::REPO_TYPE,
+            "agent-plugin",
+            json!({ "name": "agent-plugin", "script_digest": bad.to_string(),
+                    "previous_digest": null, "source": "api", "api": 1, "repositories": 1 }),
+        ));
+        reg.state()
+            .store
+            .write_outbox(ob, registry_types::time::now_ms())
+            .await
+            .unwrap();
+    }
+    let reg = reg.restart(&text).await;
+    let loaded = events_of(&reg, "repo_type.loaded").await;
+    let last = &loaded.last().unwrap()["payload"];
+    assert_eq!(last["source"], "bundled", "{loaded:?}");
+    assert_eq!(last["previous_digest"], bad.to_string(), "{loaded:?}");
+    assert_eq!(
+        last["script_digest"], loaded[0]["payload"]["script_digest"],
+        "the bundled script: {loaded:?}"
+    );
+    marketplace(&reg, "plugins", |m| says(m, "OpenSeat Registry")).await;
+    // Recorded once: the next start finds the bundled load in force.
+    let n = loaded.len();
+    let reg = reg.restart(&text).await;
+    assert_eq!(events_of(&reg, "repo_type.loaded").await.len(), n);
+    reg.stop().await;
+}
+
+/// Uploads `name` 1.0.0 to `plugins` and records a clean verdict for it.
+async fn publish_clean(reg: &Reg, name: &str) {
+    let r = upload(reg, "plugins", name, "1.0.0", plugin(name, "1.0.0", false)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let digest = r.json()["digest"].as_str().unwrap().to_owned();
+    record(reg, &digest, "skillspector:2.13.7", json!([])).await;
 }

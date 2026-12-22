@@ -956,7 +956,7 @@ async fn update_repo(
     if let Some(s) = req.state {
         next.state = s;
     }
-    if let Some(c) = req.config {
+    if let Some(mut c) = req.config {
         let settings = check_repo_config(&state, r.kind, &r.repo_type, &c)?;
         // Story 5.2: parameters are fixed at creation (a release
         // repository stays that release; its virtuals stay consistent).
@@ -988,11 +988,22 @@ async fn update_repo(
                     .into(),
             );
         }
-        // Story 10.1: so is a family type's format.
-        let before = RepoSettings::parse(r.kind, &r.config)
-            .map(|s| effective_format(&r.repo_type, &s))
-            .unwrap_or_default();
-        if effective_format(&r.repo_type, &settings) != before {
+        // Story 10.1: so is a family type's format. A format saved
+        // explicitly stays saved when an update leaves it out (code
+        // review 10.1 F264): the repository never follows a later change
+        // of the family's default.
+        let saved = RepoSettings::parse(r.kind, &r.config).ok();
+        let mut kept = settings.clone();
+        if kept.format.is_none() {
+            kept.format = saved.as_ref().and_then(|s| s.format.clone());
+            if let (Some(f), Some(obj)) = (&kept.format, c.as_object_mut()) {
+                obj.insert("format".to_owned(), json!(f));
+            }
+        }
+        let changed = saved.is_some_and(|s| {
+            effective_format(&r.repo_type, &kept) != effective_format(&r.repo_type, &s)
+        });
+        if changed {
             return Err(
                 Error::new(RegistryCode::RequestInvalid, "the request is not valid")
                     .with_detail(json!({

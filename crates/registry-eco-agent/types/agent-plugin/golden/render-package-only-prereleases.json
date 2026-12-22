@@ -1,0 +1,16 @@
+{
+  "ok": [
+    {
+      "body": "{\"name\":\"data-tools\",\"versions\":[{\"commands\":[],\"filename\":\"data-tools-2.0.0-rc.1.zip\",\"hooks\":[],\"mcp_servers\":[],\"sha256\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"size\":10,\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/2.0.0-rc.1/data-tools-2.0.0-rc.1.zip\",\"version\":\"2.0.0-rc.1\",\"yanked\":false},{\"commands\":[],\"filename\":\"data-tools-2.0.0-rc.2.zip\",\"hooks\":[],\"mcp_servers\":[],\"sha256\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"size\":10,\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/2.0.0-rc.2/data-tools-2.0.0-rc.2.zip\",\"version\":\"2.0.0-rc.2\",\"yanked\":false}]}",
+      "key": "plugins/data-tools/index.json",
+      "media_type": "application/json",
+      "variant": "default"
+    },
+    {
+      "body": "{\"description\":\"d\",\"name\":\"data-tools\",\"source\":{\"sha256\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"source\":\"archive\",\"url\":\"https://registry.example/acme/plugins/plugins/data-tools/2.0.0-rc.2/data-tools-2.0.0-rc.2.zip\"},\"version\":\"2.0.0-rc.2\"}",
+      "key": ".claude-plugin/marketplace.json",
+      "media_type": "application/json",
+      "variant": "part"
+    }
+  ]
+}
