@@ -324,6 +324,7 @@ fn renders_list_the_newest_unyanked_version_and_archive_the_rest() {
     let ctx = RenderCtx {
         base_path: "/acme/internal-r".into(),
         public_url: "https://r.example".into(),
+        repo_id: String::new(),
         params: Default::default(),
     };
     let files = vec![

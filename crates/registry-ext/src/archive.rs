@@ -866,7 +866,8 @@ impl Archive {
     /// gives it) of the members under `prefix` (`""`: the whole archive),
     /// as if they were checked out: regular files as blobs (mode 100755
     /// when any execute bit is set, else 100644), symbolic links as links,
-    /// directories implied by paths. `None` when nothing is under the
+    /// hard links as the file they name (its mode too: one inode, as `tar`
+    /// checks it out), directories implied by paths. `None` when nothing is under the
     /// prefix, a member is of another kind, a path repeats or is not a
     /// plain relative path, or the archive is unreadable.
     pub fn git_tree_hash(
@@ -1204,6 +1205,65 @@ mod tests {
 
     fn tree(bytes: Vec<u8>, prefix: &str) -> Option<String> {
         open(bytes).git_tree_hash(prefix, &mut Free).unwrap()
+    }
+
+    /// Story 9.1: the Julia type's tree hash (registry-eco-julia
+    /// tests/tree_hashes.rs) and this helper agree with git on one
+    /// tarball holding each kind of member Pkg unpacks: both assert the
+    /// id `git write-tree` gives for it, which is Pkg 1.13.5's too. The
+    /// hard link's header carries its target's mode (code review 9.1
+    /// F128: this helper, like a `tar` checkout, gives a hard link its
+    /// target's mode and Pkg the link's own, so the type refuses a link
+    /// whose owner execute bit differs).
+    #[test]
+    fn the_julia_type_and_this_helper_agree_with_git() {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let file = |b: &mut tar::Builder<_>, path: &str, mode: u32, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_mode(mode);
+            h.set_size(data.len() as u64);
+            h.set_mtime(1_700_000_000);
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        let link = |b: &mut tar::Builder<_>, kind, path: &str, target: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_mode(if kind == tar::EntryType::Link {
+                0o644
+            } else {
+                0o777
+            });
+            h.set_size(0);
+            h.set_mtime(1_700_000_000);
+            b.append_link(&mut h, path, target).unwrap();
+        };
+        let dir = |b: &mut tar::Builder<_>, path: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_mode(0o755);
+            h.set_size(0);
+            h.set_mtime(1_700_000_000);
+            b.append_data(&mut h, path, std::io::empty()).unwrap();
+        };
+        file(&mut b, "Project.toml", 0o644, b"x\n");
+        file(&mut b, "bin/run.sh", 0o755, b"#!/bin/sh\necho hi\n");
+        link(&mut b, tar::EntryType::Symlink, "bin/run", "run.sh");
+        link(&mut b, tar::EntryType::Link, "copy.toml", "Project.toml");
+        dir(&mut b, "empty");
+        dir(&mut b, "deep/er");
+        file(&mut b, "a.txt", 0o644, b"1\n");
+        file(&mut b, "a/b", 0o644, b"2\n");
+        file(&mut b, "a-c/x", 0o644, b"3\n");
+        file(&mut b, "ex744", 0o744, b"e\n");
+        let bytes = b.into_inner().unwrap().finish().unwrap();
+        assert_eq!(
+            tree(bytes, "").as_deref(),
+            Some("87cfb0a74c51c08ded2df4c258974928902e66c6")
+        );
     }
 
     /// A tar.gz built member by member (`entry` sets each header).

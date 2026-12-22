@@ -1,0 +1,407 @@
+//! The git tree hash of a package tarball, as Pkg checks it: after
+//! unpacking, `GitTools.tree_hash` of the directory must equal the
+//! `git-tree-sha1` the registry names (and a registry tarball's
+//! `Tar.tree_hash` its URL's hash).
+//!
+//! Regular files are blobs, mode `100755` when the owner may execute
+//! them (Tar.jl keeps only that bit), else `100644`; symbolic links are
+//! `120000` blobs of their target; hard links are copies of the file they
+//! name, with the mode of their own header (Tar.jl's `tree_hash` and
+//! `extract`); directories come from paths, and one with no file under it
+//! is left out, as git and Pkg leave it. A tarball whose tree some reader
+//! could see otherwise is refused rather than hashed: a path that repeats,
+//! climbs out (`..`, `/x`), holds an empty or `.` segment, is not UTF-8,
+//! or names a `.git` (Pkg's hash skips it); a member that is neither file,
+//! directory nor link; an execute bit for group or others alone (the
+//! Host API's `archive.git_tree_hash` would call it executable, Pkg not);
+//! a hard link whose owner execute bit is not its target's (Pkg gives the
+//! copy the link's mode, `git write-tree` of a `tar` checkout and
+//! `archive.git_tree_hash` the target's: code review 9.1 F128); and two
+//! paths that differ only by case or Unicode normalisation (one file on
+//! macOS and Windows, so a tree hash those clients cannot reproduce: F143).
+
+use flate2::read::MultiGzDecoder;
+use std::collections::BTreeMap;
+use std::io::Read;
+use unicode_normalization::UnicodeNormalization as _;
+
+/// Most members of a package tarball, and most bytes it unpacks to.
+pub const MAX_ENTRIES: usize = 100_000;
+pub const MAX_UNPACKED: u64 = 1 << 30;
+/// Largest `Project.toml` read.
+pub const MAX_PROJECT: u64 = 256 << 10;
+const MAX_LINK: usize = 4096;
+
+/// Git object modes.
+pub const MODE_FILE: u32 = 0o100_644;
+pub const MODE_EXEC: u32 = 0o100_755;
+pub const MODE_LINK: u32 = 0o120_000;
+const MODE_DIR: u32 = 0o040_000;
+
+/// What one walk of a package tarball found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Walked {
+    /// Hex SHA-1 of the top tree.
+    pub tree_hash: String,
+    /// The root `JuliaProject.toml`, else `Project.toml`: its name and
+    /// text. `None` when there is neither as a regular file.
+    pub project: Option<(String, String)>,
+    pub files: usize,
+    pub unpacked: u64,
+}
+
+/// A node of the tree being built.
+enum Node {
+    Blob(u32, [u8; 20]),
+    Dir(BTreeMap<String, Node>),
+}
+
+fn blob_id(bytes: &[u8]) -> [u8; 20] {
+    use sha1::Digest as _;
+    let mut h = sha1::Sha1::new();
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(bytes);
+    h.finalize().into()
+}
+
+/// The git blob id of `size` bytes read from `r`, and the bytes when
+/// `keep` allows that many (the project file).
+fn blob_of(r: &mut dyn Read, size: u64, keep: u64) -> Result<([u8; 20], Option<Vec<u8>>), String> {
+    use sha1::Digest as _;
+    let mut h = sha1::Sha1::new();
+    h.update(format!("blob {size}\0").as_bytes());
+    let mut kept = (size <= keep).then(Vec::new);
+    let mut buf = vec![0u8; 64 << 10];
+    let mut total = 0u64;
+    loop {
+        let n = r
+            .read(&mut buf)
+            .map_err(|e| format!("reading the tarball: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        h.update(&buf[..n]);
+        if let Some(k) = kept.as_mut() {
+            k.extend_from_slice(&buf[..n]);
+        }
+    }
+    if total != size {
+        return Err("a member is shorter than its header says".to_owned());
+    }
+    Ok((h.finalize().into(), kept))
+}
+
+/// The path of a member, made relative (`./` dropped, a directory's
+/// trailing `/` dropped); `Err` for one Pkg could unpack elsewhere or
+/// hash otherwise. `Ok(None)` for the archive's root itself.
+fn member_path(raw: &[u8]) -> Result<Option<String>, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "a member name is not UTF-8".to_owned())?;
+    let mut t = text;
+    while let Some(rest) = t.strip_prefix("./") {
+        t = rest;
+    }
+    let t = t.trim_end_matches('/');
+    if t.is_empty() || t == "." {
+        return Ok(None);
+    }
+    if t.starts_with('/') {
+        return Err(format!("`{text}` is an absolute path"));
+    }
+    for seg in t.split('/') {
+        match seg {
+            "" | "." => return Err(format!("`{text}` is not a plain path")),
+            ".." => return Err(format!("`{text}` climbs out of the package")),
+            ".git" => return Err(format!("`{text}`: a package tarball holds no `.git`")),
+            _ if seg.contains('\0') => return Err(format!("`{text}` is not a plain path")),
+            _ => {}
+        }
+    }
+    Ok(Some(t.to_owned()))
+}
+
+fn insert(root: &mut BTreeMap<String, Node>, path: &str, node: Node) -> Result<(), String> {
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let leaf = segs.pop().unwrap_or_default();
+    let mut dir = root;
+    for s in segs {
+        let next = dir
+            .entry(s.to_owned())
+            .or_insert_with(|| Node::Dir(BTreeMap::new()));
+        dir = match next {
+            Node::Dir(d) => d,
+            Node::Blob(..) => return Err(format!("`{path}` is under a file")),
+        };
+    }
+    if dir.contains_key(leaf) {
+        return Err(format!(
+            "`{path}` is in the tarball twice or is both file and directory"
+        ));
+    }
+    dir.insert(leaf.to_owned(), node);
+    Ok(())
+}
+
+/// The id of a tree: entries in git's order (a directory sorts as
+/// `name/`), directories with no file under them left out. `None` for an
+/// empty tree.
+fn tree_id(entries: &BTreeMap<String, Node>) -> Option<[u8; 20]> {
+    use sha1::Digest as _;
+    let mut rows: Vec<(Vec<u8>, u32, &str, [u8; 20])> = Vec::new();
+    for (name, n) in entries {
+        match n {
+            Node::Blob(mode, id) => rows.push((name.as_bytes().to_vec(), *mode, name, *id)),
+            Node::Dir(d) => {
+                if let Some(id) = tree_id(d) {
+                    let mut key = name.as_bytes().to_vec();
+                    key.push(b'/');
+                    rows.push((key, MODE_DIR, name, id));
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut body = Vec::new();
+    for (_, mode, name, id) in rows {
+        body.extend_from_slice(format!("{mode:o} {name}\0").as_bytes());
+        body.extend_from_slice(&id);
+    }
+    let mut h = sha1::Sha1::new();
+    h.update(format!("tree {}\0", body.len()).as_bytes());
+    h.update(&body);
+    Some(h.finalize().into())
+}
+
+/// The tree hash of files given as (path, mode, bytes): a registry's.
+pub fn tree_of_files<'a>(
+    files: impl IntoIterator<Item = (&'a str, u32, &'a [u8])>,
+) -> Result<String, String> {
+    let mut root = BTreeMap::new();
+    for (path, mode, bytes) in files {
+        let p = member_path(path.as_bytes())?.ok_or("an empty path")?;
+        insert(&mut root, &p, Node::Blob(mode, blob_id(bytes)))?;
+    }
+    tree_id(&root)
+        .map(hex::encode)
+        .ok_or_else(|| "the tree holds no file".to_owned())
+}
+
+/// A member's git mode: executable when its owner may execute it.
+fn file_mode(mode: u32) -> u32 {
+    if mode & 0o100 != 0 {
+        MODE_EXEC
+    } else {
+        MODE_FILE
+    }
+}
+
+/// Refuses an execute bit for group or others alone.
+fn exec_bits(p: &str, mode: u32) -> Result<(), String> {
+    if mode & 0o100 == 0 && mode & 0o011 != 0 {
+        return Err(format!(
+            "`{p}` is executable by group or others but not its owner"
+        ));
+    }
+    Ok(())
+}
+
+/// Counts `size` more unpacked bytes against [`MAX_UNPACKED`].
+fn add_unpacked(unpacked: &mut u64, size: u64) -> Result<(), String> {
+    *unpacked = unpacked.saturating_add(size);
+    if *unpacked > MAX_UNPACKED {
+        return Err(format!(
+            "the tarball unpacks to more than {MAX_UNPACKED} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses two names in one directory that differ only by case or by
+/// Unicode normalisation form: a case-insensitive file system (macOS,
+/// Windows) unpacks them to one.
+fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
+    let join = |name: &str| {
+        if at.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{at}/{name}")
+        }
+    };
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, n) in dir {
+        let path = join(name);
+        // As a case-insensitive file system that does not tell Unicode
+        // normalisation forms apart (APFS, HFS+, NTFS's case folding)
+        // compares them.
+        let folded: String = name.nfc().collect::<String>().to_lowercase();
+        if let Some(other) = seen.insert(folded, name) {
+            return Err(format!(
+                "`{path}` and `{}` differ only by case or Unicode normalisation (one file on macOS and Windows)",
+                join(other)
+            ));
+        }
+        if let Node::Dir(d) = n {
+            case_twins(d, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Walks a `.tar.gz`: its tree hash and root project file.
+pub fn walk(reader: impl Read) -> Result<Walked, String> {
+    let mut ar = tar::Archive::new(MultiGzDecoder::new(reader));
+    let mut root: BTreeMap<String, Node> = BTreeMap::new();
+    // Every regular file's blob and size, for hard links to copy.
+    let mut blobs: BTreeMap<String, (u32, [u8; 20], u64)> = BTreeMap::new();
+    let (mut julia_project, mut project) = (None, None);
+    let (mut files, mut unpacked, mut entries) = (0usize, 0u64, 0usize);
+    let it = ar
+        .entries()
+        .map_err(|e| format!("not a gzipped tarball: {e}"))?;
+    for e in it {
+        let mut e = e.map_err(|e| format!("not a gzipped tarball: {e}"))?;
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(format!("the tarball has more than {MAX_ENTRIES} members"));
+        }
+        let kind = e.header().entry_type();
+        if matches!(kind, tar::EntryType::XGlobalHeader) {
+            // `git archive`'s pax global header (the commit id): no member.
+            continue;
+        }
+        let path = member_path(&e.path_bytes())?;
+        let mode = e
+            .header()
+            .mode()
+            .map_err(|e| format!("a member's mode: {e}"))?;
+        match kind {
+            tar::EntryType::Directory => {
+                if let Some(p) = path {
+                    // A directory may hold files; on its own it adds nothing.
+                    let mut dir = &mut root;
+                    for s in p.split('/') {
+                        let next = dir
+                            .entry(s.to_owned())
+                            .or_insert_with(|| Node::Dir(BTreeMap::new()));
+                        dir = match next {
+                            Node::Dir(d) => d,
+                            Node::Blob(..) => {
+                                return Err(format!("`{p}` is both file and directory"));
+                            }
+                        };
+                    }
+                }
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                let p = path.ok_or("a file without a name")?;
+                exec_bits(&p, mode)?;
+                let size = e.size();
+                add_unpacked(&mut unpacked, size)?;
+                let wanted = matches!(p.as_str(), "Project.toml" | "JuliaProject.toml");
+                let (id, kept) = blob_of(&mut e, size, if wanted { MAX_PROJECT } else { 0 })?;
+                if wanted {
+                    let text = kept
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .ok_or_else(|| format!("`{p}` is not UTF-8 text of at most 256 KiB"))?;
+                    if p == "JuliaProject.toml" {
+                        julia_project = Some((p.clone(), text));
+                    } else {
+                        project = Some((p.clone(), text));
+                    }
+                }
+                let m = file_mode(mode);
+                insert(&mut root, &p, Node::Blob(m, id))?;
+                blobs.insert(p, (m, id, size));
+                files += 1;
+            }
+            tar::EntryType::Symlink => {
+                let p = path.ok_or("a link without a name")?;
+                let target = e
+                    .link_name_bytes()
+                    .map(|t| t.into_owned())
+                    .filter(|t| !t.is_empty() && t.len() <= MAX_LINK)
+                    .ok_or_else(|| format!("`{p}` is a link without a usable target"))?;
+                insert(&mut root, &p, Node::Blob(MODE_LINK, blob_id(&target)))?;
+                files += 1;
+            }
+            tar::EntryType::Link => {
+                let p = path.ok_or("a link without a name")?;
+                let target = e
+                    .link_name_bytes()
+                    .ok_or_else(|| format!("`{p}` is a hard link without a target"))
+                    .and_then(|t| member_path(&t))?
+                    .ok_or_else(|| format!("`{p}` links to the root"))?;
+                let (target_mode, id, size) = *blobs.get(&target).ok_or_else(|| {
+                    format!("`{p}` links to `{target}`, which is not a file before it")
+                })?;
+                // Tar.jl extracts a copy with the link's own mode.
+                exec_bits(&p, mode)?;
+                let m = file_mode(mode);
+                if m != target_mode {
+                    return Err(format!(
+                        "`{p}` is a hard link whose owner execute bit is not that of `{target}`"
+                    ));
+                }
+                // Unpacked as a copy: its bytes count again.
+                add_unpacked(&mut unpacked, size)?;
+                insert(&mut root, &p, Node::Blob(m, id))?;
+                blobs.insert(p, (m, id, size));
+                files += 1;
+            }
+            other => {
+                return Err(format!(
+                    "a member of kind {other:?} is neither file, directory nor link"
+                ));
+            }
+        }
+    }
+
+    case_twins(&root, "")?;
+    let tree = tree_id(&root).ok_or("the tarball holds no file")?;
+    Ok(Walked {
+        tree_hash: hex::encode(tree),
+        project: julia_project.or(project),
+        files,
+        unpacked,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_and_order_follow_git() {
+        // Ids against git itself: tests/tree_hashes.rs.
+        let h = tree_of_files([
+            ("a.txt", MODE_FILE, b"x\n".as_slice()),
+            ("a/b", MODE_FILE, b"y\n".as_slice()),
+        ])
+        .unwrap();
+        assert_eq!(h.len(), 40);
+        // Order is by name with `a/` after `a.txt`; swapping input order
+        // gives the same id.
+        let h2 = tree_of_files([
+            ("a/b", MODE_FILE, b"y\n".as_slice()),
+            ("a.txt", MODE_FILE, b"x\n".as_slice()),
+        ])
+        .unwrap();
+        assert_eq!(h, h2);
+    }
+
+    #[test]
+    fn paths_that_read_otherwise_are_refused() {
+        for bad in ["/x", "a/../b", "a//b", "a/./b", ".git/config", "src/.git"] {
+            assert!(member_path(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            member_path(b"./src/A.jl").unwrap().as_deref(),
+            Some("src/A.jl")
+        );
+        assert_eq!(member_path(b"./").unwrap(), None);
+        assert_eq!(member_path(b"src/").unwrap().as_deref(), Some("src"));
+    }
+}

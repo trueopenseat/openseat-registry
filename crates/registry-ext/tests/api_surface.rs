@@ -73,6 +73,7 @@ def render_root(ctx, names):
     let ctx = RenderCtx {
         base_path: "/b".into(),
         public_url: "http://x".into(),
+        repo_id: String::new(),
         params: Default::default(),
     };
     let file = MemberFileView {

@@ -120,6 +120,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "registry-ext",
             "registry-eco-pypi",
             "registry-eco-npm",
+            "registry-eco-julia",
             "registry-eco-r",
             "registry-eco-agent",
             "registry-build",
@@ -171,6 +172,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // E10 story 10.1: the bundled agent types are script text only; the
     // host loads them through registry-ext like an operator's (ADR-003).
     ("registry-eco-agent", &[]),
+    // E09 story 9.1: the native `julia` type, on the RepoType contract alone.
+    ("registry-eco-julia", &["registry-repo", "registry-types"]),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",

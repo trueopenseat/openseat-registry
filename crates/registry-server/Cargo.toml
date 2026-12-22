@@ -45,6 +45,7 @@ registry-ext.workspace = true
 registry-eco-pypi.workspace = true
 # E08 story 8.1: the native `npm` repository type.
 registry-eco-npm.workspace = true
+registry-eco-julia.workspace = true
 # E05 story 5.1: the native `cran` repository type.
 registry-eco-r.workspace = true
 registry-eco-agent.workspace = true
@@ -81,6 +82,7 @@ sqlx.workspace = true
 registry-testkit.workspace = true
 registry-eco-pypi = { workspace = true, features = ["fixtures"] }
 registry-eco-npm = { workspace = true, features = ["fixtures"] }
+registry-eco-julia = { workspace = true, features = ["fixtures"] }
 openseat-sigstore = { workspace = true, features = ["test-signer"] }
 registry-eco-r = { workspace = true, features = ["test-fixtures"] }
 flate2.workspace = true
@@ -91,6 +93,7 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rcgen.workspace = true
+tar.workspace = true
 
 [lints]
 workspace = true

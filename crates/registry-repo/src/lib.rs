@@ -969,6 +969,17 @@ impl<S: Store + Send + Sync> Repos<S> {
         {
             let new = serde_json::to_vec(facts).map_or(0, |b| b.len() as u64);
             self.check_package_budget(repo, t, &v.package, new).await?;
+            // Story 9.1 (code review F150): an identity the repository's
+            // claimed files already give another package, or a package
+            // another identity, is refused; nothing is staged. Not atomic
+            // with the claim: two concurrent first uploads can both pass
+            // (deferred-work; the type's render keeps excluding a loser).
+            if t.checks_identity() {
+                let claimed = self.store.claimed_purls(repo.id).await?;
+                if let Some(e) = t.identity_conflict(&v.package, &v.purl, &claimed) {
+                    return Err(e.into_error());
+                }
+            }
         }
         let checked = judged
             .as_ref()
@@ -1548,9 +1559,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         let ctx = RenderCtx {
             base_path: format!("/{}/{}", org.name, repo.name),
             public_url: self.public_url.clone(),
+            repo_id: repo.id.to_string(),
             params: repo_params(repo),
         };
-        let docs = match package {
+        let (docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
             None => {
                 let names = self.package_names(repo).await?;
@@ -1560,15 +1572,123 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .with_type(&t, move |t| t.render_root(&call_ctx, &call_names))
                     .await
                     .map_err(types::TypeError::into_render_error)?;
-                docs.extend(self.assemble_live(repo, &t, &ctx, &names, seq).await?);
-                docs
+                let assembled = self.assemble_live(repo, &t, &ctx, &names, seq).await?;
+                // Story 9.1: documents a native type derives from its
+                // assembled aggregates (Julia's registry tarball).
+                // Not a virtual's: it lists its members' documents, never
+                // a merge of them (E09 Notes; story 9.2).
+                let derived = if t.derived_doc_keys().is_empty() || repo.kind == RepoKind::Virtual {
+                    Vec::new()
+                } else {
+                    let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
+                    self.with_type(&t, move |t| t.derive_root(&call_ctx, &call_docs))
+                        .await
+                        .map_err(types::TypeError::into_render_error)?
+                };
+                docs.extend(assembled);
+                let keys: Vec<String> = derived.iter().map(|d| d.key.clone()).collect();
+                docs.extend(derived);
+                (docs, keys)
             }
         };
         if repo.kind == RepoKind::Virtual {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, &t, docs, seq).await
+        self.store_docs(repo, &t, docs, seq).await?;
+        self.drop_superseded(repo, &t, &derived, seq).await
+    }
+
+    /// Deletes the stored documents a type derives (story 9.1) that root
+    /// renders no longer derive, once their pattern's grace has passed
+    /// since the first render that left one out (a marker under the
+    /// [`SUPERSEDED_VARIANT`] records when): a Julia client that read
+    /// `registries` just before a change still fetches the registry
+    /// tarball it named. A document derived again loses its marker. What
+    /// to do is [`plan_superseded`]'s.
+    async fn drop_superseded(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        derived: &[String],
+        seq: i64,
+    ) -> Result<()> {
+        let patterns = t.derived_doc_keys();
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        let stored = self.store.list_index_docs(repo.id).await?;
+        for step in plan_superseded(&stored, derived, &patterns, self.clock.now(), seq) {
+            match step {
+                Superseded::Unmark(key) => {
+                    self.store
+                        .delete_index_doc(repo.id, &key, SUPERSEDED_VARIANT, seq)
+                        .await?;
+                }
+                Superseded::Mark(key) => {
+                    self.store_docs(
+                        repo,
+                        t,
+                        vec![types::Doc {
+                            key,
+                            variant: SUPERSEDED_VARIANT.to_owned(),
+                            media_type: "text/plain".to_owned(),
+                            bytes: Vec::new(),
+                        }],
+                        seq,
+                    )
+                    .await?;
+                }
+                Superseded::Delete(key) => {
+                    for v in [DEFAULT_VARIANT, SUPERSEDED_VARIANT] {
+                        self.store.delete_index_doc(repo.id, &key, v, seq).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The file an alias names (story 9.1; [`types::RouteKind::Alias`]):
+    /// the package whose render stored an alias document under `key`, and
+    /// the version and file name it holds. `None` when no package's
+    /// document is there, or more than one's (never a guess: the path is
+    /// then unknown).
+    pub async fn alias_target(
+        &self,
+        repo: &Repository,
+        key: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let owners: Vec<String> = self
+            .store
+            .index_doc_variants(repo.id, key)
+            .await?
+            .into_iter()
+            .filter_map(|v| {
+                v.strip_prefix(types::ALIAS_VARIANT)
+                    .and_then(|r| r.strip_prefix(':'))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let [pkg] = owners.as_slice() else {
+            if owners.len() > 1 {
+                tracing::warn!(repo = %repo.id, key, packages = ?owners, "an alias names files of more than one package; not served");
+            }
+            return Ok(None);
+        };
+        let Some(doc) = self
+            .store
+            .index_doc(repo.id, key, &format!("{}:{pkg}", types::ALIAS_VARIANT))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let body: serde_json::Value =
+            serde_json::from_slice(&self.doc_bytes(doc.digest).await?).unwrap_or_default();
+        match (body["version"].as_str(), body["filename"].as_str()) {
+            (Some(v), Some(f)) => Ok(Some((pkg.clone(), v.to_owned(), f.to_owned()))),
+            _ => Ok(None),
+        }
     }
 
     /// The files one package's documents are rendered from.
@@ -1595,6 +1715,39 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
+    /// Of a package's alias docs (story 9.1) that its render no longer
+    /// returns, those that go: whose file the repository no longer claims.
+    /// One whose file is still claimed but not served (quarantined, held)
+    /// stays, so its path keeps answering as the gate does (`403`) rather
+    /// than as an unknown path. Keyed on the file name, which is enough:
+    /// an alias is rendered only for an open file, and no lifecycle edge
+    /// leads from `published`, `quarantined` or `yanked` to `rejected`
+    /// (registry-lifecycle `edges::EDGES`), so a name an alias holds is
+    /// never freed for other bytes (code review 9.1 F132).
+    async fn aliases_that_go(
+        &self,
+        repo: &Repository,
+        pkg: &str,
+        dropped: Vec<IndexDoc>,
+    ) -> Result<Vec<String>> {
+        if dropped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let claimed = self.store.claimed_filenames(repo.id, pkg).await?;
+        let mut out = Vec::new();
+        for d in dropped {
+            let body: serde_json::Value =
+                serde_json::from_slice(&self.doc_bytes(d.digest).await?).unwrap_or_default();
+            let still = body["filename"]
+                .as_str()
+                .is_some_and(|f| claimed.iter().any(|c| c == f));
+            if !still {
+                out.push(d.doc_key);
+            }
+        }
+        Ok(out)
+    }
+
     /// Renders and stores one package's docs, and its parts of the
     /// aggregate root docs (story 5.1); a part it no longer has goes.
     async fn render_package_docs(
@@ -1607,6 +1760,16 @@ impl<S: Store + Send + Sync> Repos<S> {
     ) -> Result<()> {
         let files = self.package_files(repo, pkg).await?;
         let part_variant = format!("part:{pkg}");
+        // Story 9.1: the package's alias docs, kept only while its render
+        // returns them.
+        let alias_variant = format!("{}:{pkg}", types::ALIAS_VARIANT);
+        let old_aliases = if t.renders_aliases() {
+            self.store
+                .index_docs_of_variant(repo.id, &alias_variant)
+                .await?
+        } else {
+            Vec::new()
+        };
         let old_parts: Vec<String> = if t.manifest().aggregates.is_empty() {
             Vec::new()
         } else {
@@ -1632,6 +1795,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .delete_index_doc(repo.id, &key, &part_variant, seq)
                     .await?;
             }
+            for key in self.aliases_that_go(repo, pkg, old_aliases).await? {
+                self.store
+                    .delete_index_doc(repo.id, &key, &alias_variant, seq)
+                    .await?;
+            }
             return Ok(());
         }
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
@@ -1649,6 +1817,19 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .delete_index_doc(repo.id, &key, &part_variant, seq)
                     .await?;
             }
+        }
+        let dropped: Vec<IndexDoc> = old_aliases
+            .into_iter()
+            .filter(|o| {
+                !docs
+                    .iter()
+                    .any(|d| d.key == o.doc_key && d.variant == alias_variant)
+            })
+            .collect();
+        for key in self.aliases_that_go(repo, pkg, dropped).await? {
+            self.store
+                .delete_index_doc(repo.id, &key, &alias_variant, seq)
+                .await?;
         }
         if repo.kind == RepoKind::Virtual {
             self.view_renders
@@ -2263,6 +2444,15 @@ pub(crate) fn qualify_parts(
                     .with_detail(serde_json::json!({ "key": d.key })));
                 }
                 d.variant = format!("part:{pkg}");
+            } else if d.variant == types::ALIAS_VARIANT {
+                if t.script_digest().is_some() || !t.renders_aliases() {
+                    return Err(Error::new(
+                        RegistryCode::ExtBadResult,
+                        "alias documents are for native types that render them only",
+                    )
+                    .with_detail(serde_json::json!({ "key": d.key })));
+                }
+                d.variant = format!("{}:{pkg}", types::ALIAS_VARIANT);
             }
             Ok(d)
         })
@@ -2317,6 +2507,82 @@ pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<ty
 /// The variant an aggregate doc's layout is stored under (story 5.3):
 /// never negotiated, never served.
 pub(crate) const LAYOUT_VARIANT: &str = "layout";
+
+/// The variant of the marker a derived document gets when a root render
+/// first leaves it out (story 9.1): stored when, never served.
+pub(crate) const SUPERSEDED_VARIANT: &str = "superseded";
+
+/// One step of [`plan_superseded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Superseded {
+    /// Derived again: its marker goes.
+    Unmark(String),
+    /// Left out (or its marker predates the render that last derived it):
+    /// marked now.
+    Mark(String),
+    /// Left out for longer than its grace: the document and marker go.
+    Delete(String),
+}
+
+/// What a root render at `seq` does with the derived documents (story
+/// 9.1) `stored` holds, given the keys it `derived`, at `now`.
+///
+/// Code review 9.1 F131: renders run concurrently and an insert is not
+/// seq-guarded, so a render that is no longer the newest one (a derived
+/// document or `registries` was stored by a later seq) changes nothing:
+/// the later render judges with what it derived. And a marker stored by a
+/// render older than the one that last derived its document (a stale
+/// render's insert racing a newer render's) counts as no marker: the
+/// document is marked afresh, never deleted on the old marker's time.
+pub(crate) fn plan_superseded(
+    stored: &[IndexDoc],
+    derived: &[String],
+    patterns: &[types::DerivedKeys],
+    now: registry_types::Millis,
+    seq: i64,
+) -> Vec<Superseded> {
+    let pattern_of = |key: &str| {
+        patterns
+            .iter()
+            .find(|p| types::match_pattern(&p.pattern, key).is_some())
+    };
+    let is_derived = |d: &IndexDoc| {
+        d.variant == DEFAULT_VARIANT
+            && (derived.contains(&d.doc_key) || pattern_of(&d.doc_key).is_some())
+    };
+    if stored.iter().any(|d| d.rendered_seq > seq && is_derived(d)) {
+        return Vec::new();
+    }
+    let marked: BTreeMap<&str, &IndexDoc> = stored
+        .iter()
+        .filter(|d| d.variant == SUPERSEDED_VARIANT)
+        .map(|d| (d.doc_key.as_str(), d))
+        .collect();
+    let mut out: Vec<Superseded> = derived
+        .iter()
+        .filter(|k| marked.contains_key(k.as_str()))
+        .map(|k| Superseded::Unmark(k.clone()))
+        .collect();
+    for d in stored {
+        if d.variant != DEFAULT_VARIANT || derived.contains(&d.doc_key) {
+            continue;
+        }
+        let Some(p) = pattern_of(&d.doc_key) else {
+            continue;
+        };
+        match marked.get(d.doc_key.as_str()) {
+            None => out.push(Superseded::Mark(d.doc_key.clone())),
+            Some(m) if m.rendered_seq < d.rendered_seq => {
+                out.push(Superseded::Mark(d.doc_key.clone()));
+            }
+            Some(m) if now.saturating_sub(m.updated_at) >= p.grace_ms => {
+                out.push(Superseded::Delete(d.doc_key.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
 
 /// Where one part sits in an assembled aggregate doc.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2553,5 +2819,223 @@ mod tests {
         assert_eq!(part_bytes(body, &at(0, 11)).as_deref(), Some(&body[..11]));
         assert_eq!(part_bytes(body, &at(12, 99)), None);
         assert_eq!(part_bytes(body, &at(usize::MAX, 2)), None);
+    }
+    /// Code review 9.1 F158: the host's alias variant is a name no manifest
+    /// can declare. A scripted type's own `alias` variant is an ordinary
+    /// document; a scripted type's `@alias` document is `ext.bad_result`.
+    mod alias_variant {
+        use super::super::*;
+        use types::*;
+
+        struct Stub {
+            m: Manifest,
+            scripted: bool,
+        }
+
+        impl RepoType for Stub {
+            fn manifest(&self) -> &Manifest {
+                &self.m
+            }
+            fn routes(&self) -> &[Route] {
+                &[]
+            }
+            fn normalise_name(&self, raw: &str) -> std::result::Result<String, TypeError> {
+                Ok(raw.to_owned())
+            }
+            fn validate(
+                &self,
+                _up: &UploadInput,
+                _a: &ArchiveReader,
+            ) -> std::result::Result<ValidatedArtifact, TypeError> {
+                Err(TypeError::new("stub.none", "none"))
+            }
+            fn facts(
+                &self,
+                _a: &ValidatedArtifact,
+                _r: &ArchiveReader,
+            ) -> std::result::Result<serde_json::Value, TypeError> {
+                Ok(serde_json::Value::Null)
+            }
+            fn render_package(
+                &self,
+                _c: &RenderCtx,
+                _p: &str,
+                _f: &[MemberFileView],
+            ) -> std::result::Result<Vec<Doc>, TypeError> {
+                Ok(Vec::new())
+            }
+            fn render_root(
+                &self,
+                _c: &RenderCtx,
+                _p: &[String],
+            ) -> std::result::Result<Vec<Doc>, TypeError> {
+                Ok(Vec::new())
+            }
+            fn package_doc_keys(&self, _p: &str) -> Vec<(String, String)> {
+                Vec::new()
+            }
+            fn shape_error(&self, _e: &Error) -> ShapedError {
+                ShapedError {
+                    content_type: "text/plain".to_owned(),
+                    body: Vec::new(),
+                }
+            }
+            fn script_digest(&self) -> Option<&str> {
+                self.scripted.then_some("sha256:00")
+            }
+            fn renders_aliases(&self) -> bool {
+                !self.scripted
+            }
+        }
+
+        fn stub(scripted: bool) -> Stub {
+            Stub {
+                m: Manifest {
+                    name: "probe".to_owned(),
+                    api: 1,
+                    media_types: vec!["application/x-probe".to_owned()],
+                    default_hold: std::time::Duration::ZERO,
+                    purl_type: "generic".to_owned(),
+                    variants: Vec::new(),
+                    redirect_unnormalised: false,
+                    sidecars: Vec::new(),
+                    aggregates: Vec::new(),
+                    params: Vec::new(),
+                },
+                scripted,
+            }
+        }
+
+        fn doc(variant: &str) -> Doc {
+            Doc {
+                key: "simple/demo/".to_owned(),
+                variant: variant.to_owned(),
+                media_type: "text/html".to_owned(),
+                bytes: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn a_scripted_alias_variant_is_an_ordinary_document() {
+            let out = qualify_parts(&stub(true), "demo", vec![doc("alias")]).unwrap();
+            assert_eq!(out[0].variant, "alias");
+            let e = qualify_parts(&stub(true), "demo", vec![doc(ALIAS_VARIANT)]).unwrap_err();
+            assert_eq!(e.code, RegistryCode::ExtBadResult);
+            let out = qualify_parts(&stub(false), "demo", vec![doc(ALIAS_VARIANT)]).unwrap();
+            assert_eq!(out[0].variant, "@alias:demo");
+        }
+    }
+
+    /// Story 9.1 (code review F131, F133): the superseded sweep.
+    mod superseded {
+        use super::super::*;
+
+        const GRACE: i64 = 600_000;
+        const T1: &str = "registry/u/1111";
+        const T2: &str = "registry/u/2222";
+
+        fn doc(key: &str, variant: &str, seq: i64, at: i64) -> IndexDoc {
+            IndexDoc {
+                id: RowId::new(),
+                repo_id: RepoId::new(),
+                doc_key: key.to_owned(),
+                variant: variant.to_owned(),
+                digest: Digest::from_bytes([0; 32]),
+                media_type: "text/plain".to_owned(),
+                rendered_seq: seq,
+                script_digest: None,
+                updated_at: at,
+            }
+        }
+
+        fn plan(stored: &[IndexDoc], derived: &[&str], now: i64, seq: i64) -> Vec<Superseded> {
+            let patterns = [types::DerivedKeys {
+                pattern: "registry/{uuid}/{hash}".to_owned(),
+                grace_ms: GRACE,
+            }];
+            let derived: Vec<String> = derived.iter().map(|k| (*k).to_owned()).collect();
+            plan_superseded(stored, &derived, &patterns, now, seq)
+        }
+
+        #[test]
+        fn a_left_out_document_is_marked_then_deleted_after_its_grace() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 1, 0),
+                doc(T2, DEFAULT_VARIANT, 2, 0),
+                doc("registries", DEFAULT_VARIANT, 2, 0),
+            ];
+            assert_eq!(
+                plan(&stored, &["registries", T2], 10, 2),
+                [Superseded::Mark(T1.to_owned())]
+            );
+            let mut marked = stored.to_vec();
+            marked.push(doc(T1, SUPERSEDED_VARIANT, 2, 10));
+            assert!(plan(&marked, &["registries", T2], 10 + GRACE - 1, 2).is_empty());
+            assert_eq!(
+                plan(&marked, &["registries", T2], 10 + GRACE, 2),
+                [Superseded::Delete(T1.to_owned())]
+            );
+        }
+
+        /// A→B→A: derived again, its marker goes, so a later change does
+        /// not delete it on the first marker's time.
+        #[test]
+        fn a_document_derived_again_loses_its_marker() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 3, 0),
+                doc(T1, SUPERSEDED_VARIANT, 2, 10),
+                doc(T2, DEFAULT_VARIANT, 2, 0),
+            ];
+            assert_eq!(
+                plan(&stored, &["registries", T1], 10 + GRACE * 3, 3),
+                [
+                    Superseded::Unmark(T1.to_owned()),
+                    Superseded::Mark(T2.to_owned())
+                ]
+            );
+        }
+
+        /// A root render that a later one has overtaken (it stored a
+        /// derived document or `registries` at a higher seq) changes
+        /// nothing: it would mark the current tarball.
+        #[test]
+        fn an_overtaken_render_changes_nothing() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 10, 0),
+                doc(T2, DEFAULT_VARIANT, 11, 0),
+                doc("registries", DEFAULT_VARIANT, 11, 0),
+            ];
+            assert!(plan(&stored, &["registries", T1], 10, 10).is_empty());
+            let only_registries = [
+                doc(T2, DEFAULT_VARIANT, 9, 0),
+                doc("registries", DEFAULT_VARIANT, 11, 0),
+            ];
+            assert!(plan(&only_registries, &["registries", T1], 10, 10).is_empty());
+        }
+
+        /// A marker older than the render that last derived its document
+        /// (a stale render's insert) is no marker: the document is marked
+        /// afresh, never deleted on that marker's time.
+        #[test]
+        fn a_marker_older_than_its_document_is_renewed() {
+            let stored = [
+                doc(T1, DEFAULT_VARIANT, 12, 0),
+                doc(T2, DEFAULT_VARIANT, 11, 0),
+                doc(T2, SUPERSEDED_VARIANT, 10, 0),
+            ];
+            assert_eq!(
+                plan(&stored, &["registries", T1], GRACE * 2, 12),
+                [Superseded::Mark(T2.to_owned())]
+            );
+        }
+
+        #[test]
+        fn documents_of_no_derived_pattern_are_left_alone() {
+            let stored = [
+                doc("simple/acme", DEFAULT_VARIANT, 1, 0),
+                doc("-/julia/registry-parts", "part:A", 1, 0),
+            ];
+            assert!(plan(&stored, &["registries"], GRACE * 2, 2).is_empty());
+        }
     }
 }

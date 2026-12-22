@@ -87,6 +87,8 @@ pub fn type_registry() -> TypeRegistry {
     types.register(Arc::new(registry_eco_r::BioconductorType::new()));
     // E08 story 8.1: npm (native; AD-11).
     types.register(Arc::new(registry_eco_npm::NpmType::new()));
+    // E09 story 9.1: Julia (native; AD-11).
+    types.register(Arc::new(registry_eco_julia::JuliaType::new()));
     #[cfg(feature = "test-fixtures")]
     types.register(Arc::new(registry_testkit::StubType::new()));
     types
