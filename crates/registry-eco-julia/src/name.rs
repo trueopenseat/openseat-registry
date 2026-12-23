@@ -106,9 +106,97 @@ pub fn purl_uuid(purl: &str) -> Option<String> {
         .and_then(uuid)
 }
 
+/// The name prefix of an artifact as a proxy keeps it (story 9.2): an
+/// artifact is the one file of the pseudo-package `artifact-<tree hash>`,
+/// version `<tree hash>`. The hyphen is in no Julia package name, so no
+/// package is ever mistaken for one.
+pub const ARTIFACT_PREFIX: &str = "artifact-";
+
+/// Whether `h` is a git tree hash as Pkg writes one: 40 lowercase hex.
+pub fn tree_hash(h: &str) -> bool {
+    h.len() == 40
+        && h.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// The tree hash of an artifact pseudo-package name, if it is one.
+pub fn artifact_hash(package: &str) -> Option<&str> {
+    package
+        .strip_prefix(ARTIFACT_PREFIX)
+        .filter(|h| tree_hash(h))
+}
+
+/// Whether `name` starts an artifact pseudo-package name: the prefix,
+/// then at most a tree hash's lowercase hex digits. An allowlist names
+/// artifacts with it (`artifact-*`; code review 9.2 F349).
+pub fn artifact_name_prefix(name: &str) -> bool {
+    name.strip_prefix(ARTIFACT_PREFIX).is_some_and(|h| {
+        h.len() <= 40
+            && h.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+/// The pseudo-package of the artifact `hash`.
+pub fn artifact_package(hash: &str) -> String {
+    format!("{ARTIFACT_PREFIX}{hash}")
+}
+
+/// An upstream registry's version (story 9.2: General keeps JLL builds
+/// as `1.2.3+0`, and a few pre-releases): `major.minor.patch` and
+/// whatever pre-release or build follows, as Pkg parses a
+/// `VersionNumber`. `None` when it is not one.
+pub fn upstream_version(v: &str) -> Option<semver::Version> {
+    if v.len() > 128 {
+        return None;
+    }
+    semver::Version::parse(v).ok()
+}
+
+/// The `major.minor.patch` of a version: the key a registry's
+/// `Deps.toml` and `Compat.toml` name it by, a range Pkg reads (its
+/// `VersionBound` ignores pre-release and build, so every build of
+/// `1.2.3` is in `["1.2.3"]`).
+pub fn base_version(v: &str) -> String {
+    v.split(['-', '+']).next().unwrap_or(v).to_owned()
+}
+
+/// Upstream version order, oldest first: by precedence, builds by their
+/// text (`1.2.3+0` < `1.2.3+1`); one that does not parse sorts below
+/// every one that does.
+pub fn compare_upstream(a: &str, b: &str) -> Ordering {
+    match (upstream_version(a), upstream_version(b)) {
+        (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_names_and_upstream_versions() {
+        let h = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(artifact_hash(&artifact_package(h)), Some(h));
+        assert!(!valid_name(&artifact_package(h)));
+        for bad in [
+            "artifact-0123",
+            "artifact-0123456789ABCDEF0123456789ABCDEF01234567",
+            "Artifact",
+        ] {
+            assert_eq!(artifact_hash(bad), None, "{bad}");
+        }
+        assert_eq!(base_version("1.2.3+0"), "1.2.3");
+        assert_eq!(base_version("1.2.3-DEV"), "1.2.3");
+        assert_eq!(base_version("1.2.3"), "1.2.3");
+        assert!(upstream_version("3.0.13+1").is_some());
+        assert_eq!(compare_upstream("1.2.3+0", "1.2.3+1"), Ordering::Less);
+        assert_eq!(compare_upstream("1.2.3+1", "1.2.4"), Ordering::Less);
+        assert_eq!(compare_upstream("x", "0.0.1"), Ordering::Less);
+    }
 
     #[test]
     fn names_are_identifiers() {

@@ -185,6 +185,7 @@ fn upload(size: u64) -> UploadInput {
         filename: "data-tools-1.0.0.zip".into(),
         size,
         source: UploadSource::Client,
+        upstream_meta: None,
     }
 }
 
@@ -790,6 +791,7 @@ fn hostile_server_json_fails_with_a_type_code_never_a_panic() {
             filename: "server.json".into(),
             size: a.size(),
             source: UploadSource::Client,
+            upstream_meta: None,
         };
         match t.validate(&up, &a).and_then(|v| t.facts(&v, &a)) {
             Ok(_) => "ok".to_owned(),
@@ -869,6 +871,7 @@ fn mcp_refusal(t: &StarlarkType, text: &[u8]) -> (String, String) {
         filename: "server.json".into(),
         size: a.size(),
         source: UploadSource::Client,
+        upstream_meta: None,
     };
     match t.validate(&up, &a).and_then(|v| t.facts(&v, &a)) {
         Ok(_) => ("ok".to_owned(), String::new()),
@@ -1174,6 +1177,7 @@ fn rendered(t: &StarlarkType, files: &[MemberFileView]) -> (Vec<String>, Vec<Str
         public_url: "https://registry.example/".into(),
         repo_id: String::new(),
         params: Default::default(),
+        upstream_index: None,
     };
     let docs = t
         .render_package(&ctx, "io.github.acme/weather", files)
@@ -1208,6 +1212,7 @@ fn a_server_of_250_of_the_largest_versions_renders_its_newest() {
             filename: "server.json".into(),
             size: a.size(),
             source: UploadSource::Client,
+            upstream_meta: None,
         };
         let v = t.validate(&up, &a).unwrap();
         let facts = t.facts(&v, &a).unwrap();

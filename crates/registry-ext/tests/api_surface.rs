@@ -61,6 +61,7 @@ def render_root(ctx, names):
         filename: "d-1".into(),
         size: 1,
         source: UploadSource::default(),
+        upstream_meta: None,
     };
     let art = ValidatedArtifact {
         package: "d".into(),
@@ -75,6 +76,7 @@ def render_root(ctx, names):
         public_url: "http://x".into(),
         repo_id: String::new(),
         params: Default::default(),
+        upstream_index: None,
     };
     let file = MemberFileView {
         version: "1".into(),
@@ -282,6 +284,7 @@ fn every_recorded_host_function_is_dispatched() {
         filename: "demo-1.0.tar.gz".into(),
         size: 0,
         source: UploadSource::default(),
+        upstream_meta: None,
     };
     let a = ArchiveReader::from_bytes(kit::tar_gz(&[("README", b"x")]));
     let bound: Vec<&str> = registry_ext::PRELUDE

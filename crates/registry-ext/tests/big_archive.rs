@@ -113,6 +113,7 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
         filename: "big-1.0.tar.gz".into(),
         size,
         source: Default::default(),
+        upstream_meta: None,
     };
     let before = peak_rss();
     let v = t.validate(&up, &archive).unwrap();

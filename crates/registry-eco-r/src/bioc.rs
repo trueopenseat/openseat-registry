@@ -755,6 +755,7 @@ mod tests {
             public_url: "https://r.example".into(),
             repo_id: String::new(),
             params: [(RELEASE.to_owned(), "3.22".to_owned())].into(),
+            upstream_index: None,
         };
         let file = |version: &str, filename: &str| MemberFileView {
             version: version.into(),
@@ -814,6 +815,7 @@ mod tests {
             filename: filename.into(),
             size: 0,
             source: UploadSource::Client,
+            upstream_meta: None,
         };
         let src = ArchiveReader::from_bytes(source_package("acmeBio", "1.0.0", ""));
         let v = t.validate(&up("bioc/acmeBio_1.0.0.tar.gz"), &src).unwrap();

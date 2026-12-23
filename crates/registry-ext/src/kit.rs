@@ -280,6 +280,7 @@ fn ctx(input: &Value) -> RenderCtx {
             .flatten()
             .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
             .collect(),
+        upstream_index: None,
     }
 }
 
@@ -295,6 +296,7 @@ fn upload(input: &Value) -> UploadInput {
         } else {
             UploadSource::Client
         },
+        upstream_meta: None,
     }
 }
 

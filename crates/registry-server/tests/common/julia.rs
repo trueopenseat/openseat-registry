@@ -257,3 +257,117 @@ pub async fn refresh(reg: &Reg, refresh: &str) -> Resp {
 pub fn auth_toml(text: &str) -> toml::Table {
     text.parse().unwrap()
 }
+
+/// Story 9.2: creates org `default` (once) and a `julia` repository of
+/// `kind` (`hosted`, `proxy`, `virtual`) with `config`.
+pub async fn repo_of(reg: &Reg, name: &str, kind: &str, visibility: &str, config: Value) -> Value {
+    let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+    assert!(r.status.is_success() || r.status == StatusCode::CONFLICT);
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": name, "kind": kind, "repo_type": "julia",
+                    "visibility": visibility, "config": config }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    r.json()
+}
+
+/// A public `julia` proxy of the Pkg server at `upstream`.
+pub async fn proxy(reg: &Reg, name: &str, upstream: &str, extra: Value) -> Value {
+    let mut config = json!({ "upstream": { "url": upstream } });
+    if let (Some(c), Some(e)) = (config.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            c.insert(k.clone(), v.clone());
+        }
+    }
+    repo_of(reg, name, "proxy", "public", config).await
+}
+
+/// A public virtual `julia` repository over `members`, in order.
+pub async fn virtual_of(reg: &Reg, name: &str, members: &[&str]) -> Value {
+    repo_of(
+        reg,
+        name,
+        "virtual",
+        "public",
+        json!({ "members": members }),
+    )
+    .await
+}
+
+/// Every registry a Pkg server path serves (`/default/julia`,
+/// `/default/julia@2030-03-10`): `registries`, then each tarball, in order.
+pub async fn registries_at(reg: &Reg, base: &str, token: &str) -> Option<Vec<Registry>> {
+    let r = get(reg, &format!("{base}/registries"), token).await;
+    if r.status != StatusCode::OK {
+        return None;
+    }
+    let text = String::from_utf8(r.body).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let path = line.trim().strip_prefix("/registry/")?;
+        let (uuid, hash) = path.split_once('/')?;
+        let t = get(reg, &format!("{base}/registry/{uuid}/{hash}"), token).await;
+        if t.status != StatusCode::OK {
+            return None;
+        }
+        out.push(Registry {
+            uuid: uuid.to_owned(),
+            hash: hash.to_owned(),
+            files: untar(&t.body),
+            tarball: t.body,
+        });
+    }
+    Some(out)
+}
+
+/// Waits until the registries at `base` satisfy `check`.
+pub async fn wait_registries(
+    reg: &Reg,
+    base: &str,
+    check: impl Fn(&[Registry]) -> bool,
+) -> Vec<Registry> {
+    for _ in 0..1200 {
+        if let Some(r) = registries_at(reg, base, &reg.token).await
+            && check(&r)
+        {
+            return r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!(
+        "the registries at {base} never held: {:?}",
+        registries_at(reg, base, &reg.token)
+            .await
+            .map(|r| r.into_iter().map(|r| (r.uuid, r.files)).collect::<Vec<_>>())
+    );
+}
+
+/// The status line (`HTTP/1.1 403 artifact.quarantined`) of a GET of
+/// `path`, read off the wire: the reason phrase Pkg prints.
+pub async fn status_line(reg: &Reg, path: &str) -> String {
+    status_line_as(reg, path, Some(&reg.token)).await
+}
+
+/// [`status_line`] with `token` as the bearer credential, or none.
+pub async fn status_line_as(reg: &Reg, path: &str, token: Option<&str>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = reg.base.trim_start_matches("http://").to_owned();
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(40), s.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}

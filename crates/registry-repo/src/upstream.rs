@@ -172,6 +172,12 @@ fn origin(url: &str) -> Option<(String, String)> {
     Some((scheme, authority.to_ascii_lowercase()))
 }
 
+/// Whether two http(s) URLs share scheme and authority (story 9.2: an
+/// index document names indexes on its own upstream only).
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// Whether an address is one an upstream page may not send the proxy to:
 /// loopback, private, link-local, shared, unspecified, multicast or
 /// broadcast.
@@ -322,6 +328,17 @@ impl Upstream {
         url: &str,
         accept: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.call_as(base, url, accept, false)
+    }
+
+    /// [`Upstream::call`], as a HEAD when `head`.
+    fn call_as(
+        &self,
+        base: &str,
+        url: &str,
+        accept: Option<&str>,
+        head: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         // Code review 10.2 F298: counted on entry, before the URL guard, so
         // a request the guard refuses is an attempt too.
         self.metrics.upstream_attempt();
@@ -338,7 +355,11 @@ impl Upstream {
             } else {
                 &self.guarded
             };
-            let mut req = agent.get(&target);
+            let mut req = if head {
+                agent.head(&target)
+            } else {
+                agent.get(&target)
+            };
             if let Some(a) = accept {
                 req = req.header("accept", a);
             }
@@ -387,6 +408,26 @@ impl Upstream {
                 return Err(unreachable(&target, "the document is too large"));
             }
             Ok(Some(body))
+        })
+        .await
+        .map_err(|e| unreachable(url, e))?
+    }
+
+    /// Whether the upstream at `base` has the file at `url`, by a HEAD
+    /// (code review 9.2 F345): `false` when it says it has none (404 or
+    /// 410); `true` on 2xx, and when it takes no HEAD (405, 501: the
+    /// fetch finds out).
+    pub async fn has_file(&self, base: &str, url: &str) -> Result<bool> {
+        let this = self.clone();
+        let base = base.to_owned();
+        let target = url.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let resp = this.call_as(&base, &target, None, true)?;
+            match resp.status().as_u16() {
+                404 | 410 => Ok(false),
+                200..=299 | 405 | 501 => Ok(true),
+                status => Err(unreachable(&target, format!("status {status}"))),
+            }
         })
         .await
         .map_err(|e| unreachable(url, e))?

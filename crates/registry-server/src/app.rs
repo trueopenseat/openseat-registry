@@ -844,6 +844,14 @@ pub async fn start_with_apis(
                         top_list: None,
                     },
                 ),
+                (
+                    "julia".to_owned(),
+                    registry_repo::proxy::TypeTimings {
+                        metadata_refresh: config.julia.proxy.metadata_refresh.0,
+                        sync: config.julia.proxy.sync.0,
+                        top_list: None,
+                    },
+                ),
             ]
             .into_iter()
             .collect(),

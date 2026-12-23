@@ -8,7 +8,7 @@
 use crate::render::UPSTREAM_TAGS;
 use crate::{name, version};
 use base64::Engine as _;
-use registry_repo::types::{FetchCheck, TypeError, UpstreamCodec, UpstreamEntry};
+use registry_repo::types::{FetchCheck, FetchRefusal, TypeError, UpstreamCodec, UpstreamEntry};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -327,8 +327,8 @@ impl FetchCheck for Check {
         self.feed(chunk);
     }
 
-    fn finish(self: Box<Self>) -> Result<(), String> {
-        (*self).done()
+    fn finish(self: Box<Self>) -> Result<(), FetchRefusal> {
+        (*self).done().map_err(FetchRefusal::Mismatch)
     }
 }
 

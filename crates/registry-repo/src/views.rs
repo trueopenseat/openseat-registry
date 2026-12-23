@@ -32,7 +32,7 @@
 //! editing a virtual never changes what its past days show.
 
 use crate::settings::{IndexMode, RepoSettings};
-use crate::types::{MemberFileView, RenderCtx, RepoType, RouteKind};
+use crate::types::{Doc, MemberFileView, MemberRoot, RenderCtx, RepoType, RouteKind};
 use crate::{IndexResponse, Repos, Served};
 use bytes::Bytes;
 use registry_blob::ByteRange;
@@ -93,8 +93,9 @@ struct VirtualAt {
 /// What one document of a view is rendered from.
 enum Input {
     Package(String, Vec<MemberFileView>),
-    /// The names, and the parts of the type's aggregate docs (story 5.1).
-    Root(Vec<String>, crate::Parts),
+    /// The names, and the parts of the type's aggregate docs (story 5.1);
+    /// for a virtual, its members' roots (story 9.2).
+    Root(Vec<String>, crate::Parts, Option<Vec<MemberRoot>>),
 }
 
 /// A short hash of the render context, for dated view keys: a document
@@ -185,7 +186,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.render_view(&repo, &t, &ctx, &key, Input::Package(package, files))
                 .await?;
         }
-        self.render_view(&repo, &t, &ctx, &key, Input::Root(names, parts))
+        self.render_view(&repo, &t, &ctx, &key, Input::Root(names, parts, None))
             .await?;
         self.store
             .set_import_view_key(import.id, &key, seq, self.clock.now())
@@ -477,6 +478,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             public_url: self.public_url.clone(),
             repo_id: repo.id.to_string(),
             params: crate::repo_params(repo),
+            upstream_index: self.upstream_index(repo).await?,
         })
     }
 
@@ -602,7 +604,13 @@ impl<S: Store + Send + Sync> Repos<S> {
                         }
                     }
                 }
-                Input::Root(names, parts)
+                let members = if repo.kind == RepoKind::Virtual && !t.derived_doc_keys().is_empty()
+                {
+                    Some(self.dated_member_roots(repo, &t, day.last_seq).await?)
+                } else {
+                    None
+                };
+                Input::Root(names, parts, members)
             }
         };
         self.render_view(repo, &t, &ctx, &key, input).await?;
@@ -620,9 +628,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         input: Input,
     ) -> Result<()> {
         let call_ctx = ctx.clone();
-        let (call, parts) = match input {
-            Input::Package(p, files) => (Input::Package(p, files), None),
-            Input::Root(names, parts) => (Input::Root(names, crate::Parts::new()), Some(parts)),
+        let (call, parts, members) = match input {
+            Input::Package(p, files) => (Input::Package(p, files), None, None),
+            Input::Root(names, parts, members) => (
+                Input::Root(names, crate::Parts::new(), None),
+                Some(parts),
+                members,
+            ),
         };
         let package = match &call {
             Input::Package(p, _) => Some(p.clone()),
@@ -631,7 +643,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut docs = self
             .with_type(t, move |t| match &call {
                 Input::Package(p, files) => t.render_package(&call_ctx, p, files),
-                Input::Root(names, _) => t.render_root(&call_ctx, names),
+                Input::Root(names, ..) => t.render_root(&call_ctx, names),
             })
             .await
             .map_err(crate::types::TypeError::into_render_error)?;
@@ -648,7 +660,23 @@ impl<S: Store + Send + Sync> Repos<S> {
                 self.metrics.aggregate_oversize(format);
             }
             let skip = over.into_keys().collect();
-            docs.extend(crate::assemble(&aggregates, &parts, &skip));
+            let assembled = crate::assemble(&aggregates, &parts, &skip);
+            // Story 9.2: documents the type derives from the view's
+            // aggregates (Julia's registry tarball and `registries`), or a
+            // virtual's from its members' as of the view. A view's
+            // documents never change, so nothing is superseded.
+            if !t.derived_doc_keys().is_empty() {
+                let (c, a) = (ctx.clone(), assembled.clone());
+                let derived = self
+                    .with_type(t, move |t| match &members {
+                        Some(m) => t.derive_virtual_root(&c, m),
+                        None => t.derive_root(&c, &a),
+                    })
+                    .await
+                    .map_err(crate::types::TypeError::into_render_error)?;
+                docs.extend(derived);
+            }
+            docs.extend(assembled);
         }
         self.view_renders.fetch_add(1, Ordering::Relaxed);
         for doc in docs {
@@ -1301,6 +1329,188 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(None)
     }
 
+    /// A live virtual's members as its derived root documents see them
+    /// (story 9.2): each member's aggregate documents as its last root
+    /// render stored them, with only the parts of packages both the
+    /// virtual's and the member's allowlists let through, and what it
+    /// claims.
+    pub(crate) async fn live_member_roots(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+    ) -> Result<Vec<MemberRoot>> {
+        let v = RepoSettings::parse(repo.kind, &repo.config)?;
+        let mut out = Vec::new();
+        for m in self.members(repo).await? {
+            let allows = |n: &str| v.allows(n) && m.settings.allows(n);
+            let mut parts = crate::Parts::new();
+            let mut listed: Option<BTreeSet<String>> = None;
+            for a in &t.manifest().aggregates {
+                if a.key.contains('{') {
+                    continue;
+                }
+                let mut kept = BTreeMap::new();
+                match self.previous_layout(&m.repo, &a.key).await?.parts {
+                    Some((layout, body)) => {
+                        for (pkg, at) in &layout {
+                            if allows(pkg)
+                                && let Some(b) = crate::part_bytes(&body, at)
+                            {
+                                kept.insert(pkg.clone(), b);
+                            }
+                        }
+                    }
+                    None => {
+                        // No layout (never rendered with one): the stored
+                        // parts of the packages the member lists now.
+                        if listed.is_none() {
+                            listed = Some(self.package_names(&m.repo).await?.into_iter().collect());
+                        }
+                        let names = listed.as_ref().map_or_else(BTreeSet::new, Clone::clone);
+                        for d in self.store.index_doc_parts(m.repo.id).await? {
+                            let Some(pkg) = d.variant.strip_prefix("part:") else {
+                                continue;
+                            };
+                            if d.doc_key == a.key && names.contains(pkg) && allows(pkg) {
+                                kept.insert(pkg.to_owned(), self.doc_bytes(d.digest).await?);
+                            }
+                        }
+                    }
+                }
+                parts.insert(a.key.clone(), kept);
+            }
+            let claimed = self
+                .store
+                .claimed_purls(m.repo.id)
+                .await?
+                .into_iter()
+                .filter(|(n, _)| allows(n))
+                .collect();
+            out.push(MemberRoot {
+                ctx: self.view_ctx(&m.repo, &View::Live).await?,
+                assembled: member_assembled(&t.manifest().aggregates, &parts),
+                claimed,
+                proxy: m.repo.kind == RepoKind::Proxy,
+            });
+        }
+        Ok(out)
+    }
+
+    /// A virtual's members as of `seq` (a closed day), as its derived root
+    /// documents see them (story 9.2): through the virtual's configuration
+    /// then, each member's packages open then rendered as the day's view
+    /// renders them, and the names it claimed by then with their purls.
+    async fn dated_member_roots(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        seq: i64,
+    ) -> Result<Vec<MemberRoot>> {
+        let at = self.virtual_at(repo, seq).await?;
+        let mut out = Vec::new();
+        for m in at.members {
+            let allows = |n: &str| at.settings.allows(n) && m.settings.allows(n);
+            let ctx = self.view_ctx(&m.repo, &View::Live).await?;
+            let mut parts = crate::Parts::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .store
+                    .packages_at(m.repo.id, seq, after.as_deref(), 1000)
+                    .await?;
+                let Some(last) = page.last().map(|(n, _)| n.clone()) else {
+                    break;
+                };
+                for (p, _) in page {
+                    if !allows(&p) {
+                        continue;
+                    }
+                    let rows = self.store.member_files_at(m.repo.id, &p, seq).await?;
+                    let files = self.file_views(rows, Some(seq)).await?;
+                    if files.is_empty() {
+                        continue;
+                    }
+                    let (c, pkg) = (ctx.clone(), p.clone());
+                    let docs = self
+                        .with_type(t, move |t| t.render_package(&c, &pkg, &files))
+                        .await
+                        .map_err(crate::types::TypeError::into_render_error)?;
+                    for d in docs {
+                        if d.variant == crate::types::PART_VARIANT {
+                            parts.entry(d.key).or_default().insert(p.clone(), d.bytes);
+                        }
+                    }
+                }
+                after = Some(last);
+            }
+            let names: BTreeSet<String> = self
+                .claimed_names(&m, Some(seq))
+                .await?
+                .into_iter()
+                .filter(|n| allows(n))
+                .collect();
+            let claimed = self
+                .store
+                .claimed_purls(m.repo.id)
+                .await?
+                .into_iter()
+                .filter(|(n, _)| names.contains(n))
+                .collect();
+            let assembled: Vec<Doc> = member_assembled(&t.manifest().aggregates, &parts);
+            out.push(MemberRoot {
+                ctx,
+                assembled,
+                claimed,
+                proxy: m.repo.kind == RepoKind::Proxy,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Before a live virtual's root is served, for a type deriving its
+    /// root from its members' (story 9.2): every proxy member that never
+    /// synced its index is synced first, together, each up to its hold,
+    /// and the virtual's root rendered at once, so a first read lists
+    /// that member's registry. A member that cannot sync now ends the read
+    /// with its error (`proxy.first_fetch_pending` past the hold), never
+    /// a registry list without it (code review 9.2 F342: Pkg installs the
+    /// registries a first read lists and only updates those after).
+    /// Every other member is refreshed in the background, as before.
+    pub async fn prepare_virtual_root(&self, repo: &Repository) -> Result<()> {
+        let t = self.repo_type(repo)?;
+        if t.derived_doc_keys().is_empty() || t.script_digest().is_some() {
+            self.refresh_member_indexes(repo);
+            return Ok(());
+        }
+        let mut unsynced = Vec::new();
+        for m in self.members(repo).await? {
+            if m.repo.kind == RepoKind::Proxy
+                && m.settings.index_mode == IndexMode::Upstream
+                && self.has_index(&m.repo)
+                && self
+                    .store
+                    .upstream_checked_at(m.repo.id, "")
+                    .await?
+                    .is_none()
+            {
+                unsynced.push(m.repo);
+            }
+        }
+        let synced = !unsynced.is_empty();
+        let first =
+            futures_util::future::join_all(unsynced.iter().map(|r| self.prepare_proxy_root(r)))
+                .await;
+        if let Some(e) = first.into_iter().find_map(Result::err) {
+            self.refresh_member_indexes(repo);
+            return Err(e);
+        }
+        if synced {
+            self.render_docs(repo, None).await?;
+        }
+        self.refresh_member_indexes(repo);
+        Ok(())
+    }
+
     /// The packages of a view at `seq`.
     async fn dated_names(&self, repo: &Repository, seq: i64) -> Result<Vec<String>> {
         let names_of = |id| async move {
@@ -1352,4 +1562,14 @@ fn root_doc_key(t: &dyn RepoType) -> Option<String> {
         RouteKind::IndexDoc { key } if !key.contains('{') => Some(key.clone()),
         _ => None,
     })
+}
+
+/// A member's aggregate documents as a virtual's derived root documents
+/// see them (story 9.2): assembled as the member's view would be, so a
+/// document past its type's `max_bytes` is left out, as a dated or
+/// virtual view over its bound answers missing (story 10.3), never an
+/// unbounded document.
+fn member_assembled(aggregates: &[crate::types::Aggregate], parts: &crate::Parts) -> Vec<Doc> {
+    let skip = crate::oversize(aggregates, parts).into_keys().collect();
+    crate::assemble(aggregates, parts, &skip)
 }

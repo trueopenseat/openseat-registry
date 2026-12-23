@@ -89,8 +89,50 @@ pub struct UpstreamEntry {
 /// security pin: the same upstream writes both.
 pub trait FetchCheck: Send {
     fn update(&mut self, chunk: &[u8]);
-    /// `Err` names what differs.
-    fn finish(self: Box<Self>) -> Result<(), String>;
+    /// `Err` says why the bytes are refused, and of which kind.
+    fn finish(self: Box<Self>) -> Result<(), FetchRefusal>;
+}
+
+/// Why a [`FetchCheck`] refused a fetched file's bytes (code review 9.2
+/// F348). The fetch job treats the two kinds apart: bytes that differ from
+/// the index are fetched again, and bytes the type does not take are
+/// recorded as the type's refusal, never fetched again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchRefusal {
+    /// The bytes differ from what the upstream's index says of them (a
+    /// digest, a tree hash): named, as `proxy.upstream_digest_mismatch`.
+    Mismatch(String),
+    /// The bytes could not be checked because the type does not take what
+    /// they hold (Julia: a tree its walker refuses). The type's
+    /// `validate` refuses the same bytes under its own code.
+    Unaccepted(String),
+}
+
+impl FetchRefusal {
+    /// What is wrong, in words.
+    pub fn message(&self) -> &str {
+        match self {
+            FetchRefusal::Mismatch(m) | FetchRefusal::Unaccepted(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for FetchRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// What an index document that names the indexes to read says
+/// ([`UpstreamCodec::index_redirects`]; story 9.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexRedirects {
+    /// The indexes to read, each resolved against the document's URL.
+    pub hrefs: Vec<String>,
+    /// How many indexes the document names, the ones not read included (a
+    /// Pkg server listing several registries, of which a proxy mirrors the
+    /// first; code review 9.2 F364).
+    pub listed: usize,
 }
 
 /// One package's entries in an upstream's whole index.
@@ -158,6 +200,37 @@ pub trait UpstreamCodec: Send + Sync {
     /// The check a fetch of a file observed with `meta` runs over its
     /// bytes before they are kept; `None`: none.
     fn fetch_check(&self, _meta: &Value) -> Option<Box<dyn FetchCheck>> {
+        None
+    }
+    /// Native only (story 9.2): an index document that only names the
+    /// indexes to read (a Pkg server's `registries`: one registry tarball
+    /// path per line). `Some`: its hrefs, each resolved against `url` and
+    /// read in its place on the upstream's origin, and how many indexes it
+    /// names; `None`: `body` is the index.
+    fn index_redirects(&self, _url: &str, _body: &[u8]) -> Option<IndexRedirects> {
+        None
+    }
+    /// Native only (code review 9.2 F370): [`Self::parse_index_at`], and
+    /// what the index says of itself, which the host keeps with the
+    /// proxy's sync record and hands its renders
+    /// ([`RenderCtx::upstream_index`]; Julia: the registry's UUID and
+    /// name). `pinned` is what the proxy's sync record keeps already: a
+    /// type refuses an index that is another's (Julia: a registry of
+    /// another UUID, `julia.bad_registry`). The default reports nothing.
+    fn parse_index_meta(
+        &self,
+        url: &str,
+        body: &[u8],
+        _pinned: Option<&Value>,
+    ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
+        Ok((self.parse_index_at(url, body)?, None))
+    }
+    /// Native only (story 9.2): the files of `package` named by the name
+    /// alone, without reading an upstream document (a Julia artifact,
+    /// `artifact-<tree hash>`, is `{base}/artifact/<tree hash>`). `Some`:
+    /// observed as listed, with no upstream read, and left alone by index
+    /// syncs; `None`: an ordinary package.
+    fn synthesize(&self, _base: &str, _package: &str) -> Option<Vec<UpstreamEntry>> {
         None
     }
     /// What one package's observations become after an index sync:
@@ -1162,6 +1235,12 @@ pub struct UploadInput {
     /// Who sent the bytes: a client's upload, or a proxy's fetch from its
     /// upstream (which keeps the upstream's names, older rules included).
     pub source: UploadSource,
+    /// Native only (code review 9.2 F352): what the upstream observation
+    /// said of a proxied file (its entry's `meta`), for a type that keeps
+    /// it ([`RepoType::keeps_upstream_meta`]; Julia: the registry's UUID
+    /// of a package whose project file names none). `None` for a client's
+    /// upload; a Starlark `upload` does not carry it.
+    pub upstream_meta: Option<Value>,
 }
 
 /// Where an upload came from (Host API 1 `upload.source`).
@@ -1454,6 +1533,12 @@ pub struct RenderCtx {
     /// The repository's parameters (story 5.2; [`Manifest::params`]);
     /// empty for a type that declares none.
     pub params: BTreeMap<String, String>,
+    /// Native only (code review 9.2 F370): `Some` for a proxy, with what
+    /// its codec reported of the upstream's index at the last index sync
+    /// ([`UpstreamCodec::parse_index_meta`]; `Value::Null` before the
+    /// first sync, or when the codec reports nothing); `None` for a hosted
+    /// or virtual repository. A Starlark render's `ctx` does not carry it.
+    pub upstream_index: Option<Value>,
 }
 
 /// A file as a render sees it.
@@ -1552,6 +1637,30 @@ pub struct DerivedKeys {
     /// `{name}` placeholders match one segment each.
     pub pattern: String,
     pub grace_ms: i64,
+}
+
+/// A member of a virtual as its derived root documents see it
+/// ([`RepoType::derive_virtual_root`]; story 9.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberRoot {
+    /// The member's own live render context (its base path, id and
+    /// parameters), whichever view of the virtual renders.
+    pub ctx: RenderCtx,
+    /// The member's assembled aggregate documents for the view rendered
+    /// (live: as its last root render stored them; dated: as of the day),
+    /// each holding only the parts of packages the virtual's and the
+    /// member's allowlists let through.
+    pub assembled: Vec<Doc>,
+    /// The `(package, purl)` of every file the member claims (a current
+    /// decision that is not `rejected`; dated: of the names claimed by
+    /// the day), allowlists applied: a quarantined package still holds its
+    /// name and identity.
+    pub claimed: Vec<(String, String)>,
+    /// Whether the member is a proxy (code review 9.2 F342): its
+    /// registry's identity is its upstream's, which its sync record keeps
+    /// (`ctx.upstream_index`, F370), so a proxy member that never synced
+    /// lists no registry.
+    pub proxy: bool,
 }
 
 /// A rendered document.
@@ -1680,6 +1789,47 @@ pub trait RepoType: Send + Sync + 'static {
     /// deleted once older than the pattern's grace.
     fn derived_doc_keys(&self) -> Vec<DerivedKeys> {
         Vec::new()
+    }
+    /// Native only (story 9.2): the root documents of a virtual derived
+    /// from its members' (Julia: each member's registry, listed side by
+    /// side and never merged, a later member's leaving out what an earlier
+    /// member holds: code review 9.1 F151), `members` in the virtual's
+    /// order. Asked of live and dated virtual root renders, in place of
+    /// [`RepoType::derive_root`], whose keys ([`RepoType::derived_doc_keys`])
+    /// it writes. None by default.
+    fn derive_virtual_root(
+        &self,
+        _ctx: &RenderCtx,
+        _members: &[MemberRoot],
+    ) -> Result<Vec<Doc>, TypeError> {
+        Ok(Vec::new())
+    }
+    /// Native only (story 9.2): whether a proxied file keeps what its
+    /// upstream observation said of it (the entry's `meta`) in its stored
+    /// facts, under `upstream`, so renders of every view read the
+    /// upstream's own metadata of a fetched file (Julia: the registry's
+    /// deps, compat and identity). `false` by default: a fetched file's
+    /// facts are the type's alone (the live upstream-mode view adds
+    /// `upstream` on its own).
+    fn keeps_upstream_meta(&self) -> bool {
+        false
+    }
+    /// Native only (code review 9.2 F344, amended): the keys of a fetched
+    /// file's kept upstream metadata that name its bytes (Julia: `uuid`,
+    /// `git_tree_sha1`, `registry`). A live view reads the upstream's
+    /// current metadata of a fetched file, except these, which stay as
+    /// they were when it was fetched (the host warns when the upstream
+    /// changed one). None by default.
+    fn pinned_upstream_meta(&self) -> &[&str] {
+        &[]
+    }
+    /// Native only (story 9.2): the HTTP/1 reason phrase of an error
+    /// response, for clients that print the status line and not the body
+    /// (Pkg 1.13: `RequestError: HTTP/1.1 403 artifact.quarantined`).
+    /// `None` (the default): the canonical phrase. Visible ASCII and
+    /// spaces only; anything else is dropped by the host.
+    fn status_reason(&self, _e: &Error) -> Option<String> {
+        None
     }
     /// Native only (E08 story 8.2): what the package document `body` a
     /// client sent for `package` asks, given the versions the repository

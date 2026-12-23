@@ -24,6 +24,7 @@ fn up_as(name: &str, version: &str, bytes: Vec<u8>) -> (UploadInput, ArchiveRead
             filename: registry_eco_julia::tarball_name(name, version),
             size: bytes.len() as u64,
             source: UploadSource::Client,
+            upstream_meta: None,
         },
         ArchiveReader::from_bytes(bytes),
     )
@@ -62,6 +63,7 @@ fn ctx() -> RenderCtx {
         public_url: "http://127.0.0.1:1".into(),
         repo_id: "0190a000-0000-7000-8000-000000000001".into(),
         params: Default::default(),
+        upstream_index: None,
     }
 }
 
@@ -281,6 +283,18 @@ fn errors_are_plain_text_and_not_found_is_one_body() {
         "no such index document",
     ));
     assert_eq!(a, b);
+    // Story 9.2: a file it does not have (a hosted repository's artifact).
+    let c = t.shape_error(&Error::new(RegistryCode::ArtifactNotFound, "no such file"));
+    assert_eq!(a, c);
+    assert_eq!(
+        t.status_reason(&Error::new(RegistryCode::ArtifactNotFound, "x")),
+        None
+    );
+    assert_eq!(
+        t.status_reason(&Error::new(RegistryCode::ArtifactQuarantined, "x"))
+            .as_deref(),
+        Some("artifact.quarantined")
+    );
     assert_eq!(a.content_type, "text/plain; charset=utf-8");
     let q = t.shape_error(&Error::new(
         RegistryCode::ArtifactQuarantined,
@@ -310,7 +324,15 @@ fn routes_cover_the_pkg_protocol() {
     let m = match_route(t.routes(), Method::Put, "upload/AcmeUtils/0.3.0").unwrap();
     assert_eq!(m.filename(), "AcmeUtils-0.3.0.tar.gz");
     assert!(get("info/refs").is_err());
-    assert!(get("artifact/abc").is_err(), "story 9.2");
+    // Story 9.2: an artifact is the one file of its pseudo-package.
+    let h = "0123456789abcdef0123456789abcdef01234567";
+    let m = get(&format!("artifact/{h}")).unwrap();
+    assert!(matches!(m.kind, RouteKind::BlobAt { .. }));
+    assert_eq!(m.param("package"), format!("artifact-{h}"));
+    assert_eq!(m.param("version"), h);
+    assert_eq!(m.filename(), format!("{h}.tar.gz"));
+    assert!(t.normalise_name(&format!("artifact-{h}")).is_ok());
+    assert!(t.normalise_name("artifact-xyz").is_err());
 }
 
 /// Code review 9.1 F154: a registry name is one `\w+` word, folded from
@@ -323,6 +345,7 @@ fn registry_names_are_words_that_do_not_collide() {
         public_url: "http://127.0.0.1:1".into(),
         repo_id: id.into(),
         params: Default::default(),
+        upstream_index: None,
     };
     let one = at("/a-b/c", "0190a000-0000-7000-8000-000000000001");
     let two = at("/a/b-c", "0190a000-0000-7000-8000-000000000002");

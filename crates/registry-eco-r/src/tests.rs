@@ -10,6 +10,7 @@ fn up(package: &str, version: &str, filename: &str) -> UploadInput {
         filename: filename.into(),
         size: 0,
         source: registry_repo::types::UploadSource::Client,
+        upstream_meta: None,
     }
 }
 
@@ -327,6 +328,7 @@ fn renders_list_the_newest_unyanked_version_and_archive_the_rest() {
         public_url: "https://r.example".into(),
         repo_id: String::new(),
         params: Default::default(),
+        upstream_index: None,
     };
     let files = vec![
         view(
