@@ -137,17 +137,24 @@
   (`posit-ppm`). A source is enabled only once a passed terms check is
   recorded for it (who, when, reference: `POST …/{name}/terms-check`);
   enabling one without it is refused `409 config.terms_check_missing`, a
-  failed check turns it off, and every change is an audit event
+  failed check turns it off, a check holds only for the kind and URL it
+  was made for, a kind whose legal review failed cannot be enabled, source
+  URLs are `https` only, and every change is an audit event
   (`import_source.saved`, `import_source.terms_checked`). An hourly
-  `build.import` of each public CRAN proxy fetches the binaries its
-  published sources lack on the configured targets, checks each against
-  the source's `MD5sum` (a mismatch, or no checksum, is refused and not
-  asked again: `binary.import_refused`) and stages it through the full
-  gate: required scans, policy, never basis `derived`. A built binary is
+  `build.import` of each public CRAN proxy (one at a time across replicas)
+  fetches the binaries its current published sources lack on the
+  configured targets, checks each against the source's `MD5sum` (a
+  mismatch is refused and not asked again while the index gives the same
+  checksum: `binary.import_refused`; an entry with no checksum is skipped;
+  an admin clears refusals with `DELETE /api/v1/builds/imports`, audited
+  `binary.import_reset`) and stages it through the full gate: required
+  scans, policy, never basis `derived`. A built binary is
   served over an imported one of the same package, version, target and R
   minor; the imported one is kept, unlisted. Private repositories are never
   imported for. The coverage report breaks its share down by origin
-  (`by_origin`). New key `[build] import_max` (default 1000 files a run).
+  (`by_origin`). New keys `[build] import_max` (default 1000 files a run)
+  and `[build] import_stall` (default 60 s: a file that sends no byte for
+  that long is given up for the run).
   See README.md, "Binary import".
 
   **Source status in this release.** Any source without a passed check

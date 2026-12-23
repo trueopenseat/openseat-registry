@@ -628,18 +628,28 @@ curl -X PUT  $R/api/v1/builds/import-sources/ru -d '{"kind":"r-universe","url":"
 
 `enabled: true` without a passed check answers `409
 config.terms_check_missing` (`detail.source`, `detail.check: "terms"`). The
-check records the caller and the time with the reference; `failed` turns an
-enabled source off. Each save and check is an audit event. `GET
-/api/v1/builds/import-sources` lists the sources and the legal review
-status of each kind (release notes, "Source status").
+check records the caller and the time with the reference, and the kind and
+URL it was made for: a save that changes either clears it (the source is
+saved disabled; `enabled: true` with a new kind or URL is refused,
+`detail.reason: "kind_or_url_changed"`). `failed` turns an enabled source
+off, and a kind whose product legal review is `failed` cannot be enabled
+(`detail.check: "legal_review"`). A source URL is `https://` (`http://` is
+accepted only for a loopback host, a local fixture). Each save and check is
+an audit event. `GET /api/v1/builds/import-sources` lists the sources and
+the legal review status of each kind (release notes, "Source status").
 
 **What is imported.** Each hour (or at once, `POST /api/v1/builds/imports`)
 a `build.import` job of each active, public CRAN proxy asks the enabled
-sources, lowest `priority` first, for the binaries of its published
-sources that have none, on each `[[build.targets]]` target and R minor. A
-private repository is never imported for, and a request to a source is a
-GET naming a public package version, never an artifact (INV-10). Where a
-source keeps them:
+sources, lowest `priority` first, for the binaries of its current
+published sources (each package's newest version that is not yanked and
+that the upstream still lists) that have none, on each `[[build.targets]]`
+target and R minor. One run of a repository goes at a time across
+replicas (a named lease); before each index read and each file the run
+checks again that the source is still usable and the repository still
+public. A private repository is never imported for, and a request to a
+source is a GET naming a public package version, never an artifact
+(INV-10). Where a source keeps them (the layouts are the documented or
+emulated ones, not yet checked against the live services):
 
 | kind | binary directory (under the source URL) |
 |---|---|
@@ -647,18 +657,36 @@ source keeps them:
 | `r-universe` | `bin/linux/<codename>-<x86_64\|aarch64>/<minor>/src/contrib/` |
 | `posit-ppm` | `latest/bin/linux/<minor>-<codename>[-arm64]/contrib/<minor>/` (a repository URL, `https://p3m.dev/cran`) |
 
-`<codename>` is PPM's distribution name (`noble` for Ubuntu 24.04). Each
-file must match its index's `MD5sum`; a mismatch or a missing checksum is
-refused, recorded and not asked of that source again (`GET
-/api/v1/builds/imports?outcome=refused`). At most `[build] import_max`
-files (default 1000) a run; the next run takes the rest.
+`<codename>` is PPM's distribution name (`noble` for Ubuntu 24.04). An
+index is read again with a conditional GET (`If-None-Match`,
+`If-Modified-Since`). Each file must match its index's `MD5sum`: a
+mismatch (or bytes the type refuses) is refused and recorded with the
+`MD5sum` asked (`GET /api/v1/builds/imports?outcome=refused`), and that
+source is not asked for the file again while its index gives the same
+`MD5sum`. An index entry with no `MD5sum`, or listed twice with different
+ones, is skipped and logged (`build.import_unchecked`), never recorded. An
+admin clears refusals with `DELETE
+/api/v1/builds/imports?repository=<org>/<repo>[&filename=…][&source=…]`
+(audited, `binary.import_reset`); imports are kept. A file whose source
+sends no byte for `[build] import_stall` (default 60 s) is given up for
+the run and asked again by the next. At most `[build] import_max` files
+(default 1000) a run; the next run takes the rest.
 
 **Built and imported.** An imported binary is stored as
 `<target>/<minor>/imported/<pkg>_<ver>.tar.gz` and served at the
 binary's usual paths (`bin/linux/<target>/<minor>/src/contrib/…` and the
-PPM-compatible ones) while the repository has no built binary of that
-package version. A built binary of the same key takes over the listing and
-the paths; the imported one stays published, unlisted. A build is not
+PPM-compatible ones) while the repository holds no built binary of that
+package version as a member. The listing and the paths follow one rule:
+the built binary if it is a member, else the imported one if it is, else
+nothing (a built binary quarantined next to a published import leaves the
+import listed and served; an import that is not published leaves the PPM
+path to serve the source). These names are never fetched from the CRAN
+upstream: an imported binary is served with the upstream down. A dated
+view serves what it listed that day. A built binary of the same key takes
+over the listing and the paths; the imported one stays published,
+unlisted. Removing a target or an R minor from `[[build.targets]]` stops
+its imports, and leaves the binaries already imported listed and served,
+as it does for built ones. A build is not
 planned where the repository already serves an imported binary
 (`build.import_skipped` in the log). The coverage report counts both,
 with `by_origin` per R minor (`built`, `import:<source>`).
