@@ -236,7 +236,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
     assert!(all.contains_key("I/Impostor/Versions.toml"));
 }
 
-/// Code review 9.2 F-B1: a proxy member whose parts name no registry
+/// Code review 9.2 F342: a proxy member whose parts name no registry
 /// (never synced, nothing fetched yet in `scanned_only`, or nothing its
 /// allowlists let through) lists none: never an empty registry under a
 /// hosted-style UUID, which Pkg would install and keep in General's place.
@@ -364,7 +364,7 @@ fn a_fetched_tarball_is_checked_against_its_tree_hash() {
     assert!(facts["extra"]["git_tree_sha1"].is_string());
 }
 
-/// Code review 9.2 E2: an allowlist admits a Julia virtual's artifacts
+/// Code review 9.2 F349: an allowlist admits a Julia virtual's artifacts
 /// with `artifact-*` (a name, then the start of one, is normal as
 /// written), so an allowlisted virtual serves its JLL packages' artifacts
 /// without `*`; a client still uploads no artifact.

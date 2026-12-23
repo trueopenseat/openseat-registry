@@ -484,7 +484,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .ok_or_else(|| kind_mismatch(repo))?;
         // Story 9.2: files named by the package's name alone (a Julia
         // artifact) are observed as named, once the upstream says it has
-        // them (code review 9.2 F-B2: a name anyone can make up records
+        // them (code review 9.2 F345: a name anyone can make up records
         // nothing, and queues no fetch, until the upstream has its file).
         if let Some(entries) = codec.synthesize(base, package) {
             let doc = format!("{base}/");
@@ -739,7 +739,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             };
             for (url, body) in docs {
                 found = true;
-                // Off the async runtime (code review 9.2 F-B3): a whole
+                // Off the async runtime (code review 9.2 F346): a whole
                 // registry parses for seconds.
                 let (pt, purl) = (t.clone(), url.clone());
                 let parsed = tokio::task::spawn_blocking(move || {
@@ -849,7 +849,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // answered with the error, never with the root from before. A
         // later sync leaves its root to the render job it queues, as it
         // did before story 9.2, so one changed sync renders the root once
-        // (code review 9.2 F-B12).
+        // (code review 9.2 F347).
         let first = self
             .store
             .upstream_checked_at(repo.id, SYNC_KEY)
@@ -2079,7 +2079,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             // Bytes that are not what the upstream announced are cut off
             // before their end, as the gate's own fetch would refuse them:
             // by their digest, and by the type's own check (code review
-            // 9.2 F-B6: a Julia tree hash).
+            // 9.2 F366: a Julia tree hash).
             let body = match digest {
                 Some(expect) => registry_blob::verify_digest(body, expect),
                 None => body,

@@ -159,9 +159,10 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         );
         assert_eq!(got.body, g.artifact_bytes);
         assert_eq!(reg.get(&apath).await.status, StatusCode::OK);
-        // A HEAD to learn the upstream has it (code review 9.2 F-B2),
+        // A HEAD to learn the upstream has it (code review 9.2 F345),
         // then the one fetch.
-        assert_eq!(g.up.hits(&format!("/artifact/{}", g.artifact)), 2);
+        assert_eq!(g.up.hits(&format!("HEAD /artifact/{}", g.artifact)), 1);
+        assert_eq!(g.up.hits(&format!("/artifact/{}", g.artifact)), 1);
         let pkg = registry_eco_julia::name::artifact_package(&g.artifact);
         reg.wait_file_state("general-proxy", &pkg, &g.artifact, "published")
             .await;
@@ -185,7 +186,7 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         assert!(bad.status.is_server_error(), "{}", bad.status);
         assert!(reg.files("general-proxy", "Dep").await.is_empty());
         // The fetch failed on the tree hash, not on anything else (code
-        // review 9.2 V8).
+        // review 9.2 F357).
         let fetches = reg.jobs("proxy.fetch").await;
         assert!(
             fetches.iter().any(|j| {
@@ -207,7 +208,7 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         let none = get_settled(&reg, &format!("/default/general-proxy/artifact/{unknown}")).await;
         assert_eq!(none.status, StatusCode::NOT_FOUND, "{b:?}");
         assert_eq!(none.body, unknown_path.body, "as an unknown path");
-        // Code review 9.2 F-B2: a hash anyone can make up records nothing
+        // Code review 9.2 F345: a hash anyone can make up records nothing
         // and queues no fetch until the upstream has its file.
         let again = reg
             .get(&format!("/default/general-proxy/artifact/{unknown}"))
@@ -278,7 +279,7 @@ async fn crit1_a_slower_scan_answers_503_with_retry_after() {
         assert!(r.header("content-type").unwrap().starts_with("text/plain"));
         let body = String::from_utf8(r.body.clone()).unwrap();
         assert!(body.starts_with("proxy.first_fetch_pending: "), "{body}");
-        // The package path's status line too (code review 9.2 V11).
+        // The package path's status line too (code review 9.2 F360).
         assert_eq!(
             julia::status_line(&reg, &path).await,
             "HTTP/1.1 503 proxy.first_fetch_pending",
@@ -544,7 +545,7 @@ async fn repository(reg: &Reg, name: &str) -> registry_store::Repository {
         .unwrap()
 }
 
-/// Code review 9.2 F-B4: General edits the compat of a released version
+/// Code review 9.2 F344: General edits the compat of a released version
 /// (a retroactive bound); the live mirror follows it for a version the
 /// proxy fetched as for one it did not, as Pkg reading General would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,7 +588,7 @@ async fn review_a_fetched_version_follows_generals_current_compat() {
     }
 }
 
-/// Code review 9.2 F-B6: a proxy declared `serve_then_scan` streams the
+/// Code review 9.2 F366: a proxy declared `serve_then_scan` streams the
 /// upstream's bytes at once, checked against the tree hash its registry
 /// names as they go: bytes of another tree are cut off before their end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -638,7 +639,7 @@ async fn review_serve_then_scan_checks_the_tree_hash() {
     }
 }
 
-/// Code review 9.2 F-B1: a virtual whose proxy member cannot make its
+/// Code review 9.2 F342: a virtual whose proxy member cannot make its
 /// first sync answers with that member's error, never a registry list
 /// without it or with an empty registry under a hosted-style UUID in its
 /// place (Pkg installs the registries a first read lists, then only
@@ -687,7 +688,7 @@ async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
     for b in backends() {
         let g = general().await;
         // General packages that would stand in for hosted ones (code
-        // review 9.2 V7: shadowing holds in a dated view too).
+        // review 9.2 F355: shadowing holds in a dated view too).
         let utils_9 = g.up.add(&Pkg::new(
             "AcmeUtils",
             "8b9c0d1e-2f3a-4b4c-9d5e-6f7a8b9c0d1e",
@@ -828,7 +829,7 @@ async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
     }
 }
 
-/// Code review 9.2 F-B3: a registry's parse runs off the async runtime.
+/// Code review 9.2 F346: a registry's parse runs off the async runtime.
 /// On a runtime of one thread, a task ticking every few milliseconds
 /// keeps ticking while the first sync parses a registry that takes the
 /// better part of a second to parse; parsed on the runtime's thread, it

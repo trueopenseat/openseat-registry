@@ -128,7 +128,7 @@ pub fn artifact_hash(package: &str) -> Option<&str> {
 
 /// Whether `name` starts an artifact pseudo-package name: the prefix,
 /// then at most a tree hash's lowercase hex digits. An allowlist names
-/// artifacts with it (`artifact-*`; code review 9.2 E2).
+/// artifacts with it (`artifact-*`; code review 9.2 F349).
 pub fn artifact_name_prefix(name: &str) -> bool {
     name.strip_prefix(ARTIFACT_PREFIX).is_some_and(|h| {
         h.len() <= 40

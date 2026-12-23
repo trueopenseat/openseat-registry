@@ -121,7 +121,8 @@ impl FakePkgServer {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
     }
 
-    /// Requests of `path` (e.g. `/registries`, `/artifact/<hash>`).
+    /// Requests of `path` (e.g. `/registries`, `/artifact/<hash>`; a HEAD
+    /// of an artifact as `HEAD /artifact/<hash>`).
     pub fn hits(&self, path: &str) -> usize {
         self.inner
             .hits
@@ -215,8 +216,19 @@ async fn file(
     serve(&inner, format!("/package/{uuid}/{hash}"), &hash).await
 }
 
-async fn artifact(State(inner): State<Arc<Inner>>, Path(hash): Path<String>) -> Response {
-    serve(&inner, format!("/artifact/{hash}"), &hash).await
+/// A HEAD counts apart (`HEAD /artifact/<hash>`): the proxy asks whether
+/// the upstream has an artifact before observing it (code review 9.2 F345).
+async fn artifact(
+    State(inner): State<Arc<Inner>>,
+    method: axum::http::Method,
+    Path(hash): Path<String>,
+) -> Response {
+    let path = if method == axum::http::Method::HEAD {
+        format!("HEAD /artifact/{hash}")
+    } else {
+        format!("/artifact/{hash}")
+    };
+    serve(&inner, path, &hash).await
 }
 
 pub const EX: &str = "4bd1f9c2-6a3e-4c5d-8e7f-0a1b2c3d4e5f";
@@ -240,7 +252,7 @@ impl General {
 
 /// The host an artifact's `Artifacts.toml` names as its download (Pkg's
 /// own fallback when a Pkg server refuses the artifact; code review 9.2
-/// V1): it counts requests, and serves the artifact's bytes only when
+/// F341): it counts requests, and serves the artifact's bytes only when
 /// told to (else `404`, as a host the deployment's egress refuses).
 #[derive(Clone)]
 pub struct FallbackHost {

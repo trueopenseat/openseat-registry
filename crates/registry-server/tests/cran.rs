@@ -1539,7 +1539,7 @@ async fn a_synced_proxy_serves_its_root_at_once_and_prescans_known_names() {
     }
 }
 
-/// Code review 9.2 F-B12: a later index sync (the scheduled `proxy.sync`
+/// Code review 9.2 F347: a later index sync (the scheduled `proxy.sync`
 /// job's) leaves the root to the render job it queues, as before story
 /// 9.2: it renders no root itself, so a changed sync renders the root
 /// once. Only a proxy's first sync renders its root before counting as

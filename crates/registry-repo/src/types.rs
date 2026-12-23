@@ -1515,7 +1515,7 @@ pub struct MemberRoot {
     /// the day), allowlists applied: a quarantined package still holds its
     /// name and identity.
     pub claimed: Vec<(String, String)>,
-    /// Whether the member is a proxy (code review 9.2 F-B1): its
+    /// Whether the member is a proxy (code review 9.2 F342): its
     /// registry's identity is its upstream's, known only from its parts,
     /// so a proxy member whose parts carry none lists no registry.
     pub proxy: bool,

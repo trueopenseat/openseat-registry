@@ -35,7 +35,7 @@ pub fn registry_uuid(ctx: &RenderCtx) -> String {
 
 /// A TOML basic string.
 /// A TOML key: bare when it may be (every Julia package name, so hosted
-/// output is unchanged), else quoted (code review 9.2 F-B7: a proxy's
+/// output is unchanged), else quoted (code review 9.2 F367: a proxy's
 /// dependency names are its upstream's table keys, any string).
 fn toml_key(s: &str) -> String {
     if !s.is_empty()
@@ -477,7 +477,7 @@ pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
 /// is a proxy member whose parts name no registry (nothing synced or
 /// fetched yet, or nothing its allowlists let through): its registry is
 /// its upstream's, and a hosted-style one in its place would be the one
-/// Pkg keeps (code review 9.2 F-B1).
+/// Pkg keeps (code review 9.2 F342).
 pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Doc>, String> {
     let mut docs = Vec::new();
     let mut lines = String::new();
@@ -525,7 +525,7 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
 mod review_tests {
     use super::*;
 
-    /// Code review 9.2 F-B7: an upstream dependency name that is no bare
+    /// Code review 9.2 F367: an upstream dependency name that is no bare
     /// key is written quoted, so the file stays the TOML it says.
     #[test]
     fn a_dependency_name_that_is_no_bare_key_is_quoted() {
@@ -547,7 +547,7 @@ mod review_tests {
         assert!(text.contains("Good_1 = "), "bare as before: {text}");
     }
 
-    /// Code review 9.2 E7: with no upload times (proxied versions not
+    /// Code review 9.2 F371: with no upload times (proxied versions not
     /// fetched), the package's UUID is its lowest version's in upstream
     /// order, build versions included.
     #[test]

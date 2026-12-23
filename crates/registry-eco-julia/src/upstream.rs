@@ -169,7 +169,7 @@ fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
         .filter(|n| !n.is_empty())
         .ok_or_else(|| bad("Registry.toml has no name"))?;
     // Pkg keeps a registry under `registries/<name>` of the depot: a name
-    // is an identifier, never a path (code review 9.2 F-B8).
+    // is an identifier, never a path (code review 9.2 F368).
     if !name::valid_name(rname) {
         return Err(bad(format!(
             "Registry.toml's name {rname:?} is no registry name"
@@ -258,7 +258,7 @@ pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
                 yanked: yanked.then(String::new),
                 upload_time: None,
                 // A pre-release has one; `1.2.3+build-1` is a build
-                // (code review 9.2 E7).
+                // (code review 9.2 F371).
                 prerelease: name::upstream_version(v).is_some_and(|x| !x.pre.is_empty()),
                 facts_extra: BTreeMap::new(),
             });
@@ -308,7 +308,7 @@ impl Read for ChannelReader {
 
 impl TreeCheck {
     fn new(want: &str) -> Self {
-        // Bounded (code review 9.2 F-B10): a walk that falls behind holds
+        // Bounded (code review 9.2 F369): a walk that falls behind holds
         // the stream back rather than queueing the whole file in memory.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(TREE_CHECK_QUEUE);
         let walk = std::thread::spawn(move || {
@@ -394,7 +394,7 @@ impl UpstreamCodec for PkgServer {
         let text = String::from_utf8_lossy(body);
         // A `registries` naming no registry (empty, or an error page served
         // as 200) names no index; its body is no registry tarball (code
-        // review 9.2 F-B11).
+        // review 9.2 F365).
         let Some(line) = text
             .lines()
             .map(str::trim)
@@ -489,7 +489,7 @@ mod tests {
             c.index_redirects("http://up/x/other", body.as_bytes()),
             None
         );
-        // Code review 9.2 F-B11: naming no registry is naming no index.
+        // Code review 9.2 F365: naming no registry is naming no index.
         for none in [&b""[..], b"<html>busy</html>\n"] {
             assert_eq!(
                 c.index_redirects("http://up/x/registries", none),
@@ -498,7 +498,7 @@ mod tests {
         }
     }
 
-    /// Code review 9.2 F-B10: more chunks than the tree check queues go
+    /// Code review 9.2 F369: more chunks than the tree check queues go
     /// through it, a good tree and a bad one alike.
     #[test]
     fn a_tree_check_takes_more_chunks_than_it_queues() {
@@ -533,7 +533,7 @@ mod tests {
         crate::render::tarball(&files).unwrap()
     }
 
-    /// Code review 9.2 F-B8: Pkg makes a registry's name a depot
+    /// Code review 9.2 F368: Pkg makes a registry's name a depot
     /// directory; a name that is no identifier is refused.
     #[test]
     fn a_registry_name_is_an_identifier() {
@@ -547,7 +547,7 @@ mod tests {
         assert!(parse_registry(&registry_of(&[("Registry.toml", &reg)])).is_ok());
     }
 
-    /// Code review 9.2 E7: a build whose metadata has a hyphen is no
+    /// Code review 9.2 F371: a build whose metadata has a hyphen is no
     /// pre-release; a pre-release is.
     #[test]
     fn a_hyphen_in_build_metadata_is_no_prerelease() {

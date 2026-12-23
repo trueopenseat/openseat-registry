@@ -241,7 +241,7 @@ impl RepoType for JuliaType {
 
     fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
         // An artifact's name, or the start of one (an allowlist's
-        // `artifact-*`, code review 9.2 E2), is normal as written.
+        // `artifact-*`, code review 9.2 F349), is normal as written.
         if name::valid_name(raw) || name::artifact_name_prefix(raw) {
             Ok(raw.to_owned())
         } else {

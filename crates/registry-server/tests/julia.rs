@@ -369,7 +369,7 @@ async fn crit3_refresh_tokens_mint_access_tokens() {
         assert_eq!(uniform.3.as_deref(), Some("auth.unauthorized"));
         // Story 9.2 names a type's code in the status line (what Pkg
         // prints); the uniform 401 is the host's, before any type, and
-        // keeps its canonical status line (code review 9.2 V11).
+        // keeps its canonical status line (code review 9.2 F360).
         for path in [
             format!("{base}/registries"),
             "/default/nope/registries".to_owned(),
@@ -1051,7 +1051,7 @@ async fn review_expired_access_tokens_are_swept_after_their_retention() {
             .await
             .json());
         assert_eq!(old.len(), 1, "{b:?}");
-        // 29 days on, a second one (code review 9.2 V10); then 30 days
+        // 29 days on, a second one (code review 9.2 F359); then 30 days
         // and 2 hours on: the first expired 30 days and an hour ago, the
         // second a day and an hour ago (expired, within its retention).
         let start = registry_types::time::now_ms();

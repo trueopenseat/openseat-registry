@@ -884,7 +884,7 @@ async fn pkg_adds_from_each_member_of_a_virtual_and_no_impostor() {
         let (reg, _scan) = julia::start(b, "").await;
         julia::repo(&reg, "internal-jl", "public").await;
         julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
-        // Its compat admits the impostor's 9.0.0 (code review 9.2 V5): only
+        // Its compat admits the impostor's 9.0.0 (code review 9.2 F354): only
         // the shadowing keeps Pkg from resolving AcmeCore's UUID to it.
         let mut wide = utils("0.3.0");
         for (n, c) in &mut wide.compat {
@@ -974,7 +974,12 @@ async fn pkg_adds_from_a_dated_view_of_the_virtual() {
         reg.wait_closed(day).await;
         julia::publish(&reg, "internal-jl", &utils("0.4.0").payload("!")).await;
         let dated = format!("/default/julia@{day}");
-        let regs = julia::wait_registries(&reg, &dated, |r| r.len() == 2).await;
+        // The proxy had fetched nothing by the day: its registry, which
+        // names its upstream's identity only through what it fetched, is
+        // not listed (code review 9.2 F342), never an empty one under a
+        // hosted-style UUID.
+        let regs = julia::wait_registries(&reg, &dated, |r| r.len() == 1).await;
+        assert!(regs[0].lists("AcmeUtils", "0.3.0"));
         assert!(!regs[0].lists("AcmeUtils", "0.4.0"));
         let work = tempfile::tempdir().unwrap();
         let r = run_with_env(
@@ -1026,13 +1031,13 @@ async fn pkg_adds_from_a_dated_view_of_the_virtual() {
 /// a fresh depot's install with `403 artifact.quarantined` in Pkg's error
 /// while the artifact's own download host refuses; Pkg tries that host
 /// after the server each time, and where it answers, installs from it
-/// past the gate (code review 9.2 V1; decision F341).
+/// past the gate (code review 9.2 F341).
 #[tokio::test(flavor = "multi_thread")]
 async fn hold_versus_timeout_and_a_quarantined_artifact() {
     let Some(bin) = julia_bin() else { return };
     for b in backends() {
         // The artifact's own download URL is reachable and counts what
-        // Pkg asks of it (code review 9.2 V1): refusing at first, as an
+        // Pkg asks of it (code review 9.2 F341): refusing at first, as an
         // egress-blocked host does.
         let fallback = common::julia_upstream::FallbackHost::start().await;
         let g = common::julia_upstream::general_with_fallback(&fallback.url).await;
@@ -1093,7 +1098,7 @@ async fn hold_versus_timeout_and_a_quarantined_artifact() {
         );
         assert!(!first.ok, "{b:?}: {}", first.out);
         // It failed on the held package, not on the registry (code review
-        // 9.2 V6): the package was asked of the upstream, nothing of its
+        // 9.2 F356): the package was asked of the upstream, nothing of its
         // artifact was.
         assert!(first.out.contains("HelloArt"), "{}", first.out);
         assert!(
@@ -1155,7 +1160,7 @@ async fn hold_versus_timeout_and_a_quarantined_artifact() {
         );
         assert!(fallback.hits() > tried, "{b:?}: {}", fourth.out);
         // What happens where the download host is reachable (code review
-        // 9.2 V1, decision F341): Pkg installs the quarantined artifact
+        // 9.2 F341): Pkg installs the quarantined artifact
         // from it, past the gate. Recorded as the known behaviour; the
         // gate holds for artifacts only with egress to their hosts refused.
         fallback.serve(g.artifact_bytes.clone());
@@ -1244,7 +1249,7 @@ for (u, e) in up.pkgs
         global n += 1
     end
 end
-# Code review 9.2 V9: and nothing the mirror lists that General does not.
+# Code review 9.2 F358: and nothing the mirror lists that General does not.
 for (u, e) in mine.pkgs
     if !haskey(up.pkgs, u)
         push!(bad, "extra $(e.name)"); continue

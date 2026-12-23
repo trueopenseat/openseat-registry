@@ -1429,7 +1429,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// and the virtual's root rendered at once, so a first read lists
     /// that member's registry. A member that cannot sync now ends the read
     /// with its error (`proxy.first_fetch_pending` past the hold), never
-    /// a registry list without it (code review 9.2 F-B1: Pkg installs the
+    /// a registry list without it (code review 9.2 F342: Pkg installs the
     /// registries a first read lists and only updates those after).
     /// Every other member is refreshed in the background, as before.
     pub async fn prepare_virtual_root(&self, repo: &Repository) -> Result<()> {

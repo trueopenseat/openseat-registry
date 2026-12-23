@@ -204,7 +204,7 @@ async fn scan_latency_stays_within_its_budget_per_hold() {
     // releases the client's hold (`lease.rs`: `record_verdict`, then
     // `complete`, then the metric): the last clients can be served before
     // the last samples are recorded. Flushed until every file's first-fetch
-    // scan is there, to a deadline (code review 9.2 V2).
+    // scan is there, to a deadline (code review 9.2 F353).
     let files: usize = file.runs.iter().map(|r| r.files).sum();
     let first_fetch_scans = |h: &BTreeMap<Labels, Hist>| -> u64 {
         h.iter()

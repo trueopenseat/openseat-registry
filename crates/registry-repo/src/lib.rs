@@ -1740,7 +1740,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .0),
             (RepoKind::Proxy, settings::IndexMode::ScannedOnly) => {
                 let mut files = self.member_views(repo, pkg).await?;
-                // As in `upstream` mode (code review 9.2 F-B4): what the
+                // As in `upstream` mode (code review 9.2 F344): what the
                 // upstream says of a fetched file now, for a type that
                 // renders from it.
                 if self.repo_type(repo)?.keeps_upstream_meta() {
@@ -2401,7 +2401,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 // A fetched file keeps what the upstream says of it now
                 // (story 5.1 review F16: whether the upstream still lists
                 // it), beside its own facts: in a live view, in place of
-                // what it said at fetch time (code review 9.2 F-B4: General
+                // what it said at fetch time (code review 9.2 F344: General
                 // edits a released version's compat; dated views keep the
                 // stored copy).
                 if !u.meta.is_null()

@@ -400,7 +400,7 @@ impl Upstream {
     }
 
     /// Whether the upstream at `base` has the file at `url`, by a HEAD
-    /// (code review 9.2 F-B2): `false` when it says it has none (404 or
+    /// (code review 9.2 F345): `false` when it says it has none (404 or
     /// 410); `true` on 2xx, and when it takes no HEAD (405, 501: the
     /// fetch finds out).
     pub async fn has_file(&self, base: &str, url: &str) -> Result<bool> {
