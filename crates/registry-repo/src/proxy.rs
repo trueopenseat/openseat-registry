@@ -609,6 +609,14 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// documents, then the root's render; the sync counts as done now.
     /// `true` when anything changed (story 5.1).
     pub async fn sync_index(&self, repo: &Repository) -> Result<bool> {
+        self.sync_index_rendered(repo)
+            .await
+            .map(|(changed, _)| changed)
+    }
+
+    /// [`Repos::sync_index`], and whether it rendered the root itself
+    /// (the first sync does).
+    async fn sync_index_rendered(&self, repo: &Repository) -> Result<(bool, bool)> {
         let s = self.settings(repo)?;
         let t = self.repo_type(repo)?;
         let codec = codec(&t)?;
@@ -768,27 +776,38 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .observe_upstream_listed(repo.id, &name, &files, ob, self.clock.now())
                 .await?;
         }
-        // The root rendered before the sync counts as done (story 9.2): a
-        // read that finds the proxy synced finds what the sync listed, not
-        // the root rendered before it (a Julia registry's identity is its
-        // upstream's, known only from what the sync listed).
-        if changed
-            || self
-                .store
-                .upstream_checked_at(repo.id, SYNC_KEY)
-                .await?
-                .is_none()
-        {
+        // The first sync renders the root before it counts as done (story
+        // 9.2): a read that finds the proxy synced finds what the sync
+        // listed, not the root rendered before it (a Julia registry's
+        // identity is its upstream's, known only from what the sync
+        // listed). A failed render leaves the proxy unsynced, as a failed
+        // read of its index does: the next read tries again and is
+        // answered with the error, never with the root from before. A
+        // later sync leaves its root to the render job it queues, as it
+        // did before story 9.2, so one changed sync renders the root once
+        // (code review 9.2 F-B12).
+        let first = self
+            .store
+            .upstream_checked_at(repo.id, SYNC_KEY)
+            .await?
+            .is_none();
+        let mut ob = Outbox::new();
+        if first {
             self.render_docs(repo, None).await?;
+            // What the root's render job would do after it: the virtuals
+            // over this proxy follow its root.
+            for v in self.store.virtuals_with_member(repo.id).await? {
+                ob.job(registry_store::kinds::render_job(v, None));
+            }
+        } else {
+            ob.job(registry_store::kinds::render_job(repo.id, None));
         }
         // The sync itself, recorded as a check of the reserved name "".
-        let mut ob = Outbox::new();
-        ob.job(registry_store::kinds::render_job(repo.id, None));
         self.store
             .observe_upstream(repo.id, SYNC_KEY, &[], ob, self.clock.now())
             .await?;
         (self.notify_jobs)();
-        Ok(changed)
+        Ok((changed, first))
     }
 
     /// The `proxy.sync` handler: an upstream index read (story 5.1), or,
@@ -920,16 +939,17 @@ impl<S: Store + Send + Sync> Repos<S> {
         let this = self.clone();
         let repo_c = repo.clone();
         self.shared(repo, SYNC_KEY, async move {
-            let changed = this.sync_index(&repo_c).await?;
-            if this
-                .store
-                .index_doc(
-                    repo_c.id,
-                    &root_key(&this, &repo_c)?,
-                    crate::DEFAULT_VARIANT,
-                )
-                .await?
-                .is_none()
+            let (changed, rendered) = this.sync_index_rendered(&repo_c).await?;
+            if (changed && !rendered)
+                || this
+                    .store
+                    .index_doc(
+                        repo_c.id,
+                        &root_key(&this, &repo_c)?,
+                        crate::DEFAULT_VARIANT,
+                    )
+                    .await?
+                    .is_none()
             {
                 this.render_docs(&repo_c, None).await?;
             }

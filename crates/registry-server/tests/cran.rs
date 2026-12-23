@@ -1538,3 +1538,58 @@ async fn a_synced_proxy_serves_its_root_at_once_and_prescans_known_names() {
         up.stop();
     }
 }
+
+/// Code review 9.2 F-B12: a later index sync (the scheduled `proxy.sync`
+/// job's) leaves the root to the render job it queues, as before story
+/// 9.2: it renders no root itself, so a changed sync renders the root
+/// once. Only a proxy's first sync renders its root before counting as
+/// done. No job worker runs here, so every root render is the sync's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_later_sync_leaves_the_root_to_its_render_job() {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("praise", "1.0.0", "");
+        let dir = tempfile::tempdir().unwrap();
+        osv_db(&dir.path().join("osv-db"));
+        let cfg = config_text_timed(
+            b,
+            dir.path(),
+            &osv_scanner(&dir.path().join("osv-db")),
+            &FAST.replace("[scheduler]\n", "[scheduler]\nworkers = 0\n"),
+        )
+        .await;
+        let reg = start_text(b, dir, &cfg).await;
+        proxy(&reg, "cran-proxy", &up.url, json!({})).await;
+        // The first read holds for the first sync, which renders the root.
+        let r = reg.get("/default/cran-proxy/src/contrib/PACKAGES").await;
+        assert_eq!(r.status, StatusCode::OK, "{b:?}");
+        assert!(text(&r).contains("Package: praise"));
+        up.add_package("glue", "1.7.0", "");
+        let store = reg.state().store.clone();
+        let org = store.org_by_name("default").await.unwrap().unwrap();
+        let repo = store
+            .repository_by_name(org.id, "cran-proxy")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = reg.state().repos.aggregate_parts();
+        assert!(
+            reg.state().repos.sync_index(&repo).await.unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            reg.state().repos.aggregate_parts(),
+            before,
+            "{b:?}: the sync rendered the root itself"
+        );
+        let root = reg.jobs("index.render").await;
+        assert!(
+            root.iter()
+                .any(|j| j["payload"]["package"].is_null() && j["state"] == "queued"),
+            "{b:?}: the root's render job is queued: {root:?}"
+        );
+        reg.stop().await;
+        up.stop();
+    }
+}
