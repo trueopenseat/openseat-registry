@@ -32,6 +32,12 @@ struct Inner {
     file_delay_ms: AtomicU64,
     /// `registries` answers `503` while set (an upstream down).
     registries_down: std::sync::atomic::AtomicBool,
+    /// How long `registries` takes to answer (an upstream slower than a
+    /// hold).
+    registries_delay_ms: AtomicU64,
+    /// Lines `registries` names after its own registry (an upstream
+    /// listing several registries).
+    also_listed: Mutex<Vec<String>>,
     /// Registry files served in place of the built registry's (a
     /// recorded sample of the real General).
     raw: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
@@ -117,6 +123,17 @@ impl FakePkgServer {
         self.inner.registries_down.store(down, Ordering::SeqCst);
     }
 
+    /// `registries` answers after `ms` from each request, or once this is
+    /// set to 0.
+    pub fn delay_registries(&self, ms: u64) {
+        self.inner.registries_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// `registries` names `line` too, after its own registry.
+    pub fn also_list(&self, line: &str) {
+        self.inner.also_listed.lock().unwrap().push(line.to_owned());
+    }
+
     pub fn delay_files(&self, ms: u64) {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
     }
@@ -169,6 +186,15 @@ fn current(inner: &Inner) -> (String, Vec<u8>) {
 
 async fn registries(State(inner): State<Arc<Inner>>) -> Response {
     hit(&inner, "/registries".to_owned());
+    // Until the delay has passed, or is lifted (set to 0).
+    let started = std::time::Instant::now();
+    loop {
+        let delay = inner.registries_delay_ms.load(Ordering::SeqCst);
+        if started.elapsed().as_millis() >= u128::from(delay) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     if inner.registries_down.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -180,7 +206,12 @@ async fn registries(State(inner): State<Arc<Inner>>) -> Response {
         t.get("uuid")?.as_str().map(str::to_owned)
     });
     let uuid = raw_uuid.unwrap_or_else(|| inner.registry.lock().unwrap().uuid.clone());
-    format!("/registry/{uuid}/{hash}\n").into_response()
+    let mut text = format!("/registry/{uuid}/{hash}\n");
+    for line in inner.also_listed.lock().unwrap().iter() {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.into_response()
 }
 
 async fn registry(

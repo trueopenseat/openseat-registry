@@ -4,7 +4,9 @@
 
 use crate::dcf;
 use crate::{compare_r_versions, is_name, is_version, source_filename};
-use registry_repo::types::{FetchCheck, TypeError, UpstreamCodec, UpstreamEntry, UpstreamIndex};
+use registry_repo::types::{
+    FetchCheck, FetchRefusal, TypeError, UpstreamCodec, UpstreamEntry, UpstreamIndex,
+};
 use serde_json::{Map, Value};
 use std::io::Read;
 
@@ -280,13 +282,16 @@ impl FetchCheck for Md5Check {
         self.md5.update(chunk);
     }
 
-    fn finish(self: Box<Self>) -> Result<(), String> {
+    fn finish(self: Box<Self>) -> Result<(), FetchRefusal> {
         use md5::Digest as _;
         let got = hex::encode(self.md5.finalize());
         if got == self.expected {
             Ok(())
         } else {
-            Err(format!("MD5 {got}, the index says {}", self.expected))
+            Err(FetchRefusal::Mismatch(format!(
+                "MD5 {got}, the index says {}",
+                self.expected
+            )))
         }
     }
 }
@@ -493,7 +498,7 @@ mod tests {
         assert_eq!(c.finish(), Ok(()));
         let mut c = CranCodec.fetch_check(&meta).unwrap();
         c.update(b"other bytes");
-        assert!(c.finish().unwrap_err().contains("the index says"));
+        assert!(c.finish().unwrap_err().message().contains("the index says"));
         assert!(
             CranCodec
                 .fetch_check(&serde_json::json!({ "MD5sum": "xyz" }))

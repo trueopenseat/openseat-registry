@@ -974,13 +974,26 @@ async fn pkg_adds_from_a_dated_view_of_the_virtual() {
         reg.wait_closed(day).await;
         julia::publish(&reg, "internal-jl", &utils("0.4.0").payload("!")).await;
         let dated = format!("/default/julia@{day}");
-        // The proxy had fetched nothing by the day: its registry, which
-        // names its upstream's identity only through what it fetched, is
-        // not listed (code review 9.2 F342), never an empty one under a
-        // hosted-style UUID.
-        let regs = julia::wait_registries(&reg, &dated, |r| r.len() == 1).await;
+        // The proxy had synced by the day and fetched nothing: its
+        // registry is listed empty, under General's UUID and name, which
+        // its sync recorded (code review 9.2 F370, F342), never under a
+        // hosted-style UUID; a depot that installs it keeps General's
+        // place, so a live General cannot step in and resolve versions the
+        // day does not have.
+        let regs = julia::wait_registries(&reg, &dated, |r| r.len() == 2).await;
         assert!(regs[0].lists("AcmeUtils", "0.3.0"));
         assert!(!regs[0].lists("AcmeUtils", "0.4.0"));
+        assert_eq!(
+            regs[1].uuid,
+            registry_eco_julia::fixture::GENERAL_UUID,
+            "{b:?}"
+        );
+        let general: toml::Table = regs[1].files["Registry.toml"].parse().unwrap();
+        assert_eq!(general["name"].as_str(), Some("General"));
+        assert!(
+            general["packages"].as_table().is_some_and(|p| p.is_empty()),
+            "{b:?}: {general:?}"
+        );
         let work = tempfile::tempdir().unwrap();
         let r = run_with_env(
             &bin,
@@ -988,7 +1001,7 @@ async fn pkg_adds_from_a_dated_view_of_the_virtual() {
             &format!("{}{dated}", reg.base),
             PROXY_ADD,
             &[
-                &regs[0].uuid,
+                &format!("{},{}", regs[0].uuid, regs[1].uuid),
                 work.path().join("env").to_str().unwrap(),
                 "AcmeUtils",
             ],
@@ -1299,5 +1312,215 @@ isempty(bad) || exit(1)
         );
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// A host standing in for github.com (code review 9.2 F343): every request
+/// is counted by path and answered `404`, as a git host the deployment's
+/// egress refuses.
+struct GitHost {
+    url: String,
+    paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl GitHost {
+    async fn start() -> GitHost {
+        let paths: Arc<Mutex<Vec<String>>> = Arc::default();
+        let p = paths.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            p.lock().unwrap().push(uri.to_string());
+            async { axum::http::StatusCode::NOT_FOUND }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        GitHost { url, paths }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
+}
+
+/// A plain HTTP forwarder in front of the registry that records each
+/// request's path, status and time since it started (code review 9.2
+/// F343: what Pkg asks, and in what order).
+struct Recorder {
+    url: String,
+    seen: Arc<Mutex<Vec<(String, u16, u128)>>>,
+}
+
+impl Recorder {
+    async fn start(target: &str) -> Recorder {
+        let seen: Arc<Mutex<Vec<(String, u16, u128)>>> = Arc::default();
+        let (s, target) = (seen.clone(), target.to_owned());
+        let started = std::time::Instant::now();
+        let client = reqwest::Client::new();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let (s, target, client) = (s.clone(), target.clone(), client.clone());
+            async move {
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map_or("/".to_owned(), |p| p.to_string());
+                let mut out = client.request(req.method().clone(), format!("{target}{path}"));
+                for (k, v) in req.headers() {
+                    if k != axum::http::header::HOST {
+                        out = out.header(k, v);
+                    }
+                }
+                let r = out.send().await.unwrap();
+                let status = r.status();
+                let reason = status.canonical_reason().unwrap_or_default().to_owned();
+                s.lock()
+                    .unwrap()
+                    .push((path, status.as_u16(), started.elapsed().as_millis()));
+                let headers = r.headers().clone();
+                let body = r.bytes().await.unwrap_or_default();
+                let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+                *resp.status_mut() = status;
+                for (k, v) in &headers {
+                    if k != axum::http::header::TRANSFER_ENCODING
+                        && k != axum::http::header::CONTENT_LENGTH
+                    {
+                        resp.headers_mut().insert(k, v.clone());
+                    }
+                }
+                let _ = reason;
+                resp
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Recorder { url, seen }
+    }
+
+    fn seen(&self) -> Vec<(String, u16, u128)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+const FIRST_ADD: &str = r#"
+using Pkg
+ok = try
+    Pkg.add("Example")
+    true
+catch e
+    println("FAILED ", sprint(showerror, e))
+    false
+end
+println("ADDED ", ok)
+for r in Pkg.Registry.reachable_registries()
+    println("REGISTRY ", r.name, " ", r.uuid)
+end
+"#;
+
+/// Code review 9.2 F343: what Pkg 1.13.5 does on a fresh depot when the
+/// proxy's `/registries` answers `503 proxy.first_fetch_pending` (a first
+/// sync slower than the hold, as General's may be): after a few `503`s it
+/// git-clones General from github.com, past the proxy. github.com is a
+/// local host here (git's `insteadOf`), and every other host is behind a
+/// closed proxy port, so nothing leaves the machine. A General-scale
+/// first sync within the hold is the proposed E09 story 3's release gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_depot_whose_first_registry_read_answers_503() {
+    let Some(bin) = julia_bin() else { return };
+    for b in backends() {
+        let g = common::julia_upstream::general().await;
+        // The first sync takes as long as the test runs.
+        g.up.delay_registries(1_800_000);
+        let (reg, _scan) = julia::start(b, "").await;
+        julia::proxy(
+            &reg,
+            "general-proxy",
+            &g.up.url,
+            json!({ "first_fetch": { "hold": "1s" } }),
+        )
+        .await;
+        let front = Recorder::start(&reg.base).await;
+        let server = format!("{}/default/general-proxy", front.url);
+        assert_eq!(
+            julia::status_line(&reg, "/default/general-proxy/registries").await,
+            "HTTP/1.1 503 proxy.first_fetch_pending",
+            "{b:?}"
+        );
+        let git = GitHost::start().await;
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!("[url \"{}\"]\n\tinsteadOf = https://github.com/\n", git.url),
+        )
+        .unwrap();
+        let closed = "http://127.0.0.1:9";
+        let r = run_with_env(
+            &bin,
+            &work.path().join("depot"),
+            &server,
+            FIRST_ADD,
+            &[],
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", home.to_str().unwrap()),
+                (
+                    "GIT_CONFIG_GLOBAL",
+                    home.join(".gitconfig").to_str().unwrap(),
+                ),
+                ("HTTPS_PROXY", closed),
+                ("https_proxy", closed),
+                ("HTTP_PROXY", closed),
+                ("http_proxy", closed),
+                ("ALL_PROXY", closed),
+                ("all_proxy", closed),
+            ],
+        )
+        .await;
+        g.up.delay_registries(0);
+        let paths = git.paths();
+        let seen = front.seen();
+        record(json!({
+            "backend": format!("{b:?}"),
+            "scenario": "a fresh depot whose first /registries answers 503",
+            "ok": r.ok,
+            "git_host_paths": paths,
+            "server_requests": seen,
+        }));
+        // What Pkg 1.13.5 does (observed): it asks `/registries` again a
+        // few times, each `503`, asks nothing else of the server, then
+        // clones General from github.com with git, outside the proxy and
+        // the gate. Here that host refuses, so the add fails; where a
+        // client reaches github.com, the depot gets the genuine General,
+        // whose `repo` URLs give every package a git fallback past the
+        // gate too (F341). Only client egress limited to the registry
+        // host stops it.
+        assert!(r.ok, "{b:?}: the script itself ran: {}", r.out);
+        assert!(r.out.contains("ADDED false"), "{b:?}: {}", r.out);
+        assert!(!seen.is_empty(), "{b:?}: Pkg asked the server nothing");
+        assert!(
+            seen.iter()
+                .all(|(p, s, _)| p == "/default/general-proxy/registries" && *s == 503),
+            "{b:?}: {seen:?}"
+        );
+        assert!(
+            r.out.contains(
+                "Cloning registry from \"https://github.com/JuliaRegistries/General.git\""
+            ),
+            "{b:?}: {}",
+            r.out
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.starts_with("/JuliaRegistries/General.git/info/refs")),
+            "{b:?}: git asked {paths:?}"
+        );
+        reg.stop().await;
+        g.up.stop();
     }
 }

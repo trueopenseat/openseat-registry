@@ -337,21 +337,20 @@ impl Identity {
         }
     }
 
-    /// The registry the parts name (a proxy's: its upstream's, story
-    /// 9.2), else the hosted one of `ctx`.
-    fn of(ctx: &RenderCtx, pkgs: &[Value]) -> Self {
-        Self::upstream(ctx, pkgs).unwrap_or_else(|| Self::hosted(ctx))
-    }
-
-    /// The registry the parts name, if any part names one.
-    fn upstream(ctx: &RenderCtx, pkgs: &[Value]) -> Option<Self> {
-        pkgs.iter().map(|p| &p["registry"]).find_map(|r| {
-            let name = r["name"].as_str()?.to_owned();
-            Some(Self {
-                uuid: name::uuid(r["uuid"].as_str()?)?,
-                description: format!("{name}, as OpenSeat Registry {} mirrors it", ctx.base_path),
-                name,
-            })
+    /// The registry a render of `ctx` serves: a proxy's is its
+    /// upstream's, as its sync record keeps it (code review 9.2 F370:
+    /// pinned at the first sync, whatever its parts say), and `None` until
+    /// that sync; any other repository's is its hosted one.
+    pub fn of(ctx: &RenderCtx) -> Option<Self> {
+        let Some(record) = &ctx.upstream_index else {
+            return Some(Self::hosted(ctx));
+        };
+        let r = &record["registry"];
+        let name = r["name"].as_str()?.to_owned();
+        Some(Self {
+            uuid: name::uuid(r["uuid"].as_str()?)?,
+            description: format!("{name}, as OpenSeat Registry {} mirrors it", ctx.base_path),
+            name,
         })
     }
 }
@@ -382,7 +381,7 @@ pub fn parse_parts(parts: &[u8]) -> Result<Vec<Value>, String> {
 /// holds is left out (the earliest claim wins; then by name).
 pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let pkgs = parse_parts(parts)?;
-    let id = Identity::of(ctx, &pkgs);
+    let id = Identity::of(ctx).ok_or("a proxy that never synced has no registry")?;
     files_of(&id, pkgs.iter())
 }
 
@@ -458,9 +457,14 @@ fn parts_of(assembled: &[Doc]) -> &[u8] {
 
 /// The root documents derived from the assembled parts: the registry
 /// tarball under `registry/<uuid>/<tree-hash>` and `registries` naming it.
+/// A proxy that never synced has no registry identity yet (code review 9.2
+/// F370): its `registries` names none (a read of it is held for the first
+/// sync, then answers that sync's error, before any of this is served).
 pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
     let pkgs = parse_parts(parts_of(assembled))?;
-    let id = Identity::of(ctx, &pkgs);
+    let Some(id) = Identity::of(ctx) else {
+        return Ok(vec![registries_doc("")]);
+    };
     let files = files_of(&id, pkgs.iter())?;
     let (doc, line) = tarball_doc(&id, &files)?;
     Ok(vec![doc, registries_doc(&line)])
@@ -474,10 +478,12 @@ pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
 /// takes the highest version, so this is what keeps a public package from
 /// standing in for a private one. A member whose registry UUID an earlier
 /// member's has is left out (Pkg installs one registry per UUID), and so
-/// is a proxy member whose parts name no registry (nothing synced or
-/// fetched yet, or nothing its allowlists let through): its registry is
-/// its upstream's, and a hosted-style one in its place would be the one
-/// Pkg keeps (code review 9.2 F342).
+/// is a proxy member that never synced: its registry is its upstream's,
+/// and a hosted-style one in its place would be the one Pkg keeps (code
+/// review 9.2 F342). A synced proxy member is listed under its upstream's
+/// identity even when it lists nothing (nothing fetched yet in
+/// `scanned_only`, or nothing its allowlists let through; F370): an empty
+/// registry under the right UUID is the one Pkg should keep.
 pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Doc>, String> {
     let mut docs = Vec::new();
     let mut lines = String::new();
@@ -486,8 +492,13 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
     let mut registries: BTreeSet<String> = BTreeSet::new();
     for m in members {
         let pkgs = parse_parts(parts_of(&m.assembled))?;
-        let named = Identity::upstream(&m.ctx, &pkgs).is_some();
-        let id = Identity::of(&m.ctx, &pkgs);
+        // A proxy member's identity is its sync record's; a proxy member
+        // without one (never synced) is no registry to list.
+        let id = if m.proxy && m.ctx.upstream_index.is_none() {
+            None
+        } else {
+            Identity::of(&m.ctx)
+        };
         let kept: Vec<&Value> = pkgs
             .iter()
             .filter(|p| {
@@ -496,7 +507,9 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
                 !names.contains(n) && !uuids.contains(u)
             })
             .collect();
-        if (named || !m.proxy) && registries.insert(id.uuid.clone()) {
+        if let Some(id) = id
+            && registries.insert(id.uuid.clone())
+        {
             let files = files_of(&id, kept.into_iter())?;
             let (doc, line) = tarball_doc(&id, &files)?;
             docs.push(doc);

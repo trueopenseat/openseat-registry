@@ -46,6 +46,7 @@ fn ctx() -> RenderCtx {
         public_url: "http://r".into(),
         repo_id: String::new(),
         params: Default::default(),
+        upstream_index: None,
     }
 }
 

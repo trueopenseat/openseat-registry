@@ -465,6 +465,7 @@ mod tests {
             filename: format!("{p}-{v}.tar.gz"),
             size: 0,
             source: Default::default(),
+            upstream_meta: None,
         }
     }
 
@@ -554,6 +555,7 @@ mod tests {
             public_url: "http://a".into(),
             repo_id: String::new(),
             params: Default::default(),
+            upstream_index: None,
         };
         let f = MemberFileView {
             version: "1.0".into(),

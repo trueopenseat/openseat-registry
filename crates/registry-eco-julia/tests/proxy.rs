@@ -18,7 +18,36 @@ fn ctx(base: &str, id: &str) -> RenderCtx {
         public_url: "http://registry.test".into(),
         repo_id: id.into(),
         params: Default::default(),
+        upstream_index: None,
     }
+}
+
+/// A proxy's context once its first sync recorded General's identity
+/// (code review 9.2 F370).
+fn proxy_ctx(base: &str, id: &str) -> RenderCtx {
+    RenderCtx {
+        upstream_index: Some(json!({ "registry": { "uuid": GENERAL_UUID, "name": "General" } })),
+        ..ctx(base, id)
+    }
+}
+
+/// A proxy's context before its first sync.
+fn unsynced_ctx(base: &str, id: &str) -> RenderCtx {
+    RenderCtx {
+        upstream_index: Some(Value::Null),
+        ..ctx(base, id)
+    }
+}
+
+fn registries_lines(docs: &[Doc]) -> String {
+    String::from_utf8(
+        docs.iter()
+            .find(|d| d.key == "registries")
+            .unwrap()
+            .bytes
+            .clone(),
+    )
+    .unwrap()
 }
 
 fn general() -> UpstreamRegistry {
@@ -126,7 +155,7 @@ fn the_mirror_is_the_upstreams_registry_without_its_git_urls() {
             part(n, &files)
         })
         .collect();
-    let docs = render::derive(&ctx("/acme/general-proxy", "r1"), &assembled(&parts)).unwrap();
+    let docs = render::derive(&proxy_ctx("/acme/general-proxy", "r1"), &assembled(&parts)).unwrap();
     let reg = String::from_utf8(
         docs.iter()
             .find(|d| d.key == "registries")
@@ -194,7 +223,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
         .map(|n| part(n, &idx[*n].iter().map(observed).collect::<Vec<_>>()))
         .collect();
     let proxy_root = MemberRoot {
-        ctx: ctx(
+        ctx: proxy_ctx(
             "/acme/general-proxy",
             "0190a000-0000-7000-8000-000000000002",
         ),
@@ -236,15 +265,14 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
     assert!(all.contains_key("I/Impostor/Versions.toml"));
 }
 
-/// Code review 9.2 F342: a proxy member whose parts name no registry
-/// (never synced, nothing fetched yet in `scanned_only`, or nothing its
-/// allowlists let through) lists none: never an empty registry under a
-/// hosted-style UUID, which Pkg would install and keep in General's place.
+/// Code review 9.2 F342: a proxy member that never synced lists no
+/// registry: never an empty registry under a hosted-style UUID, which Pkg
+/// would install and keep in General's place.
 #[test]
 fn a_proxy_member_naming_no_registry_lists_none() {
     let t = JuliaType::new();
     let hosted = ctx("/acme/internal-jl", "0190a000-0000-7000-8000-000000000001");
-    let proxy = ctx(
+    let proxy = unsynced_ctx(
         "/acme/general-proxy",
         "0190a000-0000-7000-8000-000000000002",
     );
@@ -272,6 +300,63 @@ fn a_proxy_member_naming_no_registry_lists_none() {
     assert!(lines.contains(&render::registry_uuid(&hosted)), "{lines}");
     assert!(!lines.contains(&render::registry_uuid(&proxy)), "{lines}");
     assert_eq!(docs.len(), 2, "one registry tarball and `registries`");
+    // Its own path names no registry either.
+    let own = render::derive(&proxy, &assembled(&[])).unwrap();
+    assert_eq!(own.len(), 1, "`registries` alone");
+    assert_eq!(registries_lines(&own), "");
+}
+
+/// Code review 9.2 F370: a proxy's registry is the one its sync record
+/// keeps, whatever its parts say: listed in a virtual under General's
+/// UUID and name even with nothing in it (`scanned_only` with nothing
+/// published, or an allowlist letting nothing through), on its own path
+/// too, and under the recorded identity when a part names another.
+#[test]
+fn a_synced_proxy_member_lists_its_registry_even_when_empty() {
+    let t = JuliaType::new();
+    let hosted = ctx("/acme/internal-jl", "0190a000-0000-7000-8000-000000000001");
+    let proxy = proxy_ctx(
+        "/acme/general-proxy",
+        "0190a000-0000-7000-8000-000000000002",
+    );
+    let member = |ctx: &RenderCtx, proxy, parts: &[Vec<u8>]| MemberRoot {
+        ctx: ctx.clone(),
+        assembled: assembled(parts),
+        claimed: Vec::new(),
+        proxy,
+    };
+    let docs = t
+        .derive_virtual_root(
+            &ctx("/acme/julia", "v"),
+            &[member(&hosted, false, &[]), member(&proxy, true, &[])],
+        )
+        .unwrap();
+    let lines = registries_lines(&docs);
+    let lines: Vec<&str> = lines.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].starts_with(&format!("/registry/{GENERAL_UUID}/")));
+    let general_key = lines[1].trim_start_matches('/');
+    let gen_docs: Vec<Doc> = docs
+        .iter()
+        .filter(|d| d.key == general_key)
+        .cloned()
+        .collect();
+    let files = files_of(&gen_docs, "registry/");
+    assert_eq!(files.len(), 1, "Registry.toml alone: {files:?}");
+    assert!(files["Registry.toml"].contains("name = \"General\""));
+    // A part naming another registry (a stale claim) does not move it.
+    let mut stale: Value = serde_json::from_slice(&part(
+        "Dep",
+        &index()["Dep"].iter().map(observed).collect::<Vec<_>>(),
+    ))
+    .unwrap();
+    stale["registry"] = json!({ "uuid": "11111111-2222-4333-8444-555555555555", "name": "Other" });
+    let own = render::derive(&proxy, &assembled(&[stale.to_string().into_bytes()])).unwrap();
+    assert!(
+        registries_lines(&own).starts_with(&format!("/registry/{GENERAL_UUID}/")),
+        "{}",
+        registries_lines(&own)
+    );
 }
 
 #[test]
@@ -285,6 +370,7 @@ fn an_artifact_is_its_tree_and_a_dated_view_keeps_the_registry_name() {
         filename: format!("{version}.tar.gz"),
         size: bytes.len() as u64,
         source,
+        upstream_meta: None,
     };
     let a = ArchiveReader::from_bytes(bytes.clone());
     let v = t.validate(&up(UploadSource::Upstream, &hash), &a).unwrap();
@@ -339,7 +425,7 @@ fn a_fetched_tarball_is_checked_against_its_tree_hash() {
     };
     assert_eq!(check(&good), Ok(()));
     let bad = json!({ "git_tree_sha1": "0123456789abcdef0123456789abcdef01234567" });
-    assert!(check(&bad).unwrap_err().contains("tree hash"));
+    assert!(check(&bad).unwrap_err().message().contains("tree hash"));
     assert!(PkgServer.fetch_check(&json!({})).is_none());
     // An upstream version Pkg registries hold, build included, validates
     // as fetched; with no Project.toml too.
@@ -351,6 +437,7 @@ fn a_fetched_tarball_is_checked_against_its_tree_hash() {
         filename: "Example-0.3.0+1.tar.gz".into(),
         size: 1,
         source: UploadSource::Upstream,
+        upstream_meta: None,
     };
     let v = t
         .validate(&up, &ArchiveReader::from_bytes(built.tarball()))
@@ -360,8 +447,24 @@ fn a_fetched_tarball_is_checked_against_its_tree_hash() {
     let v = t
         .validate(&up, &ArchiveReader::from_bytes(bare.clone()))
         .unwrap();
-    let facts = t.facts(&v, &ArchiveReader::from_bytes(bare)).unwrap();
+    let facts = t
+        .facts(&v, &ArchiveReader::from_bytes(bare.clone()))
+        .unwrap();
     assert!(facts["extra"]["git_tree_sha1"].is_string());
+    // Code review 9.2 F352: with no UUID of its own, a proxied package's
+    // purl carries the one its registry entry names.
+    let observed = UploadInput {
+        upstream_meta: Some(json!({ "uuid": EX, "git_tree_sha1": tree_hash_of(&bare) })),
+        ..up.clone()
+    };
+    let v = t
+        .validate(&observed, &ArchiveReader::from_bytes(bare))
+        .unwrap();
+    assert_eq!(v.purl, format!("pkg:julia/Example@0.3.0+1?uuid={EX}"));
+    assert_eq!(
+        registry_eco_julia::name::purl_uuid(&v.purl).as_deref(),
+        Some(EX)
+    );
 }
 
 /// Code review 9.2 F349: an allowlist admits a Julia virtual's artifacts
@@ -390,6 +493,7 @@ fn an_allowlist_admits_artifacts_by_their_prefix() {
             filename: format!("{raw}-1.0.0.tar.gz"),
             size: 1,
             source: UploadSource::Client,
+            upstream_meta: None,
         };
         let a = ArchiveReader::from_bytes(Pkg::new("X", EX, "1.0.0").tarball());
         assert_eq!(t.validate(&up, &a).unwrap_err().code, "julia.invalid_name");

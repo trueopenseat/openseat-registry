@@ -90,6 +90,7 @@ fn starlark_against_native() {
         public_url: "http://registry.test".into(),
         repo_id: String::new(),
         params: Default::default(),
+        upstream_index: None,
     };
     let mut rows = Vec::new();
     let mut row =
@@ -112,6 +113,7 @@ fn starlark_against_native() {
         filename: "demo-1.0.tar.gz".into(),
         size: 0,
         source: Default::default(),
+        upstream_meta: None,
     };
     for members in [2usize, 500] {
         let mut entries: Vec<(String, Vec<u8>)> = vec![(

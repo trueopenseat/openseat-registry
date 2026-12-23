@@ -24,6 +24,7 @@ fn up_as(name: &str, version: &str, bytes: Vec<u8>) -> (UploadInput, ArchiveRead
             filename: registry_eco_julia::tarball_name(name, version),
             size: bytes.len() as u64,
             source: UploadSource::Client,
+            upstream_meta: None,
         },
         ArchiveReader::from_bytes(bytes),
     )
@@ -61,6 +62,7 @@ fn ctx() -> RenderCtx {
         public_url: "http://127.0.0.1:1".into(),
         repo_id: "0190a000-0000-7000-8000-000000000001".into(),
         params: Default::default(),
+        upstream_index: None,
     }
 }
 
@@ -342,6 +344,7 @@ fn registry_names_are_words_that_do_not_collide() {
         public_url: "http://127.0.0.1:1".into(),
         repo_id: id.into(),
         params: Default::default(),
+        upstream_index: None,
     };
     let one = at("/a-b/c", "0190a000-0000-7000-8000-000000000001");
     let two = at("/a/b-c", "0190a000-0000-7000-8000-000000000002");

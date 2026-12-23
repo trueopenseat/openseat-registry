@@ -443,6 +443,7 @@ mod tests {
             public_url: "http://reg.test".into(),
             repo_id: String::new(),
             params: Default::default(),
+            upstream_index: None,
         }
     }
 

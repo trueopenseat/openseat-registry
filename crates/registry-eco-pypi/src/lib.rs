@@ -400,6 +400,7 @@ mod tests {
                 filename: filename.into(),
                 size: bytes.len() as u64,
                 source: UploadSource::Client,
+                upstream_meta: None,
             },
             ArchiveReader::from_bytes(bytes.to_vec()),
         )

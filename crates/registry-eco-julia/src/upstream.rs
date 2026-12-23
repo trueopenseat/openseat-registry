@@ -13,7 +13,10 @@
 //! is kept. Pure, as every codec is: the host does the HTTP.
 
 use crate::{name, tarball_name, tree};
-use registry_repo::types::{FetchCheck, TypeError, UpstreamCodec, UpstreamEntry, UpstreamIndex};
+use registry_repo::types::{
+    FetchCheck, FetchRefusal, IndexRedirects, TypeError, UpstreamCodec, UpstreamEntry,
+    UpstreamIndex,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -182,6 +185,19 @@ fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
 
 /// Parses a registry tarball into the entries of every version it lists.
 pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
+    parse_registry_pinned(body, None).map(|(index, _)| index)
+}
+
+/// [`parse_registry`], and the registry's identity as a proxy's sync
+/// record keeps it (`{"registry": {"uuid", "name"}}`; code review 9.2
+/// F370). `pinned` is the record kept already: a registry of another UUID
+/// is refused (`julia.bad_registry`), since a proxy mirrors one registry
+/// for good (Pkg keeps a registry by its UUID; mirroring another takes a
+/// new proxy). Its name follows the upstream.
+pub fn parse_registry_pinned(
+    body: &[u8],
+    pinned: Option<&Value>,
+) -> Result<(UpstreamIndex, Value), TypeError> {
     let files = unpack(body)?;
     let reg: toml::Table = files
         .get("Registry.toml")
@@ -189,9 +205,19 @@ pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         .parse()
         .map_err(|e| bad(format!("Registry.toml: {e}")))?;
     let id = identity(&reg)?;
+    if let Some(was) = pinned.and_then(|p| p["registry"]["uuid"].as_str())
+        && id["uuid"].as_str() != Some(was)
+    {
+        return Err(bad(format!(
+            "the upstream's registry is {} ({}), not {was}, the one this proxy mirrors: mirroring another registry takes a new proxy",
+            id["name"].as_str().unwrap_or_default(),
+            id["uuid"].as_str().unwrap_or_default(),
+        )));
+    }
+    let record = json!({ "registry": id });
     let mut out = UpstreamIndex::new();
     let Some(packages) = reg.get("packages").and_then(toml::Value::as_table) else {
-        return Ok(out);
+        return Ok((out, record));
     };
     for (uuid, p) in packages {
         let (Some(uuid), Some(pname), Some(path)) = (
@@ -267,7 +293,7 @@ pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
             out.insert(pname.to_owned(), entries);
         }
     }
-    Ok(out)
+    Ok((out, record))
 }
 
 /// How many chunks a tree check queues for its walk before the stream
@@ -338,21 +364,25 @@ impl FetchCheck for TreeCheck {
         }
     }
 
-    fn finish(mut self: Box<Self>) -> Result<(), String> {
+    /// A tree the walker refuses is [`FetchRefusal::Unaccepted`] (code
+    /// review 9.2 F348): `validate` runs the same walker and refuses it
+    /// under its own code; only a tree hash that differs is a mismatch.
+    fn finish(mut self: Box<Self>) -> Result<(), FetchRefusal> {
         drop(self.tx.take());
         let got = self
             .walk
             .take()
-            .ok_or("no tree hash")?
+            .ok_or_else(|| FetchRefusal::Unaccepted("no tree hash".to_owned()))?
             .join()
-            .map_err(|_| "the tree hash failed".to_owned())??;
+            .map_err(|_| FetchRefusal::Unaccepted("the tree hash failed".to_owned()))?
+            .map_err(FetchRefusal::Unaccepted)?;
         if got == self.want {
             Ok(())
         } else {
-            Err(format!(
+            Err(FetchRefusal::Mismatch(format!(
                 "its tree hash is {got}, the upstream names {}",
                 self.want
-            ))
+            )))
         }
     }
 }
@@ -388,32 +418,55 @@ impl UpstreamCodec for PkgServer {
     }
 
     /// `registries` names the registry tarball to read: its first line,
-    /// under the server's base (Pkg builds `$server$line`).
-    fn index_redirects(&self, url: &str, body: &[u8]) -> Option<Vec<String>> {
+    /// under the server's base (Pkg builds `$server$line`). How many
+    /// registries it names is reported too: a proxy mirrors the first only
+    /// (code review 9.2 F364).
+    fn index_redirects(&self, url: &str, body: &[u8]) -> Option<IndexRedirects> {
         let base = url.strip_suffix("/registries")?;
         let text = String::from_utf8_lossy(body);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("/registry/"))
+            .collect();
+        let listed = lines.len();
         // A `registries` naming no registry (empty, or an error page served
         // as 200) names no index; its body is no registry tarball (code
         // review 9.2 F365).
-        let Some(line) = text
-            .lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("/registry/"))
-        else {
-            return Some(Vec::new());
+        let none = IndexRedirects {
+            hrefs: Vec::new(),
+            listed,
+        };
+        let Some(line) = lines.first() else {
+            return Some(none);
         };
         let mut segs = line.trim_start_matches("/registry/").split('/');
         let (Some(u), Some(h), None) = (segs.next(), segs.next(), segs.next()) else {
-            return Some(Vec::new());
+            return Some(none);
         };
         if name::uuid(u).is_none() || !name::tree_hash(h) {
-            return Some(Vec::new());
+            return Some(none);
         }
-        Some(vec![format!("{base}{line}")])
+        Some(IndexRedirects {
+            hrefs: vec![format!("{base}{line}")],
+            listed,
+        })
     }
 
     fn parse_index(&self, body: &[u8]) -> Result<UpstreamIndex, TypeError> {
         parse_registry(body)
+    }
+
+    /// The registry's identity goes with the sync record, and a registry
+    /// of another UUID than the one recorded is refused (code review 9.2
+    /// F370).
+    fn parse_index_meta(
+        &self,
+        _url: &str,
+        body: &[u8],
+        pinned: Option<&Value>,
+    ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
+        parse_registry_pinned(body, pinned).map(|(index, record)| (index, Some(record)))
     }
 
     fn max_doc(&self) -> Option<u64> {
@@ -475,26 +528,28 @@ mod tests {
         let body = format!(
             "/registry/23338594-aafe-5451-b93e-139f81909106/{h}\n/registry/11111111-2222-4333-8444-555555555555/{h}\n"
         );
+        // Code review 9.2 F364: the first read, both counted.
         assert_eq!(
             c.index_redirects("http://up/x/registries", body.as_bytes()),
-            Some(vec![format!(
-                "http://up/x/registry/23338594-aafe-5451-b93e-139f81909106/{h}"
-            )])
+            Some(IndexRedirects {
+                hrefs: vec![format!(
+                    "http://up/x/registry/23338594-aafe-5451-b93e-139f81909106/{h}"
+                )],
+                listed: 2,
+            })
         );
-        assert_eq!(
-            c.index_redirects("http://up/x/registries", b"/registry/../../etc\n"),
-            Some(Vec::new())
-        );
+        let hrefs = |b: &[u8]| {
+            c.index_redirects("http://up/x/registries", b)
+                .map(|r| r.hrefs)
+        };
+        assert_eq!(hrefs(b"/registry/../../etc\n"), Some(Vec::new()));
         assert_eq!(
             c.index_redirects("http://up/x/other", body.as_bytes()),
             None
         );
         // Code review 9.2 F365: naming no registry is naming no index.
         for none in [&b""[..], b"<html>busy</html>\n"] {
-            assert_eq!(
-                c.index_redirects("http://up/x/registries", none),
-                Some(Vec::new())
-            );
+            assert_eq!(hrefs(none), Some(Vec::new()));
         }
     }
 
@@ -522,7 +577,60 @@ mod tests {
         };
         assert!(bytes.len() > TREE_CHECK_QUEUE * 4);
         assert_eq!(run(&hash), Ok(()));
-        assert!(run("0123456789abcdef0123456789abcdef01234567").is_err());
+        assert!(matches!(
+            run("0123456789abcdef0123456789abcdef01234567"),
+            Err(FetchRefusal::Mismatch(_))
+        ));
+    }
+
+    /// Code review 9.2 F348: a tree the walker refuses (case twins) is
+    /// one this registry does not take, no mismatch of its tree hash.
+    #[test]
+    fn a_tree_the_walker_refuses_is_unaccepted_not_a_mismatch() {
+        let bytes = crate::fixture::tgz(&[
+            crate::fixture::file("include/Foo.h", "a\n"),
+            crate::fixture::file("include/foo.h", "b\n"),
+        ]);
+        let mut c = PkgServer
+            .fetch_check(&json!({ "git_tree_sha1": "0123456789abcdef0123456789abcdef01234567" }))
+            .unwrap();
+        c.update(&bytes);
+        assert!(
+            matches!(c.finish(), Err(FetchRefusal::Unaccepted(_))),
+            "a refused tree"
+        );
+    }
+
+    /// Code review 9.2 F370: the registry's identity is reported for the
+    /// sync record, and a registry of another UUID than the one recorded
+    /// is refused; another name is taken.
+    #[test]
+    fn a_proxy_mirrors_the_registry_its_first_sync_recorded() {
+        let general = "23338594-aafe-5451-b93e-139f81909106";
+        let other = "11111111-2222-4333-8444-555555555555";
+        let reg = |name: &str, uuid: &str| {
+            registry_of(&[(
+                "Registry.toml",
+                &format!("name = \"{name}\"\nuuid = \"{uuid}\"\n[packages]\n"),
+            )])
+        };
+        let (_, record) = PkgServer
+            .parse_index_meta("u", &reg("General", general), None)
+            .unwrap();
+        let record = record.unwrap();
+        assert_eq!(
+            record,
+            json!({ "registry": { "uuid": general, "name": "General" } })
+        );
+        let e = PkgServer
+            .parse_index_meta("u", &reg("General", other), Some(&record))
+            .unwrap_err();
+        assert_eq!(e.code, "julia.bad_registry");
+        assert!(e.message.contains(other), "{}", e.message);
+        let (_, renamed) = PkgServer
+            .parse_index_meta("u", &reg("General2", general), Some(&record))
+            .unwrap();
+        assert_eq!(renamed.unwrap()["registry"]["name"], "General2");
     }
 
     fn registry_of(files: &[(&str, &str)]) -> Vec<u8> {

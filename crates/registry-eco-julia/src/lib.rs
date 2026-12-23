@@ -207,6 +207,9 @@ fn validate_upstream(
     let w = walk(archive)?;
     // The UUID its project file gives, read as plain TOML: an upstream
     // project may carry what a hosted upload may not (a build version).
+    // An old package whose project names none (or that has no project
+    // file) is the package its registry entry names (code review 9.2
+    // F352): every Julia purl carries its package's UUID.
     let uuid = w
         .project
         .as_ref()
@@ -214,6 +217,12 @@ fn validate_upstream(
         .and_then(|t| {
             t.get("uuid")
                 .and_then(toml::Value::as_str)
+                .and_then(name::uuid)
+        })
+        .or_else(|| {
+            up.upstream_meta
+                .as_ref()
+                .and_then(|m| m["uuid"].as_str())
                 .and_then(name::uuid)
         });
     let purl = match uuid {
@@ -403,6 +412,13 @@ impl RepoType for JuliaType {
 
     fn keeps_upstream_meta(&self) -> bool {
         true
+    }
+
+    /// A fetched version's UUID, tree hash and registry are its bytes'
+    /// (code review 9.2 F344, amended): a live view keeps them as fetched
+    /// and follows the upstream's current deps, compat and yank.
+    fn pinned_upstream_meta(&self) -> &[&str] {
+        &["uuid", "git_tree_sha1", "registry"]
     }
 
     /// Pkg prints a failed download's status line and never its body: the

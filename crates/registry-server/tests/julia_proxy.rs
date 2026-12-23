@@ -906,3 +906,290 @@ async fn review_a_registry_parses_off_the_async_runtime() {
     reg.stop().await;
     up.stop();
 }
+
+/// The sync record of a proxy (code review 9.2 F370, F364): what its last
+/// index sync kept of the upstream's index.
+async fn sync_record(reg: &Reg, name: &str) -> Option<serde_json::Value> {
+    use registry_store::UpstreamRepo;
+    let repo = repository(reg, name).await;
+    reg.state()
+        .store
+        .upstream_file(repo.id, "", "", "")
+        .await
+        .unwrap()
+        .map(|f| f.meta)
+}
+
+/// Code review 9.2 F348: an upstream tarball whose tree the walker does
+/// not take (case twins, which Pkg unpacks) is no digest mismatch: it is
+/// fetched once, rejected under the type's own code (`julia.bad_tarball`
+/// on the `decision.rejected` event), and never fetched again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_a_tree_the_walker_refuses_is_rejected_under_its_own_code() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let tree = g.tree("Dep", "0.1.0").to_owned();
+        g.up.swap(
+            &tree,
+            tgz(&[
+                file(
+                    "Project.toml",
+                    &format!("name = \"Dep\"\nuuid = \"{DEP}\"\nversion = \"0.1.0\"\n"),
+                ),
+                file("include/Foo.h", "a\n"),
+                file("include/foo.h", "b\n"),
+            ]),
+        );
+        let path = format!("/default/general-proxy/package/{DEP}/{tree}");
+        let r = get_settled(&reg, &path).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{b:?}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let d = reg
+            .wait_file_state("general-proxy", "Dep", "0.1.0", "rejected")
+            .await;
+        assert_eq!(d["reason"], "artifact.invalid", "{b:?}: {d}");
+        let rejected: Vec<serde_json::Value> = reg
+            .events(0)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "decision.rejected" && e["payload"]["decision_id"] == d["id"])
+            .collect();
+        assert_eq!(rejected.len(), 1, "{b:?}: {rejected:?}");
+        assert_eq!(
+            rejected[0]["payload"]["type_code"], "julia.bad_tarball",
+            "{rejected:?}"
+        );
+        // Asked again: refused at once, from the record; one fetch in all.
+        assert_eq!(reg.get(&path).await.status, StatusCode::NOT_FOUND);
+        reg.settle().await;
+        assert_eq!(g.up.hits(&format!("/package/{DEP}/{tree}")), 1, "{b:?}");
+        let fetches: Vec<serde_json::Value> = reg
+            .jobs("proxy.fetch")
+            .await
+            .into_iter()
+            .filter(|j| j["payload"]["package"] == "Dep")
+            .collect();
+        assert!(
+            fetches.iter().all(|j| {
+                j["state"] == "done" && !j["last_error"].to_string().contains("digest")
+            }),
+            "{b:?}: {fetches:?}"
+        );
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// Code review 9.2 F344, amended: General re-points a fetched version at
+/// another tree and edits its compat, then yanks it. The live mirror
+/// follows the compat and the yank but keeps the tree the stored bytes
+/// have, still served; the day's view keeps what General said when the
+/// proxy fetched it, though General had changed it by the day's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_a_fetched_version_keeps_the_tree_it_was_fetched_with() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, clock) = start(b, &julia::scanner(), midnight() + 22 * HOUR).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let stored = g.tree("Example", "0.2.0").to_owned();
+        let path = format!("/default/general-proxy/package/{EX}/{stored}");
+        assert_eq!(reg.get(&path).await.status, StatusCode::OK, "{b:?}");
+        reg.wait_file_state("general-proxy", "Example", "0.2.0", "published")
+            .await;
+        reg.settle().await;
+        let compat_of = |r: &julia::Registry| {
+            r.files["E/Example/Compat.toml"]
+                .parse::<toml::Table>()
+                .ok()
+                .and_then(|c| c["0.2.0"]["Dep"].as_str().map(str::to_owned))
+        };
+        let at_fetch =
+            julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let at_fetch = compat_of(&at_fetch[0]).expect("a compat for Dep");
+        // Later that day, General re-points it, caps its Dep and yanks it.
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let mut files = g.up.registry_files();
+        let versions = String::from_utf8(files["E/Example/Versions.toml"].clone()).unwrap();
+        let repointed = versions.replace(
+            &format!("git-tree-sha1 = \"{stored}\""),
+            &format!("git-tree-sha1 = \"{other}\"\nyanked = true"),
+        );
+        assert_ne!(repointed, versions);
+        files.insert("E/Example/Versions.toml".into(), repointed.into_bytes());
+        files
+            .get_mut("E/Example/Compat.toml")
+            .unwrap()
+            .extend_from_slice(b"\n[\"0.2.0\"]\nDep = \"0.1.7\"\n");
+        g.up.serve_registry_files(files);
+        clock.set(midnight() + 22 * HOUR + HOUR / 2);
+        let repo = repository(&reg, "general-proxy").await;
+        assert!(
+            reg.state().repos.sync_index(&repo).await.unwrap(),
+            "changed"
+        );
+        let live = julia::wait_registries(&reg, "/default/general-proxy", |r| {
+            r.len() == 1 && compat_of(&r[0]).as_deref() == Some("0.1.7")
+        })
+        .await;
+        assert_eq!(
+            live[0].tree_of("Example", "0.2.0").as_deref(),
+            Some(stored.as_str()),
+            "{b:?}: the stored tree, not the one General names now"
+        );
+        let versions: toml::Table = live[0].files["E/Example/Versions.toml"].parse().unwrap();
+        assert_eq!(
+            versions["0.2.0"]["yanked"].as_bool(),
+            Some(true),
+            "{b:?}: {versions:?}"
+        );
+        let got = reg.get(&path).await;
+        assert_eq!(got.status, StatusCode::OK, "{b:?}");
+        assert_eq!(tree_hash_of(&got.body), stored);
+        // The day's view: what General said at the fetch.
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        let dated = julia::wait_registries(&reg, &format!("/default/general-proxy@{DAY}"), |r| {
+            r.len() == 1
+        })
+        .await;
+        assert_ne!(at_fetch, "0.1.7");
+        assert_eq!(compat_of(&dated[0]), Some(at_fetch), "{b:?}");
+        assert_eq!(
+            dated[0].tree_of("Example", "0.2.0").as_deref(),
+            Some(stored.as_str())
+        );
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// Code review 9.2 F370, F364: a proxy's registry is the one its first
+/// sync recorded. The sync record keeps the upstream's identity and how
+/// many registries its `registries` names; a later upstream registry of
+/// another UUID fails the sync with `julia.bad_registry`, and the proxy
+/// goes on serving General as it was, its fetched files included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_a_proxy_keeps_the_registry_its_first_sync_pinned() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        assert_eq!(
+            sync_record(&reg, "general-proxy").await,
+            Some(json!({
+                "index": { "registry": { "uuid": GENERAL_UUID, "name": "General" } },
+                "indexes_listed": 1,
+            })),
+            "{b:?}"
+        );
+        let path = format!(
+            "/default/general-proxy/package/{EX}/{}",
+            g.tree("Example", "0.2.0")
+        );
+        assert_eq!(reg.get(&path).await.status, StatusCode::OK, "{b:?}");
+        reg.wait_file_state("general-proxy", "Example", "0.2.0", "published")
+            .await;
+        reg.settle().await;
+        let before = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
+            .await
+            .unwrap();
+        // The upstream now serves another registry.
+        let general_files = g.up.registry_files();
+        let mut files = general_files.clone();
+        let other = "11111111-2222-4333-8444-555555555555";
+        let text = String::from_utf8(files["Registry.toml"].clone()).unwrap();
+        files.insert(
+            "Registry.toml".into(),
+            text.replace(GENERAL_UUID, other).into_bytes(),
+        );
+        g.up.serve_registry_files(files);
+        let repo = repository(&reg, "general-proxy").await;
+        let e = reg.state().repos.sync_index(&repo).await.unwrap_err();
+        let detail = e.detail.clone().unwrap_or_default();
+        assert_eq!(
+            detail["type_code"], "julia.bad_registry",
+            "{b:?}: {e} {detail}"
+        );
+        assert!(
+            detail["type_message"]
+                .as_str()
+                .is_some_and(|m| m.contains(other)),
+            "{detail}"
+        );
+        reg.settle().await;
+        let after = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
+            .await
+            .unwrap();
+        assert_eq!(after[0].uuid, GENERAL_UUID, "{b:?}");
+        assert_eq!(after[0].hash, before[0].hash, "nothing changed");
+        assert_eq!(reg.get(&path).await.status, StatusCode::OK);
+        assert_eq!(
+            sync_record(&reg, "general-proxy").await.unwrap()["index"]["registry"]["uuid"],
+            GENERAL_UUID
+        );
+        // General again, listed with another registry: mirrored alone, the
+        // count recorded (and warned of).
+        g.up.serve_registry_files(general_files);
+        g.up.also_list(&format!(
+            "/registry/{other}/0123456789abcdef0123456789abcdef01234567"
+        ));
+        reg.state().repos.sync_index(&repo).await.unwrap();
+        let record = sync_record(&reg, "general-proxy").await.unwrap();
+        assert_eq!(record["indexes_listed"], 2, "{b:?}: {record}");
+        assert_eq!(record["index"]["registry"]["uuid"], GENERAL_UUID);
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// Code review 9.2 F370: a `scanned_only` proxy that has synced and
+/// published nothing is listed by the virtual under General's UUID and
+/// name, empty (Pkg keeps it, and finds General's packages there once the
+/// proxy publishes them), and so is its own path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_an_empty_synced_proxy_member_is_listed_under_its_upstreams_identity() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        julia::proxy(
+            &reg,
+            "general-proxy",
+            &g.up.url,
+            json!({ "proxy": { "index_mode": "scanned_only" } }),
+        )
+        .await;
+        julia::virtual_of(&reg, "julia", &["internal-jl", "general-proxy"]).await;
+        let repo = repository(&reg, "general-proxy").await;
+        reg.state().repos.sync_index(&repo).await.unwrap();
+        reg.settle().await;
+        let regs = julia::wait_registries(&reg, "/default/julia", |r| r.len() == 2).await;
+        assert!(regs[0].lists("AcmeCore", "0.1.0"), "{b:?}");
+        assert_eq!(regs[1].uuid, GENERAL_UUID, "{b:?}");
+        assert_eq!(registry_toml(&regs[1])["name"].as_str(), Some("General"));
+        assert!(
+            registry_toml(&regs[1])["packages"]
+                .as_table()
+                .is_some_and(|p| p.is_empty()),
+            "{b:?}: nothing published, nothing listed"
+        );
+        let own = julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        assert_eq!(own[0].uuid, GENERAL_UUID, "{b:?}");
+        reg.stop().await;
+        g.up.stop();
+    }
+}

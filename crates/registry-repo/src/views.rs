@@ -478,6 +478,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             public_url: self.public_url.clone(),
             repo_id: repo.id.to_string(),
             params: crate::repo_params(repo),
+            upstream_index: self.upstream_index(repo).await?,
         })
     }
 

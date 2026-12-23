@@ -174,6 +174,7 @@ fn archive_functions_exist_only_where_an_archive_does() {
             public_url: "http://x".into(),
             repo_id: String::new(),
             params: Default::default(),
+            upstream_index: None,
         },
         &[],
     );
@@ -190,6 +191,7 @@ fn archive_functions_exist_only_where_an_archive_does() {
                 public_url: "http://x".into(),
                 repo_id: String::new(),
                 params: Default::default(),
+                upstream_index: None,
             },
             &[],
         )
@@ -333,6 +335,7 @@ fn malformed_archives_end_in_none_or_a_limit_never_a_panic() {
         filename: "demo-1".into(),
         size: 0,
         source: Default::default(),
+        upstream_meta: None,
     };
     let mut ended = 0;
     for (name, bytes) in mutants() {

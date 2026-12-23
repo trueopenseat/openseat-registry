@@ -215,9 +215,12 @@ fn checked_stream(
                 }
                 None => {
                     let c = st.check.take()?;
-                    let done = tokio::task::spawn_blocking(move || c.finish())
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
+                    // Either kind of refusal cuts the stream (code review
+                    // 9.2 F348).
+                    let done =
+                        tokio::task::spawn_blocking(move || c.finish().map_err(|r| r.to_string()))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
                     if let Err(why) = done {
                         return Some((Err(std::io::Error::other(why)), st));
                     }
@@ -231,7 +234,9 @@ fn checked_stream(
 }
 
 /// The name an index sync is recorded under in the upstream checks: no
-/// package has it.
+/// package has it. Its one observed file, of empty version and file name,
+/// is the sync record (code review 9.2 F370, F364): `meta.index`, what the
+/// codec reported of the upstream's index, and `meta.indexes_listed`.
 const SYNC_KEY: &str = "";
 
 /// How old an index sync may be when a package it did not list is asked
@@ -662,6 +667,30 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
+    /// The sync record of a proxy's last index sync (see [`SYNC_KEY`]).
+    pub(crate) async fn sync_record(&self, repo: &Repository) -> Result<Option<Value>> {
+        Ok(self
+            .store
+            .upstream_file(repo.id, SYNC_KEY, "", "")
+            .await?
+            .map(|f| f.meta))
+    }
+
+    /// What a render context carries of a repository's upstream index
+    /// ([`crate::types::RenderCtx::upstream_index`]; code review 9.2
+    /// F370): for a proxy, what its last sync recorded (`Null` before the
+    /// first); `None` for any other repository.
+    pub(crate) async fn upstream_index(&self, repo: &Repository) -> Result<Option<Value>> {
+        if repo.kind != RepoKind::Proxy {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.sync_record(repo)
+                .await?
+                .map_or(Value::Null, |m| m["index"].clone()),
+        ))
+    }
+
     /// Reads the upstream's whole index (CRAN `PACKAGES`) and records
     /// every package whose observations changed, each with a render of its
     /// documents, then the root's render; the sync counts as done now.
@@ -700,6 +729,18 @@ impl<S: Store + Send + Sync> Repos<S> {
         // per-package listing the upstream lost takes nothing away.
         let mut missing: Vec<&str> = Vec::new();
         let max = codec.max_doc().unwrap_or(0).max(self.proxy.max_doc);
+        // What the last sync recorded of the index (code review 9.2 F370):
+        // the codec refuses an index that is another's than the one the
+        // first sync pinned.
+        let pinned = self
+            .sync_record(repo)
+            .await?
+            .map(|m| m["index"].clone())
+            .filter(|m| !m.is_null());
+        let mut reported: Option<Value> = None;
+        // How many indexes a redirecting document named, and the ones read
+        // (code review 9.2 F364).
+        let mut listed: Option<(usize, Vec<String>)> = None;
         for url in &urls {
             let Some(body) = self
                 .upstream
@@ -714,9 +755,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             // upstream's own origin only.
             let docs: Vec<(String, Vec<u8>)> = match codec.index_redirects(url, &body) {
                 None => vec![(url.clone(), body)],
-                Some(hrefs) => {
+                Some(redirects) => {
                     let mut docs = Vec::new();
-                    for href in hrefs {
+                    let read = listed.get_or_insert_with(|| (0, Vec::new()));
+                    read.0 += redirects.listed.max(redirects.hrefs.len());
+                    for href in redirects.hrefs {
                         let target = resolve(url, &href);
                         if !file_url_allowed(base, &target) || !same_origin(base, &target) {
                             tracing::warn!(repo = %repo.id, "an upstream index named off the upstream's origin was ignored");
@@ -729,6 +772,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         else {
                             return Err(unreachable(&target, "the index it names is gone"));
                         };
+                        read.1.push(crate::upstream::redact(&target));
                         docs.push((target, b));
                     }
                     if docs.is_empty() {
@@ -741,13 +785,26 @@ impl<S: Store + Send + Sync> Repos<S> {
                 found = true;
                 // Off the async runtime (code review 9.2 F346): a whole
                 // registry parses for seconds.
-                let (pt, purl) = (t.clone(), url.clone());
-                let parsed = tokio::task::spawn_blocking(move || {
-                    crate::proxy::codec(&pt).map(|c| c.parse_index_at(&purl, &body))
+                let (pt, purl, pin) = (t.clone(), url.clone(), pinned.clone());
+                let (parsed, meta) = tokio::task::spawn_blocking(move || {
+                    crate::proxy::codec(&pt).map(|c| c.parse_index_meta(&purl, &body, pin.as_ref()))
                 })
                 .await
                 .map_err(|e| unreachable(&url, e))??
-                .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
+                .map_err(|e| {
+                    // The type's own code goes with it (code review 9.2
+                    // F370: `julia.bad_registry` for a registry another
+                    // than the one the proxy mirrors).
+                    let mut err = unreachable(&url, format!("{}: {}", e.code, e.message));
+                    if let Some(d) = err.detail.as_mut() {
+                        d["type_code"] = json!(e.code);
+                        d["type_message"] = json!(e.message);
+                    }
+                    err
+                })?;
+                if reported.is_none() {
+                    reported = meta;
+                }
                 for (name, entries) in parsed {
                     let files = index.entry(name).or_default();
                     for e in entries {
@@ -761,6 +818,38 @@ impl<S: Store + Send + Sync> Repos<S> {
         if !found {
             return Err(unreachable(&urls[0], "no index"));
         }
+        // The sync record (code review 9.2 F370, F364): what the codec
+        // reported of the index, and how many indexes a redirecting
+        // document named. Kept as the observation of the reserved name "",
+        // which no package has and no listing returns.
+        let mut record = serde_json::Map::new();
+        if let Some(m) = reported.filter(|m| !m.is_null()) {
+            record.insert("index".to_owned(), m);
+        }
+        if let Some((n, read)) = &listed {
+            record.insert("indexes_listed".to_owned(), json!(n));
+            if *n > read.len() {
+                tracing::warn!(
+                    repo = %repo.id,
+                    listed = n,
+                    mirrored = ?read,
+                    index = %record.get("index").cloned().unwrap_or(serde_json::Value::Null),
+                    "the upstream names more indexes than are mirrored; only the first is"
+                );
+            }
+        }
+        let record: Vec<ObservedFile> = if record.is_empty() {
+            Vec::new()
+        } else {
+            vec![ObservedFile {
+                version: String::new(),
+                filename: String::new(),
+                url: crate::upstream::redact(&urls[0]),
+                upstream_sha256: None,
+                meta: Value::Object(record),
+                announced: registry_store::UpstreamMeta::default(),
+            }]
+        };
         let entry = |f: registry_store::UpstreamFile| UpstreamEntry {
             version: f.version,
             filename: f.filename,
@@ -857,6 +946,17 @@ impl<S: Store + Send + Sync> Repos<S> {
             .is_none();
         let mut ob = Outbox::new();
         if first {
+            // The sync record first, without counting the sync as done: the
+            // root's render reads the identity it keeps.
+            self.store
+                .observe_upstream_listed(
+                    repo.id,
+                    SYNC_KEY,
+                    &record,
+                    Outbox::new(),
+                    self.clock.now(),
+                )
+                .await?;
             self.render_docs(repo, None).await?;
             // What the root's render job would do after it: the virtuals
             // over this proxy follow its root.
@@ -868,7 +968,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         // The sync itself, recorded as a check of the reserved name "".
         self.store
-            .observe_upstream(repo.id, SYNC_KEY, &[], ob, self.clock.now())
+            .observe_upstream(repo.id, SYNC_KEY, &record, ob, self.clock.now())
             .await?;
         (self.notify_jobs)();
         Ok((changed, first))
@@ -1817,17 +1917,27 @@ impl<S: Store + Send + Sync> Repos<S> {
             None => body,
         };
         let staged = self.blobs.stage(body, self.max_upload).await?;
-        if let Some(c) = check.and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
-            && let Err(why) = c.finish()
-        {
-            self.blobs.discard(staged).await;
-            return Err(Error::new(
-                RegistryCode::ProxyUpstreamDigestMismatch,
-                "the upstream bytes differ from what its index says",
-            )
-            .with_detail(
-                json!({ "upstream": crate::upstream::redact(&file.url), "problem": why }),
-            ));
+        if let Some(c) = check.and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+            match c.finish() {
+                Ok(()) => {}
+                Err(crate::types::FetchRefusal::Mismatch(why)) => {
+                    self.blobs.discard(staged).await;
+                    return Err(Error::new(
+                        RegistryCode::ProxyUpstreamDigestMismatch,
+                        "the upstream bytes differ from what its index says",
+                    )
+                    .with_detail(
+                        json!({ "upstream": crate::upstream::redact(&file.url), "problem": why }),
+                    ));
+                }
+                // Code review 9.2 F348: bytes the type does not take are no
+                // mismatch. They go on to the type's validation, which
+                // refuses them under its own code and records it; the job
+                // then ends, with no fetch again.
+                Err(crate::types::FetchRefusal::Unaccepted(why)) => {
+                    tracing::info!(package, version, filename, problem = %why, "the type does not take the upstream bytes; recording its refusal");
+                }
+            }
         }
         let expect = file.upstream_sha256.as_deref().and_then(Digest::from_hex);
         let blob = match self.blobs.promote(staged, expect).await {

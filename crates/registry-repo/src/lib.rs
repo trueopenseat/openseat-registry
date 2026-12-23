@@ -597,6 +597,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             filename: names.2.to_owned(),
             size: blob.size(),
             source: types::UploadSource::Upstream,
+            upstream_meta: None,
         };
         let archive = ArchiveReader::new(Arc::new(
             self.blobs.read_promoted(&blob, self.max_upload).await?,
@@ -895,6 +896,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                 types::UploadSource::Client
             } else {
                 types::UploadSource::Upstream
+            },
+            upstream_meta: if source == Source::Upload {
+                None
+            } else {
+                upstream_meta.cloned()
             },
         };
         // A scripted type reads the archive by ranges, off the runtime; a
@@ -1583,6 +1589,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             public_url: self.public_url.clone(),
             repo_id: repo.id.to_string(),
             params: repo_params(repo),
+            upstream_index: self.upstream_index(repo).await?,
         };
         let (docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
@@ -1743,20 +1750,18 @@ impl<S: Store + Send + Sync> Repos<S> {
                 // As in `upstream` mode (code review 9.2 F344): what the
                 // upstream says of a fetched file now, for a type that
                 // renders from it.
-                if self.repo_type(repo)?.keeps_upstream_meta() {
-                    let now: BTreeMap<(String, String), serde_json::Value> = self
+                let t = self.repo_type(repo)?;
+                if t.keeps_upstream_meta() {
+                    let now: BTreeMap<(String, String), registry_store::UpstreamFile> = self
                         .store
                         .upstream_files(repo.id, pkg)
                         .await?
                         .into_iter()
-                        .filter(|u| !u.meta.is_null())
-                        .map(|u| ((u.version, u.filename), u.meta))
+                        .map(|u| ((u.version.clone(), u.filename.clone()), u))
                         .collect();
                     for f in &mut files {
-                        if let Some(meta) = now.get(&(f.version.clone(), f.filename.clone()))
-                            && let Some(facts) = f.facts.as_object_mut()
-                        {
-                            facts.insert("upstream".to_owned(), meta.clone());
+                        if let Some(u) = now.get(&(f.version.clone(), f.filename.clone())) {
+                            follow_upstream(t.as_ref(), repo, pkg, f, u);
                         }
                     }
                 }
@@ -2395,20 +2400,17 @@ impl<S: Store + Send + Sync> Repos<S> {
                 claim.insert(k, d.state);
             }
         }
+        let t = self.repo_type(repo)?;
         for u in self.store.upstream_files(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
             if let Some(member) = out.get_mut(&key) {
                 // A fetched file keeps what the upstream says of it now
                 // (story 5.1 review F16: whether the upstream still lists
                 // it), beside its own facts: in a live view, in place of
-                // what it said at fetch time (code review 9.2 F344: General
-                // edits a released version's compat; dated views keep the
-                // stored copy).
-                if !u.meta.is_null()
-                    && let Some(facts) = member.facts.as_object_mut()
-                {
-                    facts.insert("upstream".to_owned(), u.meta.clone());
-                }
+                // what it said at fetch time, but for what names its bytes
+                // (code review 9.2 F344, amended: General edits a released
+                // version's compat; dated views keep the stored copy).
+                follow_upstream(t.as_ref(), repo, pkg, member, &u);
                 continue;
             }
             let refused = match claim.get(&key) {
@@ -2452,6 +2454,52 @@ impl<S: Store + Send + Sync> Repos<S> {
             );
         }
         Ok(out.into_values().collect())
+    }
+}
+
+/// A fetched proxied file in a live view (code review 9.2 F344, amended):
+/// it reads what the upstream says of it now (`u`), its current metadata
+/// under `facts.upstream`, except the keys the type pins
+/// ([`types::RepoType::pinned_upstream_meta`]), which stay as they were
+/// stored at its fetch: the stored bytes are those. The upstream changing
+/// one is warned of, never followed (Julia: a re-pointed tree hash would
+/// list a tree the stored bytes do not have). For a type that keeps the
+/// upstream's metadata, an upstream yank is followed too.
+fn follow_upstream(
+    t: &dyn types::RepoType,
+    repo: &Repository,
+    pkg: &str,
+    f: &mut MemberFileView,
+    u: &registry_store::UpstreamFile,
+) {
+    if t.keeps_upstream_meta()
+        && let Some(reason) = &u.announced.yanked
+        && !f.yanked
+    {
+        f.yanked = true;
+        f.yank_reason = Some(reason.clone()).filter(|r| !r.is_empty());
+    }
+    if u.meta.is_null() {
+        return;
+    }
+    let mut now = u.meta.clone();
+    if let (Some(now), Some(stored)) = (now.as_object_mut(), f.facts["upstream"].as_object()) {
+        for k in t.pinned_upstream_meta() {
+            let Some(was) = stored.get(*k) else {
+                continue;
+            };
+            if now.get(*k).is_some_and(|v| v != was) {
+                tracing::warn!(
+                    repo = %repo.id, package = pkg, version = %f.version, key = *k,
+                    stored = %was, upstream = %now[*k],
+                    "the upstream changed what names a fetched file's bytes; the stored value stays"
+                );
+            }
+            now.insert((*k).to_owned(), was.clone());
+        }
+    }
+    if let Some(facts) = f.facts.as_object_mut() {
+        facts.insert("upstream".to_owned(), now);
     }
 }
 
