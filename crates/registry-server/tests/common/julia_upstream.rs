@@ -30,6 +30,8 @@ struct Inner {
     /// Bytes served in place of a hash's own.
     swapped: Mutex<BTreeMap<String, Vec<u8>>>,
     file_delay_ms: AtomicU64,
+    /// `registries` answers `503` while set (an upstream down).
+    registries_down: std::sync::atomic::AtomicBool,
     /// Registry files served in place of the built registry's (a
     /// recorded sample of the real General).
     raw: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
@@ -156,6 +158,9 @@ fn current(inner: &Inner) -> (String, Vec<u8>) {
 
 async fn registries(State(inner): State<Arc<Inner>>) -> Response {
     hit(&inner, "/registries".to_owned());
+    if inner.registries_down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let (hash, _) = current(&inner);
     let raw_uuid = inner.raw.lock().unwrap().as_ref().and_then(|f| {
         let t: toml::Table = String::from_utf8_lossy(f.get("Registry.toml")?)

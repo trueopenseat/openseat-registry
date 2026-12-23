@@ -1346,6 +1346,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 ctx: self.view_ctx(&m.repo, &View::Live).await?,
                 assembled: crate::assemble(&t.manifest().aggregates, &parts),
                 claimed,
+                proxy: m.repo.kind == RepoKind::Proxy,
             });
         }
         Ok(out)
@@ -1416,24 +1417,28 @@ impl<S: Store + Send + Sync> Repos<S> {
                 ctx,
                 assembled,
                 claimed,
+                proxy: m.repo.kind == RepoKind::Proxy,
             });
         }
         Ok(out)
     }
 
     /// Before a live virtual's root is served, for a type deriving its
-    /// root from its members' (story 9.2): a proxy member that never
-    /// synced its index is synced first, up to its hold, and the virtual's
-    /// root rendered at once, so a first read lists that member's
-    /// registry. Every other member is refreshed in the background, as
-    /// before.
+    /// root from its members' (story 9.2): every proxy member that never
+    /// synced its index is synced first, together, each up to its hold,
+    /// and the virtual's root rendered at once, so a first read lists
+    /// that member's registry. A member that cannot sync now ends the read
+    /// with its error (`proxy.first_fetch_pending` past the hold), never
+    /// a registry list without it (code review 9.2 F-B1: Pkg installs the
+    /// registries a first read lists and only updates those after).
+    /// Every other member is refreshed in the background, as before.
     pub async fn prepare_virtual_root(&self, repo: &Repository) -> Result<()> {
         let t = self.repo_type(repo)?;
         if t.derived_doc_keys().is_empty() || t.script_digest().is_some() {
             self.refresh_member_indexes(repo);
             return Ok(());
         }
-        let mut synced = false;
+        let mut unsynced = Vec::new();
         for m in self.members(repo).await? {
             if m.repo.kind == RepoKind::Proxy
                 && m.settings.index_mode == IndexMode::Upstream
@@ -1444,15 +1449,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await?
                     .is_none()
             {
-                // A member that cannot sync now leaves its registry out of
-                // this read (the other members' are served), never fails it.
-                match self.prepare_proxy_root(&m.repo).await {
-                    Ok(()) => synced = true,
-                    Err(e) => {
-                        tracing::warn!(repo = %m.repo.id, error = %e, "a proxy member's first index sync failed");
-                    }
-                }
+                unsynced.push(m.repo);
             }
+        }
+        let synced = !unsynced.is_empty();
+        let first =
+            futures_util::future::join_all(unsynced.iter().map(|r| self.prepare_proxy_root(r)))
+                .await;
+        if let Some(e) = first.into_iter().find_map(Result::err) {
+            self.refresh_member_indexes(repo);
+            return Err(e);
         }
         if synced {
             self.render_docs(repo, None).await?;

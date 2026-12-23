@@ -326,20 +326,19 @@ impl Identity {
     /// The registry the parts name (a proxy's: its upstream's, story
     /// 9.2), else the hosted one of `ctx`.
     fn of(ctx: &RenderCtx, pkgs: &[Value]) -> Self {
-        pkgs.iter()
-            .map(|p| &p["registry"])
-            .find_map(|r| {
-                let name = r["name"].as_str()?.to_owned();
-                Some(Self {
-                    uuid: name::uuid(r["uuid"].as_str()?)?,
-                    description: format!(
-                        "{name}, as OpenSeat Registry {} mirrors it",
-                        ctx.base_path
-                    ),
-                    name,
-                })
+        Self::upstream(ctx, pkgs).unwrap_or_else(|| Self::hosted(ctx))
+    }
+
+    /// The registry the parts name, if any part names one.
+    fn upstream(ctx: &RenderCtx, pkgs: &[Value]) -> Option<Self> {
+        pkgs.iter().map(|p| &p["registry"]).find_map(|r| {
+            let name = r["name"].as_str()?.to_owned();
+            Some(Self {
+                uuid: name::uuid(r["uuid"].as_str()?)?,
+                description: format!("{name}, as OpenSeat Registry {} mirrors it", ctx.base_path),
+                name,
             })
-            .unwrap_or_else(|| Self::hosted(ctx))
+        })
     }
 }
 
@@ -460,7 +459,11 @@ pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
 /// file in any state but rejected): Pkg merges registries by UUID and
 /// takes the highest version, so this is what keeps a public package from
 /// standing in for a private one. A member whose registry UUID an earlier
-/// member's has is left out (Pkg installs one registry per UUID).
+/// member's has is left out (Pkg installs one registry per UUID), and so
+/// is a proxy member whose parts name no registry (nothing synced or
+/// fetched yet, or nothing its allowlists let through): its registry is
+/// its upstream's, and a hosted-style one in its place would be the one
+/// Pkg keeps (code review 9.2 F-B1).
 pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Doc>, String> {
     let mut docs = Vec::new();
     let mut lines = String::new();
@@ -469,6 +472,7 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
     let mut registries: BTreeSet<String> = BTreeSet::new();
     for m in members {
         let pkgs = parse_parts(parts_of(&m.assembled))?;
+        let named = Identity::upstream(&m.ctx, &pkgs).is_some();
         let id = Identity::of(&m.ctx, &pkgs);
         let kept: Vec<&Value> = pkgs
             .iter()
@@ -478,7 +482,7 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
                 !names.contains(n) && !uuids.contains(u)
             })
             .collect();
-        if registries.insert(id.uuid.clone()) {
+        if (named || !m.proxy) && registries.insert(id.uuid.clone()) {
             let files = files_of(&id, kept.into_iter())?;
             let (doc, line) = tarball_doc(&id, &files)?;
             docs.push(doc);

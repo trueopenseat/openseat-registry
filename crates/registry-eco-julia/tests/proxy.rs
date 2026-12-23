@@ -184,6 +184,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
             "Hidden".into(),
             format!("pkg:julia/Hidden@1.0.0?uuid={HIDDEN}"),
         )],
+        proxy: false,
     };
     let mut g = general();
     g.add(Pkg::new("Impostor", HIDDEN, "9.0.0"));
@@ -199,6 +200,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
         ),
         assembled: assembled(&parts),
         claimed: Vec::new(),
+        proxy: true,
     };
     let docs = t
         .derive_virtual_root(&ctx("/acme/julia", "v"), &[hosted_root, proxy_root.clone()])
@@ -232,6 +234,44 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
     let all = files_of(&own, "registry/");
     assert!(all.contains_key("E/Example/Versions.toml"));
     assert!(all.contains_key("I/Impostor/Versions.toml"));
+}
+
+/// Code review 9.2 F-B1: a proxy member whose parts name no registry
+/// (never synced, nothing fetched yet in `scanned_only`, or nothing its
+/// allowlists let through) lists none: never an empty registry under a
+/// hosted-style UUID, which Pkg would install and keep in General's place.
+#[test]
+fn a_proxy_member_naming_no_registry_lists_none() {
+    let t = JuliaType::new();
+    let hosted = ctx("/acme/internal-jl", "0190a000-0000-7000-8000-000000000001");
+    let proxy = ctx(
+        "/acme/general-proxy",
+        "0190a000-0000-7000-8000-000000000002",
+    );
+    let member = |ctx: &RenderCtx, proxy| MemberRoot {
+        ctx: ctx.clone(),
+        assembled: assembled(&[]),
+        claimed: Vec::new(),
+        proxy,
+    };
+    let docs = t
+        .derive_virtual_root(
+            &ctx("/acme/julia", "v"),
+            &[member(&hosted, false), member(&proxy, true)],
+        )
+        .unwrap();
+    let lines = String::from_utf8(
+        docs.iter()
+            .find(|d| d.key == "registries")
+            .unwrap()
+            .bytes
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+    assert!(lines.contains(&render::registry_uuid(&hosted)), "{lines}");
+    assert!(!lines.contains(&render::registry_uuid(&proxy)), "{lines}");
+    assert_eq!(docs.len(), 2, "one registry tarball and `registries`");
 }
 
 #[test]
