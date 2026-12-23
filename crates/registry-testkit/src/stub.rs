@@ -566,6 +566,7 @@ mod tests {
             facts: json!({}),
             uploaded_at: None,
             yank_reason: None,
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: None,

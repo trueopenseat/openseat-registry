@@ -305,6 +305,7 @@ fn view(version: &str, filename: &str, yanked: bool, facts: Value) -> MemberFile
         facts,
         uploaded_at: None,
         yank_reason: None,
+        yanked_at: None,
         provenance: false,
         tags: Vec::new(),
         deprecated: None,

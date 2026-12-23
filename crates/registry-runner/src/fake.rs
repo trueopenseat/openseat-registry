@@ -517,6 +517,7 @@ impl Engine for FakeEngine {
             version: "0".into(),
             rootless: true,
             cgroup_limits: false,
+            cpu_limit: false,
         })
     }
 

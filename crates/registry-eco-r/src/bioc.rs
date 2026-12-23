@@ -88,6 +88,7 @@ impl BioconductorType {
                 gzip_key: Some(format!("{key}.gz")),
                 media_type: PACKAGES_MEDIA_TYPE.to_owned(),
                 separator: "\n".to_owned(),
+                ..Aggregate::default()
             });
             routes.extend([
                 // The software tree's `PACKAGES` comes first: the root a
@@ -765,6 +766,7 @@ mod tests {
             facts: json!({}),
             uploaded_at: None,
             yank_reason: None,
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: None,

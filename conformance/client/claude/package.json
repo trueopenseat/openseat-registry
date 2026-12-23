@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Story 10.1 crit 4: the pinned Claude Code client the agent plugin conformance runs (claude_clients.rs).",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.340"
+  }
+}

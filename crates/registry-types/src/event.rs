@@ -168,6 +168,12 @@ pub mod kind {
     /// R-minor window, cache keys, dependencies and system requirements),
     /// in process; it never builds.
     pub const BUILD_PLAN: &str = "build.plan";
+    /// E06 story 6.2: a client fell back to a source where it wanted a
+    /// binary (E05's demand record): the on-demand tier's request.
+    pub const BUILD_DEMAND: &str = "build.demand";
+    /// E06 story 6.2: a repository's daily demand ranking (top N plus
+    /// closure), the ranked tier.
+    pub const BUILD_RANK: &str = "build.rank";
 }
 
 /// Job priority bands: lower runs first (AD-32).
@@ -179,6 +185,11 @@ pub mod priority {
     /// E06 tier 1 (hosted packages): below first fetches, hosted uploads
     /// and pre-scans, so builds never delay serving (AD-32).
     pub const BUILD: i64 = 60;
+    /// E06 tier 2 (on demand: a client fell back to source); story 6.2.
+    pub const BUILD_ON_DEMAND: i64 = 62;
+    /// E06 tier 3 (demand-ranked top N plus closure), below hosted and on
+    /// demand; past `build.daily_cpu_hours` its band is not leased.
+    pub const BUILD_RANKED: i64 = 66;
     pub const RESCAN: i64 = 80;
     pub const HOUSEKEEPING: i64 = 90;
 }

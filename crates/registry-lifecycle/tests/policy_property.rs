@@ -1029,6 +1029,7 @@ async fn missing_scans_are_enqueued_and_unsupported_fails_closed() {
                 holder: "t".into(),
                 ttl: HOUR,
                 pools: None,
+                cap: None,
             },
             w.clock.now(),
         )

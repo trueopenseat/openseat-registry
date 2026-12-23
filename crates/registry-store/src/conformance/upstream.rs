@@ -286,6 +286,7 @@ pub async fn seeds<S: Store>(s: &S) {
         holder: "w".into(),
         ttl: 60_000,
         pools: None,
+        cap: None,
     };
     let leased = s.lease_jobs(&query, T0 + 6).await.unwrap();
     let c = leased
@@ -694,8 +695,20 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     let w44 = r#"{"r_minor":"4.4","target":"ubuntu-24.04-x86_64"}"#;
     let w43 = r#"{"r_minor":"4.3","target":"ubuntu-24.04-x86_64"}"#;
     let cap = 2;
-    let rec =
-        |d: BinaryDemand| async move { s.record_binary_demand(&d, ev(), cap, T0).await.unwrap() };
+    let rec = |d: BinaryDemand| async move {
+        s.record_binary_demand(
+            &d,
+            {
+                let mut ob = Outbox::new();
+                ob.event(ev());
+                ob
+            },
+            cap,
+            T0,
+        )
+        .await
+        .unwrap()
+    };
     assert!(rec(demand("2030-03-11", w45)).await);
     assert!(!rec(demand("2030-03-11", w45)).await);
     assert!(rec(demand("2030-03-11", w44)).await);

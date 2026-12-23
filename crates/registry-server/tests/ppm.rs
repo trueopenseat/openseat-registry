@@ -38,7 +38,12 @@ min_sync = "1s"
 poll_interval = "50ms"
 backoff_base = "50ms"
 backoff_max = "200ms"
-lease_ttl = "2s"
+# crit 1 builds through openseat-registry-runner while the suite's other
+# tests load the same host; with 2 s a few late heartbeats (one every
+# ttl/3) lost the build's lease on CI's Postgres job. No test here waits
+# on a lease expiring, so a longer lease only removes that race (as
+# build_farm.rs does for real engines, story 6.1).
+lease_ttl = "15s"
 [scheduler]
 renew_every = "200ms"
 tick = "300ms"

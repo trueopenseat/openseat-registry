@@ -98,6 +98,9 @@ struct Raw {
     /// Story 5.2: the repository parameters its type declares.
     #[serde(default)]
     params: Option<std::collections::BTreeMap<String, String>>,
+    /// Story 10.1: the format of a family type (`agent-plugin`).
+    #[serde(default)]
+    format: Option<String>,
 }
 
 /// A repository's settings, checked.
@@ -134,6 +137,10 @@ pub struct RepoSettings {
     /// repository's type declares (a Bioconductor release and its R
     /// minor). Checked against the type by [`RepoSettings::check_params`].
     pub params: std::collections::BTreeMap<String, String>,
+    /// Story 10.1: `config.format`, the format of a family type's
+    /// repository (`claude-code` for `agent-plugin`). Checked against the
+    /// type by the API at save, fixed once set.
+    pub format: Option<String>,
 }
 
 fn invalid(field: &str, problem: &str) -> Error {
@@ -309,6 +316,7 @@ impl RepoSettings {
                 .and_then(|t| t.admins_exempt)
                 .unwrap_or(false),
             params: raw.params.unwrap_or_default(),
+            format: raw.format,
         })
     }
 

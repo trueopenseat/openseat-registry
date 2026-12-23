@@ -349,6 +349,7 @@ mod tests {
             facts: json!({"extra": {"manifest": {}}}),
             uploaded_at: None,
             yank_reason: None,
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: deprecated.map(str::to_owned),

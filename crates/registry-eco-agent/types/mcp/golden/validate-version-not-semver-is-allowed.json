@@ -1,0 +1,9 @@
+{
+  "ok": {
+    "filename": "server.json",
+    "media_type": "application/vnd.openseat.mcp.server+json",
+    "package": "io.github.acme/weather",
+    "purl": "pkg:generic/io.github.acme/weather@2026.12.22",
+    "version": "2026.12.22"
+  }
+}

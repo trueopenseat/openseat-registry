@@ -297,11 +297,16 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
     let engine = TestEngine::from_env();
     let m = build::single_minor();
     for b in backends() {
-        let (reg, _, _) = start(
+        // Each lease is taken here and run at once: the time from its
+        // grant (with story 6.2's attempt row) to the first heartbeat is
+        // the host's, so it gets the real engine's margin on a loaded host
+        // too (story 6.2 review F225).
+        let (reg, _, _) = start_leasing(
             b,
             &[m],
             Some(parse_utc_date("2025-06-01").unwrap() + 10 * HOUR),
             "",
+            "15s",
         )
         .await;
         hosted(&reg, "internal-r").await;

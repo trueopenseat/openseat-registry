@@ -19,7 +19,8 @@
         "archive.entries": [
           "limit=None",
           "until=None",
-          "inflate=None"
+          "inflate=None",
+          "verify=False"
         ],
         "archive.format": [],
         "archive.git_tree_hash": [
@@ -33,6 +34,9 @@
         ],
         "archive.sha256": [
           "path"
+        ],
+        "archive.text": [
+          "max=None"
         ],
         "artifact": [
           "package",
@@ -52,6 +56,9 @@
         "fail": [
           "code",
           "message"
+        ],
+        "name.fold": [
+          "text"
         ],
         "name.normalise": [
           "raw"
@@ -106,7 +113,8 @@
         "code",
         "extra",
         "lowercase",
-        "max_len"
+        "max_len",
+        "namespace"
       ],
       "route_keys": [
         "filename",
@@ -156,7 +164,8 @@
           "uploaded_at",
           "version",
           "yank_reason",
-          "yanked"
+          "yanked",
+          "yanked_at"
         ],
         "render_ctx": [
           "base_path",
@@ -217,7 +226,9 @@
         "gzip_key",
         "key",
         "media_type",
-        "separator"
+        "prefix",
+        "separator",
+        "suffix"
       ],
       "param_keys": [
         "form",
@@ -255,6 +266,7 @@
           "api",
           "exemptions",
           "facts",
+          "published",
           "verdicts"
         ],
         "finding": [

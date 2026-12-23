@@ -160,24 +160,41 @@ pub const CACHE_BYTES: usize = 256 << 20;
 pub const CACHE_MAX_ONE: usize = 64 << 20;
 
 /// A cached corpus: its digest, its size in bytes, its entries.
-type Cached = (registry_types::Digest, usize, std::sync::Arc<Vec<Entry>>);
+type Cached<T> = (registry_types::Digest, usize, std::sync::Arc<Vec<T>>);
 
-/// See [`CACHE_ENTRIES`].
-#[derive(Default)]
-pub struct CorpusCache {
+/// See [`CACHE_ENTRIES`]. `T` is a corpus line as a `json_api` parses it:
+/// a search [`Entry`], or an MCP server version (story 10.2,
+/// [`crate::mcp::Entry`]); `parse` turns a corpus into them.
+pub struct CorpusCache<T = Entry> {
     /// Most recently used last: (digest, corpus bytes, entries).
-    lru: std::sync::Mutex<Vec<Cached>>,
+    lru: std::sync::Mutex<Vec<Cached<T>>>,
     parses: std::sync::atomic::AtomicU64,
+    parse: fn(&[u8]) -> Vec<T>,
 }
 
-impl CorpusCache {
+impl Default for CorpusCache<Entry> {
+    fn default() -> Self {
+        Self::new(parse_corpus)
+    }
+}
+
+impl<T> CorpusCache<T> {
+    /// A cache whose corpora `parse` reads.
+    pub fn new(parse: fn(&[u8]) -> Vec<T>) -> Self {
+        Self {
+            lru: std::sync::Mutex::default(),
+            parses: std::sync::atomic::AtomicU64::default(),
+            parse,
+        }
+    }
+
     /// The parsed corpus of `digest`, reading its bytes with `load` (and
     /// parsing them) only when it is not cached.
     pub async fn get<F, Fut, E>(
         &self,
         digest: registry_types::Digest,
         load: F,
-    ) -> Result<std::sync::Arc<Vec<Entry>>, E>
+    ) -> Result<std::sync::Arc<Vec<T>>, E>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Vec<u8>, E>>,
@@ -194,7 +211,7 @@ impl CorpusCache {
         let bytes = load().await?;
         self.parses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let entries = std::sync::Arc::new(parse_corpus(&bytes));
+        let entries = std::sync::Arc::new((self.parse)(&bytes));
         if bytes.len() <= CACHE_MAX_ONE {
             let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
             if !lru.iter().any(|(d, _, _)| *d == digest) {

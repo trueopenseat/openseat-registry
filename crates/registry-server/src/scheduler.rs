@@ -96,6 +96,30 @@ impl InternalHandler for BuildPlanHandler {
     }
 }
 
+/// `build.demand` (E06 story 6.2): an on-demand build request.
+struct BuildDemandHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildDemandHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.demand(job))
+    }
+}
+
+/// `build.rank` (E06 story 6.2): a proxy's daily demand ranking.
+struct BuildRankHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildRankHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.rank(job))
+    }
+}
+
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -296,8 +320,40 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_federation_jti(state).await;
         sweep_expired_tokens(state).await;
         queue_proxy_syncs(state).await;
+        queue_build_ranks(state).await;
     }
     Ok(())
+}
+
+/// Queues the day's `build.rank` of each active CRAN proxy when the ranked
+/// tier is on (E06 story 6.2); keyed by the UTC day, so once a day.
+async fn queue_build_ranks(state: &AppState) {
+    let cfg = state.builds.config();
+    if cfg.targets.is_empty() || !cfg.policy.contains(&registry_build::Tier::Ranked) {
+        return;
+    }
+    let repos = match state.repos.repositories_of_type(registry_build::CRAN).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "listing repositories to rank failed");
+            return;
+        }
+    };
+    let day = registry_types::time::utc_date(state.clock.now());
+    let mut ob = Outbox::new();
+    for r in repos
+        .iter()
+        .filter(|r| registry_build::hosts_builds(r) && r.kind == registry_types::RepoKind::Proxy)
+    {
+        ob.job(registry_store::kinds::build_rank_job(r.id, &day));
+    }
+    if ob.jobs.is_empty() {
+        return;
+    }
+    match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now()).await {
+        Ok(_) => state.jobs.notify_enqueued(),
+        Err(e) => tracing::warn!(error = %e, "queueing build rankings failed"),
+    }
 }
 
 /// Queues a `proxy.sync` for each proxy whose sync came due (story 5.1;
@@ -517,6 +573,8 @@ fn start_workers(
     let sync: Arc<dyn InternalHandler> = Arc::new(SyncHandler(state.repos.clone()));
     let fanout: Arc<dyn InternalHandler> = Arc::new(FanoutHandler(state.clone()));
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
+    let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
+    let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
@@ -527,14 +585,23 @@ fn start_workers(
         (kind::PROXY_SYNC, "sync", sync),
         (kind::RESCAN_FANOUT, "fanout", fanout),
         (kind::BUILD_PLAN, "build-plan", build_plan),
+        (kind::BUILD_DEMAND, "build-demand", build_demand),
+        (kind::BUILD_RANK, "build-rank", build_rank),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();
             let handler = handler.clone();
             let rx = rx.clone();
             let holder = format!("{}/{name}-{i}", state.instance);
+            // E06 story 6.2 review F206: with two fetch workers or more,
+            // the first is kept for fetches above the pre-scan band (a
+            // client's first fetch), so seeds and build-driven prefetches
+            // never take every fetch worker.
+            let up_to = (k == kind::PROXY_FETCH && n >= 2 && i == 0)
+                .then_some(registry_types::event::priority::PRESCAN - 1);
             handles.push(tokio::spawn(async move {
-                jobs.run_internal(k, &holder, handler, rx).await;
+                jobs.run_internal_up_to(k, &holder, handler, rx, up_to)
+                    .await;
             }));
         }
     }

@@ -373,6 +373,13 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
                     .into_response()
             })
         }
+        // E10 story 10.2: the MCP Registry v0.1 read API over the type's
+        // server corpus.
+        RouteKind::JsonApi { name }
+            if name == registry_repo::mcp::API_NAME && method == Method::Get =>
+        {
+            mcp_servers(&state, &r, t.as_ref(), &view, &matched, req.uri().query()).await
+        }
         // E08 story 8.3: npm's bulk advisories from recorded OSV verdicts.
         RouteKind::JsonApi { name }
             if name == registry_repo::advisories::API_NAME && method == Method::Post =>
@@ -392,6 +399,78 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
         keyed_by_user_agent(&mut resp);
     }
     resp
+}
+
+/// `GET v0.1/servers[/{name}/versions[/{version}]]` (story 10.2; the
+/// route's `package` and `version` say which): pages, a server's versions
+/// or one version, from the view's pre-rendered corpus. A refusal of the
+/// request itself (a bad query, an unknown server) is the official
+/// registry's `application/problem+json`; auth and the registry's own
+/// faults keep the registry's answers.
+async fn mcp_servers(
+    state: &State,
+    r: &Repository,
+    t: &dyn RepoType,
+    view: &View,
+    matched: &Matched,
+    query: Option<&str>,
+) -> Result<Response, Error> {
+    use registry_repo::mcp;
+    let cache = if r.visibility == Visibility::Public {
+        "no-cache"
+    } else {
+        "private, no-cache"
+    };
+    let answer = |status: StatusCode, content_type: &'static str, body: serde_json::Value| {
+        (
+            status,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache),
+            ],
+            body.to_string(),
+        )
+            .into_response()
+    };
+    let refused = |refusal: mcp::Refusal| {
+        answer(
+            StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::BAD_REQUEST),
+            "application/problem+json",
+            refusal.body(),
+        )
+    };
+    // A name the type's rule refuses names no server.
+    let name = match matched.params.get("package") {
+        None => None,
+        Some(p) => match t.normalise_name(p) {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return Ok(refused(mcp::Refusal::NotFound(format!(
+                    "Server not found: {p}"
+                ))));
+            }
+        },
+    };
+    // A list query is checked before the corpus is read.
+    let list_query = match &name {
+        None => match mcp::Query::parse(query) {
+            Ok(q) => Some(q),
+            Err(refusal) => return Ok(refused(refusal)),
+        },
+        Some(_) => None,
+    };
+    let entries = state.repos.mcp_view(r, view).await?;
+    let out = match (name, list_query) {
+        (Some(n), _) => match matched.params.get("version") {
+            None => mcp::versions(&entries, &n, query),
+            Some(v) => mcp::version(&entries, &n, v, query),
+        },
+        (None, q) => Ok(mcp::list(&entries, &q.unwrap_or_default())),
+    };
+    Ok(match out {
+        Ok(body) => answer(StatusCode::OK, "application/json", body),
+        Err(refusal) => refused(refusal),
+    })
 }
 
 /// Every answer of a route whose file depends on the `User-Agent`, a

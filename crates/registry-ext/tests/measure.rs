@@ -55,6 +55,7 @@ fn files(n: usize) -> Vec<MemberFileView> {
             facts: json!({ "extra": { "verdict": "clean" } }),
             uploaded_at: None,
             yank_reason: None,
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: None,

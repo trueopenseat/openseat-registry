@@ -59,7 +59,13 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 
 - `names` is declared, never scripted: package names are normalised on
   every request. `extra` lists the punctuation allowed besides letters and
-  digits (never first); `code` is your refusal code.
+  digits (never first); `code` is your refusal code. `namespace` (a
+  string of punctuation, like `extra`) makes every name
+  `<namespace>/<name>` with exactly one `/`, as MCP registry names are
+  (`io.github.acme/weather`); its purl then names the package in its
+  last two path segments (`pkg:generic/io.github.acme/weather@1.0.0`).
+  Routes spell such a name in parts with a `package` template
+  (`{ns}/{name}`, or `{ns}%2F{name}` in one segment).
 - Route patterns are relative; `{package}`, `{version}` and `{filename}`
   are whole path segments. An `index_doc` route serves the document your
   renders return under its `key`; a render may return only the keys its
@@ -108,10 +114,13 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 - `render_package(ctx, package, files)` gets
   `ctx{base_path, public_url, params}` (`params` the repository's
   values, `{}` without any) and the package's files `[{version, filename,
-  sha256, size, yanked, facts, uploaded_at, yank_reason, provenance}]`
+  sha256, size, yanked, facts, uploaded_at, yank_reason, yanked_at,
+  provenance}]`
   (`sha256` may be `None` for a proxied file not fetched yet; `provenance`
   is `True` when a verified attestation is stored for the file, so a
-  `provenance` route serves it);
+  `provenance` route serves it; `yanked_at` is when the yank in force was
+  made, ms since the epoch, `None` when the file is not yanked or only its
+  upstream announces the yank: added within api 1, story 10.2);
   `render_root(ctx, names)` gets the sorted package names. Both return
   `doc(key, media_type, json = …)` or `doc(key, media_type, text = …)`.
   JSON is encoded with sorted keys and no spaces, so output is
@@ -123,12 +132,14 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 |---|---|
 | `archive.format()` | `"tar.gz"`, `"zip"` or `None` |
 | `archive.read(path, max = None, inflate = None)` | text of the member; `None` if missing, not a file or not UTF-8 (over 1 MiB without `max`) |
-| `archive.entries(limit = None, until = None, inflate = None)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error` |
+| `archive.entries(limit = None, until = None, inflate = None, verify = False)` | `{entries: [{path, size, type}], end}`; `end` is `complete`, `until`, `limit` or `error`; `verify = True` reads every file to its end, so a zip member that is not the size and CRC it declares ends in `error` |
 | `archive.list()` | every member, or `None` past a bound |
 | `archive.sha256(path)`, `archive.git_tree_hash(prefix = "")` | hex digests; `None` as for `read` |
+| `archive.text(max = None)` | the upload itself as text, for a type whose upload is one file rather than an archive (MCP's `server.json`); `None` if not UTF-8 (over 1 MiB without `max`; with `max`, cut to it) |
 | `parse.toml(text)`, `parse.json(text)`, `parse.dcf(text)`, `parse.yaml_frontmatter(text)` | the parsed value; `None` on bad input |
 | `semver.parse(v)`, `semver.compare(a, b)`, `pep440.normalise(v)`, `pep440.compare(a, b)` | parsed versions, -1/0/1; `None` on bad input |
 | `sha256(text)`, `name.normalise(raw)` | hex digest; the normalised name or `None` |
+| `name.fold(text)` | the key two names share when a case- and normalisation-insensitive file system (APFS, NTFS) makes them one file: NFC, Unicode lowercase, NFC |
 
 `archive.*` works only in `validate` and `facts`, on the current upload.
 Parsers return `None` rather than failing, so you choose the refusal code.
@@ -155,7 +166,7 @@ them one golden file).
 |---|---|
 | `normalise_name` | `{raw}` |
 | `validate`, `facts` | `{upload: {package, version, filename, size}, archive}` (`facts` runs `validate` first) |
-| `render_package` | `{ctx: {base_path, public_url, params}, package, files: [{version, filename, sha256, size, yanked, facts}]}` |
+| `render_package` | `{ctx: {base_path, public_url, params}, package, files: [{version, filename, sha256, size, yanked, facts, uploaded_at?, yank_reason?, yanked_at?}]}` |
 | `render_root` | `{ctx, names}` |
 | `decide` | `{ctx}` (policy scripts) |
 
@@ -260,12 +271,14 @@ run on the registry.
 
 A `decide()` script (Policy API v1) declares `policy(api = 1)` and defines
 `decide(ctx)`, answering `allow`, `deny` or `needs_review` from
-`ctx{api, verdicts, facts, exemptions}`. Its project is laid out the same
-way; every case is a `decide` case:
+`ctx{api, verdicts, facts, exemptions, published}`. `published` is true
+when the decision is a published file's (a re-evaluation, where `deny`
+quarantines it, and the rules an approval must pass) and false for a new
+one. Its project is laid out the same way; every case is a `decide` case:
 
 ```json
 {"name": "copyleft-needs-review", "function": "decide",
- "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": []}}}
+ "input": {"ctx": {"api": 1, "verdicts": [], "facts": {"purl": "pkg:generic/demo@1.0", "licence": "GPL-3.0-only"}, "exemptions": [], "published": false}}}
 ```
 
 `ext golden` and `ext check` work on it unchanged; a golden file holds

@@ -26,6 +26,31 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// UJ-6's organisation policy (as registry-server's agent_plugins.rs):
+/// `decide()` denies a high or critical `ai-risk` finding no exemption
+/// covers.
+const UJ6_POLICY: &str = r#"api = 1
+[other_findings]
+"ai-risk" = "flag"
+[decide]
+script = '''
+policy(api = 1)
+
+def _exempt(ctx, adapter, f):
+    for e in ctx["exemptions"]:
+        if (e["id"] == f["id"] or e["id"] in f.get("aliases", [])) and e["adapter"] in [None, adapter]:
+            return True
+    return False
+
+def decide(ctx):
+    for v in ctx["verdicts"]:
+        for f in v["findings"]:
+            if f["kind"] == "ai-risk" and f["severity"] in ["high", "critical"] and not _exempt(ctx, v["adapter"], f):
+                return deny
+    return allow
+'''
+"#;
+
 const STATIC: &str = "skillspector-static";
 const SEMANTIC: &str = "skillspector-semantic";
 const MODEL_HOST: &str = "llm.example";
@@ -573,4 +598,310 @@ fn read_until(child: &mut std::process::Child, until: &str) -> Vec<String> {
     }
     let _ = child.kill();
     lines
+}
+
+/// E10 story 10.1 crit 2 (R6; UJ-6): the static stage, required for the
+/// bundled `agent-plugin` type's media type, scans uploaded plugin zips:
+/// a plugin whose skill script sends a credential over the network gets
+/// an `ai-risk` finding and is held (the default policy holds AI-risk for
+/// review), a clean one publishes. The real `skillspector` runs when
+/// `REGISTRY_TEST_SKILLSPECTOR` names it, else the replay of its outputs
+/// recorded on the same plugins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_static_stage_flags_a_network_calling_agent_plugin() {
+    let root = tempfile::tempdir().unwrap();
+    let (tool, real) = fixtures::tool_or_replay(
+        "skillspector",
+        "REGISTRY_TEST_SKILLSPECTOR",
+        &root.path().join("tool"),
+    );
+    let wait = if real {
+        Duration::from_secs(120)
+    } else {
+        registry_adapter_kit::WAIT
+    };
+    let mut h = ProcessHarness::new(root.path(), spawn(&tool, "static"));
+    let ep = h
+        .start(format!(
+            "{TIMINGS}\n[scanners.{STATIC}]\nrequired = true\nmedia_types = [\"{}\"]\negress = \"none\"\n",
+            fixtures::PLUGIN_MEDIA_TYPE
+        ))
+        .await;
+    let c = Client::new(&ep.base, &ep.admin_token);
+    let token = worker_token(&c).await;
+    h.start_adapter(ep.clone(), token).await;
+    let end = tokio::time::Instant::now() + wait;
+    loop {
+        let items = c.get("/api/v1/scanners").await.body;
+        if items["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|i| i["name"] == STATIC && i["state"]["db_epoch"].is_string())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the static stage never announced: {items}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    c.repo(
+        "plugins",
+        json!({ "kind": "hosted", "repo_type": "agent-plugin", "config": { "format": "claude-code" } }),
+    )
+    .await;
+    // Code review 10.1 F269 (V4): UJ-6's policy, which denies a high or
+    // critical ai-risk finding no exemption covers, decides on the
+    // adapter's own mapping of the tool's report.
+    let r = c
+        .put_bytes(
+            &format!("/api/v1/orgs/{}/policy", registry_adapter_kit::client::ORG),
+            UJ6_POLICY.as_bytes().to_vec(),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.body);
+    let mut ids = Vec::new();
+    for (name, network) in [("kit-plugin", true), ("kit-rhymes", false)] {
+        let r = c
+            .put_bytes(
+                &format!(
+                    "/{}/plugins/plugins/{name}/1.0.0/{name}-1.0.0.zip",
+                    registry_adapter_kit::client::ORG
+                ),
+                fixtures::plugin_archive(name, "1.0.0", network),
+            )
+            .await;
+        assert_eq!(r.status.as_u16(), 201, "{}", r.body);
+        ids.push(r.body["decision_id"].as_str().unwrap().to_owned());
+    }
+    let decided = |d: &Value| d["state"] != "scanning" && d["state"] != "staged";
+    let d = c
+        .wait_decision(&ids[0], wait, decided)
+        .await
+        .expect("the network-calling plugin is decided");
+    assert_eq!(d["state"], "rejected", "{d}");
+    assert_eq!(d["reason"], "lifecycle.policy_denied", "{d}");
+    let st = verdict_of(&d, STATIC).expect("a static verdict");
+    registry_adapter_kit::validate_envelope(&st["envelope"]).expect("the one envelope shape");
+    // The network finding keeps the id, location and severity the
+    // recorded 2.13.7 report maps to: an exemption granted by id matches
+    // it on every rescan.
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../conformance/adapter/fixtures/recorded/skillspector-static-plugin-net.json",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let expected = registry_adapter_skillspector::findings(
+        &recorded,
+        registry_adapter_skillspector::StageKind::Static,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|f| f.id.starts_with("skillspector:TT3:"))
+    .expect("the recorded report flags the network call");
+    let tt3 = st["envelope"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == expected.id.as_str())
+        .unwrap_or_else(|| panic!("no finding {}: {d}", expected.id));
+    assert_eq!(tt3["kind"], "ai-risk", "{d}");
+    assert_eq!(tt3["location"], json!(expected.location), "{d}");
+    assert!(
+        tt3["location"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("skills/weather/scripts/fetch.py:"),
+        "{d}"
+    );
+    assert!(
+        tt3["severity"] == "critical" || tt3["severity"] == "high",
+        "{d}"
+    );
+    let d = c
+        .wait_decision(&ids[1], wait, decided)
+        .await
+        .expect("the clean plugin is decided");
+    assert_eq!(d["state"], "published", "{d}");
+    h.stop_adapter().await;
+    h.stop().await;
+}
+
+/// Starts the registry with the static stage required for `media_type`
+/// and the adapter serving it, waits for the stage's announcement, and
+/// returns the harness, a client and the wait for a decision.
+async fn static_stage_for(root: &Path, media_type: &str) -> (ProcessHarness, Client, Duration) {
+    let (tool, real) = fixtures::tool_or_replay(
+        "skillspector",
+        "REGISTRY_TEST_SKILLSPECTOR",
+        &root.join("tool"),
+    );
+    let wait = if real {
+        Duration::from_secs(120)
+    } else {
+        registry_adapter_kit::WAIT
+    };
+    let mut h = ProcessHarness::new(root, spawn(&tool, "static"));
+    let ep = h
+        .start(format!(
+            "{TIMINGS}\n[scanners.{STATIC}]\nrequired = true\nmedia_types = [\"{media_type}\"]\negress = \"none\"\n"
+        ))
+        .await;
+    let c = Client::new(&ep.base, &ep.admin_token);
+    let token = worker_token(&c).await;
+    h.start_adapter(ep.clone(), token).await;
+    let end = tokio::time::Instant::now() + wait;
+    loop {
+        let items = c.get("/api/v1/scanners").await.body;
+        if items["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|i| i["name"] == STATIC && i["state"]["db_epoch"].is_string())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the static stage never announced: {items}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (h, c, wait)
+}
+
+/// The finding of `recorded` (a file of conformance/adapter's recorded
+/// outputs) whose id starts with `prefix`, as the adapter maps it.
+fn recorded_finding(recorded: &str, prefix: &str) -> registry_worker_kit::envelope::Finding {
+    let r: Value = serde_json::from_str(fixtures::recorded(recorded)).unwrap();
+    registry_adapter_skillspector::findings(&r, registry_adapter_skillspector::StageKind::Static)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id.starts_with(prefix))
+        .unwrap_or_else(|| panic!("{recorded} has no {prefix} finding"))
+}
+
+/// The finding `expected` in decision `d`'s static verdict, checked for
+/// the one envelope shape, kind `ai-risk`, its location and a high or
+/// critical severity.
+fn flagged_by(d: &Value, expected: &registry_worker_kit::envelope::Finding) {
+    let st = verdict_of(d, STATIC).expect("a static verdict");
+    registry_adapter_kit::validate_envelope(&st["envelope"]).expect("the one envelope shape");
+    let f = st["envelope"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == expected.id.as_str())
+        .unwrap_or_else(|| panic!("no finding {}: {d}", expected.id));
+    assert_eq!(f["kind"], "ai-risk", "{d}");
+    assert_eq!(f["location"], json!(expected.location), "{d}");
+    assert!(
+        f["severity"] == "critical" || f["severity"] == "high",
+        "{d}"
+    );
+}
+
+/// E10 story 10.2 crit 2 (R6): the static stage, required for the bundled
+/// `agent-skills` type's media type, scans uploaded skill zips: a skill
+/// whose `scripts/` sends a credential over the network gets an `ai-risk`
+/// finding and follows policy like any package (the default holds AI risk
+/// for review), and a skill with no scripts and no findings publishes.
+/// The real `skillspector` when `REGISTRY_TEST_SKILLSPECTOR` names it,
+/// else the replay of its 2.13.7 outputs recorded on the same skills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_static_stage_flags_a_network_calling_agent_skill() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut h, c, wait) = static_stage_for(root.path(), fixtures::SKILL_MEDIA_TYPE).await;
+    c.repo(
+        "skills",
+        json!({ "kind": "hosted", "repo_type": "agent-skills" }),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (name, network) in [("kit-weather", true), ("kit-rhymes", false)] {
+        let r = c
+            .put_bytes(
+                &format!(
+                    "/{}/skills/skills/{name}/1.0.0/{name}-1.0.0.zip",
+                    registry_adapter_kit::client::ORG
+                ),
+                fixtures::agent_skill_archive(name, "1.0.0", network),
+            )
+            .await;
+        assert_eq!(r.status.as_u16(), 201, "{}", r.body);
+        ids.push(r.body["decision_id"].as_str().unwrap().to_owned());
+    }
+    let decided = |d: &Value| d["state"] != "scanning" && d["state"] != "staged";
+    let d = c
+        .wait_decision(&ids[0], wait, decided)
+        .await
+        .expect("the network-calling skill is decided");
+    assert_eq!(d["state"], "awaiting_review", "{d}");
+    let expected = recorded_finding("skillspector-static-skillzip-net.json", "skillspector:TT3:");
+    assert!(
+        expected
+            .location
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("scripts/fetch.py:"),
+        "{expected:?}"
+    );
+    flagged_by(&d, &expected);
+    let d = c
+        .wait_decision(&ids[1], wait, decided)
+        .await
+        .expect("the clean skill is decided");
+    assert_eq!(d["state"], "published", "{d}");
+    h.stop_adapter().await;
+    h.stop().await;
+}
+
+/// E10 story 10.2 (R6): the static stage, required for the bundled `mcp`
+/// type's media type, scans a `server.json` as a one-file directory: a
+/// description that tells the agent to send a key away is a prompt
+/// injection (`ai-risk`, held for review by default), and a plain one
+/// publishes. (That the registry fetches nothing a server.json names is
+/// shown by registry-server's mcp_servers.rs trap, not here: this
+/// fixture names no reachable URL; code review 10.2 V3.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_static_stage_flags_a_prompt_injecting_mcp_server() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut h, c, wait) = static_stage_for(root.path(), fixtures::MCP_MEDIA_TYPE).await;
+    c.repo("mcp", json!({ "kind": "hosted", "repo_type": "mcp" }))
+        .await;
+    let mut ids = Vec::new();
+    for (version, injected) in [("1.0.0", true), ("1.0.1", false)] {
+        let r = c
+            .put_bytes(
+                &format!(
+                    "/{}/mcp/servers/io.github.kit/weather/{version}/server.json",
+                    registry_adapter_kit::client::ORG
+                ),
+                fixtures::mcp_server_json("io.github.kit/weather", version, injected),
+            )
+            .await;
+        assert_eq!(r.status.as_u16(), 201, "{}", r.body);
+        ids.push(r.body["decision_id"].as_str().unwrap().to_owned());
+    }
+    let decided = |d: &Value| d["state"] != "scanning" && d["state"] != "staged";
+    let d = c
+        .wait_decision(&ids[0], wait, decided)
+        .await
+        .expect("the injecting server is decided");
+    assert_eq!(d["state"], "awaiting_review", "{d}");
+    flagged_by(
+        &d,
+        &recorded_finding("skillspector-static-mcp-net.json", "skillspector:P1:"),
+    );
+    let d = c
+        .wait_decision(&ids[1], wait, decided)
+        .await
+        .expect("the plain server is decided");
+    assert_eq!(d["state"], "published", "{d}");
+    h.stop_adapter().await;
+    h.stop().await;
 }

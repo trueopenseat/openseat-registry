@@ -510,13 +510,14 @@ fn a_render_writes_only_the_doc_keys_the_route_table_declares_for_it() {
     );
 }
 
-/// F23: a render's file carries its upload time and yank note.
+/// F23: a render's file carries its upload time and yank note; and (code
+/// review 10.2 F296) the yank's time.
 #[test]
 fn a_file_input_carries_its_upload_time_and_yank_note() {
     let body = script(
         "pass",
         "pass",
-        "fail('keys', ','.join(sorted(files[0].keys())) + '|' + str(files[0]['uploaded_at']) + '|' + files[0]['yank_reason'])",
+        "fail('keys', ','.join(sorted(files[0].keys())) + '|' + str(files[0]['uploaded_at']) + '|' + files[0]['yank_reason'] + '|' + str(files[0]['yanked_at']))",
         "pass",
     );
     let t = probe(1, &body, ExtLimits::default()).unwrap();
@@ -529,6 +530,7 @@ fn a_file_input_carries_its_upload_time_and_yank_note() {
         facts: serde_json::json!({}),
         uploaded_at: Some(1_764_720_000_123),
         yank_reason: Some("broken".into()),
+        yanked_at: Some(1_764_806_400_456),
         provenance: false,
         tags: Vec::new(),
         deprecated: None,
@@ -536,7 +538,7 @@ fn a_file_input_carries_its_upload_time_and_yank_note() {
     let e = t.render_package(&ctx(), "demo", &[f]).unwrap_err();
     assert_eq!(
         e.message,
-        "facts,filename,provenance,sha256,size,uploaded_at,version,yank_reason,yanked|1764720000123|broken"
+        "facts,filename,provenance,sha256,size,uploaded_at,version,yank_reason,yanked,yanked_at|1764720000123|broken|1764806400456"
     );
 }
 

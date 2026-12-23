@@ -1202,12 +1202,15 @@ pub fn refine(declarative: Outcome, answer: Result<ScriptAnswer, ScriptFault>) -
 /// exemption (the repository's and digest's active ones, AD-67) shows the
 /// finding id or alias it names, the adapter it is limited to and the
 /// finding kind it was granted for (`null` when unset), sorted, with no
-/// reason, approver or time.
+/// reason, approver or time. `published` (code review 10.1 F282,
+/// additive in policy API 1) says whether the decision is a published
+/// file's (a re-evaluation: a deny then quarantines it) or a new one's.
 pub fn decide_ctx(
     required: &[String],
     verdicts: &[Verdict],
     facts: &Value,
     exemptions: &[Exemption],
+    published: bool,
 ) -> Value {
     let mut shown: Vec<(&str, Option<&str>, Option<&str>)> = exemptions
         .iter()
@@ -1267,6 +1270,7 @@ pub fn decide_ctx(
         "verdicts": verdicts,
         "facts": if facts.is_object() { facts.clone() } else { json!({}) },
         "exemptions": exemptions,
+        "published": published,
     })
 }
 
@@ -2106,9 +2110,14 @@ mod tests {
             &[old, stub, newer, failed, other],
             &json!({ "purl": "pkg:generic/a@1", "licence": "MIT" }),
             &[],
+            false,
         );
         let keys: Vec<&String> = ctx.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["api", "exemptions", "facts", "verdicts"]);
+        assert_eq!(
+            keys,
+            ["api", "exemptions", "facts", "published", "verdicts"]
+        );
+        assert_eq!(ctx["published"], false);
         assert_eq!(
             ctx["verdicts"],
             json!([
@@ -2120,7 +2129,10 @@ mod tests {
         );
         assert_eq!(ctx["facts"]["licence"], "MIT");
         assert_eq!(ctx["exemptions"], json!([]));
-        assert_eq!(decide_ctx(&[], &[], &Value::Null, &[])["facts"], json!({}));
+        assert_eq!(
+            decide_ctx(&[], &[], &Value::Null, &[], false)["facts"],
+            json!({})
+        );
     }
 
     /// Story 4.3 crit 4 for the policy ctx: the keys of the dict a
@@ -2138,6 +2150,7 @@ mod tests {
             &[verdict("osv", "findings", json!([vuln("1", "high")]), 1)],
             &json!({}),
             &[],
+            false,
         );
         let keys = |v: &Value| -> Value {
             let mut k: Vec<&String> = v.as_object().unwrap().keys().collect();
@@ -2168,6 +2181,7 @@ mod tests {
                 exemption("CVE-1", Some("osv")),
                 exemption_of("vuln", "GHSA-2", None),
             ],
+            false,
         );
         assert_eq!(
             ctx["exemptions"],

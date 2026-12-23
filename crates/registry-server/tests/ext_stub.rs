@@ -282,12 +282,13 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
             .unwrap();
         assert_eq!(t["script_digest"], sha256(&stub_text()));
 
-        // Loaded from config: audited at start with the system principal.
+        // Loaded from config: audited at start with the system principal
+        // (beside the bundled agent types' own records, stories 10.1, 10.2).
         let loads: Vec<Value> = reg
             .events(0)
             .await
             .into_iter()
-            .filter(|e| e["type"] == "repo_type.loaded")
+            .filter(|e| e["type"] == "repo_type.loaded" && e["payload"]["source"] != "bundled")
             .collect();
         assert_eq!(loads.len(), 2, "{loads:?}");
         let star = loads
@@ -306,7 +307,11 @@ async fn the_starlark_stub_serves_the_native_stubs_path() {
             .into_iter()
             .filter(|e| e["type"] == "repo_type.loaded")
             .count();
-        assert_eq!(again, 2);
+        assert_eq!(
+            again,
+            2 + registry_eco_agent::BUNDLED.len(),
+            "two config types and each bundled one, once each"
+        );
 
         // A restart with a changed config script is audited (the digest
         // it replaced, principal `system`) and re-renders; the artifact

@@ -244,6 +244,7 @@ impl NpmType {
                     gzip_key: None,
                     media_type: render::SEARCH_CORPUS_TYPE.to_owned(),
                     separator: "\n".to_owned(),
+                    ..Aggregate::default()
                 }],
                 params: Vec::new(),
                 // npm asks `application/vnd.npm.install-v1+json; q=1.0,

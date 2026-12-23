@@ -215,8 +215,9 @@ pub struct Lifecycle<S> {
     publish_jobs: PublishJobs,
 }
 
-/// The jobs to enqueue with a decision's publication (see
-/// [`Lifecycle::publish_jobs`]).
+/// The jobs to enqueue with a decision's publication, or its quarantine
+/// (E06 story 6.2: the binaries built with it are held), given the decision
+/// in the state the transition leaves it in (see [`Lifecycle::publish_jobs`]).
 pub type PublishJobs =
     Arc<dyn Fn(&Repository, &Decision) -> Vec<registry_store::NewJob> + Send + Sync>;
 
@@ -431,6 +432,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             input.verdicts,
             &artifact.facts,
             input.exemptions,
+            published,
         );
         let answer = self.scripts.decide(&script, ctx).await;
         if let Err(f) = &answer {
@@ -443,6 +445,41 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             );
         }
         policy::refine(out, answer)
+    }
+
+    /// AD-66 (c), code review 10.1 F282: an approval or a publish is
+    /// refused (`409 policy.approval_blocked`, `detail.published = true`)
+    /// when the rules for a published file would deny or quarantine it,
+    /// so no approval publishes a file the next re-evaluation takes back
+    /// (`vulnerabilities.on_published = "quarantine"`, or a `decide()`
+    /// script that denies on `ctx["published"]`). An exemption that
+    /// covers the finding lets it through.
+    async fn published_rules_allow(
+        &self,
+        set: &PolicySet,
+        input: &PolicyInput<'_>,
+        artifact: &Artifact,
+        verb: &str,
+    ) -> Result<()> {
+        match self.decide(set, input, true, artifact).await {
+            o @ Outcome::Failed { .. } => Err(script_blocks(&o, verb)),
+            o @ (Outcome::Deny { .. } | Outcome::Quarantine { .. }) => {
+                let findings = match &o {
+                    Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
+                        ids(findings)
+                    }
+                    _ => Vec::new(),
+                };
+                Err(Error::new(
+                    RegistryCode::PolicyApprovalBlocked,
+                    format!(
+                        "the policy would take this file back once published: it cannot be {verb} (an exemption for its findings releases it)"
+                    ),
+                )
+                .with_detail(json!({ "outcome": o.name(), "findings": findings, "published": true })))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// How each repository type normalises a package name: policy globs
@@ -2475,6 +2512,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
                 Outcome::NeedsReview { flags, .. } | Outcome::Allow { flags } => flags,
             };
+            self.published_rules_allow(&set, &input, &artifact, "approved")
+                .await?;
             let mut people: Vec<String> = prior
                 .into_iter()
                 .filter(|a| a.action == "approve")
@@ -3007,6 +3046,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             exemptions: &exemptions,
         };
         let exempted = !PolicySet::exempted(&input).is_empty();
+        self.published_rules_allow(&set, &input, &artifact, "published")
+            .await?;
         let flags = match self.decide(&set, &input, false, &artifact).await {
             o @ Outcome::Failed { .. } => return Err(script_blocks(&o, "published")),
             Outcome::Pending => {
@@ -3376,7 +3417,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let m = MembershipId::new();
                 let e = ob.event(added(m, false));
                 if d.derived_from.is_none() {
-                    ob.jobs.extend((self.publish_jobs)(repo, d));
+                    // The hook sees the decision as this transition leaves
+                    // it (story 6.2 review F233).
+                    let after = Decision {
+                        state: DecisionState::Published,
+                        ..d.clone()
+                    };
+                    ob.jobs.extend((self.publish_jobs)(repo, &after));
                 }
                 MembershipOp::Open {
                     id: m,
@@ -3411,6 +3458,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     json!({ "decision_id": id, "from": from, "policy_revision": pol }),
                 ));
                 let e = ob.event(removed("quarantined"));
+                // E06 story 6.2 (owner decision F92): the binaries built
+                // with this file are held now; their listings follow.
+                if d.derived_from.is_none() {
+                    let after = Decision {
+                        state: DecisionState::Quarantined,
+                        ..d.clone()
+                    };
+                    ob.jobs.extend((self.publish_jobs)(repo, &after));
+                }
                 MembershipOp::Close { event: e }
             }
             Transition::Yank | Transition::Unyank => {
@@ -3613,7 +3669,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         // (OQ-21): it serves only while the source would, and a source
         // quarantined since answers as the file's own quarantine would.
         match self.store.derived_source_state(d.id).await? {
-            None | Some(DecisionState::Published | DecisionState::Yanked) => {}
+            None => {}
+            Some(DecisionState::Published | DecisionState::Yanked) => {
+                // Owner decision F92 (story 6.2): a dependency the binary
+                // was built with, quarantined here since, holds it until it
+                // is cleared.
+                if let Some(dep) = self.store.derived_dependency_quarantined(d.id).await? {
+                    return Err(quarantined(file.digest, &d).with_detail(json!({
+                        "digest": file.digest.to_string(),
+                        "reason": "dependency_quarantined",
+                        "dependency": dep.to_string(),
+                    })));
+                }
+            }
             Some(DecisionState::Quarantined) => {
                 return Err(quarantined(file.digest, &d).with_detail(json!({
                     "digest": file.digest.to_string(),

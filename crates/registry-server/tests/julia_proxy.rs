@@ -1193,3 +1193,26 @@ async fn review_an_empty_synced_proxy_member_is_listed_under_its_upstreams_ident
         g.up.stop();
     }
 }
+
+/// Review (merge of main into 9.2): a new proxy's creation queues its
+/// first sync while its first read holds for one; the two share one read
+/// of the upstream index, so `/registries` is asked once, not twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_a_new_proxys_first_sync_reads_the_upstream_index_once() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        let regs = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
+            .await
+            .expect("the first read is served after the first sync");
+        assert_eq!(regs.len(), 1);
+        // The creation's sync job has run to its end.
+        reg.wait_jobs("proxy.sync", |jobs| {
+            !jobs.is_empty() && jobs.iter().all(|j| j["state"] == "done")
+        })
+        .await;
+        assert_eq!(g.up.hits("/registries"), 1, "{b:?}");
+    }
+}

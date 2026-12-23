@@ -6,6 +6,7 @@
 
 pub mod advisories;
 pub mod ext_pool;
+pub mod mcp;
 pub mod proxy;
 pub mod publish;
 pub mod sbom;
@@ -233,6 +234,8 @@ pub struct Repos<S> {
     view_renders: Arc<std::sync::atomic::AtomicU64>,
     /// Parsed search corpora by digest (code review 8.1 F49).
     search_cache: Arc<search::CorpusCache>,
+    /// Story 10.2: the parsed MCP server corpora (`json_api` `mcp_servers`).
+    mcp_cache: Arc<search::CorpusCache<mcp::Entry>>,
     /// Aggregate parts root renders read from the blob store, and copied
     /// from the previous document (story 5.3 splice).
     parts_read: Arc<std::sync::atomic::AtomicU64>,
@@ -243,10 +246,21 @@ pub struct Repos<S> {
     /// are listed (`provenance`) and served (Integrity API). Off, pages
     /// list none and the Integrity API answers not found.
     provenance: bool,
+    /// E06 story 6.2: the jobs written with a binary demand record (the
+    /// on-demand build tier's `build.demand`).
+    demand_jobs: DemandJobs,
     /// `limits.max_package_doc` (code review 8.1 F52): the largest a
     /// package's documents may grow by an upload.
     max_package_doc: u64,
 }
+
+/// The jobs to enqueue with a binary demand record of (repository,
+/// package, version, wanted) (see [`Repos::with_demand_jobs`]).
+pub type DemandJobs = Arc<
+    dyn Fn(&Repository, &str, &str, &BTreeMap<String, String>) -> Vec<registry_store::NewJob>
+        + Send
+        + Sync,
+>;
 
 /// `limits.max_package_doc`'s default (code review 8.1 F52).
 pub const DEFAULT_MAX_PACKAGE_DOC: u64 = 64 << 20;
@@ -272,6 +286,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         public_url: String,
     ) -> Self {
         let max_concurrent_uploads = max_concurrent_uploads.max(1);
+        let upstream = upstream::Upstream::new().with_metrics(metrics.clone());
         Self {
             store,
             blobs,
@@ -287,19 +302,28 @@ impl<S: Store + Send + Sync> Repos<S> {
             held: Arc::new(Semaphore::new(proxy::ProxyConfig::default().max_held)),
             wake: Arc::new(Notify::new()),
             ext_pool: ext_pool::ExtPool::new(ext_pool::DEFAULT_THREADS),
-            upstream: upstream::Upstream::new(),
+            upstream,
             refreshes: proxy::Refreshes::default(),
             root_prescans: proxy::RootPrescans::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_cache: Arc::default(),
+            mcp_cache: Arc::new(search::CorpusCache::new(mcp::parse_corpus)),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
             provenance: true,
+            demand_jobs: Arc::new(|_, _, _, _| Vec::new()),
             max_package_doc: DEFAULT_MAX_PACKAGE_DOC,
         }
+    }
+
+    /// The jobs written with each binary demand record (E06 story 6.2).
+    #[must_use]
+    pub fn with_demand_jobs(mut self, f: DemandJobs) -> Self {
+        self.demand_jobs = f;
+        self
     }
 
     /// `limits.max_package_doc` (code review 8.1 F52).
@@ -564,7 +588,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Publishes the stored blob `digest` as `names` (package, version,
-    /// file name) in the hosted `repo`, derived from the published decision
+    /// file name) in the hosted or proxy (story 6.2) `repo`, derived from the published decision
     /// `source` (an E06 binary; OQ-21): the repository type validates it
     /// as it does an upload, then it is staged linked to `source` and
     /// published with basis `derived`, with no scan and no review. The
@@ -577,10 +601,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         digest: Digest,
         names: (&str, &str, &str),
     ) -> Result<Decision> {
-        if repo.kind != RepoKind::Hosted {
+        if !matches!(repo.kind, RepoKind::Hosted | RepoKind::Proxy) {
             return Err(Error::new(
                 RegistryCode::RepoKindMismatch,
-                "derived files are published into hosted repositories only",
+                "derived files are published into hosted and proxy repositories only",
             ));
         }
         let blob = self.blobs.promoted(digest).await?.ok_or_else(|| {
@@ -1415,6 +1439,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         )
         .repo(repo.org_id, repo.id)
         .package(package);
+        let mut ob = registry_store::Outbox::new();
+        ob.event(event);
+        for j in (self.demand_jobs)(repo, package, version, wanted) {
+            ob.job(j);
+        }
         let demand = registry_store::BinaryDemand {
             repo_id: repo.id,
             package: package.to_owned(),
@@ -1425,8 +1454,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         Ok(self
             .store
-            .record_binary_demand(&demand, event, MAX_DEMAND_KEYS_PER_DAY, now)
-            .await?)
+            .record_binary_demand(&demand, ob, MAX_DEMAND_KEYS_PER_DAY, now)
+            .await
+            .inspect(|first| {
+                if *first {
+                    (self.notify_jobs)();
+                }
+            })?)
     }
 
     /// Renders and stores `repo`'s root docs now, in the caller's task
@@ -2035,7 +2069,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         names: &[String],
         seq: i64,
     ) -> Result<Vec<types::Doc>> {
-        let aggregates = &t.manifest().aggregates;
+        let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
             return Ok(Vec::new());
         }
@@ -2144,14 +2178,26 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut files = Vec::new();
         for f in self.store.open_member_files(repo.id, pkg).await? {
             // A derived file (an E06 binary) is listed only while its
-            // source would serve: the gate refuses it otherwise (OQ-21).
-            if let Some(state) = self
+            // source would serve: the gate refuses it otherwise (OQ-21),
+            // and while no dependency it was built with is quarantined
+            // here (owner decision F92, story 6.2).
+            match self
                 .store
                 .derived_source_state(f.membership.decision_id)
                 .await?
-                && !matches!(state, DecisionState::Published | DecisionState::Yanked)
             {
-                continue;
+                None => {}
+                Some(DecisionState::Published | DecisionState::Yanked) => {
+                    if self
+                        .store
+                        .derived_dependency_quarantined(f.membership.decision_id)
+                        .await?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+                Some(_) => continue,
             }
             files.push(f);
         }
@@ -2292,10 +2338,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 up.and_then(|u| u.upload_time).or(decided)
             };
             let mut yanked = f.membership.yanked;
-            let mut yank_reason = if yanked {
+            let (mut yank_reason, yanked_at) = if yanked {
                 self.yank_reason(f.membership.decision_id, upto).await?
             } else {
-                None
+                (None, None)
             };
             if upto.is_none()
                 && let Some(reason) = up.and_then(|u| u.yanked.as_ref())
@@ -2314,6 +2360,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 facts: f.facts,
                 uploaded_at,
                 yank_reason,
+                yanked_at,
                 provenance,
                 tags,
                 deprecated,
@@ -2323,12 +2370,13 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// The note given with the last `decision.yanked` of `d` (at or
-    /// before `upto`), if it gave one.
+    /// before `upto`), if it gave one, and that event's time (code review
+    /// 10.2 F296: one read gives both).
     async fn yank_reason(
         &self,
         d: registry_types::id::DecisionId,
         upto: Option<i64>,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<registry_types::Millis>)> {
         let filter = registry_store::AuditFilter {
             subject_kind: Some(registry_types::event::subject::DECISION.to_owned()),
             subject_id: Some(d.to_string()),
@@ -2337,14 +2385,16 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let mut after = 0;
         let mut note = None;
+        let mut at = None;
         loop {
             let page = self.store.search_events(&filter, after, 100).await?;
             let Some(last) = page.last() else { break };
             after = last.seq;
             for e in page {
                 if upto.is_some_and(|u| e.seq > u) {
-                    return Ok(note);
+                    return Ok((note, at));
                 }
+                at = Some(e.at);
                 note = e
                     .payload
                     .get("note")
@@ -2353,7 +2403,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .map(str::to_owned);
             }
         }
-        Ok(note)
+        Ok((note, at))
     }
 
     /// Every current decision of one package of a repository, in pages.
@@ -2447,6 +2497,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     facts,
                     uploaded_at: u.announced.upload_time,
                     yank_reason: u.announced.yanked.filter(|r| !r.is_empty()),
+                    yanked_at: None,
                     provenance: false,
                     tags: Vec::new(),
                     deprecated: None,
@@ -2700,7 +2751,8 @@ pub(crate) fn layouts(
         let Some(a) = aggregates.iter().find(|a| a.matches(key).is_some()) else {
             continue;
         };
-        let mut offset = 0usize;
+        // Parts sit after the prefix (story 10.1).
+        let mut offset = a.prefix.len();
         let mut rows = Vec::new();
         for (i, (pkg, bytes)) in ps.iter().enumerate() {
             if i > 0 {
@@ -2733,16 +2785,32 @@ pub(crate) fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
     body.get(at.offset..end).map(<[u8]>::to_vec)
 }
 
-/// One aggregate doc's body: its parts in package order, joined.
+/// One aggregate doc's body: its prefix, its parts in package order
+/// joined, its suffix (story 10.1; both empty for a type without).
 fn assemble_one(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let mut body = Vec::new();
+    let mut body = a.prefix.as_bytes().to_vec();
     for (i, part) in ps.values().enumerate() {
         if i > 0 {
             body.extend_from_slice(a.separator.as_bytes());
         }
         body.extend_from_slice(part);
     }
+    body.extend_from_slice(a.suffix.as_bytes());
     body
+}
+
+/// A type's aggregates framed for the view of `repo` rendered with `ctx`
+/// (their `{org}`, `{repo}` and `{repo_id}` filled, story 10.1).
+pub(crate) fn framed(
+    aggregates: &[types::Aggregate],
+    ctx: &RenderCtx,
+    repo: &Repository,
+) -> Vec<types::Aggregate> {
+    let id = repo.id.as_uuid().simple().to_string();
+    aggregates
+        .iter()
+        .map(|a| a.framed(&ctx.base_path, &id))
+        .collect()
 }
 
 /// A gzip of `bytes` with no name and mtime 0: deterministic.

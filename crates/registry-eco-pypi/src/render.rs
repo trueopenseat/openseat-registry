@@ -300,6 +300,7 @@ mod tests {
             }),
             uploaded_at: Some(1_764_720_000_123),
             yank_reason: yanked.flatten().map(str::to_owned),
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: None,

@@ -97,6 +97,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
     ),
     // 0018 is reserved for E08 story 8.1; 0019 is E06 story 6.1's.
     (19, include_str!("../../migrations/sqlite/0019_builds.sql")),
+    // 0020 is E09 story 9.1's; 0021 is E06 story 6.2's.
+    (
+        21,
+        include_str!("../../migrations/sqlite/0021_build_scheduling.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -156,6 +161,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         19,
         include_str!("../../migrations/postgres/0019_builds.sql"),
+    ),
+    // 0020 is E09 story 9.1's; 0021 is E06 story 6.2's.
+    (
+        21,
+        include_str!("../../migrations/postgres/0021_build_scheduling.sql"),
     ),
 ];
 
@@ -647,6 +657,7 @@ pub(crate) async fn write_outbox(
     for job in &outbox.jobs {
         jobs::enqueue(tx, job, now).await?;
     }
+    build::apply(tx, &outbox.builds, now).await?;
     Ok(seqs)
 }
 
@@ -698,6 +709,13 @@ pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
     );
     e.repo_id = job.repo_id;
     e.digest = job.subject_digest;
+    // Code review 10.2 F295: a dead package render names its package, so
+    // the event says which documents stay as they were.
+    e.package = job
+        .payload
+        .get("package")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     e
 }
 

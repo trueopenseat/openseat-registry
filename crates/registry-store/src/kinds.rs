@@ -99,6 +99,22 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Rearm,
         max_attempts: 5,
     },
+    // E06 story 6.2: one per demand record (repository, package, version,
+    // target, R minor, day); re-armed, planning is idempotent.
+    KindSpec {
+        name: kind::BUILD_DEMAND,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 5,
+    },
+    // E06 story 6.2: a repository's ranking, once per UTC day (the day is
+    // in the key).
+    KindSpec {
+        name: kind::BUILD_RANK,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Forever,
+        max_attempts: 3,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -429,9 +445,26 @@ pub fn build_plan_job(repo: RepoId, decision: registry_types::id::DecisionId) ->
     }
 }
 
+/// Plans the builds of a source decision again (key
+/// `build.plan:<decision_id>:replan`; E06 story 6.2 review F203, F205): a watch that
+/// fired, the daily ranking, or inputs no longer published (F69). Unlike
+/// [`build_plan_job`] (a publication or quarantine), it neither re-plans the
+/// decisions watching the package nor re-renders the listings of the
+/// binaries built with the file: neither changed.
+pub fn build_replan_job(repo: RepoId, decision: registry_types::id::DecisionId) -> NewJob {
+    let mut j = build_plan_job(repo, decision);
+    j.idempotency_key = format!("build.plan:{decision}:replan");
+    j.payload["replan"] = serde_json::Value::Bool(true);
+    j
+}
+
 /// A build of one cache key (E06 build-job.yaml): keyed by the cache key
 /// itself, so a key is built once installation-wide; leased from `pool`
-/// by a runner offering `capability` (its target, R minor and image).
+/// by a runner offering `capability` (its target, R minor and image), at
+/// `priority` (its tier's band; an existing job is only ever raised).
+/// `parked`: not leasable until the keys it waits on are built (story 6.2:
+/// [`crate::PARKED`]).
+#[allow(clippy::too_many_arguments)]
 pub fn build_job(
     cache_key: &str,
     source: Digest,
@@ -439,11 +472,13 @@ pub fn build_job(
     capability: &str,
     payload: Value,
     timeout_ms: i64,
+    priority: i64,
+    parked: bool,
 ) -> NewJob {
     NewJob {
         kind: kind::BUILD.to_owned(),
         idempotency_key: cache_key.to_owned(),
-        priority: priority::BUILD,
+        priority,
         max_attempts: spec(kind::BUILD).map_or(3, |s| s.max_attempts),
         dedupe: Dedupe::RearmOnDead,
         capabilities_required: vec![capability.to_owned()],
@@ -452,6 +487,64 @@ pub fn build_job(
         subject_digest: Some(source),
         timeout_ms,
         pool: Some(pool.to_owned()),
+        not_before: parked.then_some(crate::PARKED),
+    }
+}
+
+/// The on-demand request of one demand record (E05's `binary.requested`;
+/// E06 story 6.2): once per (repository, package, version, target, R
+/// minor) and UTC day.
+pub fn build_demand_job(
+    repo: RepoId,
+    package: &str,
+    version: &str,
+    target: &str,
+    r_minor: &str,
+    day: &str,
+) -> NewJob {
+    NewJob {
+        kind: kind::BUILD_DEMAND.to_owned(),
+        idempotency_key: format!(
+            "build.demand:{repo}:{}:{}:{}:{}:{}",
+            key_part(package),
+            key_part(version),
+            key_part(target),
+            key_part(r_minor),
+            key_part(day)
+        ),
+        priority: priority::BUILD_ON_DEMAND,
+        max_attempts: spec(kind::BUILD_DEMAND).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "package": package,
+            "version": version,
+            "target": target,
+            "r_minor": r_minor,
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// A repository's demand ranking of UTC day `day` (E06 story 6.2).
+pub fn build_rank_job(repo: RepoId, day: &str) -> NewJob {
+    NewJob {
+        kind: kind::BUILD_RANK.to_owned(),
+        idempotency_key: format!("build.rank:{repo}:{}", key_part(day)),
+        priority: priority::BUILD_RANKED,
+        max_attempts: spec(kind::BUILD_RANK).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Forever,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string(), "day": day }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 600_000,
+        pool: None,
         not_before: None,
     }
 }

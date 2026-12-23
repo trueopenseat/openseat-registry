@@ -651,7 +651,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             docs = crate::qualify_parts(t.as_ref(), p, docs)?;
         }
         if let Some(parts) = parts {
-            let assembled = crate::assemble(&t.manifest().aggregates, &parts);
+            let assembled =
+                crate::assemble(&crate::framed(&t.manifest().aggregates, ctx, repo), &parts);
             // Story 9.2: documents the type derives from the view's
             // aggregates (Julia's registry tarball and `registries`), or a
             // virtual's from its members' as of the view. A view's
@@ -769,8 +770,47 @@ impl<S: Store + Send + Sync> Repos<S> {
         view: &View,
         q: &crate::search::Query,
     ) -> Result<serde_json::Value> {
-        let key = crate::search::CORPUS_KEY;
-        let digest = match view {
+        let digest = self
+            .corpus_digest(repo, view, crate::search::CORPUS_KEY, "search corpus")
+            .await?;
+        let entries = match digest {
+            Some(d) => self.search_cache.get(d, || self.doc_bytes(d)).await?,
+            None => Default::default(),
+        };
+        Ok(crate::search::search(&entries, q))
+    }
+
+    /// The host's `json_api` `mcp_servers` (story 10.2 R5): the view's MCP
+    /// server corpus ([`crate::mcp::CORPUS_KEY`]), parsed and sorted, as
+    /// last rendered; read as the search corpus is (a dated view not
+    /// rendered yet answers `snapshot.render_pending`; none is empty).
+    pub async fn mcp_view(
+        &self,
+        repo: &Repository,
+        view: &View,
+    ) -> Result<std::sync::Arc<Vec<crate::mcp::Entry>>> {
+        let digest = self
+            .corpus_digest(repo, view, crate::mcp::CORPUS_KEY, "MCP server corpus")
+            .await?;
+        Ok(match digest {
+            Some(d) => self.mcp_cache.get(d, || self.doc_bytes(d)).await?,
+            None => Default::default(),
+        })
+    }
+
+    /// The digest of the view's corpus at `key` (an aggregate a `json_api`
+    /// reads; `what` names it in the pending answer). A dated view whose
+    /// corpus is not rendered yet while the day lists packages queues its
+    /// render and answers `snapshot.render_pending` (F47); a day listing
+    /// none, and a live or virtual view with no corpus, has none.
+    async fn corpus_digest(
+        &self,
+        repo: &Repository,
+        view: &View,
+        key: &str,
+        what: &str,
+    ) -> Result<Option<registry_types::Digest>> {
+        Ok(match view {
             View::Live => self
                 .store
                 .index_doc(repo.id, key, crate::DEFAULT_VARIANT)
@@ -796,7 +836,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                                 .await?;
                             return Err(Error::new(
                                 RegistryCode::SnapshotRenderPending,
-                                "the day's search corpus is being rendered",
+                                format!("the day's {what} is being rendered"),
                             ));
                         }
                     }
@@ -821,12 +861,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     None => None,
                 }
             }
-        };
-        let entries = match digest {
-            Some(d) => self.search_cache.get(d, || self.doc_bytes(d)).await?,
-            None => Default::default(),
-        };
-        Ok(crate::search::search(&entries, q))
+        })
     }
 
     /// How many search corpora this process parsed (cache misses).

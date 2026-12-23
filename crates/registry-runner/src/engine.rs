@@ -27,6 +27,9 @@ pub struct Limits {
     pub memory: Option<u64>,
     /// `--pids-limit`, when the engine has the cgroup pids controller.
     pub pids: Option<u64>,
+    /// `--cpus`: the job's `cpus` (story 6.2, `[build] cpus`), when the
+    /// engine has the cgroup cpu controller.
+    pub cpus: Option<u32>,
     /// The most bytes of its output kept in the log; past it the container
     /// is removed and the run ends `log_full`.
     pub log: u64,
@@ -39,6 +42,7 @@ impl Default for Limits {
             fsize: 4 << 30,
             memory: None,
             pids: None,
+            cpus: None,
             log: 64 << 20,
         }
     }
@@ -179,6 +183,8 @@ pub struct EngineInfo {
     /// Whether the cgroup memory and pids controllers are available to the
     /// engine's containers (`--memory`, `--pids-limit` work).
     pub cgroup_limits: bool,
+    /// Whether the cgroup cpu controller is (`--cpus` works; story 6.2).
+    pub cpu_limit: bool,
 }
 
 impl EngineInfo {
@@ -324,6 +330,9 @@ impl CliEngine {
         if let Some(p) = l.pids {
             a.push(format!("--pids-limit={p}"));
         }
+        if let Some(c) = l.cpus {
+            a.push(format!("--cpus={c}"));
+        }
         for m in &spec.mounts {
             a.push("--volume".into());
             a.push(format!(
@@ -371,6 +380,7 @@ impl Engine for CliEngine {
                     rootless,
                     // A rootful daemon owns the cgroup tree.
                     cgroup_limits: !rootless,
+                    cpu_limit: !rootless,
                 })
             }
         }
@@ -594,6 +604,7 @@ fn podman_info(text: &str) -> EngineInfo {
         version,
         rootless,
         cgroup_limits: controllers.contains(&"memory") && controllers.contains(&"pids"),
+        cpu_limit: controllers.contains(&"cpu"),
     }
 }
 
@@ -759,14 +770,20 @@ mod tests {
         }
         let image = a.iter().position(|x| x.starts_with("docker.io/")).unwrap();
         assert!(a[..image].iter().any(|x| x.starts_with("--ulimit")));
+        assert!(!a.iter().any(|x| x.starts_with("--cpus")));
+        // Story 6.2: the job's CPUs, before the image.
+        s.limits.cpus = Some(2);
+        let a = CliEngine::podman("podman").run_args(&s);
+        let image = a.iter().position(|x| x.starts_with("docker.io/")).unwrap();
+        assert!(a[..image].contains(&"--cpus=2".to_owned()), "{a:?}");
     }
 
     #[test]
     fn podman_reports_its_cgroup_controllers() {
         let i = podman_info("true 5.0.3 [cpu io memory pids]");
-        assert!(i.rootless && i.cgroup_limits && i.version == "5.0.3");
+        assert!(i.rootless && i.cgroup_limits && i.cpu_limit && i.version == "5.0.3");
         let i = podman_info("true 4.9.3 [memory]");
-        assert!(!i.cgroup_limits);
+        assert!(!i.cgroup_limits && !i.cpu_limit);
         let i = podman_info("true 4.9.3 []");
         assert!(!i.cgroup_limits);
     }

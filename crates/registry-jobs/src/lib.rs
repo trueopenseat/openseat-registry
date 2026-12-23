@@ -6,7 +6,11 @@
 //! wake-up notifier and the loop that runs internal kinds in process.
 
 use openseat_telemetry::Metrics;
-use registry_store::{Completion, Job, LeaseQuery, Outbox, Store};
+use registry_store::{Completion, Job, LeaseCap, LeaseQuery, Outbox, Store};
+
+/// A boxed future (the lease cap is computed per attempt).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use registry_types::JobState;
 use registry_types::id::JobId;
 use registry_types::time::SharedClock;
 use registry_types::{Error, Millis, RegistryCode, Result};
@@ -107,8 +111,35 @@ impl<S: Store + Send + Sync> Jobs<S> {
         wait: Duration,
         pools: Option<&[String]>,
     ) -> Result<Vec<Job>> {
-        self.lease_until(kinds, capabilities, max, holder, wait, pools, None)
+        self.lease_until(kinds, capabilities, max, holder, wait, pools, None, None)
             .await
+    }
+
+    /// As [`Jobs::lease`], with `cap` limiting the jobs of one kind (E06
+    /// story 6.2: `build.max_concurrent`, `build.daily_cpu_hours`). `cap`
+    /// is computed again before each attempt of the long poll.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lease_capped(
+        &self,
+        kinds: &[String],
+        capabilities: &[String],
+        max: usize,
+        holder: &str,
+        wait: Duration,
+        pools: Option<&[String]>,
+        cap: &(dyn Fn() -> BoxFuture<'static, Option<LeaseCap>> + Send + Sync),
+    ) -> Result<Vec<Job>> {
+        self.lease_until(
+            kinds,
+            capabilities,
+            max,
+            holder,
+            wait,
+            pools,
+            None,
+            Some(cap),
+        )
+        .await
     }
 
     /// As [`Jobs::lease`]; `stop` turning true ends the wait between
@@ -126,6 +157,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
         wait: Duration,
         pools: Option<&[String]>,
         mut stop: Option<&mut watch::Receiver<bool>>,
+        cap: Option<&(dyn Fn() -> BoxFuture<'static, Option<LeaseCap>> + Send + Sync)>,
     ) -> Result<Vec<Job>> {
         if let Some(unknown) = kinds.iter().find(|k| spec(k).is_none()) {
             return Err(
@@ -133,17 +165,21 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     .with_detail(serde_json::json!({ "kind": unknown })),
             );
         }
-        let query = LeaseQuery {
+        let mut query = LeaseQuery {
             kinds: kinds.to_vec(),
             capabilities: capabilities.to_vec(),
             max: max.clamp(1, 32),
             holder: holder.to_owned(),
             ttl: ms(self.cfg.lease_ttl),
             pools: pools.map(<[String]>::to_vec),
+            cap: None,
         };
         let deadline = tokio::time::Instant::now() + wait.min(self.cfg.long_poll_max);
         loop {
             let woken = self.notify.notified();
+            if let Some(cap) = cap {
+                query.cap = cap().await;
+            }
             let got = self.store.lease_jobs(&query, self.clock.now()).await?;
             if !got.is_empty() {
                 return Ok(got);
@@ -211,10 +247,14 @@ impl<S: Store + Send + Sync> Jobs<S> {
             self.cfg.backoff_base,
             self.cfg.backoff_max,
         );
-        Ok(self
+        let failed = self
             .store
             .fail_job(job.id, fencing, error, delay, self.clock.now())
-            .await?)
+            .await?;
+        if failed.state == JobState::Dead {
+            self.metrics.job_dead(&failed.kind);
+        }
+        Ok(failed)
     }
 
     /// Turns expired leases into retries or dead jobs.
@@ -227,7 +267,11 @@ impl<S: Store + Send + Sync> Jobs<S> {
     pub async fn reap_fenced(&self, fence: Option<registry_store::Fence<'_>>) -> Result<Vec<Job>> {
         let (base, max) = (self.cfg.backoff_base, self.cfg.backoff_max);
         let f = move |attempts: i64, id: JobId| backoff(attempts, id, base, max);
-        Ok(self.store.reap_expired(self.clock.now(), &f, fence).await?)
+        let reaped = self.store.reap_expired(self.clock.now(), &f, fence).await?;
+        for j in reaped.iter().filter(|j| j.state == JobState::Dead) {
+            self.metrics.job_dead(&j.kind);
+        }
+        Ok(reaped)
     }
 
     /// Reports the queue depth of every kind.
@@ -247,9 +291,35 @@ impl<S: Store + Send + Sync> Jobs<S> {
         kind: &str,
         holder: &str,
         handler: Arc<dyn InternalHandler>,
+        stop: watch::Receiver<bool>,
+    ) {
+        self.run_internal_up_to(kind, holder, handler, stop, None)
+            .await;
+    }
+
+    /// As [`Jobs::run_internal`], leasing only jobs of priority at most
+    /// `max_priority` when given: a worker kept for the bands above, so
+    /// that work queued below them never occupies every worker (E06 story
+    /// 6.2 review F206: build-driven prefetches never delay a first
+    /// fetch).
+    pub async fn run_internal_up_to(
+        &self,
+        kind: &str,
+        holder: &str,
+        handler: Arc<dyn InternalHandler>,
         mut stop: watch::Receiver<bool>,
+        max_priority: Option<i64>,
     ) {
         let kinds = vec![kind.to_owned()];
+        let cap_kind = kind.to_owned();
+        let cap = move || -> BoxFuture<'static, Option<LeaseCap>> {
+            let c = max_priority.map(|m| LeaseCap {
+                kind: cap_kind.clone(),
+                max_leased: None,
+                max_priority: Some(m),
+            });
+            Box::pin(async move { c })
+        };
         // A dropped sender stops the loop too.
         while !*stop.borrow() && stop.has_changed().is_ok() {
             // `stop` ends the long-poll's wait, never a lease attempt: what
@@ -264,6 +334,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     self.cfg.poll_interval * 4,
                     None,
                     Some(&mut stop),
+                    Some(&cap),
                 )
                 .await;
             let jobs = match leased {
@@ -279,9 +350,10 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     None => {
                         tracing::warn!(kind, job = %job.id, "lost the lease while running; the job runs again elsewhere");
                     }
-                    Some(Ok(outbox)) => {
+                    Some(Ok(mut outbox)) => {
+                        let result = outbox.result.take();
                         if let Err(e) = self
-                            .complete(&job, job.fencing, &job.idempotency_key, None, outbox)
+                            .complete(&job, job.fencing, &job.idempotency_key, result, outbox)
                             .await
                         {
                             tracing::warn!(kind, job = %job.id, error = %e, "completing a job failed");
@@ -407,7 +479,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_long_internal_run_heartbeats_and_runs_once() {
         use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
-        use registry_types::JobState;
         use registry_types::time::SystemClock;
         let dir = tempfile::tempdir().unwrap();
         let store = SqlStore::open(
@@ -492,7 +563,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_heartbeat_never_stalls_a_run_holding_the_writer() {
         use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
-        use registry_types::JobState;
         use registry_types::time::SystemClock;
         let dir = tempfile::tempdir().unwrap();
         let store = SqlStore::open(
@@ -545,5 +615,80 @@ mod tests {
         assert_eq!(done.state, JobState::Done);
         assert_eq!(done.attempts, 1);
         assert!(took < Duration::from_secs(5), "stalled for {took:?}");
+    }
+
+    struct Seen(std::sync::Mutex<Vec<i64>>);
+
+    impl InternalHandler for Seen {
+        fn handle<'a>(
+            &'a self,
+            job: &'a Job,
+        ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+            self.0.lock().unwrap().push(job.priority);
+            let mut ob = Outbox::new();
+            ob.result = Some(serde_json::json!({ "seen": job.priority }));
+            Box::pin(async move { Ok(ob) })
+        }
+    }
+
+    /// E06 story 6.2 review F206, F240: a worker kept for the better bands
+    /// leaves the jobs below them queued; a handler's result is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_kept_for_better_bands_leaves_the_rest() {
+        use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
+        use registry_types::time::SystemClock;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqlStore::open(
+            &StoreTarget::Sqlite {
+                path: dir.path().join("registry.db"),
+                readers: 2,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let cfg = JobConfig {
+            poll_interval: Duration::from_millis(20),
+            ..JobConfig::default()
+        };
+        let jobs = Jobs::new(store.clone(), cfg, Arc::new(SystemClock), Metrics::global());
+        let repo = registry_types::id::RepoId::new();
+        let mut ob = Outbox::new();
+        let mut first = render_job(repo, Some("first"));
+        first.priority = 0;
+        let mut later = render_job(repo, Some("later"));
+        later.priority = 50;
+        ob.job(first);
+        ob.job(later);
+        store
+            .write_outbox(ob, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let seen = Arc::new(Seen(std::sync::Mutex::new(Vec::new())));
+        let (tx, rx) = watch::channel(false);
+        let run = {
+            let (jobs, seen) = (jobs.clone(), seen.clone());
+            tokio::spawn(async move {
+                jobs.run_internal_up_to("index.render", "w", seen, rx, Some(49))
+                    .await;
+            })
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while seen.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until, "nothing ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.send(true).unwrap();
+        run.await.unwrap();
+        assert_eq!(*seen.0.lock().unwrap(), [0]);
+        let done = store
+            .list_jobs(None, Some("index.render"), None, 10)
+            .await
+            .unwrap();
+        let state = |p: i64| done.iter().find(|j| j.priority == p).unwrap().clone();
+        assert_eq!(state(0).state, JobState::Done);
+        assert_eq!(state(0).result, Some(serde_json::json!({ "seen": 0 })));
+        assert_eq!(state(50).state, JobState::Queued);
     }
 }

@@ -296,6 +296,44 @@ quarantined by an operator or by a feed entry written for it. The OSV adapter
 reaches Julia packages only with `julia = "Julia"` under
 `[scanners.osv.settings.ecosystems]`.
 
+## MCP server repositories: names, trust and the per-server window
+
+An `mcp` repository serves MCP server metadata (`server.json`) to
+MCP-Registry clients from `/{org}/{repo}/v0.1/servers`. Read these before
+offering one to teams:
+
+- **Namespaces are not ownership-verified.** The official MCP Registry
+  checks that a publisher owns a name's namespace (GitHub OIDC or DNS). This
+  registry does not: anyone holding `stage` on the repository may publish
+  under any namespace, `io.github.<someone-else>/…` included. The
+  repository's `stage` grant is the trust boundary, so grant it only to
+  publishers you would let name any server; 1.0 ships with that rule
+  (owner decision, 2026-12-23).
+- **Names are case-sensitive.** `io.github.Acme/weather` and
+  `io.github.acme/weather` are two servers, and `?search=acme` lists both;
+  the registry neither lower-cases nor refuses upper case. A host rule that
+  refuses a first upload whose case-folded name another server holds is
+  scheduled before 1.0, or before the public MCP Registry is proxied,
+  whichever comes first.
+- **A name part never starts with `.`, `_` or `-`** (`io.github.acme/_x`
+  is refused `mcp.invalid_name`), which the official pattern allows.
+- **Each server lists its newest versions within a budget.** One server's
+  API entries are rendered together, within about 150 000 JSON values and
+  12 MiB (below the render limits): its newest versions, its latest always
+  among them, at least about 148 versions of the largest `server.json`
+  (32 KiB, 1 000 values) and thousands at typical sizes. Older versions
+  leave `/v0.1/servers` and `/versions`, and `/versions/{version}` answers
+  `404`; their blobs and decisions stay.
+- **A render that keeps failing is visible.** A package render that fails
+  every attempt ends as a `job.dead` event naming the repository and the
+  package (`payload.kind` `index.render`, `payload.last_error`), counted by
+  the `registry.jobs.dead{kind}` metric; the documents stay as they were.
+  Alert on `registry.jobs.dead{kind="index.render"}` above zero.
+- **The registry fetches nothing a `server.json` names.** The
+  `registry.upstream.attempts` metric counts every outbound upstream
+  request the registry attempts (one refused by its URL guard included);
+  MCP uploads, scans and reads never move it.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

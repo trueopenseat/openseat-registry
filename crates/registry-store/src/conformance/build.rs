@@ -109,3 +109,521 @@ pub async fn build_writes_are_fenced<S: Store>(s: &S) {
     assert_eq!(s.job_output(j.id, digest(8)).await.unwrap(), None);
     assert!(s.record_build_key(&k, j.fencing, T0 + 1).await.is_ok());
 }
+
+fn dep(key: &str) -> crate::model::BuildDep {
+    crate::model::BuildDep {
+        cache_key: key.to_owned(),
+        package: format!("pkg-{key}"),
+        version: "1.0".into(),
+    }
+}
+
+fn parked_job(key: &str) -> crate::model::NewJob {
+    let mut j = new_job("build", key, 60, Dedupe::RearmOnDead);
+    j.not_before = Some(crate::model::PARKED);
+    j
+}
+
+/// Story 6.2: a parked build is leased only once every key it waits on is
+/// built, and is blocked (dead, `build.blocked_by`, never leased) by one
+/// that failed, whether it failed before the wait was written or after.
+pub async fn build_waits_release_and_block<S: Store>(s: &S) {
+    use crate::model::{BUILD_BLOCKED_BY, BuildWrite, Outbox};
+    use registry_types::JobState;
+    let mut ob = Outbox::new();
+    ob.job(new_job("build", "build:d1", 60, Dedupe::RearmOnDead));
+    ob.job(new_job("build", "build:d2", 60, Dedupe::RearmOnDead));
+    ob.job(parked_job("build:w"));
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:w".into(),
+        deps: vec![dep("build:d1"), dep("build:d2")],
+        payload: serde_json::json!({}),
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    let got = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0)
+        .await
+        .unwrap();
+    let mut keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["build:d1", "build:d2"], "the waiter is parked");
+    let (d1, d2) = (&got[0], &got[1]);
+    for (i, j) in [d1, d2].into_iter().enumerate() {
+        s.record_build_key(
+            &key(
+                &j.idempotency_key,
+                BuildState::Built,
+                Some(20 + u8::try_from(i).unwrap()),
+                j,
+            ),
+            j.fencing,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+        let next = s
+            .lease_jobs(&lease_query(&["build"], &[], 10), T0 + 2)
+            .await
+            .unwrap();
+        if i == 0 {
+            assert!(next.is_empty(), "one dependency is still unbuilt");
+        } else {
+            assert_eq!(next.len(), 1, "released with its last dependency");
+            assert_eq!(next[0].idempotency_key, "build:w");
+        }
+    }
+
+    // A dependency failing blocks its waiter.
+    let mut ob = Outbox::new();
+    ob.job(new_job("build", "build:d3", 60, Dedupe::RearmOnDead));
+    ob.job(parked_job("build:w2"));
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:w2".into(),
+        deps: vec![dep("build:d3")],
+        payload: serde_json::json!({}),
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    let d3 = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0 + 3)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(d3.idempotency_key, "build:d3");
+    s.record_build_key(
+        &key("build:d3", BuildState::Failed, None, &d3),
+        d3.fencing,
+        T0 + 4,
+    )
+    .await
+    .unwrap();
+    let w2 = s.job_by_key("build", "build:w2").await.unwrap().unwrap();
+    assert_eq!(w2.state, JobState::Dead);
+    assert_eq!(w2.attempts, 0, "never attempted");
+    assert!(
+        w2.last_error
+            .as_deref()
+            .unwrap()
+            .starts_with(BUILD_BLOCKED_BY),
+        "{:?}",
+        w2.last_error
+    );
+    assert_eq!(
+        w2.result.as_ref().unwrap()["blocked_by"]["cache_key"],
+        "build:d3"
+    );
+
+    // A wait on a key failed already blocks at once; on keys all built, it
+    // releases at once; a job not parked is left alone.
+    let mut ob = Outbox::new();
+    ob.job(parked_job("build:w3"));
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:w3".into(),
+        deps: vec![dep("build:d1"), dep("build:d3")],
+        payload: serde_json::json!({}),
+    });
+    ob.job(parked_job("build:w4"));
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:w4".into(),
+        deps: vec![dep("build:d1"), dep("build:d2")],
+        payload: serde_json::json!({}),
+    });
+    ob.job(new_job("build", "build:w5", 60, Dedupe::RearmOnDead));
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:w5".into(),
+        deps: vec![dep("build:never")],
+        payload: serde_json::json!({}),
+    });
+    s.write_outbox(ob, T0 + 5).await.unwrap();
+    let w3 = s.job_by_key("build", "build:w3").await.unwrap().unwrap();
+    assert_eq!(w3.state, JobState::Dead);
+    let got = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0 + 6)
+        .await
+        .unwrap();
+    let mut keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["build:w4", "build:w5"]);
+}
+
+/// Story 6.2: `build.max_concurrent` and the daily budget's band limit,
+/// applied to the capped kind only.
+pub async fn build_lease_caps_hold<S: Store>(s: &S) {
+    use crate::model::LeaseCap;
+    let mut jobs = Vec::new();
+    for i in 0..3 {
+        jobs.push(new_job(
+            "build",
+            &format!("build:h{i}"),
+            60,
+            Dedupe::RearmOnDead,
+        ));
+        jobs.push(new_job(
+            "build",
+            &format!("build:r{i}"),
+            66,
+            Dedupe::RearmOnDead,
+        ));
+    }
+    jobs.push(new_job("scan", "scan:x", 70, Dedupe::Forever));
+    enqueue(s, jobs, T0).await;
+    let capped = |max_leased: Option<usize>, max_priority: Option<i64>| {
+        let mut q = lease_query(&["build", "scan"], &[], 10);
+        q.cap = Some(LeaseCap {
+            kind: "build".into(),
+            max_leased,
+            max_priority,
+        });
+        q
+    };
+    let got = s.lease_jobs(&capped(Some(4), None), T0).await.unwrap();
+    let builds = got.iter().filter(|j| j.kind == "build").count();
+    assert_eq!(builds, 4, "{got:?}");
+    assert_eq!(got.iter().filter(|j| j.kind == "scan").count(), 1);
+    assert!(
+        s.lease_jobs(&capped(Some(4), None), T0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "four are leased"
+    );
+    // Once those leases expired they no longer count; the budget limits
+    // the band: of r1, r2 (66) and h3 (60), only h3.
+    let later = T0 + 120_000;
+    enqueue(
+        s,
+        vec![new_job("build", "build:h3", 60, Dedupe::RearmOnDead)],
+        later,
+    )
+    .await;
+    let got = s
+        .lease_jobs(&capped(Some(4), Some(62)), later)
+        .await
+        .unwrap();
+    let keys: Vec<&str> = got.iter().map(|j| j.idempotency_key.as_str()).collect();
+    assert_eq!(keys, ["build:h3"]);
+}
+
+/// Story 6.2: requests keep the better tier, watches are dropped per
+/// package, attempts add up CPU time.
+pub async fn build_requests_watches_and_attempts<S: Store>(s: &S) {
+    use crate::model::{BuildRequest, BuildWrite, Outbox};
+    use registry_types::id::{DecisionId, JobId, RepoId};
+    let (repo, d) = (RepoId::new(), DecisionId::new());
+    let req = |tier: &str| {
+        BuildWrite::Request(BuildRequest {
+            repo,
+            package: "appr".into(),
+            version: "*".into(),
+            target: "ubuntu-24.04-x86_64".into(),
+            r_minor: "4.5".into(),
+            tier: tier.into(),
+        })
+    };
+    let mut ob = Outbox::new();
+    ob.build(req("ranked"));
+    ob.build(req("on_demand"));
+    ob.build(req("ranked"));
+    ob.build(BuildWrite::Watch {
+        repo,
+        package: "depa".into(),
+        decision: d,
+        missing: false,
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    let got = s.build_requests(repo, "appr").await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].tier, "on_demand");
+    assert_eq!(s.build_watches(repo, "depa").await.unwrap(), [d]);
+    let mut ob = Outbox::new();
+    ob.build(BuildWrite::Unwatch {
+        repo,
+        package: "depa".into(),
+        decisions: vec![d],
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    assert!(s.build_watches(repo, "depa").await.unwrap().is_empty());
+
+    let (j1, j2) = (JobId::new(), JobId::new());
+    s.start_build_attempt(j1, 1, 2, 10_000, T0).await.unwrap();
+    s.start_build_attempt(j2, 1, 1, 10_000, T0).await.unwrap();
+    // j1 runs 1 s at 2 CPUs; j2 is still running at T0 + 3 s.
+    s.finish_build_attempt(j1, T0 + 1_000).await.unwrap();
+    assert_eq!(
+        s.build_cpu_ms(T0, T0 + 3_000, 0).await.unwrap(),
+        2_000 + 3_000
+    );
+    // An unfinished attempt counts up to its timeout; a new attempt ends
+    // the previous one.
+    assert_eq!(
+        s.build_cpu_ms(T0, T0 + 60_000, 0).await.unwrap(),
+        2_000 + 10_000
+    );
+    s.start_build_attempt(j2, 2, 1, 10_000, T0 + 4_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.build_cpu_ms(T0, T0 + 5_000, 0).await.unwrap(),
+        2_000 + 4_000 + 1_000
+    );
+    assert_eq!(s.build_cpu_ms(T0 + 1, T0 + 5_000, 0).await.unwrap(), 1_000);
+}
+
+/// Story 6.2 review F201: a dependency whose build job ends with no key
+/// recorded (dead: killed or out of attempts; done: cancelled) blocks its
+/// waiters instead of leaving them parked for good, a wait written on such
+/// a key blocks at once, and a job blocked so blocks its own waiters.
+pub async fn build_waits_end_with_a_dead_dependency<S: Store>(s: &S) {
+    use crate::model::{BuildWrite, Outbox};
+    use registry_types::JobState;
+    let wait = |ob: &mut Outbox, w: &str, on: &str| {
+        ob.job(parked_job(w));
+        ob.build(BuildWrite::Wait {
+            cache_key: w.into(),
+            deps: vec![dep(on)],
+            payload: serde_json::json!({}),
+        });
+    };
+    let blocked = |j: &Job, by: &str| {
+        assert_eq!(j.state, JobState::Dead, "{j:?}");
+        assert_eq!(j.attempts, 0, "never attempted");
+        let b = &j.result.as_ref().unwrap()["blocked_by"];
+        assert_eq!(b["cache_key"], by, "{j:?}");
+        assert_eq!(b["reason"], "job_ended", "{j:?}");
+    };
+    let mut ob = Outbox::new();
+    ob.job(new_job("build", "build:x1", 60, Dedupe::RearmOnDead));
+    wait(&mut ob, "build:y1", "build:x1");
+    s.write_outbox(ob, T0).await.unwrap();
+    let x1 = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(x1.idempotency_key, "build:x1");
+    s.kill_job(x1.id, x1.fencing, "build.inputs_unpublished", T0 + 1)
+        .await
+        .unwrap();
+    blocked(
+        &s.job_by_key("build", "build:y1").await.unwrap().unwrap(),
+        "build:x1",
+    );
+    // A wait written later on the dead key blocks at once.
+    let mut ob = Outbox::new();
+    wait(&mut ob, "build:y2", "build:x1");
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    blocked(
+        &s.job_by_key("build", "build:y2").await.unwrap().unwrap(),
+        "build:x1",
+    );
+    // Cancelled: done with no key.
+    let mut ob = Outbox::new();
+    ob.job(new_job("build", "build:x3", 60, Dedupe::RearmOnDead));
+    wait(&mut ob, "build:y3", "build:x3");
+    s.write_outbox(ob, T0 + 3).await.unwrap();
+    let x3 = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0 + 3)
+        .await
+        .unwrap()
+        .remove(0);
+    s.complete_job(x3.id, x3.fencing, "build:x3", None, Outbox::new(), T0 + 4)
+        .await
+        .unwrap();
+    blocked(
+        &s.job_by_key("build", "build:y3").await.unwrap().unwrap(),
+        "build:x3",
+    );
+    // Out of attempts; z4 waits on y4 only (another repository's view of
+    // the closure): blocked by y4 in turn.
+    let mut ob = Outbox::new();
+    let mut x4 = new_job("build", "build:x4", 60, Dedupe::RearmOnDead);
+    x4.max_attempts = 1;
+    ob.job(x4);
+    wait(&mut ob, "build:y4", "build:x4");
+    wait(&mut ob, "build:z4", "build:y4");
+    s.write_outbox(ob, T0 + 5).await.unwrap();
+    let x4 = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0 + 5)
+        .await
+        .unwrap()
+        .remove(0);
+    let after = s
+        .fail_job(x4.id, x4.fencing, "lease expired", 0, T0 + 6)
+        .await
+        .unwrap();
+    assert_eq!(after.state, JobState::Dead);
+    blocked(
+        &s.job_by_key("build", "build:y4").await.unwrap().unwrap(),
+        "build:x4",
+    );
+    blocked(
+        &s.job_by_key("build", "build:z4").await.unwrap().unwrap(),
+        "build:y4",
+    );
+    // A dependency whose key is recorded releases as before.
+    let mut ob = Outbox::new();
+    ob.job(new_job("build", "build:x5", 60, Dedupe::RearmOnDead));
+    wait(&mut ob, "build:y5", "build:x5");
+    s.write_outbox(ob, T0 + 7).await.unwrap();
+    let x5 = s
+        .lease_jobs(&lease_query(&["build"], &[], 10), T0 + 7)
+        .await
+        .unwrap()
+        .remove(0);
+    s.record_build_key(
+        &key("build:x5", BuildState::Built, Some(50), &x5),
+        x5.fencing,
+        T0 + 8,
+    )
+    .await
+    .unwrap();
+    s.complete_job(x5.id, x5.fencing, "build:x5", None, Outbox::new(), T0 + 8)
+        .await
+        .unwrap();
+    let y5 = s.job_by_key("build", "build:y5").await.unwrap().unwrap();
+    assert_eq!(y5.state, JobState::Queued);
+    assert_eq!(y5.not_before, T0 + 8, "released");
+}
+
+/// Story 6.2 review F202: a plan that found a package missing, committing
+/// after that package was published, queues its re-plan at once instead
+/// of a watch nobody fires; dropping watches drops only those the plan
+/// read.
+pub async fn build_watches_are_not_lost<S: Store>(s: &S) {
+    use super::{org_and_repo, publish_file};
+    use crate::model::{BuildWrite, Outbox};
+    use registry_types::id::DecisionId;
+    let (_, r) = org_and_repo(s, "watched").await;
+    let (x, y, z) = (DecisionId::new(), DecisionId::new(), DecisionId::new());
+    let watch = |decision, missing| BuildWrite::Watch {
+        repo: r.id,
+        package: "depp".into(),
+        decision,
+        missing,
+    };
+    let mut ob = Outbox::new();
+    ob.build(watch(x, true));
+    s.write_outbox(ob, T0).await.unwrap();
+    assert_eq!(s.build_watches(r.id, "depp").await.unwrap(), [x]);
+    // y watches after the plan of depp read [x]: its Unwatch keeps y.
+    let mut ob = Outbox::new();
+    ob.build(watch(y, false));
+    ob.build(BuildWrite::Unwatch {
+        repo: r.id,
+        package: "depp".into(),
+        decisions: vec![x],
+    });
+    s.write_outbox(ob, T0 + 1).await.unwrap();
+    assert_eq!(s.build_watches(r.id, "depp").await.unwrap(), [y]);
+    publish_file(s, &r, "depp", "1.0", Some("depp_1.0.tar.gz"), digest(40)).await;
+    let mut ob = Outbox::new();
+    ob.build(watch(z, true));
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    assert_eq!(s.build_watches(r.id, "depp").await.unwrap(), [y]);
+    let replan = s
+        .job_by_key("build.plan", &format!("build.plan:{z}:replan"))
+        .await
+        .unwrap();
+    assert!(replan.is_some(), "queued at once");
+}
+
+/// Story 6.2 review F228, F229: an attempt counts no longer than its
+/// timeout, even when only its job's next grant ended it, and an attempt
+/// running across the start of the day counts from then.
+pub async fn build_attempts_are_clamped<S: Store>(s: &S) {
+    use registry_types::id::JobId;
+    let j = JobId::new();
+    s.start_build_attempt(j, 1, 1, 10_000, T0).await.unwrap();
+    // Its runner died; the next grant, an hour later, ends it.
+    s.start_build_attempt(j, 2, 1, 10_000, T0 + 3_600_000)
+        .await
+        .unwrap();
+    assert_eq!(s.build_cpu_ms(T0, T0 + 3_600_000, 0).await.unwrap(), 10_000);
+    // Midnight at `day`: k began 5 s before and runs on.
+    let day = T0 + 10_000_000;
+    let k = JobId::new();
+    s.start_build_attempt(k, 1, 2, 60_000, day - 5_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.build_cpu_ms(day, day + 10_000, 60_000).await.unwrap(),
+        2 * 10_000
+    );
+}
+
+/// Story 6.2 review F232: ranked requests not written again by the latest
+/// ranking are dropped; other tiers stay.
+pub async fn build_ranked_requests_are_pruned<S: Store>(s: &S) {
+    use crate::model::{BuildRequest, BuildWrite, Outbox};
+    use registry_types::id::RepoId;
+    let repo = RepoId::new();
+    let req = |package: &str, tier: &str| {
+        BuildWrite::Request(BuildRequest {
+            repo,
+            package: package.into(),
+            version: "*".into(),
+            target: "ubuntu-24.04-x86_64".into(),
+            r_minor: "4.5".into(),
+            tier: tier.into(),
+        })
+    };
+    let mut ob = Outbox::new();
+    ob.build(req("gone", "ranked"));
+    ob.build(req("kept", "ranked"));
+    ob.build(req("asked", "on_demand"));
+    s.write_outbox(ob, T0).await.unwrap();
+    let mut ob = Outbox::new();
+    ob.build(req("kept", "ranked"));
+    ob.build(BuildWrite::PruneRequests {
+        repo,
+        tier: "ranked".into(),
+        before: T0 + 10,
+    });
+    s.write_outbox(ob, T0 + 10).await.unwrap();
+    assert!(s.build_requests(repo, "gone").await.unwrap().is_empty());
+    assert_eq!(s.build_requests(repo, "kept").await.unwrap().len(), 1);
+    assert_eq!(s.build_requests(repo, "asked").await.unwrap().len(), 1);
+}
+
+/// Story 6.2 review F220: leasers racing for the last places of
+/// `build.max_concurrent` (several runners, several replicas) never take
+/// more than the cap between them.
+pub async fn build_lease_caps_hold_concurrently<S: Store + Send + Sync>(s: &S) {
+    use crate::model::LeaseCap;
+    for round in 0..5 {
+        let jobs = (0..8)
+            .map(|i| {
+                new_job(
+                    "build",
+                    &format!("build:c{round}:{i}"),
+                    60,
+                    Dedupe::RearmOnDead,
+                )
+            })
+            .collect();
+        // Each round's leases have expired by the next one's time.
+        let now = T0 + round * 1_000_000;
+        enqueue(s, jobs, now).await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for w in 0..8 {
+            let s = s.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut q = lease_query(&["build"], &[], 4);
+                q.holder = format!("runner-{w}");
+                q.cap = Some(LeaseCap {
+                    kind: "build".into(),
+                    max_leased: Some(4),
+                    max_priority: None,
+                });
+                barrier.wait().await;
+                s.lease_jobs(&q, now).await.unwrap().len()
+            }));
+        }
+        let mut total = 0;
+        for t in tasks {
+            total += t.await.unwrap();
+        }
+        assert_eq!(total, 4, "round {round}: four leased between them");
+    }
+}

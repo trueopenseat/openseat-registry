@@ -531,6 +531,39 @@ job_id = "text?"
 created_at = "int"
 updated_at = "int"
 
+[tables.build_waits]
+cache_key = "text"
+dep_key = "text"
+created_at = "int"
+
+[tables.build_watches]
+repo_id = "text"
+package = "text"
+decision_id = "text"
+created_at = "int"
+
+[tables.build_requests]
+repo_id = "text"
+package = "text"
+version = "text"
+target = "text"
+r_minor = "text"
+tier = "text"
+created_at = "int"
+updated_at = "int"
+
+[tables.build_attempts]
+job_id = "text"
+fencing = "int"
+started_at = "int"
+finished_at = "int?"
+cpus = "int"
+timeout_ms = "int"
+
+[tables.build_deps]
+cache_key = "text"
+digest = "text"
+
 [tables.job_outputs]
 job_id = "text"
 digest = "text"

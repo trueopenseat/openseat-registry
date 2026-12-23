@@ -97,6 +97,18 @@ impl Client {
         .await
     }
 
+    /// A PUT of raw bytes (an ecosystem upload route; story 10.1: an
+    /// agent plugin zip).
+    pub async fn put_bytes(&self, path: &str, bytes: Vec<u8>) -> Answer {
+        self.send(
+            self.http
+                .put(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .body(bytes),
+        )
+        .await
+    }
+
     pub async fn patch(&self, path: &str, body: Value) -> Answer {
         self.send(
             self.http

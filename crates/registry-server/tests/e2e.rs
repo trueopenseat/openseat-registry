@@ -119,11 +119,15 @@ async fn crit3_orgs_and_repositories_through_the_api() {
             .map(|e| e["type"].as_str().unwrap().to_owned())
             .collect();
         // The scanner registration was recorded at the first start (story
-        // 3.1 crit 1).
+        // 3.1 crit 1), and the bundled agent types' scripts (story 10.1:
+        // agent-plugin; story 10.2: agent-skills, mcp).
         assert_eq!(
             types,
             [
                 "scanner.registered",
+                "repo_type.loaded",
+                "repo_type.loaded",
+                "repo_type.loaded",
                 "organisation.created",
                 "repository.created"
             ]
@@ -243,6 +247,10 @@ async fn crit4_upload_moves_through_the_gate_and_appears_only_when_published() {
         );
 
         // The scan job went through the job table and was leased in process.
+        // Its verdict publishes the decision before the job is marked done,
+        // so wait for the job rather than reading it once (CI saw `leased`).
+        reg.wait_jobs("scan", |j| j.first().is_some_and(|j| j["state"] == "done"))
+            .await;
         let jobs = reg.admin_get("/api/v1/jobs?kind=scan").await.json();
         let job = &jobs["items"][0];
         assert_eq!(job["state"], "done");

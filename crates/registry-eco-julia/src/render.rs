@@ -575,6 +575,7 @@ mod review_tests {
                 "git_tree_sha1": "0123456789abcdef0123456789abcdef01234567" } }),
             uploaded_at: None,
             yank_reason: None,
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: None,
