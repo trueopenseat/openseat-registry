@@ -1395,15 +1395,21 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Some(s) = self.store.build_subject_of_job(id).await? else {
             return Ok(None);
         };
+        // Its package's other builds on the target say whether a newer
+        // version supersedes it.
+        let mut subjects = self.store.build_subjects(Some(&s.target)).await?;
+        subjects.retain(|x| x.package == s.package && x.r_minor == s.r_minor);
         let triages = self.store.build_triages(Some(&s.target)).await?;
-        Ok(failure::failures(std::slice::from_ref(&s), &triages)
+        Ok(failure::failures(&subjects, &triages)
             .into_iter()
-            .next())
+            .find(|f| f.id == id))
     }
 
     /// Triages the failure of build job `id` with `note` (R8), audited:
     /// event `build.failure_triaged` in the same commit. A failure triaged
-    /// again keeps its latest note.
+    /// again keeps its latest note; the event names the note it replaced,
+    /// read again when another admin's note came in between (story 6.3
+    /// review: the store writes only over the note the event names).
     pub async fn triage(
         &self,
         principal: &registry_types::Principal,
@@ -1412,53 +1418,62 @@ impl<S: Store + Send + Sync> Builds<S> {
     ) -> std::result::Result<failure::Failure, failure::TriageRefused> {
         failure::check_note(note)?;
         let refused = failure::TriageRefused::Error;
-        let f = self
-            .failure(id)
-            .await
-            .map_err(refused)?
-            .ok_or(failure::TriageRefused::NotFound)?;
-        let now = self.clock.now();
-        let t = registry_store::BuildTriage {
-            job_id: id,
-            failed_at: f.failed_at,
-            note: note.to_owned(),
-            principal: principal.clone(),
-            triaged_at: now,
-        };
-        let mut ob = Outbox::new();
-        let mut e = registry_store::NewEvent::new(
-            registry_types::event::BUILD_FAILURE_TRIAGED,
-            principal,
-            registry_types::event::subject::BUILD_FAILURE,
-            id,
-            json!({
-                "cache_key": f.cache_key,
-                "package": f.package,
-                "version": f.version,
-                "target": f.target,
-                "r_minor": f.r_minor,
-                "class": f.class.as_str(),
-                "rule": f.rule,
-                "failed_at": registry_types::time::rfc3339(f.failed_at),
-                "note": note,
-                "previous_note": f.triage.as_ref().map(|t| t.note.clone()),
-            }),
-        );
-        e.package = Some(f.package.clone());
-        e.reason = Some(f.class.as_str().to_owned());
-        ob.event(e);
-        let written = self
-            .store
-            .triage_build_failure(&t, ob, now)
-            .await
-            .map_err(|e| refused(Error::from(e)))?;
-        if !written {
-            return Err(failure::TriageRefused::NotFound);
+        for _ in 0..3 {
+            let f = self
+                .failure(id)
+                .await
+                .map_err(refused)?
+                .ok_or(failure::TriageRefused::NotFound)?;
+            let now = self.clock.now();
+            let t = registry_store::BuildTriage {
+                job_id: id,
+                failed_at: f.failed_at,
+                note: note.to_owned(),
+                principal: principal.clone(),
+                triaged_at: now,
+            };
+            let previous = f.triage.as_ref().map(|t| t.note.clone());
+            let mut ob = Outbox::new();
+            let mut e = registry_store::NewEvent::new(
+                registry_types::event::BUILD_FAILURE_TRIAGED,
+                principal,
+                registry_types::event::subject::BUILD_FAILURE,
+                id,
+                json!({
+                    "cache_key": f.cache_key,
+                    "package": f.package,
+                    "version": f.version,
+                    "target": f.target,
+                    "r_minor": f.r_minor,
+                    "class": f.class.as_str(),
+                    "rule": f.rule,
+                    "failed_at": registry_types::time::rfc3339(f.failed_at),
+                    "note": note,
+                    "previous_note": previous,
+                }),
+            );
+            e.package = Some(f.package.clone());
+            e.reason = Some(f.class.as_str().to_owned());
+            ob.event(e);
+            let written = self
+                .store
+                .triage_build_failure(&t, previous.as_deref(), ob, now)
+                .await
+                .map_err(|e| refused(Error::from(e)))?;
+            if written {
+                return self
+                    .failure(id)
+                    .await
+                    .map_err(refused)?
+                    .ok_or(failure::TriageRefused::NotFound);
+            }
+            // No longer that failure (the next read says so), or another
+            // note came in between (read again).
         }
-        self.failure(id)
-            .await
-            .map_err(refused)?
-            .ok_or(failure::TriageRefused::NotFound)
+        Err(failure::TriageRefused::Error(Error::new(
+            RegistryCode::ConflictRevision,
+            "the failure's note kept changing; try again",
+        )))
     }
 
     /// The enabled targets' R minors (in R order) and the current one: the
@@ -1551,10 +1566,30 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// cache) whose wait is over (`retry_after` doubled per earlier retry,
     /// at most `retry_max`) is queued again, and the builds it blocked
     /// (transitively, `job_ended`) are planned again, which re-arms them
-    /// parked on it. Package failures (a failed key) are never retried.
+    /// parked on it. Package failures (a failed key) are never retried, and
+    /// neither is a build of a target, R minor or image no longer
+    /// configured (no runner would lease it).
+    ///
+    /// The re-plans are derived from what the store holds now, not from
+    /// this sweep's retries alone (story 6.3 review): a build still blocked
+    /// by a dependency that was retried (queued, building or built since)
+    /// is planned again by every sweep until its plan re-arms it, so a
+    /// re-plan lost after its dependency's retry committed (a failed
+    /// re-plan, outbox write or crash) is made good by the next sweep.
     /// Returns how many were queued again and the re-plans to write.
     pub async fn retry_dead(&self) -> Result<(usize, Outbox)> {
         let now = self.clock.now();
+        // Builds planned by an older node have no subject (story 6.3
+        // review): written first, so they are listed and retried too.
+        match self.store.fill_build_subjects().await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(
+                written = n,
+                event = "build.subjects_filled",
+                "build subjects written for builds planned without one"
+            ),
+            Err(e) => tracing::warn!(error = %e, "writing missing build subjects failed"),
+        }
         let subjects = self.store.build_subjects(None).await?;
         let mut retried: HashSet<String> = HashSet::new();
         for s in &subjects {
@@ -1572,7 +1607,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 self.cfg.retry_max_ms,
                 s.retries,
             ));
-            if due > now {
+            if due > now || !self.still_configured(s).await? {
                 continue;
             }
             if self.store.retry_dead_build(f.id, f.failed_at, now).await? {
@@ -1580,12 +1615,21 @@ impl<S: Store + Send + Sync> Builds<S> {
                 retried.insert(s.cache_key.clone());
             }
         }
-        let mut ob = Outbox::new();
-        if retried.is_empty() {
-            return Ok((0, ob));
-        }
-        // The builds blocked by a retried one, and by those in turn.
+        // The dependencies a blocked build may now go on with: retried in
+        // this sweep, or retried before and now queued, leased, retrying
+        // or built (never a failed key, nor a dead or finished job without
+        // one: planning on those would block it again).
         let mut ended: HashSet<String> = retried.clone();
+        for s in subjects.iter().filter(|s| s.retries > 0) {
+            let live = matches!(
+                s.job_state,
+                Some(JobState::Queued | JobState::Leased | JobState::Failed)
+            );
+            if (s.key_state.is_none() && live) || s.key_state == Some(BuildState::Built) {
+                ended.insert(s.cache_key.clone());
+            }
+        }
+        // The builds blocked by one, and by those in turn.
         let mut sources: BTreeSet<Digest> = BTreeSet::new();
         loop {
             let mut more = false;
@@ -1605,10 +1649,40 @@ impl<S: Store + Send + Sync> Builds<S> {
                 break;
             }
         }
-        for d in sources {
-            ob.extend(self.replan(d).await?);
+        // One re-plan failing leaves the others (and the next sweep plans
+        // it again).
+        let mut ob = Outbox::new();
+        for d in sources.into_iter().take(MAX_RETRIES_PER_SWEEP) {
+            match self.replan(d).await {
+                Ok(o) => ob.extend(o),
+                Err(e) => {
+                    tracing::warn!(source = %d, code = %e.code, error = %e.message, "re-planning a build blocked by a retried one failed");
+                }
+            }
         }
         Ok((retried.len(), ob))
+    }
+
+    /// Whether the dead build of `s` is still one a runner would lease:
+    /// its target and R minor configured, with the image it was planned on.
+    async fn still_configured(&self, s: &registry_store::BuildSubject) -> Result<bool> {
+        let Some(image) = self
+            .cfg
+            .targets
+            .iter()
+            .find(|t| t.name == s.target)
+            .and_then(|t| t.images.get(&s.r_minor))
+        else {
+            return Ok(false);
+        };
+        let Some(id) = s.job_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .store
+            .job(id)
+            .await?
+            .is_some_and(|j| j.payload["image_digest"].as_str() == Some(image.digest.as_str())))
     }
 
     /// The provenance record of a built binary, by its digest.

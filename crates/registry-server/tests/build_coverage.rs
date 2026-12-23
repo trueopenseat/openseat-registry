@@ -145,12 +145,19 @@ async fn start(b: Backend, build: &str, lease_ttl: &str) -> Reg {
 }
 
 async fn start_minors(b: Backend, minors: &[&str], build: &str, lease_ttl: &str) -> Reg {
+    start_timed(b, minors, build, &timings(lease_ttl)).await.0
+}
+
+/// A registry with these timings, and its config text without `[build]`
+/// (to restart it with another).
+async fn start_timed(b: Backend, minors: &[&str], build: &str, timings: &str) -> (Reg, String) {
     let dir = tempfile::tempdir().unwrap();
     let scanners = sched::osv(dir.path());
-    let mut text = config_text_timed(b, dir.path(), &scanners, &timings(lease_ttl)).await;
-    text.push_str(&common::build::build_section(minors, build));
+    let base = config_text_timed(b, dir.path(), &scanners, timings).await;
+    let text = format!("{base}{}", common::build::build_section(minors, build));
     let clock = Arc::new(OffsetClock::at(registry_types::time::now_ms()));
-    start_text_clocked(b, dir, &text, registry_server::app::type_registry(), clock).await
+    let reg = start_text_clocked(b, dir, &text, registry_server::app::type_registry(), clock).await;
+    (reg, base)
 }
 
 /// The `[build]` line of a snapshot written to `dir`.
@@ -288,7 +295,9 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
             (Some(3), Some(9))
         );
         assert!((m["share"].as_f64().unwrap() - 3.0 / 9.0).abs() < 1e-9);
-        assert_eq!(m["passable"], false);
+        // Story 6.3 review: a 7-name ranking is fixture scale, no verdict.
+        assert_eq!(report["ranking"]["scale"], "fixture");
+        assert_eq!(m["passable"], Value::Null);
         let missing = m["missing"].as_array().unwrap();
         let reason = |p: &str| find(missing, p)["reason"].as_str().unwrap().to_owned();
         assert_eq!(reason("appc"), "failed");
@@ -404,6 +413,20 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
             .admin_get(&format!("/api/v1/builds/failures/{id}"))
             .await;
         assert_eq!(got.json()["state"], "triaged");
+        // A build that did not fail is no failure (plan matrix: 404).
+        let jobs = reg.jobs("build").await;
+        let built = one(&jobs, "appa")["id"].as_str().unwrap().to_owned();
+        let r = reg
+            .admin_get(&format!("/api/v1/builds/failures/{built}"))
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
+        let r = reg
+            .post(
+                &format!("/api/v1/builds/failures/{built}/triage"),
+                json!({ "note": "n" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
         let ev = reg
             .admin_get("/api/v1/events?type=build.failure_triaged")
             .await
@@ -454,7 +477,11 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
         );
         assert!(md.contains("- Ranking date: 2026-12-01"), "{md}");
         assert!(
-            md.contains("| 4.5 | yes | 3 | 9 | 33.33 % | not met |"),
+            md.contains("| 4.5 | yes | 3 | 9 | 33.33 % | not assessable (fixture scale) |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- Scale: fixture scale (top 5000 of 7 ranked names"),
             "{md}"
         );
         assert!(md.contains("| compile | 0 | 1 |"), "{md}");
@@ -468,14 +495,18 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
 /// Crit 3: a build dead for infrastructure (every attempt's engine
 /// failed) is not negative-cached: once `retry_after` has passed it is
 /// queued again, and the build it blocked is planned again; both build. A
-/// compile failure stays failed. Each infrastructure attempt shows in
-/// `registry.build.infrastructure_attempts{reason="runner"}`.
+/// compile failure stays failed, and so does the build it blocked (its
+/// key failed: the negative cache) through every sweep. Each
+/// infrastructure attempt shows in
+/// `registry.build.infrastructure_attempts{reason="runner"}`. The backoff
+/// (4 s) is above a sweep's period (1.8 s): a retry that ignored it would
+/// come at the first sweep.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
     let _serial = SERIAL.lock().await;
     meters();
     for b in backends() {
-        let reg = start(b, "retry_after = \"1s\"\nretry_max = \"2s\"", "15s").await;
+        let reg = start(b, "retry_after = \"4s\"\nretry_max = \"8s\"", "15s").await;
         hosted(&reg, "internal-r").await;
         // No snapshot imported: no report, the failures still listed.
         let r = reg.admin_get("/api/v1/builds/coverage").await;
@@ -491,7 +522,8 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
         )
         .await;
         publish(&reg, "internal-r", "broken", "1.0", "").await;
-        wait_builds(&reg, 60, |j| j.len() == 3).await;
+        publish(&reg, "internal-r", "usesbroken", "1.0", "Imports: broken\n").await;
+        wait_builds(&reg, 60, |j| j.len() == 4).await;
         quiet(&reg).await;
         // A runner whose engine fails flakydep's builds (exit 125).
         let bad = FakeEngine::new()
@@ -501,7 +533,9 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
         let until = Instant::now() + Duration::from_secs(60);
         loop {
             let jobs = reg.jobs("build").await;
-            if one(&jobs, "flakydep")["state"] == "dead" {
+            if one(&jobs, "flakydep")["state"] == "dead"
+                && one(&jobs, "usesbroken")["state"] == "dead"
+            {
                 break;
             }
             assert!(Instant::now() < until, "{jobs:#?}");
@@ -515,6 +549,8 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
         assert_eq!(find(&all, "usesflaky")["class"], "dependency_blocked");
         assert_eq!(find(&all, "usesflaky")["blocked_by"]["package"], "flakydep");
         assert_eq!(find(&all, "broken")["class"], "compile");
+        let blocked = find(&all, "usesbroken").clone();
+        assert_eq!(blocked["blocked_by"]["reason"], "key_failed", "{blocked:#}");
         wait_gauge(
             openseat_telemetry::names::BUILD_INFRASTRUCTURE_ATTEMPTS,
             &[("target", TARGET), ("reason", "runner")],
@@ -530,9 +566,20 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
         .await;
         let retried = one(&jobs, "flakydep");
         let at = ms_of(retried["not_before"].as_str().unwrap());
-        assert!(at >= failed_at + 1_000, "the backoff: {at} vs {failed_at}");
+        assert!(at >= failed_at + 4_000, "the backoff: {at} vs {failed_at}");
         assert_eq!(retried["attempts"], 0);
         assert!(failures(&reg, "?class=infrastructure").await.is_empty());
+        // The failure it was is no longer one: 404 (plan matrix).
+        let r = reg
+            .post(
+                &format!(
+                    "/api/v1/builds/failures/{}/triage",
+                    dead["id"].as_str().unwrap()
+                ),
+                json!({ "note": "n" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
         // A working runner builds both; the compile failure is not retried.
         let good = FakeEngine::new().failing(&["broken"]);
         let (runner, _w2) = sched::runner(&reg, &good, &["4.5"]).await;
@@ -543,8 +590,11 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
         }
         assert_eq!(one(&jobs, "broken")["attempts"], 1, "never retried");
         let all = failures(&reg, "").await;
-        assert_eq!(all.len(), 1, "{all:#?}");
+        assert_eq!(all.len(), 2, "{all:#?}");
         assert_eq!(find(&all, "broken")["class"], "compile");
+        // Blocked by a failed key through every sweep: never re-planned.
+        assert_eq!(one(&jobs, "usesbroken")["state"], "dead");
+        assert_eq!(find(&all, "usesbroken")["failed_at"], blocked["failed_at"]);
         // The binaries are published.
         let r = reg
             .get(&sched::binary_path("internal-r", "4.5", "usesflaky", "1.0"))
@@ -553,6 +603,283 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
         assert!(of(&jobs, "flakydep").len() == 1);
         reg.stop().await;
     }
+}
+
+/// Runs `bad` builds until `package`'s build job is dead (bounded: 60 s).
+async fn until_dead(reg: &Reg, runner: &Runner, package: &str) {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let jobs = reg.jobs("build").await;
+        if one(&jobs, package)["state"] == "dead" {
+            return;
+        }
+        assert!(Instant::now() < until, "{jobs:#?}");
+        runner.run_once("1s").await.unwrap();
+    }
+}
+
+/// Story 6.3 review (B1): a retry's re-plan of the builds its dependency
+/// blocked is derived again by every sweep, so a re-plan lost after the
+/// retry committed (here: the retry made without one, as a failed re-plan,
+/// outbox write or crash leaves it) is made good by the next sweep, and
+/// both build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_replan_after_a_retry_is_planned_by_the_next_sweep() {
+    let _serial = SERIAL.lock().await;
+    meters();
+    for b in backends() {
+        // No scheduled retry comes due here: the test retries by hand.
+        let reg = start(b, "retry_after = \"1h\"", "15s").await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "flakydep", "1.0", "").await;
+        publish(
+            &reg,
+            "internal-r",
+            "usesflaky",
+            "1.0",
+            "Imports: flakydep\n",
+        )
+        .await;
+        wait_builds(&reg, 60, |j| j.len() == 2).await;
+        quiet(&reg).await;
+        let bad = FakeEngine::new().exit_code("flakydep", 125);
+        let (runner, _w1) = sched::runner(&reg, &bad, &["4.5"]).await;
+        until_dead(&reg, &runner, "flakydep").await;
+        let all = failures(&reg, "").await;
+        assert_eq!(find(&all, "usesflaky")["class"], "dependency_blocked");
+        let dead = find(&all, "flakydep").clone();
+        let id: registry_types::id::JobId = dead["id"].as_str().unwrap().parse().unwrap();
+        let failed_at = ms_of(dead["failed_at"].as_str().unwrap());
+        let state = reg.state();
+        assert!(
+            registry_store::BuildRepo::retry_dead_build(
+                &state.store,
+                id,
+                failed_at,
+                registry_types::time::now_ms()
+            )
+            .await
+            .unwrap()
+        );
+        drop(state);
+        let jobs = wait_builds(&reg, 30, |j| sched::parked(one(j, "usesflaky"))).await;
+        assert_eq!(one(&jobs, "flakydep")["state"], "queued");
+        let good = FakeEngine::new();
+        let (runner, _w2) = sched::runner(&reg, &good, &["4.5"]).await;
+        run_all(&reg, &runner).await;
+        let jobs = reg.jobs("build").await;
+        for p in ["flakydep", "usesflaky"] {
+            assert_eq!(one(&jobs, p)["state"], "done", "{p}: {jobs:#?}");
+        }
+        assert!(failures(&reg, "").await.is_empty());
+        reg.stop().await;
+    }
+}
+
+/// Story 6.3 review (B5): a build dead for infrastructure on an R minor
+/// (or image) no longer configured is not queued again (no runner would
+/// lease it); configured again, it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_build_no_longer_configured_is_not_retried() {
+    let _serial = SERIAL.lock().await;
+    meters();
+    for b in backends() {
+        let (reg, base) = start_timed(b, &["4.5"], "retry_after = \"1h\"", &timings("15s")).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "flakydep", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 1).await;
+        quiet(&reg).await;
+        let bad = FakeEngine::new().exit_code("flakydep", 125);
+        let (runner, _w1) = sched::runner(&reg, &bad, &["4.5"]).await;
+        until_dead(&reg, &runner, "flakydep").await;
+        drop(runner);
+        let dead = find(&failures(&reg, "").await, "flakydep").clone();
+        let path = format!("/api/v1/builds/failures/{}", dead["id"].as_str().unwrap());
+        let retry = "retry_after = \"1s\"\nretry_max = \"2s\"";
+        let reg = reg
+            .restart(&format!(
+                "{base}{}",
+                common::build::build_section(&["4.4"], retry)
+            ))
+            .await;
+        // Four sweeps (1.8 s apart) with the retry due.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let r = reg.admin_get(&path).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["failed_at"], dead["failed_at"], "{}", r.json());
+        assert_eq!(r.json()["retries"], 0);
+        let reg = reg
+            .restart(&format!(
+                "{base}{}",
+                common::build::build_section(&["4.5"], retry)
+            ))
+            .await;
+        let jobs = wait_builds(&reg, 30, |j| one(j, "flakydep")["state"] == "queued").await;
+        assert_eq!(one(&jobs, "flakydep")["attempts"], 0);
+        reg.stop().await;
+    }
+}
+
+/// Story 6.3 review (B6): a result the registry refuses ends no attempt;
+/// the lease's expiry then ends it `lease_lost` (an infrastructure
+/// attempt), as for a runner that vanished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_result_leaves_its_attempt_to_the_lease() {
+    let _serial = SERIAL.lock().await;
+    meters();
+    for b in backends() {
+        let reg = start(b, "", "2s").await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "refused", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 1).await;
+        quiet(&reg).await;
+        let until = Instant::now() + Duration::from_secs(30);
+        let held = loop {
+            if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
+                break j;
+            }
+            assert!(Instant::now() < until, "{:#?}", reg.jobs("build").await);
+        };
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", held["id"].as_str().unwrap()),
+                json!({ "fencing": held["fencing"], "idempotency_key": held["idempotency_key"],
+                        "outcome": "done", "result": { "status": "nonsense" } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        let id = held["id"].as_str().unwrap().to_owned();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let rows = common::text_rows(&reg, "build_attempts", &["job_id", "outcome"]).await;
+            let outcome = rows
+                .iter()
+                .find(|r| r["job_id"].as_deref() == Some(id.as_str()))
+                .and_then(|r| r["outcome"].clone());
+            if outcome.as_deref() == Some("lease_lost") {
+                break;
+            }
+            assert!(Instant::now() < until, "{rows:#?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        reg.stop().await;
+    }
+}
+
+/// Story 6.3 review (V6): a heartbeat after its lease ran out, before the
+/// reaper took the job (no scheduler tick comes here), is refused as
+/// `expired`, the case the deferred ci-podman-crit5-leaselost needs told
+/// apart from `ended`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_past_its_lease_before_the_reaper_names_expired() {
+    let _serial = SERIAL.lock().await;
+    meters();
+    for b in backends() {
+        let slow = timings("2s").replace("tick = \"300ms\"", "tick = \"1h\"");
+        let (reg, _) = start_timed(b, &["4.5"], "", &slow).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "expiring", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 1).await;
+        quiet(&reg).await;
+        let until = Instant::now() + Duration::from_secs(30);
+        let held = loop {
+            if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
+                break j;
+            }
+            assert!(Instant::now() < until, "{:#?}", reg.jobs("build").await);
+        };
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let r = heartbeat(&reg, &held).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["detail"]["reason"], "expired", "{}", r.json());
+        assert!(
+            r.json()["detail"]["lease_expires_at"].is_string(),
+            "{}",
+            r.json()
+        );
+        let jobs = reg.jobs("build").await;
+        assert_eq!(one(&jobs, "expiring")["state"], "leased", "not reaped yet");
+        reg.stop().await;
+    }
+}
+
+/// Story 6.3 review (B3, I8): the install-sample script installs each
+/// sampled binary from the repository the report names for it, and
+/// reports a binary that installed but lacks a runtime library on the
+/// clean system apart (`needs_system_library`), not as a failed install.
+/// The registry and R are stubs (`curl`, `Rscript` first on PATH).
+#[test]
+fn the_install_sample_names_a_missing_system_library_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let report = json!({
+        "ranking": { "date": "2026-12-01", "source": "stub", "scale": "fixture" },
+        "targets": [{ "target": TARGET, "r_minors": [{ "r_minor": "4.5", "install_sample": [
+            { "package": "plain", "version": "1.10.0", "repository": "default/first" },
+            { "package": "xmlish", "version": "2.0", "repository": "default/second" },
+        ] }] }],
+    });
+    std::fs::write(dir.path().join("report.json"), report.to_string()).unwrap();
+    let stub = |name: &str, body: String| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stub(
+        "curl",
+        format!(
+            "#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp '{}' \"$2\"; shift; done\n",
+            dir.path().join("report.json").display()
+        ),
+    );
+    // Answers as the R check does; a repository other than the entry's
+    // fails.
+    stub(
+        "Rscript",
+        format!(
+            "#!/usr/bin/env bash\ncase \"$*\" in *getRversion*) echo 4.3.3; exit 0 ;; esac\n\
+             case \"$4\" in\n\
+             plain) [ \"$3\" = 'http://reg/default/first/bin/linux/{TARGET}/4.5' ] && printf 'ok\\tR 4.3.3; ; 2026-12-01; unix\\n' || printf 'failed\\twrong repository %s\\n' \"$3\" ;;\n\
+             xmlish) printf \"failed\\tpackage or namespace load failed for 'xmlish': unable to load shared object '/l/xmlish.so': libxml2.so.2: cannot open shared object file: No such file or directory\\n\" ;;\n\
+             esac\n"
+        ),
+    );
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/coverage-install-sample.sh");
+    let out = dir.path().join("sample.tsv");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let o = std::process::Command::new("bash")
+        .arg(&script)
+        .args([
+            "--registry",
+            "http://reg",
+            "--target",
+            TARGET,
+            "--minor",
+            "4.5",
+        ])
+        .args(["--engine", "host", "--out"])
+        .arg(&out)
+        .env("OSR_TOKEN", "t")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let tsv = std::fs::read_to_string(&out).unwrap_or_default();
+    let log = format!(
+        "{tsv}\n{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(o.status.success(), "{log}");
+    assert!(tsv.contains("plain\t1.10.0\tok\t"), "{log}");
+    assert!(tsv.contains("xmlish\t2.0\tneeds_system_library\t"), "{log}");
+    assert!(tsv.contains("(fixture scale)"), "{log}");
 }
 
 /// The milliseconds of a `YYYY-MM-DDTHH:MM:SS.mmmZ` time.
@@ -729,6 +1056,14 @@ async fn crit4_tooling_the_evidence_export_and_the_install_sample_at_fixture_sca
             "{md}"
         );
         assert!(md.contains("OKR-2 Passable >= 85.00 %"), "{md}");
+        assert!(
+            md.contains("- Scale: fixture scale (top 5000 of 100 ranked names"),
+            "{md}"
+        );
+        assert!(
+            !md.contains("| met |"),
+            "fixture scale gives no verdict: {md}"
+        );
         assert!(md.contains("untriaged failures < 3.00 %"), "{md}");
         if rscript {
             install_sample(&reg, &host_minor).await;
@@ -759,7 +1094,8 @@ async fn install_sample(reg: &Reg, minor: &str) {
     let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new("bash")
             .arg(&script)
-            .args(["--registry", &base, "--repo", "default/internal-r"])
+            // No --repo: each binary from the repository the report names.
+            .args(["--registry", &base])
             .args(["--target", TARGET, "--minor", &minor, "--sample", "50"])
             .args(["--engine", "host", "--out"])
             .arg(&report)

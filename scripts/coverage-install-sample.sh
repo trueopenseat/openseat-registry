@@ -7,11 +7,14 @@
 # from the repository's canonical binary path, then loads it. A package
 # passes when it installed as the binary the registry serves (the
 # installed DESCRIPTION's `Built:` line is the binary's: R did not build
-# it again) and `library()` loads it.
+# it again) and `library()` loads it. A binary that installed as served but
+# does not load because the clean system lacks a runtime library it links
+# (a system requirement the build installed) is reported apart, as
+# `needs_system_library`: what a user of a binary repository installs too.
 #
 # Usage:
 #   OSR_TOKEN=<admin token> scripts/coverage-install-sample.sh \
-#     --registry https://registry.example --repo <org>/<repo> \
+#     --registry https://registry.example [--repo <org>/<repo>] \
 #     --target ubuntu-24.04-x86_64 --minor 4.5 \
 #     [--sample 50] [--engine podman|docker|host] [--image <ref>] \
 #     [--out install-sample.tsv]
@@ -19,11 +22,16 @@
 # --engine host installs into an empty library of this host's R instead of
 # a container (for the tests, and hosts without an engine); it does not
 # prove a clean system. --image defaults to the target's Ubuntu 24.04 R
-# image (rstudio/r-base:<minor>-noble). The repository must be readable by
-# the container (a public repository, or credentials in the URL).
+# image (rstudio/r-base:<minor>-noble). Each sampled binary is installed
+# from the repository the report names for it (the coverage report counts
+# binaries of every active repository); --repo installs every one from that
+# repository instead. The repository must be readable by the container
+# without the admin token: a public repository, or a read token in the URL
+# given as --registry (https://<user>:<read token>@registry.example).
 #
-# Writes a TSV (package, version, ok|failed, Built line or reason) to
-# --out and stdout; exits 1 when a package fails or none is sampled. The
+# Writes a TSV (package, version, ok|needs_system_library|failed, Built
+# line or reason) to --out and stdout; exits 1 when a package fails or
+# none is sampled (needs_system_library is reported, not a failure). The
 # report's JSON is read with jq.
 set -euo pipefail
 
@@ -42,8 +50,8 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [ -z "$registry" ] || [ -z "$repo" ] || [ -z "$minor" ] || [ -z "${OSR_TOKEN:-}" ]; then
-  echo "need --registry, --repo, --minor and OSR_TOKEN (an admin token)" >&2
+if [ -z "$registry" ] || [ -z "$minor" ] || [ -z "${OSR_TOKEN:-}" ]; then
+  echo "need --registry, --minor and OSR_TOKEN (an admin token)" >&2
   exit 2
 fi
 case "$engine" in podman|docker|host) ;; *) echo "--engine: podman, docker or host" >&2; exit 2 ;; esac
@@ -53,12 +61,13 @@ command -v jq >/dev/null || { echo "jq is needed to read the report" >&2; exit 2
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
 curl -fsS -H "Authorization: Bearer $OSR_TOKEN" "$registry/api/v1/builds/coverage" -o "$report"
+scale="$(jq -r '.ranking.scale // "fixture"' "$report")"
 date="$(jq -r '.ranking.date' "$report")"
 source="$(jq -r '.ranking.source' "$report")"
 mapfile -t picks < <(jq -r --arg t "$target" --arg m "$minor" \
   '.targets[] | select(.target == $t) | .r_minors[] | select(.r_minor == $m)
-   | .install_sample[] | "\(.package) \(.version)"' "$report" | head -n "$sample")
-repos="$registry/$repo/bin/linux/$target/$minor"
+   | .install_sample[] | "\(.package) \(.version) \(.repository)"' "$report" | head -n "$sample")
+repos_of() { echo "$registry/${repo:-$1}/bin/linux/$target/$minor"; }
 
 # One package: installed from `repos` into an empty library, compared with
 # the binary served, loaded. Prints `ok<TAB><Built>` or `failed<TAB><why>`.
@@ -91,24 +100,34 @@ else
   where="$engine, $image"
 fi
 {
-  echo "# install sample: $repos ($where)"
-  echo "# coverage ranking: $source, $date; sampled: ${#picks[@]}; at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "# install sample: $registry/${repo:-<the repository of each binary>}/bin/linux/$target/$minor ($where)"
+  echo "# coverage ranking: $source, $date ($scale scale); sampled: ${#picks[@]}; at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$out"
-failed=0
+failed=0 needs=0
 for p in "${picks[@]}"; do
-  pkg="${p%% *}" ver="${p##* }"
+  read -r pkg ver from <<<"$p"
+  repos="$(repos_of "$from")"
   if [ "$engine" = host ]; then
     line="$(Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
   else
     line="$("$engine" run --rm --network=host "$image" Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
   fi
-  case "$line" in ok*) ;; *) failed=$((failed + 1)); [ -n "$line" ] || line="failed	no answer" ;; esac
+  case "$line" in
+    ok*) ;;
+    # Installed as served; the clean system lacks a library it links.
+    failed*"cannot open shared object file"*)
+      needs=$((needs + 1)); line="needs_system_library	${line#failed	}" ;;
+    *) failed=$((failed + 1)); [ -n "$line" ] || line="failed	no answer" ;;
+  esac
   printf '%s\t%s\t%s\n' "$pkg" "$ver" "$line" >> "$out"
 done
 cat "$out"
 if [ "${#picks[@]}" -eq 0 ]; then
   echo "no covered binary of $target R $minor to sample" >&2
   exit 1
+fi
+if [ "$needs" -gt 0 ]; then
+  echo "$needs of ${#picks[@]} sampled binaries installed but need a system library the clean image lacks (install the target's runtime libraries and re-run to confirm they load)" >&2
 fi
 if [ "$failed" -gt 0 ]; then
   echo "$failed of ${#picks[@]} sampled binaries did not install" >&2

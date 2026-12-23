@@ -1300,6 +1300,17 @@ pub struct BuildTriage {
     pub triaged_at: Millis,
 }
 
+/// A current published derived binary (E06 story 6.3): what the coverage
+/// report counts, and where the install sample installs it from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedBinary {
+    pub package: String,
+    pub version: String,
+    pub r_minor: String,
+    /// `<org>/<repository>`, as in the repository's URL paths.
+    pub repository: String,
+}
+
 /// How build attempts of a target ended (E06 story 6.3): `(target,
 /// outcome, count)`.
 pub type BuildAttemptCount = (String, String, i64);

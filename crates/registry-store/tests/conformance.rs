@@ -365,10 +365,16 @@ where
     .await
     .unwrap();
     let payload = r#"{"source":{"package":"jobbed","version":"1.0"},"target":"t","r_minor":"4.5"}"#;
+    // Story 6.3 review: a payload Postgres' `jsonb` refuses (a `\u0000`
+    // escape, as serde_json writes a NUL) and one that is not JSON at all,
+    // on another kind, never stop the migration.
+    let nul = r#"{"source":{"package":"nul","version":"1.0","title":"a\u0000b"},"target":"t","r_minor":"4.5"}"#;
     for (id, kind, key, payload) in [
         ("j1", "build", "k-job", payload),
         ("j2", "build", "k-bare", r#"{"cache_key":"k-bare"}"#),
         ("j3", "index.render", "k-render", payload),
+        ("j4", "build", "k-nul", nul),
+        ("j5", "proxy.sync", "k-text", "not json"),
     ] {
         sqlx::query(
             "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key,
@@ -411,6 +417,7 @@ where
         [
             row("k-job", "jobbed", "1.0", "t", "4.5"),
             row("k-key", "keyed", "2.0", "t", "4.4"),
+            row("k-nul", "nul", "1.0", "t", "4.5"),
         ]
     );
 }

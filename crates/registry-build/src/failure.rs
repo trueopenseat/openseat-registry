@@ -10,10 +10,12 @@
 //! job's `finished_at`), so a build that fails again after a retry is
 //! untriaged again. A triage (an admin's note) is stored per instance.
 
+use registry_eco_r::compare_r_versions;
 use registry_store::{BUILD_BLOCKED_BY, BuildState, BuildSubject, BuildTriage};
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis, RegistryCode};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 
 /// The `last_error` prefix of a build job whose inputs left `published`
 /// (story 6.1 review F69): planned again, not a failure.
@@ -97,6 +99,9 @@ pub struct Failure {
     pub blocked_by: Option<Value>,
     /// Scheduled retries so far (infrastructure).
     pub retries: i64,
+    /// A newer version of the package has a build on the same target and R
+    /// minor (story 6.3 review): listed, not counted in the shares.
+    pub superseded: bool,
     pub triage: Option<BuildTriage>,
 }
 
@@ -121,6 +126,7 @@ impl Failure {
             "log": self.log,
             "blocked_by": self.blocked_by,
             "retries": self.retries,
+            "superseded": self.superseded,
             "state": if self.triaged() { "triaged" } else { "untriaged" },
             "triage": self.triage.as_ref().map(|t| json!({
                 "note": t.note,
@@ -193,17 +199,47 @@ pub fn failure_of(s: &BuildSubject) -> Option<Failure> {
         log,
         blocked_by,
         retries: s.retries,
+        superseded: false,
         triage: None,
     })
+}
+
+/// The cache keys of the subjects a newer version of the same package
+/// supersedes on their target and R minor (by R's version order). The
+/// failure shares count each package's newest version only, as the
+/// coverage report does (story 6.3 review).
+pub fn superseded(subjects: &[BuildSubject]) -> HashSet<&str> {
+    let mut newest: BTreeMap<(&str, &str, &str), &str> = BTreeMap::new();
+    for s in subjects {
+        let at = (s.package.as_str(), s.target.as_str(), s.r_minor.as_str());
+        let newer = newest
+            .get(&at)
+            .is_none_or(|v| compare_r_versions(&s.version, v).is_gt());
+        if newer {
+            newest.insert(at, s.version.as_str());
+        }
+    }
+    subjects
+        .iter()
+        .filter(|s| {
+            let at = (s.package.as_str(), s.target.as_str(), s.r_minor.as_str());
+            newest
+                .get(&at)
+                .is_some_and(|v| compare_r_versions(&s.version, v).is_lt())
+        })
+        .map(|s| s.cache_key.as_str())
+        .collect()
 }
 
 /// The failures among `subjects`, each with its triage among `triages`
 /// (the one of its instance), by cache key.
 pub fn failures(subjects: &[BuildSubject], triages: &[BuildTriage]) -> Vec<Failure> {
+    let old = superseded(subjects);
     subjects
         .iter()
         .filter_map(failure_of)
         .map(|mut f| {
+            f.superseded = old.contains(f.cache_key.as_str());
             f.triage = triages
                 .iter()
                 .find(|t| t.job_id == f.id && t.failed_at == f.failed_at)
@@ -214,7 +250,8 @@ pub fn failures(subjects: &[BuildSubject], triages: &[BuildTriage]) -> Vec<Failu
 }
 
 /// A target's failure counts (R8; PRD counter-metric: untriaged builds
-/// below 3 % of attempted builds).
+/// below 3 % of attempted builds), over each package's newest version (a
+/// superseded version's build is left out: story 6.3 review).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
     /// Attempted builds (blocked ones never are).
@@ -222,17 +259,22 @@ pub struct Stats {
     /// Failures of attempted builds, and how many of them are untriaged.
     pub failed: usize,
     pub untriaged: usize,
-    /// Every failure (blocked ones included) by class and triage state.
-    pub by_class: std::collections::BTreeMap<(Class, bool), usize>,
+    /// Every current failure (blocked ones included) by class and triage
+    /// state.
+    pub by_class: BTreeMap<(Class, bool), usize>,
 }
 
 impl Stats {
     pub fn of(subjects: &[BuildSubject], failures: &[Failure]) -> Self {
+        let old = superseded(subjects);
         let mut s = Stats {
-            attempted: subjects.iter().filter(|s| attempted(s)).count(),
+            attempted: subjects
+                .iter()
+                .filter(|s| attempted(s) && !old.contains(s.cache_key.as_str()))
+                .count(),
             ..Stats::default()
         };
-        for f in failures {
+        for f in failures.iter().filter(|f| !f.superseded) {
             *s.by_class.entry((f.class, f.triaged())).or_default() += 1;
             if f.attempted {
                 s.failed += 1;
@@ -395,6 +437,38 @@ mod tests {
         // sr, c, d, t, i, l and u were attempted; b (blocked) and q not.
         assert_eq!((st.attempted, st.failed, st.untriaged), (7, 6, 6));
         assert!((st.untriaged_share() - 6.0 / 7.0).abs() < 1e-9);
+    }
+
+    /// Story 6.3 review: a failure of a version a newer one supersedes on
+    /// the same target and R minor (1.9.0 < 1.10.0 in R's order) is listed,
+    /// marked superseded, and counted in neither share.
+    #[test]
+    fn a_superseded_version_counts_in_no_share() {
+        let mut old = failed_key("old", "compile");
+        old.package = "pkg".into();
+        old.version = "1.9.0".into();
+        let mut new = subject("new");
+        new.package = "pkg".into();
+        new.version = "1.10.0".into();
+        new.key_state = Some(BuildState::Built);
+        new.attempts = 1;
+        let mut other = failed_key("other", "compile");
+        other.package = "pkg".into();
+        other.version = "1.9.0".into();
+        other.r_minor = "4.4".into();
+        let subjects = [old, new, other];
+        let f = failures(&subjects, &[]);
+        let marks: Vec<(&str, bool)> = f
+            .iter()
+            .map(|f| (f.cache_key.as_str(), f.superseded))
+            .collect();
+        assert_eq!(marks, [("old", true), ("other", false)]);
+        assert_eq!(f[0].to_json()["superseded"], true);
+        let st = Stats::of(&subjects, &f);
+        // new and other attempted; other's failure (4.4: nothing newer
+        // there) untriaged.
+        assert_eq!((st.attempted, st.failed, st.untriaged), (2, 1, 1));
+        assert_eq!(st.by_class.values().sum::<usize>(), 1);
     }
 
     /// A triage counts for the failure it was made on only: the same job

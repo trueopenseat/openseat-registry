@@ -169,39 +169,42 @@ impl LeaseBackend {
         if !valid {
             return Err(lost());
         }
-        if job.kind == kind::BUILD {
-            // How the attempt ended (E06 story 6.3): a runner's
-            // infrastructure failure shows in the metrics even when its
-            // retry builds.
-            let (outcome, error) = match r.outcome {
-                JobOutcome::Failed => (
-                    "infrastructure",
-                    r.error
-                        .as_ref()
-                        .map(|e| format!("{}: {}", e.code, e.message)),
-                ),
-                JobOutcome::Cancelled => ("cancelled", None),
-                JobOutcome::Done => {
-                    let failed = r.result.as_ref().is_some_and(|v| v["status"] == "failed");
-                    (if failed { "failed" } else { "built" }, None)
-                }
-            };
-            if let Err(e) = registry_store::BuildRepo::end_build_attempt(
-                &self.store,
-                job.id,
-                outcome,
-                error.as_deref(),
-                self.clock.now(),
-            )
-            .await
-            {
-                tracing::warn!(job = %job.id, error = %e, "ending a build attempt failed");
+        // How a build attempt ended (E06 story 6.3): a runner's
+        // infrastructure failure shows in the metrics even when its retry
+        // builds. Recorded once the result is taken (story 6.3 review): a
+        // result refused leaves the attempt open, so its lease's expiry
+        // counts it `lease_lost`.
+        let (outcome, error) = match r.outcome {
+            JobOutcome::Failed => (
+                "infrastructure",
+                r.error
+                    .as_ref()
+                    .map(|e| format!("{}: {}", e.code, e.message)),
+            ),
+            JobOutcome::Cancelled => ("cancelled", None),
+            JobOutcome::Done => {
+                let failed = r.result.as_ref().is_some_and(|v| v["status"] == "failed");
+                (if failed { "failed" } else { "built" }, None)
             }
-        }
+        };
+        let ended = |outcome: &'static str| {
+            let error = error.clone();
+            let job = &job;
+            async move {
+                if job.kind == kind::BUILD {
+                    self.end_build_attempt(job, r.fencing, outcome, error.as_deref())
+                        .await;
+                }
+            }
+        };
         match r.outcome {
             JobOutcome::Failed => {
-                let why = r.error.map_or_else(|| "failed".to_owned(), |e| e.code);
+                let why = r
+                    .error
+                    .as_ref()
+                    .map_or_else(|| "failed".to_owned(), |e| e.code.clone());
                 let after = self.jobs.fail(&job, r.fencing, &why).await?;
+                ended(outcome).await;
                 after_dead(&self.lifecycle, &after).await;
                 Ok(ResultStatus::Recorded)
             }
@@ -209,6 +212,7 @@ impl LeaseBackend {
                 self.jobs
                     .complete(&job, r.fencing, &r.idempotency_key, None, Outbox::new())
                     .await?;
+                ended(outcome).await;
                 Ok(ResultStatus::Recorded)
             }
             JobOutcome::Done if job.kind == registry_types::event::kind::SCAN => {
@@ -225,6 +229,7 @@ impl LeaseBackend {
                     registry_build::Accepted::Complete(stored) => stored,
                     registry_build::Accepted::InputsUnpublished(digests) => {
                         self.inputs_unpublished(&job, r.fencing, &digests).await?;
+                        ended("inputs_unpublished").await;
                         return Ok(ResultStatus::Recorded);
                     }
                 };
@@ -238,6 +243,7 @@ impl LeaseBackend {
                         Outbox::new(),
                     )
                     .await?;
+                ended(outcome).await;
                 // The key may have released parked builds (story 6.2
                 // review F239): waiting runners lease them now.
                 self.jobs.notify_enqueued();
@@ -252,6 +258,23 @@ impl LeaseBackend {
                     .await?;
                 Ok(ResultStatus::Recorded)
             }
+        }
+    }
+
+    /// Ends the build attempt of `job` under `fencing` as `outcome`
+    /// (logged, never failing the caller).
+    async fn end_build_attempt(&self, job: &Job, fencing: i64, outcome: &str, error: Option<&str>) {
+        if let Err(e) = registry_store::BuildRepo::end_build_attempt(
+            &self.store,
+            job.id,
+            fencing,
+            outcome,
+            error,
+            self.clock.now(),
+        )
+        .await
+        {
+            tracing::warn!(job = %job.id, error = %e, "ending a build attempt failed");
         }
     }
 }

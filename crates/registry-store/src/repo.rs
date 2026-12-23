@@ -563,12 +563,15 @@ pub trait BuildRepo: Send + Sync {
         timeout_ms: i64,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Every unfinished attempt of `job` ends at `now`, as `outcome`
-    /// (`built`, `failed`, `infrastructure`, `lease_lost`, `cancelled`; E06
-    /// story 6.3) with the runner's `error`, if any.
+    /// The unfinished attempt of `job` under lease `fencing` ends at `now`,
+    /// as `outcome` (`built`, `failed`, `infrastructure`, `lease_lost`,
+    /// `cancelled`, `inputs_unpublished`; E06 story 6.3) with the runner's
+    /// `error`, if any. An attempt of another fencing number (the job was
+    /// leased again) is left alone.
     fn end_build_attempt(
         &self,
         job: JobId,
+        fencing: i64,
         outcome: &str,
         error: Option<&str>,
         now: Millis,
@@ -585,6 +588,11 @@ pub trait BuildRepo: Send + Sync {
         &self,
         target: Option<&str>,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
+    /// E06 story 6.3 review: writes the build subject of every build key and
+    /// build job that has none, as migration 0025's backfill does (a node of
+    /// an older release, which never writes subjects, may plan builds on the
+    /// migrated schema). How many were written.
+    fn fill_build_subjects(&self) -> impl Future<Output = StoreResult<u64>> + Send;
     /// The build subject whose build job is `job`.
     fn build_subject_of_job(
         &self,
@@ -598,11 +606,14 @@ pub trait BuildRepo: Send + Sync {
     /// Records `t` (replacing an earlier note of the same failure) with the
     /// outbox (its audit event) in one commit, only while the build of
     /// `t.job_id` is still that failure: its key failed at `t.failed_at`, or
-    /// its job, with no key, went dead then. `false`, writing nothing, when
-    /// it is not.
+    /// its job, with no key, went dead then, and while its stored note is
+    /// still `previous` (the note the caller's audit event names as
+    /// replaced; `None`: not triaged yet). `false`, writing nothing, when it
+    /// is not.
     fn triage_build_failure(
         &self,
         t: &crate::model::BuildTriage,
+        previous: Option<&str>,
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
@@ -617,11 +628,11 @@ pub trait BuildRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// The current published derived binaries of `target` in active
-    /// repositories: `(package, version, r_minor)`, each once.
+    /// repositories, each once per repository.
     fn published_binaries(
         &self,
         target: &str,
-    ) -> impl Future<Output = StoreResult<Vec<(String, String, String)>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::PublishedBinary>>> + Send;
     /// CPU-milliseconds spent since `since` by build attempts (story 6.2;
     /// review F228, F229): each attempt from its start, or `since` when it
     /// began earlier, to its end, never past `start + timeout` nor `now`,

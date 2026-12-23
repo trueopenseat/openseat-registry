@@ -347,7 +347,7 @@ pub async fn build_requests_watches_and_attempts<S: Store>(s: &S) {
     s.start_build_attempt(j1, 1, 2, 10_000, T0).await.unwrap();
     s.start_build_attempt(j2, 1, 1, 10_000, T0).await.unwrap();
     // j1 runs 1 s at 2 CPUs; j2 is still running at T0 + 3 s.
-    s.end_build_attempt(j1, "built", None, T0 + 1_000)
+    s.end_build_attempt(j1, 1, "built", None, T0 + 1_000)
         .await
         .unwrap();
     assert_eq!(
@@ -688,20 +688,42 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     k1.failure = Some(serde_json::json!({ "class": "compile", "message": "x" }));
     k1.updated_at = T0 + 5;
     s.record_build_key(&k1, j1.fencing, T0 + 5).await.unwrap();
-    s.end_build_attempt(j1.id, "failed", None, T0 + 5)
+    s.end_build_attempt(j1.id, j1.fencing, "failed", None, T0 + 5)
         .await
         .unwrap();
     s.start_build_attempt(j2.id, j2.fencing + 1, 2, 10_000, T0 + 6)
         .await
         .unwrap();
+    // Story 6.3 review: ending the attempt of an earlier fencing number
+    // (the reaper of a lease the job outlived) leaves the newer one open.
+    s.end_build_attempt(
+        j2.id,
+        j2.fencing,
+        "lease_lost",
+        Some("lease expired"),
+        T0 + 6,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.build_cpu_ms(T0 + 6, T0 + 9_006, 0).await.unwrap(),
+        2 * 9_000,
+        "the attempt of fencing + 1 still runs"
+    );
     let dead = s
         .fail_job(j2.id, j2.fencing, "lease expired", 0, T0 + 7)
         .await
         .unwrap();
     assert_eq!(dead.state, JobState::Dead);
-    s.end_build_attempt(j2.id, "lease_lost", Some("lease expired"), T0 + 7)
-        .await
-        .unwrap();
+    s.end_build_attempt(
+        j2.id,
+        j2.fencing + 1,
+        "lease_lost",
+        Some("lease expired"),
+        T0 + 7,
+    )
+    .await
+    .unwrap();
     let mut outcomes = s.build_attempt_outcomes(T0).await.unwrap();
     outcomes.sort();
     assert_eq!(
@@ -742,18 +764,33 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
         ob
     };
     assert!(
-        !s.triage_build_failure(&t(j1.id, T0 + 4), event(j1.id), T0 + 8)
+        !s.triage_build_failure(&t(j1.id, T0 + 4), None, event(j1.id), T0 + 8)
             .await
             .unwrap(),
         "another failure"
     );
     assert!(
-        s.triage_build_failure(&t(j1.id, T0 + 5), event(j1.id), T0 + 8)
+        s.triage_build_failure(&t(j1.id, T0 + 5), None, event(j1.id), T0 + 8)
             .await
             .unwrap()
     );
     assert!(
-        s.triage_build_failure(&t(j2.id, T0 + 7), event(j2.id), T0 + 8)
+        s.triage_build_failure(&t(j2.id, T0 + 7), None, event(j2.id), T0 + 8)
+            .await
+            .unwrap()
+    );
+    // Story 6.3 review: a note is replaced only by a caller that read it
+    // (its audit event names it as the previous note).
+    let mut again = t(j1.id, T0 + 5);
+    again.note = "a second opinion".into();
+    assert!(
+        !s.triage_build_failure(&again, None, event(j1.id), T0 + 8)
+            .await
+            .unwrap(),
+        "written meanwhile: not overwritten blind"
+    );
+    assert!(
+        !s.triage_build_failure(&again, Some("another note"), event(j1.id), T0 + 8)
             .await
             .unwrap()
     );
@@ -762,6 +799,16 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     assert_eq!(
         triages.iter().find(|x| x.job_id == j1.id).unwrap().note,
         "known: upstream bug"
+    );
+    assert!(
+        s.triage_build_failure(&again, Some("known: upstream bug"), event(j1.id), T0 + 8)
+            .await
+            .unwrap()
+    );
+    let triages = s.build_triages(None).await.unwrap();
+    assert_eq!(
+        triages.iter().find(|x| x.job_id == j1.id).unwrap().note,
+        "a second opinion"
     );
     // Retry: once per dead instance; the key's rounds count; a failed key
     // is never re-armed.
@@ -778,9 +825,47 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     assert_eq!((j.attempts, j.not_before), (0, T0 + 9));
     // The triage of the earlier failure stays (it was that failure's).
     assert!(
-        !s.triage_build_failure(&t(j2.id, T0 + 7), event(j2.id), T0 + 10)
-            .await
-            .unwrap(),
+        !s.triage_build_failure(
+            &t(j2.id, T0 + 7),
+            Some("known: upstream bug"),
+            event(j2.id),
+            T0 + 10
+        )
+        .await
+        .unwrap(),
         "no longer failed"
     );
+    // Story 6.3 review (backoff per round): dead again after its retry,
+    // the build is retried once more and its key counts two rounds.
+    let again = s
+        .lease_jobs(&lease_query(&["build"], &[], 1), T0 + 10)
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1, "{again:?}");
+    let dead = s
+        .fail_job(again[0].id, again[0].fencing, "lease expired", 0, T0 + 11)
+        .await
+        .unwrap();
+    assert_eq!(dead.state, JobState::Dead);
+    assert!(s.retry_dead_build(j2.id, T0 + 11, T0 + 12).await.unwrap());
+    let s2 = s.build_subject_of_job(j2.id).await.unwrap().unwrap();
+    assert_eq!((s2.job_state, s2.retries), (Some(JobState::Queued), 2));
+    // Story 6.3 review: a build job and a key planned without a subject
+    // (an older node's) get one; those with one are left alone.
+    let mut ob = Outbox::new();
+    let mut j3 = new_job("build", "build:s3", 60, Dedupe::RearmOnDead);
+    j3.payload = payload("pkgc");
+    ob.job(j3);
+    s.write_outbox(ob, T0 + 13).await.unwrap();
+    let before = s.build_subjects(None).await.unwrap();
+    assert!(!before.iter().any(|x| x.cache_key == "build:s3"));
+    assert_eq!(s.fill_build_subjects().await.unwrap(), 1);
+    let after = s.build_subjects(None).await.unwrap();
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    assert!(
+        after
+            .iter()
+            .any(|x| x.cache_key == "build:s3" && x.package == "pkgc")
+    );
+    assert_eq!(s.fill_build_subjects().await.unwrap(), 0, "once");
 }

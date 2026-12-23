@@ -282,9 +282,12 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
                     // died or could not heartbeat): an infrastructure
                     // failure the metrics show even when a retry builds.
                     tracing::warn!(job = %j.id, key = %j.idempotency_key, state = j.state.as_str(), attempts = j.attempts, event = "build.lease_lost", "a build's lease ran out");
+                    // Only the attempt of the lease that ran out (story
+                    // 6.3 review): the job may be leased again already.
                     if let Err(e) = registry_store::BuildRepo::end_build_attempt(
                         &state.store,
                         j.id,
+                        j.fencing,
                         "lease_lost",
                         Some("lease expired"),
                         state.clock.now(),
@@ -351,17 +354,25 @@ async fn retry_dead_builds(state: &AppState) {
         return;
     }
     match state.builds.retry_dead().await {
-        Ok((0, _)) => {}
         Ok((n, ob)) => {
-            if !ob.jobs.is_empty()
+            // The re-plans of what a retried build blocked: one lost here
+            // is planned again by the next sweep (story 6.3 review).
+            let replans = ob.jobs.len();
+            if replans > 0
                 && let Err(e) =
                     registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
                         .await
             {
                 tracing::warn!(error = %e, "queueing the re-plans of retried builds failed");
             }
-            tracing::info!(retried = n, "builds dead for infrastructure queued again");
-            state.jobs.notify_enqueued();
+            if n > 0 || replans > 0 {
+                tracing::info!(
+                    retried = n,
+                    replans,
+                    "builds dead for infrastructure queued again"
+                );
+                state.jobs.notify_enqueued();
+            }
         }
         Err(e) => tracing::warn!(code = %e.code, error = %e.message, "retrying dead builds failed"),
     }

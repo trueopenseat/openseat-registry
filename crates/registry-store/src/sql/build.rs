@@ -5,7 +5,7 @@
 use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
 use crate::model::{
     BUILD_BLOCKED_BY, Blob, BuildAttemptCount, BuildDep, BuildKey, BuildRequest, BuildState,
-    BuildSubject, BuildTriage, BuildWrite, Outbox, PARKED,
+    BuildSubject, BuildTriage, BuildWrite, Outbox, PARKED, PublishedBinary,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::id::{DecisionId, JobId, RepoId};
@@ -851,18 +851,22 @@ impl BuildRepo for SqlStore {
     async fn end_build_attempt(
         &self,
         job: JobId,
+        fencing: i64,
         outcome: &str,
         error: Option<&str>,
         now: Millis,
     ) -> StoreResult<()> {
+        // Only the attempt of `fencing` (story 6.3 review): the job may
+        // already be leased again, and its new attempt is not this one.
         sqlx::query(
             "UPDATE build_attempts SET finished_at = $1, outcome = $2, error = $3
-             WHERE job_id = $4 AND finished_at IS NULL",
+             WHERE job_id = $4 AND fencing = $5 AND finished_at IS NULL",
         )
         .bind(now)
         .bind(outcome.to_owned())
         .bind(error.map(str::to_owned))
         .bind(job.to_string())
+        .bind(fencing)
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
@@ -893,6 +897,67 @@ impl BuildRepo for SqlStore {
             target.unwrap_or_default().to_owned(),
         )
         .await
+    }
+
+    async fn fill_build_subjects(&self) -> StoreResult<u64> {
+        let keys = "INSERT INTO build_subjects
+                (cache_key, package, version, target, r_minor, created_at)
+            SELECT k.cache_key, k.package, k.version, k.target, k.r_minor, k.created_at
+            FROM build_keys k
+            WHERE NOT EXISTS (SELECT 1 FROM build_subjects s WHERE s.cache_key = k.cache_key)
+            ON CONFLICT DO NOTHING";
+        // Only build jobs' payloads are read as JSON (Postgres: in a
+        // materialized CTE, so no other kind's payload is ever cast, and a
+        // `\u0000` escape, which Postgres' JSON refuses, read as U+FFFD),
+        // as in 0025.
+        let jobs = match self.backend {
+            super::Backend::Postgres => {
+                "WITH b AS MATERIALIZED (
+                    SELECT j.idempotency_key AS cache_key,
+                        replace(j.payload, chr(92) || 'u0000', chr(92) || 'ufffd')::json AS p,
+                        j.created_at AS created_at
+                    FROM jobs j
+                    WHERE j.kind = 'build' AND NOT EXISTS (SELECT 1 FROM build_subjects s
+                        WHERE s.cache_key = j.idempotency_key))
+                INSERT INTO build_subjects
+                    (cache_key, package, version, target, r_minor, created_at)
+                SELECT cache_key, p->'source'->>'package', p->'source'->>'version',
+                    p->>'target', p->>'r_minor', created_at
+                FROM b
+                WHERE p->'source'->>'package' IS NOT NULL
+                    AND p->'source'->>'version' IS NOT NULL
+                    AND p->>'target' IS NOT NULL AND p->>'r_minor' IS NOT NULL
+                ON CONFLICT DO NOTHING"
+            }
+            super::Backend::Sqlite => {
+                "INSERT INTO build_subjects
+                    (cache_key, package, version, target, r_minor, created_at)
+                SELECT j.idempotency_key, json_extract(j.payload, '$.source.package'),
+                    json_extract(j.payload, '$.source.version'),
+                    json_extract(j.payload, '$.target'), json_extract(j.payload, '$.r_minor'),
+                    j.created_at
+                FROM jobs j
+                WHERE j.kind = 'build' AND json_valid(j.payload)
+                    AND NOT EXISTS (SELECT 1 FROM build_subjects s
+                        WHERE s.cache_key = j.idempotency_key)
+                    AND json_extract(j.payload, '$.source.package') IS NOT NULL
+                    AND json_extract(j.payload, '$.source.version') IS NOT NULL
+                    AND json_extract(j.payload, '$.target') IS NOT NULL
+                    AND json_extract(j.payload, '$.r_minor') IS NOT NULL
+                ON CONFLICT DO NOTHING"
+            }
+        };
+        let mut tx = self.begin().await?;
+        let mut n = 0;
+        for sql in [keys, jobs] {
+            n += sqlx::query(sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(n)
     }
 
     async fn build_subject_of_job(&self, job: JobId) -> StoreResult<Option<BuildSubject>> {
@@ -940,11 +1005,26 @@ impl BuildRepo for SqlStore {
     async fn triage_build_failure(
         &self,
         t: &BuildTriage,
+        previous: Option<&str>,
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         if failed_at(&mut tx, t.job_id).await? != Some(t.failed_at) {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(false);
+        }
+        // The audit event names the note it replaces (story 6.3 review): a
+        // note written since the caller read it is not overwritten blind.
+        let note: Option<String> = sqlx::query_scalar(
+            "SELECT note FROM build_triage WHERE job_id = $1 AND failed_at = $2",
+        )
+        .bind(t.job_id.to_string())
+        .bind(t.failed_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if note.as_deref() != previous {
             tx.rollback().await.map_err(map_error)?;
             return Ok(false);
         }
@@ -1017,13 +1097,15 @@ impl BuildRepo for SqlStore {
         Ok(true)
     }
 
-    async fn published_binaries(&self, target: &str) -> StoreResult<Vec<(String, String, String)>> {
+    async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {
         let rows = sqlx::query(
-            "SELECT DISTINCT d.package AS package, d.version AS version, d.filename AS filename
+            "SELECT DISTINCT d.package AS package, d.version AS version, d.filename AS filename,
+                o.name AS org, r.name AS repo
              FROM decisions d JOIN repositories r ON r.id = d.repo_id
+             JOIN organisations o ON o.id = r.org_id
              WHERE d.current = 1 AND d.state = 'published'
                 AND d.derived_from_decision_id IS NOT NULL AND r.state = 'active'
-             ORDER BY d.package, d.version, d.filename",
+             ORDER BY d.package, d.version, d.filename, o.name, r.name",
         )
         .fetch_all(&self.readers)
         .await
@@ -1038,7 +1120,13 @@ impl BuildRepo for SqlStore {
             let Some((minor, _)) = rest.split_once('/') else {
                 continue;
             };
-            out.push((get(r, "package")?, get(r, "version")?, minor.to_owned()));
+            let (org, repo): (String, String) = (get(r, "org")?, get(r, "repo")?);
+            out.push(PublishedBinary {
+                package: get(r, "package")?,
+                version: get(r, "version")?,
+                r_minor: minor.to_owned(),
+                repository: format!("{org}/{repo}"),
+            });
         }
         out.dedup();
         Ok(out)

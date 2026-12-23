@@ -13,7 +13,7 @@
 use crate::deps;
 use crate::failure::{self, Class};
 use registry_eco_r::{compare_r_versions, dcf, is_name};
-use registry_store::{BuildState, BuildSubject, BuildTriage};
+use registry_store::{BuildState, BuildSubject, BuildTriage, PublishedBinary};
 use registry_types::{JobState, Millis};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -24,6 +24,10 @@ pub const PASSABLE: f64 = 0.85;
 /// The PRD counter-metric: untriaged failures below this share of
 /// attempted builds.
 pub const UNTRIAGED_MAX: f64 = 0.03;
+/// The ranking size OKR-2 is judged on (the top 5,000 CRAN packages): a
+/// report over fewer ranked names is fixture scale, and its verdicts are
+/// not assessable (story 6.3 review).
+pub const REFERENCE_TOP: usize = 5_000;
 /// How many covered binaries the install sample names (story high-risk
 /// check: install each on a clean container).
 pub const SAMPLE: usize = 50;
@@ -166,9 +170,11 @@ pub struct MinorReport {
     pub packages: usize,
     pub covered: usize,
     pub missing: Vec<Missing>,
-    /// Up to [`SAMPLE`] covered packages `(package, version)`, a stable
-    /// pseudo-random pick for the snapshot's date: the install sample.
-    pub sample: Vec<(String, String)>,
+    /// Up to [`SAMPLE`] covered packages `(package, version, repository)`
+    /// (the newest version with a binary, and the first repository holding
+    /// it), a stable pseudo-random pick for the snapshot's date: the install
+    /// sample.
+    pub sample: Vec<(String, String, String)>,
 }
 
 impl MinorReport {
@@ -219,14 +225,14 @@ pub struct Report {
 }
 
 /// What the report reads of one target: its build subjects and triages,
-/// and the published binaries `(package, version, r_minor)`.
+/// and its published binaries.
 pub struct TargetState<'a> {
     pub target: &'a str,
     pub minors: Vec<String>,
     pub current: Option<String>,
     pub subjects: &'a [BuildSubject],
     pub triages: &'a [BuildTriage],
-    pub binaries: &'a [(String, String, String)],
+    pub binaries: &'a [PublishedBinary],
 }
 
 /// The pick of the install sample: stable for a date, spread over names.
@@ -311,12 +317,18 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
     let stats = failure::Stats::of(t.subjects, &failures);
     let mut minors = Vec::new();
     for minor in &t.minors {
-        let covered: BTreeMap<&str, &str> = t
-            .binaries
-            .iter()
-            .filter(|(_, _, m)| m == minor)
-            .map(|(p, v, _)| (p.as_str(), v.as_str()))
-            .collect();
+        // Per package, its newest version with a binary (by R's version
+        // order, not the text's: 1.10.0 is newer than 1.9.0), in the first
+        // repository holding it: what the install sample installs.
+        let mut covered: BTreeMap<&str, &PublishedBinary> = BTreeMap::new();
+        for b in t.binaries.iter().filter(|b| &b.r_minor == minor) {
+            let newer = covered
+                .get(b.package.as_str())
+                .is_none_or(|c| compare_r_versions(&b.version, &c.version).is_gt());
+            if newer {
+                covered.insert(b.package.as_str(), b);
+            }
+        }
         let mut by_package: BTreeMap<&str, Vec<&BuildSubject>> = BTreeMap::new();
         for s in t.subjects.iter().filter(|s| &s.r_minor == minor) {
             by_package.entry(s.package.as_str()).or_default().push(s);
@@ -329,12 +341,17 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             missing: Vec::new(),
             sample: Vec::new(),
         };
-        let mut sample: Vec<(Vec<u8>, String, String)> = Vec::new();
+        let mut sample: Vec<(Vec<u8>, String, String, String)> = Vec::new();
         for p in &closure.packages {
             match covered.get(p.as_str()) {
-                Some(v) => {
+                Some(b) => {
                     report.covered += 1;
-                    sample.push((sample_rank(&c.snapshot.date, p), p.clone(), (*v).to_owned()));
+                    sample.push((
+                        sample_rank(&c.snapshot.date, p),
+                        p.clone(),
+                        b.version.clone(),
+                        b.repository.clone(),
+                    ));
                 }
                 None => report.missing.push(missing(
                     p,
@@ -346,7 +363,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
         report.sample = sample
             .into_iter()
             .take(SAMPLE)
-            .map(|(_, p, v)| (p, v))
+            .map(|(_, p, v, r)| (p, v, r))
             .collect();
         minors.push(report);
     }
@@ -358,7 +375,16 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
 }
 
 impl Report {
+    /// Whether the report is at the reference scale (the top
+    /// [`REFERENCE_TOP`] ranked names, all named by the snapshot): only then
+    /// are its OKR-2 and counter-metric verdicts assessable; below it the
+    /// report is fixture scale (story 6.3 review).
+    pub fn assessable(&self) -> bool {
+        self.top >= REFERENCE_TOP && self.closure.ranked.len() >= REFERENCE_TOP
+    }
+
     pub fn to_json(&self) -> Value {
+        let assessable = self.assessable();
         json!({
             "generated_at": registry_types::time::rfc3339(self.generated_at),
             "ranking": {
@@ -368,6 +394,8 @@ impl Report {
                 "ranked": self.closure.ranked.len(),
                 "file": self.ranking_file,
                 "index_file": self.packages_file,
+                "assessable": assessable,
+                "scale": if assessable { "reference" } else { "fixture" },
             },
             "closure": {
                 "packages": self.closure.packages.len(),
@@ -384,7 +412,7 @@ impl Report {
                     "packages": m.packages,
                     "covered": m.covered,
                     "share": m.share(),
-                    "passable": m.share() >= PASSABLE,
+                    "passable": assessable.then_some(m.share() >= PASSABLE),
                     "by_reason": m.by_reason(),
                     "missing": m.missing.iter().map(|x| {
                         let mut v = json!({ "package": x.package, "reason": x.reason });
@@ -393,7 +421,7 @@ impl Report {
                         }
                         v
                     }).collect::<Vec<_>>(),
-                    "install_sample": m.sample.iter().map(|(p, v)| json!({ "package": p, "version": v })).collect::<Vec<_>>(),
+                    "install_sample": m.sample.iter().map(|(p, v, r)| json!({ "package": p, "version": v, "repository": r })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
@@ -404,6 +432,16 @@ impl Report {
     pub fn evidence_markdown(&self) -> String {
         use std::fmt::Write as _;
         let pct = |x: f64| format!("{:.2} %", x * 100.0);
+        let assessable = self.assessable();
+        let verdict = |met: bool| {
+            if !assessable {
+                "not assessable (fixture scale)"
+            } else if met {
+                "met"
+            } else {
+                "not met"
+            }
+        };
         let mut o = String::new();
         let _ = writeln!(o, "# Build coverage report: RC evidence\n");
         let _ = writeln!(
@@ -428,10 +466,23 @@ impl Report {
         );
         let _ = writeln!(
             o,
-            "- Thresholds: OKR-2 Passable >= {} on the current R minor; untriaged failures < {} of attempted builds\n",
+            "- Thresholds: OKR-2 Passable >= {} on the current R minor; untriaged failures < {} of attempted builds",
             pct(PASSABLE),
             pct(UNTRIAGED_MAX)
         );
+        if assessable {
+            let _ = writeln!(
+                o,
+                "- Scale: reference (the top {REFERENCE_TOP} ranked names)\n"
+            );
+        } else {
+            let _ = writeln!(
+                o,
+                "- Scale: fixture scale (top {} of {} ranked names, below the reference top {REFERENCE_TOP}): this report is not OKR-2 evidence and its verdicts are not assessable\n",
+                self.top,
+                self.closure.ranked.len()
+            );
+        }
         for t in &self.targets {
             let _ = writeln!(o, "## {}\n", t.target);
             let _ = writeln!(
@@ -448,11 +499,7 @@ impl Report {
                     m.covered,
                     m.packages,
                     pct(m.share()),
-                    if m.share() >= PASSABLE {
-                        "met"
-                    } else {
-                        "not met"
-                    }
+                    verdict(m.share() >= PASSABLE)
                 );
             }
             let f = &t.failures;
@@ -463,11 +510,7 @@ impl Report {
                 f.failed,
                 f.untriaged,
                 pct(f.untriaged_share()),
-                if f.untriaged_share() < UNTRIAGED_MAX {
-                    "met"
-                } else {
-                    "not met"
-                }
+                verdict(f.untriaged_share() < UNTRIAGED_MAX)
             );
             let _ = writeln!(o, "| class | untriaged | triaged |");
             let _ = writeln!(o, "|---|---|---|");
@@ -492,8 +535,8 @@ impl Report {
                     m.r_minor,
                     m.sample.len()
                 );
-                for (p, v) in &m.sample {
-                    let _ = writeln!(o, "- {p} {v}");
+                for (p, v, r) in &m.sample {
+                    let _ = writeln!(o, "- {p} {v} ({r})");
                 }
             }
             let _ = writeln!(o);
@@ -566,6 +609,248 @@ mod tests {
         assert_eq!(c10.ranked.len(), 10);
         assert!(c10.packages.is_subset(&c.packages));
         assert!(c10.packages.len() < c.packages.len());
+    }
+
+    fn subject(package: &str, version: &str, minor: &str) -> BuildSubject {
+        BuildSubject {
+            cache_key: format!("k:{package}:{version}:{minor}"),
+            package: package.into(),
+            version: version.into(),
+            target: "t".into(),
+            r_minor: minor.into(),
+            key_state: None,
+            key_failure: None,
+            key_updated_at: None,
+            job_id: Some(registry_types::id::JobId::new()),
+            job_state: None,
+            parked: false,
+            last_error: None,
+            finished_at: None,
+            dead_result: None,
+            subject_digest: None,
+            retries: 0,
+            attempts: 0,
+        }
+    }
+
+    fn failed(mut s: BuildSubject, at: Millis) -> BuildSubject {
+        s.key_state = Some(BuildState::Failed);
+        s.key_failure = Some(json!({ "class": "compile", "message": "m", "rule": "1:default" }));
+        s.key_updated_at = Some(at);
+        s.job_state = Some(JobState::Done);
+        s.attempts = 1;
+        s
+    }
+
+    fn job(mut s: BuildSubject, state: JobState, parked: bool) -> BuildSubject {
+        s.job_state = Some(state);
+        s.parked = parked;
+        if state == JobState::Dead {
+            s.last_error = Some("build.inputs_unpublished {}".into());
+            s.finished_at = Some(5);
+        }
+        s
+    }
+
+    fn binary(package: &str, version: &str, minor: &str, repo: &str) -> PublishedBinary {
+        PublishedBinary {
+            package: package.into(),
+            version: version.into(),
+            r_minor: minor.into(),
+            repository: repo.into(),
+        }
+    }
+
+    fn coverage_of(ranking: &str, packages: &str, top: usize) -> Coverage {
+        Coverage {
+            snapshot: Snapshot::parse(ranking, packages).unwrap(),
+            top,
+            ranking_file: "ranking.csv".into(),
+            packages_file: "PACKAGES".into(),
+        }
+    }
+
+    fn report(
+        c: &Coverage,
+        minors: &[&str],
+        subjects: &[BuildSubject],
+        binaries: &[PublishedBinary],
+    ) -> Report {
+        let closure = c.snapshot.closure(c.top);
+        let t = target_report(
+            c,
+            &closure,
+            &TargetState {
+                target: "t",
+                minors: minors.iter().map(|m| (*m).to_owned()).collect(),
+                current: minors.last().map(|m| (*m).to_owned()),
+                subjects,
+                triages: &[],
+                binaries,
+            },
+        );
+        Report {
+            generated_at: 0,
+            source: c.snapshot.source.clone(),
+            date: c.snapshot.date.clone(),
+            top: c.top,
+            ranking_file: c.ranking_file.clone(),
+            packages_file: c.packages_file.clone(),
+            closure,
+            targets: vec![t],
+        }
+    }
+
+    fn reason(m: &MinorReport, package: &str) -> (&'static str, Value) {
+        let x = m.missing.iter().find(|x| x.package == package).unwrap();
+        (x.reason, x.detail.clone())
+    }
+
+    /// Story 6.3 review: each R minor counts its own binaries and builds
+    /// only; a package's sampled binary is its newest version by R's order
+    /// (1.10.0, not 1.9.0, which sorts last as text), named with the
+    /// repository holding it.
+    #[test]
+    fn each_minor_counts_apart_and_the_sample_takes_the_newest_version() {
+        let c = coverage_of(
+            "# source: s\n# date: 2026-12-01\nappa\nappb\nappc\n",
+            "Package: appa\nVersion: 1.10.0\n\nPackage: appb\nVersion: 1.0\n\nPackage: appc\nVersion: 1.0\n",
+            5_000,
+        );
+        // As the store lists them: ordered by version text.
+        let binaries = [
+            binary("appa", "1.10.0", "4.5", "default/second"),
+            binary("appa", "1.9.0", "4.5", "default/first"),
+            binary("appb", "1.0", "4.4", "default/first"),
+        ];
+        let subjects = [
+            failed(subject("appb", "1.0", "4.5"), 7),
+            job(subject("appc", "1.0", "4.4"), JobState::Queued, true),
+        ];
+        let r = report(&c, &["4.4", "4.5"], &subjects, &binaries);
+        let t = &r.targets[0];
+        let (m44, m45) = (&t.minors[0], &t.minors[1]);
+        assert_eq!((m44.r_minor.as_str(), m44.current), ("4.4", false));
+        assert_eq!((m45.r_minor.as_str(), m45.current), ("4.5", true));
+        assert_eq!((m45.covered, m45.packages), (1, 3));
+        assert_eq!(
+            m45.sample,
+            [(
+                "appa".to_owned(),
+                "1.10.0".to_owned(),
+                "default/second".to_owned()
+            )]
+        );
+        assert_eq!(reason(m45, "appb").0, "failed");
+        assert_eq!(
+            reason(m45, "appc"),
+            ("not_yet_built", json!({ "job": "none" }))
+        );
+        assert_eq!((m44.covered, m44.packages), (1, 3));
+        assert_eq!(m44.sample[0].0, "appb");
+        assert_eq!(
+            reason(m44, "appa"),
+            ("not_yet_built", json!({ "job": "none" }))
+        );
+        assert_eq!(reason(m44, "appc").1["job"], "parked");
+        let j = r.to_json();
+        assert_eq!(
+            j["targets"][0]["r_minors"][1]["install_sample"][0]["repository"],
+            "default/second"
+        );
+    }
+
+    /// Story 6.3 review: the reason comes from the newest version's build
+    /// (by R's order), in each of its states.
+    #[test]
+    fn the_reason_reads_the_newest_version_in_each_state() {
+        let one = |subjects: &[BuildSubject]| {
+            let refs: Vec<&BuildSubject> = subjects.iter().collect();
+            let m = missing("p", &refs);
+            (m.reason, m.detail)
+        };
+        let mut built = subject("p", "1.1", "4.5");
+        built.key_state = Some(BuildState::Built);
+        let (r, d) = one(&[failed(subject("p", "1.0", "4.5"), 1), built]);
+        assert_eq!(
+            (r, d["version"].as_str()),
+            ("built_with_other_dependencies", Some("1.1"))
+        );
+        let (r, d) = one(&[
+            failed(subject("p", "1.9", "4.5"), 9),
+            job(subject("p", "1.10", "4.5"), JobState::Queued, true),
+        ]);
+        assert_eq!(
+            (r, d["job"].as_str(), d["version"].as_str()),
+            ("not_yet_built", Some("parked"), Some("1.10"))
+        );
+        for (state, parked, want) in [
+            (JobState::Queued, false, "queued"),
+            (JobState::Leased, false, "building"),
+            (JobState::Failed, false, "retrying"),
+            (JobState::Dead, false, "planned_again"),
+            (JobState::Done, false, "done"),
+        ] {
+            let (r, d) = one(&[
+                failed(subject("p", "1.0", "4.5"), 1),
+                job(subject("p", "2.0", "4.5"), state, parked),
+            ]);
+            assert_eq!(
+                (r, d["job"].as_str()),
+                ("not_yet_built", Some(want)),
+                "{state:?}"
+            );
+        }
+        // Only the older version failed: the newest is what counts.
+        let (r, _) = one(&[
+            job(subject("p", "2.0", "4.5"), JobState::Leased, false),
+            failed(subject("p", "1.0", "4.5"), 1),
+        ]);
+        assert_eq!(r, "not_yet_built");
+        let (r, d) = one(&[
+            failed(subject("p", "2.0", "4.5"), 3),
+            job(subject("p", "1.0", "4.5"), JobState::Leased, false),
+        ]);
+        assert_eq!((r, d["class"].as_str()), ("failed", Some("compile")));
+    }
+
+    /// Story 6.3 review: below the reference top 5,000 the report is
+    /// fixture scale: the evidence says so and gives no verdict, and the
+    /// JSON's `passable` is null; at the reference scale it judges.
+    #[test]
+    fn a_fixture_scale_report_gives_no_verdict() {
+        let packages = "Package: appa\nVersion: 1.0\n";
+        let small = coverage_of("# source: s\n# date: 2026-12-01\nappa\n", packages, 5_000);
+        let binaries = [binary("appa", "1.0", "4.5", "default/r")];
+        let r = report(&small, &["4.5"], &[], &binaries);
+        assert!(!r.assessable());
+        let md = r.evidence_markdown();
+        assert!(
+            md.contains("- Scale: fixture scale (top 5000 of 1 ranked names"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| 4.5 | yes | 1 | 1 | 100.00 % | not assessable (fixture scale) |"),
+            "{md}"
+        );
+        assert!(!md.contains("| met |"), "{md}");
+        let j = r.to_json();
+        assert_eq!(j["ranking"]["scale"], "fixture");
+        assert_eq!(j["targets"][0]["r_minors"][0]["passable"], Value::Null);
+        let mut ranking = String::from("# source: s\n# date: 2026-12-01\nappa\n");
+        for i in 1..REFERENCE_TOP {
+            ranking.push_str(&format!("rank{i}\n"));
+        }
+        let full = coverage_of(&ranking, packages, REFERENCE_TOP);
+        let r = report(&full, &["4.5"], &[], &binaries);
+        assert!(r.assessable());
+        let md = r.evidence_markdown();
+        assert!(md.contains("- Scale: reference"), "{md}");
+        assert!(
+            md.contains("| 4.5 | yes | 1 | 1 | 100.00 % | met |"),
+            "{md}"
+        );
+        assert_eq!(r.to_json()["targets"][0]["r_minors"][0]["passable"], true);
     }
 
     /// The snapshot names its source and date, or is refused; names the

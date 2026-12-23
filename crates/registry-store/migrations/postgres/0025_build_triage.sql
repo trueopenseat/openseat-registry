@@ -44,14 +44,21 @@ ALTER TABLE build_attempts ADD COLUMN error TEXT;
 INSERT INTO build_subjects (cache_key, package, version, target, r_minor, created_at)
     SELECT cache_key, package, version, target, r_minor, created_at FROM build_keys
     ON CONFLICT DO NOTHING;
+-- Only build jobs' payloads are read as JSON: the kind is filtered in a
+-- materialized CTE first (no other kind's payload is ever cast), and a
+-- `\u0000` escape (serde_json's NUL, which Postgres' JSON refuses) is read
+-- as U+FFFD (SQLite's file guards with `json_valid`).
+WITH b AS MATERIALIZED (
+    SELECT idempotency_key,
+        replace(payload, chr(92) || 'u0000', chr(92) || 'ufffd')::json AS p, created_at
+    FROM jobs WHERE kind = 'build'
+)
 INSERT INTO build_subjects (cache_key, package, version, target, r_minor, created_at)
-    SELECT idempotency_key, payload::jsonb->'source'->>'package',
-        payload::jsonb->'source'->>'version', payload::jsonb->>'target',
-        payload::jsonb->>'r_minor', created_at
-    FROM jobs
-    WHERE kind = 'build'
-        AND payload::jsonb->'source'->>'package' IS NOT NULL
-        AND payload::jsonb->'source'->>'version' IS NOT NULL
-        AND payload::jsonb->>'target' IS NOT NULL
-        AND payload::jsonb->>'r_minor' IS NOT NULL
+    SELECT idempotency_key, p->'source'->>'package', p->'source'->>'version',
+        p->>'target', p->>'r_minor', created_at
+    FROM b
+    WHERE p->'source'->>'package' IS NOT NULL
+        AND p->'source'->>'version' IS NOT NULL
+        AND p->>'target' IS NOT NULL
+        AND p->>'r_minor' IS NOT NULL
     ON CONFLICT DO NOTHING;
