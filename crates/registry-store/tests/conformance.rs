@@ -398,7 +398,13 @@ where
     .await
     .unwrap();
     let row = |k: &str, p: &str, v: &str, t: &str, m: &str| {
-        (k.to_owned(), p.to_owned(), v.to_owned(), t.to_owned(), m.to_owned())
+        (
+            k.to_owned(),
+            p.to_owned(),
+            v.to_owned(),
+            t.to_owned(),
+            m.to_owned(),
+        )
     };
     assert_eq!(
         rows,
@@ -417,8 +423,7 @@ async fn sqlite_upgrade_to_0025_backfills_build_subjects() {
         readers: 2,
     };
     let s = SqlStore::open(&target, T0).await.unwrap();
-    build_subjects_are_backfilled(s, || async { SqlStore::open(&target, T0).await.unwrap() })
-        .await;
+    build_subjects_are_backfilled(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
 }
 
 #[tokio::test]

@@ -396,13 +396,17 @@ async fn report_build_metrics(state: &AppState) {
                 }
             }
         }
-        Err(e) => tracing::warn!(code = %e.code, error = %e.message, "computing the build metrics failed"),
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "computing the build metrics failed")
+        }
     }
     let since = state.clock.now().saturating_sub(86_400_000);
     match registry_store::BuildRepo::build_attempt_outcomes(&state.store, since).await {
         Ok(rows) => {
             for t in &cfg.targets {
-                for (outcome, reason) in [("lease_lost", "lease_lost"), ("infrastructure", "runner")] {
+                for (outcome, reason) in
+                    [("lease_lost", "lease_lost"), ("infrastructure", "runner")]
+                {
                     let n = rows
                         .iter()
                         .filter(|(target, o, _)| target == &t.name && o == outcome)

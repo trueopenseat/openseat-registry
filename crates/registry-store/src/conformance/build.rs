@@ -676,8 +676,14 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
             .await
             .unwrap();
     }
-    let j1 = leased.iter().find(|j| j.idempotency_key == "build:s1").unwrap();
-    let j2 = leased.iter().find(|j| j.idempotency_key == "build:s2").unwrap();
+    let j1 = leased
+        .iter()
+        .find(|j| j.idempotency_key == "build:s1")
+        .unwrap();
+    let j2 = leased
+        .iter()
+        .find(|j| j.idempotency_key == "build:s2")
+        .unwrap();
     let mut k1 = key("build:s1", BuildState::Failed, None, j1);
     k1.failure = Some(serde_json::json!({ "class": "compile", "message": "x" }));
     k1.updated_at = T0 + 5;
@@ -753,7 +759,10 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     );
     let triages = s.build_triages(None).await.unwrap();
     assert_eq!(triages.len(), 2, "{triages:?}");
-    assert_eq!(triages.iter().find(|x| x.job_id == j1.id).unwrap().note, "known: upstream bug");
+    assert_eq!(
+        triages.iter().find(|x| x.job_id == j1.id).unwrap().note,
+        "known: upstream bug"
+    );
     // Retry: once per dead instance; the key's rounds count; a failed key
     // is never re-armed.
     assert!(!s.retry_dead_build(j1.id, T0 + 5, T0 + 9).await.unwrap());

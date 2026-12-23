@@ -37,7 +37,7 @@ tick = "300ms"
 retry_after = "1s"
 "#;
 
-fn osv(dir: &Path) -> String {
+pub fn osv(dir: &Path) -> String {
     let db = dir.join("osv-db");
     std::fs::create_dir_all(&db).unwrap();
     std::fs::write(

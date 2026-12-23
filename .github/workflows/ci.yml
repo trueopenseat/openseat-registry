@@ -575,6 +575,13 @@ jobs:
           }
           one ppm crit1_binaries_arrive_by_user_agent_on_ppm_paths
           one r_clients r_clients_pass_uj7_leaving_ppm
+      # Story 6.3 crit 4 tooling at fixture scale: the evidence export and
+      # the install-sample procedure (scripts/coverage-install-sample.sh)
+      # on binaries built with this runner's pinned R (REGISTRY_TEST_REQUIRE_R
+      # makes a missing R fail, not skip).
+      - name: Coverage report tooling
+        timeout-minutes: 30
+        run: cargo test -p registry-server --features test-fixtures --locked --test build_coverage -- --nocapture
 
   # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,
   # "Extension golden-file kit (N and N−1)"): the kit over the Starlark

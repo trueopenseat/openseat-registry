@@ -41,13 +41,15 @@
 
 ### Known limitations
 
-- **R binary builds that went dead are not retried on their own.** A
-  `build` job whose runner infrastructure failed every attempt is queued
-  again only when its source is planned again (a scheduled retry comes with
-  the build scheduler). To retry one now, quarantine and then clear the
-  source decision: clearing plans its builds again. Builds waiting on such
-  a dependency are marked blocked (`build.blocked_by`, reason `job_ended`)
-  rather than left waiting; planning their source again re-queues both.
+- **R binary builds that went dead for infrastructure are retried on a
+  schedule** (`[build] retry_after`, default 1 h, doubling per retry up to
+  `retry_max`, default 24 h). Such a build is never negative-cached; the
+  builds it blocked (`build.blocked_by`, reason `job_ended`) are planned
+  again and wait for it. A build whose infrastructure fails deterministically
+  (a runner killed by the kernel on every attempt, say) is retried at most
+  once a day for good: it shows as an `infrastructure` failure to triage.
+  Package failures (system requirement, compile, timeout, dependency) stay
+  in the negative cache until an input changes.
 
 - **A rebuilt R binary does not replace a published one.** A binary's file
   name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
@@ -76,6 +78,26 @@
   budget undercounts its builds. `max_concurrent` is one pool for every
   target and tier. With two `proxy.fetch` workers or more, one is kept for
   clients' first fetches.
+
+- **The build coverage report and failure triage (OKR-2).** `GET
+  /api/v1/builds/coverage` (admin) gives, per enabled target and R minor,
+  the share of the top N CRAN packages plus their dependency closure with a
+  binary and why each other package has none (`failed`, `blocked_by`,
+  `built_with_other_dependencies`, `not_yet_built`); `?format=markdown` is
+  the dated RC-evidence export. The denominator is an imported, dated
+  snapshot (`[build.coverage] ranking`, `packages`, `top`): it is read at
+  start and never fetched. Failed builds are classed (`system_requirement`,
+  `compile`, `dependency_blocked`, `timeout`, `infrastructure`) by rules
+  versioned with the runner (each failure names its rule) and triaged with
+  a note (`POST /api/v1/builds/failures/{id}/triage`, event
+  `build.failure_triaged`). Metrics: `registry.build.coverage`,
+  `registry.build.untriaged_failures`, `registry.build.failures` and
+  `registry.build.infrastructure_attempts` (lease losses and runner
+  failures of the last 24 hours, even when a retry then built). Upgrade the
+  registry before its runners: a 6.3 runner's failure carries `rule`, which
+  an older registry refuses. See README.md, "Build coverage report". The
+  OKR-2 reference run (top 5,000 on Ubuntu 24.04 x86_64) and its triage are
+  the owner's pre-ship step; this release ships the tooling only.
 
 - **A release can be half-published.** An attestation that fails verification
   refuses the one upload request that carried it, never the whole release.

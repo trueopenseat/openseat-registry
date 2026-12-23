@@ -58,14 +58,13 @@ impl Snapshot {
         if registry_types::time::parse_utc_date(&date).is_none() {
             return Err(format!("the ranking's date {date:?} is not YYYY-MM-DD"));
         }
-        let ranking = registry_repo::proxy::parse_top_list(ranking, |n| {
-            is_name(n).then(|| n.to_owned())
-        });
+        let ranking =
+            registry_repo::proxy::parse_top_list(ranking, |n| is_name(n).then(|| n.to_owned()));
         if ranking.is_empty() {
             return Err("the ranking names no package".into());
         }
-        let paragraphs = dcf::parse(packages)
-            .map_err(|e| format!("PACKAGES line {}: {}", e.line, e.problem))?;
+        let paragraphs =
+            dcf::parse(packages).map_err(|e| format!("PACKAGES line {}: {}", e.line, e.problem))?;
         let mut index = BTreeMap::new();
         for p in paragraphs {
             let (Some(name), Some(version)) = (p.get("Package"), p.get("Version")) else {
@@ -335,11 +334,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             match covered.get(p.as_str()) {
                 Some(v) => {
                     report.covered += 1;
-                    sample.push((
-                        sample_rank(&c.snapshot.date, p),
-                        p.clone(),
-                        (*v).to_owned(),
-                    ));
+                    sample.push((sample_rank(&c.snapshot.date, p), p.clone(), (*v).to_owned()));
                 }
                 None => report.missing.push(missing(
                     p,
@@ -453,7 +448,11 @@ impl Report {
                     m.covered,
                     m.packages,
                     pct(m.share()),
-                    if m.share() >= PASSABLE { "met" } else { "not met" }
+                    if m.share() >= PASSABLE {
+                        "met"
+                    } else {
+                        "not met"
+                    }
                 );
             }
             let f = &t.failures;
@@ -527,7 +526,11 @@ mod tests {
         let c = s.closure(100);
         assert_eq!(c.packages.len(), 141);
         assert!(c.outside.is_empty(), "{:?}", c.outside);
-        assert_eq!(c.packages.len(), s.index.len(), "the fixture is the closure");
+        assert_eq!(
+            c.packages.len(),
+            s.index.len(),
+            "the fixture is the closure"
+        );
         // A real edge of the sample.
         assert!(s.index["ggplot2"].1.contains(&"scales".to_owned()));
         let needs: BTreeMap<String, Vec<String>> = s
@@ -582,10 +585,7 @@ mod tests {
         )
         .unwrap();
         let c = s.closure(5000);
-        assert_eq!(
-            c.packages.into_iter().collect::<Vec<_>>(),
-            ["appa", "depx"]
-        );
+        assert_eq!(c.packages.into_iter().collect::<Vec<_>>(), ["appa", "depx"]);
         assert_eq!(
             c.outside.into_iter().collect::<Vec<_>>(),
             ["BiocGenerics", "Rcpp", "appb"]

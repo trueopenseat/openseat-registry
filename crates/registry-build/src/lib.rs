@@ -1360,6 +1360,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 key.failure = Some(json!({
                     "class": f.class.as_str(),
                     "message": f.message,
+                    // Story 6.3: the runner's classification rule.
+                    "rule": f.rule,
                     "log": { "digest": r.log.digest, "size": r.log.size },
                 }));
             }
@@ -1520,7 +1522,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .targets
                 .into_iter()
                 .map(|t| TargetMetrics {
-                    coverage: t.minors.iter().map(|m| (m.r_minor.clone(), m.share())).collect(),
+                    coverage: t
+                        .minors
+                        .iter()
+                        .map(|m| (m.r_minor.clone(), m.share()))
+                        .collect(),
                     target: t.target,
                     failures: t.failures,
                 })
@@ -1561,9 +1567,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             if f.class != failure::Class::Infrastructure || s.key_state.is_some() {
                 continue;
             }
-            let due = f
-                .failed_at
-                .saturating_add(retry_delay(self.cfg.retry_after_ms, self.cfg.retry_max_ms, s.retries));
+            let due = f.failed_at.saturating_add(retry_delay(
+                self.cfg.retry_after_ms,
+                self.cfg.retry_max_ms,
+                s.retries,
+            ));
             if due > now {
                 continue;
             }

@@ -383,6 +383,138 @@ before offering one:
   every plugin is listed again): alert on either. A dated view of a day
   whose catalog would pass the bound answers not found.
 
+## Build coverage report (OKR-2) and failure triage
+
+E06 story 6.3. The registry reports, per enabled build target and R minor,
+how many of the top N CRAN packages plus their dependency closure have a
+binary (`GET /api/v1/builds/coverage`, admin), and every failed build with
+its class and triage state (`GET /api/v1/builds/failures`). OKR-2 Passable
+is at least 85 % on Ubuntu 24.04 x86_64 for the current R minor, with
+untriaged failures below 3 % of attempted builds.
+
+**Fixture scale only in this release.** The tests run the report, the
+triage, the evidence export and the install sample on fixtures (a recorded
+cranlogs top 100 and its real 141-package closure). The reference run on
+the real top 5,000 and the triage of its failures are the project owner's
+pre-ship step (spine pre-ship gate "build coverage report"), below.
+
+### Importing the ranking snapshot
+
+The denominator is a dated snapshot the operator imports; the registry
+never fetches it. Two files, named in `registry.toml`:
+
+```toml
+[build.coverage]
+ranking = "/etc/openseat-registry/coverage/top-2026-12-01.csv"
+packages = "/etc/openseat-registry/coverage/PACKAGES-2026-12-01"
+top = 5000
+```
+
+- `ranking`: the shape of `[cran.proxy] top_list` (one name per line, or a
+  cranlogs CSV export `package,count`), most downloaded first, with two
+  header lines the report shows: `# source: <where it comes from>` and
+  `# date: YYYY-MM-DD`. The same file may serve as the proxy's top list.
+- `packages`: CRAN's `src/contrib/PACKAGES` recorded on the same day. The
+  closure (`Depends`, `Imports`, `LinkingTo`; base and recommended packages
+  excluded) is computed from it, so the denominator is fixed for the
+  snapshot. Names it does not hold (archived packages, Bioconductor ones)
+  are listed under `closure.outside_index` and not counted.
+
+Both are read at start: a missing, undated or empty file fails start-up
+(`config.invalid`, key `build.coverage`). Replace them and restart to move
+to a new snapshot. cranlogs serves the top 100 per request
+(`https://cranlogs.r-pkg.org/top/last-month/100`); a top 5,000 comes from
+the per-package counts of CRAN's download logs (`cranlogs` R package or the
+RStudio mirror's daily logs), summed over the month. Write the source line
+so a reader can redo it.
+
+### The reference run (owner's step)
+
+1. Enable the target and the R minors (`[[build.targets]]`), `ranked` in
+   `[build] policy`, `ranked_top = 5000`, and a CRAN proxy. Import the
+   snapshot above and point the proxy's `[cran.proxy] top_list` at the same
+   ranking file, so the ranked tier builds exactly the report's top N.
+2. Provide runner capacity: rootless podman hosts running
+   `openseat-registry-runner` for the target's pool (packaging/runner.toml
+   .example). `[build] max_concurrent` caps the builds at once,
+   `daily_cpu_hours` the spend (unset: no budget).
+3. Wait for the day's `build.rank` (housekeeping queues it once a UTC day):
+   it fetches the ranked packages not yet held (100 a run) and plans each
+   with its closure. Follow `registry.build.coverage{target,r_minor}` and
+   `registry.jobs.queue_depth{kind="build"}`; the run is complete when the
+   queue is empty and the report's `not_yet_built` count stops falling.
+4. Triage every failure (below) until untriaged failures are below 3 %.
+5. Export the evidence and run the install sample (below); keep both with
+   the release candidate.
+
+### Failures and triage
+
+A failed build has one class, from the runner's rules (versioned with the
+runner: each failure names its rule as `<version>:<rule>`) or from how its
+job ended:
+
+| class | from |
+|---|---|
+| `system_requirement` | the distribution has no package of a system requirement; a missing header, library, pkg-config module or configure check in the log |
+| `compile` | `R CMD INSTALL` failed otherwise, no binary, the directory or log limit |
+| `dependency_blocked` | blocked by a dependency that failed or whose build ended without a result (never attempted: not counted as an attempted build), or a dependency missing in the build |
+| `timeout` | the build passed its limit |
+| `infrastructure` | the engine, the archive or the lease failed on every attempt (retried by the scheduler, never negative-cached) |
+
+Each starts `untriaged`. An admin reads the evidence (the failure's
+`message`, `rule` and build log digest) and records a note:
+
+```sh
+curl -fsS -H "Authorization: Bearer $TOKEN" "$REGISTRY/api/v1/builds/failures?state=untriaged&class=compile"
+curl -fsS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"note": "upstream: fails with gcc 13, reported"}' \
+  "$REGISTRY/api/v1/builds/failures/<id>/triage"
+```
+
+The triage is audited (`build.failure_triaged`, with the class, rule and
+note). A misclassification is corrected in the note; the rule it names is
+where the runner's rules change. A build that fails again after a retry is
+a new failure, untriaged again. `registry.build.untriaged_failures{target}`
+is untriaged failures of attempted builds over attempted builds.
+
+### Lease losses
+
+A build whose lease ran out (its runner died or could not heartbeat) is an
+infrastructure attempt: `registry.build.infrastructure_attempts
+{target,reason="lease_lost"}` counts those of the last 24 hours, and
+`reason="runner"` the runner's own infrastructure failures, even when a
+retry then built. The runner logs each heartbeat's round trip
+(`runner.heartbeat_slow` past half its interval, `runner.heartbeat_unanswered`
+without an answer) and, when a heartbeat is refused, the registry's reason
+(`runner.lease_lost`, `reason` = `expired`, `fencing` or `ended`), which the
+registry logs too (`jobs.heartbeat_refused`).
+
+### RC evidence and the install sample
+
+`GET /api/v1/builds/coverage?format=markdown` is the dated evidence: the
+ranking source, date and files, the denominator, the share per R minor
+against 85 %, the failures by class and triage state against 3 %, every
+package without a binary with its reason, and the install sample. Save it
+as `build-coverage-<date>-ranking-<snapshot date>.md` with the release
+candidate.
+
+The install sample checks that "covered" means "installs": 50 covered
+binaries per target and R minor, a stable pick for the snapshot's date,
+each installed in a clean container of the target's R image from the
+repository's binary path and loaded:
+
+```sh
+OSR_TOKEN=$TOKEN scripts/coverage-install-sample.sh --registry "$REGISTRY" \
+  --repo default/cran --target ubuntu-24.04-x86_64 --minor 4.5 \
+  --engine podman --out install-sample-4.5.tsv
+```
+
+A package passes when it installed as the binary served (its installed
+`Built:` line is the binary's: R did not build it again) and `library()`
+loads it. Keep the TSV with the evidence; a failed row is a binary the
+report counts as covered that does not install: triage it as a build
+failure would be.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

@@ -706,7 +706,10 @@ impl BuildCfg {
             return Err(invalid("build.retry_after", "must be longer than 0"));
         }
         if self.retry_max.0 < self.retry_after.0 {
-            return Err(invalid("build.retry_max", "must be at least build.retry_after"));
+            return Err(invalid(
+                "build.retry_max",
+                "must be at least build.retry_after",
+            ));
         }
         let coverage = match &self.coverage {
             None => None,

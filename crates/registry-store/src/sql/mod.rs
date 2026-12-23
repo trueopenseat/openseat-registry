@@ -103,7 +103,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0021_build_scheduling.sql"),
     ),
     // 0022 to 0024 are unused; 0025 is E06 story 6.3's.
-    (25, include_str!("../../migrations/sqlite/0025_build_triage.sql")),
+    (
+        25,
+        include_str!("../../migrations/sqlite/0025_build_triage.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),

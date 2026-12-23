@@ -1908,7 +1908,10 @@ mod tests {
             "{end:?}"
         );
         let beats = stub.beat_times.lock().unwrap().len();
-        assert!(beats >= 4, "heartbeats went on after the one unanswered: {beats}");
+        assert!(
+            beats >= 4,
+            "heartbeats went on after the one unanswered: {beats}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
