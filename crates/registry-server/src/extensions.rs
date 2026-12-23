@@ -626,9 +626,10 @@ impl Extensions {
         source: Source,
         family: Option<&str>,
     ) -> Result<usize, Error> {
-        let targets = repos.repositories_of_type(name).await?;
+        // Story 10.3: a format's load names its family, and re-renders the
+        // family's repositories naming it.
+        let targets = repos.repositories_of(name, family).await?;
         let mut ob = Outbox::new();
-        // Story 10.3: a format's load names its family.
         let family = family.map(str::to_owned);
         let mut event = NewEvent::new(
             ev::REPO_TYPE_LOADED,

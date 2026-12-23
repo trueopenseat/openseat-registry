@@ -481,6 +481,21 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
     catalog(&reg, "second", |c| c["agents"][0]["name"] == "data-tools").await;
+    // A new script of the format re-renders the repositories naming it.
+    let second2 = second.replace("An example", "A second example");
+    let r = put_type(
+        &reg,
+        "second-agent",
+        &second2.replace(
+            "description[:MAX_DESCRIPTION]",
+            "(\"v2: \" + description)[:MAX_DESCRIPTION]",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(r.json()["rerender_repositories"], 1, "{}", r.json());
+    let last = loads_of(&reg, "second-agent").await.pop().unwrap();
+    assert_eq!(last["payload"]["repositories"], 1, "{last}");
     let meta = reg.get("/api/v1/meta").await.json();
     let listed: Vec<&Value> = meta["repo_types"]
         .as_array()

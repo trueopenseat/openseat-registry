@@ -28,11 +28,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// The largest document a git view holds.
 const MAX_DOC: usize = 64 << 20;
-/// Generated repositories kept, by the document's digest.
+/// Generated repositories kept, by document key and digest.
 const CACHED: usize = 16;
 
-/// Generated repositories, by document digest, oldest first.
-type Cache = Mutex<VecDeque<(String, Arc<Generated>)>>;
+/// Generated repositories, by document key and digest, oldest first.
+type Cache = Mutex<VecDeque<((String, String), Arc<Generated>)>>;
 
 fn cache() -> &'static Cache {
     static C: OnceLock<Cache> = OnceLock::new();
@@ -73,11 +73,12 @@ async fn generated(
         ));
     };
     let digest = body.digest.hex();
+    let id = (key.to_owned(), digest.clone());
     if let Some(hit) = cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .find(|(d, _)| *d == digest)
+        .find(|(k, _)| *k == id)
         .map(|(_, g)| g.clone())
     {
         return Ok(hit);
@@ -106,7 +107,7 @@ async fn generated(
     if c.len() >= CACHED {
         c.pop_front();
     }
-    c.push_back((digest, g.clone()));
+    c.push_back((id, g.clone()));
     Ok(g)
 }
 

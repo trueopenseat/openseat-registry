@@ -1368,16 +1368,27 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
-    /// Every repository of `repo_type`, across organisations, virtual ones
-    /// included (their documents are pre-rendered too).
-    /// The repositories `repo_type`'s script serves (story 10.3: a
-    /// format serves its family's repositories naming it; a family type
-    /// those naming a built-in format or none).
+    /// Every repository `repo_type`'s script serves, across organisations,
+    /// virtual ones included (their documents are pre-rendered too).
+    /// Story 10.3: a format serves its family's repositories naming it; a
+    /// family type those naming a built-in format or none.
     pub async fn repositories_of_type(&self, repo_type: &str) -> Result<Vec<Repository>> {
         let family = self
             .types
             .get(repo_type)
             .and_then(|t| t.family().map(str::to_owned));
+        self.repositories_of(repo_type, family.as_deref()).await
+    }
+
+    /// [`Self::repositories_of_type`] for a script whose family is
+    /// `family` (story 10.3: known before the type is held here, as when
+    /// a format is loaded again after a start that did not load it).
+    pub async fn repositories_of(
+        &self,
+        repo_type: &str,
+        family: Option<&str>,
+    ) -> Result<Vec<Repository>> {
+        let family = family.map(str::to_owned);
         let types = self.types.clone();
         self.all_repositories(move |r| match &family {
             Some(f) => r.repo_type == *f && configured_format(&r.config) == Some(repo_type),
