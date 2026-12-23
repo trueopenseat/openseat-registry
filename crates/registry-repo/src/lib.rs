@@ -2098,25 +2098,32 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// The previous assembled doc under `key` and its layout, when the
-    /// layout describes that doc (else `None`: every part is read).
-    async fn previous_layout(
-        &self,
-        repo: &Repository,
-        key: &str,
-    ) -> Result<Option<(BTreeMap<String, PartAt>, Vec<u8>)>> {
-        let (Some(doc), Some(layout)) = (
-            self.store.index_doc(repo.id, key, DEFAULT_VARIANT).await?,
-            self.store.index_doc(repo.id, key, LAYOUT_VARIANT).await?,
-        ) else {
-            return Ok(None);
+    /// layout describes that doc (else `parts` is `None`: every part is
+    /// read), and the packages its layout records as not listed (code
+    /// review 10.3 F392; read from any stored layout).
+    async fn previous_layout(&self, repo: &Repository, key: &str) -> Result<Previous> {
+        let Some(layout) = self.store.index_doc(repo.id, key, LAYOUT_VARIANT).await? else {
+            return Ok(Previous::default());
         };
         let layout: serde_json::Value =
             serde_json::from_slice(&self.doc_bytes(layout.digest).await?).unwrap_or_default();
+        let not_listed = layout["not_listed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_owned))
+            .collect();
+        let mut out = Previous {
+            parts: None,
+            not_listed,
+        };
+        let Some(doc) = self.store.index_doc(repo.id, key, DEFAULT_VARIANT).await? else {
+            return Ok(out);
+        };
         if layout["doc"].as_str() != Some(doc.digest.hex().as_str()) {
-            return Ok(None);
+            return Ok(out);
         }
-        let body = self.doc_bytes(doc.digest).await?;
-        let mut out = BTreeMap::new();
+        let mut parts = BTreeMap::new();
         for row in layout["parts"].as_array().into_iter().flatten() {
             let (Some(pkg), Some(d), Some(offset), Some(len)) = (
                 row[0].as_str(),
@@ -2124,9 +2131,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 row[2].as_u64().and_then(|n| usize::try_from(n).ok()),
                 row[3].as_u64().and_then(|n| usize::try_from(n).ok()),
             ) else {
-                return Ok(None);
+                return Ok(out);
             };
-            out.insert(
+            parts.insert(
                 pkg.to_owned(),
                 PartAt {
                     digest: d,
@@ -2135,7 +2142,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                 },
             );
         }
-        Ok(Some((out, body)))
+        out.parts = Some((parts, self.doc_bytes(doc.digest).await?));
+        Ok(out)
     }
 
     /// A stored document's bytes.
@@ -2245,11 +2253,12 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .insert(pkg.to_owned(), d.digest);
         }
         let mut parts: Parts = BTreeMap::new();
+        let mut previous: BTreeMap<String, Previous> = BTreeMap::new();
         for (key, wanted) in &digests {
-            let previous = self.previous_layout(repo, key).await?;
+            let prev = self.previous_layout(repo, key).await?;
             let mut out = BTreeMap::new();
             for (pkg, digest) in wanted {
-                let reused = previous.as_ref().and_then(|(layout, body)| {
+                let reused = prev.parts.as_ref().and_then(|(layout, body)| {
                     let at = layout.get(pkg).filter(|p| p.digest == *digest)?;
                     part_bytes(body, at)
                 });
@@ -2266,37 +2275,83 @@ impl<S: Store + Send + Sync> Repos<S> {
                 out.insert(pkg.clone(), bytes);
             }
             parts.insert(key.clone(), out);
+            previous.insert(key.clone(), prev);
         }
-        // Story 10.3 (code review 10.3 I3, B1): a document that would pass
-        // its bound takes no growth, but every change that does not grow
-        // it (a quarantine, a yank, a deletion) is still written.
-        let mut skip = std::collections::BTreeSet::new();
-        for (key, (len, max)) in oversize(aggregates, &parts) {
-            let format = &t.manifest().name;
-            self.metrics.aggregate_oversize(format);
-            let (Some(a), Some(ps), Some(ds)) = (
-                aggregates.iter().find(|a| a.matches(&key).is_some()),
-                parts.get(&key),
-                digests.get(&key),
-            ) else {
-                skip.insert(key);
+        // Story 10.3 (code review 10.3 F1): a document that would pass its
+        // bound is assembled from the current parts only, never from a
+        // previous document's bytes: what the stored document lists and
+        // did not grow, then what grew, then what is new, while it fits
+        // (`within_bound`). A quarantine, a yank or a deletion is always
+        // written; what does not fit is not listed.
+        let format = &t.manifest().name;
+        let mut bound: BTreeMap<String, Bound> = BTreeMap::new();
+        let over = oversize(aggregates, &parts);
+        for (key, ps) in &mut parts {
+            let Some(max) = aggregates
+                .iter()
+                .find(|a| a.matches(key).is_some())
+                .and_then(|a| a.max_bytes)
+            else {
                 continue;
             };
-            let previous = self.previous_layout(repo, &key).await?;
-            match within_bound(a, max, ps, ds, previous.as_ref()) {
-                Some((kept, kept_digests)) => {
-                    tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %key, bytes = len, max_bytes = max, listed = kept.len(), parts = ps.len(), "an aggregate document would pass its type's max_bytes: written without what would grow it (new packages are not listed, a grown entry keeps its previous bytes)");
-                    parts.insert(key.clone(), kept);
-                    digests.insert(key, kept_digests);
+            let mut b = Bound {
+                limit: max,
+                bytes: 0,
+                not_listed: Vec::new(),
+            };
+            match (over.get(key), digests.get_mut(key)) {
+                (Some(&(len, _)), Some(ds)) => {
+                    self.metrics.aggregate_oversize(format);
+                    let a = aggregates.iter().find(|a| a.matches(key).is_some());
+                    let layout = previous
+                        .get(key)
+                        .and_then(|p| p.parts.as_ref())
+                        .map(|(l, _)| l);
+                    if let Some(a) = a {
+                        let (kept, kept_digests) = within_bound(a, max, ps, ds, layout);
+                        b.not_listed = ps
+                            .keys()
+                            .filter(|p| !kept.contains_key(*p))
+                            .cloned()
+                            .collect();
+                        tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %key, bytes = len, max_bytes = max, listed = kept.len(), not_listed = b.not_listed.len(), "an aggregate document would pass its type's max_bytes: written without the packages that do not fit (what grew or is new is not listed)");
+                        *ps = kept;
+                        *ds = kept_digests;
+                    }
+                    b.bytes = len;
                 }
-                None => {
-                    tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %key, bytes = len, max_bytes = max, "an aggregate document would pass its type's max_bytes: not written, the previous document stays");
-                    skip.insert(key);
+                _ => {
+                    if let Some(a) = aggregates.iter().find(|a| a.matches(key).is_some()) {
+                        b.bytes = assembled_len(a, ps);
+                    }
                 }
             }
+            bound.insert(key.clone(), b);
         }
+        // Code review 10.3 F392: "published but not listed" is recorded,
+        // once per change of the set (the layout carries it, so every
+        // process compares against the same state).
+        let mut ob = Outbox::new();
+        for (key, b) in &bound {
+            let before = previous
+                .get(key)
+                .map(|p| p.not_listed.as_slice())
+                .unwrap_or_default();
+            if before != b.not_listed.as_slice() {
+                ob.event(aggregate_oversize_event(repo, key, b));
+            }
+        }
+        if !ob.events.is_empty() {
+            self.store.write_outbox(ob, self.clock.now()).await?;
+        }
+        let skip = std::collections::BTreeSet::new();
+        let not_listed: BTreeMap<String, Vec<String>> = bound
+            .into_iter()
+            .filter(|(_, b)| !b.not_listed.is_empty())
+            .map(|(k, b)| (k, b.not_listed))
+            .collect();
         let mut docs = assemble(aggregates, &parts, &skip);
-        docs.extend(layouts(aggregates, &parts, &digests, &skip));
+        docs.extend(layouts(aggregates, &parts, &digests, &not_listed, &skip));
         // A placeholder aggregate (one per binary target) whose parts are
         // all gone takes its documents with it.
         for d in self.store.list_index_docs(repo.id).await? {
@@ -2858,6 +2913,7 @@ pub(crate) fn layouts(
     aggregates: &[types::Aggregate],
     parts: &Parts,
     digests: &BTreeMap<String, BTreeMap<String, Digest>>,
+    not_listed: &BTreeMap<String, Vec<String>>,
     skip: &std::collections::BTreeSet<String>,
 ) -> Vec<types::Doc> {
     let mut out = Vec::new();
@@ -2883,10 +2939,15 @@ pub(crate) fn layouts(
             offset += bytes.len();
         }
         let body = assemble_one(a, ps);
-        let doc = serde_json::json!({
+        let mut doc = serde_json::json!({
             "doc": registry_blob::digest_of(&body).hex(),
             "parts": rows,
         });
+        // Code review 10.3 F392: the packages a bounded document leaves
+        // out, compared at the next render.
+        if let Some(left) = not_listed.get(key).filter(|l| !l.is_empty()) {
+            doc["not_listed"] = serde_json::json!(left);
+        }
         out.push(types::Doc {
             key: key.clone(),
             variant: LAYOUT_VARIANT.to_owned(),
@@ -2933,58 +2994,98 @@ fn assembled_len(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> usize 
     a.prefix.len() + a.suffix.len() + sep + ps.values().map(Vec::len).sum::<usize>()
 }
 
-/// Story 10.3 (code review 10.3 I3, B1): the parts of an aggregate
-/// document that would pass `max`, with what would grow it refused, from
-/// the `previous` document's layout and bytes: only the packages it
-/// lists (a new package is not listed; one gone stays gone), each with its
-/// new part, or, while that is still too large, every part that grew with
-/// its previous bytes. `Some` when that document fits the bound or is no
-/// larger than the previous one (one stored before the bound existed
-/// still shrinks); `None` (the previous document stays) when there is no
-/// usable previous layout or nothing fits.
+/// A previous aggregate document's layout (with its bytes) when usable,
+/// and the packages it records as not listed.
+#[derive(Default)]
+pub(crate) struct Previous {
+    pub parts: Option<(BTreeMap<String, PartAt>, Vec<u8>)>,
+    pub not_listed: Vec<String>,
+}
+
+/// A bounded aggregate document of a render: its bound, the length its
+/// current parts would assemble to, and the packages left out.
+pub(crate) struct Bound {
+    pub limit: u64,
+    pub bytes: usize,
+    pub not_listed: Vec<String>,
+}
+
+/// The most package names an `index.aggregate_oversize` event lists.
+pub(crate) const NOT_LISTED_SHOWN: usize = 100;
+
+/// Code review 10.3 F392: the `index.aggregate_oversize` event of a
+/// bounded document whose set of packages left out changed (also to
+/// none).
+pub(crate) fn aggregate_oversize_event(
+    repo: &Repository,
+    key: &str,
+    b: &Bound,
+) -> registry_store::NewEvent {
+    registry_store::NewEvent::new(
+        registry_types::event::INDEX_AGGREGATE_OVERSIZE,
+        &Principal::system(),
+        registry_types::event::subject::REPOSITORY,
+        repo.id,
+        serde_json::json!({
+            "document": key,
+            "limit": b.limit,
+            "bytes": b.bytes,
+            "not_listed": b.not_listed.iter().take(NOT_LISTED_SHOWN).collect::<Vec<_>>(),
+            "not_listed_count": b.not_listed.len(),
+        }),
+    )
+    .repo(repo.org_id, repo.id)
+}
+
+/// Story 10.3 (code review 10.3 F1): the parts of an aggregate document
+/// that would pass `max`, from the current `parts` only (never a previous
+/// document's bytes, which may list a version since removed). Packages
+/// are admitted in three classes, each in package order: (1) those the
+/// stored document's `layout` lists whose part did not grow, always (so
+/// a document stored before the bound existed still shrinks, and a
+/// quarantine, a yank or a deletion is always written); (2) those it
+/// lists whose part grew; (3) new ones. A package of class 2 or 3 is
+/// admitted when the document stays within `max` with it; one that does
+/// not fit is not listed, and a later, smaller one may still be. With no
+/// usable layout every package is of class 3.
 #[allow(clippy::type_complexity)]
 pub(crate) fn within_bound(
     a: &types::Aggregate,
     max: u64,
     parts: &BTreeMap<String, Vec<u8>>,
     digests: &BTreeMap<String, Digest>,
-    previous: Option<&(BTreeMap<String, PartAt>, Vec<u8>)>,
-) -> Option<(BTreeMap<String, Vec<u8>>, BTreeMap<String, Digest>)> {
-    let (layout, body) = previous?;
-    let fits = |ps: &BTreeMap<String, Vec<u8>>| {
-        let len = assembled_len(a, ps);
-        len as u64 <= max || len <= body.len()
+    layout: Option<&BTreeMap<String, PartAt>>,
+) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Digest>) {
+    let class = |pkg: &str, bytes: &[u8]| match layout.and_then(|l| l.get(pkg)) {
+        Some(at) if bytes.len() <= at.len => 1,
+        Some(_) => 2,
+        None => 3,
     };
-    let mut kept = BTreeMap::new();
-    let mut kept_digests = BTreeMap::new();
-    for (pkg, bytes) in parts {
-        if let (true, Some(d)) = (layout.contains_key(pkg), digests.get(pkg)) {
-            kept.insert(pkg.clone(), bytes.clone());
-            kept_digests.insert(pkg.clone(), *d);
-        }
-    }
-    if fits(&kept) {
-        return Some((kept, kept_digests));
-    }
-    for (pkg, at) in layout {
-        let Some(new) = kept.get(pkg) else {
-            continue;
-        };
-        if new.len() <= at.len {
-            continue;
-        }
-        match part_bytes(body, at) {
-            Some(old) => {
-                kept.insert(pkg.clone(), old);
-                kept_digests.insert(pkg.clone(), at.digest);
-            }
-            None => {
-                kept.remove(pkg);
-                kept_digests.remove(pkg);
+    let mut kept: BTreeMap<String, Vec<u8>> = parts
+        .iter()
+        .filter(|(p, b)| class(p, b) == 1)
+        .map(|(p, b)| (p.clone(), b.clone()))
+        .collect();
+    let mut len = assembled_len(a, &kept);
+    for c in [2, 3] {
+        for (pkg, bytes) in parts.iter().filter(|(p, b)| class(p, b) == c) {
+            let sep = if kept.is_empty() {
+                0
+            } else {
+                a.separator.len()
+            };
+            let with = len + sep + bytes.len();
+            if with as u64 <= max {
+                kept.insert(pkg.clone(), bytes.clone());
+                len = with;
             }
         }
     }
-    fits(&kept).then_some((kept, kept_digests))
+    let kept_digests = kept
+        .keys()
+        .filter_map(|p| digests.get(p).map(|d| (p.clone(), *d)))
+        .collect();
+    (kept, kept_digests)
 }
 
 /// Whether the stored DEFAULT document `doc_key` is a placeholder
@@ -3213,65 +3314,140 @@ mod tests {
         }
     }
 
-    /// Code review 10.3 I3, B1: an assembly past its bound takes no
-    /// growth, but what removes or shrinks a part is written.
-    #[test]
-    fn an_over_bound_assembly_refuses_only_growth() {
-        let a = bounded();
-        let d = |b: &[u8]| registry_blob::digest_of(b);
-        let part = |pairs: &[(&str, &[u8])]| -> BTreeMap<String, Vec<u8>> {
-            pairs
-                .iter()
-                .map(|(p, b)| ((*p).to_owned(), b.to_vec()))
-                .collect()
-        };
-        let digests = |ps: &BTreeMap<String, Vec<u8>>| -> BTreeMap<String, Digest> {
-            ps.iter().map(|(p, b)| (p.clone(), d(b))).collect()
-        };
-        // Stored: [aaaa,bbbb,cccc] (16 bytes), every part's layout.
-        let stored = part(&[("a", b"aaaa"), ("b", b"bbbb"), ("c", b"cccc")]);
-        let layout = |ps: &BTreeMap<String, Vec<u8>>| {
-            let docs = layouts(
-                std::slice::from_ref(&a),
-                &BTreeMap::from([("catalog.json".to_owned(), ps.clone())]),
-                &BTreeMap::from([("catalog.json".to_owned(), digests(ps))]),
-                &Default::default(),
+    fn parts_of(pairs: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+        pairs
+            .iter()
+            .map(|(p, b)| ((*p).to_owned(), b.to_vec()))
+            .collect()
+    }
+
+    fn digests_of(ps: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Digest> {
+        ps.iter()
+            .map(|(p, b)| (p.clone(), registry_blob::digest_of(b)))
+            .collect()
+    }
+
+    /// The layout `layouts` stores for `ps` under `a`, read back.
+    fn layout_of(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, PartAt> {
+        let docs = layouts(
+            std::slice::from_ref(a),
+            &BTreeMap::from([(a.key.clone(), ps.clone())]),
+            &BTreeMap::from([(a.key.clone(), digests_of(ps))]),
+            &BTreeMap::new(),
+            &Default::default(),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&docs[0].bytes).unwrap();
+        let mut out = BTreeMap::new();
+        for row in v["parts"].as_array().unwrap() {
+            out.insert(
+                row[0].as_str().unwrap().to_owned(),
+                PartAt {
+                    digest: Digest::from_hex(row[1].as_str().unwrap()).unwrap(),
+                    offset: row[2].as_u64().unwrap() as usize,
+                    len: row[3].as_u64().unwrap() as usize,
+                },
             );
-            let v: serde_json::Value = serde_json::from_slice(&docs[0].bytes).unwrap();
-            let mut out = BTreeMap::new();
-            for row in v["parts"].as_array().unwrap() {
-                out.insert(
-                    row[0].as_str().unwrap().to_owned(),
-                    PartAt {
-                        digest: Digest::from_hex(row[1].as_str().unwrap()).unwrap(),
-                        offset: row[2].as_u64().unwrap() as usize,
-                        len: row[3].as_u64().unwrap() as usize,
-                    },
-                );
-            }
-            (out, assemble_one(&a, ps))
-        };
-        let previous = layout(&stored);
+        }
+        out
+    }
+
+    /// Code review 10.3 F1: an assembly past its bound is made of the
+    /// current parts only: what the stored document lists and did not
+    /// grow always, then what grew, then what is new, while it fits.
+    #[test]
+    fn an_over_bound_assembly_admits_by_class_from_current_parts() {
+        let a = bounded();
+        // Stored: [aaaa,bbbb,cccc] (16 bytes).
+        let layout = layout_of(
+            &a,
+            &parts_of(&[("a", b"aaaa"), ("b", b"bbbb"), ("c", b"cccc")]),
+        );
         // A new package `d` would pass 20 bytes: it is left out, and the
         // removal of `c` and the shrink of `b` are written.
-        let next = part(&[("a", b"aaaa"), ("b", b"bb"), ("d", b"dddddddddd")]);
-        let (kept, kd) = within_bound(&a, 20, &next, &digests(&next), Some(&previous)).unwrap();
-        assert_eq!(kept, part(&[("a", b"aaaa"), ("b", b"bb")]));
-        assert_eq!(kd, digests(&kept));
-        // `a` grew and `c` shrank, all past the bound: `a` keeps its
-        // previous bytes (and digest), `c` its new ones.
-        let next = part(&[("a", b"aaaaaaaaaaaaaa"), ("b", b"bbbb"), ("c", b"c")]);
-        let (kept, kd) = within_bound(&a, 20, &next, &digests(&next), Some(&previous)).unwrap();
-        assert_eq!(kept, part(&[("a", b"aaaa"), ("b", b"bbbb"), ("c", b"c")]));
-        assert_eq!(kd["a"], d(b"aaaa"));
-        assert_eq!(kd["c"], d(b"c"));
+        let next = parts_of(&[("a", b"aaaa"), ("b", b"bb"), ("d", b"ddddddddddd")]);
+        let (kept, kd) = within_bound(&a, 20, &next, &digests_of(&next), Some(&layout));
+        assert_eq!(kept, parts_of(&[("a", b"aaaa"), ("b", b"bb")]));
+        assert_eq!(kd, digests_of(&kept));
+        // `a` grew past what fits and `c` shrank: `c` is written, `a` is
+        // not listed (never its previous bytes).
+        let next = parts_of(&[("a", b"aaaaaaaaaaaaaa"), ("b", b"bbbb"), ("c", b"c")]);
+        let (kept, kd) = within_bound(&a, 20, &next, &digests_of(&next), Some(&layout));
+        assert_eq!(kept, parts_of(&[("b", b"bbbb"), ("c", b"c")]));
+        assert_eq!(kd, digests_of(&kept));
+        // A grown part that still fits is listed with its new bytes, ahead
+        // of a new package.
+        let next = parts_of(&[
+            ("a", b"aaaaaa"),
+            ("b", b"bbbb"),
+            ("c", b"cccc"),
+            ("d", b"dd"),
+        ]);
+        let (kept, _) = within_bound(&a, 20, &next, &digests_of(&next), Some(&layout));
+        assert_eq!(
+            kept,
+            parts_of(&[("a", b"aaaaaa"), ("b", b"bbbb"), ("c", b"cccc")])
+        );
         // A document stored past a bound set later shrinks while it stays
-        // past it.
-        let shrunk = part(&[("a", b"aaaa"), ("b", b"bbbb")]);
-        let (kept, _) = within_bound(&a, 4, &shrunk, &digests(&shrunk), Some(&previous)).unwrap();
+        // past it (class 1 is always admitted).
+        let shrunk = parts_of(&[("a", b"aaaa"), ("b", b"bbbb")]);
+        let (kept, _) = within_bound(&a, 4, &shrunk, &digests_of(&shrunk), Some(&layout));
         assert_eq!(kept, shrunk);
-        // No previous layout: nothing is written.
-        assert!(within_bound(&a, 20, &next, &digests(&next), None).is_none());
+    }
+
+    /// Code review 10.3 F1: a part that both grows and drops a version
+    /// (`1.9.0` quarantined, `1.10.0` published), in a document past its
+    /// bound, never leaves the dropped version in the document.
+    #[test]
+    fn a_grown_part_never_keeps_a_removed_version() {
+        let a = types::Aggregate {
+            max_bytes: Some(38),
+            ..bounded()
+        };
+        let stored = parts_of(&[("a", b"{1.9.0}"), ("b", b"{bbbbbbbbbbbbbbbbbbbbbbbbbb}")]);
+        let layout = layout_of(&a, &stored);
+        assert_eq!(assembled_len(&a, &stored), 38);
+        let next = parts_of(&[("a", b"{1.10.0}"), ("b", b"{bbbbbbbbbbbbbbbbbbbbbbbbbb}")]);
+        assert!(assembled_len(&a, &next) > 38);
+        let (kept, kd) = within_bound(&a, 38, &next, &digests_of(&next), Some(&layout));
+        let body = assemble_one(&a, &kept);
+        assert!(
+            !String::from_utf8_lossy(&body).contains("1.9.0"),
+            "{body:?}"
+        );
+        assert!(!kept.contains_key("a"), "the grown entry is not listed");
+        assert_eq!(kd, digests_of(&kept));
+    }
+
+    /// Code review 10.3 F1: with no usable layout every package is new:
+    /// the current parts are admitted while they fit, so a quarantined
+    /// entry (its part gone) leaves the document.
+    #[test]
+    fn with_no_layout_a_quarantined_entry_leaves() {
+        let a = bounded();
+        // Stored [aaaa,qqqq,bbbb]; `q` quarantined, `c` new; no layout.
+        let next = parts_of(&[("a", b"aaaa"), ("b", b"bbbb"), ("c", b"cccccccccccc")]);
+        let (kept, _) = within_bound(&a, 20, &next, &digests_of(&next), None);
+        assert_eq!(kept, parts_of(&[("a", b"aaaa"), ("b", b"bbbb")]));
+        let body = assemble_one(&a, &kept);
+        assert_eq!(body, b"[aaaa,bbbb]");
+    }
+
+    /// Code review 10.3 F1: one of two pending packages is admitted when
+    /// only one fits (new packages never starve while there is room).
+    #[test]
+    fn one_of_two_pending_packages_is_admitted_when_only_one_fits() {
+        let a = types::Aggregate {
+            max_bytes: Some(100),
+            ..bounded()
+        };
+        let big = vec![b'x'; 88];
+        let stored = parts_of(&[("a", &big)]);
+        let layout = layout_of(&a, &stored);
+        assert_eq!(assembled_len(&a, &stored), 90);
+        let next = parts_of(&[("a", &big), ("d", b"dddddddd"), ("e", b"eeeeeeee")]);
+        let (kept, _) = within_bound(&a, 100, &next, &digests_of(&next), Some(&layout));
+        assert_eq!(kept, parts_of(&[("a", &big), ("d", b"dddddddd")]));
+        assert_eq!(assembled_len(&a, &kept), 99);
     }
 
     /// Code review 10.3 B2: a placeholder aggregate's document kept

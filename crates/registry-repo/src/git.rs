@@ -253,11 +253,13 @@ pub fn parse_request(body: &[u8]) -> Result<Request, String> {
 /// (`application/x-git-upload-pack-result`): the shallow section when
 /// asked (empty: the commit has no parent), `NAK` (but to a shallow
 /// client's first request, which git answers with the shallow section
-/// alone), and after `done` the pack. `Err` when a want is not the commit (the client's refs are out
-/// of date: it fetches again).
-pub fn upload_pack(g: &Generated, r: &Request) -> Result<Vec<u8>, String> {
+/// alone), and after `done` the pack. A want that is not the commit (the
+/// client was shown a commit since replaced, or by another process) is
+/// answered as git's own server answers it, `ERR upload-pack: not our ref
+/// <id>`, which git prints as a remote error (code review 10.3 F393).
+pub fn upload_pack(g: &Generated, r: &Request) -> Vec<u8> {
     if let Some(w) = r.wants.iter().find(|w| **w != g.commit) {
-        return Err(format!("not our ref {w}"));
+        return not_our_ref(w);
     }
     let mut out = Vec::new();
     if r.deepen {
@@ -272,7 +274,13 @@ pub fn upload_pack(g: &Generated, r: &Request) -> Result<Vec<u8>, String> {
     if r.done {
         out.extend_from_slice(&g.pack);
     }
-    Ok(out)
+    out
+}
+
+/// The `ERR` pkt-line git's upload-pack sends for a want it does not
+/// have.
+pub fn not_our_ref(want: &str) -> Vec<u8> {
+    pkt(format!("ERR upload-pack: not our ref {want}\n").as_bytes())
 }
 
 #[cfg(test)]
@@ -368,28 +376,31 @@ mod tests {
         }
         let g = generate("a.json", DOC, "aa");
         let other = Request {
-            wants: vec![id],
+            wants: vec![id.clone()],
             ..Request::default()
         };
-        assert!(upload_pack(&g, &other).unwrap_err().contains("not our ref"));
+        assert_eq!(
+            upload_pack(&g, &other),
+            pkt(format!("ERR upload-pack: not our ref {id}\n").as_bytes())
+        );
         let ours = Request {
             wants: vec![g.commit.clone()],
             haves: 0,
             deepen: false,
             done: false,
         };
-        assert_eq!(upload_pack(&g, &ours).unwrap(), b"0008NAK\n");
+        assert_eq!(upload_pack(&g, &ours), b"0008NAK\n");
         let first_shallow = Request {
             deepen: true,
             ..ours.clone()
         };
-        assert_eq!(upload_pack(&g, &first_shallow).unwrap(), b"0000");
+        assert_eq!(upload_pack(&g, &first_shallow), b"0000");
         let done = Request {
             deepen: true,
             done: true,
             ..ours
         };
-        let out = upload_pack(&g, &done).unwrap();
+        let out = upload_pack(&g, &done);
         assert!(out.starts_with(b"00000008NAK\nPACK"));
     }
 

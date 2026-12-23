@@ -414,10 +414,11 @@ pub struct Aggregate {
     /// Text written after the last part, as `prefix`.
     pub suffix: String,
     /// Story 10.3 (code review 10.1 F283): the largest the assembled
-    /// document may be (Claude Code's 5 MiB catalog). An upload adding a
-    /// package is refused while the live document plus
-    /// [`AGGREGATE_RESERVE`] would pass it, and an assembly past it is
-    /// not written (the previous document stays). `None`: unbounded.
+    /// document may be, a client's limit (Claude Code's 5 MiB catalog).
+    /// An upload adding a package is refused while the live document plus
+    /// [`AGGREGATE_RESERVE`] would pass it; a live assembly past it lists
+    /// only the current parts that fit (code review 10.3 F1, see
+    /// `within_bound`), and a dated one is not written. `None`: unbounded.
     pub max_bytes: Option<u64>,
 }
 

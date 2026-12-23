@@ -65,9 +65,10 @@ pub mod names {
     /// Code review 10.2 F298: outbound upstream requests attempted, counted
     /// before the URL guard, so a refused one counts too.
     pub const UPSTREAM_ATTEMPTS: &str = "registry.upstream.attempts";
-    /// Story 10.3 (code review 10.1 F283): aggregate documents not
-    /// written because they would pass their type's `max_bytes` (the
-    /// previous document stays), by repository type.
+    /// Story 10.3 (code review 10.1 F283): aggregate assemblies that
+    /// would pass their type's `max_bytes` (a live one is written without
+    /// the packages that do not fit, code review 10.3 F1; a dated one is
+    /// not written), by repository type.
     pub const AGGREGATE_OVERSIZE: &str = "registry.index.aggregate_oversize";
 
     pub const ALL: &[&str] = &[

@@ -111,6 +111,13 @@ pub const PACKAGE_DIST_TAG_REMOVED: &str = "package.dist_tag_removed";
 /// empty (payload `version`, `message`, `previous`); it never removes it.
 pub const PACKAGE_DEPRECATED: &str = "package.deprecated";
 
+/// E10 story 10.3 (code review 10.3 F392): the set of packages a bounded
+/// aggregate document (`max_bytes`) leaves out changed, to none included
+/// (`subject` = the repository; payload `document`, `limit`, `bytes`,
+/// `not_listed` (at most 100 names), `not_listed_count`): published
+/// versions its catalog does not list.
+pub const INDEX_AGGREGATE_OVERSIZE: &str = "index.aggregate_oversize";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";

@@ -590,7 +590,11 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
 /// and is refused without; the client sends no credential to the archive
 /// download of a git marketplace (2.1.340: only a `url` marketplace's
 /// headers reach archives), so the private install ends at the uniform
-/// 401 (decision F391, story 10.3 plan).
+/// 401 (owner decision F391, 2026-12-23: story 10.3 crit 4 holds the
+/// git-marketplace install for a public repository; a private one's
+/// plugins install through the URL marketplace). The 401 is a tripwire:
+/// when a pinned client forwards credentials to the archives this fails,
+/// and crit 4's original wording (a private install too) is restored.
 async fn git_marketplaces(bin: &Path, reg: &Reg, origin: &str, ca: &Path, work: &Path, b: Backend) {
     if Command::new("git").arg("--version").output().is_err() {
         not_run("the client clones git marketplaces with git, which is not installed");
@@ -729,7 +733,7 @@ async fn git_marketplaces(bin: &Path, reg: &Reg, origin: &str, ca: &Path, work: 
     .await;
     assert!(
         !o.status.success() && show(&o).contains("401"),
-        "{b:?} the client now sends credentials to a git marketplace's archives (F391: revisit the private git marketplace): {}",
+        "{b:?} the client now sends credentials to a git marketplace's archives (owner decision F391: restore story 10.3 crit 4's private git-marketplace install): {}",
         show(&o)
     );
     assert!(installed(&home, &secret).is_none());

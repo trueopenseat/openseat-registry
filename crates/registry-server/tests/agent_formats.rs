@@ -14,7 +14,10 @@
 //!   limit refuses the upload `ext.limit_exceeded` and publishes nothing.
 //! - F283: a bounded aggregate (`max_bytes`) refuses a new package that
 //!   has no room (`413 request.too_large`) and never writes a document
-//!   past its bound (the previous stays; `registry.index.aggregate_oversize`).
+//!   past its bound, assembling the current parts that fit (code review
+//!   10.3 F1; `registry.index.aggregate_oversize`, and the event
+//!   `index.aggregate_oversize` when what is left out changes, F392); a
+//!   dated view past its bound answers not found.
 //! - F284: `DELETE /api/v1/repo-types/{name}` restores a bundled script.
 //! - crit 3 (server side, real `git`): the read-only git marketplace of a
 //!   `claude-code` repository is cloned (also shallow), holds the served
@@ -315,6 +318,7 @@ async fn agent_plugin_formats_load_without_a_release_and_bound_their_catalogs() 
     for b in backends() {
         formats_load_from_config_and_the_api(b).await;
         aggregates_are_bounded(b, &meters).await;
+        a_dated_view_past_its_bound_is_missing(b).await;
         a_bundled_script_is_restored(b).await;
         a_format_repository_is_checked_by_its_format(b).await;
         the_git_marketplace_is_generated_and_read_only(b).await;
@@ -629,8 +633,10 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
 }
 
 /// F283: a new package with no room is refused before staging; an
-/// assembly past the bound takes no growth (code review 10.3 I3: but a
-/// yank that shrinks it is still written).
+/// assembly past the bound is made of the current parts that fit (code
+/// review 10.3 F1: a yank is always written, a grown entry that does not
+/// fit is not listed), and each change of what is left out is recorded
+/// as `index.aggregate_oversize` (F392).
 async fn aggregates_are_bounded(b: Backend, meters: &Meters) {
     let dir = tempfile::tempdir().unwrap();
     let plain = config_text_timed(b, dir.path(), "", FAST).await;
@@ -648,6 +654,7 @@ async fn aggregates_are_bounded(b: Backend, meters: &Meters) {
     };
     let r = upload_agent(&reg, "tight", "a", "1.0.0", b"1.0.0".to_vec()).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let first_a = r.json()["decision_id"].as_str().unwrap().to_owned();
     catalog(&reg, "tight", |c| listed(c, "a") == Some(1)).await;
     // ~1 100 bytes live: room for one more package.
     let r = upload_agent(&reg, "tight", "b", "1.0.0", b"b".to_vec()).await;
@@ -665,7 +672,7 @@ async fn aggregates_are_bounded(b: Backend, meters: &Meters) {
     assert_eq!(r.json()["detail"]["limit"], 6000, "{}", r.json());
     assert!(reg.files("tight", "c").await.is_empty(), "nothing staged");
     // The listed package takes more versions until the catalog would
-    // pass 6 000 bytes: that growth is not written.
+    // pass 6 000 bytes.
     let oversize = |m: &Meters| {
         m.count(
             openseat_telemetry::names::AGGREGATE_OVERSIZE,
@@ -674,32 +681,148 @@ async fn aggregates_are_bounded(b: Backend, meters: &Meters) {
         )
     };
     let counted = oversize(meters);
+    let mut a_ids = vec![first_a];
     for (i, v) in ["1.2.0", "1.3.0"].into_iter().enumerate() {
         let r = upload_agent(&reg, "tight", "a", v, v.as_bytes().to_vec()).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        a_ids.push(r.json()["decision_id"].as_str().unwrap().to_owned());
         catalog(&reg, "tight", |c| listed(c, "a") == Some(i + 3)).await;
     }
     let five = reg.admin_get("/default/tight/catalog.json").await;
     assert!(five.body.len() <= 6000, "{}", five.body.len());
-    for v in ["1.4.0", "1.5.0"] {
-        let r = upload_agent(&reg, "tight", "a", v, v.as_bytes().to_vec()).await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-    }
+    let unlisted = || async { events_of(&reg, "index.aggregate_oversize").await };
+    assert!(unlisted().await.is_empty(), "within the bound: no event");
+    // Code review 10.3 F1: `a` grows past what fits beside `b` (which
+    // did not grow and stays): `a` is not listed, never with its
+    // previous bytes (which could list a version since removed).
+    let r = upload_agent(&reg, "tight", "a", "1.4.0", b"1.4.0".to_vec()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let c = catalog(&reg, "tight", |c| listed(c, "a").is_none()).await;
+    assert_eq!(listed(&c, "b"), Some(1), "{c}");
     until("the oversize assembly counted", || async {
         (oversize(meters) > counted).then_some(())
     })
     .await;
+    // Code review 10.3 F392: recorded once, naming the package.
+    let e = until("the oversize event", || async {
+        let all = unlisted().await;
+        (!all.is_empty()).then_some(all)
+    })
+    .await;
+    assert_eq!(e.len(), 1, "{e:?}");
+    let p = &e[0]["payload"];
+    assert_eq!(p["document"], "catalog.json", "{p}");
+    assert_eq!(p["limit"], 6000, "{p}");
+    assert!(p["bytes"].as_u64().unwrap() > 6000, "{p}");
+    assert_eq!(p["not_listed"], json!(["a"]), "{p}");
+    assert_eq!(p["not_listed_count"], 1, "{p}");
+    assert_eq!(e[0]["subject"]["kind"], "repository", "{}", e[0]);
+    // Another render with the same set records nothing more.
+    let r = upload_agent(&reg, "tight", "a", "1.5.0", b"1.5.0".to_vec()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+        .await;
     reg.settle().await;
     let still = reg.admin_get("/default/tight/catalog.json").await;
-    assert_eq!(still.body, five.body, "the growth is not written");
-    // A yank of `b` shrinks the catalog, which is still past the bound
-    // with `a`'s six versions: written, `a` keeping its listed four.
+    assert!(still.body.len() <= 6000, "{}", still.body.len());
+    assert_eq!(listed(&still.json(), "a"), None);
+    assert_eq!(unlisted().await.len(), 1, "the same set: no event");
+    // A yank of `b` is written (its entry shrinks); `a`'s six versions
+    // still do not fit.
     let r = reg.transition(&b_id, "yank").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     let c = catalog(&reg, "tight", |c| listed(c, "b") == Some(0)).await;
-    assert_eq!(listed(&c, "a"), Some(4), "{c}");
+    assert_eq!(listed(&c, "a"), None, "{c}");
+    assert_eq!(unlisted().await.len(), 1, "the same set: no event");
+    // A yank of `a` 1.0.0: its five versions fit, and it is listed again
+    // with its current part; the set is empty, recorded once.
+    let r = reg.transition(&a_ids[0], "yank").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let c = catalog(&reg, "tight", |c| listed(c, "a") == Some(5)).await;
+    let versions: Vec<&str> = c["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"] == "a")
+        .flat_map(|p| p["versions"].as_array().unwrap())
+        .map(|v| v["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"]);
+    let e = until("the event of the empty set", || async {
+        let all = unlisted().await;
+        (all.len() == 2).then_some(all)
+    })
+    .await;
+    assert_eq!(e[1]["payload"]["not_listed"], json!([]), "{}", e[1]);
+    assert_eq!(e[1]["payload"]["not_listed_count"], 0, "{}", e[1]);
     let served = reg.admin_get("/default/tight/catalog.json").await;
     assert!(served.body.len() <= 6000, "{}", served.body.len());
+    reg.stop().await;
+}
+
+/// Code review 10.3 F1: a dated view whose assembly would pass its bound
+/// is not stored, so it answers not found, never an older document; the
+/// live view of the same moment serves the document of what fits.
+async fn a_dated_view_past_its_bound_is_missing(b: Backend) {
+    const DAY: &str = "2030-03-10";
+    const HOUR: i64 = 3_600_000;
+    let midnight = registry_types::time::parse_utc_date(DAY).unwrap();
+    let clock = std::sync::Arc::new(registry_types::time::OffsetClock::at(midnight + 22 * HOUR));
+    let dir = tempfile::tempdir().unwrap();
+    let plain = config_text_timed(b, dir.path(), "", FAST).await;
+    let reg = common::start_text_clocked(
+        b,
+        dir,
+        &plain,
+        registry_server::app::type_registry(),
+        clock.clone(),
+    )
+    .await;
+    let r = put_type(&reg, "tight-agent", TIGHT).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let r = repo(&reg, "tight", "public", json!({ "format": "tight-agent" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let names = |c: &Value| -> Vec<String> {
+        c["agents"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|p| p["name"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (p, v) in [
+        ("a", "1.0.0"),
+        ("b", "1.0.0"),
+        ("a", "1.1.0"),
+        ("a", "1.2.0"),
+        ("a", "1.3.0"),
+    ] {
+        let r = upload_agent(&reg, "tight", p, v, v.as_bytes().to_vec()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        reg.wait_state(r.json()["decision_id"].as_str().unwrap(), "published")
+            .await;
+    }
+    catalog(&reg, "tight", |c| names(c) == ["a", "b"]).await;
+    let r = upload_agent(&reg, "tight", "a", "1.4.0", b"1.4.0".to_vec()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    catalog(&reg, "tight", |c| names(c) == ["b"]).await;
+    clock.set(midnight + 25 * HOUR);
+    reg.wait_closed(DAY).await;
+    reg.settle().await;
+    let r = reg
+        .admin_get(&format!("/default/tight@{DAY}/catalog.json"))
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let live = reg.admin_get("/default/tight/catalog.json").await;
+    assert_eq!(live.status, StatusCode::OK);
+    assert_eq!(names(&live.json()), ["b"]);
     reg.stop().await;
 }
 
@@ -1102,6 +1225,43 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Code review 10.3 F393: a valid request wanting a commit no process
+    // keeps (a client shown another node's commit, or one advertised too
+    // long ago) is git's own `ERR … not our ref`, which git prints as a
+    // remote error, not "RPC failed".
+    let fake = "1".repeat(40);
+    let mut want = registry_repo::git::pkt(format!("want {fake}\n").as_bytes());
+    want.extend_from_slice(registry_repo::git::FLUSH);
+    want.extend_from_slice(&registry_repo::git::pkt(b"done\n"));
+    let r = reg
+        .send(
+            reg.http
+                .post(format!("{url}/git-upload-pack"))
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(want),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.header("content-type"),
+        Some("application/x-git-upload-pack-result")
+    );
+    assert_eq!(r.body, registry_repo::git::not_our_ref(&fake));
+    let front = rewriting_front(reg.base.clone(), fake.clone()).await;
+    let o = git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            &format!("{front}/default/plugins/marketplace.git"),
+            "not-ours",
+        ],
+        &[],
+    );
+    assert!(!o.status.success(), "{}", show(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(&format!("not our ref {fake}")), "{}", show(&o));
+    assert!(!err.contains("RPC failed"), "{}", show(&o));
     // Before its first publication the catalog is the empty one (its
     // frame), and the git view holds it.
     let r = repo(&reg, "empty", "public", json!({ "git_marketplace": true })).await;
@@ -1287,6 +1447,61 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
 }
 
 /// The commit an upload-pack advertisement names (its `HEAD` line).
+/// A front for the registry at `base` that forwards every request and
+/// shows `fake` in place of the commit an upload-pack advertisement names
+/// (as a client routed to another node, or one that waited too long,
+/// would want a commit no process keeps); its base URL.
+async fn rewriting_front(base: String, fake: String) -> String {
+    let http = reqwest::Client::new();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let (http, base, fake) = (http.clone(), base.clone(), fake.clone());
+        async move {
+            let path = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_default();
+            let method = req.method().clone();
+            let mut out = http.request(method, format!("{base}{path}"));
+            for (k, v) in req.headers() {
+                if k != axum::http::header::HOST {
+                    out = out.header(k, v);
+                }
+            }
+            let body = axum::body::to_bytes(req.into_body(), 1 << 24)
+                .await
+                .unwrap();
+            let resp = out.body(body).send().await.unwrap();
+            let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let mut bytes = resp.bytes().await.unwrap().to_vec();
+            if path.contains("/info/refs") && status == 200 {
+                let shown = advertised(&bytes);
+                bytes = String::from_utf8(bytes)
+                    .unwrap()
+                    .replace(&shown, &fake)
+                    .into_bytes();
+            }
+            axum::http::Response::builder()
+                .status(status)
+                .header("content-type", content_type)
+                .body(axum::body::Body::from(bytes))
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
 fn advertised(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let head = text.split_once("0000").unwrap().1;
