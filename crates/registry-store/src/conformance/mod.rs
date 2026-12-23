@@ -89,6 +89,7 @@ where
     build::build_attempts_are_clamped(&open().await).await;
     build::build_ranked_requests_are_pruned(&open().await).await;
     build::build_lease_caps_hold_concurrently(&open().await).await;
+    build::build_subjects_triage_and_retry(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

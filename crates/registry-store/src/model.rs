@@ -1256,6 +1256,54 @@ impl BuildState {
     }
 }
 
+/// What a build subject's key and job say now (E06 story 6.3; migration
+/// 0025): one row per cache key the scheduler planned, with its key (when
+/// recorded), its build job (when one exists), its scheduled retries and
+/// whether it was ever attempted. The failure list, the coverage report
+/// and the dead-build retry read these.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildSubject {
+    pub cache_key: String,
+    pub package: String,
+    pub version: String,
+    pub target: String,
+    pub r_minor: String,
+    /// The key's state, when recorded.
+    pub key_state: Option<BuildState>,
+    /// A failed key's failure (build-job.yaml `Failure`, plus its log).
+    pub key_failure: Option<Value>,
+    pub key_updated_at: Option<Millis>,
+    pub job_id: Option<JobId>,
+    pub job_state: Option<JobState>,
+    /// A queued job that waits on its dependencies' keys.
+    pub parked: bool,
+    pub last_error: Option<String>,
+    pub finished_at: Option<Millis>,
+    /// A dead job's result (a blocked one names what blocked it).
+    pub dead_result: Option<Value>,
+    pub subject_digest: Option<Digest>,
+    /// Scheduled retries of the build after it went dead for
+    /// infrastructure (`build_retries`).
+    pub retries: i64,
+    /// Leases of the job recorded (`build_attempts`).
+    pub attempts: i64,
+}
+
+/// A triage of one build failure (E06 story 6.3, R8): the build job and
+/// when that failure happened, the admin's note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildTriage {
+    pub job_id: JobId,
+    pub failed_at: Millis,
+    pub note: String,
+    pub principal: Principal,
+    pub triaged_at: Millis,
+}
+
+/// How build attempts of a target ended (E06 story 6.3): `(target,
+/// outcome, count)`.
+pub type BuildAttemptCount = (String, String, i64);
+
 /// One cache key's outcome (E06 build-job.yaml; migration 0019), written
 /// once by the first result for the key.
 #[derive(Clone, Debug, PartialEq)]

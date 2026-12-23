@@ -347,7 +347,9 @@ pub async fn build_requests_watches_and_attempts<S: Store>(s: &S) {
     s.start_build_attempt(j1, 1, 2, 10_000, T0).await.unwrap();
     s.start_build_attempt(j2, 1, 1, 10_000, T0).await.unwrap();
     // j1 runs 1 s at 2 CPUs; j2 is still running at T0 + 3 s.
-    s.finish_build_attempt(j1, T0 + 1_000).await.unwrap();
+    s.end_build_attempt(j1, "built", None, T0 + 1_000)
+        .await
+        .unwrap();
     assert_eq!(
         s.build_cpu_ms(T0, T0 + 3_000, 0).await.unwrap(),
         2_000 + 3_000
@@ -626,4 +628,150 @@ pub async fn build_lease_caps_hold_concurrently<S: Store + Send + Sync>(s: &S) {
         }
         assert_eq!(total, 4, "round {round}: four leased between them");
     }
+}
+
+/// E06 story 6.3: every planned build has its subject; failures are read
+/// from keys and dead jobs with their retries and attempts; a triage is
+/// written only for the failure as it is, with its event; a dead build is
+/// queued again once (counted); attempts end with their outcome, and one a
+/// new grant ends lost its lease.
+pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
+    use crate::model::{BuildTriage, BuildWrite, NewEvent, Outbox};
+    use registry_types::{JobState, Principal};
+    let payload = |p: &str| {
+        serde_json::json!({
+            "source": { "package": p, "version": "1.0" },
+            "target": "ubuntu-24.04-x86_64",
+            "r_minor": "4.5",
+        })
+    };
+    let mut ob = Outbox::new();
+    for (k, p) in [("build:s1", "pkga"), ("build:s2", "pkgb")] {
+        let mut j = new_job("build", k, 60, Dedupe::RearmOnDead);
+        j.max_attempts = 1;
+        ob.job(j);
+        ob.build(BuildWrite::Wait {
+            cache_key: k.into(),
+            deps: vec![],
+            payload: payload(p),
+        });
+    }
+    s.write_outbox(ob, T0).await.unwrap();
+    let all = s.build_subjects(None).await.unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[0].package, "pkga");
+    assert_eq!(all[0].job_state, Some(JobState::Queued));
+    assert!(
+        s.build_subjects(Some("other")).await.unwrap().is_empty(),
+        "by target"
+    );
+    // s1: attempted, its key failed (compile); s2: leased, its lease lost
+    // twice (a grant ends the open attempt), then dead.
+    let leased = s
+        .lease_jobs(&lease_query(&["build"], &[], 2), T0)
+        .await
+        .unwrap();
+    for j in &leased {
+        s.start_build_attempt(j.id, j.fencing, 2, 10_000, T0)
+            .await
+            .unwrap();
+    }
+    let j1 = leased.iter().find(|j| j.idempotency_key == "build:s1").unwrap();
+    let j2 = leased.iter().find(|j| j.idempotency_key == "build:s2").unwrap();
+    let mut k1 = key("build:s1", BuildState::Failed, None, j1);
+    k1.failure = Some(serde_json::json!({ "class": "compile", "message": "x" }));
+    k1.updated_at = T0 + 5;
+    s.record_build_key(&k1, j1.fencing, T0 + 5).await.unwrap();
+    s.end_build_attempt(j1.id, "failed", None, T0 + 5)
+        .await
+        .unwrap();
+    s.start_build_attempt(j2.id, j2.fencing + 1, 2, 10_000, T0 + 6)
+        .await
+        .unwrap();
+    let dead = s
+        .fail_job(j2.id, j2.fencing, "lease expired", 0, T0 + 7)
+        .await
+        .unwrap();
+    assert_eq!(dead.state, JobState::Dead);
+    s.end_build_attempt(j2.id, "lease_lost", Some("lease expired"), T0 + 7)
+        .await
+        .unwrap();
+    let mut outcomes = s.build_attempt_outcomes(T0).await.unwrap();
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        [
+            ("ubuntu-24.04-x86_64".to_owned(), "failed".to_owned(), 1),
+            ("ubuntu-24.04-x86_64".to_owned(), "lease_lost".to_owned(), 2),
+        ]
+    );
+    let s1 = s.build_subject_of_job(j1.id).await.unwrap().unwrap();
+    assert_eq!(
+        (s1.key_state, s1.key_updated_at, s1.attempts),
+        (Some(BuildState::Failed), Some(T0 + 5), 1)
+    );
+    let s2 = s.build_subject_of_job(j2.id).await.unwrap().unwrap();
+    assert_eq!(
+        (s2.key_state, s2.job_state, s2.finished_at, s2.attempts),
+        (None, Some(JobState::Dead), Some(T0 + 7), 2)
+    );
+    assert_eq!(s2.last_error.as_deref(), Some("lease expired"));
+    // Triage: only the failure as it is now.
+    let t = |job, at| BuildTriage {
+        job_id: job,
+        failed_at: at,
+        note: "known: upstream bug".into(),
+        principal: Principal::bootstrap_admin(),
+        triaged_at: T0 + 8,
+    };
+    let event = |job: registry_types::id::JobId| {
+        let mut ob = Outbox::new();
+        ob.event(NewEvent::new(
+            "build.failure_triaged",
+            &Principal::bootstrap_admin(),
+            "build_failure",
+            job,
+            serde_json::json!({}),
+        ));
+        ob
+    };
+    assert!(
+        !s.triage_build_failure(&t(j1.id, T0 + 4), event(j1.id), T0 + 8)
+            .await
+            .unwrap(),
+        "another failure"
+    );
+    assert!(
+        s.triage_build_failure(&t(j1.id, T0 + 5), event(j1.id), T0 + 8)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.triage_build_failure(&t(j2.id, T0 + 7), event(j2.id), T0 + 8)
+            .await
+            .unwrap()
+    );
+    let triages = s.build_triages(None).await.unwrap();
+    assert_eq!(triages.len(), 2, "{triages:?}");
+    assert_eq!(triages.iter().find(|x| x.job_id == j1.id).unwrap().note, "known: upstream bug");
+    // Retry: once per dead instance; the key's rounds count; a failed key
+    // is never re-armed.
+    assert!(!s.retry_dead_build(j1.id, T0 + 5, T0 + 9).await.unwrap());
+    assert!(!s.retry_dead_build(j2.id, T0 + 6, T0 + 9).await.unwrap());
+    assert!(s.retry_dead_build(j2.id, T0 + 7, T0 + 9).await.unwrap());
+    assert!(!s.retry_dead_build(j2.id, T0 + 7, T0 + 9).await.unwrap());
+    let s2 = s.build_subject_of_job(j2.id).await.unwrap().unwrap();
+    assert_eq!(
+        (s2.job_state, s2.retries, s2.last_error),
+        (Some(JobState::Queued), 1, None)
+    );
+    let j = s.job(j2.id).await.unwrap().unwrap();
+    assert_eq!((j.attempts, j.not_before), (0, T0 + 9));
+    // The triage of the earlier failure stays (it was that failure's).
+    assert!(
+        !s.triage_build_failure(&t(j2.id, T0 + 7), event(j2.id), T0 + 10)
+            .await
+            .unwrap(),
+        "no longer failed"
+    );
 }

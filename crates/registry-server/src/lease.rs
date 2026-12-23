@@ -169,15 +169,34 @@ impl LeaseBackend {
         if !valid {
             return Err(lost());
         }
-        if job.kind == kind::BUILD
-            && let Err(e) = registry_store::BuildRepo::finish_build_attempt(
+        if job.kind == kind::BUILD {
+            // How the attempt ended (E06 story 6.3): a runner's
+            // infrastructure failure shows in the metrics even when its
+            // retry builds.
+            let (outcome, error) = match r.outcome {
+                JobOutcome::Failed => (
+                    "infrastructure",
+                    r.error
+                        .as_ref()
+                        .map(|e| format!("{}: {}", e.code, e.message)),
+                ),
+                JobOutcome::Cancelled => ("cancelled", None),
+                JobOutcome::Done => {
+                    let failed = r.result.as_ref().is_some_and(|v| v["status"] == "failed");
+                    (if failed { "failed" } else { "built" }, None)
+                }
+            };
+            if let Err(e) = registry_store::BuildRepo::end_build_attempt(
                 &self.store,
                 job.id,
+                outcome,
+                error.as_deref(),
                 self.clock.now(),
             )
             .await
-        {
-            tracing::warn!(job = %job.id, error = %e, "ending a build attempt failed");
+            {
+                tracing::warn!(job = %job.id, error = %e, "ending a build attempt failed");
+            }
         }
         match r.outcome {
             JobOutcome::Failed => {
