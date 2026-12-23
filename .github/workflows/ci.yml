@@ -292,6 +292,11 @@ jobs:
       # F219: the advisory lock and the gate's SQL are Postgres-only).
       - name: R build scheduler and cost caps (story 6.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_scheduler --test build_caps --locked
+      # Story 6.3 crit 1-3, lease loss, crit 4 tooling (E06 R7, R8): the
+      # coverage report, failure triage, dead-build retry (review V9: on
+      # both Postgres versions, not only runner-podman's).
+      - name: R build coverage and triage (story 6.3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_coverage --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}
@@ -575,6 +580,13 @@ jobs:
           }
           one ppm crit1_binaries_arrive_by_user_agent_on_ppm_paths
           one r_clients r_clients_pass_uj7_leaving_ppm
+      # Story 6.3 crit 4 tooling at fixture scale: the evidence export and
+      # the install-sample procedure (scripts/coverage-install-sample.sh)
+      # on binaries built with this runner's pinned R (REGISTRY_TEST_REQUIRE_R
+      # makes a missing R fail, not skip).
+      - name: Coverage report tooling
+        timeout-minutes: 30
+        run: cargo test -p registry-server --features test-fixtures --locked --test build_coverage -- --nocapture
 
   # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,
   # "Extension golden-file kit (N and N−1)"): the kit over the Starlark

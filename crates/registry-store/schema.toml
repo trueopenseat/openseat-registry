@@ -559,6 +559,8 @@ started_at = "int"
 finished_at = "int?"
 cpus = "int"
 timeout_ms = "int"
+outcome = "text?"
+error = "text?"
 
 [tables.build_deps]
 cache_key = "text"
@@ -569,3 +571,24 @@ job_id = "text"
 digest = "text"
 size = "int"
 created_at = "int"
+
+[tables.build_subjects]
+cache_key = "text"
+package = "text"
+version = "text"
+target = "text"
+r_minor = "text"
+created_at = "int"
+
+[tables.build_triage]
+job_id = "text"
+failed_at = "int"
+note = "text"
+principal_kind = "text"
+principal_id = "text?"
+triaged_at = "int"
+
+[tables.build_retries]
+cache_key = "text"
+rounds = "int"
+last_at = "int"

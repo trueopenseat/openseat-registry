@@ -122,6 +122,14 @@ pub struct AppState {
     pub scheduler_fencing: AtomicI64,
     /// Scheduler ticks this process has finished while active.
     pub scheduler_ticks: AtomicU64,
+    /// Build sweep passes (dead-build retries and build metrics) this
+    /// process has finished, off the scheduler loop (story 6.3 review
+    /// F426).
+    pub build_sweeps: AtomicU64,
+    /// Test fixture: each build sweep pass waits this long first (a slow
+    /// sweep at the reference scale).
+    #[cfg(feature = "test-fixtures")]
+    pub test_build_sweep_delay_ms: AtomicU64,
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
@@ -948,6 +956,9 @@ pub async fn start_with_apis(
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
         scheduler_ticks: AtomicU64::new(0),
+        build_sweeps: AtomicU64::new(0),
+        #[cfg(feature = "test-fixtures")]
+        test_build_sweep_delay_ms: AtomicU64::new(0),
         auth,
         signin,
         federation,

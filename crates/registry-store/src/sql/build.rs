@@ -2,13 +2,14 @@
 //! of each R binary cache key, and the blobs runners uploaded for their
 //! build jobs.
 
-use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word};
+use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
 use crate::model::{
-    BUILD_BLOCKED_BY, Blob, BuildDep, BuildKey, BuildRequest, BuildState, BuildWrite, PARKED,
+    BUILD_BLOCKED_BY, Blob, BuildAttemptCount, BuildDep, BuildKey, BuildRequest, BuildState,
+    BuildSubject, BuildTriage, BuildWrite, Outbox, PARKED, PublishedBinary,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::id::{DecisionId, JobId, RepoId};
-use registry_types::{Digest, Millis};
+use registry_types::{Digest, JobState, Millis, Principal, PrincipalKind};
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
@@ -29,7 +30,10 @@ pub(crate) async fn apply(
                 cache_key,
                 deps,
                 payload,
-            } => wait(tx, cache_key, deps, payload, now).await?,
+            } => {
+                subject(tx, cache_key, payload, now).await?;
+                wait(tx, cache_key, deps, payload, now).await?;
+            }
             BuildWrite::Watch {
                 repo,
                 package,
@@ -116,6 +120,40 @@ pub(crate) async fn apply(
             }
         }
     }
+    Ok(())
+}
+
+/// Records what the build of `key` builds (E06 story 6.3, migration 0025):
+/// the package, version, target and R minor of its payload. Every planned
+/// build job gets a wait write, so every build key has its subject.
+async fn subject(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    payload: &Value,
+    now: Millis,
+) -> StoreResult<()> {
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let (Some(package), Some(version), Some(target), Some(minor)) = (
+        text(&payload["source"]["package"]),
+        text(&payload["source"]["version"]),
+        text(&payload["target"]),
+        text(&payload["r_minor"]),
+    ) else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO build_subjects (cache_key, package, version, target, r_minor, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+    )
+    .bind(key.to_owned())
+    .bind(package)
+    .bind(version)
+    .bind(target)
+    .bind(minor)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
     Ok(())
 }
 
@@ -503,7 +541,82 @@ fn text(v: &Option<Value>) -> Option<String> {
     v.as_ref().map(Value::to_string)
 }
 
+const SUBJECT_SQL: &str = "SELECT s.cache_key AS cache_key, s.package AS package,
+        s.version AS version, s.target AS target, s.r_minor AS r_minor,
+        k.state AS key_state, k.failure AS key_failure, k.updated_at AS key_updated_at,
+        j.id AS job_id, j.state AS job_state, j.not_before AS not_before,
+        j.last_error AS last_error, j.finished_at AS finished_at,
+        j.subject_digest AS subject_digest,
+        CASE WHEN j.state = 'dead' THEN j.result ELSE NULL END AS dead_result,
+        COALESCE(r.rounds, 0) AS rounds,
+        (SELECT COUNT(*) FROM build_attempts a WHERE a.job_id = j.id) AS attempt_rows
+    FROM build_subjects s
+    LEFT JOIN build_keys k ON k.cache_key = s.cache_key
+    LEFT JOIN jobs j ON j.kind = 'build' AND j.idempotency_key = s.cache_key
+    LEFT JOIN build_retries r ON r.cache_key = s.cache_key";
+
+fn subject_from(r: &AnyRow) -> StoreResult<BuildSubject> {
+    let key_state: Option<String> = get(r, "key_state")?;
+    let job_state: Option<String> = get(r, "job_state")?;
+    let not_before: Option<i64> = get(r, "not_before")?;
+    let job_state = job_state
+        .map(|s| JobState::parse(&s).ok_or_else(|| super::corrupt("state", &s)))
+        .transpose()?;
+    Ok(BuildSubject {
+        cache_key: get(r, "cache_key")?,
+        package: get(r, "package")?,
+        version: get(r, "version")?,
+        target: get(r, "target")?,
+        r_minor: get(r, "r_minor")?,
+        key_state: key_state
+            .map(|s| BuildState::parse(&s).ok_or_else(|| super::corrupt("state", &s)))
+            .transpose()?,
+        key_failure: json_opt(r, "key_failure")?,
+        key_updated_at: get(r, "key_updated_at")?,
+        job_id: parsed_opt(r, "job_id")?,
+        parked: job_state == Some(JobState::Queued) && not_before.is_some_and(|t| t >= PARKED),
+        job_state,
+        last_error: get(r, "last_error")?,
+        finished_at: get(r, "finished_at")?,
+        dead_result: json_opt(r, "dead_result")?,
+        subject_digest: parsed_opt(r, "subject_digest")?,
+        retries: get(r, "rounds")?,
+        attempts: get(r, "attempt_rows")?,
+    })
+}
+
+/// When the current failure of a build subject happened, if it is one: a
+/// failed key at its `updated_at`, or a dead job with no key at its
+/// `finished_at` (E06 story 6.3).
+async fn failed_at(tx: &mut Transaction<'static, Any>, job: JobId) -> StoreResult<Option<Millis>> {
+    let sql = format!("{SUBJECT_SQL} WHERE j.id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let s = subject_from(&row)?;
+    Ok(match (s.key_state, s.job_state) {
+        (Some(BuildState::Failed), _) => s.key_updated_at,
+        (None, Some(JobState::Dead)) => s.finished_at,
+        _ => None,
+    })
+}
+
 impl SqlStore {
+    async fn subjects_where(&self, cond: &str, bind: String) -> StoreResult<Vec<BuildSubject>> {
+        let sql = format!("{SUBJECT_SQL} WHERE {cond} ORDER BY s.cache_key");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(bind)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        rows.iter().map(subject_from).collect()
+    }
+
     async fn keys_where(&self, cond: &str, bind: String) -> StoreResult<Vec<BuildKey>> {
         let sql = format!("SELECT {KEY_COLS} FROM build_keys WHERE {cond} ORDER BY cache_key");
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -708,8 +821,11 @@ impl BuildRepo for SqlStore {
         now: Millis,
     ) -> StoreResult<()> {
         let mut tx = self.begin().await?;
+        // An attempt still open when the job is granted again never posted
+        // a result: its lease ran out (E06 story 6.3: a lease loss shows).
         sqlx::query(
-            "UPDATE build_attempts SET finished_at = $1 WHERE job_id = $2 AND finished_at IS NULL",
+            "UPDATE build_attempts SET finished_at = $1, outcome = 'lease_lost'
+             WHERE job_id = $2 AND finished_at IS NULL",
         )
         .bind(now)
         .bind(job.to_string())
@@ -732,16 +848,288 @@ impl BuildRepo for SqlStore {
         Ok(())
     }
 
-    async fn finish_build_attempt(&self, job: JobId, now: Millis) -> StoreResult<()> {
+    async fn end_build_attempt(
+        &self,
+        job: JobId,
+        fencing: i64,
+        outcome: &str,
+        error: Option<&str>,
+        now: Millis,
+    ) -> StoreResult<()> {
+        // Only the attempt of `fencing` (story 6.3 review): the job may
+        // already be leased again, and its new attempt is not this one.
         sqlx::query(
-            "UPDATE build_attempts SET finished_at = $1 WHERE job_id = $2 AND finished_at IS NULL",
+            "UPDATE build_attempts SET finished_at = $1, outcome = $2, error = $3
+             WHERE job_id = $4 AND fencing = $5 AND finished_at IS NULL",
         )
         .bind(now)
+        .bind(outcome.to_owned())
+        .bind(error.map(str::to_owned))
         .bind(job.to_string())
+        .bind(fencing)
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
         Ok(())
+    }
+
+    async fn build_attempt_outcomes(&self, since: Millis) -> StoreResult<Vec<BuildAttemptCount>> {
+        let rows = sqlx::query(
+            "SELECT s.target AS target, a.outcome AS outcome, COUNT(*) AS n
+             FROM build_attempts a
+             JOIN jobs j ON j.id = a.job_id
+             JOIN build_subjects s ON s.cache_key = j.idempotency_key
+             WHERE a.started_at >= $1 AND a.outcome IS NOT NULL
+             GROUP BY s.target, a.outcome ORDER BY s.target, a.outcome",
+        )
+        .bind(since)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| Ok((get(r, "target")?, get(r, "outcome")?, get(r, "n")?)))
+            .collect()
+    }
+
+    async fn build_subjects(&self, target: Option<&str>) -> StoreResult<Vec<BuildSubject>> {
+        self.subjects_where(
+            "($1 = '' OR s.target = $1)",
+            target.unwrap_or_default().to_owned(),
+        )
+        .await
+    }
+
+    async fn fill_build_subjects(&self) -> StoreResult<u64> {
+        let keys = "INSERT INTO build_subjects
+                (cache_key, package, version, target, r_minor, created_at)
+            SELECT k.cache_key, k.package, k.version, k.target, k.r_minor, k.created_at
+            FROM build_keys k
+            WHERE NOT EXISTS (SELECT 1 FROM build_subjects s WHERE s.cache_key = k.cache_key)
+            ON CONFLICT DO NOTHING";
+        // Only build jobs' payloads are read as JSON (Postgres: in a
+        // materialized CTE, so no other kind's payload is ever cast, and a
+        // `\u0000` escape, which Postgres' JSON refuses, read as U+FFFD),
+        // as in 0025.
+        let jobs = match self.backend {
+            super::Backend::Postgres => {
+                "WITH b AS MATERIALIZED (
+                    SELECT j.idempotency_key AS cache_key,
+                        replace(j.payload, chr(92) || 'u0000', chr(92) || 'ufffd')::json AS p,
+                        j.created_at AS created_at
+                    FROM jobs j
+                    WHERE j.kind = 'build' AND NOT EXISTS (SELECT 1 FROM build_subjects s
+                        WHERE s.cache_key = j.idempotency_key))
+                INSERT INTO build_subjects
+                    (cache_key, package, version, target, r_minor, created_at)
+                SELECT cache_key, p->'source'->>'package', p->'source'->>'version',
+                    p->>'target', p->>'r_minor', created_at
+                FROM b
+                WHERE p->'source'->>'package' IS NOT NULL
+                    AND p->'source'->>'version' IS NOT NULL
+                    AND p->>'target' IS NOT NULL AND p->>'r_minor' IS NOT NULL
+                ON CONFLICT DO NOTHING"
+            }
+            super::Backend::Sqlite => {
+                "INSERT INTO build_subjects
+                    (cache_key, package, version, target, r_minor, created_at)
+                SELECT j.idempotency_key, json_extract(j.payload, '$.source.package'),
+                    json_extract(j.payload, '$.source.version'),
+                    json_extract(j.payload, '$.target'), json_extract(j.payload, '$.r_minor'),
+                    j.created_at
+                FROM jobs j
+                WHERE j.kind = 'build' AND json_valid(j.payload)
+                    AND NOT EXISTS (SELECT 1 FROM build_subjects s
+                        WHERE s.cache_key = j.idempotency_key)
+                    AND json_extract(j.payload, '$.source.package') IS NOT NULL
+                    AND json_extract(j.payload, '$.source.version') IS NOT NULL
+                    AND json_extract(j.payload, '$.target') IS NOT NULL
+                    AND json_extract(j.payload, '$.r_minor') IS NOT NULL
+                ON CONFLICT DO NOTHING"
+            }
+        };
+        let mut tx = self.begin().await?;
+        let mut n = 0;
+        for sql in [keys, jobs] {
+            n += sqlx::query(sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(n)
+    }
+
+    async fn build_subject_of_job(&self, job: JobId) -> StoreResult<Option<BuildSubject>> {
+        Ok(self
+            .subjects_where("j.id = $1", job.to_string())
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn build_triages(&self, target: Option<&str>) -> StoreResult<Vec<BuildTriage>> {
+        let rows = sqlx::query(
+            "SELECT t.job_id AS job_id, t.failed_at AS failed_at, t.note AS note,
+                t.principal_kind AS principal_kind, t.principal_id AS principal_id,
+                t.triaged_at AS triaged_at
+             FROM build_triage t
+             JOIN jobs j ON j.id = t.job_id
+             JOIN build_subjects s ON s.cache_key = j.idempotency_key
+             WHERE ($1 = '' OR s.target = $1)
+             ORDER BY t.job_id, t.failed_at",
+        )
+        .bind(target.unwrap_or_default().to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                let kind: String = get(r, "principal_kind")?;
+                Ok(BuildTriage {
+                    job_id: parsed(r, "job_id")?,
+                    failed_at: get(r, "failed_at")?,
+                    note: get(r, "note")?,
+                    principal: Principal {
+                        kind: PrincipalKind::parse(&kind)
+                            .ok_or_else(|| super::corrupt("principal_kind", &kind))?,
+                        id: get(r, "principal_id")?,
+                        token_id: None,
+                    },
+                    triaged_at: get(r, "triaged_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn triage_build_failure(
+        &self,
+        t: &BuildTriage,
+        previous: Option<&str>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        if failed_at(&mut tx, t.job_id).await? != Some(t.failed_at) {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(false);
+        }
+        // The audit event names the note it replaces (story 6.3 review): a
+        // note written since the caller read it is not overwritten blind.
+        let note: Option<String> = sqlx::query_scalar(
+            "SELECT note FROM build_triage WHERE job_id = $1 AND failed_at = $2",
+        )
+        .bind(t.job_id.to_string())
+        .bind(t.failed_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if note.as_deref() != previous {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO build_triage (job_id, failed_at, note, principal_kind, principal_id,
+                triaged_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (job_id, failed_at) DO UPDATE SET note = excluded.note,
+                principal_kind = excluded.principal_kind, principal_id = excluded.principal_id,
+                triaged_at = excluded.triaged_at",
+        )
+        .bind(t.job_id.to_string())
+        .bind(t.failed_at)
+        .bind(t.note.clone())
+        .bind(t.principal.kind.as_str())
+        .bind(t.principal.id.clone())
+        .bind(t.triaged_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        write_outbox(self, &mut tx, &outbox, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
+    async fn retry_dead_build(
+        &self,
+        job: JobId,
+        finished_at: Millis,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let key: Option<String> = sqlx::query_scalar(
+            "SELECT idempotency_key FROM jobs
+             WHERE id = $1 AND kind = 'build' AND state = 'dead' AND finished_at = $2
+                AND NOT EXISTS (SELECT 1 FROM build_keys k
+                    WHERE k.cache_key = jobs.idempotency_key)",
+        )
+        .bind(job.to_string())
+        .bind(finished_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        let Some(key) = key else {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $1, lease_holder = NULL,
+                lease_expires_at = NULL, finished_at = NULL, last_error = NULL, result = NULL,
+                rearm = 0, updated_at = $1, revision = revision + 1
+             WHERE id = $2",
+        )
+        .bind(now)
+        .bind(job.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        sqlx::query(
+            "INSERT INTO build_retries (cache_key, rounds, last_at) VALUES ($1, 1, $2)
+             ON CONFLICT (cache_key) DO UPDATE SET rounds = build_retries.rounds + 1,
+                last_at = excluded.last_at",
+        )
+        .bind(key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
+    }
+
+    async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT d.package AS package, d.version AS version, d.filename AS filename,
+                o.name AS org, r.name AS repo
+             FROM decisions d JOIN repositories r ON r.id = d.repo_id
+             JOIN organisations o ON o.id = r.org_id
+             WHERE d.current = 1 AND d.state = 'published'
+                AND d.derived_from_decision_id IS NOT NULL AND r.state = 'active'
+             ORDER BY d.package, d.version, d.filename, o.name, r.name",
+        )
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let prefix = format!("{target}/");
+        let mut out = Vec::new();
+        for r in &rows {
+            let filename: String = get(r, "filename")?;
+            let Some(rest) = filename.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((minor, _)) = rest.split_once('/') else {
+                continue;
+            };
+            let (org, repo): (String, String) = (get(r, "org")?, get(r, "repo")?);
+            out.push(PublishedBinary {
+                package: get(r, "package")?,
+                version: get(r, "version")?,
+                r_minor: minor.to_owned(),
+                repository: format!("{org}/{repo}"),
+            });
+        }
+        out.dedup();
+        Ok(out)
     }
 
     async fn build_cpu_ms(&self, since: Millis, now: Millis, lookback: Millis) -> StoreResult<i64> {

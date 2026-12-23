@@ -24,7 +24,9 @@
 //!   every repository holding the published source and its dependencies,
 //!   as a derived artifact ([`Builds::publish_key`]).
 
+pub mod coverage;
 pub mod deps;
+pub mod failure;
 pub mod key;
 pub mod releases;
 pub mod target;
@@ -60,8 +62,13 @@ pub const CRAN: &str = "cran";
 const MAX_CLOSURE: usize = 500;
 
 /// The most missing dependencies a plan fetches into a proxy at once (a
-/// closure cut at [`MAX_CLOSURE`] can name many more).
+/// closure cut at [`MAX_CLOSURE`] can name many more). The daily ranking's
+/// own bound is `[build] ranked_prefetch` (story 6.3 review F421).
 const MAX_PREFETCH: usize = 100;
+
+/// The default of `[build] ranked_prefetch`: the most ranked packages one
+/// `build.rank` fetches into a proxy that does not hold them yet.
+pub const RANKED_PREFETCH: u32 = 100;
 
 /// A build request's version meaning the newest published (a ranked
 /// package the proxy did not hold yet).
@@ -112,6 +119,37 @@ impl Tier {
     }
 }
 
+/// Where the ranked tier's ranking comes from (`[build] ranked_source`,
+/// story 6.3 review F421).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RankedSource {
+    /// Story 6.2's rule: the proxy's downloads once 30 days of them exist,
+    /// before that the type's top list when configured.
+    #[default]
+    Auto,
+    /// Always the type's top list (`[cran.proxy] top_list`), whatever the
+    /// age of the downloads; a list missing, unreadable or naming no
+    /// package fails `build.rank` and prunes nothing.
+    TopList,
+}
+
+impl RankedSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RankedSource::Auto => "auto",
+            RankedSource::TopList => "top_list",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(RankedSource::Auto),
+            "top_list" => Some(RankedSource::TopList),
+            _ => None,
+        }
+    }
+}
+
 /// `[build]` as the server parsed it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildConfig {
@@ -125,6 +163,14 @@ pub struct BuildConfig {
     pub policy: Vec<Tier>,
     /// N of the ranked tier.
     pub ranked_top: u32,
+    /// The most ranked packages one `build.rank` fetches into a proxy
+    /// (story 6.3 review F421; default [`RANKED_PREFETCH`]).
+    pub ranked_prefetch: u32,
+    /// Where the ranking comes from (story 6.3 review F421).
+    pub ranked_source: RankedSource,
+    /// Whether `releases` is the operator's `[build] r_releases` (not the
+    /// table this release ships): named in the coverage evidence.
+    pub r_releases_configured: bool,
     /// At most this many builds leased at once, installation-wide.
     pub max_concurrent: Option<u32>,
     /// CPU-hours a UTC day may spend; past it, only the hosted and
@@ -132,6 +178,13 @@ pub struct BuildConfig {
     pub daily_cpu_hours: Option<f64>,
     /// The CPUs each build may use (`--cpus`), and is budgeted at.
     pub cpus: u32,
+    /// Story 6.3 crit 3: a build dead for infrastructure is queued again
+    /// this long after it went dead, doubling per retry up to `retry_max_ms`.
+    pub retry_after_ms: i64,
+    pub retry_max_ms: i64,
+    /// Story 6.3 crit 1: the imported ranking snapshot of the coverage
+    /// report (`[build.coverage]`), if any.
+    pub coverage: Option<Arc<coverage::Coverage>>,
 }
 
 impl Default for BuildConfig {
@@ -143,11 +196,42 @@ impl Default for BuildConfig {
             max_output: 2 << 30,
             policy: vec![Tier::Hosted, Tier::OnDemand, Tier::Ranked],
             ranked_top: 5_000,
+            ranked_prefetch: RANKED_PREFETCH,
+            ranked_source: RankedSource::Auto,
+            r_releases_configured: false,
             max_concurrent: Some(4),
             daily_cpu_hours: None,
             cpus: 2,
+            retry_after_ms: 3_600_000,
+            retry_max_ms: 86_400_000,
+            coverage: None,
         }
     }
+}
+
+/// The most dead builds one retry sweep queues again.
+const MAX_RETRIES_PER_SWEEP: usize = 100;
+
+/// The wait before a dead build's next scheduled retry: `after` doubled
+/// per retry so far, at most `max` (story 6.3 crit 3).
+pub fn retry_delay(after: i64, max: i64, retries: i64) -> i64 {
+    let exp = u32::try_from(retries.clamp(0, 30)).unwrap_or(30);
+    after.saturating_mul(1i64 << exp).min(max).max(0)
+}
+
+/// What one target's builds come to now (story 6.3): the metrics read
+/// this.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetMetrics {
+    pub target: String,
+    /// `registry.build.coverage{target}` (with a snapshot): the share of
+    /// R's current minor, 0 without an image for it (story 6.3 review
+    /// F424: the OKR-2 number, as AD-21 names it).
+    pub coverage: Option<f64>,
+    /// `registry.build.minor_coverage{target,r_minor}`: the share of each
+    /// configured R minor.
+    pub minor_coverage: Vec<(String, f64)>,
+    pub failures: failure::Stats,
 }
 
 /// Whether binaries are built into `repo`: an active hosted or proxy
@@ -768,7 +852,10 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// configured, else the downloads so far. Each gets ranked requests
     /// for its OQ-3 window on every target and is planned (with its
     /// closure, at the ranked band); one the proxy does not hold yet is
-    /// fetched and planned when it is published.
+    /// fetched (at most `ranked_prefetch` a run) and planned when it is
+    /// published. With `ranked_source = "top_list"` the top list always
+    /// ranks, and one that cannot be read fails the job before any prune
+    /// (story 6.3 review F421).
     pub async fn rank(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         if !self.cfg.policy.contains(&Tier::Ranked) || self.cfg.targets.is_empty() {
@@ -841,8 +928,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             before: self.clock.now(),
         });
         // Story 6.2 review F206: a bounded round, as a plan's; the next
-        // day's ranking (and each publication's plan) takes the next.
-        let fetched = missing.len().min(MAX_PREFETCH);
+        // day's ranking (and each publication's plan) takes the next. The
+        // bound is the operator's (story 6.3 review F421: a reference run
+        // fetches its top 5,000 in a day, not in 50).
+        let prefetch = usize::try_from(self.cfg.ranked_prefetch).unwrap_or(usize::MAX);
+        let fetched = missing.len().min(prefetch);
         if fetched > 0 {
             ob.extend(
                 self.repos
@@ -861,11 +951,19 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// The ranking of `repo` and where it came from (`downloads` or
-    /// `top_list`).
+    /// `top_list`). With `[build] ranked_source = "top_list"` (story 6.3
+    /// review F421) the top list always ranks; when it is missing,
+    /// unreadable or names no package this fails (the job with it), never
+    /// falling back to downloads: the prune after a ranking would drop
+    /// every ranked request on one bad read.
     async fn ranking(&self, repo: &Repository) -> Result<(Vec<String>, &'static str)> {
         let now = self.clock.now();
         let since = now - RANKING_WINDOW_MS;
         let top = usize::try_from(self.cfg.ranked_top).unwrap_or(usize::MAX);
+        if self.cfg.ranked_source == RankedSource::TopList {
+            let list = self.repos.required_top_ranking(repo).await?;
+            return Ok((list.into_iter().take(top).collect(), "top_list"));
+        }
         let full = self
             .store
             .first_download(repo.id)
@@ -1328,6 +1426,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 key.failure = Some(json!({
                     "class": f.class.as_str(),
                     "message": f.message,
+                    // Story 6.3: the runner's classification rule.
+                    "rule": f.rule,
                     "log": { "digest": r.log.digest, "size": r.log.size },
                 }));
             }
@@ -1346,6 +1446,392 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(Accepted::Complete(
             serde_json::to_value(&r).unwrap_or(Value::Null),
         ))
+    }
+
+    /// Story 6.3 (R8): the failed builds of `target` (all when `None`),
+    /// with their triage, by cache key.
+    pub async fn failures(&self, target: Option<&str>) -> Result<Vec<failure::Failure>> {
+        let subjects = self.store.build_subjects(target).await?;
+        let triages = self.store.build_triages(target).await?;
+        Ok(failure::failures(&subjects, &triages))
+    }
+
+    /// The failure of build job `id` as it is now, if it is one.
+    pub async fn failure(&self, id: registry_types::id::JobId) -> Result<Option<failure::Failure>> {
+        let Some(s) = self.store.build_subject_of_job(id).await? else {
+            return Ok(None);
+        };
+        // Its package's other builds on the target say whether a newer
+        // version supersedes it.
+        let mut subjects = self.store.build_subjects(Some(&s.target)).await?;
+        subjects.retain(|x| x.package == s.package && x.r_minor == s.r_minor);
+        let triages = self.store.build_triages(Some(&s.target)).await?;
+        Ok(failure::failures(&subjects, &triages)
+            .into_iter()
+            .find(|f| f.id == id))
+    }
+
+    /// Triages the failure of build job `id` with `note` (R8), audited:
+    /// event `build.failure_triaged` in the same commit. A failure triaged
+    /// again keeps its latest note; the event names the note it replaced,
+    /// read again when another admin's note came in between (story 6.3
+    /// review: the store writes only over the note the event names).
+    pub async fn triage(
+        &self,
+        principal: &registry_types::Principal,
+        id: registry_types::id::JobId,
+        note: &str,
+    ) -> std::result::Result<failure::Failure, failure::TriageRefused> {
+        failure::check_note(note)?;
+        let refused = failure::TriageRefused::Error;
+        for _ in 0..3 {
+            let f = self
+                .failure(id)
+                .await
+                .map_err(refused)?
+                .ok_or(failure::TriageRefused::NotFound)?;
+            let now = self.clock.now();
+            let t = registry_store::BuildTriage {
+                job_id: id,
+                failed_at: f.failed_at,
+                note: note.to_owned(),
+                principal: principal.clone(),
+                triaged_at: now,
+            };
+            let previous = f.triage.as_ref().map(|t| t.note.clone());
+            let mut ob = Outbox::new();
+            let mut e = registry_store::NewEvent::new(
+                registry_types::event::BUILD_FAILURE_TRIAGED,
+                principal,
+                registry_types::event::subject::BUILD_FAILURE,
+                id,
+                json!({
+                    "cache_key": f.cache_key,
+                    "package": f.package,
+                    "version": f.version,
+                    "target": f.target,
+                    "r_minor": f.r_minor,
+                    "class": f.class.as_str(),
+                    "rule": f.rule,
+                    "failed_at": registry_types::time::rfc3339(f.failed_at),
+                    "note": note,
+                    "previous_note": previous,
+                }),
+            );
+            e.package = Some(f.package.clone());
+            e.reason = Some(f.class.as_str().to_owned());
+            ob.event(e);
+            let written = self
+                .store
+                .triage_build_failure(&t, previous.as_deref(), ob, now)
+                .await
+                .map_err(|e| refused(Error::from(e)))?;
+            if written {
+                return self
+                    .failure(id)
+                    .await
+                    .map_err(refused)?
+                    .ok_or(failure::TriageRefused::NotFound);
+            }
+            // No longer that failure (the next read says so), or another
+            // note came in between (read again).
+        }
+        Err(failure::TriageRefused::Error(Error::new(
+            RegistryCode::ConflictRevision,
+            "the failure's note kept changing; try again",
+        )))
+    }
+
+    /// The target's R minors (those it has an image for, in R order).
+    fn minors_of(t: &Target) -> Vec<String> {
+        let mut minors: Vec<String> = t.images.keys().cloned().collect();
+        minors.sort_by(|a, b| compare_r_versions(a, b));
+        minors
+    }
+
+    /// R's current minor as of now: the newest released per the release
+    /// table, whether or not a target has an image for it (story 6.3
+    /// review F422: "current R minor" in crit 4 is R's current release).
+    fn current_minor(&self) -> Option<coverage::CurrentMinor> {
+        self.cfg
+            .releases
+            .current(self.clock.now())
+            .map(|(r_minor, at)| coverage::CurrentMinor {
+                r_minor,
+                released: registry_types::time::utc_date(at),
+                table: if self.cfg.r_releases_configured {
+                    "[build] r_releases"
+                } else {
+                    "shipped"
+                },
+            })
+    }
+
+    /// Story 6.3 review F421: the last `build.rank` of each CRAN proxy
+    /// building binaries (the newest of the last 30 UTC days that ran:
+    /// done, failed or dead), so the report says what the ranked tier
+    /// built from.
+    async fn ranked_tier(&self) -> Result<Vec<coverage::RankRun>> {
+        let mut out = Vec::new();
+        if !self.cfg.policy.contains(&Tier::Ranked) {
+            return Ok(out);
+        }
+        let mut proxies: Vec<Repository> = self
+            .repos
+            .repositories_of_type(CRAN)
+            .await?
+            .into_iter()
+            .filter(|r| hosts_builds(r) && r.kind == RepoKind::Proxy)
+            .collect();
+        proxies.sort_by_key(|r| r.id.to_string());
+        let now = self.clock.now();
+        for repo in proxies {
+            let org = self
+                .store
+                .org(repo.org_id)
+                .await?
+                .map_or_else(|| repo.org_id.to_string(), |o| o.name);
+            let mut run = coverage::RankRun {
+                repository: format!("{org}/{}", repo.name),
+                day: None,
+                state: "none".to_owned(),
+                result: None,
+                error: None,
+            };
+            for back in 0..=30 {
+                let day = registry_types::time::utc_date(now - back * 86_400_000);
+                let key = registry_store::kinds::build_rank_job(repo.id, &day).idempotency_key;
+                let Some(j) = self
+                    .store
+                    .job_by_key(registry_types::event::kind::BUILD_RANK, &key)
+                    .await?
+                else {
+                    continue;
+                };
+                if !matches!(j.state, JobState::Done | JobState::Failed | JobState::Dead) {
+                    continue;
+                }
+                run.day = Some(day);
+                run.state = j.state.as_str().to_owned();
+                if j.state == JobState::Done {
+                    run.result = j.result;
+                } else {
+                    run.error = j.last_error;
+                }
+                break;
+            }
+            out.push(run);
+        }
+        Ok(out)
+    }
+
+    /// Story 6.3 crit 1 (R7): the coverage report over the imported
+    /// snapshot, per enabled target and R minor; `None` without one.
+    pub async fn coverage(&self) -> Result<Option<coverage::Report>> {
+        self.coverage_report(true).await
+    }
+
+    /// The report, with the ranked tier's last rankings when `ranks` (the
+    /// metrics need none).
+    async fn coverage_report(&self, ranks: bool) -> Result<Option<coverage::Report>> {
+        let Some(c) = self.cfg.coverage.clone() else {
+            return Ok(None);
+        };
+        let current = self.current_minor();
+        let closure = c.snapshot.closure(c.top);
+        let mut targets = Vec::new();
+        for t in &self.cfg.targets {
+            let subjects = self.store.build_subjects(Some(&t.name)).await?;
+            let triages = self.store.build_triages(Some(&t.name)).await?;
+            let binaries = self.store.published_binaries(&t.name).await?;
+            targets.push(coverage::target_report(
+                &c,
+                &closure,
+                &coverage::TargetState {
+                    target: &t.name,
+                    minors: Self::minors_of(t),
+                    current: current.as_ref().map(|m| m.r_minor.clone()),
+                    subjects: &subjects,
+                    triages: &triages,
+                    binaries: &binaries,
+                },
+            ));
+        }
+        Ok(Some(coverage::Report {
+            generated_at: self.clock.now(),
+            source: c.snapshot.source.clone(),
+            date: c.snapshot.date.clone(),
+            top: c.top,
+            ranking_file: c.ranking_file.clone(),
+            packages_file: c.packages_file.clone(),
+            closure,
+            current_r_minor: current,
+            ranked_tier: if ranks {
+                self.ranked_tier().await?
+            } else {
+                Vec::new()
+            },
+            targets,
+        }))
+    }
+
+    /// Story 6.3: per enabled target, the coverage shares (with a snapshot)
+    /// and the failure counts the metrics export.
+    pub async fn metrics(&self) -> Result<Vec<TargetMetrics>> {
+        if let Some(r) = self.coverage_report(false).await? {
+            return Ok(r
+                .targets
+                .into_iter()
+                .map(|t| TargetMetrics {
+                    coverage: Some(t.current_share()),
+                    minor_coverage: t
+                        .minors
+                        .iter()
+                        .filter(|m| m.configured)
+                        .map(|m| (m.r_minor.clone(), m.share()))
+                        .collect(),
+                    target: t.target,
+                    failures: t.failures,
+                })
+                .collect());
+        }
+        let mut out = Vec::new();
+        for t in &self.cfg.targets {
+            let subjects = self.store.build_subjects(Some(&t.name)).await?;
+            let triages = self.store.build_triages(Some(&t.name)).await?;
+            let f = failure::failures(&subjects, &triages);
+            out.push(TargetMetrics {
+                target: t.name.clone(),
+                coverage: None,
+                minor_coverage: Vec::new(),
+                failures: failure::Stats::of(&subjects, &f),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Story 6.3 crit 3 (R8; build-job.yaml `scheduling.dead_dependency`):
+    /// each build dead for infrastructure (no key: never the negative
+    /// cache) whose wait is over (`retry_after` doubled per earlier retry,
+    /// at most `retry_max`) is queued again, and the builds it blocked
+    /// (transitively, `job_ended`) are planned again, which re-arms them
+    /// parked on it. Package failures (a failed key) are never retried, and
+    /// neither is a build of a target, R minor or image no longer
+    /// configured (no runner would lease it).
+    ///
+    /// The re-plans are derived from what the store holds now, not from
+    /// this sweep's retries alone (story 6.3 review): a build still blocked
+    /// by a dependency that was retried (queued, building or built since)
+    /// is planned again by every sweep until its plan re-arms it, so a
+    /// re-plan lost after its dependency's retry committed (a failed
+    /// re-plan, outbox write or crash) is made good by the next sweep.
+    /// Returns how many were queued again and the re-plans to write.
+    pub async fn retry_dead(&self) -> Result<(usize, Outbox)> {
+        let now = self.clock.now();
+        // Builds planned by an older node have no subject (story 6.3
+        // review): written first, so they are listed and retried too.
+        match self.store.fill_build_subjects().await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(
+                written = n,
+                event = "build.subjects_filled",
+                "build subjects written for builds planned without one"
+            ),
+            Err(e) => tracing::warn!(error = %e, "writing missing build subjects failed"),
+        }
+        let subjects = self.store.build_subjects(None).await?;
+        let mut retried: HashSet<String> = HashSet::new();
+        for s in &subjects {
+            if retried.len() >= MAX_RETRIES_PER_SWEEP {
+                break;
+            }
+            let Some(f) = failure::failure_of(s) else {
+                continue;
+            };
+            if f.class != failure::Class::Infrastructure || s.key_state.is_some() {
+                continue;
+            }
+            let due = f.failed_at.saturating_add(retry_delay(
+                self.cfg.retry_after_ms,
+                self.cfg.retry_max_ms,
+                s.retries,
+            ));
+            if due > now || !self.still_configured(s).await? {
+                continue;
+            }
+            if self.store.retry_dead_build(f.id, f.failed_at, now).await? {
+                tracing::info!(job = %f.id, key = %f.cache_key, package = %f.package, retries = s.retries + 1, event = "build.retried", "a build dead for infrastructure is queued again");
+                retried.insert(s.cache_key.clone());
+            }
+        }
+        // The dependencies a blocked build may now go on with: retried in
+        // this sweep, or retried before and now queued, leased, retrying
+        // or built (never a failed key, nor a dead or finished job without
+        // one: planning on those would block it again).
+        let mut ended: HashSet<String> = retried.clone();
+        for s in subjects.iter().filter(|s| s.retries > 0) {
+            let live = matches!(
+                s.job_state,
+                Some(JobState::Queued | JobState::Leased | JobState::Failed)
+            );
+            if (s.key_state.is_none() && live) || s.key_state == Some(BuildState::Built) {
+                ended.insert(s.cache_key.clone());
+            }
+        }
+        // The builds blocked by one, and by those in turn.
+        let mut sources: BTreeSet<Digest> = BTreeSet::new();
+        loop {
+            let mut more = false;
+            for s in subjects.iter().filter(|s| failure::blocked(s)) {
+                let by = s
+                    .dead_result
+                    .as_ref()
+                    .and_then(|r| r["blocked_by"]["cache_key"].as_str());
+                if by.is_some_and(|k| ended.contains(k)) && ended.insert(s.cache_key.clone()) {
+                    more = true;
+                    if let Some(d) = s.subject_digest {
+                        sources.insert(d);
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        // One re-plan failing leaves the others (and the next sweep plans
+        // it again).
+        let mut ob = Outbox::new();
+        for d in sources.into_iter().take(MAX_RETRIES_PER_SWEEP) {
+            match self.replan(d).await {
+                Ok(o) => ob.extend(o),
+                Err(e) => {
+                    tracing::warn!(source = %d, code = %e.code, error = %e.message, "re-planning a build blocked by a retried one failed");
+                }
+            }
+        }
+        Ok((retried.len(), ob))
+    }
+
+    /// Whether the dead build of `s` is still one a runner would lease:
+    /// its target and R minor configured, with the image it was planned on.
+    async fn still_configured(&self, s: &registry_store::BuildSubject) -> Result<bool> {
+        let Some(image) = self
+            .cfg
+            .targets
+            .iter()
+            .find(|t| t.name == s.target)
+            .and_then(|t| t.images.get(&s.r_minor))
+        else {
+            return Ok(false);
+        };
+        let Some(id) = s.job_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .store
+            .job(id)
+            .await?
+            .is_some_and(|j| j.payload["image_digest"].as_str() == Some(image.digest.as_str())))
     }
 
     /// The provenance record of a built binary, by its digest.
@@ -1408,6 +1894,18 @@ mod tests {
             published_required: None,
             derived_from: None,
         }
+    }
+
+    /// Story 6.3 crit 3: the scheduled retry of a dead build waits
+    /// `retry_after`, doubled per retry so far, at most `retry_max`.
+    #[test]
+    fn dead_build_retries_back_off() {
+        let (after, max) = (3_600_000, 86_400_000);
+        assert_eq!(retry_delay(after, max, 0), 3_600_000);
+        assert_eq!(retry_delay(after, max, 1), 7_200_000);
+        assert_eq!(retry_delay(after, max, 4), 57_600_000);
+        assert_eq!(retry_delay(after, max, 5), max);
+        assert_eq!(retry_delay(after, max, 1_000), max, "no overflow");
     }
 
     /// Story 6.2 review F233: a quarantine plans (its listings re-render)

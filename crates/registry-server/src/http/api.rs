@@ -82,6 +82,7 @@ pub fn router() -> Router<State> {
         .merge(super::audit::router())
         .merge(super::policy::router())
         .merge(super::trust::router())
+        .merge(super::builds::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -103,7 +104,7 @@ pub(super) fn json_response(status: StatusCode, v: Value) -> Response {
 
 /// Parses a JSON body strictly: an unknown or mistyped field is
 /// `request.invalid` naming it.
-fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Error> {
+pub(super) fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Error> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     serde_path_to_error::deserialize(&mut de).map_err(|e| {
         let field = e.path().to_string();

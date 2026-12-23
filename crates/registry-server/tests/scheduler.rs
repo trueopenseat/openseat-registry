@@ -497,3 +497,44 @@ async fn a_proxy_sync_stays_due_until_it_is_queued() {
         reg.stop().await;
     }
 }
+
+/// Story 6.3 review F426: the build sweeps run off the scheduler's loop.
+/// A pass slowed past several ticks (the test fixture's delay) leaves the
+/// loop ticking (and renewing the lease) meanwhile, the passes due while
+/// it runs are skipped, and it finishes on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_build_sweep_does_not_hold_the_scheduler_loop() {
+    for b in backends() {
+        let reg = start_external(b, TIMINGS).await;
+        let state = reg.state();
+        eventually(Duration::from_secs(10), "a first build sweep", async || {
+            state.build_sweeps.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        state
+            .test_build_sweep_delay_ms
+            .store(8_000, Ordering::SeqCst);
+        let done = state.build_sweeps.load(Ordering::SeqCst);
+        let ticks = state.scheduler_ticks.load(Ordering::SeqCst);
+        // The next pass starts within 1.2 s and sleeps 8 s; inline, the
+        // loop would stop ticking until it ends. 12 ticks take 2.4 s.
+        eventually(
+            Duration::from_secs(7),
+            "the loop ticking during the slow pass",
+            async || state.scheduler_ticks.load(Ordering::SeqCst) >= ticks + 12,
+        )
+        .await;
+        assert_eq!(
+            state.build_sweeps.load(Ordering::SeqCst),
+            done,
+            "the slow pass still runs"
+        );
+        assert!(state.scheduler_active.load(Ordering::SeqCst));
+        state.test_build_sweep_delay_ms.store(0, Ordering::SeqCst);
+        eventually(Duration::from_secs(15), "the slow pass done", async || {
+            state.build_sweeps.load(Ordering::SeqCst) > done
+        })
+        .await;
+        reg.stop().await;
+    }
+}

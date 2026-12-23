@@ -210,6 +210,9 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(cfg.tick.0);
     let mut ticks: u64 = 0;
     let mut workers: Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)> = None;
+    // Story 6.3 review F426: the build sweeps' pass in flight, off this
+    // loop (which renews the lease).
+    let mut build_sweep: Option<tokio::task::JoinHandle<bool>> = None;
     loop {
         // Biased: the stop first, then the election, then the tick. Both
         // intervals' first ticks are ready at once; the election must come
@@ -239,7 +242,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
             _ = tick.tick() => {
                 if state.scheduler_active.load(Ordering::SeqCst) {
                     ticks += 1;
-                    if let Err(FencedOut) = scheduler_tick(&state, ticks).await {
+                    if let Err(FencedOut) = scheduler_tick(&state, ticks, &mut build_sweep).await {
                         // AD-40: a newer holder exists; stop until this
                         // process acquires the lease again.
                         stand_down(&state, &mut workers, "fenced out by a newer scheduler").await;
@@ -250,6 +253,11 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         }
     }
     stand_down(&state, &mut workers, SHUTTING_DOWN).await;
+    // A pass cut short loses nothing: each retry is its own commit, and
+    // the next scheduler's sweep derives the re-plans again.
+    if let Some(h) = build_sweep.take() {
+        h.abort();
+    }
     let _ = state
         .store
         .release_lease(LEASE, &state.instance, state.clock.now())
@@ -267,7 +275,11 @@ fn fenced(e: &registry_types::Error) -> bool {
 
 /// One tick of the active scheduler. Its writes carry this process's
 /// fencing number (AD-40).
-async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(), FencedOut> {
+async fn scheduler_tick(
+    state: &Arc<AppState>,
+    ticks: u64,
+    build_sweep: &mut Option<tokio::task::JoinHandle<bool>>,
+) -> std::result::Result<(), FencedOut> {
     let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
     let fence = registry_store::Fence {
         lease: LEASE,
@@ -277,6 +289,26 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
         Ok(reaped) => {
             for j in &reaped {
                 crate::lease::after_dead(state.lifecycle(), j).await;
+                if j.kind == kind::BUILD {
+                    // E06 story 6.3: the attempt lost its lease (its runner
+                    // died or could not heartbeat): an infrastructure
+                    // failure the metrics show even when a retry builds.
+                    tracing::warn!(job = %j.id, key = %j.idempotency_key, state = j.state.as_str(), attempts = j.attempts, event = "build.lease_lost", "a build's lease ran out");
+                    // Only the attempt of the lease that ran out (story
+                    // 6.3 review): the job may be leased again already.
+                    if let Err(e) = registry_store::BuildRepo::end_build_attempt(
+                        &state.store,
+                        j.id,
+                        j.fencing,
+                        "lease_lost",
+                        Some("lease expired"),
+                        state.clock.now(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(job = %j.id, error = %e, "ending a build attempt failed");
+                    }
+                }
             }
         }
         Err(e) if fenced(&e) => return Err(FencedOut),
@@ -286,7 +318,85 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
     if close_days(state).await {
         return Err(FencedOut);
     }
-    housekeeping(state, ticks % HOUSEKEEPING_EVERY == 1).await
+    let sweeps = ticks % HOUSEKEEPING_EVERY == 1;
+    housekeeping_on_loop(state, sweeps).await?;
+    if sweeps {
+        // Story 6.3 review F426: after the fence check, as the others,
+        // but on their own task: at the reference scale a pass can take
+        // longer than the lease's margin, and this loop renews the lease.
+        let interval = state
+            .config
+            .scheduler
+            .tick
+            .0
+            .saturating_mul(u32::try_from(HOUSEKEEPING_EVERY).unwrap_or(u32::MAX));
+        let s = state.clone();
+        start_sweep(build_sweep, interval, async move {
+            build_sweeps(&s).await;
+        });
+    }
+    Ok(())
+}
+
+/// Starts one pass of `sweep` on its own task, unless the previous pass
+/// (in `slot`) still runs: then this pass is skipped. Each pass logs its
+/// duration (`build.sweep`, debug) and warns `build.sweep_slow` when it
+/// took longer than `interval`, as a skipped pass does. Returns whether a
+/// pass started; the task's output is whether it was slow (story 6.3
+/// review F426).
+pub fn start_sweep<F>(
+    slot: &mut Option<tokio::task::JoinHandle<bool>>,
+    interval: Duration,
+    sweep: F,
+) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let interval_ms = interval.as_millis();
+    if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+        tracing::warn!(
+            interval_ms,
+            event = "build.sweep_slow",
+            "the previous build sweep still runs; this pass is skipped"
+        );
+        return false;
+    }
+    *slot = Some(tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        sweep.await;
+        let took = started.elapsed();
+        let duration_ms = took.as_millis();
+        tracing::debug!(duration_ms, event = "build.sweep", "build sweep done");
+        let slow = took > interval;
+        if slow {
+            tracing::warn!(
+                duration_ms,
+                interval_ms,
+                event = "build.sweep_slow",
+                "a build sweep took longer than the sweep interval"
+            );
+        }
+        slow
+    }));
+    true
+}
+
+/// The build sweeps (story 6.3): dead builds retried and the build
+/// metrics computed. A pass that outlives this process's lease retries
+/// nothing twice: each retry is conditional on the dead instance it read
+/// (`retry_dead_build` matches `finished_at`; conformance
+/// `build_subjects_triage_and_retry`).
+async fn build_sweeps(state: &AppState) {
+    #[cfg(feature = "test-fixtures")]
+    {
+        let ms = state.test_build_sweep_delay_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+    retry_dead_builds(state).await;
+    report_build_metrics(state).await;
+    state.build_sweeps.fetch_add(1, Ordering::SeqCst);
 }
 
 /// The tick's housekeeping: view-cache eviction every tick and, when
@@ -294,8 +404,23 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
 /// on the decision revision, TTL and idle cutoffs), so its writes carry no
 /// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
 /// before any of it, and a scheduler that no longer holds it does none of
-/// it and stands down (story 1.4 review F5). Public for the tests.
+/// it and stands down (story 1.4 review F5). Public for the tests: here
+/// the build sweeps run inline, so a test asserts straight after; the
+/// scheduler's loop runs them on their own task (story 6.3 review F426).
 pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result<(), FencedOut> {
+    housekeeping_on_loop(state, sweeps).await?;
+    if sweeps {
+        build_sweeps(state).await;
+    }
+    Ok(())
+}
+
+/// The housekeeping the scheduler's loop runs inline: all of it but the
+/// build sweeps.
+async fn housekeeping_on_loop(
+    state: &AppState,
+    sweeps: bool,
+) -> std::result::Result<(), FencedOut> {
     let fence = registry_store::Fence {
         lease: LEASE,
         fencing: state.scheduler_fencing.load(Ordering::SeqCst),
@@ -323,6 +448,94 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         queue_build_ranks(state).await;
     }
     Ok(())
+}
+
+/// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
+/// over are queued again, and what they blocked is planned again.
+async fn retry_dead_builds(state: &AppState) {
+    if state.builds.config().targets.is_empty() {
+        return;
+    }
+    match state.builds.retry_dead().await {
+        Ok((n, ob)) => {
+            // The re-plans of what a retried build blocked: one lost here
+            // is planned again by the next sweep (story 6.3 review).
+            let replans = ob.jobs.len();
+            if replans > 0
+                && let Err(e) =
+                    registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+                        .await
+            {
+                tracing::warn!(error = %e, "queueing the re-plans of retried builds failed");
+            }
+            if n > 0 || replans > 0 {
+                tracing::info!(
+                    retried = n,
+                    replans,
+                    "builds dead for infrastructure queued again"
+                );
+                state.jobs.notify_enqueued();
+            }
+        }
+        Err(e) => tracing::warn!(code = %e.code, error = %e.message, "retrying dead builds failed"),
+    }
+}
+
+/// E06 story 6.3: `registry.build.coverage{target}` (R's current minor)
+/// and `registry.build.minor_coverage{target,r_minor}` (with an imported
+/// snapshot), `registry.build.untriaged_failures`, `registry.build.failures` and
+/// `registry.build.infrastructure_attempts` of each enabled target.
+async fn report_build_metrics(state: &AppState) {
+    let cfg = state.builds.config();
+    if cfg.targets.is_empty() {
+        return;
+    }
+    let m = &state.lease.metrics;
+    match state.builds.metrics().await {
+        Ok(targets) => {
+            for t in targets {
+                if let Some(share) = t.coverage {
+                    m.build_coverage(&t.target, share);
+                }
+                for (minor, share) in &t.minor_coverage {
+                    m.build_minor_coverage(&t.target, minor, *share);
+                }
+                m.build_untriaged_failures(&t.target, t.failures.untriaged_share());
+                for c in registry_build::failure::Class::ALL {
+                    for (triaged, label) in [(false, "untriaged"), (true, "triaged")] {
+                        let n = t.failures.by_class.get(&(c, triaged)).copied().unwrap_or(0);
+                        m.build_failures(
+                            &t.target,
+                            c.as_str(),
+                            label,
+                            i64::try_from(n).unwrap_or(i64::MAX),
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "computing the build metrics failed")
+        }
+    }
+    let since = state.clock.now().saturating_sub(86_400_000);
+    match registry_store::BuildRepo::build_attempt_outcomes(&state.store, since).await {
+        Ok(rows) => {
+            for t in &cfg.targets {
+                for (outcome, reason) in
+                    [("lease_lost", "lease_lost"), ("infrastructure", "runner")]
+                {
+                    let n = rows
+                        .iter()
+                        .filter(|(target, o, _)| target == &t.name && o == outcome)
+                        .map(|(_, _, n)| *n)
+                        .sum();
+                    m.build_infrastructure_attempts(&t.name, reason, n);
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "counting build attempts failed"),
+    }
 }
 
 /// Queues the day's `build.rank` of each active CRAN proxy when the ranked
@@ -606,4 +819,44 @@ fn start_workers(
         }
     }
     (tx, handles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Story 6.3 review F426: a build sweep pass runs on its own task (the
+    /// caller goes on at once), a pass due while the previous one runs is
+    /// skipped, and a pass longer than the interval reports itself slow.
+    #[tokio::test]
+    async fn a_build_sweep_runs_apart_one_pass_at_a_time() {
+        let mut slot = None;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(start_sweep(&mut slot, Duration::from_secs(60), async {
+            let _ = rx.await;
+        }));
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = ran.clone();
+        assert!(
+            !start_sweep(&mut slot, Duration::from_secs(60), async move {
+                r.store(true, Ordering::SeqCst);
+            }),
+            "skipped while the previous pass runs"
+        );
+        tx.send(()).unwrap();
+        let slow = tokio::time::timeout(Duration::from_secs(5), slot.take().unwrap())
+            .await
+            .expect("the pass ends")
+            .unwrap();
+        assert!(!slow);
+        assert!(!ran.load(Ordering::SeqCst), "the skipped pass never ran");
+        assert!(start_sweep(&mut slot, Duration::from_millis(10), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }));
+        let slow = tokio::time::timeout(Duration::from_secs(5), slot.take().unwrap())
+            .await
+            .expect("the pass ends")
+            .unwrap();
+        assert!(slow, "longer than its interval");
+    }
 }

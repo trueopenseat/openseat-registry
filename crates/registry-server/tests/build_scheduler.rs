@@ -333,6 +333,129 @@ async fn crit2_demand_ranking_builds_the_top_n_plus_closure() {
     }
 }
 
+/// The day's `build.rank` of `day`, once it has run (done, or dead when
+/// `dead`), bounded at 60 s.
+async fn ranked_on(reg: &common::Reg, day: &str, state: &str) -> serde_json::Value {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let jobs = reg.jobs("build.rank").await;
+        if let Some(j) = jobs
+            .iter()
+            .find(|j| j["payload"]["day"] == day && j["state"] == state)
+        {
+            return j.clone();
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "no {state} build.rank of {day}: {jobs:#?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Story 6.3 review F421: with `ranked_source = "top_list"` the proxy's
+/// top list ranks whatever the age of its downloads (here 31 days after
+/// the first), `ranked_prefetch` bounds the fetch above story 6.2's 100,
+/// the coverage report carries the last ranking, and a top list that can
+/// no longer be read fails the day's ranking without pruning a ranked
+/// request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_ranking_reads_the_top_list_and_its_prefetch_bound() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("pina", "1.0", "");
+        let files = tempfile::tempdir().unwrap();
+        let list = files.path().join("top.csv");
+        let mut text = String::from(
+            "# source: pinned ranking (story 6.3 F421 test)\n# date: 2030-03-01\npackage,count\npina,500\n",
+        );
+        for i in 1..=104 {
+            text.push_str(&format!("absent{i:03},{}\n", 400 - i));
+        }
+        std::fs::write(&list, &text).unwrap();
+        let index = files.path().join("PACKAGES");
+        std::fs::write(&index, "Package: pina\nVersion: 1.0\n").unwrap();
+        let extra = format!("\n[cran.proxy]\ntop_list = \"{}\"\n", list.display());
+        let build = format!(
+            "ranked_top = 200\nranked_prefetch = 150\nranked_source = \"top_list\"\n\
+             coverage = {{ ranking = \"{}\", packages = \"{}\", top = 200 }}",
+            list.display(),
+            index.display()
+        );
+        let t0 = parse_utc_date("2030-03-01").unwrap() + 10 * 3_600_000;
+        let (reg, clock) = sched::start(b, &["4.5"], &build, &extra, Some(t0)).await;
+        sched::proxy(&reg, "cran-proxy", &up.url).await;
+        let path = "/default/cran-proxy/src/contrib/pina_1.0.tar.gz";
+        reg.wait_text(path, |_| true).await;
+        let repo = reg
+            .admin_get("/api/v1/orgs/default/repos/cran-proxy")
+            .await
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let store = reg.state().store.clone();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while store.first_download(repo).await.unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < until,
+                "pina's download never recorded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let day0 = ranked_on(&reg, "2030-03-01", "done").await["result"].clone();
+        assert_eq!(day0["source"], "top_list", "{day0}");
+        assert_eq!(day0["ranked"], 105, "{day0}");
+        quiet(&reg).await;
+
+        // 31 days on, story 6.2's rule would rank by downloads.
+        clock.set(t0 + 31 * DAY_MS);
+        let day31 = ranked_on(&reg, "2030-04-01", "done").await["result"].clone();
+        assert_eq!(day31["source"], "top_list", "pinned: {day31}");
+        assert_eq!(day31["ranked"], 105, "{day31}");
+        assert_eq!(day31["missing"], 104, "pina is held: {day31}");
+        assert_eq!(day31["fetched"], 104, "past story 6.2's 100: {day31}");
+        let report = reg.admin_get("/api/v1/builds/coverage").await.json();
+        assert_eq!(
+            report["ranked_tier"],
+            json!([{ "repository": "default/cran-proxy", "day": "2030-04-01", "state": "done",
+                     "source": "top_list", "ranked": 105, "missing": 104, "fetched": 104,
+                     "error": null }]),
+            "{report:#}"
+        );
+        let md = common::build::text(
+            &reg.admin_get("/api/v1/builds/coverage?format=markdown")
+                .await,
+        );
+        assert!(
+            md.contains("- Ranked tier of `default/cran-proxy`: last `build.rank` 2030-04-01 (done): source top_list, 105 ranked, 104 not held, 104 fetched"),
+            "{md}"
+        );
+        assert!(!md.contains("followed local downloads"), "{md}");
+        quiet(&reg).await;
+        assert!(!store.build_requests(repo, "pina").await.unwrap().is_empty());
+
+        // The list can no longer be read: the day's ranking fails, prunes
+        // nothing, and the report says so.
+        std::fs::remove_file(&list).unwrap();
+        clock.set(t0 + 32 * DAY_MS);
+        let dead = ranked_on(&reg, "2030-04-02", "dead").await;
+        assert_eq!(dead["last_error"], "config.invalid", "{dead:#}");
+        assert!(
+            !store.build_requests(repo, "pina").await.unwrap().is_empty(),
+            "a failed read pruned the ranked requests"
+        );
+        let report = reg.admin_get("/api/v1/builds/coverage").await.json();
+        assert_eq!(report["ranked_tier"][0]["day"], "2030-04-02", "{report:#}");
+        assert_eq!(report["ranked_tier"][0]["state"], "dead", "{report:#}");
+        assert_eq!(report["ranked_tier"][0]["source"], serde_json::Value::Null);
+        assert_eq!(report["ranked_tier"][0]["error"], "config.invalid");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
 /// Crit 3 (R2): `brokendep` fails to build; `usera` and `userb` Import
 /// it. Each dependant is marked `blocked_by` that key and never attempted,
 /// a dependant published later is blocked at once, and nothing is retried

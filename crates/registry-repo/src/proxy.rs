@@ -263,7 +263,7 @@ async fn read_top_list(path: &std::path::Path, t: &dyn RepoType) -> Result<Vec<S
 /// export (`package,count`, a cranlogs ranking: story 6.2 review F234)
 /// whose first field is the name and whose header row is skipped. Blank
 /// lines, `#` comments and names `normalise` refuses are left out.
-fn parse_top_list(text: &str, normalise: impl Fn(&str) -> Option<String>) -> Vec<String> {
+pub fn parse_top_list(text: &str, normalise: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
@@ -1913,6 +1913,34 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let t = self.repo_type(repo)?;
         Ok(top_list_ranking(read_top_list(&path, t.as_ref()).await))
+    }
+
+    /// E06 story 6.3 review F421 (`[build] ranked_source = "top_list"`):
+    /// the type's top list, required: `config.invalid` when none is
+    /// configured, it cannot be read, or it names no package (the caller
+    /// must not fall back to downloads).
+    pub async fn required_top_ranking(&self, repo: &Repository) -> Result<Vec<String>> {
+        let refused = |problem: &str| {
+            Error::new(
+                RegistryCode::ConfigInvalid,
+                format!(
+                    "build.ranked_source is top_list but the {} top list {problem}",
+                    repo.repo_type
+                ),
+            )
+            .with_detail(json!({ "key": "build.ranked_source", "problem": problem }))
+        };
+        let Some(path) = self.top_list(repo) else {
+            return Err(refused("is not configured"));
+        };
+        let t = self.repo_type(repo)?;
+        let list = read_top_list(&path, t.as_ref())
+            .await
+            .map_err(|_| refused("cannot be read"))?;
+        if list.is_empty() {
+            return Err(refused("names no package"));
+        }
+        Ok(list)
     }
 
     /// A seed of `repo` and how far it got (api-v1 `getSeed`).

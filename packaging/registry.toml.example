@@ -91,3 +91,19 @@ roles = ["serve", "scheduler"]
 # enabled = true
 # # A newer Sigstore trust root after a key rotation (see the README).
 # # trusted_root = "/etc/openseat-registry/sigstore-trusted-root.json"
+
+# --- R binary builds (E06; packaging/README.md, "Build coverage report") ---
+# [build]
+# policy = ["hosted", "on_demand", "ranked"]
+# ranked_top = 5000
+# # The most ranked packages one daily build.rank fetches into a CRAN proxy
+# # that does not hold them yet (1-10000; default 100).
+# ranked_prefetch = 100
+# # "auto" (default): the proxy's downloads rank once 30 days of them exist,
+# # [cran.proxy] top_list before. "top_list": the top list always ranks; a
+# # list that cannot be read fails the day's ranking and prunes nothing.
+# ranked_source = "auto"
+# [build.coverage]
+# ranking = "/etc/openseat-registry/coverage/top-2026-12-01.csv"
+# packages = "/etc/openseat-registry/coverage/PACKAGES-2026-12-01"
+# top = 5000

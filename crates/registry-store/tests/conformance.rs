@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 21
+            binary: 25
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 21
+            binary: 25
         })
     );
 }
@@ -253,6 +253,12 @@ where
         "DROP TABLE build_attempts",
         "DROP TABLE build_deps",
         "DELETE FROM schema_migrations WHERE number = 21",
+        // 0025 alters `build_attempts`, which 0021 makes again: it is
+        // applied again too.
+        "DROP TABLE build_subjects",
+        "DROP TABLE build_triage",
+        "DROP TABLE build_retries",
+        "DELETE FROM schema_migrations WHERE number = 25",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(pool)
@@ -321,6 +327,121 @@ async fn postgres_upgrade_to_0021_backfills_build_deps() {
     let (url, _schema) = fresh_schema(&base).await;
     let s = open_postgres(url.clone()).await;
     build_deps_are_backfilled(s, || open_postgres(url)).await;
+}
+
+/// E06 story 6.3: a store upgraded to migration 0025 knows what the build
+/// keys and build jobs written before it build (`build_subjects`, read by
+/// the failure list and the coverage report); other jobs and payloads
+/// without a subject are left out. `s` is at the newest schema: 0025's
+/// tables are dropped and its row removed, then `reopen` applies it again.
+async fn build_subjects_are_backfilled<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    let pool = s.writer_pool();
+    for sql in [
+        "DROP TABLE build_subjects",
+        "DROP TABLE build_triage",
+        "DROP TABLE build_retries",
+        "ALTER TABLE build_attempts DROP COLUMN outcome",
+        "ALTER TABLE build_attempts DROP COLUMN error",
+        "DELETE FROM schema_migrations WHERE number = 25",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
+            image_digest, state, binary_digest, binary_size, provenance, failure, job_id,
+            created_at, updated_at)
+         VALUES ('k-key', 'sha256:11', 'keyed', '2.0', 't', '4.4', 'sha256:ee', 'failed', NULL,
+            NULL, NULL, NULL, NULL, $1, $1)",
+    )
+    .bind(T0)
+    .execute(pool)
+    .await
+    .unwrap();
+    let payload = r#"{"source":{"package":"jobbed","version":"1.0"},"target":"t","r_minor":"4.5"}"#;
+    // Story 6.3 review: a payload Postgres' `jsonb` refuses (a `\u0000`
+    // escape, as serde_json writes a NUL) and one that is not JSON at all,
+    // on another kind, never stop the migration.
+    let nul = r#"{"source":{"package":"nul","version":"1.0","title":"a\u0000b"},"target":"t","r_minor":"4.5"}"#;
+    for (id, kind, key, payload) in [
+        ("j1", "build", "k-job", payload),
+        ("j2", "build", "k-bare", r#"{"cache_key":"k-bare"}"#),
+        ("j3", "index.render", "k-render", payload),
+        ("j4", "build", "k-nul", nul),
+        ("j5", "proxy.sync", "k-text", "not json"),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key,
+                priority, state, attempts, max_attempts, not_before, capabilities_required,
+                payload, repo_id, subject_digest, fencing, lease_holder, lease_expires_at,
+                timeout_ms, rearm, result, last_error, finished_at, pool)
+             VALUES ($1, $2, $2, 1, $3, $4, 60, 'queued', 0, 3, $2, '[]', $5, NULL, NULL, 0,
+                NULL, NULL, 1000, 0, NULL, NULL, NULL, NULL)",
+        )
+        .bind(id)
+        .bind(T0)
+        .bind(kind)
+        .bind(key)
+        .bind(payload)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT cache_key, package, version, target, r_minor FROM build_subjects
+         ORDER BY cache_key",
+    )
+    .fetch_all(s.writer_pool())
+    .await
+    .unwrap();
+    let row = |k: &str, p: &str, v: &str, t: &str, m: &str| {
+        (
+            k.to_owned(),
+            p.to_owned(),
+            v.to_owned(),
+            t.to_owned(),
+            m.to_owned(),
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row("k-job", "jobbed", "1.0", "t", "4.5"),
+            row("k-key", "keyed", "2.0", "t", "4.4"),
+            row("k-nul", "nul", "1.0", "t", "4.5"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0025_backfills_build_subjects() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    build_subjects_are_backfilled(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0025_backfills_build_subjects() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    build_subjects_are_backfilled(s, || open_postgres(url)).await;
 }
 
 fn postgres_url() -> Option<String> {

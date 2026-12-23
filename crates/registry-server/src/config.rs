@@ -553,6 +553,15 @@ pub struct BuildCfg {
     pub policy: Vec<String>,
     /// N of the ranked tier.
     pub ranked_top: u32,
+    /// Story 6.3 review F421: the most ranked packages one daily
+    /// `build.rank` fetches into a proxy that does not hold them yet
+    /// (1–10,000; default 100).
+    pub ranked_prefetch: u32,
+    /// Story 6.3 review F421: `auto` (story 6.2's rule: the proxy's
+    /// downloads once 30 days of them exist, the type's top list before)
+    /// or `top_list` (always the top list; a list that cannot be read
+    /// fails the ranking and prunes nothing).
+    pub ranked_source: String,
     /// At most this many builds run at once, installation-wide.
     pub max_concurrent: u32,
     /// CPU-hours a UTC day may spend on builds (each attempt's wall time
@@ -563,6 +572,32 @@ pub struct BuildCfg {
     /// The CPUs each build may use (the runner's `--cpus`) and is budgeted
     /// at.
     pub cpus: u32,
+    /// Story 6.3 crit 3: a build that went dead for infrastructure is
+    /// queued again this long after, the wait doubling per retry up to
+    /// `retry_max`.
+    pub retry_after: Dur,
+    pub retry_max: Dur,
+    /// Story 6.3 crit 1: `[build.coverage]`, the imported ranking snapshot
+    /// of the coverage report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<BuildCoverageCfg>,
+}
+
+/// `[build.coverage]` (E06 story 6.3, R7): a dated ranking (story 6.2's
+/// top-list shape with `# source:` and `# date:` header lines) and the
+/// CRAN `PACKAGES` file recorded with it; read at start, never fetched.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildCoverageCfg {
+    pub ranking: PathBuf,
+    pub packages: PathBuf,
+    /// N of the top N (OKR-2: 5,000).
+    #[serde(default = "default_coverage_top")]
+    pub top: u32,
+}
+
+fn default_coverage_top() -> u32 {
+    5_000
 }
 
 impl Default for BuildCfg {
@@ -574,9 +609,14 @@ impl Default for BuildCfg {
             max_output: Size(2 << 30),
             policy: vec!["hosted".into(), "on_demand".into(), "ranked".into()],
             ranked_top: 5_000,
+            ranked_prefetch: registry_build::RANKED_PREFETCH,
+            ranked_source: "auto".into(),
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
+            retry_after: Dur::secs(3600),
+            retry_max: Dur::secs(86_400),
+            coverage: None,
         }
     }
 }
@@ -673,13 +713,50 @@ impl BuildCfg {
                 "must be at least 1 (leave ranked out of build.policy to build none)",
             ));
         }
+        if !(1..=10_000).contains(&self.ranked_prefetch) {
+            return Err(invalid("build.ranked_prefetch", "must be 1 to 10000"));
+        }
+        let ranked_source = registry_build::RankedSource::parse(&self.ranked_source)
+            .ok_or_else(|| invalid("build.ranked_source", "auto or top_list"))?;
+        if self.retry_after.0.is_zero() {
+            return Err(invalid("build.retry_after", "must be longer than 0"));
+        }
+        if self.retry_max.0 < self.retry_after.0 {
+            return Err(invalid(
+                "build.retry_max",
+                "must be at least build.retry_after",
+            ));
+        }
+        let coverage = match &self.coverage {
+            None => None,
+            Some(c) => {
+                if c.top == 0 {
+                    return Err(invalid("build.coverage.top", "must be at least 1"));
+                }
+                let snapshot = registry_build::coverage::Snapshot::load(&c.ranking, &c.packages)
+                    .map_err(|e| invalid("build.coverage", &e))?;
+                Some(std::sync::Arc::new(registry_build::coverage::Coverage {
+                    snapshot,
+                    top: usize::try_from(c.top).unwrap_or(usize::MAX),
+                    ranking_file: c.ranking.display().to_string(),
+                    packages_file: c.packages.display().to_string(),
+                }))
+            }
+        };
+        let ms = |d: &Dur| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX);
         Ok(registry_build::BuildConfig {
+            retry_after_ms: ms(&self.retry_after),
+            retry_max_ms: ms(&self.retry_max),
+            coverage,
             targets,
             releases,
             timeout_ms: i64::try_from(self.timeout.0.as_millis()).unwrap_or(i64::MAX),
             max_output: self.max_output.0,
             policy,
             ranked_top: self.ranked_top,
+            ranked_prefetch: self.ranked_prefetch,
+            ranked_source,
+            r_releases_configured: self.r_releases.is_some(),
             max_concurrent: Some(self.max_concurrent),
             daily_cpu_hours: self.daily_cpu_hours,
             cpus: self.cpus,
@@ -2037,6 +2114,33 @@ mod tests {
         assert_eq!(refused_key("[build]\nranked_top = 0\n"), "build.ranked_top");
         let c = parse("[build]\nranked_top = 0\npolicy = [\"hosted\"]\n").unwrap();
         assert!(c.check(&["stub"]).is_ok(), "no ranked tier: any N");
+    }
+
+    /// Story 6.3 review F421: the ranked tier's prefetch bound and its
+    /// ranking source are checked; the defaults keep story 6.2's rule.
+    #[test]
+    fn the_ranked_prefetch_and_source_are_checked() {
+        for bad in ["0", "10001"] {
+            assert_eq!(
+                refused_key(&format!("[build]\nranked_prefetch = {bad}\n")),
+                "build.ranked_prefetch"
+            );
+        }
+        assert_eq!(
+            refused_key("[build]\nranked_source = \"snapshot\"\n"),
+            "build.ranked_source"
+        );
+        let b = parse("[build]\nranked_prefetch = 5000\nranked_source = \"top_list\"\n")
+            .unwrap()
+            .build
+            .parsed()
+            .unwrap();
+        assert_eq!(b.ranked_prefetch, 5_000);
+        assert_eq!(b.ranked_source, registry_build::RankedSource::TopList);
+        let d = BuildCfg::default().parsed().unwrap();
+        assert_eq!(d.ranked_prefetch, 100);
+        assert_eq!(d.ranked_source, registry_build::RankedSource::Auto);
+        assert!(!d.r_releases_configured);
     }
 
     #[test]
