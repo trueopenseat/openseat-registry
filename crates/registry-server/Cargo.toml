@@ -94,6 +94,9 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 rcgen.workspace = true
 tar.workspace = true
+# Story 10.2: the MCP client conformance validates answers against the
+# official registry's pinned OpenAPI document (mcp_servers.rs).
+jsonschema = { version = "=0.61.2", default-features = false }
 
 [lints]
 workspace = true

@@ -5,10 +5,10 @@
 //! format changes without a release. This crate holds the scripts' text
 //! only; it never links the Starlark runtime (`xtask check-deps`).
 //!
-//! Story 10.1: `agent-plugin` in its 1.0 format `claude-code`. Its kit
-//! project (script, `cases.json`, `golden/`) is
-//! `types/agent-plugin/`; `openseat-registry ext check` runs on it as on
-//! any third-party type.
+//! Story 10.1: `agent-plugin` in its 1.0 format `claude-code`; story
+//! 10.2: `agent-skills` and `mcp`. Each kit project (script, `cases.json`,
+//! `golden/`) is `types/<name>/`; `openseat-registry ext check` runs on
+//! it as on any third-party type.
 
 /// A bundled script: the type it declares, its file name, its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +25,24 @@ pub const AGENT_PLUGIN: Bundled = Bundled {
     text: include_str!("../types/agent-plugin/agent-plugin.star"),
 };
 
+/// The `agent-skills` type (story 10.2): Agent Skills, `SKILL.md`
+/// validated against the specification.
+pub const AGENT_SKILLS: Bundled = Bundled {
+    name: "agent-skills",
+    file_name: "agent-skills.star",
+    text: include_str!("../types/agent-skills/agent-skills.star"),
+};
+
+/// The `mcp` type (story 10.2): MCP `server.json` metadata, served by the
+/// host's MCP Registry v0.1 read API (json_api `mcp_servers`).
+pub const MCP: Bundled = Bundled {
+    name: "mcp",
+    file_name: "mcp.star",
+    text: include_str!("../types/mcp/mcp.star"),
+};
+
 /// Every bundled script, in load order.
-pub const BUNDLED: &[Bundled] = &[AGENT_PLUGIN];
+pub const BUNDLED: &[Bundled] = &[AGENT_PLUGIN, AGENT_SKILLS, MCP];
 
 /// The repository setting naming a family type's format
 /// (`config.format`).
@@ -46,7 +62,15 @@ pub fn formats(repo_type: &str) -> Option<&'static [&'static str]> {
 
 /// The directory of the `agent-plugin` kit project in a checkout.
 pub fn kit_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types/agent-plugin")
+    type_dir("agent-plugin")
+}
+
+/// The kit project of the bundled type `name` in a checkout
+/// (`types/<name>/`: script, `cases.json`, `golden/`).
+pub fn type_dir(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("types")
+        .join(name)
 }
 
 #[cfg(test)]

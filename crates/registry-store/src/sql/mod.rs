@@ -709,6 +709,13 @@ pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
     );
     e.repo_id = job.repo_id;
     e.digest = job.subject_digest;
+    // Code review 10.2 F295: a dead package render names its package, so
+    // the event says which documents stay as they were.
+    e.package = job
+        .payload
+        .get("package")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     e
 }
 

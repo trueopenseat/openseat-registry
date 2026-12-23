@@ -321,6 +321,14 @@ async fn transition_as(reg: &Reg, token: &str, id: &str, transition: &str) -> Re
     .await
 }
 
+/// The `repo_type.loaded` events of the `agent-plugin` type (the other
+/// bundled types record their own).
+async fn plugin_loads(reg: &Reg) -> Vec<Value> {
+    let mut all = events_of(reg, "repo_type.loaded").await;
+    all.retain(|e| e["payload"]["name"] == "agent-plugin");
+    all
+}
+
 async fn events_of(reg: &Reg, ty: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut cursor = 0;
@@ -336,11 +344,15 @@ async fn events_of(reg: &Reg, ty: &str) -> Vec<Value> {
 async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
     for b in backends() {
         let (reg, clock) = start(b, "").await;
-        // The bundled script is recorded once, as the binary's.
+        // Each bundled script is recorded once, as the binary's (story
+        // 10.2 bundles `agent-skills` and `mcp` beside `agent-plugin`).
         let loaded = events_of(&reg, "repo_type.loaded").await;
-        assert_eq!(loaded.len(), 1, "{loaded:?}");
-        assert_eq!(loaded[0]["payload"]["name"], "agent-plugin");
-        assert_eq!(loaded[0]["payload"]["source"], "bundled");
+        let names: Vec<&Value> = loaded.iter().map(|e| &e["payload"]["name"]).collect();
+        assert_eq!(names, ["agent-plugin", "agent-skills", "mcp"], "{loaded:?}");
+        assert!(
+            loaded.iter().all(|e| e["payload"]["source"] == "bundled"),
+            "{loaded:?}"
+        );
         let o = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
         assert_eq!(o.status, StatusCode::CREATED, "{}", o.json());
         let r = reg
@@ -774,6 +786,43 @@ async fn uj6_agent_plugins_are_vetted_and_served_from_the_marketplace() {
     // and its renders would count against the serving check above.
     a_configured_script_replaces_the_bundled_type().await;
     an_admin_api_script_replaces_the_bundled_type_across_restarts().await;
+    configured_scripts_replace_the_other_bundled_types().await;
+}
+
+/// Code review 10.2 (V9): each of the other bundled types yields to a
+/// config script of its name as `agent-plugin` does, recorded as the
+/// configuration's (ADR-003 §2026-12-22).
+async fn configured_scripts_replace_the_other_bundled_types() {
+    let b = Backend::Sqlite;
+    let dir = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let plain = config_text_timed(b, dir2.path(), SCANNERS, FAST).await;
+    let mut text = plain.clone();
+    for bundled in [registry_eco_agent::AGENT_SKILLS, registry_eco_agent::MCP] {
+        let script = dir.path().join(bundled.file_name);
+        std::fs::write(&script, format!("# replaced\n{}", bundled.text)).unwrap();
+        text.push_str(&format!(
+            "\n[extensions.repo_types.{}]\nscript = \"{}\"\n",
+            bundled.name,
+            script.display()
+        ));
+    }
+    let reg = common::start_text(b, dir2, &text).await;
+    let loaded = events_of(&reg, "repo_type.loaded").await;
+    for name in ["agent-skills", "mcp"] {
+        let of: Vec<&Value> = loaded
+            .iter()
+            .filter(|e| e["payload"]["name"] == name)
+            .collect();
+        assert_eq!(of.len(), 1, "{name}: {of:?}");
+        assert_eq!(of[0]["payload"]["source"], "config", "{name}: {of:?}");
+    }
+    let plugin = loaded
+        .iter()
+        .find(|e| e["payload"]["name"] == "agent-plugin")
+        .unwrap();
+    assert_eq!(plugin["payload"]["source"], "bundled");
+    reg.stop().await;
 }
 
 /// A script of the bundled type's name in `[extensions.repo_types]`
@@ -797,7 +846,7 @@ async fn a_configured_script_replaces_the_bundled_type() {
         script.display()
     );
     let reg = common::start_text(b, dir2, &text).await;
-    let loaded = events_of(&reg, "repo_type.loaded").await;
+    let loaded = plugin_loads(&reg).await;
     assert_eq!(loaded.len(), 1, "{loaded:?}");
     assert_eq!(loaded[0]["payload"]["source"], "config");
     let r = repo(&reg, "plugins", "public", json!({})).await;
@@ -825,7 +874,7 @@ async fn a_configured_script_replaces_the_bundled_type() {
     // start serves and records the bundled one, and an earlier config
     // record is no mismatch.
     let reg = reg.restart(&plain).await;
-    let loaded = events_of(&reg, "repo_type.loaded").await;
+    let loaded = plugin_loads(&reg).await;
     assert_eq!(
         loaded.last().unwrap()["payload"]["source"],
         "bundled",
@@ -875,7 +924,7 @@ async fn an_admin_api_script_replaces_the_bundled_type_across_restarts() {
     })
     .await;
     // Two restarts: the API script still serves, and nothing is recorded.
-    let before = events_of(&reg, "repo_type.loaded").await;
+    let before = plugin_loads(&reg).await;
     assert_eq!(
         before.last().unwrap()["payload"]["source"],
         "api",
@@ -888,7 +937,7 @@ async fn an_admin_api_script_replaces_the_bundled_type_across_restarts() {
         publish_clean(&reg, name).await;
         let m = marketplace(&reg, "plugins", |m| entry(m, name).is_some()).await;
         assert!(says(&m, "the admin API"), "{m}");
-        let after = events_of(&reg, "repo_type.loaded").await;
+        let after = plugin_loads(&reg).await;
         assert_eq!(after.len(), before.len(), "{after:?}");
     }
     // The recorded API script stops loading (here: a stored script that
@@ -918,7 +967,7 @@ async fn an_admin_api_script_replaces_the_bundled_type_across_restarts() {
             .unwrap();
     }
     let reg = reg.restart(&text).await;
-    let loaded = events_of(&reg, "repo_type.loaded").await;
+    let loaded = plugin_loads(&reg).await;
     let last = &loaded.last().unwrap()["payload"];
     assert_eq!(last["source"], "bundled", "{loaded:?}");
     assert_eq!(last["previous_digest"], bad.to_string(), "{loaded:?}");
@@ -930,7 +979,7 @@ async fn an_admin_api_script_replaces_the_bundled_type_across_restarts() {
     // Recorded once: the next start finds the bundled load in force.
     let n = loaded.len();
     let reg = reg.restart(&text).await;
-    assert_eq!(events_of(&reg, "repo_type.loaded").await.len(), n);
+    assert_eq!(plugin_loads(&reg).await.len(), n);
     reg.stop().await;
 }
 

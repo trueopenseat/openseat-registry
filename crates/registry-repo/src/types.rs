@@ -1454,6 +1454,11 @@ pub struct MemberFileView {
     pub uploaded_at: Option<registry_types::Millis>,
     /// The note given with the yank that is in force, if any.
     pub yank_reason: Option<String>,
+    /// When the yank in force was made (ms since the epoch): the time of
+    /// the same `decision.yanked` event `yank_reason` reads (code review
+    /// 10.2 F296). `None` when the file is not yanked, or only its
+    /// upstream announces a yank (no time is known for that).
+    pub yanked_at: Option<registry_types::Millis>,
     /// A verified attestation about the file is stored (story 7.2): the
     /// type's `provenance` route serves it.
     pub provenance: bool,

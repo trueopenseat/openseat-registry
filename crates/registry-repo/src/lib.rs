@@ -6,6 +6,7 @@
 
 pub mod advisories;
 pub mod ext_pool;
+pub mod mcp;
 pub mod proxy;
 pub mod publish;
 pub mod sbom;
@@ -233,6 +234,8 @@ pub struct Repos<S> {
     view_renders: Arc<std::sync::atomic::AtomicU64>,
     /// Parsed search corpora by digest (code review 8.1 F49).
     search_cache: Arc<search::CorpusCache>,
+    /// Story 10.2: the parsed MCP server corpora (`json_api` `mcp_servers`).
+    mcp_cache: Arc<search::CorpusCache<mcp::Entry>>,
     /// Aggregate parts root renders read from the blob store, and copied
     /// from the previous document (story 5.3 splice).
     parts_read: Arc<std::sync::atomic::AtomicU64>,
@@ -283,6 +286,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         public_url: String,
     ) -> Self {
         let max_concurrent_uploads = max_concurrent_uploads.max(1);
+        let upstream = upstream::Upstream::new().with_metrics(metrics.clone());
         Self {
             store,
             blobs,
@@ -298,13 +302,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             held: Arc::new(Semaphore::new(proxy::ProxyConfig::default().max_held)),
             wake: Arc::new(Notify::new()),
             ext_pool: ext_pool::ExtPool::new(ext_pool::DEFAULT_THREADS),
-            upstream: upstream::Upstream::new(),
+            upstream,
             refreshes: proxy::Refreshes::default(),
             root_prescans: proxy::RootPrescans::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_cache: Arc::default(),
+            mcp_cache: Arc::new(search::CorpusCache::new(mcp::parse_corpus)),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_sync: Arc::default(),
@@ -2276,10 +2281,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 up.and_then(|u| u.upload_time).or(decided)
             };
             let mut yanked = f.membership.yanked;
-            let mut yank_reason = if yanked {
+            let (mut yank_reason, yanked_at) = if yanked {
                 self.yank_reason(f.membership.decision_id, upto).await?
             } else {
-                None
+                (None, None)
             };
             if upto.is_none()
                 && let Some(reason) = up.and_then(|u| u.yanked.as_ref())
@@ -2298,6 +2303,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 facts: f.facts,
                 uploaded_at,
                 yank_reason,
+                yanked_at,
                 provenance,
                 tags,
                 deprecated,
@@ -2307,12 +2313,13 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// The note given with the last `decision.yanked` of `d` (at or
-    /// before `upto`), if it gave one.
+    /// before `upto`), if it gave one, and that event's time (code review
+    /// 10.2 F296: one read gives both).
     async fn yank_reason(
         &self,
         d: registry_types::id::DecisionId,
         upto: Option<i64>,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<registry_types::Millis>)> {
         let filter = registry_store::AuditFilter {
             subject_kind: Some(registry_types::event::subject::DECISION.to_owned()),
             subject_id: Some(d.to_string()),
@@ -2321,14 +2328,16 @@ impl<S: Store + Send + Sync> Repos<S> {
         };
         let mut after = 0;
         let mut note = None;
+        let mut at = None;
         loop {
             let page = self.store.search_events(&filter, after, 100).await?;
             let Some(last) = page.last() else { break };
             after = last.seq;
             for e in page {
                 if upto.is_some_and(|u| e.seq > u) {
-                    return Ok(note);
+                    return Ok((note, at));
                 }
+                at = Some(e.at);
                 note = e
                     .payload
                     .get("note")
@@ -2337,7 +2346,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .map(str::to_owned);
             }
         }
-        Ok(note)
+        Ok((note, at))
     }
 
     /// Every current decision of one package of a repository, in pages.
@@ -2432,6 +2441,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     facts,
                     uploaded_at: u.announced.upload_time,
                     yank_reason: u.announced.yanked.filter(|r| !r.is_empty()),
+                    yanked_at: None,
                     provenance: false,
                     tags: Vec::new(),
                     deprecated: None,

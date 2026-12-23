@@ -1,0 +1,12 @@
+# Story 10.2 crit 5 (E10 R9): the Agent Skills reference validator the
+# SKILL.md fixtures are checked against. The test
+# `crates/registry-server/tests/agent_skills.rs` installs exactly these into
+# a virtual environment of its own (from PyPI) and runs its `agentskills
+# validate` on each fixture directory: the registry accepts only what the
+# reference validator accepts, and refuses five cases it accepts by design
+# (code review 10.2 F292; listed in the test's module doc).
+skills-ref==0.1.1
+click==8.5.1
+strictyaml==1.7.3
+python-dateutil==4.0.0
+tzdata==2026.6

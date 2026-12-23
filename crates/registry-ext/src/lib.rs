@@ -353,13 +353,29 @@ fn bad(function: &str, m: impl std::fmt::Display) -> TypeError {
 /// (`pkg:<type>/`), percent-decoded: the last path segment before the
 /// version, and the version before any qualifiers or subpath. `None` when
 /// it has no version, or an escape is malformed or not UTF-8.
-fn purl_name_version(purl: &str, prefix: &str) -> Option<(String, String)> {
+///
+/// `segments` is how many trailing path segments name the package: 1, or
+/// 2 for a namespaced name (`names.namespace`, story 10.2: the MCP name
+/// `io.github.acme/weather` is `pkg:generic/io.github.acme/weather@1.0.0`),
+/// each decoded and joined by `/`.
+fn purl_name_version(purl: &str, prefix: &str, segments: usize) -> Option<(String, String)> {
     let rest = purl.strip_prefix(prefix)?;
     let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
     let rest = rest.split_once('?').map_or(rest, |(r, _)| r);
     let (path, version) = rest.rsplit_once('@')?;
-    let name = path.trim_matches('/').rsplit('/').next()?;
-    Some((percent_decode(name)?, percent_decode(version)?))
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if parts.len() < segments {
+        return None;
+    }
+    let name = parts[parts.len() - segments..]
+        .iter()
+        .map(|p| percent_decode(p))
+        .collect::<Option<Vec<_>>>()?;
+    // A decoded `/` inside one segment would spell another split.
+    if segments > 1 && name.iter().any(|n| n.contains('/') || n.is_empty()) {
+        return None;
+    }
+    Some((name.join("/"), percent_decode(version)?))
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -737,7 +753,10 @@ impl RepoType for StarlarkType {
 
     fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
         self.names.normalise(raw).ok_or_else(|| {
-            TypeError::new(&self.names.code, format!("`{raw}` is not a package name"))
+            TypeError::new(
+                &self.names.code,
+                format!("`{raw}` is not a package name: {}", self.names.describe()),
+            )
         })
     }
 
@@ -785,7 +804,8 @@ impl RepoType for StarlarkType {
         // the name or version from the archive cannot record another
         // package's identity. Deterministic for one script and one
         // archive, so a refusal.
-        match purl_name_version(&a.purl, &prefix) {
+        let segments = if self.names.namespace.is_some() { 2 } else { 1 };
+        match purl_name_version(&a.purl, &prefix, segments) {
             Some((name, version)) if name == up.package && version == up.version => {}
             _ => {
                 return Err(TypeError::new(
@@ -824,6 +844,7 @@ impl RepoType for StarlarkType {
                     "sha256": f.digest.map(|d| d.hex()),
                     "size": f.size, "yanked": f.yanked, "facts": f.facts,
                     "uploaded_at": f.uploaded_at, "yank_reason": f.yank_reason,
+                    "yanked_at": f.yanked_at,
                     "provenance": f.provenance,
                 })
             })
@@ -963,7 +984,7 @@ mod tests {
     #[test]
     fn a_purls_name_and_version_are_read_percent_decoded() {
         let p = "pkg:generic/";
-        let nv = |purl: &str| purl_name_version(purl, p);
+        let nv = |purl: &str| purl_name_version(purl, p, 1);
         let pair = |n: &str, v: &str| Some((n.to_owned(), v.to_owned()));
         assert_eq!(nv("pkg:generic/demo@1.0"), pair("demo", "1.0"));
         assert_eq!(
@@ -977,6 +998,18 @@ mod tests {
         assert_eq!(nv("pkg:generic/demo"), None, "no version");
         assert_eq!(nv("pkg:generic/demo@1%2"), None, "a cut escape");
         assert_eq!(nv("pkg:generic/demo@%FF"), None, "not UTF-8");
+        // Story 10.2: a namespaced name is the last two segments.
+        let ns = |purl: &str| purl_name_version(purl, p, 2);
+        assert_eq!(
+            ns("pkg:generic/io.github.acme/weather@1.0.0"),
+            pair("io.github.acme/weather", "1.0.0")
+        );
+        assert_eq!(ns("pkg:generic/weather@1.0.0"), None, "no namespace");
+        assert_eq!(
+            ns("pkg:generic/x/io.github.acme%2Fweather@1"),
+            None,
+            "a slash inside a segment"
+        );
     }
 
     #[test]

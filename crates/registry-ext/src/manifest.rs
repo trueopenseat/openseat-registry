@@ -91,11 +91,12 @@ pub const MANIFEST_KEYS: &[&str] = &[
     "params",
 ];
 /// The keys of `names = {...}`.
-pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code"];
+/// `namespace`: story 10.2 (MCP registry names, `io.github.acme/weather`).
+pub const NAME_KEYS: &[&str] = &["lowercase", "max_len", "extra", "code", "namespace"];
 /// The keys a route may have (`key` with `index_doc`, `name` with
 /// `json_api`, `filename` with `blob` and `upload`: story 5.1, `form` with
 /// `form_upload`; `package` with `index_doc`, `blob` and `upload`: E08
-/// story 8.1).
+/// story 8.1, and `json_api`: story 10.2).
 pub const ROUTE_KEYS: &[&str] = &[
     "method", "pattern", "kind", "key", "name", "filename", "form", "headers", "prefer", "package",
 ];
@@ -138,6 +139,11 @@ pub struct NameRule {
     pub extra: String,
     /// The refusal code (`<type>.invalid_name` unless declared).
     pub code: String,
+    /// A namespaced rule (story 10.2): every name is `<namespace>/<name>`
+    /// with exactly one `/`; the namespace holds ASCII letters, digits and
+    /// these characters (never first), the name part follows `extra`.
+    /// `max_len` bounds the whole name. `None`: no `/` is ever valid.
+    pub namespace: Option<String>,
 }
 
 impl NameRule {
@@ -147,17 +153,76 @@ impl NameRule {
         } else {
             raw.to_owned()
         };
-        let ok = !n.is_empty()
-            && n.len() <= self.max_len
-            && n.as_bytes()[0].is_ascii_alphanumeric()
-            && n.bytes().all(|b| {
-                (if self.lowercase {
-                    b.is_ascii_lowercase() || b.is_ascii_digit()
-                } else {
-                    b.is_ascii_alphanumeric()
-                }) || self.extra.as_bytes().contains(&b)
-            });
+        let part = |p: &str, extra: &str| {
+            !p.is_empty()
+                && p.as_bytes()[0].is_ascii_alphanumeric()
+                && p.bytes().all(|b| {
+                    (if self.lowercase {
+                        b.is_ascii_lowercase() || b.is_ascii_digit()
+                    } else {
+                        b.is_ascii_alphanumeric()
+                    }) || extra.as_bytes().contains(&b)
+                })
+        };
+        let ok = n.len() <= self.max_len
+            && match &self.namespace {
+                None => part(&n, &self.extra),
+                Some(ns_extra) => n
+                    .split_once('/')
+                    .is_some_and(|(ns, name)| part(ns, ns_extra) && part(name, &self.extra)),
+            };
         ok.then_some(n)
+    }
+
+    /// The rule in words, for a refusal's message (code review 10.2 F292,
+    /// F293: a refusal names the rule it applies).
+    pub fn describe(&self) -> String {
+        let letters = if self.lowercase {
+            "ASCII lowercase letters a-z"
+        } else {
+            "ASCII letters"
+        };
+        let part = |extra: &str| {
+            if extra.is_empty() {
+                format!("{letters} and digits")
+            } else {
+                format!("{letters}, digits and `{extra}`")
+            }
+        };
+        let never_first = |extra: &str| {
+            let chars: Vec<String> = extra.chars().map(|c| format!("`{c}`")).collect();
+            match chars.len() {
+                0 => String::new(),
+                1 => format!(", never with {}", chars[0]),
+                n => format!(
+                    ", never with {} or {}",
+                    chars[..n - 1].join(", "),
+                    chars[n - 1]
+                ),
+            }
+        };
+        match &self.namespace {
+            None => format!(
+                "a name is at most {} {}, starting with a letter or digit{}",
+                self.max_len,
+                part(&self.extra),
+                never_first(&self.extra)
+            ),
+            Some(ns) => {
+                let mut all: Vec<char> = ns.chars().chain(self.extra.chars()).collect();
+                all.sort_unstable();
+                all.dedup();
+                let all: String = all.into_iter().collect();
+                format!(
+                    "a name is `<namespace>/<name>`, at most {} characters: the namespace of {}, \
+                     the name of {}; each part starts with a letter or digit{}",
+                    self.max_len,
+                    part(ns),
+                    part(&self.extra),
+                    never_first(&all)
+                )
+            }
+        }
     }
 }
 
@@ -555,11 +620,26 @@ fn name_rule(type_name: &str, n: &serde_json::Map<String, Json>) -> Result<NameR
             );
         }
     };
+    // Story 10.2: a namespaced name (`<namespace>/<name>`); the namespace's
+    // own punctuation is drawn from the same set as `extra`.
+    let namespace = match n.get("namespace") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(e)) => {
+            if let Some(c) = e.chars().find(|c| !NAME_EXTRA.contains(*c)) {
+                return Err(format!(
+                    "repo_type(): `names.namespace` may hold only `{NAME_EXTRA}`, not `{c}`"
+                ));
+            }
+            Some(e.clone())
+        }
+        Some(_) => return Err("repo_type(): `names.namespace` must be a string".to_owned()),
+    };
     Ok(NameRule {
         lowercase,
         max_len,
         extra,
         code,
+        namespace,
     })
 }
 
@@ -781,6 +861,7 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             max_len: 100,
             extra: "._-".to_owned(),
             code: format!("{name}.invalid_name"),
+            namespace: None,
         },
         Some(Json::Object(n)) => name_rule(name, n)?,
         Some(_) => return Err("repo_type(): `names` must be a dict".to_owned()),
@@ -808,10 +889,11 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             _ => &[],
         };
         // E08 story 8.1: a `package` template names the package of a path
-        // that spells it in parts (npm's `@{scope}/{name}`).
+        // that spells it in parts (npm's `@{scope}/{name}`); story 10.2:
+        // a `json_api` route's too (MCP's `{ns}%2F{name}`).
         let package_key = matches!(
             r.get("kind").and_then(Json::as_str),
-            Some("index_doc" | "blob" | "upload")
+            Some("index_doc" | "blob" | "upload" | "json_api")
         )
         .then_some("package");
         let keys: Vec<&str> = ROUTE_KEYS[..3]
@@ -1053,7 +1135,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{m} {k}: {e:?}"));
             }
         }
-        let names = json!({"lowercase": true, "max_len": 8, "extra": "-", "code": "probe.bad"});
+        let names = json!({"lowercase": true, "max_len": 8, "extra": "-", "code": "probe.bad", "namespace": "."});
         assert_eq!(names.as_object().unwrap().len(), NAME_KEYS.len());
         parse(&declared(json!({ "names": names })), &Apis::HOST).unwrap();
         let all = declared(json!({
@@ -1147,11 +1229,28 @@ mod tests {
                                "key": "{package}", "package": "{package}"}),
         );
         assert!(e.contains("own `{package}`"), "{e}");
+        // Story 10.2: a json_api route names its package too (MCP's
+        // `%2F`-encoded `ns/name` in one segment).
+        let got = parse(
+            &declared(json!({ "routes": [
+                {"method": "GET", "pattern": "v0.1/servers/{ns}%2F{name}/versions",
+                 "kind": "json_api", "name": "mcp_servers", "package": "{ns}/{name}"},
+            ] })),
+            &Apis::HOST,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let m = registry_repo::types::match_route(
+            &got.routes,
+            Method::Get,
+            "v0.1/servers/io.github.acme%2Fweather/versions",
+        )
+        .unwrap();
+        assert_eq!(m.param("package"), "io.github.acme/weather");
         let e = refused(
             json!({"method": "GET", "pattern": "x/{a}", "kind": "json_api",
-                               "name": "search", "package": "{a}"}),
+                               "name": "search", "package": "{b}"}),
         );
-        assert!(e.contains("package"), "{e}");
+        assert!(e.contains("only the route's placeholders"), "{e}");
     }
 
     #[test]
@@ -1289,6 +1388,8 @@ mod tests {
             json!({"extra": 1}),
             json!({"code": ""}),
             json!({"code": "ext.limit_exceeded"}),
+            json!({"namespace": "/"}),
+            json!({"namespace": 1}),
         ] {
             let e = refused(json!({ "names": names.clone() }));
             assert!(e.contains("names."), "{names}: {e}");
@@ -1305,6 +1406,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(all.names.extra, NAME_EXTRA);
+        assert_eq!(all.names.namespace, None);
+        assert_eq!(all.names.normalise("a/b"), None, "no namespace, no slash");
+    }
+
+    /// Story 10.2: a namespaced rule takes exactly one `/` between a
+    /// namespace and a name, each by its own characters; `max_len` bounds
+    /// the whole name.
+    #[test]
+    fn a_namespaced_name_rule_takes_one_slash() {
+        let d = parse(
+            &declared(json!({"names": {"lowercase": false, "max_len": 24,
+                                       "extra": "._-", "namespace": ".-"}})),
+            &Apis::HOST,
+        )
+        .unwrap();
+        let n = |raw: &str| d.names.normalise(raw);
+        assert_eq!(
+            n("io.github.Acme/weather_1"),
+            Some("io.github.Acme/weather_1".into())
+        );
+        for bad in [
+            "weather",
+            "a/b/c",
+            "/weather",
+            "io/",
+            "io_x/weather",
+            ".io/weather",
+            "io/-weather",
+            "io.github.acme/weather-xy",
+            "io.github.acme/_internal",
+            "io.github.acme/-x",
+        ] {
+            assert_eq!(n(bad), None, "{bad}");
+        }
+        // Code review 10.2 F293: the refusal names the rule, the parts'
+        // first character included.
+        assert_eq!(
+            d.names.describe(),
+            "a name is `<namespace>/<name>`, at most 24 characters: the namespace of ASCII \
+             letters, digits and `.-`, the name of ASCII letters, digits and `._-`; each part \
+             starts with a letter or digit, never with `-`, `.` or `_`"
+        );
+        let plain = parse(
+            &declared(json!({"names": {"lowercase": true, "max_len": 64, "extra": "-"}})),
+            &Apis::HOST,
+        )
+        .unwrap();
+        assert_eq!(
+            plain.names.describe(),
+            "a name is at most 64 ASCII lowercase letters a-z, digits and `-`, starting with a \
+             letter or digit, never with `-`"
+        );
     }
 
     /// F23: variants, the redirect flag, sidecars and form uploads are

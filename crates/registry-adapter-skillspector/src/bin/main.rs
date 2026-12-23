@@ -84,7 +84,7 @@ struct Cli {
     #[arg(long)]
     allow_unisolated: bool,
     /// Registry media types it scans (repeat; default the agent skill
-    /// and agent plugin archive types).
+    /// and agent plugin archive types and MCP server metadata).
     #[arg(long = "media-type")]
     media_types: Vec<String>,
     /// Jobs scanned at once.

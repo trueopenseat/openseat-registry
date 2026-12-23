@@ -57,6 +57,14 @@ pub mod names {
     /// in use was pinned (the embedded root's pin date, or the
     /// `[attestations] trusted_root` file's modification time).
     pub const ATTESTATIONS_ROOT_AGE: &str = "registry.attestations.root_age";
+    /// Code review 10.2 F295: jobs that ended dead (every attempt failed),
+    /// by kind: a dead `index.render` is a package whose documents stay
+    /// as they were (its `job.dead` event names the repository and the
+    /// package).
+    pub const JOBS_DEAD: &str = "registry.jobs.dead";
+    /// Code review 10.2 F298: outbound upstream requests attempted, counted
+    /// before the URL guard, so a refused one counts too.
+    pub const UPSTREAM_ATTEMPTS: &str = "registry.upstream.attempts";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -77,6 +85,8 @@ pub mod names {
         QUARANTINE_FALSE_RATE,
         GATE_UNBACKED_DOWNLOADS,
         ATTESTATIONS_ROOT_AGE,
+        JOBS_DEAD,
+        UPSTREAM_ATTEMPTS,
     ];
 }
 
@@ -138,6 +148,8 @@ pub struct Metrics {
     pub quarantine_released_clean: Counter<u64>,
     pub quarantine_false_rate: Gauge<f64>,
     pub gate_unbacked_downloads: Counter<u64>,
+    pub jobs_dead: Counter<u64>,
+    pub upstream_attempts: Counter<u64>,
 }
 
 impl Metrics {
@@ -244,6 +256,16 @@ impl Metrics {
                 .u64_counter(names::GATE_UNBACKED_DOWNLOADS)
                 .with_description(
                     "Downloads served without a backing decision, by reason (fail_open, unbacked).",
+                )
+                .build(),
+            jobs_dead: meter
+                .u64_counter(names::JOBS_DEAD)
+                .with_description("Jobs that ended dead after their last attempt failed, by kind.")
+                .build(),
+            upstream_attempts: meter
+                .u64_counter(names::UPSTREAM_ATTEMPTS)
+                .with_description(
+                    "Outbound upstream requests attempted, refused by the URL guard included.",
                 )
                 .build(),
         }
@@ -396,6 +418,17 @@ impl Metrics {
     pub fn queue_depth(&self, kind: &str, depth: i64) {
         self.jobs_queue_depth
             .record(depth, &[KeyValue::new(attr::KIND, kind.to_owned())]);
+    }
+
+    /// One job of `kind` ended dead (code review 10.2 F295).
+    pub fn job_dead(&self, kind: &str) {
+        self.jobs_dead
+            .add(1, &[KeyValue::new(attr::KIND, kind.to_owned())]);
+    }
+
+    /// One outbound upstream request attempted (code review 10.2 F298).
+    pub fn upstream_attempt(&self) {
+        self.upstream_attempts.add(1, &[]);
     }
 }
 

@@ -1,0 +1,710 @@
+[
+ {
+  "name": "normalise-lowercases",
+  "function": "normalise_name",
+  "input": {
+   "raw": "Data-Tools"
+  }
+ },
+ {
+  "name": "normalise-refuses-65-characters",
+  "function": "normalise_name",
+  "input": {
+   "raw": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+ },
+ {
+  "name": "normalise-refuses-underscore",
+  "function": "normalise_name",
+  "input": {
+   "raw": "data_tools"
+  }
+ },
+ {
+  "name": "validate-ok",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files. Use when the user mentions CSV data.\"\nlicense: \"Apache-2.0\"\ncompatibility: \"Requires Python 3.12\"\nmetadata:\n  author: \"acme\"\n  version: \"1.0\"\nallowed-tools: \"Bash(python:*) Read\"\n---\n# Skill\n\nDo the thing.\n"
+     ],
+     [
+      "data-tools/scripts/run.py",
+      "print('clean')\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-minimal",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-of-65-characters",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "1.0.0",
+    "filename": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/SKILL.md",
+      "---\nname: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-of-64-characters",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "1.0.0",
+    "filename": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/SKILL.md",
+      "---\nname: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-upper-case",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"Data-Tools\"\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-not-its-directory",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"csv-tools\"\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-not-the-upload",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "csv-tools",
+    "version": "1.0.0",
+    "filename": "csv-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-hyphen-edges",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data--tools\"\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-missing",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\ndescription: \"d\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-description-over-1024",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-description-1024-characters-multibyte",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-description-missing",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-description-blank",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"  \"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-compatibility-over-500",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"d\"\ncompatibility: \"ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-metadata-not-strings",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"d\"\nmetadata:\n  a:\n    b: \"c\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-unknown-field",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"d\"\nversion: \"1.0\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-no-front-matter",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "# Data tools\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-skill-md-at-the-top",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-two-directories",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ],
+     [
+      "other/README.md",
+      "x"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-not-zip",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "raw": "not a zip"
+   }
+  }
+ },
+ {
+  "name": "validate-wrong-filename",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "skill.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-not-semver",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0",
+    "filename": "data-tools-1.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-too-large",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 268435457
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-path-traversal",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ],
+     [
+      "data-tools/../x",
+      "x"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-case-folded-repeat",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ],
+     [
+      "data-tools/skill.md",
+      "x"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "facts-optional-fields-and-scripts",
+  "function": "facts",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files. Use when the user mentions CSV data.\"\nlicense: \"Apache-2.0\"\ncompatibility: \"Requires Python 3.12\"\nmetadata:\n  author: \"acme\"\n  version: \"1.0\"\nallowed-tools: \"Bash(python:*) Read\"\n---\n# Skill\n\nDo the thing.\n"
+     ],
+     [
+      "data-tools/scripts/run.py",
+      "print(1)\n"
+     ],
+     [
+      "data-tools/scripts/lib/util.sh",
+      "true\n"
+     ],
+     [
+      "data-tools/references/guide.md",
+      "g"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "facts-no-scripts",
+  "function": "facts",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "data-tools/SKILL.md",
+      "---\nname: \"data-tools\"\ndescription: \"Cleans CSV files.\"\n---\n# Skill\n\nDo the thing.\n"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "render-package-newest-unyanked",
+  "function": "render_package",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/skills",
+    "public_url": "https://registry.example/"
+   },
+   "package": "data-tools",
+   "files": [
+    {
+     "version": "1.0.0",
+     "filename": "data-tools-1.0.0.zip",
+     "sha256": "0101010101010101010101010101010101010101010101010101010101010101",
+     "size": 10,
+     "yanked": false,
+     "facts": {
+      "purl": "pkg:generic/data-tools@1.0.0",
+      "name": "data-tools",
+      "version": "1.0.0",
+      "extra": {
+       "description": "Cleans CSV files.",
+       "has_scripts": false,
+       "license": "MIT"
+      }
+     }
+    },
+    {
+     "version": "1.1.0",
+     "filename": "data-tools-1.1.0.zip",
+     "sha256": "0202020202020202020202020202020202020202020202020202020202020202",
+     "size": 10,
+     "yanked": false,
+     "facts": {
+      "purl": "pkg:generic/data-tools@1.1.0",
+      "name": "data-tools",
+      "version": "1.1.0",
+      "extra": {
+       "description": "Cleans CSV files.",
+       "has_scripts": true,
+       "license": "MIT"
+      }
+     }
+    },
+    {
+     "version": "2.0.0",
+     "filename": "data-tools-2.0.0.zip",
+     "sha256": "0303030303030303030303030303030303030303030303030303030303030303",
+     "size": 10,
+     "yanked": true,
+     "facts": {
+      "purl": "pkg:generic/data-tools@2.0.0",
+      "name": "data-tools",
+      "version": "2.0.0",
+      "extra": {
+       "description": "Cleans CSV files.",
+       "has_scripts": false,
+       "license": "MIT"
+      }
+     }
+    },
+    {
+     "version": "2.1.0-rc.1",
+     "filename": "data-tools-2.1.0-rc.1.zip",
+     "sha256": "0404040404040404040404040404040404040404040404040404040404040404",
+     "size": 10,
+     "yanked": false,
+     "facts": {
+      "purl": "pkg:generic/data-tools@2.1.0-rc.1",
+      "name": "data-tools",
+      "version": "2.1.0-rc.1",
+      "extra": {
+       "description": "Cleans CSV files.",
+       "has_scripts": false,
+       "license": "MIT"
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "render-package-all-yanked",
+  "function": "render_package",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/skills",
+    "public_url": "https://registry.example/"
+   },
+   "package": "data-tools",
+   "files": [
+    {
+     "version": "1.0.0",
+     "filename": "data-tools-1.0.0.zip",
+     "sha256": "0101010101010101010101010101010101010101010101010101010101010101",
+     "size": 10,
+     "yanked": true,
+     "facts": {
+      "purl": "pkg:generic/data-tools@1.0.0",
+      "name": "data-tools",
+      "version": "1.0.0",
+      "extra": {
+       "description": "Cleans CSV files.",
+       "has_scripts": false,
+       "license": "MIT"
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "render-root-is-the-hosts-aggregate",
+  "function": "render_root",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/skills",
+    "public_url": "https://registry.example/"
+   },
+   "names": [
+    "data-tools"
+   ]
+  }
+ }
+]

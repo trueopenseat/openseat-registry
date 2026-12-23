@@ -146,6 +146,9 @@ pub struct Archive {
     zip_charged: Vec<u64>,
     /// A walk of this call met a repeated path: every later walk fails.
     repeated: bool,
+    /// Bytes of the upload's start `archive.text` has charged (story
+    /// 10.2): a later call is charged only past them.
+    text_charged: u64,
 }
 
 /// A member path as extractors resolve it: `./`, empty segments and a
@@ -290,7 +293,49 @@ impl Archive {
             tar_charged: 0,
             zip_charged: Vec::new(),
             repeated: false,
+            text_charged: 0,
         }
+    }
+
+    /// `archive.text` (story 10.2): the upload itself as UTF-8 text, for a
+    /// type whose upload is one file rather than an archive (MCP's
+    /// `server.json`). Without `max`, `None` over [`MAX_READ`]; with it
+    /// (at most [`MAX_READ`]), the text cut to `max` bytes at a character
+    /// boundary. `None` when the bytes are not UTF-8; an archive's usually
+    /// are not, but a small stored zip can be valid UTF-8, so a type tells
+    /// an archive with `archive.format()` first (code review 10.2). The
+    /// bytes read are charged to the call's read limit once.
+    pub fn whole_text(
+        &mut self,
+        max: Option<u64>,
+        charge: &mut dyn Charge,
+    ) -> Result<Option<String>, HostFault> {
+        let cut = max.map_or(MAX_READ, |m| m.min(MAX_READ));
+        let size = self.reader.size();
+        if size > cut && max.is_none() {
+            return Ok(None);
+        }
+        let take = size.min(cut);
+        if take > self.text_charged {
+            charge.read(take - self.text_charged)?;
+            self.text_charged = take;
+        }
+        // A blob-store failure is remembered by the reader, and the host
+        // answers it as `blob.unavailable`, not as the type's refusal.
+        let Some(bytes) = read_exact_at(&self.reader, 0, take as usize) else {
+            return Ok(None);
+        };
+        let truncated = take < size;
+        Ok(match String::from_utf8(bytes) {
+            Ok(t) => Some(t),
+            Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+                let valid = e.utf8_error().valid_up_to();
+                let mut bytes = e.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).ok()
+            }
+            Err(_) => None,
+        })
     }
 
     /// `archive.format`: `"tar.gz"`, `"zip"`, or `None` for anything else.
@@ -1570,6 +1615,40 @@ mod tests {
                 Some("hé".to_owned())
             );
         }
+    }
+
+    /// Code review 10.2 (V5): `archive.text`'s branches — whole text,
+    /// a cut at a character boundary, `None` over the read without `max`,
+    /// `max` clamped to the read, not UTF-8, and one charge across calls.
+    #[test]
+    fn whole_text_reads_the_upload_as_text_within_its_bounds() {
+        let mut a = open("hé!".as_bytes().to_vec());
+        let mut c = Count::default();
+        assert_eq!(a.whole_text(None, &mut c).unwrap(), Some("hé!".to_owned()));
+        assert_eq!(a.whole_text(Some(2), &mut c).unwrap(), Some("h".to_owned()));
+        assert_eq!(
+            a.whole_text(Some(3), &mut c).unwrap(),
+            Some("hé".to_owned())
+        );
+        assert_eq!(
+            a.whole_text(Some(100), &mut c).unwrap(),
+            Some("hé!".to_owned())
+        );
+        assert_eq!(c.0, 4, "the bytes are charged once, however often read");
+        // Not UTF-8, whole or cut inside the bad byte.
+        let mut bad = open(vec![b'a', 0xff, b'b']);
+        assert_eq!(bad.whole_text(None, &mut Free).unwrap(), None);
+        assert_eq!(bad.whole_text(Some(2), &mut Free).unwrap(), None);
+        // Over the read: `None` without `max`; `max` past the read is cut
+        // to it.
+        let big = vec![b'x'; MAX_READ as usize + 10];
+        let mut a = open(big);
+        let mut c = Count::default();
+        assert_eq!(a.whole_text(None, &mut c).unwrap(), None);
+        assert_eq!(c.0, 0, "nothing read is charged");
+        let t = a.whole_text(Some(MAX_READ * 4), &mut c).unwrap().unwrap();
+        assert_eq!(t.len() as u64, MAX_READ);
+        assert_eq!(c.0, MAX_READ);
     }
 
     #[test]

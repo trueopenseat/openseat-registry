@@ -85,6 +85,7 @@ def render_root(ctx, names):
         facts: serde_json::json!({}),
         uploaded_at: Some(1),
         yank_reason: None,
+        yanked_at: None,
         provenance: false,
         tags: Vec::new(),
         deprecated: None,

@@ -296,6 +296,23 @@ impl Host for RegistryHost {
                             None => Ok(Json::Null),
                         }
                     }
+                    // Story 10.2: the upload as text (a one-file upload).
+                    "archive.text" => {
+                        known_kwargs(n, &kwargs, &["max"])?;
+                        if !args.is_empty() {
+                            return Err(HostFault::Error(
+                                "archive.text() takes keyword arguments only".into(),
+                            ));
+                        }
+                        let max = opt_int(n, &kwargs, "max")?;
+                        match a.whole_text(max, &mut charge)? {
+                            Some(text) => {
+                                meter.charge(text.len() as u64)?;
+                                Ok(Json::String(text))
+                            }
+                            None => Ok(Json::Null),
+                        }
+                    }
                     "archive.format" => {
                         known_kwargs(n, &kwargs, &[])?;
                         Ok(a.format_name()

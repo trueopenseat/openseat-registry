@@ -16,8 +16,8 @@
 //! flag, sidecars, form fields), `negotiate` (`{accept}`, the variant
 //! the host picks from the manifest) or `decide` (input `{ctx}`, for a
 //! policy script). An `upload` may give `source` (`client`, the default,
-//! or `upstream`); a `render_package` file may give `uploaded_at` and
-//! `yank_reason`. An `archive`
+//! or `upstream`); a `render_package` file may give `uploaded_at`,
+//! `yank_reason` and `yanked_at`. An `archive`
 //! input is `{stub: {name, version, verdict?, scan_delay_ms?, padding?}}`
 //! (`padding` empty members before `STUB.toml`),
 //! `{entries: [[path, text, kind?], …]}` (`kind` is `dir`, or `hex` for
@@ -392,6 +392,7 @@ pub fn run(t: &dyn RepoType, case: &Value) -> Value {
                     facts: f.get("facts").cloned().unwrap_or(json!({})),
                     uploaded_at: f["uploaded_at"].as_i64(),
                     yank_reason: f["yank_reason"].as_str().map(str::to_owned),
+                    yanked_at: f["yanked_at"].as_i64(),
                     provenance: f["provenance"].as_bool().unwrap_or(false),
                     tags: Vec::new(),
                     deprecated: None,
