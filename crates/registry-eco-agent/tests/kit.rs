@@ -44,22 +44,29 @@ fn the_mcp_type_passes_the_kit_at_n_and_n_minus_1() {
     passes_the_kit(MCP);
 }
 
-/// Code review 10.3 V1: the bundled aggregates' bounds (F283: the
-/// marketplace's 5 MiB, the skills index's 16 MiB, the MCP corpus's 64
-/// MiB) and the marketplace's git view, as the scripts declare them.
+/// Code review 10.3 V1, F394: the bundled aggregates' bounds, as the
+/// scripts declare them, and the marketplace's git view. A bundled
+/// script declares `max_bytes` only with a cited client limit: the
+/// marketplace's 5 MiB (Claude Code's catalog download, F283). No skills
+/// client's index limit is known, and the MCP corpus's size is a host
+/// matter (F122), so neither declares one.
 #[test]
 fn the_bundled_aggregates_are_bounded_and_the_marketplace_has_its_git_view() {
     use registry_repo::types::RouteKind;
     for (b, key, max) in [
-        (AGENT_PLUGIN, ".claude-plugin/marketplace.json", 5_242_880),
-        (AGENT_SKILLS, "skills/index.json", 16_777_216),
-        (MCP, "-/mcp/v0.1/servers/corpus", 67_108_864),
+        (
+            AGENT_PLUGIN,
+            ".claude-plugin/marketplace.json",
+            Some(5_242_880),
+        ),
+        (AGENT_SKILLS, "skills/index.json", None),
+        (MCP, "-/mcp/v0.1/servers/corpus", None),
     ] {
         let t = StarlarkType::load(b.file_name, b.text, ExtLimits::default()).unwrap();
         let a = &t.manifest().aggregates;
         assert_eq!(a.len(), 1, "{}", b.name);
         assert_eq!(a[0].key, key, "{}", b.name);
-        assert_eq!(a[0].max_bytes, Some(max), "{}", b.name);
+        assert_eq!(a[0].max_bytes, max, "{}", b.name);
         let git: Vec<(&str, &str)> = t
             .routes()
             .iter()

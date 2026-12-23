@@ -80,10 +80,7 @@ repo_type(
         {"method": "GET", "pattern": "v0.1/servers/{name}/versions", "kind": "json_api", "name": "mcp_servers", "package": "{name}"},
         {"method": "GET", "pattern": "v0.1/servers/{name}/versions/{version}", "kind": "json_api", "name": "mcp_servers", "package": "{name}"},
     ],
-    # Story 10.3 (F283): the corpus stays within 64 MiB, the largest the
-    # host's corpus cache keeps whole; a new server that would pass it is
-    # refused.
-    aggregates = [{"key": CORPUS, "media_type": "application/x-ndjson", "separator": "\n", "max_bytes": 67108864}],
+    aggregates = [{"key": CORPUS, "media_type": "application/x-ndjson", "separator": "\n"}],
 )
 
 def _code(field):
