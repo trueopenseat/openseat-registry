@@ -1,0 +1,5 @@
+0078want aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa multi_ack_detailed side-band-64k thin-pack ofs-delta agent=git/2.43.0
+0035shallow bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+000ddeepen 1
+00000032have cccccccccccccccccccccccccccccccccccccccc
+0009done

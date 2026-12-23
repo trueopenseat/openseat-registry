@@ -1,0 +1,27 @@
+# Code review 10.3 (I7, V9): a fuzz target for the read-only git view's
+# request parser (pkt-lines, a gzip body, the upload-pack negotiation),
+# which reads unauthenticated input on a public repository. Nightly only
+# (`cargo +nightly fuzz run git_request`); a workspace of its own,
+# excluded from the main one. CI runs it for 60 s (`fuzz-smoke` job).
+[package]
+name = "registry-repo-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+registry-repo = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "git_request"
+path = "fuzz_targets/git_request.rs"
+test = false
+doc = false
+bench = false
