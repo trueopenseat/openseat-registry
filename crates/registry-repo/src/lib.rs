@@ -574,6 +574,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             priority::HOSTED_UPLOAD,
             !publish_allowed,
             attestations,
+            None,
         )
         .await
     }
@@ -620,6 +621,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             filename: names.2.to_owned(),
             size: blob.size(),
             source: types::UploadSource::Upstream,
+            upstream_meta: None,
         };
         let archive = ArchiveReader::new(Arc::new(
             self.blobs.read_promoted(&blob, self.max_upload).await?,
@@ -873,9 +875,21 @@ impl<S: Store + Send + Sync> Repos<S> {
         source: Source,
         prio: i64,
         hold: bool,
+        upstream_meta: Option<&serde_json::Value>,
     ) -> Result<Uploaded> {
-        self.ingest_attested(p, repo, t, blob, names, source, prio, hold, Vec::new())
-            .await
+        self.ingest_attested(
+            p,
+            repo,
+            t,
+            blob,
+            names,
+            source,
+            prio,
+            hold,
+            Vec::new(),
+            upstream_meta,
+        )
+        .await
     }
 
     /// [`Repos::ingest`] with verified attestations of the file `names.2`:
@@ -893,6 +907,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         prio: i64,
         hold: bool,
         attestations: Vec<PendingAttestation>,
+        upstream_meta: Option<&serde_json::Value>,
     ) -> Result<Uploaded> {
         let (package, version, filename) = names;
         let package = package.to_owned();
@@ -905,6 +920,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                 types::UploadSource::Client
             } else {
                 types::UploadSource::Upstream
+            },
+            upstream_meta: if source == Source::Upload {
+                None
+            } else {
+                upstream_meta.cloned()
             },
         };
         // A scripted type reads the archive by ranges, off the runtime; a
@@ -981,6 +1001,14 @@ impl<S: Store + Send + Sync> Repos<S> {
                     if let Some(obj) = facts.as_object_mut() {
                         obj.insert("sidecars".to_owned(), serde_json::Value::Object(named));
                     }
+                }
+                // Story 9.2: what the upstream said of a proxied file, kept
+                // with its facts for a type that renders from it.
+                if t.keeps_upstream_meta()
+                    && let Some(meta) = upstream_meta.filter(|m| !m.is_null())
+                    && let Some(obj) = facts.as_object_mut()
+                {
+                    obj.insert("upstream".to_owned(), meta.clone());
                 }
                 Ok((v, facts))
             }
@@ -1537,7 +1565,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// The names a repository's root lists: its open packages and, for a
     /// proxy in `upstream` index mode, the packages observed upstream; a
     /// virtual's, those its members resolve.
-    async fn package_names(&self, repo: &Repository) -> Result<Vec<String>> {
+    pub(crate) async fn package_names(&self, repo: &Repository) -> Result<Vec<String>> {
         if repo.kind == RepoKind::Virtual {
             return self.virtual_live_names(repo).await;
         }
@@ -1595,6 +1623,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             public_url: self.public_url.clone(),
             repo_id: repo.id.to_string(),
             params: repo_params(repo),
+            upstream_index: self.upstream_index(repo).await?,
         };
         let (docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
@@ -1609,10 +1638,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let assembled = self.assemble_live(repo, &t, &ctx, &names, seq).await?;
                 // Story 9.1: documents a native type derives from its
                 // assembled aggregates (Julia's registry tarball).
-                // Not a virtual's: it lists its members' documents, never
-                // a merge of them (E09 Notes; story 9.2).
-                let derived = if t.derived_doc_keys().is_empty() || repo.kind == RepoKind::Virtual {
+                // A virtual's come from its members' own, each listed,
+                // never a merge of them (E09 Notes; story 9.2).
+                let derived = if t.derived_doc_keys().is_empty() {
                     Vec::new()
+                } else if repo.kind == RepoKind::Virtual {
+                    let members = self.live_member_roots(repo, &t).await?;
+                    let call_ctx = ctx.clone();
+                    self.with_type(&t, move |t| t.derive_virtual_root(&call_ctx, &members))
+                        .await
+                        .map_err(types::TypeError::into_render_error)?
                 } else {
                     let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
                     self.with_type(&t, move |t| t.derive_root(&call_ctx, &call_docs))
@@ -1744,6 +1779,28 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .virtual_live_files(repo, pkg, views::Upstream::Recorded, &mut false)
                 .await?
                 .0),
+            (RepoKind::Proxy, settings::IndexMode::ScannedOnly) => {
+                let mut files = self.member_views(repo, pkg).await?;
+                // As in `upstream` mode (code review 9.2 F344): what the
+                // upstream says of a fetched file now, for a type that
+                // renders from it.
+                let t = self.repo_type(repo)?;
+                if t.keeps_upstream_meta() {
+                    let now: BTreeMap<(String, String), registry_store::UpstreamFile> = self
+                        .store
+                        .upstream_files(repo.id, pkg)
+                        .await?
+                        .into_iter()
+                        .map(|u| ((u.version.clone(), u.filename.clone()), u))
+                        .collect();
+                    for f in &mut files {
+                        if let Some(u) = now.get(&(f.version.clone(), f.filename.clone())) {
+                            follow_upstream(t.as_ref(), repo, pkg, f, u);
+                        }
+                    }
+                }
+                Ok(files)
+            }
             (_, settings::IndexMode::ScannedOnly) => self.member_views(repo, pkg).await,
             (_, settings::IndexMode::Upstream) => self.upstream_views(repo, pkg).await,
         }
@@ -1919,7 +1976,7 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// The previous assembled doc under `key` and its layout, when the
     /// layout describes that doc (else `None`: every part is read).
-    async fn previous_layout(
+    pub(crate) async fn previous_layout(
         &self,
         repo: &Repository,
         key: &str,
@@ -2393,18 +2450,17 @@ impl<S: Store + Send + Sync> Repos<S> {
                 claim.insert(k, d.state);
             }
         }
+        let t = self.repo_type(repo)?;
         for u in self.store.upstream_files(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
             if let Some(member) = out.get_mut(&key) {
                 // A fetched file keeps what the upstream says of it now
                 // (story 5.1 review F16: whether the upstream still lists
-                // it), beside its own facts.
-                if !u.meta.is_null()
-                    && let Some(facts) = member.facts.as_object_mut()
-                    && !facts.contains_key("upstream")
-                {
-                    facts.insert("upstream".to_owned(), u.meta.clone());
-                }
+                // it), beside its own facts: in a live view, in place of
+                // what it said at fetch time, but for what names its bytes
+                // (code review 9.2 F344, amended: General edits a released
+                // version's compat; dated views keep the stored copy).
+                follow_upstream(t.as_ref(), repo, pkg, member, &u);
                 continue;
             }
             let refused = match claim.get(&key) {
@@ -2449,6 +2505,45 @@ impl<S: Store + Send + Sync> Repos<S> {
             );
         }
         Ok(out.into_values().collect())
+    }
+}
+
+/// A fetched proxied file in a live view (code review 9.2 F344, amended):
+/// it reads what the upstream says of it now (`u`), its current metadata
+/// under `facts.upstream`, except the keys the type pins
+/// ([`types::RepoType::pinned_upstream_meta`]), which stay as they were
+/// stored at its fetch: the stored bytes are those. The upstream changing
+/// one is warned of, never followed (Julia: a re-pointed tree hash would
+/// list a tree the stored bytes do not have). An upstream yank is followed
+/// as for every proxy (`file_views`, story 7.1 F4).
+fn follow_upstream(
+    t: &dyn types::RepoType,
+    repo: &Repository,
+    pkg: &str,
+    f: &mut MemberFileView,
+    u: &registry_store::UpstreamFile,
+) {
+    if u.meta.is_null() {
+        return;
+    }
+    let mut now = u.meta.clone();
+    if let (Some(now), Some(stored)) = (now.as_object_mut(), f.facts["upstream"].as_object()) {
+        for k in t.pinned_upstream_meta() {
+            let Some(was) = stored.get(*k) else {
+                continue;
+            };
+            if now.get(*k).is_some_and(|v| v != was) {
+                tracing::warn!(
+                    repo = %repo.id, package = pkg, version = %f.version, key = *k,
+                    stored = %was, upstream = %now[*k],
+                    "the upstream changed what names a fetched file's bytes; the stored value stays"
+                );
+            }
+            now.insert((*k).to_owned(), was.clone());
+        }
+    }
+    if let Some(facts) = f.facts.as_object_mut() {
+        facts.insert("upstream".to_owned(), now);
     }
 }
 
@@ -2685,7 +2780,7 @@ pub(crate) fn layouts(
 
 /// The bytes `at` names in a previous body; `None` when they are not
 /// there (review F17: a corrupt layout is a miss, never a panic).
-fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
+pub(crate) fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
     let end = at.offset.checked_add(at.len)?;
     body.get(at.offset..end).map(<[u8]>::to_vec)
 }

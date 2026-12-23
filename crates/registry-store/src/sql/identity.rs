@@ -407,6 +407,27 @@ impl IdentityRepo for SqlStore {
         Ok(true)
     }
 
+    async fn sweep_expired_tokens(&self, kinds: &[&str], before: Millis) -> StoreResult<u64> {
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let mut n = 0;
+        for k in kinds {
+            n += sqlx::query(
+                "DELETE FROM tokens WHERE kind = $1 AND expires_at IS NOT NULL AND expires_at < $2",
+            )
+            .bind((*k).to_owned())
+            .bind(before)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?
+            .rows_affected();
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(n)
+    }
+
     async fn user_by_idp(&self, issuer: &str, subject: &str) -> StoreResult<Option<User>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {USER_COLS} FROM users WHERE idp_issuer = $1 AND idp_subject = $2"

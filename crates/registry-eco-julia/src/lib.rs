@@ -11,7 +11,12 @@
 //! | GET, HEAD | `registries` | `/registry/{uuid}/{tree-hash}`, the current registry |
 //! | GET, HEAD | `registry/{uuid}/{tree-hash}` | the registry tarball (`Registry.toml`, `A/AcmeUtils/{Package,Versions,Deps,Compat}.toml`) |
 //! | GET, HEAD | `package/{uuid}/{tree-hash}` | a package tarball, through its alias, membership and the live gate |
+//! | GET, HEAD | `artifact/{tree-hash}` | an artifact tarball (a proxy's, story 9.2; a hosted repository has none) |
 //! | PUT | `upload/{package}/{version}` | an upload of a package tarball (`Project.toml` at its root) |
+//!
+//! A proxy's upstream is a Pkg server ([`upstream`]; story 9.2): its
+//! registry is a gated mirror of the upstream's, under the upstream's UUID
+//! and name.
 //!
 //! The type is pure (ADR-003): it reads tarballs, never extracts or runs
 //! them, and renders documents from what the host hands it.
@@ -24,6 +29,7 @@ pub mod project;
 pub mod render;
 pub mod stdlib;
 pub mod tree;
+pub mod upstream;
 
 use registry_repo::types::*;
 use registry_types::{Error, RegistryCode};
@@ -86,6 +92,17 @@ impl JuliaType {
                     key: render::PACKAGE_KEY.to_owned(),
                 },
             ),
+            // Story 9.2: an artifact, by its tree hash: the one file of
+            // the pseudo-package `artifact-<hash>` a proxy observes when
+            // asked (a hosted repository holds none: unknown path).
+            Route {
+                method: Method::Get,
+                pattern: "artifact/{version}".to_owned(),
+                kind: RouteKind::BlobAt {
+                    filename: "{version}.tar.gz".to_owned(),
+                },
+                package: Some(format!("{}{{version}}", name::ARTIFACT_PREFIX)),
+            },
             route(
                 Method::Put,
                 "upload/{package}/{version}",
@@ -120,15 +137,107 @@ impl JuliaType {
 
 /// Walks the upload's tarball and reads its project file.
 fn read(archive: &ArchiveReader) -> Result<(tree::Walked, project::Project), TypeError> {
-    let w = tree::walk(archive.stream()).map_err(|m| refuse("julia.bad_tarball", m))?;
+    let w = walk(archive)?;
+    let p = project_of(&w)?;
+    Ok((w, p))
+}
+
+fn walk(archive: &ArchiveReader) -> Result<tree::Walked, TypeError> {
+    tree::walk(archive.stream()).map_err(|m| refuse("julia.bad_tarball", m))
+}
+
+fn project_of(w: &tree::Walked) -> Result<project::Project, TypeError> {
     let (file, text) = w.project.clone().ok_or_else(|| {
         refuse(
             "julia.no_project",
             "the tarball has no Project.toml (or JuliaProject.toml) at its root",
         )
     })?;
-    let p = project::parse(&file, &text).map_err(|m| refuse("julia.bad_project", m))?;
-    Ok((w, p))
+    project::parse(&file, &text).map_err(|m| refuse("julia.bad_project", m))
+}
+
+/// A proxied file (story 9.2), checked only as the upstream's registry
+/// names it: its tree hash is the one it was observed under (the fetch
+/// checked it; an artifact's is its version), and its project file, when
+/// it has one Pkg reads, gives its UUID. The upstream's own rules hold:
+/// build versions (`1.2.3+0`), old packages without a `Project.toml`, an
+/// upgradable standard library registered upstream.
+fn validate_upstream(
+    up: &UploadInput,
+    archive: &ArchiveReader,
+) -> Result<ValidatedArtifact, TypeError> {
+    if let Some(hash) = name::artifact_hash(&up.package) {
+        if up.version != hash || up.filename != format!("{hash}.tar.gz") {
+            return Err(refuse(
+                "julia.invalid_filename",
+                format!("the artifact {hash} is stored as `{hash}.tar.gz` of version {hash}"),
+            ));
+        }
+        let w = walk(archive)?;
+        if w.tree_hash != hash {
+            return Err(refuse(
+                "julia.tree_mismatch",
+                format!("the artifact's tree hash is {}, not {hash}", w.tree_hash),
+            ));
+        }
+        return Ok(ValidatedArtifact {
+            purl: format!("pkg:julia/{}@{hash}", up.package),
+            package: up.package.clone(),
+            version: hash.to_owned(),
+            filename: up.filename.clone(),
+            media_type: TARBALL_MEDIA_TYPE.to_owned(),
+            sidecars: Vec::new(),
+        });
+    }
+    if !name::valid_name(&up.package) || name::upstream_version(&up.version).is_none() {
+        return Err(refuse(
+            "julia.invalid_version",
+            format!(
+                "`{}` {} is not a Julia package version",
+                up.package, up.version
+            ),
+        ));
+    }
+    let want = tarball_name(&up.package, &up.version);
+    if up.filename != want {
+        return Err(refuse(
+            "julia.invalid_filename",
+            format!("the tarball is stored as `{want}`, not `{}`", up.filename),
+        ));
+    }
+    let w = walk(archive)?;
+    // The UUID its project file gives, read as plain TOML: an upstream
+    // project may carry what a hosted upload may not (a build version).
+    // An old package whose project names none (or that has no project
+    // file) is the package its registry entry names (code review 9.2
+    // F352): every Julia purl carries its package's UUID.
+    let uuid = w
+        .project
+        .as_ref()
+        .and_then(|(_, text)| text.parse::<toml::Table>().ok())
+        .and_then(|t| {
+            t.get("uuid")
+                .and_then(toml::Value::as_str)
+                .and_then(name::uuid)
+        })
+        .or_else(|| {
+            up.upstream_meta
+                .as_ref()
+                .and_then(|m| m["uuid"].as_str())
+                .and_then(name::uuid)
+        });
+    let purl = match uuid {
+        Some(u) => name::purl(&up.package, &up.version, &u),
+        None => format!("pkg:julia/{}@{}", up.package, up.version),
+    };
+    Ok(ValidatedArtifact {
+        purl,
+        package: up.package.clone(),
+        version: up.version.clone(),
+        filename: up.filename.clone(),
+        media_type: TARBALL_MEDIA_TYPE.to_owned(),
+        sidecars: Vec::new(),
+    })
 }
 
 impl RepoType for JuliaType {
@@ -141,7 +250,9 @@ impl RepoType for JuliaType {
     }
 
     fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
-        if name::valid_name(raw) {
+        // An artifact's name, or the start of one (an allowlist's
+        // `artifact-*`, code review 9.2 F349), is normal as written.
+        if name::valid_name(raw) || name::artifact_name_prefix(raw) {
             Ok(raw.to_owned())
         } else {
             Err(refuse(
@@ -157,7 +268,16 @@ impl RepoType for JuliaType {
         up: &UploadInput,
         archive: &ArchiveReader,
     ) -> Result<ValidatedArtifact, TypeError> {
+        if up.source == UploadSource::Upstream {
+            return validate_upstream(up, archive);
+        }
         let package = self.normalise_name(&up.package)?;
+        if package.starts_with(name::ARTIFACT_PREFIX) {
+            return Err(refuse(
+                "julia.invalid_name",
+                format!("`{package}` names an artifact: a hosted repository takes packages only"),
+            ));
+        }
         if name::version(&up.version).is_none() {
             return Err(refuse(
                 "julia.invalid_version",
@@ -210,7 +330,37 @@ impl RepoType for JuliaType {
     }
 
     fn facts(&self, a: &ValidatedArtifact, archive: &ArchiveReader) -> Result<Value, TypeError> {
-        let (w, p) = read(archive)?;
+        let w = walk(archive)?;
+        // A proxied artifact, or an old upstream package without a
+        // project Pkg reads (story 9.2): its tree, and nothing else; a
+        // render reads the rest from what the upstream said.
+        // A client's upload was validated with its project file; a proxied
+        // file's need not have one Pkg reads (its registry speaks for it).
+        let p = if name::artifact_hash(&a.package).is_some() {
+            None
+        } else {
+            project_of(&w).ok()
+        };
+        let p = match p {
+            Some(p) => p,
+            None => {
+                let mut extra = json!({
+                    "git_tree_sha1": w.tree_hash,
+                    "file_count": w.files,
+                    "unpacked_size": w.unpacked,
+                });
+                if name::artifact_hash(&a.package).is_some() {
+                    extra["artifact"] = json!(true);
+                }
+                return Ok(json!({
+                    "purl": a.purl,
+                    "name": a.package,
+                    "version": a.version,
+                    "dependencies": [],
+                    "extra": extra,
+                }));
+            }
+        };
         let compat = |names: &dyn Fn(&str) -> bool| -> Map<String, Value> {
             p.compat
                 .iter()
@@ -257,6 +407,31 @@ impl RepoType for JuliaType {
         Ok(render::package(package, files))
     }
 
+    fn upstream(&self) -> Option<&dyn UpstreamCodec> {
+        Some(&upstream::PkgServer)
+    }
+
+    fn keeps_upstream_meta(&self) -> bool {
+        true
+    }
+
+    /// A fetched version's UUID, tree hash and registry are its bytes'
+    /// (code review 9.2 F344, amended): a live view keeps them as fetched
+    /// and follows the upstream's current deps, compat and yank.
+    fn pinned_upstream_meta(&self) -> &[&str] {
+        &["uuid", "git_tree_sha1", "registry"]
+    }
+
+    /// Pkg prints a failed download's status line and never its body: the
+    /// code goes there too (`HTTP/1.1 403 artifact.quarantined`).
+    fn status_reason(&self, e: &Error) -> Option<String> {
+        (!matches!(
+            e.code,
+            RegistryCode::RequestNotFound | RegistryCode::ArtifactNotFound
+        ))
+        .then(|| e.code.as_str().to_owned())
+    }
+
     fn render_root(&self, _ctx: &RenderCtx, _packages: &[String]) -> Result<Vec<Doc>, TypeError> {
         Ok(Vec::new())
     }
@@ -271,7 +446,12 @@ impl RepoType for JuliaType {
     /// bytes, so a tree hash this repository does not hold answers as an
     /// unknown path does.
     fn shape_error(&self, e: &Error) -> ShapedError {
-        let body = if e.code == RegistryCode::RequestNotFound {
+        // Story 9.2: a file this repository does not have (an artifact a
+        // hosted repository never holds) is the same bytes too.
+        let body = if matches!(
+            e.code,
+            RegistryCode::RequestNotFound | RegistryCode::ArtifactNotFound
+        ) {
             "not found\n".to_owned()
         } else {
             let mut m = e.message.clone();
@@ -337,6 +517,14 @@ impl RepoType for JuliaType {
 
     fn derive_root(&self, ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
         render::derive(ctx, assembled).map_err(|m| refuse("julia.render", m))
+    }
+
+    fn derive_virtual_root(
+        &self,
+        ctx: &RenderCtx,
+        members: &[MemberRoot],
+    ) -> Result<Vec<Doc>, TypeError> {
+        render::derive_virtual(ctx, members).map_err(|m| refuse("julia.render", m))
     }
 
     fn derived_doc_keys(&self) -> Vec<DerivedKeys> {

@@ -1,4 +1,4 @@
-//! The load suite v1 (R13; story 1.2 crit 10): first fetches of
+//! The load suite v1 (R13; story 1.2 crit 10; julia: story 9.2 crit 5): first fetches of
 //! never-seen files through a proxy, concurrently, per run file in
 //! `conformance/load/`; reports first-fetch p95 per repository type and
 //! outcome to `<CARGO_TARGET_TMPDIR>/conformance/load-report.json`, from
@@ -167,7 +167,7 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
         if types.get(&file.repo_type).is_none() {
             continue;
         }
-        if matches!(file.repo_type.as_str(), "pypi" | "npm") {
+        if matches!(file.repo_type.as_str(), "pypi" | "npm" | "julia") {
             runs.extend(native_runs(&file, &mut samples).await);
             continue;
         }
@@ -381,6 +381,25 @@ async fn load_suite_reports_first_fetch_p95_per_type_and_outcome() {
             .any(|r| r["repo_type"] == "npm" && r["outcome"] == "pending_503"),
         "{p95s:?}"
     );
+    // E09 story 9.2 crit 5 (OKR-6): Julia first fetches served within the
+    // 30 s hold, `registry.first_fetch.duration{repo_type="julia"}` p95 at
+    // most 30 s by either clock, and the past-hold run answered 503.
+    let julia = p95s
+        .iter()
+        .find(|r| r["repo_type"] == "julia" && r["outcome"] == "served")
+        .cloned()
+        .unwrap_or_else(|| panic!("no julia served samples: {p95s:?}"));
+    assert!(julia["p95_ms"].as_u64().unwrap() <= 30_000, "{julia}");
+    assert!(julia["server_samples"].as_u64().unwrap() >= julia["samples"].as_u64().unwrap());
+    assert!(
+        julia["server_p95_ms"].as_u64().expect("a bounded bucket") <= 30_000,
+        "{julia}"
+    );
+    assert!(
+        p95s.iter()
+            .any(|r| r["repo_type"] == "julia" && r["outcome"] == "pending_503"),
+        "{p95s:?}"
+    );
 }
 
 /// Both outcomes measured for `t`, by the client and by the server; a
@@ -411,12 +430,15 @@ fn check_type(p95s: &[Value], t: &str) {
 enum NativeUp {
     Pypi(common::pypi::FakePypi),
     Npm(common::npm::FakeNpm),
+    /// Story 9.2: a Pkg server serving a General-shaped registry.
+    Julia(common::julia_upstream::FakePkgServer),
 }
 
 impl NativeUp {
     async fn start(repo_type: &str) -> Self {
         match repo_type {
             "pypi" => NativeUp::Pypi(common::pypi::FakePypi::start().await),
+            "julia" => NativeUp::Julia(common::julia_upstream::FakePkgServer::start().await),
             _ => NativeUp::Npm(common::npm::FakeNpm::start().await),
         }
     }
@@ -425,6 +447,7 @@ impl NativeUp {
         match self {
             NativeUp::Pypi(u) => &u.url,
             NativeUp::Npm(u) => &u.url,
+            NativeUp::Julia(u) => &u.url,
         }
     }
 
@@ -441,6 +464,15 @@ impl NativeUp {
                 u.add(&p);
                 common::npm::tarball_path("load", &p)
             }
+            NativeUp::Julia(u) => {
+                let uuid = registry_eco_julia::name::uuid_v5(
+                    "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+                    &format!("load/{name}"),
+                );
+                let p = registry_eco_julia::fixture::Pkg::new(name, &uuid, "1.0.0");
+                let tree = u.add(&p);
+                format!("/default/load/package/{uuid}/{tree}")
+            }
         }
     }
 
@@ -448,6 +480,7 @@ impl NativeUp {
         match self {
             NativeUp::Pypi(u) => u.stop(),
             NativeUp::Npm(u) => u.stop(),
+            NativeUp::Julia(u) => u.stop(),
         }
     }
 }
@@ -463,10 +496,25 @@ async fn native_runs(
     for (i, run) in file.runs.iter().enumerate() {
         let up = NativeUp::start(&file.repo_type).await;
         let fast = "[first_fetch]\nretry_after = \"1s\"\n";
-        let (reg, _) = if file.repo_type == "pypi" {
-            common::pypi::start(common::Backend::Sqlite, false, fast).await
-        } else {
-            common::npm::start(common::Backend::Sqlite, false, fast).await
+        let (reg, _) = match file.repo_type.as_str() {
+            "pypi" => common::pypi::start(common::Backend::Sqlite, false, fast).await,
+            "julia" => {
+                let dir = tempfile::tempdir().unwrap();
+                let text = format!(
+                    "{}\n{fast}",
+                    common::config_text_with(
+                        common::Backend::Sqlite,
+                        dir.path(),
+                        &common::julia::scanner()
+                    )
+                    .await
+                );
+                (
+                    common::start_text(common::Backend::Sqlite, dir, &text).await,
+                    None,
+                )
+            }
+            _ => common::npm::start(common::Backend::Sqlite, false, fast).await,
         };
         let reg = Arc::new(reg);
         let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
@@ -504,12 +552,35 @@ async fn native_runs(
         }
         let config =
             json!({ "upstream": { "url": up.url() }, "first_fetch": { "hold": run.hold } });
-        if file.repo_type == "pypi" {
-            common::pypi::repo(&reg, "load", "proxy", "public", config).await;
-        } else {
-            common::npm::repo(&reg, "load", "proxy", "public", config).await;
-        }
-        let paths: Vec<String> = names.iter().map(|n| up.add(n)).collect();
+        let paths: Vec<String> = match file.repo_type.as_str() {
+            "pypi" => {
+                common::pypi::repo(&reg, "load", "proxy", "public", config).await;
+                names.iter().map(|n| up.add(n)).collect()
+            }
+            "julia" => {
+                // Story 9.2: a Pkg server's registry is read whole, so the
+                // packages are there before the proxy's first sync, and
+                // the run starts once its registry lists them all.
+                let paths: Vec<String> = names.iter().map(|n| up.add(n)).collect();
+                common::julia::proxy(&reg, "load", up.url(), config).await;
+                let n = names.len();
+                common::julia::wait_registries(&reg, "/default/load", |r| {
+                    r.len() == 1
+                        && r[0]
+                            .files
+                            .keys()
+                            .filter(|k| k.ends_with("Versions.toml"))
+                            .count()
+                            == n
+                })
+                .await;
+                paths
+            }
+            _ => {
+                common::npm::repo(&reg, "load", "proxy", "public", config).await;
+                names.iter().map(|n| up.add(n)).collect()
+            }
+        };
         let sem = Arc::new(tokio::sync::Semaphore::new(run.concurrency.max(1)));
         let started = Instant::now();
         let retry = run.retry;

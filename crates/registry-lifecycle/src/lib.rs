@@ -1158,20 +1158,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         why: &Error,
     ) -> Result<Decision> {
         let mut ob = Outbox::new();
-        ob.event(
-            ev_for(
-                ev::DECISION_REJECTED,
-                p,
-                repo,
-                d,
-                json!({
-                    "decision_id": d.id.to_string(),
-                    "from": "staged",
-                    "policy_revision": d.policy_revision,
-                }),
-            )
-            .reason(why.code.as_str()),
-        );
+        let mut payload = json!({
+            "decision_id": d.id.to_string(),
+            "from": "staged",
+            "policy_revision": d.policy_revision,
+        });
+        // The repository type's own code for its refusal (code review 9.2
+        // F348): a proxied file's refusal has no client to be told, so the
+        // event is where it is read.
+        if let Some(code) = why.detail.as_ref().and_then(|d| d["type_code"].as_str()) {
+            payload["type_code"] = json!(code);
+        }
+        ob.event(ev_for(ev::DECISION_REJECTED, p, repo, d, payload).reason(why.code.as_str()));
         // The rejected file no longer claims its name in the virtuals
         // listing the repository (story 1.3 F2).
         let virtuals = self.store.virtuals_with_member(repo.id).await?;

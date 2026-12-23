@@ -281,3 +281,44 @@ pub async fn leases_filter_by_pool<S: Store>(s: &S) {
         None
     );
 }
+
+/// Story 9.2 (code review 9.1 F152): tokens of the swept kinds that
+/// expired before the cut-off go, revoked or not; younger ones, other
+/// kinds and tokens without an expiry stay, and so do their events.
+pub async fn expired_tokens_are_swept_by_kind<S: Store>(s: &S) {
+    let alice = user("alice");
+    s.insert_user(&alice, outbox(vec![]), T0).await.unwrap();
+    let mk = |kind: &str, hash: &str, expires: Option<i64>| {
+        let mut t = token(&alice, hash);
+        t.kind = kind.to_owned();
+        t.expires_at = expires;
+        t
+    };
+    let old = mk("julia_access", "h-old", Some(T0 + 10));
+    let young = mk("julia_access", "h-young", Some(T0 + 1_000));
+    let personal = mk("personal", "h-personal", Some(T0 + 10));
+    let forever = mk("hub_job", "h-forever", None);
+    let tp = mk("trusted_publishing", "h-tp", Some(T0 + 20));
+    for t in [&old, &young, &personal, &forever, &tp] {
+        s.insert_token(t, outbox(vec![token_event(t, "token.issued")]), T0)
+            .await
+            .unwrap();
+    }
+    s.revoke_token(tp.id, &Principal::bootstrap_admin(), outbox(vec![]), T0 + 1)
+        .await
+        .unwrap();
+    let kinds = ["julia_access", "trusted_publishing", "hub_job"];
+    assert_eq!(s.sweep_expired_tokens(&kinds, T0 + 500).await.unwrap(), 2);
+    assert!(s.token(old.id).await.unwrap().is_none());
+    assert!(s.token(tp.id).await.unwrap().is_none());
+    for kept in [&young, &personal, &forever] {
+        assert!(s.token(kept.id).await.unwrap().is_some(), "{}", kept.kind);
+    }
+    assert_eq!(s.sweep_expired_tokens(&kinds, T0 + 500).await.unwrap(), 0);
+    assert_eq!(s.sweep_expired_tokens(&[], T0 + 5_000).await.unwrap(), 0);
+    let events = s.events_after(0, 100, None, None).await.unwrap();
+    assert!(
+        events.iter().any(|e| e.subject_id == old.id.to_string()),
+        "the swept token's events stay"
+    );
+}

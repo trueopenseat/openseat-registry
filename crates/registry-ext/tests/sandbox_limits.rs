@@ -89,6 +89,7 @@ fn upload() -> UploadInput {
         filename: "demo-1.0.tar.gz".into(),
         size: 1,
         source: Default::default(),
+        upstream_meta: None,
     }
 }
 
@@ -98,6 +99,7 @@ fn ctx() -> RenderCtx {
         public_url: "http://x".into(),
         repo_id: String::new(),
         params: Default::default(),
+        upstream_index: None,
     }
 }
 

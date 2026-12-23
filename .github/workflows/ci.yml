@@ -339,6 +339,10 @@ jobs:
       # registry, Pkg server protocol, julia_refresh tokens, no git.
       - name: Julia repositories (story 9.1) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test julia --locked
+      # Story 9.2 crit 1-4 (E09 R5, R6): the General proxy over a fixture
+      # Pkg server, virtual registries with shadowing, dated views.
+      - name: Julia proxy, virtuals and dated views (story 9.2) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test julia_proxy --locked
       - name: Auth reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -357,8 +361,12 @@ jobs:
   # through an expired access token and its refresh, Pkg.update to a new
   # version and the uniform 401 against a private registry, on SQLite and
   # Postgres 18; with the compat-range check and the 50 General tarball
-  # tree hashes (from pkg.julialang.org). REGISTRY_TEST_REQUIRE_JULIA makes
-  # a missing or other Julia a failure rather than a run not made.
+  # tree hashes (from pkg.julialang.org). Story 9.2: Pkg.add through the
+  # General proxy (artifact, build version), from each member of a virtual,
+  # from a dated view, hold versus Pkg's tries, a quarantined artifact, and
+  # the recorded General registry sample read by Pkg as General reads.
+  # REGISTRY_TEST_REQUIRE_JULIA makes a missing or other Julia a failure
+  # rather than a run not made.
   julia-clients:
     runs-on: ubuntu-24.04
     services:

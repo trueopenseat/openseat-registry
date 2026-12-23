@@ -404,6 +404,18 @@ pub struct PypiCfg {
     pub proxy: ProxyTimingCfg,
 }
 
+/// `[julia]` (E09 story 9.2): the `julia` repository type's installation
+/// settings.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct JuliaCfg {
+    /// `[julia.proxy]`: defaults of every `julia` proxy (its upstream
+    /// registry read again when older than `metadata_refresh` and asked
+    /// for, and every `sync` with nobody asking), each overridable by the
+    /// repository's `proxy.metadata_refresh` and `proxy.sync`.
+    pub proxy: ProxyTimingCfg,
+}
+
 /// `[proxy]`: the shortest metadata refresh and sync cadence a proxy
 /// repository may set; a shorter one is refused (F22).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -891,6 +903,8 @@ pub struct Config {
     pub first_fetch: FirstFetchCfg,
     /// `[pypi]` (E07).
     pub pypi: PypiCfg,
+    /// `[julia]` (E09 story 9.2).
+    pub julia: JuliaCfg,
     /// `[proxy]` (E07 story 7.1 review F22): limits on what a proxy
     /// repository may set.
     pub proxy: ProxyCfg,
@@ -1100,7 +1114,7 @@ pub const FEDERATION_ALGORITHMS: &[&str] = &["RS256", "RS384", "RS512", "ES256",
 
 /// `[auth.tokens]` (owner ruling OQ-38: personal tokens have no expiry
 /// unless one is asked for; an installation maximum applies when set).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TokensCfg {
     /// The longest a personal token may live; absent = no maximum. When
@@ -1113,6 +1127,21 @@ pub struct TokensCfg {
     /// `expires_in` gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub julia_refresh_max_ttl: Option<Dur>,
+    /// E09 story 9.2 (code review 9.1 F152): how long a token of a kind
+    /// whose expiry is mandatory (`julia_access`, `trusted_publishing`,
+    /// `hub_job`) is kept once expired; the scheduler deletes it then (its
+    /// events stay). Default 30 days.
+    pub expired_retention: Dur,
+}
+
+impl Default for TokensCfg {
+    fn default() -> Self {
+        Self {
+            personal_max_ttl: None,
+            julia_refresh_max_ttl: None,
+            expired_retention: Dur::secs(30 * 86_400),
+        }
+    }
 }
 
 fn default_scopes() -> Vec<String> {
@@ -1366,6 +1395,11 @@ impl Config {
             ),
             ("pypi.proxy.sync", self.pypi.proxy.sync),
             (
+                "julia.proxy.metadata_refresh",
+                self.julia.proxy.metadata_refresh,
+            ),
+            ("julia.proxy.sync", self.julia.proxy.sync),
+            (
                 "cran.proxy.metadata_refresh",
                 self.cran.proxy.metadata_refresh,
             ),
@@ -1522,6 +1556,11 @@ impl Config {
                 // would issue every default token already expired.
                 return Err(invalid(key, "at least 1m (or absent for no maximum)"));
             }
+        }
+        if self.auth.tokens.expired_retention.0 < Duration::from_secs(3600) {
+            // An expired token is still shown (and audited by id) for a
+            // while: never swept the moment it expires.
+            return Err(invalid("auth.tokens.expired_retention", "at least 1h"));
         }
         let f = &self.auth.federation;
         if f.ci_max_ttl.0 < Duration::from_secs(60) || f.ci_max_ttl.0 > Duration::from_secs(15 * 60)

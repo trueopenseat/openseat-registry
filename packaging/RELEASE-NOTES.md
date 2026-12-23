@@ -93,3 +93,14 @@
   npm to 11 or later or to publish without `--provenance`.
 - Only Rekor v1 `dsse` transparency entries are verified. Rekor v2 entries
   and RFC 3161 timestamps are refused with reason `unsupported`.
+- **Julia: the gate holds only for clients that can reach the registry
+  alone.** Pkg installs a held or quarantined artifact from its
+  `Artifacts.toml` download URLs, and git-clones General from GitHub when a
+  fresh depot's first `/registries` read fails. Limit the egress of
+  machines that run Pkg to the registry host, and include `artifact-*` in
+  any Julia allowlist. See README.md, "Julia proxies".
+- **Julia: a General proxy's first sync is measured at fixture scale
+  only.** Sync a new General proxy before clients use it.
+- **Julia: shadowing in a virtual is a listing rule.** The virtual's
+  registry leaves out a public package that stands in for a private one,
+  but its bytes stay reachable by path to a client that has its tree hash.
