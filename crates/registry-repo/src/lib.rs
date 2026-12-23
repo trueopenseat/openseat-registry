@@ -1571,6 +1571,35 @@ impl<S: Store + Send + Sync> Repos<S> {
                 "no such file in this repository",
             )
         })?;
+        // E06 story 6.4 (code review 6.4 F2, F3): a name with alternates
+        // (a built binary's) is never an upstream file, so it is resolved
+        // here only, with no first fetch: the first of it and its
+        // alternates the repository holds as a member is served (the
+        // rule the type's render lists by); when none is, the name's own
+        // answer (a quarantine of the built binary names its reason; a
+        // refused alternate stays unnamed: the source fallback applies).
+        let alternates = t.alternates(filename);
+        if !alternates.is_empty() {
+            for name in std::iter::once(filename.to_owned()).chain(alternates) {
+                if self
+                    .store
+                    .open_member_file(repo.id, &package, version, &name)
+                    .await?
+                    .is_some()
+                {
+                    return self
+                        .lifecycle
+                        .resolve_download(repo, &package, version, &name, range)
+                        .await
+                        .map(|d| Served::Blob(Box::new(d)));
+                }
+            }
+            return self
+                .lifecycle
+                .resolve_download(repo, &package, version, filename, range)
+                .await
+                .map(|d| Served::Blob(Box::new(d)));
+        }
         if repo.kind == RepoKind::Proxy {
             return self
                 .proxy_download(repo, &t, &package, version, filename, range, head)
@@ -1580,6 +1609,40 @@ impl<S: Store + Send + Sync> Repos<S> {
             .resolve_download(repo, &package, version, filename, range)
             .await
             .map(|d| Served::Blob(Box::new(d)))
+    }
+
+    /// A download from a dated view of `repo` at `seq` (AD-17, AD-30),
+    /// with the type's alternates (E06 story 6.4): the first of the name
+    /// and its alternates that was a member at `seq` is served, so a
+    /// snapshot keeps the bytes it listed; else the name's own answer.
+    pub(crate) async fn download_at(
+        &self,
+        repo: &Repository,
+        (package, version, filename): (&str, &str, &str),
+        seq: i64,
+        range: Option<ByteRange>,
+    ) -> Result<Served> {
+        let alternates = self.repo_type(repo)?.alternates(filename);
+        if !alternates.is_empty() {
+            for name in std::iter::once(filename.to_owned()).chain(alternates) {
+                if self
+                    .store
+                    .member_file_at(repo.id, package, version, &name, seq)
+                    .await?
+                    .is_some()
+                {
+                    return self
+                        .lifecycle
+                        .resolve_download_at(repo, (package, version, &name), seq, range)
+                        .await
+                        .map(|dl| Served::Blob(Box::new(dl)));
+                }
+            }
+        }
+        self.lifecycle
+            .resolve_download_at(repo, (package, version, filename), seq, range)
+            .await
+            .map(|dl| Served::Blob(Box::new(dl)))
     }
 
     /// Records that a download of `package` `version` wanted `wanted` (a

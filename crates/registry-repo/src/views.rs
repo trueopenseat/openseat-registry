@@ -920,21 +920,13 @@ impl<S: Store + Send + Sync> Repos<S> {
                 if at.settings.allows(&package) {
                     for m in at.members {
                         if self.dated_holds(&m, &package, d.last_seq).await? {
-                            return self
-                                .lifecycle
-                                .resolve_download_at(&m.repo, file, d.last_seq, range)
-                                .await
-                                .map(|dl| Served::Blob(Box::new(dl)));
+                            return self.download_at(&m.repo, file, d.last_seq, range).await;
                         }
                     }
                 }
                 Err(no_file())
             }
-            (View::Dated(d), _) => self
-                .lifecycle
-                .resolve_download_at(repo, file, d.last_seq, range)
-                .await
-                .map(|dl| Served::Blob(Box::new(dl))),
+            (View::Dated(d), _) => self.download_at(repo, file, d.last_seq, range).await,
             (View::Live, _) => {
                 let v = RepoSettings::parse(repo.kind, &repo.config)?;
                 if !v.allows(&package) {

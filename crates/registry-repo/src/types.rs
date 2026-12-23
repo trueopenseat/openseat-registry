@@ -1815,9 +1815,11 @@ pub trait RepoType: Send + Sync + 'static {
         false
     }
     /// Native only (E06 story 6.4): the stored file names a download of
-    /// `filename` falls back to, in order, when the repository has no
-    /// file of that name (`artifact.not_found`; any other answer, a
-    /// quarantine, is final). The `cran` type serves an imported binary
+    /// `filename` may serve instead, in order. A name with alternates is
+    /// resolved locally only (never fetched from an upstream): the first
+    /// of the name and its alternates that is a member (of the view) is
+    /// served; when none is, the name's own answer. A type's render must
+    /// list by the same rule. The `cran` type serves an imported binary
     /// behind the canonical name of a built one. None by default.
     fn alternates(&self, _filename: &str) -> Vec<String> {
         Vec::new()
