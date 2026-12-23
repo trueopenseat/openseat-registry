@@ -112,6 +112,24 @@ async fn settle(reg: &Reg) {
     reg.settle().await;
 }
 
+/// Waits (bounded: 30 s) until the hour's own `build.import` (queued by
+/// housekeeping once a source is usable and a public proxy exists) has
+/// run, so a test's own runs are not raced by it; then settles.
+async fn hour_job_done(reg: &Reg) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !reg.jobs("build.import").await.iter().any(|j| {
+        j["state"] == "done" && !j["idempotency_key"].as_str().unwrap_or("").contains("run")
+    }) {
+        assert!(
+            Instant::now() < end,
+            "{:#?}",
+            reg.jobs("build.import").await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    settle(reg).await;
+}
+
 /// Runs the imports now and waits until they and what they staged settle.
 async fn import_now(reg: &Reg) -> i64 {
     let r = reg.post("/api/v1/builds/imports", json!({})).await;
@@ -327,6 +345,135 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         let anon = reg.get(SOURCES).await;
         assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+
+        // Code review 6.4 (I1): a check holds for the kind and URL it was
+        // made for. Re-pointing an enabled source elsewhere is refused and
+        // changes nothing; saving it re-pointed clears the check and the
+        // source is saved disabled, audited as such.
+        let os = format!("{SOURCES}/os");
+        let seq = reg.last_seq().await;
+        let r = reg.admin_get(&os).await.json();
+        assert_eq!(r["terms_check"]["kind"], "openseat", "{r}");
+        assert_eq!(r["terms_check"]["url"], "https://other.example/acme/cran");
+        for body in [
+            json!({ "kind": "r-universe", "url": "https://cran.r-universe.dev", "enabled": true }),
+            json!({ "kind": "openseat", "url": "https://another.example/acme/cran", "enabled": true }),
+            json!({ "kind": "posit-ppm", "url": "https://other.example/acme/cran", "enabled": true }),
+        ] {
+            let r = put_json(&reg, &os, body.clone()).await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "{body}: {}", r.json());
+            assert_eq!(r.json()["code"], "config.terms_check_missing");
+            assert_eq!(
+                r.json()["detail"]["reason"],
+                "kind_or_url_changed",
+                "{}",
+                r.json()
+            );
+        }
+        let kept = reg.admin_get(&os).await.json();
+        assert_eq!(
+            (
+                &kept["enabled"],
+                &kept["url"],
+                &kept["terms_check"]["outcome"]
+            ),
+            (
+                &json!(true),
+                &json!("https://other.example/acme/cran"),
+                &json!("passed")
+            ),
+            "{kept}"
+        );
+        let r = put_json(
+            &reg,
+            &os,
+            json!({ "kind": "openseat", "url": "https://another.example/acme/cran" }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["enabled"], false);
+        assert_eq!(r.json()["terms_check"], Value::Null, "cleared");
+        let saved = events_of(&reg, seq, "import_source.saved").await;
+        assert_eq!(saved.len(), 1, "{saved:#?}");
+        assert_eq!(saved[0]["payload"]["terms_cleared"], true);
+        // A priority change keeps the check.
+        let r = put_json(
+            &reg,
+            &format!("{SOURCES}/ppm"),
+            json!({ "kind": "posit-ppm", "url": "https://p3m.dev/cran", "enabled": true, "priority": 7 }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["terms_check"]["outcome"], "passed");
+        // Code review 6.4 (I8): https only (http to a loopback host only).
+        for url in ["http://mirror.example/cran", "http://10.1.2.3/cran"] {
+            let r = put_json(
+                &reg,
+                &format!("{SOURCES}/plain"),
+                json!({ "kind": "openseat", "url": url }),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url}: {}", r.json());
+            assert_eq!(r.json()["detail"]["field"], "url");
+        }
+
+        // Code review 6.4 (V4): an authenticated caller who is not an
+        // installation admin (an organisation admin) is refused 403 on
+        // every route, and nothing is audited.
+        let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+        assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+        let u = reg
+            .post("/api/v1/users", json!({ "login": "orgadmin" }))
+            .await
+            .json();
+        let uid = u["id"].as_str().unwrap().to_owned();
+        let r = reg
+            .post(
+                &format!("/api/v1/users/{uid}/roles"),
+                json!({ "role": "admin", "resource": "default/*" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let t = reg
+            .post(
+                "/api/v1/tokens",
+                json!({ "kind": "personal", "name": "orgadmin", "owner": uid,
+                        "grants": [{ "action": "admin", "resource": "default/*" }] }),
+            )
+            .await;
+        assert_eq!(t.status, StatusCode::CREATED, "{}", t.json());
+        let token = t.json()["token"].as_str().unwrap().to_owned();
+        let seq = reg.last_seq().await;
+        let http = reqwest::Client::new();
+        let url = |p: &str| format!("{}{p}", reg.base);
+        let calls = [
+            http.get(url(SOURCES)),
+            http.get(url(&os)),
+            http.put(url(&os))
+                .header("content-type", "application/json")
+                .body(r#"{"kind":"openseat","url":"https://x.example"}"#),
+            http.post(url(&format!("{os}/terms-check")))
+                .header("content-type", "application/json")
+                .body(r#"{"outcome":"passed","reference":"x"}"#),
+            http.post(url("/api/v1/builds/imports"))
+                .header("content-type", "application/json")
+                .body("{}"),
+            http.get(url("/api/v1/builds/imports")),
+            http.delete(url("/api/v1/builds/imports?repository=default/cran")),
+        ];
+        for rb in calls {
+            let r = rb.bearer_auth(&token).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{:?}", r.url().path());
+        }
+        let after = reg.events(seq).await;
+        assert!(
+            !after.iter().any(|e| {
+                e["type"].as_str().is_some_and(|t| {
+                    t.starts_with("import_source.") || t.starts_with("binary.import")
+                })
+            }),
+            "{after:#?}"
+        );
         reg.stop().await;
     }
 }
@@ -342,12 +489,13 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
 async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
     for b in backends() {
         let up = CranUpstream::start().await;
+        let mut tarballs = std::collections::HashMap::new();
         for p in ["appa", "appb", "evilr", "secretpkg"] {
-            up.add_package(p, "1.0", "");
+            tarballs.insert(p, up.add_package(p, "1.0", ""));
         }
         let src = ImportUpstream::start().await;
         let appa = src.add_binary(&r_universe_dir("4.5"), "appa", "1.0", "4.5.1");
-        src.add_binary(&r_universe_dir("4.5"), "evilr", "1.0", "4.5.1");
+        let evilr = src.add_binary(&r_universe_dir("4.5"), "evilr", "1.0", "4.5.1");
         src.add_binary(&r_universe_dir("4.5"), "secretpkg", "1.0", "4.5.1");
         // Posit offers appb, and appa too: the r-universe source comes
         // first (priority), so appa is asked of it only.
@@ -437,6 +585,12 @@ async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
                     .unwrap_or_else(|| panic!("{pkg} {ty}: {evs:#?}"))
             };
             assert!(at("artifact.staged") < at("decision.published"), "{evs:#?}");
+            // Code review 6.4 (V2): this digest's own verdict, between.
+            assert!(
+                at("artifact.staged") < at("verdict.recorded")
+                    && at("verdict.recorded") < at("decision.published"),
+                "{pkg}: {evs:#?}"
+            );
             let staged = &evs[at("artifact.staged")];
             assert_eq!(staged["payload"]["source"], "import", "{staged}");
             // The canonical path and the PPM path for R's User-Agent.
@@ -504,18 +658,61 @@ async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
         assert_eq!(evil["state"], "quarantined", "{evil}");
         assert_eq!(evil["reason"], "policy.malicious");
         assert!(!text.contains("evilr"), "{text}");
+        // Code review 6.4 (I4): the canonical name holds no member, and
+        // the refused import is not named there (its own decision is);
+        // the PPM path still serves the published source.
         let got = reg.get(&binary_path("cran", "4.5", "evilr", "1.0")).await;
-        assert_eq!(got.status, StatusCode::FORBIDDEN);
-        assert_eq!(got.header("x-openseat-error"), Some("artifact.quarantined"));
+        assert_eq!(got.status, StatusCode::NOT_FOUND);
         assert!(!got.body.starts_with(&[0x1f, 0x8b]), "no archive bytes");
         let ppm = reg
             .get_with(&ppm_path("cran", "evilr", "1.0"), &[("user-agent", R45)])
             .await;
-        assert_ne!(ppm.header("x-package-type"), Some("binary"));
+        assert_eq!(ppm.status, StatusCode::OK, "the source is served");
+        assert_eq!(ppm.header("x-package-type"), Some("source"));
+        assert_eq!(&ppm.body, &tarballs["evilr"]);
+        // Code review 6.4 (V10): an exemption of the binary publishes it
+        // with basis `exemption`, still never `derived`; then it is listed
+        // and served.
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos/cran/exemptions",
+                json!({ "digest": evil["artifact"]["digest"], "finding": "MAL-2030-0001",
+                        "reason": "a false positive, reviewed", "expires_in": "7d" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let until = Instant::now() + Duration::from_secs(60);
+        let evil = loop {
+            let d = decision_of(&reg, "cran", "evilr", &imported_name("evilr", "1.0"))
+                .await
+                .unwrap();
+            if d["state"] == "published" {
+                break d;
+            }
+            assert!(Instant::now() < until, "never published: {d}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(evil["publish_basis"], "exemption", "{evil}");
+        assert_eq!(evil["derived_from"], Value::Null);
+        reg.settle().await;
+        let got = reg.get(&binary_path("cran", "4.5", "evilr", "1.0")).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, evilr);
 
         // INV-10: the private proxy's package was never asked for; every
         // request to the sources was a GET without a body.
         assert_eq!(src.hits("secretpkg"), 0, "{:?}", src.requests());
+        // Code review 6.4 (V9): no job, the hour's or an admin's, is ever
+        // queued for the private proxy.
+        let internal = repo_id(&reg, "internal").await.to_string();
+        let jobs = reg.jobs("build.import").await;
+        assert!(
+            !jobs.iter().any(|j| j["idempotency_key"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&internal)),
+            "{jobs:#?}"
+        );
         assert!(
             imports(&reg, "?repository=default/internal")
                 .await
@@ -523,6 +720,19 @@ async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
         );
         for (method, path, body) in src.requests() {
             assert_eq!((method.as_str(), body), ("GET", 0), "{path}");
+        }
+        // Code review 6.4 (V9): no credential of any kind went out.
+        for r in src.log() {
+            for (k, _) in &r.headers {
+                assert!(
+                    !matches!(
+                        k.as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    ),
+                    "{} sent {k}",
+                    r.path
+                );
+            }
         }
         // A second run asks for nothing already imported.
         let before = src.requests().len();
@@ -533,6 +743,19 @@ async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
             .cloned()
             .collect();
         assert!(again.is_empty(), "{again:?}");
+
+        // Code review 6.4 (B1): an imported binary is the registry's own;
+        // serving it never waits on, or fails with, the CRAN upstream.
+        up.stop();
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        let got = reg.get(&binary_path("cran", "4.5", "appa", "1.0")).await;
+        assert_eq!(got.status, StatusCode::OK, "with the upstream down");
+        assert_eq!(got.body, appa);
+        let ppm = reg
+            .get_with(&ppm_path("cran", "appa", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(ppm.header("x-package-type"), Some("binary"));
+        assert_eq!(ppm.body, appa);
         reg.stop().await;
     }
 }
@@ -587,7 +810,7 @@ fn spawn_down_adapter(reg: &Reg) -> tokio::sync::watch::Sender<bool> {
 async fn crit2_a_required_adapter_outage_quarantines_an_import_scanner_unavailable() {
     for b in backends() {
         let up = CranUpstream::start().await;
-        up.add_package("appa", "1.0", "");
+        let source = up.add_package("appa", "1.0", "");
         let src = ImportUpstream::start().await;
         src.add_binary(&r_universe_dir("4.5"), "appa", "1.0", "4.5.1");
         let binscan = format!(
@@ -630,9 +853,16 @@ async fn crit2_a_required_adapter_outage_quarantines_an_import_scanner_unavailab
             "never listed"
         );
         let got = reg.get(&binary_path("cran", "4.5", "appa", "1.0")).await;
-        assert_eq!(got.status, StatusCode::FORBIDDEN);
-        assert_eq!(got.header("x-openseat-error"), Some("artifact.quarantined"));
+        assert_eq!(got.status, StatusCode::NOT_FOUND);
         assert!(!got.body.starts_with(&[0x1f, 0x8b]), "no archive bytes");
+        // Code review 6.4 (I4, V6): the published source is still served
+        // on the PPM path.
+        let ppm = reg
+            .get_with(&ppm_path("cran", "appa", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(ppm.status, StatusCode::OK);
+        assert_eq!(ppm.header("x-package-type"), Some("source"));
+        assert_eq!(ppm.body, source);
         reg.stop().await;
     }
 }
@@ -780,6 +1010,45 @@ async fn crit3_crit4_built_over_imported_and_coverage_by_origin() {
             md.contains("R 4.5 covered by origin: built 1 (33.33 %), import:ru 1 (33.33 %)"),
             "{md}"
         );
+
+        // Code review 6.4 (B2, E9, I3, V5a): the built binary is
+        // quarantined next to the published import. The listing and the
+        // path agree: the import is listed and served (it has its own
+        // verdicts), so the key heals with no hand work.
+        let r = reg
+            .transition(built["id"].as_str().unwrap(), "quarantine")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(built["id"].as_str().unwrap(), "quarantined")
+            .await;
+        reg.settle().await;
+        let index = reg
+            .wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&imported)))
+            .await;
+        assert_eq!(index.matches("Package: appr\n").count(), 1, "{index}");
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK, "listed, so served");
+        assert_eq!(got.body, imported);
+        let ppm = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(ppm.header("x-package-type"), Some("binary"));
+        assert_eq!(ppm.body, imported);
+        // Code review 6.4 (V11): a quarantined import covers nothing.
+        let apps_import = decision_of(&reg, "cran", "apps", &imported_name("apps", "1.0"))
+            .await
+            .unwrap();
+        let r = reg
+            .transition(apps_import["id"].as_str().unwrap(), "quarantine")
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(apps_import["id"].as_str().unwrap(), "quarantined")
+            .await;
+        let report = reg.admin_get("/api/v1/builds/coverage").await.json();
+        let m = &report["targets"][0]["r_minors"][0];
+        assert_eq!(m["covered"], 1, "{m}");
+        assert_eq!(m["by_origin"]["built"]["covered"], 0, "{m}");
+        assert_eq!(m["by_origin"]["import:ru"]["covered"], 1, "{m}");
         reg.stop().await;
     }
 }
@@ -837,6 +1106,10 @@ async fn high_risk_100_imports_with_one_tampered_checksum() {
             up.add_package(n, "1.0", "");
             bytes.push(src.add_binary(&r_universe_dir("4.5"), n, "1.0", "4.5.1"));
         }
+        // Code review 6.4 (E4): a file the index gives no MD5sum for.
+        up.add_package("nosum", "1.0", "");
+        src.add_binary(&r_universe_dir("4.5"), "nosum", "1.0", "4.5.1");
+        src.drop_md5(&r_universe_dir("4.5"), "nosum", "1.0");
         let tampered = "pkg042";
         src.tamper(
             &r_universe_dir("4.5"),
@@ -846,9 +1119,12 @@ async fn high_risk_100_imports_with_one_tampered_checksum() {
         );
         let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
         sched::proxy(&reg, "cran", &up.url).await;
-        fetch_sources(&reg, "cran", &names).await;
+        let mut all = names.clone();
+        all.push("nosum".to_owned());
+        fetch_sources(&reg, "cran", &all).await;
         enable(&reg, "ru", "r-universe", &src.url, 10).await;
         let seq = reg.last_seq().await;
+        hour_job_done(&reg).await;
         import_now(&reg).await;
 
         let recorded = imports(&reg, "").await;
@@ -910,11 +1186,435 @@ async fn high_risk_100_imports_with_one_tampered_checksum() {
         assert_eq!(audit["backed_share"], 1.0, "{audit}");
         assert_eq!(audit["unbacked"], json!([]), "{audit}");
         assert_eq!(audit["complete"], true);
-        // The tampered file is not asked for again.
-        let before = src.hits(&format!("{tampered}_1.0.tar.gz"));
+        // Code review 6.4 (V8): every one backed by its own verdicts.
+        assert_eq!(audit["by_basis"]["derived_backed"], 0, "{audit}");
+        // The file without an MD5sum is neither fetched nor recorded.
+        assert_eq!(src.hits("nosum_1.0.tar.gz"), 0);
+        assert!(!recorded.iter().any(|i| i["package"] == "nosum"));
+        // The tampered file is not asked for again while the index gives
+        // the same MD5sum; the index itself is read conditionally (E1).
+        let file = format!("{tampered}_1.0.tar.gz");
+        let before = src.hits(&file);
         assert_eq!(before, 1);
+        let log_from = src.log().len();
         import_now(&reg).await;
-        assert_eq!(src.hits(&format!("{tampered}_1.0.tar.gz")), before);
+        assert_eq!(src.hits(&file), before);
+        let reads: Vec<_> = src.log()[log_from..]
+            .iter()
+            .filter(|r| r.path.ends_with("/PACKAGES"))
+            .cloned()
+            .collect();
+        assert!(!reads.is_empty());
+        for r in &reads {
+            assert_eq!(r.status, 304, "{r:?}");
+            assert!(r.headers.iter().any(|(k, _)| k == "if-none-match"), "{r:?}");
+        }
+        // Code review 6.4 (B9): an admin clears the refusal; the next run
+        // asks again (and refuses again: the bytes still differ).
+        let seq = reg.last_seq().await;
+        let r = reg
+            .send(
+                reqwest::Client::new()
+                    .delete(format!(
+                        "{}/api/v1/builds/imports?repository=default/cran&source=ru&filename={}",
+                        reg.base,
+                        imported_name(tampered, "1.0")
+                    ))
+                    .bearer_auth(&reg.token),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(r.json()["deleted"], 1);
+        assert_eq!(events_of(&reg, seq, "binary.import_reset").await.len(), 1);
+        import_now(&reg).await;
+        assert_eq!(src.hits(&file), before + 1);
+        let again = imports(&reg, "?outcome=refused").await;
+        assert_eq!(again.len(), 1, "{again:#?}");
+        assert_eq!(again[0]["asked_md5"], md5_hex(&bytes[42]));
+        // The source rebuilds the file (its index's MD5sum changes): it is
+        // asked again and imported.
+        let rebuilt = src.add_binary(&r_universe_dir("4.5"), tampered, "1.0", "4.5.2");
+        import_now(&reg).await;
+        assert_eq!(src.hits(&file), before + 2);
+        let got = reg.get(&binary_path("cran", "4.5", tampered, "1.0")).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, rebuilt);
+        assert!(imports(&reg, "?outcome=refused").await.is_empty());
+        reg.stop().await;
+    }
+}
+
+/// Waits (bounded: 60 s) until `check` holds.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !check() {
+        assert!(Instant::now() < end, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The repository id of `name` in `default`.
+async fn repo_id(reg: &Reg, name: &str) -> registry_types::id::RepoId {
+    reg.admin_get(&format!("/api/v1/orgs/default/repos/{name}"))
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Code review 6.4 (V1, INV-4): while an imported binary's required scan
+/// is pending (no adapter answers it), it is neither listed nor served at
+/// the canonical or the PPM path; once the adapter answers, it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit2_an_import_is_neither_listed_nor_served_while_its_scan_is_pending() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let source = up.add_package("appa", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let appa = src.add_binary(&r_universe_dir("4.5"), "appa", "1.0", "4.5.1");
+        let binscan = format!(
+            "\n[scanners.binscan]\nrequired = true\nmedia_types = [\"{}\"]\negress = \"none\"\n",
+            sched::BIN_MT
+        );
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, &binscan, None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appa".into()]).await;
+        reg.wait_file_state("cran", "appa", "1.0", "published")
+            .await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        let r = reg.post("/api/v1/builds/imports", json!({})).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+        let file = imported_name("appa", "1.0");
+        let end = Instant::now() + Duration::from_secs(60);
+        let d = loop {
+            if let Some(d) = decision_of(&reg, "cran", "appa", &file).await {
+                break d;
+            }
+            assert!(Instant::now() < end, "never staged");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // Pending: checked over a while, as a render would have run by now.
+        for _ in 0..10 {
+            let d = decision_of(&reg, "cran", "appa", &file).await.unwrap();
+            assert!(
+                d["state"] != "published" && d["state"] != "quarantined",
+                "still pending: {d}"
+            );
+            let index = reg.get(&bin_index("cran")).await;
+            assert!(
+                !String::from_utf8_lossy(&index.body).contains("Package: appa"),
+                "not listed while pending"
+            );
+            let got = reg.get(&binary_path("cran", "4.5", "appa", "1.0")).await;
+            assert_eq!(got.status, StatusCode::NOT_FOUND, "{d}");
+            assert!(!got.body.starts_with(&[0x1f, 0x8b]));
+            let ppm = reg
+                .get_with(&ppm_path("cran", "appa", "1.0"), &[("user-agent", R45)])
+                .await;
+            assert_eq!(ppm.header("x-package-type"), Some("source"));
+            assert_eq!(ppm.body, source);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_ne!(d["state"], "published");
+        // The adapter answers: published, then listed and served.
+        let client = std::sync::Arc::new(registry_worker_kit::HttpLeaseClient::new(
+            &reg.base, &reg.token,
+        ));
+        let adapter = registry_testkit::StubAdapter::new(client, "binscan", "1", "binscan")
+            .scripted(registry_testkit::Script {
+                verdict: Some("clean".into()),
+                ..Default::default()
+            });
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(adapter.run(rx));
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let d = decision_of(&reg, "cran", "appa", &file).await.unwrap();
+            if d["state"] == "published" {
+                break;
+            }
+            assert!(Instant::now() < end, "never published: {d}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        reg.wait_text(&bin_index("cran"), |t| t.contains("Package: appa"))
+            .await;
+        let got = reg.get(&binary_path("cran", "4.5", "appa", "1.0")).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, appa);
+        let _ = stop.send(true);
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.4 (B3, B4, B8, V7): a run holds a cluster-wide lease on
+/// its repository (a run elsewhere holding it leaves the work), and checks
+/// again before each file that its source is still usable and the
+/// repository still public: a terms check failed mid-run, or the
+/// repository made private mid-run, stops the asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stops_asking_once_its_source_or_repository_no_longer_qualifies() {
+    use registry_store::LeaseRepo;
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let names = ["appa", "appb", "appc", "appd"];
+        let src = ImportUpstream::start().await;
+        for p in names {
+            up.add_package(p, "1.0", "");
+            src.add_binary(&r_universe_dir("4.5"), p, "1.0", "4.5.1");
+        }
+        // Away from an hour's end: the hour's own job is consumed below.
+        let now = registry_types::time::now_ms();
+        let at = now - now.rem_euclid(3_600_000) + 60_000;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", Some(at)).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        let all: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        fetch_sources(&reg, "cran", &all).await;
+        let lease = format!("build.import:{}", repo_id(&reg, "cran").await);
+        let store = reg.state().store.clone();
+        let clock = reg.state().clock.clone();
+        // Another replica's run holds the lease: this one's runs (the
+        // hour's, then an admin's) leave it the work.
+        assert!(
+            store
+                .acquire_lease(&lease, "elsewhere", 120_000, clock.now())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        // The hour's own job (queued by housekeeping) runs, and leaves it.
+        hour_job_done(&reg).await;
+        import_now(&reg).await;
+        assert!(src.requests().is_empty(), "{:?}", src.requests());
+        assert!(imports(&reg, "").await.is_empty());
+        store
+            .release_lease(&lease, "elsewhere", clock.now())
+            .await
+            .unwrap();
+
+        // The terms check fails while appa's file is on its way.
+        let gate = src.hold("appa_1.0.tar.gz");
+        let r = reg.post("/api/v1/builds/imports", json!({})).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+        until("appa asked", || src.arrived("appa_1.0.tar.gz") == 1).await;
+        let r = reg
+            .post(
+                &format!("{SOURCES}/ru/terms-check"),
+                json!({ "outcome": "failed", "reference": "LEGAL-9" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        gate.notify_waiters();
+        settle(&reg).await;
+        for p in ["appb", "appc", "appd"] {
+            assert_eq!(src.arrived(&format!("{p}_1.0.tar.gz")), 0, "{p}");
+        }
+
+        // Passed again; the repository is made private while appb's file
+        // is on its way.
+        let r = reg
+            .post(
+                &format!("{SOURCES}/ru/terms-check"),
+                json!({ "outcome": "passed", "reference": "LEGAL-10" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        let r = put_json(
+            &reg,
+            &format!("{SOURCES}/ru"),
+            json!({ "kind": "r-universe", "url": src.url, "enabled": true, "priority": 10 }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let gate = src.hold("appb_1.0.tar.gz");
+        let r = reg.post("/api/v1/builds/imports", json!({})).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+        until("appb asked", || src.arrived("appb_1.0.tar.gz") == 1).await;
+        let repo = reg
+            .admin_get("/api/v1/orgs/default/repos/cran")
+            .await
+            .json();
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/cran",
+                json!({ "revision": repo["revision"], "visibility": "private" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        gate.notify_waiters();
+        settle(&reg).await;
+        for p in ["appc", "appd"] {
+            assert_eq!(src.arrived(&format!("{p}_1.0.tar.gz")), 0, "{p}");
+        }
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.4 (E5): a file whose source sends its headers and then
+/// nothing is given up after `[build] import_stall`, recorded nowhere;
+/// the rest of the run goes on, and the next run asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_stalls_is_given_up_for_the_run() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let src = ImportUpstream::start().await;
+        let mut bytes = Vec::new();
+        for p in ["appa", "appb"] {
+            up.add_package(p, "1.0", "");
+            bytes.push(src.add_binary(&r_universe_dir("4.5"), p, "1.0", "4.5.1"));
+        }
+        // Code review 6.4 (I13e): bytes the type refuses (built for R 4.4,
+        // offered for 4.5) are refused under the type's code, audited.
+        up.add_package("appw", "1.0", "");
+        src.add_binary(&r_universe_dir("4.5"), "appw", "1.0", "4.4.1");
+        src.stall("appa_1.0.tar.gz");
+        let build = format!("{POLICY}\nimport_stall = \"1s\"");
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appa".into(), "appb".into(), "appw".into()]).await;
+        let seq = reg.last_seq().await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        hour_job_done(&reg).await;
+        import_now(&reg).await;
+        let got: Vec<_> = imports(&reg, "")
+            .await
+            .iter()
+            .map(|i| {
+                (
+                    i["package"].as_str().unwrap().to_owned(),
+                    i["outcome"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("appb".to_owned(), json!("imported")),
+                ("appw".to_owned(), json!("refused"))
+            ],
+            "{got:?}"
+        );
+        let refused = events_of(&reg, seq, "binary.import_refused").await;
+        assert_eq!(refused.len(), 1, "{refused:#?}");
+        assert_eq!(refused[0]["reason"], "artifact.invalid", "{}", refused[0]);
+        assert_eq!(
+            refused[0]["payload"]["filename"],
+            imported_name("appw", "1.0")
+        );
+        src.unstall();
+        import_now(&reg).await;
+        let got = reg.get(&binary_path("cran", "4.5", "appa", "1.0")).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, bytes[0]);
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.4 (B7, E10): only each package's current source version
+/// (newest, not yanked) is imported for, not every version held.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_current_version_of_a_package_is_imported_for() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appv", "1.0", "");
+        up.add_package("appv", "2.0", "");
+        let src = ImportUpstream::start().await;
+        src.add_binary(&r_universe_dir("4.5"), "appv", "1.0", "4.5.1");
+        let v2 = src.add_binary(&r_universe_dir("4.5"), "appv", "2.0", "4.5.1");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appv".into()]).await;
+        reg.get("/default/cran/src/contrib/Archive/appv/appv_1.0.tar.gz")
+            .await;
+        reg.wait_file_state("cran", "appv", "1.0", "published")
+            .await;
+        reg.wait_file_state("cran", "appv", "2.0", "published")
+            .await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        assert_eq!(src.hits("appv_1.0.tar.gz"), 0, "{:?}", src.requests());
+        assert_eq!(src.hits("appv_2.0.tar.gz"), 1);
+        let got = reg.get(&binary_path("cran", "4.5", "appv", "2.0")).await;
+        assert_eq!(got.body, v2);
+        // Code review 6.4 (V10): a policy change re-decides the import,
+        // which stays on its verdicts, never `derived`.
+        let r = reg
+            .send(
+                reg.http
+                    .put(format!(
+                        "{}/api/v1/orgs/default/repos/cran/policy",
+                        reg.base
+                    ))
+                    .bearer_auth(&reg.token)
+                    .header("content-type", "application/toml")
+                    .body("api = 1\n[review]\npackages = [\"zz-none*\"]\n"),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let rev = r.json()["effective_revision"].as_str().unwrap().to_owned();
+        let file = imported_name("appv", "2.0");
+        let end = Instant::now() + Duration::from_secs(60);
+        let d = loop {
+            let d = decision_of(&reg, "cran", "appv", &file).await.unwrap();
+            if d["policy_revision"] == rev.as_str() {
+                break d;
+            }
+            assert!(Instant::now() < end, "never re-decided: {d}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(d["state"], "published", "{d}");
+        assert_eq!(d["publish_basis"], "verdicts", "{d}");
+        assert_eq!(d["derived_from"], Value::Null);
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.4 (V5b, INV-3): a dated view keeps the bytes it listed.
+/// The import serves `appr` on a day that then closes; the build lands the
+/// next day. The live path serves the built binary, the day's view still
+/// the imported one, with the imported MD5sum in its `PACKAGES`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dated_view_keeps_the_imported_binary_it_listed() {
+    const DAY: &str = "2030-04-14";
+    const HOUR: i64 = 3_600_000;
+    let midnight = registry_types::time::parse_utc_date(DAY).unwrap();
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", Some(midnight + 22 * HOUR)).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        let got = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(got.header("x-package-type"), Some("source"));
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let live = binary_path("cran", "4.5", "appr", "1.0");
+        assert_eq!(reg.get(&live).await.body, imported);
+        clock.set(midnight + 24 * HOUR + HOUR / 2);
+        reg.wait_closed(DAY).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        assert_eq!(sched::run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        reg.settle().await;
+        let got = reg.get(&live).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_ne!(got.body, imported, "live: the built binary");
+        let dated = live.replace("/default/cran/", &format!("/default/cran@{DAY}/"));
+        let got = reg.get(&dated).await;
+        assert_eq!(got.status, StatusCode::OK, "{dated}");
+        assert_eq!(got.body, imported, "the day's view: the bytes it listed");
+        let index = reg
+            .get(&bin_index("cran").replace("/default/cran/", &format!("/default/cran@{DAY}/")))
+            .await;
+        let index = String::from_utf8_lossy(&index.body).into_owned();
+        assert!(index.contains(&md5_hex(&imported)), "{index}");
         reg.stop().await;
     }
 }
