@@ -95,9 +95,12 @@
   `registry.build.infrastructure_attempts` (lease losses and runner
   failures of the last 24 hours, even when a retry then built). Upgrade the
   registry before its runners: a 6.3 runner's failure carries `rule`, which
-  an older registry refuses. See README.md, "Build coverage report". The
-  OKR-2 reference run (top 5,000 on Ubuntu 24.04 x86_64) and its triage are
-  the owner's pre-ship step; this release ships the tooling only.
+  an older registry refuses (the runner then posts it again with the rule in
+  its message). A report over fewer than 5,000 ranked names is marked
+  fixture scale and gives no verdict. See README.md, "Build coverage
+  report". The OKR-2 reference run (top 5,000 on Ubuntu 24.04 x86_64) and
+  its triage are the owner's pre-ship step; this release ships the tooling
+  only.
 
 - **A release can be half-published.** An attestation that fails verification
   refuses the one upload request that carried it, never the whole release.

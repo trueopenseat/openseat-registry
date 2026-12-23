@@ -396,7 +396,19 @@ untriaged failures below 3 % of attempted builds.
 triage, the evidence export and the install sample on fixtures (a recorded
 cranlogs top 100 and its real 141-package closure). The reference run on
 the real top 5,000 and the triage of its failures are the project owner's
-pre-ship step (spine pre-ship gate "build coverage report"), below.
+pre-ship step (spine pre-ship gate "build coverage report"), below. A
+report whose ranking names fewer than 5,000 packages (or `top` below
+5,000) says "fixture scale" and gives no OKR-2 or counter-metric verdict
+(`ranking.scale = "fixture"`, `passable: null`): it is not RC evidence.
+
+**Upgrade order.** Upgrade the registries before their runners. A runner of
+this release names each failure's rule (`failure.rule`), which a registry
+of an earlier release refuses; the runner then posts the failure again with
+the rule folded into its message (`runner.rule_refused` in its log), so
+the failure is still recorded, but the registry shows no rule. A node of
+an earlier release that plans builds on the migrated schema writes no
+build subject; the retry sweep writes the missing ones each minute
+(`build.subjects_filled` in the log).
 
 ### Importing the ranking snapshot
 
@@ -439,10 +451,19 @@ so a reader can redo it.
    .example). `[build] max_concurrent` caps the builds at once,
    `daily_cpu_hours` the spend (unset: no budget).
 3. Wait for the day's `build.rank` (housekeeping queues it once a UTC day):
-   it fetches the ranked packages not yet held (100 a run) and plans each
-   with its closure. Follow `registry.build.coverage{target,r_minor}` and
+   it fetches the ranked packages not yet held and plans each with its
+   closure. Follow `registry.build.coverage{target,r_minor}` and
    `registry.jobs.queue_depth{kind="build"}`; the run is complete when the
    queue is empty and the report's `not_yet_built` count stops falling.
+   Two limits of this release shape the run (story 6.3 review, decision
+   F421 open): `build.rank` fetches at most 100 ranked packages a day, so a
+   fresh proxy needs about 50 days to fetch a top 5,000; and the proxy's
+   `top_list` ranks only until its oldest recorded download is 30 days old,
+   after which the ranked tier follows the proxy's own downloads, not the
+   snapshot. Until F421 is ruled, have the top 5,000 held before the run
+   (fetched through the proxy, for example by an `install.packages` of the
+   ranking's names against it, or uploaded to a hosted repository built
+   for the target), so every ranked package is planned on the first day.
 4. Triage every failure (below) until untriaged failures are below 3 %.
 5. Export the evidence and run the install sample (below); keep both with
    the release candidate.
@@ -471,11 +492,22 @@ curl -fsS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' 
   "$REGISTRY/api/v1/builds/failures/<id>/triage"
 ```
 
-The triage is audited (`build.failure_triaged`, with the class, rule and
-note). A misclassification is corrected in the note; the rule it names is
-where the runner's rules change. A build that fails again after a retry is
-a new failure, untriaged again. `registry.build.untriaged_failures{target}`
-is untriaged failures of attempted builds over attempted builds.
+The triage is audited (`build.failure_triaged`, with the class, rule,
+note and the note it replaced). Two admins triaging the same failure at once
+do not overwrite each other blind: the second is checked against the note
+it read (409 `conflict.revision` if it kept changing). A misclassification
+is corrected in the note; the rule it names is where the runner's rules
+change. A build that fails again after a retry is a new failure, untriaged
+again. `registry.build.untriaged_failures{target}` is untriaged failures of
+attempted builds over attempted builds, counting each package's newest
+version on the target and R minor: a failure of a version a newer one
+supersedes is listed with `superseded: true` and counted in neither share.
+
+Builds dead for `infrastructure` are queued again after `[build]
+retry_after` (1 h), doubling per round up to `retry_max` (24 h), with no
+limit on rounds (decision F427 open); a build of a target, R minor or image
+no longer configured is not retried. The builds such a build blocked are
+planned again by every sweep until their plan has re-armed them.
 
 ### Lease losses
 
@@ -487,7 +519,9 @@ retry then built. The runner logs each heartbeat's round trip
 (`runner.heartbeat_slow` past half its interval, `runner.heartbeat_unanswered`
 without an answer) and, when a heartbeat is refused, the registry's reason
 (`runner.lease_lost`, `reason` = `expired`, `fencing` or `ended`), which the
-registry logs too (`jobs.heartbeat_refused`).
+registry logs too (`jobs.heartbeat_refused`). Each heartbeat runs on its
+own task: one answered after its interval still renews the lease, while
+the next is sent on time; one older than the lease is dropped.
 
 ### RC evidence and the install sample
 
@@ -499,21 +533,35 @@ as `build-coverage-<date>-ranking-<snapshot date>.md` with the release
 candidate.
 
 The install sample checks that "covered" means "installs": 50 covered
-binaries per target and R minor, a stable pick for the snapshot's date,
-each installed in a clean container of the target's R image from the
-repository's binary path and loaded:
+binaries per target and R minor, a stable pick for the snapshot's date
+(each package's newest version with a binary), each installed in a clean
+container of the target's R image from the binary path of the repository
+the report names for it, and loaded:
 
 ```sh
 OSR_TOKEN=$TOKEN scripts/coverage-install-sample.sh --registry "$REGISTRY" \
-  --repo default/cran --target ubuntu-24.04-x86_64 --minor 4.5 \
+  --target ubuntu-24.04-x86_64 --minor 4.5 \
   --engine podman --out install-sample-4.5.tsv
 ```
+
+`--repo <org>/<repo>` installs every sampled binary from that repository
+instead. The container reads the repository without the admin token: for a
+private repository give a read token in the registry URL
+(`--registry https://reader:<read token>@registry.example`).
 
 A package passes when it installed as the binary served (its installed
 `Built:` line is the binary's: R did not build it again) and `library()`
 loads it. Keep the TSV with the evidence; a failed row is a binary the
 report counts as covered that does not install: triage it as a build
-failure would be.
+failure would be. A `needs_system_library` row installed as served but does
+not load because the clean image lacks a runtime library it links (a system
+requirement): what a user of the binary repository installs too; it is not
+counted as failed. Install the target's runtime libraries in the image
+(`--image`) and re-run to confirm it loads.
+
+The container path (`--engine podman` or `docker`) is not exercised by CI
+(the tests run `--engine host` and stub engines); run it once on a small
+sample before the reference run.
 
 ## CI
 
