@@ -278,21 +278,37 @@ before offering one:
   a private repository the URL marketplace
   (`<base>/{org}/{repo}/.claude-plugin/marketplace.json`) with a
   `headersHelper` instead; the git marketplace installs fully for public
-  repositories only (decision F391, pending).
+  repositories only (owner decision F391, 2026-12-23; re-tested at each
+  pinned Claude Code release).
 - **Clients.** The git view speaks git's smart HTTP protocol version 0
-  (clone, shallow clone with `--depth`, fetch). It is tested with the
-  system `git` as Claude Code runs it; other git implementations
-  (libgit2, JGit, go-git) are untested. `--shallow-since` and
-  `--shallow-exclude` are not offered.
+  without side-band and without `multi_ack` (clone, shallow clone with
+  `--depth`, fetch). It is tested with the git command line 2.43 and with
+  Claude Code 2.1.340, which runs the system `git`. Other git
+  implementations (libgit2, JGit, go-git, and the IDE integrations and
+  bots built on them) are untested and unsupported in 1.0.
+  `--shallow-since` and `--shallow-exclude` are not offered.
+- **A publication during a clone.** Git's smart HTTP is stateless: a
+  client reads the advertised commit, then asks for it in a second
+  request. When a catalog is published in between, the process that
+  advertised the earlier commit still serves it, for 120 s after its
+  last advertisement. A request routed to another process (a load
+  balancer without session affinity) during a publication, or one made
+  later, is answered `ERR upload-pack: not our ref <id>`, which git prints
+  as `remote error`; running the clone or fetch again succeeds.
 - **The catalog has a size bound.** `marketplace.json` stays within 5 MiB,
   Claude Code's largest catalog download. An upload adding a plugin to a
   catalog without room for one more entry is refused `413
   request.too_large`. When a catalog would still pass the bound (new
-  versions that grow entries, uploads racing the render), the growth is
-  not written: new plugins are not listed and a grown entry keeps its
-  previous listing, while removals (a quarantine, a yank, a deletion) are
-  still written. Each such render logs an error and counts
-  `registry.index.aggregate_oversize{repo_type}`; alert on it above zero.
+  versions that grow entries, uploads racing the render), it is made of
+  the current entries that fit: entries that did not grow first, then
+  grown ones, then new plugins. A plugin that does not fit is not listed
+  (its versions stay published and downloadable), while removals (a
+  quarantine, a yank, a deletion) are always written. Each such render
+  logs an error and counts `registry.index.aggregate_oversize{repo_type}`,
+  and each change of the set of plugins left out is recorded as the
+  audit event `index.aggregate_oversize` (naming them; an empty list when
+  every plugin is listed again): alert on either. A dated view of a day
+  whose catalog would pass the bound answers not found.
 
 ## CI
 
