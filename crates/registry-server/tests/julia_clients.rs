@@ -1449,6 +1449,16 @@ async fn a_fresh_depot_whose_first_registry_read_answers_503() {
             "HTTP/1.1 503 proxy.first_fetch_pending",
             "{b:?}"
         );
+        // Past the proxy's 60 s upstream response timeout the first sync is
+        // still the one pending: a read joins it rather than starting
+        // another, so whenever Pkg asks it gets the pending answer.
+        tokio::time::sleep(std::time::Duration::from_secs(65)).await;
+        assert_eq!(
+            julia::status_line(&reg, "/default/general-proxy/registries").await,
+            "HTTP/1.1 503 proxy.first_fetch_pending",
+            "{b:?}"
+        );
+        assert_eq!(g.up.hits("/registries"), 1, "{b:?}");
         let git = GitHost::start().await;
         let work = tempfile::tempdir().unwrap();
         let home = work.path().join("home");

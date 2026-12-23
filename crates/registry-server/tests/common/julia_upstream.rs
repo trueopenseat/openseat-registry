@@ -186,8 +186,30 @@ fn current(inner: &Inner) -> (String, Vec<u8>) {
 
 async fn registries(State(inner): State<Arc<Inner>>) -> Response {
     hit(&inner, "/registries".to_owned());
-    // Until the delay has passed, or is lifted (set to 0).
     let started = std::time::Instant::now();
+    if inner.registries_delay_ms.load(Ordering::SeqCst) > 0
+        && !inner.registries_down.load(Ordering::SeqCst)
+    {
+        // A slow upstream answers its headers and then its body late: the
+        // proxy's sync stays pending for the whole delay. Holding the
+        // headers instead would end it at the proxy's response timeout
+        // (60 s, `upstream.rs`), and a read held at that moment would get
+        // that failure, not the pending answer (story 10.3 CI).
+        let body = futures_util::stream::once(async move {
+            wait_out(&inner, started).await;
+            Ok::<_, std::convert::Infallible>(bytes::Bytes::from(registries_text(&inner)))
+        });
+        return axum::body::Body::from_stream(body).into_response();
+    }
+    wait_out(&inner, started).await;
+    if inner.registries_down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    registries_text(&inner).into_response()
+}
+
+/// Until the delay has passed since `started`, or is lifted (set to 0).
+async fn wait_out(inner: &Inner, started: std::time::Instant) {
     loop {
         let delay = inner.registries_delay_ms.load(Ordering::SeqCst);
         if started.elapsed().as_millis() >= u128::from(delay) {
@@ -195,10 +217,10 @@ async fn registries(State(inner): State<Arc<Inner>>) -> Response {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    if inner.registries_down.load(Ordering::SeqCst) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    let (hash, _) = current(&inner);
+}
+
+fn registries_text(inner: &Inner) -> String {
+    let (hash, _) = current(inner);
     let raw_uuid = inner.raw.lock().unwrap().as_ref().and_then(|f| {
         let t: toml::Table = String::from_utf8_lossy(f.get("Registry.toml")?)
             .parse()
@@ -211,7 +233,7 @@ async fn registries(State(inner): State<Arc<Inner>>) -> Response {
         text.push_str(line);
         text.push('\n');
     }
-    text.into_response()
+    text
 }
 
 async fn registry(
