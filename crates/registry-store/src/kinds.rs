@@ -115,6 +115,14 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Forever,
         max_attempts: 3,
     },
+    // E06 story 6.4: a proxy's binary import, once per UTC hour or per
+    // admin run (the slot is in the key).
+    KindSpec {
+        name: kind::BUILD_IMPORT,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Forever,
+        max_attempts: 3,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -544,6 +552,25 @@ pub fn build_rank_job(repo: RepoId, day: &str) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 600_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// A repository's binary import (E06 story 6.4) of `slot`: a UTC hour
+/// (`YYYY-MM-DDTHH`, housekeeping) or `run:<ms>` (an admin's run now).
+pub fn build_import_job(repo: RepoId, slot: &str) -> NewJob {
+    NewJob {
+        kind: kind::BUILD_IMPORT.to_owned(),
+        idempotency_key: format!("build.import:{repo}:{}", key_part(slot)),
+        priority: priority::IMPORT,
+        max_attempts: spec(kind::BUILD_IMPORT).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Forever,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string(), "slot": slot }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 1_800_000,
         pool: None,
         not_before: None,
     }

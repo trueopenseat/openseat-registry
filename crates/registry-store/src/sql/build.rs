@@ -1100,11 +1100,17 @@ impl BuildRepo for SqlStore {
     async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {
         let rows = sqlx::query(
             "SELECT DISTINCT d.package AS package, d.version AS version, d.filename AS filename,
-                o.name AS org, r.name AS repo
+                o.name AS org, r.name AS repo,
+                (SELECT MIN(bi.source) FROM binary_imports bi
+                  WHERE bi.repo_id = d.repo_id AND bi.filename = d.filename
+                    AND bi.outcome = 'imported') AS imported_from
              FROM decisions d JOIN repositories r ON r.id = d.repo_id
              JOIN organisations o ON o.id = r.org_id
-             WHERE d.current = 1 AND d.state = 'published'
-                AND d.derived_from_decision_id IS NOT NULL AND r.state = 'active'
+             WHERE d.current = 1 AND d.state = 'published' AND r.state = 'active'
+                AND (d.derived_from_decision_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM binary_imports bi
+                        WHERE bi.repo_id = d.repo_id AND bi.filename = d.filename
+                            AND bi.outcome = 'imported'))
              ORDER BY d.package, d.version, d.filename, o.name, r.name",
         )
         .fetch_all(&self.readers)
@@ -1126,6 +1132,7 @@ impl BuildRepo for SqlStore {
                 version: get(r, "version")?,
                 r_minor: minor.to_owned(),
                 repository: format!("{org}/{repo}"),
+                imported_from: get(r, "imported_from")?,
             });
         }
         out.dedup();

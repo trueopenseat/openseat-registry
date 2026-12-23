@@ -628,7 +628,8 @@ pub trait BuildRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// The current published derived binaries of `target` in active
-    /// repositories, each once per repository.
+    /// repositories, each once per repository, and (story 6.4) the
+    /// current published imported binaries, each with its source.
     fn published_binaries(
         &self,
         target: &str,
@@ -675,6 +676,49 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+}
+
+/// Upstream binary import (E06 story 6.4, R9; OQ-6; migration 0026): the
+/// installation's import sources and the files imported from them.
+pub trait ImportRepo: Send + Sync {
+    /// Every saved import source, by name.
+    fn import_sources(&self) -> impl Future<Output = StoreResult<Vec<ImportSource>>> + Send;
+    fn import_source(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<ImportSource>>> + Send;
+    /// Writes `source` with the outbox (its audit event) in one commit:
+    /// a new source when `expected` is `None` (one of that name existing:
+    /// [`StoreError::Conflict`]), else over the stored row only while its
+    /// revision is still `expected` ([`StoreError::Conflict`] when not).
+    fn save_import_source(
+        &self,
+        source: &ImportSource,
+        expected: Option<i64>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records what one source answered for one file of a repository
+    /// (replacing that source's earlier record of the file), with the
+    /// outbox in one commit.
+    fn record_binary_import(
+        &self,
+        row: &BinaryImport,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The import records of `repo` (all repositories when `None`), by
+    /// repository, file name and source.
+    fn binary_imports(
+        &self,
+        repo: Option<RepoId>,
+    ) -> impl Future<Output = StoreResult<Vec<BinaryImport>>> + Send;
+    /// The import records of one stored file of `repo`, by source.
+    fn binary_imports_of_file(
+        &self,
+        repo: RepoId,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Vec<BinaryImport>>> + Send;
 }
 
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
@@ -1518,6 +1562,7 @@ pub trait Store:
     + FederationRepo
     + DownloadRepo
     + BuildRepo
+    + ImportRepo
     + StoreMeta
     + Clone
     + 'static
@@ -1544,6 +1589,7 @@ impl<T> Store for T where
         + FederationRepo
         + DownloadRepo
         + BuildRepo
+        + ImportRepo
         + StoreMeta
         + Clone
         + 'static

@@ -15,6 +15,7 @@ mod build;
 mod downloads;
 mod federation;
 mod identity;
+mod imports;
 mod jobs;
 mod lifecycle;
 mod meta;
@@ -107,6 +108,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         25,
         include_str!("../../migrations/sqlite/0025_build_triage.sql"),
     ),
+    // 0026 is E06 story 6.4's.
+    (
+        26,
+        include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -176,6 +182,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         25,
         include_str!("../../migrations/postgres/0025_build_triage.sql"),
+    ),
+    // 0026 is E06 story 6.4's.
+    (
+        26,
+        include_str!("../../migrations/postgres/0026_binary_imports.sql"),
     ),
 ];
 

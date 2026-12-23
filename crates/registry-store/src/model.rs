@@ -1309,6 +1309,63 @@ pub struct PublishedBinary {
     pub r_minor: String,
     /// `<org>/<repository>`, as in the repository's URL paths.
     pub repository: String,
+    /// Where the binary came from (E06 story 6.4): `None` built here (a
+    /// derived binary), else the import source's name.
+    pub imported_from: Option<String>,
+}
+
+/// An upstream binary import source (E06 story 6.4, R9; OQ-6; migration
+/// 0026): another OpenSeat registry, r-universe or Posit Public Package
+/// Manager, saved by an installation admin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportSource {
+    /// `[a-z0-9-]`, 1 to 64 characters: the key.
+    pub name: String,
+    /// `openseat`, `r-universe` or `posit-ppm`.
+    pub kind: String,
+    pub url: String,
+    /// Only with a passed terms check.
+    pub enabled: bool,
+    /// Sources are asked in `priority` (lowest first), then name, order.
+    pub priority: i64,
+    /// The terms check as last recorded, if any.
+    pub terms: Option<TermsCheck>,
+    pub revision: i64,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+}
+
+/// A source's terms check as recorded (who, when, reference).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermsCheck {
+    /// `passed` or `failed`.
+    pub outcome: String,
+    pub reference: String,
+    pub by: Principal,
+    pub at: Millis,
+}
+
+/// One binary file a `build.import` job asked a source for (migration
+/// 0026), per repository, stored file name and source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinaryImport {
+    pub repo_id: RepoId,
+    /// `<target>/<r_minor>/imported/<package>_<version>.tar.gz`.
+    pub filename: String,
+    pub source: String,
+    pub package: String,
+    pub version: String,
+    pub target: String,
+    pub r_minor: String,
+    /// The file's URL at the source.
+    pub url: String,
+    /// The imported bytes (`imported` only).
+    pub digest: Option<Digest>,
+    /// `imported` or `refused`.
+    pub outcome: String,
+    /// Why it was refused.
+    pub error: Option<String>,
+    pub created_at: Millis,
 }
 
 /// How build attempts of a target ended (E06 story 6.3): `(target,
