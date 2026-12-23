@@ -1,0 +1,10 @@
+{
+  "ok": [
+    {
+      "body": "{\"archive\":\"https://registry.example/acme/agents/agents/data-tools/1.2.0/data-tools-1.2.0.zip\",\"description\":\"Tools, faster\",\"name\":\"data-tools\",\"sha256\":\"abababababababababababababababababababababababababababababababab\",\"version\":\"1.2.0\"}",
+      "key": "catalog.json",
+      "media_type": "application/json",
+      "variant": "part"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "ok": {
+    "extra": {
+      "description": "Tools for CSV data"
+    },
+    "name": "data-tools",
+    "purl": "pkg:generic/data-tools@1.0.0",
+    "version": "1.0.0"
+  }
+}

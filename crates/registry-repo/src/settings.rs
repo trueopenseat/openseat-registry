@@ -101,6 +101,9 @@ struct Raw {
     /// Story 10.1: the format of a family type (`agent-plugin`).
     #[serde(default)]
     format: Option<String>,
+    /// Story 10.3: serve the type's read-only git view.
+    #[serde(default)]
+    git_marketplace: Option<bool>,
 }
 
 /// A repository's settings, checked.
@@ -141,6 +144,11 @@ pub struct RepoSettings {
     /// repository (`claude-code` for `agent-plugin`). Checked against the
     /// type by the API at save, fixed once set.
     pub format: Option<String>,
+    /// Story 10.3: `config.git_marketplace`, the switch serving the
+    /// type's read-only git view (a `claude-code` catalog as a git
+    /// marketplace). Off by default; only a type declaring `git` routes
+    /// takes it (checked by the API at save).
+    pub git_marketplace: bool,
 }
 
 fn invalid(field: &str, problem: &str) -> Error {
@@ -317,6 +325,7 @@ impl RepoSettings {
                 .unwrap_or(false),
             params: raw.params.unwrap_or_default(),
             format: raw.format,
+            git_marketplace: raw.git_marketplace.unwrap_or(false),
         })
     }
 
@@ -419,6 +428,9 @@ impl RepoSettings {
         }
         if kind == RepoKind::Virtual {
             v["members"] = json!(self.member_names());
+        }
+        if self.git_marketplace {
+            v["git_marketplace"] = json!(true);
         }
         v
     }

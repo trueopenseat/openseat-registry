@@ -13,6 +13,7 @@ use base64::Engine;
 use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_repo::proxy::{SeedPackage, SeedStatus};
 use registry_repo::settings::RepoSettings;
+use registry_repo::types::RepoType;
 use registry_store::{
     Decision, EventRepo, JobRepo, LifecycleRepo, NewEvent, OrgRepo, Organisation, Outbox,
     PolicyRepo, Repository, RepositoryRepo, SnapshotRepo, StoreError, StoreMeta, UpstreamRepo,
@@ -72,7 +73,10 @@ pub fn router() -> Router<State> {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/meta", get(meta))
-        .route("/repo-types/{name}", axum::routing::put(load_repo_type))
+        .route(
+            "/repo-types/{name}",
+            axum::routing::put(load_repo_type).delete(restore_repo_type),
+        )
         .merge(super::identity::router())
         .merge(super::federation::router())
         .merge(super::audit::router())
@@ -164,7 +168,7 @@ fn org_json(o: &Organisation) -> Value {
 }
 
 fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
-    let t = state.repos.types().get(&r.repo_type);
+    let t = state.repos.repo_type(r).ok();
     let mut effective = RepoSettings::parse(r.kind, &r.config)
         .map(|s| s.effective(r.kind, t.as_deref()))
         .unwrap_or_else(|_| json!({ "fail_open": false }));
@@ -172,7 +176,7 @@ fn repo_json(state: &State, org: &Organisation, r: &Repository) -> Value {
     // Story 10.1: the format a family type's repository serves.
     if let Some(f) = RepoSettings::parse(r.kind, &r.config)
         .ok()
-        .and_then(|s| effective_format(&r.repo_type, &s))
+        .and_then(|s| effective_format(state, &r.repo_type, &s))
     {
         effective["format"] = json!(f);
     }
@@ -614,7 +618,7 @@ fn check_repo_config(
     config: &Value,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
-    check_format(repo_type, &settings)?;
+    check_format(state, repo_type, &settings)?;
     state.repos.check_proxy_timings(&settings)?;
     // An opt-in names registered content adapters only (AD-60).
     if let Some(bad) = settings.content_opt_in.iter().find(|n| {
@@ -632,7 +636,14 @@ fn check_repo_config(
             ),
         );
     }
-    if let Some(t) = state.repos.types().get(repo_type) {
+    // Story 10.3: a family repository is checked against its format's
+    // type (its media types, names and routes).
+    let t = state
+        .repos
+        .types()
+        .format_type(repo_type, settings.format.as_deref());
+    check_git(t.as_deref(), &settings)?;
+    if let Some(t) = t {
         // Names are matched normalised (AD-45): a pattern the type would
         // write otherwise could never match (review F6).
         settings.check_allowlist(t.as_ref())?;
@@ -675,20 +686,21 @@ fn check_repo_config(
 /// Story 10.1: `config.format` of a family type (`agent-plugin`) is one of
 /// its formats; unset, it is the family's first (`claude-code`), so a
 /// repository saved before formats existed reads as before. Any other
-/// type takes no format.
-fn check_format(repo_type: &str, settings: &RepoSettings) -> Result<(), Error> {
+/// type takes no format. Story 10.3: the formats are the family's
+/// built-in ones and the loaded Starlark types declaring the family.
+fn check_format(state: &State, repo_type: &str, settings: &RepoSettings) -> Result<(), Error> {
     let refuse = |problem: String| {
         Error::new(RegistryCode::RequestInvalid, "the request is not valid")
             .with_detail(json!({ "field": "config.format", "problem": problem }))
     };
     match (
-        registry_eco_agent::formats(repo_type),
+        state.repos.types().formats(repo_type),
         settings.format.as_deref(),
     ) {
         (None, Some(_)) => Err(refuse(format!(
             "not for a {repo_type} repository: only a type with formats takes one"
         ))),
-        (Some(known), Some(f)) if !known.contains(&f) => Err(refuse(format!(
+        (Some(known), Some(f)) if !known.iter().any(|k| k == f) => Err(refuse(format!(
             "not a format of the {repo_type} type; one of: {}",
             known.join(", ")
         ))),
@@ -696,15 +708,37 @@ fn check_format(repo_type: &str, settings: &RepoSettings) -> Result<(), Error> {
     }
 }
 
+/// Story 10.3: `config.git_marketplace` only for a type that declares a
+/// read-only git view (`git` routes).
+fn check_git(t: Option<&dyn RepoType>, settings: &RepoSettings) -> Result<(), Error> {
+    let has_git = t.is_some_and(|t| {
+        t.routes()
+            .iter()
+            .any(|r| matches!(r.kind, registry_repo::types::RouteKind::Git { .. }))
+    });
+    if settings.git_marketplace && !has_git {
+        return Err(
+            Error::new(RegistryCode::RequestInvalid, "the request is not valid").with_detail(
+                json!({
+                    "field": "config.git_marketplace",
+                    "problem": "not for this repository: its type (or format) serves no git view",
+                }),
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// The format a repository of `repo_type` serves (story 10.1): its
 /// `config.format`, else its family's first; `None` for a type without
 /// formats.
-pub(crate) fn effective_format(repo_type: &str, settings: &RepoSettings) -> Option<String> {
-    let known = registry_eco_agent::formats(repo_type)?;
-    settings
-        .format
-        .clone()
-        .or_else(|| known.first().map(|f| (*f).to_owned()))
+pub(crate) fn effective_format(
+    state: &State,
+    repo_type: &str,
+    settings: &RepoSettings,
+) -> Option<String> {
+    let known = state.repos.types().formats(repo_type)?;
+    settings.format.clone().or_else(|| known.first().cloned())
 }
 
 /// The members a virtual's settings list, as repository ids, checked at
@@ -754,9 +788,10 @@ async fn virtual_members(
         }
         // Story 10.1: a family type's format is part of its type.
         let member_format = RepoSettings::parse(m.kind, &m.config)
-            .map(|s| effective_format(&m.repo_type, &s))
+            .map(|s| effective_format(state, &m.repo_type, &s))
             .unwrap_or_default();
-        if m.repo_type != repo_type || member_format != effective_format(repo_type, settings) {
+        if m.repo_type != repo_type || member_format != effective_format(state, repo_type, settings)
+        {
             return Err(refuse(
                 RegistryCode::RepoMemberTypeMismatch,
                 "a member has a different repository type",
@@ -816,13 +851,31 @@ async fn create_repo(
     if o.state == OrgState::Disabled {
         return Err(Error::new(RegistryCode::OrgDisabled, "the organisation is disabled").into());
     }
-    if state.repos.types().get(&req.repo_type).is_none() {
-        return Err(Error::new(
-            RegistryCode::RepoTypeUnknown,
-            "the repository type is not registered in this binary",
-        )
-        .with_detail(json!({ "repo_type": req.repo_type }))
-        .into());
+    match state.repos.types().get(&req.repo_type) {
+        None => {
+            return Err(Error::new(
+                RegistryCode::RepoTypeUnknown,
+                "the repository type is not registered in this binary",
+            )
+            .with_detail(json!({ "repo_type": req.repo_type }))
+            .into());
+        }
+        // Story 10.3: a format is chosen in its family's repository.
+        Some(t) if t.family().is_some() => {
+            let family = t.family().unwrap_or_default().to_owned();
+            return Err(
+                Error::new(RegistryCode::RequestInvalid, "the request is not valid")
+                    .with_detail(json!({
+                        "field": "repo_type",
+                        "problem": format!(
+                            "`{}` is a format of the {family} type: create a {family} repository with config.format = \"{}\"",
+                            req.repo_type, req.repo_type
+                        ),
+                    }))
+                    .into(),
+            );
+        }
+        Some(_) => {}
     }
     let config = req.config.unwrap_or_else(|| json!({}));
     let settings = check_repo_config(&state, req.kind, &req.repo_type, &config)?;
@@ -1001,7 +1054,8 @@ async fn update_repo(
             }
         }
         let changed = saved.is_some_and(|s| {
-            effective_format(&r.repo_type, &kept) != effective_format(&r.repo_type, &s)
+            effective_format(&state, &r.repo_type, &kept)
+                != effective_format(&state, &r.repo_type, &s)
         });
         if changed {
             return Err(
@@ -1616,6 +1670,7 @@ async fn meta(St(state): St<State>, headers: HeaderMap) -> ApiResult {
                 "name": m.name,
                 "default_hold": format_duration(m.default_hold),
                 "script_digest": t.script_digest(),
+                "family": t.family(),
             })
         })
         .collect();
@@ -1689,6 +1744,43 @@ async fn load_repo_type(
             "script_digest": t.digest(),
             "previous_digest": previous,
             "default_hold": format_duration(m.default_hold),
+            "rerender_repositories": queued,
+        }),
+    ))
+}
+
+/// `DELETE /api/v1/repo-types/{name}` (story 10.3, code review 10.1
+/// F284): restores the bundled script of a bundled type an admin-API
+/// script replaced. Installation admins only, as the PUT. `200` with the
+/// bundled digest; `restored: false` when no API script was in force.
+async fn restore_repo_type(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> ApiResult {
+    let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let (digest, restored) = state
+        .extensions
+        .restore_bundled(
+            &state.repos,
+            &state.store,
+            &state.clock,
+            &c.principal,
+            &name,
+        )
+        .await?;
+    let (previous, queued) = match &restored {
+        Some((p, q)) => (p.clone(), *q),
+        None => (None, 0),
+    };
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "name": name,
+            "source": "bundled",
+            "script_digest": digest,
+            "previous_digest": previous,
+            "restored": restored.is_some(),
             "rerender_repositories": queued,
         }),
     ))

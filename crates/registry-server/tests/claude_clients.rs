@@ -248,6 +248,18 @@ async fn start(
 /// One `claude` run in its own configuration directory, with no proxy
 /// (the front is on this machine) and nothing sent anywhere but there.
 async fn claude(bin: &Path, home: &Path, ca: &Path, args: &[&str]) -> Output {
+    claude_env(bin, home, ca, args, &[]).await
+}
+
+/// [`claude`] with `env` added (story 10.3: git's CA file and credentials
+/// for a git marketplace; the client runs the machine's `git`).
+async fn claude_env(
+    bin: &Path,
+    home: &Path,
+    ca: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
     let mut c = tokio::process::Command::new(bin);
     c.args(args)
         .env_clear()
@@ -260,6 +272,9 @@ async fn claude(bin: &Path, home: &Path, ca: &Path, args: &[&str]) -> Output {
         .env("DISABLE_TELEMETRY", "1")
         .env("NO_COLOR", "1")
         .kill_on_drop(true);
+    for (k, v) in env {
+        c.env(k, v);
+    }
     match tokio::time::timeout(Duration::from_secs(180), c.output()).await {
         Ok(out) => out.unwrap(),
         Err(_) => panic!("claude {args:?} did not finish within 180 s"),
@@ -295,6 +310,12 @@ fn plugin(name: &str, version: &str) -> Vec<u8> {
 /// (unscanned: no adapter runs here; audited fail-open); returns the
 /// archive's sha256 and the marketplace's name once it lists it.
 async fn publish(reg: &Reg, name: &str, visibility: &str) -> (String, String) {
+    publish_with(reg, name, visibility, false).await
+}
+
+/// [`publish`], with the repository's git marketplace switched on when
+/// `git` (story 10.3).
+async fn publish_with(reg: &Reg, name: &str, visibility: &str, git: bool) -> (String, String) {
     let o = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
     assert!(o.status == StatusCode::CREATED || o.status == StatusCode::CONFLICT);
     let r = reg
@@ -302,14 +323,21 @@ async fn publish(reg: &Reg, name: &str, visibility: &str) -> (String, String) {
             "/api/v1/orgs/default/repos",
             json!({ "name": name, "kind": "hosted", "repo_type": "agent-plugin",
                     "visibility": visibility,
-                    "config": { "format": "claude-code", "allow_unscanned": true } }),
+                    "config": { "format": "claude-code", "allow_unscanned": true,
+                                "git_marketplace": git } }),
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-    let bytes = plugin("data-tools", "1.0.0");
+    publish_version(reg, name, "1.0.0").await
+}
+
+/// Publishes `data-tools` `version` to repository `name`; its sha256 and
+/// the marketplace's name once the marketplace lists it.
+async fn publish_version(reg: &Reg, name: &str, version: &str) -> (String, String) {
+    let bytes = plugin("data-tools", version);
     let r = reg
         .put(
-            &format!("/default/{name}/plugins/data-tools/1.0.0/data-tools-1.0.0.zip"),
+            &format!("/default/{name}/plugins/data-tools/{version}/data-tools-{version}.zip"),
             bytes.clone(),
             &[],
         )
@@ -323,7 +351,10 @@ async fn publish(reg: &Reg, name: &str, visibility: &str) -> (String, String) {
         if m["plugins"][0]["source"]["sha256"] == sha.as_str() {
             return (sha, m["name"].as_str().unwrap().to_owned());
         }
-        assert!(Instant::now() < end, "{path} never listed data-tools: {m}");
+        assert!(
+            Instant::now() < end,
+            "{path} never listed data-tools {version}: {m}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -358,6 +389,14 @@ fn installed(home: &Path, marketplace: &str) -> Option<Value> {
         .join(marketplace)
         .join("data-tools/1.0.0/.claude-plugin/plugin.json");
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+}
+
+/// The client's registry of marketplaces (`known_marketplaces.json`).
+fn known(home: &Path) -> Value {
+    serde_json::from_slice(
+        &std::fs::read(home.join("config/plugins/known_marketplaces.json")).unwrap(),
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -483,12 +522,25 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
             json!({ "extraKnownMarketplaces": { &private: { "source": source } } }).to_string(),
         )
         .unwrap();
+        // Code review 10.1 F287: the entry is the one the pinned client
+        // wrote for the public marketplace, its source and location
+        // swapped, so a change of the client's schema fails here.
+        let public_known = known(&home);
+        let mut entry = public_known[&public].clone();
+        assert_eq!(entry["source"]["source"], "url", "{public_known}");
+        assert_eq!(entry["source"]["url"], url.as_str(), "{public_known}");
+        let location = entry["installLocation"].as_str().unwrap().to_owned();
+        assert!(location.ends_with(&public), "{public_known}");
+        entry["source"] = source.clone();
+        entry["installLocation"] = json!(
+            home3
+                .join(format!("config/plugins/marketplaces/{private}"))
+                .display()
+                .to_string()
+        );
         std::fs::write(
             home3.join("config/plugins/known_marketplaces.json"),
-            json!({ &private: { "source": source,
-                    "installLocation": home3.join(format!("config/plugins/marketplaces/{private}")),
-                    "lastUpdated": "2026-01-01T00:00:00.000Z" } })
-            .to_string(),
+            json!({ &private: entry }).to_string(),
         )
         .unwrap();
         let o = claude(
@@ -516,7 +568,162 @@ async fn claude_code_installs_pinned_plugins_from_public_and_private_marketplace
             secret_sha, sha,
             "the same archive bytes in both repositories"
         );
+        git_marketplaces(&bin, &reg, &origin, &ca, work.path(), b).await;
         task.abort();
         reg.stop().await;
     }
+}
+
+/// Story 10.3 crit 3 and 4 (R8, R9): the pinned client adds a
+/// repository's read-only git marketplace (`<base>/marketplace.git`,
+/// cloned with the machine's `git`) and installs `data-tools` from it,
+/// the same sha256-verified archive the JSON marketplace lists; a new
+/// version reaches it at the next update. A private repository's git
+/// marketplace clones with a read token through git's own credentials
+/// and is refused without; the client sends no credential to the archive
+/// download of a git marketplace (2.1.340: only a `url` marketplace's
+/// headers reach archives), so the private install ends at the uniform
+/// 401 (decision F391, story 10.3 plan).
+async fn git_marketplaces(bin: &Path, reg: &Reg, origin: &str, ca: &Path, work: &Path, b: Backend) {
+    if Command::new("git").arg("--version").output().is_err() {
+        not_run("the client clones git marketplaces with git, which is not installed");
+        return;
+    }
+    let ca_s = ca.display().to_string();
+    let git_env: Vec<(&str, &str)> = vec![("GIT_SSL_CAINFO", &ca_s), ("GIT_CONFIG_NOSYSTEM", "1")];
+    let (sha, name) = publish_with(reg, "gitplugins", "public", true).await;
+    let home = work.join("git-public");
+    std::fs::create_dir_all(&home).unwrap();
+    let url = format!("{origin}/default/gitplugins/marketplace.git");
+    let o = claude_env(
+        bin,
+        &home,
+        ca,
+        &["plugin", "marketplace", "add", &url],
+        &git_env,
+    )
+    .await;
+    assert!(
+        o.status.success(),
+        "{b:?} git marketplace add: {}",
+        show(&o)
+    );
+    let k = known(&home);
+    assert_eq!(k[&name]["source"]["source"], "git", "{k}");
+    assert_eq!(k[&name]["source"]["url"], url.as_str(), "{k}");
+    // The clone holds the served catalog, byte for byte.
+    let cached = |home: &Path| {
+        std::fs::read(
+            home.join("config/plugins/marketplaces")
+                .join(&name)
+                .join(".claude-plugin/marketplace.json"),
+        )
+        .unwrap()
+    };
+    let served = reg
+        .admin_get("/default/gitplugins/.claude-plugin/marketplace.json")
+        .await;
+    assert_eq!(cached(&home), served.body);
+    let o = claude_env(
+        bin,
+        &home,
+        ca,
+        &["plugin", "install", &format!("data-tools@{name}")],
+        &git_env,
+    )
+    .await;
+    assert!(o.status.success(), "{b:?} install from git: {}", show(&o));
+    assert_eq!(installed(&home, &name).unwrap()["version"], "1.0.0");
+    let m: Value = serde_json::from_slice(&cached(&home)).unwrap();
+    assert_eq!(m["plugins"][0]["source"]["sha256"], sha.as_str());
+    // The next version is in the next generated commit.
+    let (sha2, _) = publish_version(reg, "gitplugins", "1.1.0").await;
+    let o = claude_env(
+        bin,
+        &home,
+        ca,
+        &["plugin", "marketplace", "update", &name],
+        &git_env,
+    )
+    .await;
+    assert!(
+        o.status.success(),
+        "{b:?} git marketplace update: {}",
+        show(&o)
+    );
+    let m: Value = serde_json::from_slice(&cached(&home)).unwrap();
+    assert_eq!(m["plugins"][0]["version"], "1.1.0", "{m}");
+    assert_eq!(m["plugins"][0]["source"]["sha256"], sha2.as_str(), "{m}");
+
+    // Private.
+    let (_, secret) = publish_with(reg, "gitsecret", "private", true).await;
+    let secret_url = format!("{origin}/default/gitsecret/marketplace.git");
+    let home = work.join("git-private");
+    std::fs::create_dir_all(&home).unwrap();
+    let o = claude_env(
+        bin,
+        &home,
+        ca,
+        &["plugin", "marketplace", "add", &secret_url],
+        &git_env,
+    )
+    .await;
+    assert!(
+        !o.status.success(),
+        "{b:?} cloned a private git marketplace without a token: {}",
+        show(&o)
+    );
+    let u = reg
+        .post("/api/v1/users", json!({ "login": "git-dev" }))
+        .await;
+    let id = u.json()["id"].as_str().unwrap().to_owned();
+    let r = reg
+        .post(
+            &format!("/api/v1/users/{id}/roles"),
+            json!({ "role": "reader", "resource": "default/gitsecret" }),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.json());
+    let t = reg
+        .post(
+            "/api/v1/tokens",
+            json!({ "kind": "personal", "name": "git-dev", "owner": id,
+                    "grants": [{ "action": "read", "resource": "default/gitsecret" }] }),
+        )
+        .await;
+    let token = t.json()["token"].as_str().unwrap().to_owned();
+    let header = format!("Authorization: Bearer {token}");
+    let mut with_token = git_env.clone();
+    with_token.extend([
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", header.as_str()),
+    ]);
+    let o = claude_env(
+        bin,
+        &home,
+        ca,
+        &["plugin", "marketplace", "add", &secret_url],
+        &with_token,
+    )
+    .await;
+    assert!(
+        o.status.success(),
+        "{b:?} private git marketplace add: {}",
+        show(&o)
+    );
+    let o = claude_env(
+        bin,
+        &home,
+        ca,
+        &["plugin", "install", &format!("data-tools@{secret}")],
+        &with_token,
+    )
+    .await;
+    assert!(
+        !o.status.success() && show(&o).contains("401"),
+        "{b:?} the client now sends credentials to a git marketplace's archives (F391: revisit the private git marketplace): {}",
+        show(&o)
+    );
+    assert!(installed(&home, &secret).is_none());
 }

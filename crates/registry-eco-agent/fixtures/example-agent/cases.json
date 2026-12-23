@@ -1,0 +1,303 @@
+[
+ {
+  "name": "normalise-lowercases",
+  "function": "normalise_name",
+  "input": {
+   "raw": "Data-Tools"
+  }
+ },
+ {
+  "name": "normalise-refuses-dot",
+  "function": "normalise_name",
+  "input": {
+   "raw": "data.tools"
+  }
+ },
+ {
+  "name": "validate-ok",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-no-manifest",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      "README.md",
+      "hi"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-name-mismatch",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"other\", \"version\": \"1.0.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-version-mismatch",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0.1\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-bad-manifest",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "[1]"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-not-zip",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "entries": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-wrong-filename",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "x.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-not-semver",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0",
+    "filename": "data-tools-1.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "validate-too-large",
+  "function": "validate",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 67108865
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "facts-description",
+  "function": "facts",
+  "input": {
+   "upload": {
+    "package": "data-tools",
+    "version": "1.0.0",
+    "filename": "data-tools-1.0.0.zip",
+    "size": 4096
+   },
+   "archive": {
+    "zip": [
+     [
+      ".example-agent/agent.json",
+      "{\"name\": \"data-tools\", \"version\": \"1.0.0\", \"description\": \"Tools for CSV data\"}"
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "render-package-newest-unyanked",
+  "function": "render_package",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/agents",
+    "public_url": "https://registry.example/"
+   },
+   "package": "data-tools",
+   "files": [
+    {
+     "version": "1.0.0",
+     "filename": "data-tools-1.0.0.zip",
+     "sha256": "0101010101010101010101010101010101010101010101010101010101010101",
+     "size": 10,
+     "yanked": false,
+     "facts": {
+      "purl": "pkg:generic/data-tools@1.0.0",
+      "extra": {
+       "description": "Tools"
+      }
+     }
+    },
+    {
+     "version": "1.2.0",
+     "filename": "data-tools-1.2.0.zip",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "size": 12,
+     "yanked": false,
+     "facts": {
+      "purl": "pkg:generic/data-tools@1.2.0",
+      "extra": {
+       "description": "Tools, faster"
+      }
+     }
+    },
+    {
+     "version": "2.0.0",
+     "filename": "data-tools-2.0.0.zip",
+     "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+     "size": 14,
+     "yanked": true,
+     "facts": {
+      "purl": "pkg:generic/data-tools@2.0.0",
+      "extra": {}
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "render-package-all-yanked",
+  "function": "render_package",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/agents",
+    "public_url": "https://registry.example"
+   },
+   "package": "old",
+   "files": [
+    {
+     "version": "0.1.0",
+     "filename": "old-0.1.0.zip",
+     "sha256": "0202020202020202020202020202020202020202020202020202020202020202",
+     "size": 10,
+     "yanked": true,
+     "facts": {
+      "purl": "pkg:generic/old@0.1.0",
+      "extra": {}
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "render-root-is-the-hosts-aggregate",
+  "function": "render_root",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/agents",
+    "public_url": "https://registry.example"
+   },
+   "names": [
+    "data-tools"
+   ]
+  }
+ }
+]

@@ -91,6 +91,11 @@ pub fn type_registry() -> TypeRegistry {
     types.register(Arc::new(registry_eco_julia::JuliaType::new()));
     #[cfg(feature = "test-fixtures")]
     types.register(Arc::new(registry_testkit::StubType::new()));
+    // Story 10.3: the family types, whose further formats are Starlark
+    // types loaded without a release (`family = "agent-plugin"`).
+    for (family, builtin) in registry_eco_agent::FAMILIES {
+        types.declare_family(family, builtin);
+    }
     types
 }
 

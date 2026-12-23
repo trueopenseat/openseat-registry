@@ -639,10 +639,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             docs = crate::qualify_parts(t.as_ref(), p, docs)?;
         }
         if let Some(parts) = parts {
-            docs.extend(crate::assemble(
-                &crate::framed(&t.manifest().aggregates, ctx, repo),
-                &parts,
-            ));
+            let aggregates = crate::framed(&t.manifest().aggregates, ctx, repo);
+            let over = crate::oversize(&aggregates, &parts);
+            for (doc_key, (len, max)) in &over {
+                tracing::error!(repo = %repo.id, repo_type = %repo.repo_type, doc_key = %doc_key, bytes = len, max_bytes = max, "a view's aggregate document would pass its type's max_bytes: not written");
+                self.metrics.aggregate_oversize(&repo.repo_type);
+            }
+            let skip = over.into_keys().collect();
+            docs.extend(crate::assemble(&aggregates, &parts, &skip));
         }
         self.view_renders.fetch_add(1, Ordering::Relaxed);
         for doc in docs {

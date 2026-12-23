@@ -6,6 +6,7 @@
 
 pub mod advisories;
 pub mod ext_pool;
+pub mod git;
 pub mod mcp;
 pub mod proxy;
 pub mod publish;
@@ -44,7 +45,14 @@ use types::{ArchiveReader, MemberFileView, RenderCtx, RepoType, TypeError, Uploa
 #[derive(Clone, Default)]
 pub struct TypeRegistry {
     types: Arc<std::sync::RwLock<BTreeMap<String, Arc<dyn RepoType>>>>,
+    /// Story 10.3: the family types (`agent-plugin`) and their built-in
+    /// formats, the family type's own script first (`claude-code`). A
+    /// further format is a type declaring the family ([`RepoType::family`]).
+    families: Arc<std::sync::RwLock<BTreeMap<String, Vec<String>>>>,
 }
+
+/// The repository setting naming a family type's format (`config.format`).
+pub const FORMAT_FIELD: &str = "format";
 
 impl TypeRegistry {
     pub fn new() -> Self {
@@ -78,6 +86,80 @@ impl TypeRegistry {
     pub fn all(&self) -> Vec<Arc<dyn RepoType>> {
         self.read().values().cloned().collect()
     }
+
+    /// Story 10.3: declares `family` a family type whose own script is
+    /// the formats `builtin` (the first is a repository's format when it
+    /// names none).
+    pub fn declare_family(&self, family: &str, builtin: &[&str]) {
+        self.families
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                family.to_owned(),
+                builtin.iter().map(|f| (*f).to_owned()).collect(),
+            );
+    }
+
+    /// Whether `name` is a family type.
+    pub fn is_family(&self, name: &str) -> bool {
+        self.families
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(name)
+    }
+
+    /// Whether `format` is a built-in format of some family (a name no
+    /// loaded format may take).
+    pub fn is_builtin_format(&self, format: &str) -> bool {
+        self.families
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|b| b.iter().any(|f| f == format))
+    }
+
+    /// The formats of `family`: its built-in ones, then the loaded types
+    /// declaring it, by name; `None` for a type that is not a family.
+    pub fn formats(&self, family: &str) -> Option<Vec<String>> {
+        let mut out = self
+            .families
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(family)?
+            .clone();
+        for t in self.read().values() {
+            if t.family() == Some(family) && !out.contains(&t.manifest().name) {
+                out.push(t.manifest().name.clone());
+            }
+        }
+        Some(out)
+    }
+
+    /// The type serving `family`'s format `format` (`None` reads as the
+    /// family's first): the family type for a built-in format, else the
+    /// loaded type of that name declaring the family. `None` when the
+    /// family or format is unknown. A type that is no family is its own
+    /// only "format" when `format` is `None`.
+    pub fn format_type(&self, family: &str, format: Option<&str>) -> Option<Arc<dyn RepoType>> {
+        let builtin = self
+            .families
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(family)
+            .cloned();
+        match (builtin, format) {
+            (None, None) => self.get(family),
+            (None, Some(_)) => None,
+            (Some(_), None) => self.get(family),
+            (Some(b), Some(f)) if b.iter().any(|x| x == f) => self.get(family),
+            (Some(_), Some(f)) => self.get(f).filter(|t| t.family() == Some(family)),
+        }
+    }
+}
+
+/// The format a repository's stored config names (`config.format`).
+pub fn configured_format(config: &serde_json::Value) -> Option<&str> {
+    config.get(FORMAT_FIELD).and_then(serde_json::Value::as_str)
 }
 
 /// A promoted blob read by ranges, for a scripted type's archive (E04 R2:
@@ -418,14 +500,23 @@ impl<S: Store + Send + Sync> Repos<S> {
         &self.lifecycle
     }
 
+    /// The type serving `repo`: its `repo_type`, or for a family type
+    /// the format its `config.format` names (story 10.3).
     pub fn repo_type(&self, repo: &Repository) -> Result<Arc<dyn RepoType>> {
-        self.types.get(&repo.repo_type).ok_or_else(|| {
-            Error::new(
-                RegistryCode::RepoTypeUnknown,
-                "the repository type is not in this binary",
-            )
-            .with_detail(serde_json::json!({ "repo_type": repo.repo_type }))
-        })
+        let format = configured_format(&repo.config);
+        self.types
+            .format_type(&repo.repo_type, format)
+            .ok_or_else(|| {
+                let mut detail = serde_json::json!({ "repo_type": repo.repo_type });
+                if let Some(f) = format {
+                    detail["format"] = serde_json::json!(f);
+                }
+                Error::new(
+                    RegistryCode::RepoTypeUnknown,
+                    "the repository type is not in this binary",
+                )
+                .with_detail(detail)
+            })
     }
 
     /// Uploads a file to a hosted repository: stage and hash the bytes,
@@ -993,6 +1084,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         {
             let new = serde_json::to_vec(facts).map_or(0, |b| b.len() as u64);
             self.check_package_budget(repo, t, &v.package, new).await?;
+            // Story 10.3 (code review 10.1 F283): nor add a package to a
+            // bounded aggregate that has no room for one more entry.
+            self.check_aggregate_budget(repo, t, &v.package).await?;
             // Story 9.1 (code review F150): an identity the repository's
             // claimed files already give another package, or a package
             // another identity, is refused; nothing is staged. Not atomic
@@ -1179,6 +1273,64 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
+    /// Story 10.3 (code review 10.1 F283, a host rule for every type): an
+    /// upload adding `package` to a repository whose type bounds an
+    /// aggregate (`max_bytes`) is refused while the live document plus
+    /// [`types::AGGREGATE_RESERVE`] would pass the bound. A package that
+    /// already has its part only replaces it (bounded at assembly). Only
+    /// aggregates without placeholders are checked here.
+    async fn check_aggregate_budget(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        package: &str,
+    ) -> Result<()> {
+        for a in &t.manifest().aggregates {
+            let Some(max) = a.max_bytes else {
+                continue;
+            };
+            if a.key.contains('{') {
+                continue;
+            }
+            let part = format!("part:{package}");
+            if self
+                .store
+                .index_doc(repo.id, &a.key, &part)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            let live = match self
+                .store
+                .index_doc(repo.id, &a.key, DEFAULT_VARIANT)
+                .await?
+            {
+                Some(d) => self
+                    .store
+                    .blob(d.digest)
+                    .await?
+                    .map_or(0, |b| u64::try_from(b.size).unwrap_or(0)),
+                None => (a.prefix.len() + a.suffix.len()) as u64,
+            };
+            if live.saturating_add(types::AGGREGATE_RESERVE) > max {
+                return Err(Error::new(
+                    RegistryCode::RequestTooLarge,
+                    format!(
+                        "`{}` has no room for another package: it would pass the {} bytes its type allows",
+                        a.key, max
+                    ),
+                )
+                .with_detail(serde_json::json!({
+                    "limit": max,
+                    "document": a.key,
+                    "package": package,
+                })));
+            }
+        }
+        Ok(())
+    }
+
     /// The blob store's read counts ([`BlobStore::read_counts`]).
     pub fn blob_read_counts(&self) -> (u64, u64) {
         self.blobs.read_counts()
@@ -1218,8 +1370,25 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// Every repository of `repo_type`, across organisations, virtual ones
     /// included (their documents are pre-rendered too).
+    /// The repositories `repo_type`'s script serves (story 10.3: a
+    /// format serves its family's repositories naming it; a family type
+    /// those naming a built-in format or none).
     pub async fn repositories_of_type(&self, repo_type: &str) -> Result<Vec<Repository>> {
-        self.all_repositories(|r| r.repo_type == repo_type).await
+        let family = self
+            .types
+            .get(repo_type)
+            .and_then(|t| t.family().map(str::to_owned));
+        let types = self.types.clone();
+        self.all_repositories(move |r| match &family {
+            Some(f) => r.repo_type == *f && configured_format(&r.config) == Some(repo_type),
+            None => {
+                r.repo_type == repo_type
+                    && types
+                        .format_type(repo_type, configured_format(&r.config))
+                        .is_some_and(|t| t.family().is_none())
+            }
+        })
+        .await
     }
 
     /// Every repository `keep` selects, across organisations.
@@ -2087,8 +2256,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             parts.insert(key.clone(), out);
         }
-        let mut docs = assemble(aggregates, &parts);
-        docs.extend(layouts(aggregates, &parts, &digests));
+        let over = oversize(aggregates, &parts);
+        for (key, (len, max)) in &over {
+            tracing::error!(repo = %repo.id, repo_type = %repo.repo_type, doc_key = %key, bytes = len, max_bytes = max, "an aggregate document would pass its type's max_bytes: not written, the previous document stays");
+            self.metrics.aggregate_oversize(&repo.repo_type);
+        }
+        let skip: std::collections::BTreeSet<String> = over.into_keys().collect();
+        let mut docs = assemble(aggregates, &parts, &skip);
+        docs.extend(layouts(aggregates, &parts, &digests, &skip));
         // A placeholder aggregate (one per binary target) whose parts are
         // all gone takes its documents with it.
         for d in self.store.list_index_docs(repo.id).await? {
@@ -2176,7 +2351,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             let member = self.store.repository(key.0).await?;
             if let Some(r) = &member
                 && r.kind == RepoKind::Hosted
-                && self.types.get(&r.repo_type).is_some_and(|t| {
+                && self.repo_type(r).is_ok_and(|t| {
                     t.routes()
                         .iter()
                         .any(|route| route.kind == types::RouteKind::PackageDoc)
@@ -2521,7 +2696,11 @@ pub(crate) fn repo_params(repo: &Repository) -> std::collections::BTreeMap<Strin
 /// in package order (bytes), joined by the aggregate's separator, and its
 /// gzip without a timestamp, so the same parts give the same bytes. A key
 /// without placeholders is always written, empty when nothing is listed.
-pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<types::Doc> {
+pub(crate) fn assemble(
+    aggregates: &[types::Aggregate],
+    parts: &Parts,
+    skip: &std::collections::BTreeSet<String>,
+) -> Vec<types::Doc> {
     let mut out = Vec::new();
     for a in aggregates {
         let mut keys: Vec<&String> = parts.keys().filter(|k| a.matches(k).is_some()).collect();
@@ -2532,6 +2711,10 @@ pub(crate) fn assemble(aggregates: &[types::Aggregate], parts: &Parts) -> Vec<ty
             keys.push(k);
         }
         for key in keys {
+            // Story 10.3: a document past the type's bound is not written.
+            if skip.contains(key) {
+                continue;
+            }
             let body = parts
                 .get(key)
                 .map(|p| assemble_one(a, p))
@@ -2650,9 +2833,15 @@ pub(crate) fn layouts(
     aggregates: &[types::Aggregate],
     parts: &Parts,
     digests: &BTreeMap<String, BTreeMap<String, Digest>>,
+    skip: &std::collections::BTreeSet<String>,
 ) -> Vec<types::Doc> {
     let mut out = Vec::new();
     for (key, ps) in parts {
+        // The layout describes the stored document: one not written keeps
+        // its old layout (story 10.3).
+        if skip.contains(key) {
+            continue;
+        }
         let Some(a) = aggregates.iter().find(|a| a.matches(key).is_some()) else {
             continue;
         };
@@ -2688,6 +2877,30 @@ pub(crate) fn layouts(
 fn part_bytes(body: &[u8], at: &PartAt) -> Option<Vec<u8>> {
     let end = at.offset.checked_add(at.len)?;
     body.get(at.offset..end).map(<[u8]>::to_vec)
+}
+
+/// Story 10.3 (code review 10.1 F283): the concrete aggregate keys of
+/// `parts` whose assembled document would pass its aggregate's
+/// `max_bytes`, with that size and the bound.
+pub(crate) fn oversize(
+    aggregates: &[types::Aggregate],
+    parts: &Parts,
+) -> BTreeMap<String, (usize, u64)> {
+    let mut out = BTreeMap::new();
+    for (key, ps) in parts {
+        let Some(a) = aggregates.iter().find(|a| a.matches(key).is_some()) else {
+            continue;
+        };
+        let Some(max) = a.max_bytes else {
+            continue;
+        };
+        let sep = a.separator.len() * ps.len().saturating_sub(1);
+        let len = a.prefix.len() + a.suffix.len() + sep + ps.values().map(Vec::len).sum::<usize>();
+        if len as u64 > max {
+            out.insert(key.clone(), (len, max));
+        }
+    }
+    out
 }
 
 /// One aggregate doc's body: its prefix, its parts in package order

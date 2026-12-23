@@ -44,7 +44,9 @@ repo_type(
         {"method": "PUT", "pattern": "skills/{package}/{version}/{filename}", "kind": "upload"},
     ],
     # Every skill's newest version, joined by the host from each part.
-    aggregates = [{"key": INDEX, "media_type": "application/json", "separator": ",", "prefix": "{\"skills\":[", "suffix": "]}"}],
+    # Story 10.3 (F283): the index stays within 16 MiB, the host refusing
+    # a new skill that would pass it.
+    aggregates = [{"key": INDEX, "media_type": "application/json", "separator": ",", "prefix": "{\"skills\":[", "suffix": "]}", "max_bytes": 16777216}],
 )
 
 def _unsafe(path):

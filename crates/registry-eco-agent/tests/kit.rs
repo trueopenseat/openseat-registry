@@ -44,10 +44,34 @@ fn the_mcp_type_passes_the_kit_at_n_and_n_minus_1() {
     passes_the_kit(MCP);
 }
 
+/// Story 10.3 crit 4 (R7, R9): the fixture second format of the
+/// `agent-plugin` family, `example-agent` (a type declaring `family`),
+/// passes the kit at N and N−1 like any type.
+#[test]
+fn the_example_agent_fixture_format_passes_the_kit_at_n_and_n_minus_1() {
+    let dir = registry_eco_agent::fixture_dir("example-agent");
+    let text = std::fs::read_to_string(dir.join("example-agent.star")).unwrap();
+    assert!(text.contains("family = \"agent-plugin\""));
+    // Leaked once per test run: the kit's `Bundled` holds static text.
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    passes_the_kit_in(
+        &dir,
+        Bundled {
+            name: "example-agent",
+            file_name: "example-agent.star",
+            text,
+        },
+    );
+}
+
 /// The bundled type `b` matches its golden files on the release host, and
 /// on the pair host at api 1 (N−1) and as the same script at api 2 (N).
 fn passes_the_kit(b: Bundled) {
-    let k = kit::load_dir(&type_dir(b.name), None).unwrap();
+    passes_the_kit_in(&type_dir(b.name), b);
+}
+
+fn passes_the_kit_in(dir: &std::path::Path, b: Bundled) {
+    let k = kit::load_dir(dir, None).unwrap();
     assert_eq!(
         std::fs::read_to_string(&k.script).unwrap(),
         b.text,

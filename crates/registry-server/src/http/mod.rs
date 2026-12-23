@@ -12,6 +12,7 @@ mod blobs;
 mod eco;
 mod federation;
 mod gate;
+mod git;
 mod identity;
 mod jobs;
 mod multipart;

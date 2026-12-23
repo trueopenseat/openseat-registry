@@ -299,6 +299,8 @@ pub struct StarlarkType {
     manifest: Manifest,
     routes: Vec<Route>,
     names: NameRule,
+    /// Story 10.3: the family the type is a format of.
+    family: Option<String>,
     limits: ExtLimits,
     /// The apis of the host that loaded it (what its api lacks).
     apis: Apis,
@@ -540,6 +542,7 @@ impl StarlarkType {
             manifest: d.manifest,
             routes: d.routes,
             names: d.names,
+            family: d.family,
             limits,
             apis,
             metrics: Metrics::global(),
@@ -883,6 +886,10 @@ impl RepoType for StarlarkType {
 
     fn script_digest(&self) -> Option<&str> {
         Some(&self.digest)
+    }
+
+    fn family(&self) -> Option<&str> {
+        self.family.as_deref()
     }
 }
 

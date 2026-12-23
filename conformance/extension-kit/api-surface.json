@@ -107,7 +107,8 @@
         "redirect_unnormalised",
         "routes",
         "sidecars",
-        "variants"
+        "variants",
+        "family"
       ],
       "names": [
         "code",
@@ -134,7 +135,8 @@
         "index_doc",
         "json_api",
         "upload",
-        "provenance"
+        "provenance",
+        "git"
       ],
       "route_methods": [
         "GET",
@@ -228,7 +230,8 @@
         "media_type",
         "prefix",
         "separator",
-        "suffix"
+        "suffix",
+        "max_bytes"
       ],
       "param_keys": [
         "form",

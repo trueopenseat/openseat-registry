@@ -24,6 +24,8 @@ serde.workspace = true
 serde_path_to_error.workspace = true
 ureq.workspace = true
 flate2.workspace = true
+# Story 10.3: git object ids of the generated git marketplace.
+sha1.workspace = true
 rustls.workspace = true
 regex.workspace = true
 

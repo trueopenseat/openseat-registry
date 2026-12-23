@@ -107,9 +107,11 @@ fn config_error(key: &str, problem: String) -> Error {
 
 /// Loads `text` as the type `name`: the script must declare that name, and
 /// a type compiled into the binary cannot be replaced.
+#[allow(clippy::too_many_arguments)]
 fn load_named(
     pool: &Pool,
     native: &BTreeSet<String>,
+    types: &TypeRegistry,
     name: &str,
     file_name: &str,
     text: &str,
@@ -127,7 +129,36 @@ fn load_named(
         )
         .into());
     }
+    check_family(types, name, t.family())?;
     Ok(t)
+}
+
+/// Story 10.3: a format (a type declaring `family`) belongs to a family
+/// this registry has, is named neither like a family nor like a built-in
+/// format, and a type keeps the family it was loaded with (repositories
+/// name it in `config.format`).
+fn check_family(types: &TypeRegistry, name: &str, family: Option<&str>) -> Result<(), LoadError> {
+    if let Some(f) = family {
+        if !types.is_family(f) {
+            return Err(format!("`family = \"{f}\"` names no family type of this registry").into());
+        }
+        if types.is_family(name) || types.is_builtin_format(name) {
+            return Err(format!(
+                "`{name}` is a family type or a built-in format: a format of the {f} family takes another name"
+            )
+            .into());
+        }
+    }
+    if let Some(held) = types.get(name)
+        && held.family() != family
+    {
+        return Err(format!(
+            "`{name}` is loaded with `family = {:?}`: a new script keeps the family (repositories name the format)",
+            held.family()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// A load's error for the extension pool: a fault keeps its code (busy,
@@ -214,6 +245,7 @@ impl Extensions {
             let t = load_named(
                 &self.pool,
                 &self.native,
+                types,
                 b.name,
                 b.file_name,
                 b.text,
@@ -245,6 +277,7 @@ impl Extensions {
             let t = load_named(
                 &self.pool,
                 &self.native,
+                types,
                 name,
                 &file_name,
                 &text,
@@ -313,6 +346,7 @@ impl Extensions {
                     &digest,
                     previous.as_deref(),
                     Source::Config,
+                    t.family(),
                 )
                 .await?;
             }
@@ -351,6 +385,7 @@ impl Extensions {
                     &digest,
                     previous.as_deref(),
                     Source::Bundled,
+                    t.family(),
                 )
                 .await?;
                 // What `apply` sees is this record, not the one it
@@ -399,6 +434,7 @@ impl Extensions {
                 &digest,
                 Some(&failed),
                 Source::Bundled,
+                t.family(),
             )
             .await?;
         }
@@ -475,12 +511,14 @@ impl Extensions {
                     name.clone(),
                     self.apis,
                 );
+                let types = repos.types().clone();
                 repos
                     .ext_pool()
                     .run(move || {
                         load_named(
                             &pool,
                             &native,
+                            &types,
                             &owned,
                             &format!("{owned}.star"),
                             &text,
@@ -586,9 +624,12 @@ impl Extensions {
         digest: &str,
         previous: Option<&str>,
         source: Source,
+        family: Option<&str>,
     ) -> Result<usize, Error> {
         let targets = repos.repositories_of_type(name).await?;
         let mut ob = Outbox::new();
+        // Story 10.3: a format's load names its family.
+        let family = family.map(str::to_owned);
         let mut event = NewEvent::new(
             ev::REPO_TYPE_LOADED,
             principal,
@@ -601,6 +642,7 @@ impl Extensions {
                 "source": source.as_str(),
                 "api": 1,
                 "repositories": targets.len(),
+                "family": family,
             }),
         );
         if let Some(d) = digest.strip_prefix("sha256:").and_then(Digest::from_hex) {
@@ -653,12 +695,14 @@ impl Extensions {
         // Loading runs a script: off the async runtime, like every call.
         let (pool, native, apis) = (self.pool.clone(), self.native.clone(), self.apis);
         let (owned_name, owned_text) = (name.to_owned(), text.to_owned());
+        let types = repos.types().clone();
         let t = repos
             .ext_pool()
             .run(move || {
                 load_named(
                     &pool,
                     &native,
+                    &types,
                     &owned_name,
                     &format!("{owned_name}.star"),
                     &owned_text,
@@ -705,12 +749,83 @@ impl Extensions {
                 t.digest(),
                 previous.as_deref(),
                 Source::Api,
+                t.family(),
             )
             .await?
         };
         repos.types().replace(t.clone());
         self.bundled_set().remove(name);
         Ok((t, previous, queued))
+    }
+
+    /// The admin API's restore (`DELETE /api/v1/repo-types/{name}`, story
+    /// 10.3, code review 10.1 F284): a bundled type an admin-API script
+    /// replaced serves this release's bundled script again, recorded as a
+    /// bundled load naming the principal and the digest it replaced, its
+    /// repositories queued for re-rendering; other processes follow the
+    /// record (F260). Returns the bundled digest, the digest replaced and
+    /// the repositories queued, or `None` when no API script was in force
+    /// (nothing recorded). A name this release does not bundle is
+    /// `request.invalid`; a config-managed one `conflict.revision`.
+    pub async fn restore_bundled(
+        &self,
+        repos: &Repos<SqlStore>,
+        store: &SqlStore,
+        clock: &SharedClock,
+        principal: &Principal,
+        name: &str,
+    ) -> Result<(String, Option<(Option<String>, usize)>), Error> {
+        if self.config_types.contains(name) {
+            return Err(Error::new(
+                RegistryCode::ConflictRevision,
+                "the repository type is managed by the configuration; change its script there",
+            )
+            .with_detail(json!({ "repo_type": name, "source": "config" })));
+        }
+        let own = self
+            .bundled_types
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned();
+        let Some(own) = own else {
+            return Err(Error::new(
+                RegistryCode::RequestInvalid,
+                "the repository type is not bundled with this release: there is no bundled script to restore",
+            )
+            .with_detail(json!({ "field": "name", "repo_type": name })));
+        };
+        let digest = own.script_digest().unwrap_or_default().to_owned();
+        let _one = self.loading.lock().await;
+        let (latest, _) = Self::latest_loads(store, 0).await?;
+        let last = latest.get(name);
+        let previous = last
+            .and_then(|p| p.get("script_digest"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let api = last.and_then(|p| p.get("source")).and_then(Value::as_str)
+            == Some(Source::Api.as_str());
+        let held = repos.types().get(name);
+        let held = held.as_ref().and_then(|t| t.script_digest());
+        if !api && held == Some(digest.as_str()) {
+            return Ok((digest, None));
+        }
+        let queued = self
+            .record(
+                repos,
+                store,
+                clock,
+                principal,
+                name,
+                &digest,
+                previous.as_deref(),
+                Source::Bundled,
+                own.family(),
+            )
+            .await?;
+        repos.types().replace(own);
+        self.bundled_set().insert(name.to_owned());
+        Ok((digest, Some((previous, queued))))
     }
 
     /// Whether `name` is a type the configuration manages.
