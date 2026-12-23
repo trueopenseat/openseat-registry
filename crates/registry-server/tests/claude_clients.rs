@@ -16,6 +16,13 @@
 //! `REGISTRY_TEST_REQUIRE_CLAUDE` (CI) makes a missing Node, npm, client
 //! or non-loopback address a failure; without it the run is reported as
 //! not made. On SQLite, and Postgres with `REGISTRY_TEST_POSTGRES_URL`.
+//!
+//! Story 10.3 crit 3 and 4: the same client adds a repository's read-only
+//! git marketplace (`<base>/marketplace.git`, cloned with this machine's
+//! `git` through the same front) and installs the same pinned archive;
+//! a private one clones with a token through git (see
+//! `git_marketplaces`). Code review 10.1 F287: the private URL
+//! marketplace's registration is derived from the one the client wrote.
 
 #![cfg(feature = "test-fixtures")]
 

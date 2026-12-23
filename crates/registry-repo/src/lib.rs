@@ -2715,10 +2715,9 @@ pub(crate) fn assemble(
             if skip.contains(key) {
                 continue;
             }
-            let body = parts
-                .get(key)
-                .map(|p| assemble_one(a, p))
-                .unwrap_or_default();
+            // With no part the document is its frame alone (story 10.3:
+            // an empty catalog is still the JSON its clients parse).
+            let body = assemble_one(a, parts.get(key).unwrap_or(&BTreeMap::new()));
             if let Some(gz) = a.gzip_for(key) {
                 out.push(types::Doc {
                     key: gz,

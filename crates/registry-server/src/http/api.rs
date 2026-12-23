@@ -1010,6 +1010,15 @@ async fn update_repo(
         next.state = s;
     }
     if let Some(mut c) = req.config {
+        // Story 10.3: a saved format the update leaves out is checked as
+        // kept (below), so the settings are those of the format's type.
+        if let (Some(f), Some(obj)) = (
+            registry_repo::configured_format(&r.config),
+            c.as_object_mut(),
+        ) && !obj.contains_key(registry_repo::FORMAT_FIELD)
+        {
+            obj.insert(registry_repo::FORMAT_FIELD.to_owned(), json!(f));
+        }
         let settings = check_repo_config(&state, r.kind, &r.repo_type, &c)?;
         // Story 5.2: parameters are fixed at creation (a release
         // repository stays that release; its virtuals stay consistent).

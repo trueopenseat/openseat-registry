@@ -111,6 +111,22 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 - A `json_api` route named `sysreqs` is answered by the host from the
   vendored r-hub system-requirement rules over `facts.extra.system_requirements`
   (PPM's `__api__/repos/{id}/sysreqs` shapes); other names are not served.
+- An aggregate may declare `"max_bytes"` (a positive integer; added
+  within api 1, story 10.3): the host refuses an upload adding a package
+  when the live document plus 4 KiB would pass it (`413
+  request.too_large`), and never writes an assembled document past it
+  (the previous one stays).
+- A `git` route (`{"method": "GET", "pattern": "<path>.git/info/refs",
+  "kind": "git", "key": <a root doc key>}`, and `POST
+  <path>.git/git-upload-pack`, `POST <path>.git/git-receive-pack`; story
+  10.3) serves a read-only git repository the host generates, holding
+  that document, while the repository sets `config.git_marketplace`. A
+  push is always refused.
+- `family = "<family type>"` (story 10.3) makes the type a format of that
+  family (`agent-plugin`): repositories stay of the family's type and name
+  the format in `config.format`. A format is not created as a repository
+  type of its own. `registry-eco-agent/fixtures/example-agent` is a
+  complete example.
 - `render_package(ctx, package, files)` gets
   `ctx{base_path, public_url, params}` (`params` the repository's
   values, `{}` without any) and the package's files `[{version, filename,

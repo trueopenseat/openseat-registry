@@ -327,12 +327,14 @@ jobs:
       - name: npm, pnpm and yarn (stories 8.1, 8.2, 8.3) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
       # Story 10.1 (E10 R1-R3, R6, R9; UJ-6): the agent-plugin type and the
-      # pinned Claude Code against public and private marketplaces.
-      - name: Agent plugins, skills and MCP servers, Claude Code and MCP clients (stories 10.1, 10.2) on Postgres ${{ matrix.postgres }}
+      # pinned Claude Code against public and private marketplaces. Story
+      # 10.3 (R7-R9): formats loaded without a release and the git
+      # marketplace (agent_formats.rs, with the runner's git).
+      - name: Agent plugins, formats, skills and MCP servers, Claude Code and MCP clients (stories 10.1-10.3) on Postgres ${{ matrix.postgres }}
         env:
           REGISTRY_TEST_REQUIRE_CLAUDE: "1"
           REGISTRY_TEST_REQUIRE_SKILLS_REF: "1"
-        run: cargo test -p registry-server --features test-fixtures --test agent_plugins --test claude_clients --test agent_skills --test mcp_servers --locked
+        run: cargo test -p registry-server --features test-fixtures --test agent_plugins --test agent_formats --test claude_clients --test agent_skills --test mcp_servers --locked
       - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
       # Story 9.1 crit 1-4 (E09 R1-R4): the julia type's uploads, generated

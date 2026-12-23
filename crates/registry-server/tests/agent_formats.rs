@@ -395,6 +395,27 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
             .ends_with("/default/agents/agents/data-tools/1.0.0/data-tools-1.0.0.zip"),
         "{c}"
     );
+    // The format declares no git view: no switch, also on an update that
+    // leaves the saved format out.
+    let r = repo(
+        &reg,
+        "agents-git",
+        "public",
+        json!({ "format": "example-agent", "git_marketplace": true }),
+    )
+    .await;
+    invalid(&r, "config.git_marketplace");
+    let cur = reg
+        .admin_get("/api/v1/orgs/default/repos/agents")
+        .await
+        .json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/agents",
+            json!({ "revision": cur["revision"], "config": { "allow_unscanned": true, "git_marketplace": true } }),
+        )
+        .await;
+    invalid(&r, "config.git_marketplace");
     // Validated by the format: its own codes.
     let r = upload_agent(
         &reg,
@@ -826,13 +847,38 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    // Before its first publication a repository has no catalog to hold.
+    // Before its first publication the catalog is the empty one (its
+    // frame), and the git view holds it.
     let r = repo(&reg, "empty", "public", json!({ "git_marketplace": true })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-    let r = reg
-        .get("/default/empty/marketplace.git/info/refs?service=git-upload-pack")
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let doc = until("the empty catalog", || async {
+        let d = reg
+            .get("/default/empty/.claude-plugin/marketplace.json")
+            .await;
+        (d.status == StatusCode::OK).then_some(d)
+    })
+    .await;
+    let m: Value = serde_json::from_slice(&doc.body).unwrap();
+    assert_eq!(m["plugins"], json!([]), "{m}");
+    let o = git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            &format!("{}/default/empty/marketplace.git", reg.base),
+            "empty",
+        ],
+        &[],
+    );
+    assert!(
+        o.status.success(),
+        "{b:?} clone of the empty catalog: {}",
+        show(&o)
+    );
+    assert_eq!(
+        std::fs::read(work.path().join("empty/.claude-plugin/marketplace.json")).unwrap(),
+        doc.body
+    );
     // A type without a git view takes no switch.
     let r = reg
         .post(
