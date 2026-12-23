@@ -47,7 +47,9 @@
   builds it blocked (`build.blocked_by`, reason `job_ended`) are planned
   again and wait for it. A build whose infrastructure fails deterministically
   (a runner killed by the kernel on every attempt, say) is retried at most
-  once a day for good: it shows as an `infrastructure` failure to triage.
+  once a day for good (rounds are not capped; the cost is bounded by
+  `daily_cpu_hours`): it shows as an `infrastructure` failure to triage,
+  with its `retries`.
   Package failures (system requirement, compile, timeout, dependency) stay
   in the negative cache until an input changes.
 
@@ -90,17 +92,49 @@
   `compile`, `dependency_blocked`, `timeout`, `infrastructure`) by rules
   versioned with the runner (each failure names its rule) and triaged with
   a note (`POST /api/v1/builds/failures/{id}/triage`, event
-  `build.failure_triaged`). Metrics: `registry.build.coverage`,
-  `registry.build.untriaged_failures`, `registry.build.failures` and
-  `registry.build.infrastructure_attempts` (lease losses and runner
-  failures of the last 24 hours, even when a retry then built). Upgrade the
-  registry before its runners: a 6.3 runner's failure carries `rule`, which
-  an older registry refuses (the runner then posts it again with the rule in
-  its message). A report over fewer than 5,000 ranked names is marked
-  fixture scale and gives no verdict. See README.md, "Build coverage
-  report". The OKR-2 reference run (top 5,000 on Ubuntu 24.04 x86_64) and
-  its triage are the owner's pre-ship step; this release ships the tooling
-  only.
+  `build.failure_triaged`). The current R minor is R's newest released
+  minor per the release table (shipped or `[build] r_releases`): a target
+  without an image for it lists it `configured: false`, nothing covered,
+  and its OKR-2 verdict is "not met" until the image is added and built.
+  Metrics: `registry.build.coverage{target}` (the current R minor's share,
+  0 without its image), `registry.build.minor_coverage{target,r_minor}`
+  (each configured minor's), `registry.build.untriaged_failures`,
+  `registry.build.failures` and `registry.build.infrastructure_attempts`
+  (lease losses and runner failures of the last 24 hours, even when a
+  retry then built). The untriaged share counts each package's newest
+  version; failures of superseded versions are listed (`superseded: true`,
+  `?superseded=true`) and counted apart in the report and the evidence. The
+  report and the evidence carry each CRAN proxy's last `build.rank`. The
+  install-sample script ends with a summary of three counts (ok,
+  `needs_system_library`: installed, load unverified; failed). A report
+  over fewer than 5,000 ranked names is marked fixture scale and gives no
+  verdict. See README.md, "Build coverage report". The OKR-2 reference run
+  (top 5,000 on Ubuntu 24.04 x86_64) and its triage are the owner's
+  pre-ship step; this release ships the tooling only.
+
+- **Upgrade the registries before their runners.** A runner of this
+  release names each failure's rule (`failure.rule`), which a registry of
+  an earlier release refuses; in the wrong order the runner posts the
+  failure again with the rule folded into its message (`runner.rule_refused`
+  in its log), so the failure is still recorded but the registry shows no
+  rule. A node of an earlier release that plans builds on the migrated
+  schema writes no build subject; the retry sweep writes the missing ones
+  each minute (`build.subjects_filled` in the log).
+
+- **New `[build]` keys for the ranked tier.** `ranked_prefetch` (default
+  100, 1 to 10,000) bounds how many ranked packages one daily `build.rank`
+  fetches into a CRAN proxy; `ranked_source = "auto" | "top_list"`
+  (default `auto`, story 6.2's rule) with `top_list` ranks by the proxy's
+  `[cran.proxy] top_list` whatever the age of its downloads, and a list
+  that cannot be read then fails the day's ranking (`config.invalid`)
+  without pruning a ranked request. The OKR-2 reference run sets both
+  (README.md, "The reference run"). Defaults change nothing.
+
+- **The build sweeps run off the scheduler's loop.** The dead-build retry
+  and the build metrics run on their own task, one pass at a time, so a
+  slow pass cannot hold the scheduler's lease renewal; each pass logs its
+  duration (`build.sweep`, debug) and `build.sweep_slow` warns when one
+  ran longer than its minute or a pass was skipped.
 
 - **A release can be half-published.** An attestation that fails verification
   refuses the one upload request that carried it, never the whole release.

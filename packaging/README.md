@@ -392,6 +392,13 @@ its class and triage state (`GET /api/v1/builds/failures`). OKR-2 Passable
 is at least 85 % on Ubuntu 24.04 x86_64 for the current R minor, with
 untriaged failures below 3 % of attempted builds.
 
+**The current R minor** is R's newest minor released as of the report, per
+the release table (the one this release ships, or `[build] r_releases`),
+whether or not the target has an image for it. A target without one lists
+it with `configured: false` and nothing covered, and its OKR-2 verdict is
+"not met": a new R release makes the verdict "not met" until its image is
+added to `[[build.targets]]` and its builds are done.
+
 **Fixture scale only in this release.** The tests run the report, the
 triage, the evidence export and the install sample on fixtures (a recorded
 cranlogs top 100 and its real 141-package closure). The reference run on
@@ -442,28 +449,51 @@ so a reader can redo it.
 
 ### The reference run (owner's step)
 
-1. Enable the target and the R minors (`[[build.targets]]`), `ranked` in
-   `[build] policy`, `ranked_top = 5000`, and a CRAN proxy. Import the
-   snapshot above and point the proxy's `[cran.proxy] top_list` at the same
-   ranking file, so the ranked tier builds exactly the report's top N.
+1. Enable the target and the R minors (`[[build.targets]]`, the current R
+   minor among them), `ranked` in `[build] policy`, `ranked_top = 5000`,
+   and a CRAN proxy. Import the snapshot above and point the proxy's
+   `[cran.proxy] top_list` at the same ranking file. For the run, set
+   `[build] ranked_source = "top_list"` and `ranked_prefetch = 5000`:
+
+   ```toml
+   [build]
+   policy = ["hosted", "on_demand", "ranked"]
+   ranked_top = 5000
+   ranked_source = "top_list"   # the top list ranks, whatever the downloads
+   ranked_prefetch = 5000       # fetch the whole top N in one day
+
+   [cran.proxy]
+   top_list = "/etc/openseat-registry/coverage/top-2026-12-01.csv"
+   ```
+
+   With `ranked_source = "top_list"` the ranked tier builds exactly the
+   report's top N for the whole run (by default, `auto`, the proxy's own
+   downloads rank once 30 days of them exist). If the top list cannot be
+   read or names no package, that day's `build.rank` fails
+   (`config.invalid`) and leaves the ranked requests as they were. Set both
+   back after the run if the ranked tier should follow local demand.
 2. Provide runner capacity: rootless podman hosts running
    `openseat-registry-runner` for the target's pool (packaging/runner.toml
    .example). `[build] max_concurrent` caps the builds at once,
    `daily_cpu_hours` the spend (unset: no budget).
 3. Wait for the day's `build.rank` (housekeeping queues it once a UTC day):
-   it fetches the ranked packages not yet held and plans each with its
-   closure. Follow `registry.build.coverage{target,r_minor}` and
-   `registry.jobs.queue_depth{kind="build"}`; the run is complete when the
-   queue is empty and the report's `not_yet_built` count stops falling.
-   Two limits of this release shape the run (story 6.3 review, decision
-   F421 open): `build.rank` fetches at most 100 ranked packages a day, so a
-   fresh proxy needs about 50 days to fetch a top 5,000; and the proxy's
-   `top_list` ranks only until its oldest recorded download is 30 days old,
-   after which the ranked tier follows the proxy's own downloads, not the
-   snapshot. Until F421 is ruled, have the top 5,000 held before the run
-   (fetched through the proxy, for example by an `install.packages` of the
-   ranking's names against it, or uploaded to a hosted repository built
-   for the target), so every ranked package is planned on the first day.
+   it fetches up to `ranked_prefetch` ranked packages not yet held and
+   plans each with its closure; the report's `ranked_tier` (and the
+   evidence) shows each proxy's last ranking: its day, source, how many
+   were ranked, not held and fetched. Follow `registry.build.coverage
+   {target}` (the current R minor's share: the OKR-2 number),
+   `registry.build.minor_coverage{target,r_minor}` (each configured
+   minor's) and `registry.jobs.queue_depth{kind="build"}`; the run is
+   complete when the queue is empty and the report's `not_yet_built` count
+   stops falling. Watch the registry's log for `build.sweep_slow`: the
+   dead-build retry and metrics sweep ran longer than its minute (or a
+   pass was skipped while one still ran); note the durations it logs with
+   the evidence. As an alternative to a large `ranked_prefetch`, have the
+   top 5,000 held before the run (fetched through the proxy, for example by
+   an `install.packages` of the ranking's names against it, or uploaded to
+   a hosted repository built for the target). A package whose dependency
+   closure exceeds 500 packages is not built (`build.closure_too_large` in
+   the log) and counts as not covered.
 4. Triage every failure (below) until untriaged failures are below 3 %.
 5. Export the evidence and run the install sample (below); keep both with
    the release candidate.
@@ -501,12 +531,17 @@ change. A build that fails again after a retry is a new failure, untriaged
 again. `registry.build.untriaged_failures{target}` is untriaged failures of
 attempted builds over attempted builds, counting each package's newest
 version on the target and R minor: a failure of a version a newer one
-supersedes is listed with `superseded: true` and counted in neither share.
+supersedes (a newer version has a build on that target and R minor, built
+or not) is listed with `superseded: true` and counted in neither share.
+The report's `failures.superseded` and the evidence give how many were
+left out; `GET /api/v1/builds/failures?superseded=true` lists them.
 
 Builds dead for `infrastructure` are queued again after `[build]
-retry_after` (1 h), doubling per round up to `retry_max` (24 h), with no
-limit on rounds (decision F427 open); a build of a target, R minor or image
-no longer configured is not retried. The builds such a build blocked are
+retry_after` (1 h), doubling per round up to `retry_max` (24 h). Rounds
+are not capped (decision F427): a build that fails for infrastructure
+every time is retried at most once a day, its cost bounded by `[build]
+daily_cpu_hours`, and each failure shows its `retries`. A build of a
+target, R minor or image no longer configured is not retried. The builds such a build blocked are
 planned again by every sweep until their plan has re-armed them.
 
 ### Lease losses
@@ -526,9 +561,15 @@ the next is sent on time; one older than the lease is dropped.
 ### RC evidence and the install sample
 
 `GET /api/v1/builds/coverage?format=markdown` is the dated evidence: the
-ranking source, date and files, the denominator, the share per R minor
-against 85 %, the failures by class and triage state against 3 %, every
-package without a binary with its reason, and the install sample. Save it
+ranking source, date and files, the denominator, the current R minor
+(its release day and the release table it comes from; "no image for the
+current R minor on this target: OKR-2 Passable not met" when it is not
+built), each proxy's last ranking (with "the ranked tier followed local
+downloads, not the snapshot" when its source was not the top list), the
+share per R minor against 85 %, the failures by class and triage state
+against 3 % (and how many failures of superseded versions are not
+counted), every package without a binary with its reason, and the install
+sample. Save it
 as `build-coverage-<date>-ranking-<snapshot date>.md` with the release
 candidate.
 
@@ -556,8 +597,13 @@ report counts as covered that does not install: triage it as a build
 failure would be. A `needs_system_library` row installed as served but does
 not load because the clean image lacks a runtime library it links (a system
 requirement): what a user of the binary repository installs too; it is not
-counted as failed. Install the target's runtime libraries in the image
-(`--image`) and re-run to confirm it loads.
+counted as failed, and it is not a confirmation either: the TSV's
+`# summary:` line counts `ok`, `needs_system_library` ("installed, load
+unverified") and `failed` rows. For the reference run resolve each
+`needs_system_library` row by hand: install the library it names in the
+container (or an `--image` with the target's runtime libraries) and load
+it again, and keep the result with the evidence; state any row left
+unresolved as unverified.
 
 The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
