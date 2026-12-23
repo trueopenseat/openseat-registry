@@ -975,8 +975,9 @@ async fn a_heartbeat_past_its_lease_before_the_reaper_names_expired() {
 /// Story 6.3 review (B3, I8): the install-sample script installs each
 /// sampled binary from the repository the report names for it, and
 /// reports a binary that installed but lacks a runtime library on the
-/// clean system apart (`needs_system_library`), not as a failed install.
-/// The registry and R are stubs (`curl`, `Rscript` first on PATH).
+/// clean system apart (`needs_system_library`), not as a failed install
+/// and not as confirmed: the summary counts ok, load unverified and failed
+/// rows (review F429). The registry and R are stubs (`curl`, `Rscript` first on PATH).
 #[test]
 fn the_install_sample_names_a_missing_system_library_apart() {
     let dir = tempfile::tempdir().unwrap();
@@ -1049,6 +1050,17 @@ fn the_install_sample_names_a_missing_system_library_apart() {
     assert!(tsv.contains("plain\t1.10.0\tok\t"), "{log}");
     assert!(tsv.contains("xmlish\t2.0\tneeds_system_library\t"), "{log}");
     assert!(tsv.contains("(fixture scale)"), "{log}");
+    // Story 6.3 review F429: three counts, and the unverified load said.
+    assert!(
+        tsv.contains("# summary: 1 ok, 1 needs_system_library (installed, load unverified), 0 failed of 2 sampled"),
+        "{log}"
+    );
+    assert!(
+        tsv.contains(
+            "# 1 rows installed but did not load for a missing system library: not confirmed"
+        ),
+        "{log}"
+    );
 }
 
 /// The milliseconds of a `YYYY-MM-DDTHH:MM:SS.mmmZ` time.

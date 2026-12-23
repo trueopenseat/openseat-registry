@@ -30,9 +30,10 @@
 # given as --registry (https://<user>:<read token>@registry.example).
 #
 # Writes a TSV (package, version, ok|needs_system_library|failed, Built
-# line or reason) to --out and stdout; exits 1 when a package fails or
-# none is sampled (needs_system_library is reported, not a failure). The
-# report's JSON is read with jq.
+# line or reason) to --out and stdout, ending with a `# summary:` line of
+# the three counts; a needs_system_library row is "installed, load
+# unverified": not a failure and not a confirmation. Exits 1 when a
+# package fails or none is sampled. The report's JSON is read with jq.
 set -euo pipefail
 
 registry="" repo="" target="ubuntu-24.04-x86_64" minor="" sample=50
@@ -121,13 +122,17 @@ for p in "${picks[@]}"; do
   esac
   printf '%s\t%s\t%s\n' "$pkg" "$ver" "$line" >> "$out"
 done
+# Story 6.3 review F429: three counts; a needs_system_library row is
+# installed but its load is unverified: neither a failure nor confirmed.
+ok=$(( ${#picks[@]} - needs - failed ))
+echo "# summary: $ok ok, $needs needs_system_library (installed, load unverified), $failed failed of ${#picks[@]} sampled" >> "$out"
+if [ "$needs" -gt 0 ]; then
+  echo "# $needs rows installed but did not load for a missing system library: not confirmed (install the library in the container, load again, and keep the result with the evidence)" >> "$out"
+fi
 cat "$out"
 if [ "${#picks[@]}" -eq 0 ]; then
   echo "no covered binary of $target R $minor to sample" >&2
   exit 1
-fi
-if [ "$needs" -gt 0 ]; then
-  echo "$needs of ${#picks[@]} sampled binaries installed but need a system library the clean image lacks (install the target's runtime libraries and re-run to confirm they load)" >&2
 fi
 if [ "$failed" -gt 0 ]; then
   echo "$failed of ${#picks[@]} sampled binaries did not install" >&2
