@@ -25,6 +25,16 @@ MAX_JSON = 32768
 # facts and every render that lists it stay within the host's limits).
 MAX_VALUES = 1000
 MAX_DEPTH = 12
+# Code review 10.2 F295: the most one server's corpus part holds, below the
+# host's render_package limits (200 000 values, 16 MiB of text): its
+# newest versions, the latest always among them, while their values and
+# bytes stay within these; older versions leave the API (their blobs and
+# decisions stay). A line's `_meta` counts LINE_VALUES values and at most
+# LINE_BYTES bytes (a 1024-character status message included).
+BUDGET_VALUES = 150000
+BUDGET_BYTES = 12 * 1024 * 1024
+LINE_VALUES = 10
+LINE_BYTES = 4608
 VERSION_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+_~-"
 HEX = "0123456789abcdef"
 
@@ -77,53 +87,54 @@ def _code(field):
     return CODES.get(field, "mcp.invalid_" + field.lower())
 
 def _shape(s):
-    """(code, message) of the first value outside the closed shape, or
-    None. A walk with an explicit stack (Starlark has no recursion): at
-    most MAX_VALUES values, nested at most MAX_DEPTH, or the upload is
-    refused (its facts and renders then stay within the host's limits)."""
+    """((code, message) of the first value outside the closed shape, or
+    None; the number of values walked). A walk with an explicit stack
+    (Starlark has no recursion): at most MAX_VALUES values, nested at most
+    MAX_DEPTH, or the upload is refused (its facts and renders then stay
+    within the host's limits)."""
     stack = [("", "server", s, 0)]
-    for _ in range(MAX_VALUES):
+    for n in range(MAX_VALUES):
         if not stack:
-            return None
+            return (None, n)
         path, kind, v, depth = stack.pop()
         code = _code(path.split(".")[0].split("[")[0]) if path else "mcp.bad_json"
         if depth > MAX_DEPTH:
-            return ("mcp.too_large", "server.json nests deeper than %d at `%s`" % (MAX_DEPTH, path[:200]))
+            return (("mcp.too_large", "server.json nests deeper than %d at `%s`" % (MAX_DEPTH, path[:200])), n)
         children = []
         if kind == "s" or kind == "b":
             if type(v) != ("string" if kind == "s" else "bool"):
-                return (code, "`%s` must be a %s" % (path[:200], "string" if kind == "s" else "boolean"))
+                return ((code, "`%s` must be a %s" % (path[:200], "string" if kind == "s" else "boolean")), n)
         elif kind == "any" or kind == "object":
             # Publisher-provided metadata: any JSON, walked for its size.
             if kind == "object" and type(v) != "dict":
-                return (code, "`%s` must be an object" % path[:200])
+                return ((code, "`%s` must be an object" % path[:200]), n)
             if type(v) == "dict":
                 children = [("%s.%s" % (path, k[:64]), "any", v[k]) for k in v]
             elif type(v) == "list":
                 children = [("%s[%d]" % (path, i), "any", v[i]) for i in range(len(v))]
         elif type(kind) == "list":
             if type(v) != "list":
-                return (code, "`%s` must be a list" % path[:200])
+                return ((code, "`%s` must be a list" % path[:200]), n)
             children = [("%s[%d]" % (path, i), kind[0], v[i]) for i in range(len(v))]
         elif type(kind) == "dict":
             if type(v) != "dict":
-                return (code, "`%s` must be an object" % path[:200])
+                return ((code, "`%s` must be an object" % path[:200]), n)
             children = [("%s.%s" % (path, k[:64]), kind["map"], v[k]) for k in v]
         else:
             if type(v) != "dict":
-                return (code, "`%s` must be an object" % (path[:200] or "server.json"))
+                return ((code, "`%s` must be an object" % (path[:200] or "server.json")), n)
             keys = SHAPES[kind]
             for k in v:
                 p = k if path == "" else path + "." + k
                 if k not in keys:
-                    return (code if path else "mcp.unknown_field", "server.json has a field the MCP Registry schema does not define: `%s`" % p[:200])
+                    return ((code if path else "mcp.unknown_field", "server.json has a field the MCP Registry schema does not define: `%s`" % p[:200]), n)
                 children.append((p, keys[k], v[k]))
         if len(stack) + len(children) > MAX_VALUES:
             break
         stack += [(c[0], c[1], c[2], depth + 1) for c in children]
     if not stack:
-        return None
-    return ("mcp.too_large", "server.json holds more than %d values" % MAX_VALUES)
+        return (None, MAX_VALUES)
+    return (("mcp.too_large", "server.json holds more than %d values" % MAX_VALUES), MAX_VALUES)
 
 def _url(v, https_only = False):
     if type(v) != "string" or len(v) > 2048 or " " in v:
@@ -168,7 +179,7 @@ def _inputs(path, args):
 
 def _check(s, upload):
     """(code, message) of the first field refused, or None."""
-    bad = _shape(s)
+    bad = _shape(s)[0]
     if bad != None:
         return bad
     if s.get("$schema") not in SCHEMAS:
@@ -244,8 +255,9 @@ def _server(size):
     s = parse.json(text)
     if type(s) != "dict":
         return ("mcp.bad_json", "server.json is not a JSON object (or nests more than 64 levels deep)")
-    if _inexact_number(text):
-        return ("mcp.bad_json", "server.json holds a number that is not an integer within 64 bits; no field of the schema takes one (the registry would serve it back as text)")
+    at = _inexact_number(text)
+    if at != None:
+        return ("mcp.bad_json", "server.json holds a number at `%s` that is not an integer within 64 bits: numbers are 64-bit integers only (no field of the schema takes another, and the registry would serve it back as text)" % at[:200])
     return (s, None)
 
 I64_MAX = "9223372036854775807"
@@ -257,22 +269,49 @@ def _outside_i64(digits, negative):
     bound = I64_MIN if negative else I64_MAX
     return len(digits) > len(bound) or (len(digits) == len(bound) and digits > bound)
 
+def _path(frames):
+    """The `_shape`-style path (`a.b[2].c`) of the value the scanner of
+    `_inexact_number` is in."""
+    out = ""
+    for f in frames:
+        if f["array"]:
+            out += "[%d]" % f["at"]
+        elif out == "":
+            out = f["at"]
+        else:
+            out += "." + f["at"]
+    return out
+
 def _inexact_number(text):
-    """Whether JSON `text` holds, outside its strings, a number with a
-    fraction or exponent, or an integer outside the 64-bit range: the host
-    hands a script any such number as its text (code review 10.2)."""
+    """The path of the first number in JSON `text` (outside its strings)
+    with a fraction or exponent, or an integer outside the 64-bit range,
+    or None: the host hands a script any such number as its text (code
+    review 10.2; F297: the refusal names where it is)."""
     in_string = False
     escaped = False
+    key = None
     digits = None
     negative = False
+    frames = []
     for c in text.elems():
         if in_string:
             if escaped:
                 escaped = False
+                if key != None and len(key) < 64:
+                    key += c
             elif c == "\\":
+                # A key is named as written, its escapes kept.
                 escaped = True
+                if key != None and len(key) < 64:
+                    key += c
             elif c == "\"":
                 in_string = False
+                if key != None:
+                    frames[-1]["at"] = key
+                    frames[-1]["key"] = False
+                    key = None
+            elif key != None and len(key) < 64:
+                key += c
             continue
         if c in "0123456789":
             # Kept to one digit past the bound: nothing read sizes a loop.
@@ -286,11 +325,26 @@ def _inexact_number(text):
             continue
         if digits != None:
             if c in ".eE" or _outside_i64(digits, negative):
-                return True
+                return _path(frames) or "server.json"
             digits, negative = None, False
         if c == "\"":
             in_string = True
-    return digits != None and _outside_i64(digits, negative)
+            if frames and not frames[-1]["array"] and frames[-1]["key"]:
+                key = ""
+        elif c == "{":
+            frames.append({"array": False, "at": "", "key": True})
+        elif c == "[":
+            frames.append({"array": True, "at": 0, "key": False})
+        elif c == "," and frames:
+            if frames[-1]["array"]:
+                frames[-1]["at"] += 1
+            else:
+                frames[-1]["key"] = True
+        elif (c == "}" or c == "]") and frames:
+            frames.pop()
+    if digits != None and _outside_i64(digits, negative):
+        return _path(frames) or "server.json"
+    return None
 
 def validate(upload):
     r = _server(upload["size"])
@@ -320,6 +374,8 @@ def facts(a):
             "server": s,
             "packages": ["%s:%s" % (p["registryType"], p["identifier"][:256]) for p in s.get("packages", [])],
             "remotes": [t["url"][:2048] for t in s.get("remotes", [])],
+            # The values the server.json holds (its part's budget, F295).
+            "values": _shape(s)[1],
         },
     }
 
@@ -376,17 +432,45 @@ def _latest(files):
             return latest
     return None
 
+def _window(files, latest):
+    """Whether each file is in the server's part (code review 10.2 F295):
+    the latest, then the others newest first (publication order, as
+    `_latest` reads it), while their values and bytes stay within the
+    budget; the first that does not fit ends the window. A file with no
+    `values` fact counts MAX_VALUES."""
+    keep = [False for _ in files]
+    if latest == None:
+        return keep
+    order = sorted(range(len(files)), key = lambda i: (files[i].get("uploaded_at") or 0, files[i]["version"]), reverse = True)
+    values, size = 0, 0
+    for i in [latest] + [j for j in order if j != latest]:
+        n = files[i]["facts"].get("extra", {}).get("values")
+        cost_values = (n if type(n) == "int" and n >= 0 else MAX_VALUES) + LINE_VALUES
+        cost_bytes = max(files[i].get("size") or 0, 0) + LINE_BYTES
+        if i != latest and (values + cost_values > BUDGET_VALUES or size + cost_bytes > BUDGET_BYTES):
+            break
+        values, size = values + cost_values, size + cost_bytes
+        keep[i] = True
+    return keep
+
 def render_package(ctx, package, files):
     latest = _latest(files)
+    keep = _window(files, latest)
     lines = []
     for i in range(len(files)):
         f = files[i]
+        if not keep[i]:
+            continue
         at = _rfc3339(f.get("uploaded_at") or 0)
+        # Code review 10.2 F296: a yank changes the status when it is made
+        # (the host's `yanked_at`), so `updated_since` finds it.
+        ms = f.get("uploaded_at") or 0
+        changed = f.get("yanked_at") if f["yanked"] and f.get("yanked_at") != None else ms
         meta = {
             "status": "deprecated" if f["yanked"] else "active",
             "publishedAt": at,
-            "statusChangedAt": at,
-            "updatedAt": at,
+            "statusChangedAt": _rfc3339(changed),
+            "updatedAt": _rfc3339(max(ms, changed)),
             "isLatest": i == latest,
         }
         if f["yanked"] and f.get("yank_reason"):

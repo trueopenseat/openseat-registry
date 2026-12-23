@@ -103,6 +103,10 @@ def _walk(size):
             return ("agent-skills.unreadable", "a member of the zip cannot be read whole: its bytes are not the size and checksum the zip declares, or it is encrypted or compressed other than by deflate")
     if len(tops) != 1 and "__MACOSX" in tops:
         return ("agent-skills.missing_skill", "the zip must hold one directory, the skill's, and it also holds __MACOSX/, which macOS Finder adds; zip the skill directory without it")
+    if len(tops) == 1 and (list(tops)[0] + "/SKILL.md") not in files and [p for p in files if p.count("/") == 1 and name.fold(p.split("/")[1]) == "skill.md"]:
+        # Stricter than skills-ref 0.1.1, which also reads a `skill.md`
+        # (code review 10.2 F292): the specification names SKILL.md.
+        return ("agent-skills.missing_skill", "the skill's file is named SKILL.md, in upper case: the registry does not read a skill.md or other spelling (stricter than skills-ref)")
     if len(tops) != 1 or (list(tops)[0] + "/SKILL.md") not in files:
         return ("agent-skills.missing_skill", "the zip must hold one directory, the skill's, with SKILL.md in it (<name>/SKILL.md)")
     return (files, list(tops)[0])
@@ -137,9 +141,14 @@ def _check(meta, root, package):
         return ("agent-skills.invalid_name", "SKILL.md front matter `name` is required, a non-empty string")
     if _chars(n) > MAX_NAME:
         return ("agent-skills.invalid_name", "SKILL.md `name` is at most 64 characters")
+    # Code review 10.2 F292: stricter than skills-ref 0.1.1 by design, and
+    # each message names its rule (that validator strips surrounding
+    # whitespace and takes any lowercase Unicode letter).
+    if n.strip() != n:
+        return ("agent-skills.invalid_name", "SKILL.md `name` has no surrounding whitespace (stricter than skills-ref)")
     for c in n.elems():
         if c not in LOWER:
-            return ("agent-skills.invalid_name", "SKILL.md `name` holds only lowercase letters, digits and hyphens")
+            return ("agent-skills.invalid_name", "SKILL.md `name` holds only ASCII lowercase letters a-z, digits and hyphens, no other letter (stricter than skills-ref)")
     if n.startswith("-") or n.endswith("-") or "--" in n:
         return ("agent-skills.invalid_name", "SKILL.md `name` neither starts nor ends with a hyphen, nor holds two in a row")
     if n != root:
@@ -152,15 +161,15 @@ def _check(meta, root, package):
     if _chars(d) > MAX_DESCRIPTION:
         return ("agent-skills.invalid_description", "SKILL.md `description` is at most 1024 characters")
     if "license" in meta and type(meta["license"]) != "string":
-        return ("agent-skills.invalid_license", "SKILL.md `license` is a string")
+        return ("agent-skills.invalid_license", "SKILL.md `license` is a YAML string, not a list or a mapping (stricter than skills-ref)")
     if "compatibility" in meta:
         c = meta["compatibility"]
         if type(c) != "string" or c == "" or _chars(c) > MAX_COMPATIBILITY:
-            return ("agent-skills.invalid_compatibility", "SKILL.md `compatibility` is a string of 1 to 500 characters")
+            return ("agent-skills.invalid_compatibility", "SKILL.md `compatibility`, when given, is a string of 1 to 500 characters, never empty (stricter than skills-ref)")
     if "metadata" in meta:
         m = meta["metadata"]
         if type(m) != "dict" or len(m) > MAX_METADATA or [v for v in m.values() if type(v) != "string"]:
-            return ("agent-skills.invalid_metadata", "SKILL.md `metadata` maps names to strings (at most 64)")
+            return ("agent-skills.invalid_metadata", "SKILL.md `metadata` maps at most 64 names to YAML strings, not to lists or mappings (stricter than skills-ref)")
     if "allowed-tools" in meta:
         t = meta["allowed-tools"]
         if type(t) != "string" and not (type(t) == "list" and not [x for x in t if type(x) != "string"]):

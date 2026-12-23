@@ -28,6 +28,20 @@
   }
  },
  {
+  "name": "normalise-refuses-a-name-part-starting-with-an-underscore",
+  "function": "normalise_name",
+  "input": {
+   "raw": "io.github.acme/_internal"
+  }
+ },
+ {
+  "name": "normalise-refuses-a-name-part-starting-with-a-hyphen",
+  "function": "normalise_name",
+  "input": {
+   "raw": "io.github.acme/-x"
+  }
+ },
+ {
   "name": "validate-ok",
   "function": "validate",
   "input": {
@@ -751,6 +765,94 @@
        "remotes": []
       }
      }
+    }
+   ]
+  }
+ },
+ {
+  "name": "render-package-a-yank-changes-the-status-when-it-is-made",
+  "function": "render_package",
+  "input": {
+   "ctx": {
+    "base_path": "/acme/mcp",
+    "public_url": "https://registry.example/"
+   },
+   "package": "io.github.acme/weather",
+   "files": [
+    {
+     "version": "1.0.0",
+     "filename": "server.json",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "size": 100,
+     "yanked": true,
+     "uploaded_at": 1766397600123,
+     "yank_reason": "use 1.1.0",
+     "facts": {
+      "purl": "pkg:generic/io.github.acme/weather@1.0.0",
+      "name": "io.github.acme/weather",
+      "version": "1.0.0",
+      "extra": {
+       "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+        "name": "io.github.acme/weather",
+        "description": "Weather forecasts for agents.",
+        "version": "1.0.0"
+       },
+       "packages": [],
+       "remotes": []
+      }
+     },
+     "yanked_at": 1766484000456
+    },
+    {
+     "version": "1.1.0",
+     "filename": "server.json",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "size": 100,
+     "yanked": false,
+     "uploaded_at": 1766400000000,
+     "yank_reason": null,
+     "facts": {
+      "purl": "pkg:generic/io.github.acme/weather@1.1.0",
+      "name": "io.github.acme/weather",
+      "version": "1.1.0",
+      "extra": {
+       "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+        "name": "io.github.acme/weather",
+        "description": "Weather forecasts for agents.",
+        "version": "1.1.0"
+       },
+       "packages": [],
+       "remotes": []
+      }
+     },
+     "yanked_at": null
+    },
+    {
+     "version": "1.2.0",
+     "filename": "server.json",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "size": 100,
+     "yanked": true,
+     "uploaded_at": 1766410000000,
+     "yank_reason": "announced upstream",
+     "facts": {
+      "purl": "pkg:generic/io.github.acme/weather@1.2.0",
+      "name": "io.github.acme/weather",
+      "version": "1.2.0",
+      "extra": {
+       "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+        "name": "io.github.acme/weather",
+        "description": "Weather forecasts for agents.",
+        "version": "1.2.0"
+       },
+       "packages": [],
+       "remotes": []
+      }
+     },
+     "yanked_at": null
     }
    ]
   }

@@ -15,10 +15,16 @@
 //!   `artifact.version_exists`;
 //! - serving runs no Starlark; a private repository answers the uniform
 //!   `401`;
-//! - crit 5's SKILL.md fixtures: the registry accepts a skill exactly when
-//!   the Agent Skills reference validator (`skills-ref` of
+//! - crit 5's SKILL.md fixtures: the registry accepts only what the Agent
+//!   Skills reference validator (`skills-ref` 0.1.1 of
 //!   `conformance/client/skills/requirements.txt`, installed from PyPI
-//!   into `CARGO_TARGET_TMPDIR` on first use) does.
+//!   into `CARGO_TARGET_TMPDIR` on first use) accepts, and refuses five
+//!   cases that validator accepts, by design (code review 10.2 F292): an
+//!   empty `compatibility`, a name of other lowercase Unicode letters
+//!   (`données`), a lowercase `skill.md`, a `license` or `metadata` value
+//!   that is not a YAML string, and a name with surrounding whitespace.
+//!   Every other fixture gets the same verdict from both; each of the five
+//!   is refused with a message naming its rule.
 //!   `REGISTRY_TEST_REQUIRE_SKILLS_REF` (CI) makes a missing Python or
 //!   validator a failure; without it that comparison is reported as not
 //!   made.
@@ -541,64 +547,82 @@ fn reference_accepts(bin: &Path, dir: &Path) -> bool {
     o.status.success()
 }
 
+/// The verdict a SKILL.md fixture expects.
+enum Expect {
+    /// The registry and the reference validator agree: accepted or not.
+    Both(bool),
+    /// Stricter by design (code review 10.2 F292): the reference validator
+    /// accepts, the registry refuses with this code and a message holding
+    /// this text, which names the rule.
+    Stricter(&'static str, &'static str),
+}
+
 /// Crit 5: the SKILL.md fixtures (crit 1's, and the specification's
 /// edges) get the same verdict from the registry and from the reference
-/// validator. Run from the test above: `registry_ext::calls()` counts
+/// validator, but for the five the registry refuses by design; whatever
+/// the registry accepts, the reference validator accepts (the subset
+/// direction). Run from the test above: `registry_ext::calls()` counts
 /// every evaluation of the process, so no other test of this binary may
 /// upload while that one counts.
 async fn skill_md_fixtures_agree_with_the_reference_validator() {
     let Some(bin) = skills_ref() else { return };
     let long = "a".repeat(65);
     let at_limit = "a".repeat(64);
-    let fixtures: Vec<(&str, &str, String, bool)> = vec![
-        ("data-tools", "data-tools", full_md("data-tools"), true),
+    let both = |v: bool| (Expect::Both(v), "SKILL.md");
+    let fixtures: Vec<(&str, &str, String, (Expect, &str))> = vec![
+        (
+            "data-tools",
+            "data-tools",
+            full_md("data-tools"),
+            both(true),
+        ),
         (
             "data-tools",
             "data-tools",
             skill_md(&[("name", "data-tools"), ("description", "d")]),
-            true,
+            both(true),
         ),
         (
             &at_limit,
             &at_limit,
             skill_md(&[("name", &at_limit), ("description", "d")]),
-            true,
+            both(true),
         ),
         (
             &long,
             &long,
             skill_md(&[("name", &long), ("description", "d")]),
-            false,
+            both(false),
         ),
         (
             "data-tools",
             "data-tools",
             skill_md(&[("name", "Data-Tools"), ("description", "d")]),
-            false,
+            both(false),
         ),
         (
             "data-tools",
             "data-tools",
             skill_md(&[("name", "csv-tools"), ("description", "d")]),
-            false,
+            both(false),
         ),
         (
             "data-tools",
             "data-tools",
             skill_md(&[("name", "data-tools"), ("description", &"x".repeat(1025))]),
-            false,
+            both(false),
         ),
         (
             "data-tools",
             "data-tools",
             skill_md(&[("name", "data-tools"), ("description", &"é".repeat(1024))]),
-            true,
+            both(true),
         ),
         (
             "data-tools",
             "data-tools",
             skill_md(&[("name", "data-tools")]),
-            false,
+            both(false),
         ),
         (
             "data-tools",
@@ -608,7 +632,7 @@ async fn skill_md_fixtures_agree_with_the_reference_validator() {
                 ("description", "d"),
                 ("version", "1"),
             ]),
-            false,
+            both(false),
         ),
         (
             "data-tools",
@@ -618,19 +642,73 @@ async fn skill_md_fixtures_agree_with_the_reference_validator() {
                 ("description", "d"),
                 ("compatibility", &"c".repeat(501)),
             ]),
-            false,
+            both(false),
         ),
         (
             "data--tools",
             "data--tools",
             skill_md(&[("name", "data--tools"), ("description", "d")]),
-            false,
+            both(false),
         ),
         (
             "data-tools-",
             "data-tools-",
             skill_md(&[("name", "data-tools-"), ("description", "d")]),
-            false,
+            both(false),
+        ),
+        // Code review 10.2 F292: stricter than skills-ref 0.1.1 by design.
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[
+                ("name", "data-tools"),
+                ("description", "d"),
+                ("compatibility", "\"\""),
+            ]),
+            (
+                Expect::Stricter("agent-skills.invalid_compatibility", "never empty"),
+                "SKILL.md",
+            ),
+        ),
+        (
+            "données",
+            "données",
+            skill_md(&[("name", "données"), ("description", "d")]),
+            (
+                Expect::Stricter("agent-skills.invalid_name", "ASCII lowercase letters a-z"),
+                "SKILL.md",
+            ),
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "data-tools"), ("description", "d")]),
+            (
+                Expect::Stricter("agent-skills.missing_skill", "SKILL.md, in upper case"),
+                "skill.md",
+            ),
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[
+                ("name", "data-tools"),
+                ("description", "d"),
+                ("license", "\n  - MIT"),
+            ]),
+            (
+                Expect::Stricter("agent-skills.invalid_license", "a YAML string"),
+                "SKILL.md",
+            ),
+        ),
+        (
+            "data-tools",
+            "data-tools",
+            skill_md(&[("name", "\" data-tools \""), ("description", "d")]),
+            (
+                Expect::Stricter("agent-skills.invalid_name", "no surrounding whitespace"),
+                "SKILL.md",
+            ),
         ),
     ];
     let tmp = tempfile::tempdir().unwrap();
@@ -640,23 +718,45 @@ async fn skill_md_fixtures_agree_with_the_reference_validator() {
             repo(&r, "skills", "public").await.status,
             StatusCode::CREATED
         );
-        for (i, (dir, package, md, valid)) in fixtures.iter().enumerate() {
-            let on_disk = tmp.path().join(i.to_string()).join(dir);
+        for (i, (dir, package, md, (expect, file))) in fixtures.iter().enumerate() {
+            let on_disk = tmp
+                .path()
+                .join(format!("{b:?}"))
+                .join(i.to_string())
+                .join(dir);
             std::fs::create_dir_all(&on_disk).unwrap();
-            std::fs::write(on_disk.join("SKILL.md"), md).unwrap();
+            std::fs::write(on_disk.join(file), md).unwrap();
+            let reference = reference_accepts(&bin, &on_disk);
             assert_eq!(
-                reference_accepts(&bin, &on_disk),
-                *valid,
+                reference,
+                !matches!(expect, Expect::Both(false)),
                 "the reference validator on fixture {i}:\n{md}"
             );
             let version = format!("1.0.{i}");
-            let up = upload(&r, "skills", package, &version, skill(dir, md, &[])).await;
-            assert_eq!(
-                up.status == StatusCode::CREATED,
-                *valid,
-                "the registry on fixture {i}: {}",
-                String::from_utf8_lossy(&up.body)
+            let bytes = registry_ext::kit::zip(&[(&format!("{dir}/{file}"), md.as_bytes())]);
+            let up = upload(&r, "skills", package, &version, bytes).await;
+            let registry = up.status == StatusCode::CREATED;
+            // The subset direction: the registry never accepts a skill the
+            // reference validator refuses.
+            assert!(
+                reference || !registry,
+                "the registry accepts fixture {i}, which skills-ref refuses:\n{md}"
             );
+            match expect {
+                Expect::Both(valid) => assert_eq!(
+                    registry,
+                    *valid,
+                    "the registry on fixture {i}: {}",
+                    String::from_utf8_lossy(&up.body)
+                ),
+                Expect::Stricter(code, rule) => {
+                    assert!(!registry, "fixture {i} is refused by design:\n{md}");
+                    let detail = &up.json()["detail"];
+                    assert_eq!(detail["type_code"], *code, "fixture {i}: {}", up.json());
+                    let message = detail["type_message"].as_str().unwrap_or_default();
+                    assert!(message.contains(rule), "fixture {i}: {message}");
+                }
+            }
         }
         r.stop().await;
     }

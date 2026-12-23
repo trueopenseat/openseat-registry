@@ -8,7 +8,9 @@
 
 use registry_eco_agent::{AGENT_PLUGIN, AGENT_SKILLS, Bundled, MCP, kit_dir, type_dir};
 use registry_ext::{Apis, ExtLimits, Pool, StarlarkType, kit};
-use registry_repo::types::{ArchiveReader, RepoType, UploadInput, UploadSource};
+use registry_repo::types::{
+    ArchiveReader, MemberFileView, RenderCtx, RepoType, UploadInput, UploadSource,
+};
 use serde_json::Value;
 
 fn functions(cases: &Value) -> Vec<String> {
@@ -864,6 +866,60 @@ fn an_integer_outside_64_bits_is_refused() {
     let (code, message) = mcp_refusal(&t, format!("{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"n\":9223372036854775808}}}}}}").as_bytes());
     assert_eq!(code, "mcp.bad_json");
     assert!(message.contains("64 bits"), "{message}");
+    // Code review 10.2 F297: the refusal names the number's path and the
+    // rule, a fraction's as an overlong integer's.
+    for (meta, at) in [
+        (
+            "{\"n\":9223372036854775808}",
+            "`_meta.io.modelcontextprotocol.registry/publisher-provided.n`",
+        ),
+        (
+            "{\"a\":{\"k\":\"1.5\",\"list\":[1,\"x\",{\"w\":2.5}]}}",
+            "`_meta.io.modelcontextprotocol.registry/publisher-provided.a.list[2].w`",
+        ),
+        (
+            "{\"q\\\"k\":[0,1e3]}",
+            "`_meta.io.modelcontextprotocol.registry/publisher-provided.q\\\"k[1]`",
+        ),
+    ] {
+        let text = format!(
+            "{MCP_BASE},\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{meta}}}}}"
+        );
+        let (code, message) = mcp_refusal(&t, text.as_bytes());
+        assert_eq!(code, "mcp.bad_json", "{meta}");
+        assert!(message.contains(at), "{meta}: {message}");
+        assert!(message.contains("64-bit integers only"), "{message}");
+    }
+}
+
+/// Code review 10.2 F293, F294: a name part starting with `.`, `_` or `-`
+/// is refused (stricter than the official pattern), the refusal names the
+/// rule; names keep their case, so `Acme` and `acme` are two servers.
+#[test]
+fn a_name_part_starting_with_punctuation_is_refused_naming_the_rule() {
+    let t = load(MCP);
+    for raw in [
+        "io.github.acme/_internal",
+        "io.github.acme/-x",
+        "io.github.acme/.x",
+        "-io/x",
+    ] {
+        let e = t.normalise_name(raw).unwrap_err();
+        assert_eq!(e.code, "mcp.invalid_name", "{raw}");
+        assert!(
+            e.message.contains("never with `-`, `.` or `_`"),
+            "{raw}: {}",
+            e.message
+        );
+    }
+    assert_eq!(
+        t.normalise_name("io.github.Acme/weather").unwrap(),
+        "io.github.Acme/weather"
+    );
+    assert_ne!(
+        t.normalise_name("io.github.Acme/weather").unwrap(),
+        t.normalise_name("io.github.acme/weather").unwrap()
+    );
 }
 
 /// Code review 10.2 (I3): publisher-provided metadata is an object, as the
@@ -1017,4 +1073,114 @@ fn a_skill_zip_of_more_than_ten_thousand_members_is_unreadable() {
     };
     assert_eq!(with(10_000), "ok");
     assert_eq!(with(10_001), "agent-skills.unreadable");
+}
+
+/// The largest server.json the type takes: within a few bytes of 32 KiB
+/// and a few values of 1 000 (code review 10.2 F295).
+fn largest_server_json(version: &str) -> Vec<u8> {
+    let head = format!(
+        "{{\"$schema\":\"https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json\",\"name\":\"io.github.acme/weather\",\"description\":\"d\",\"version\":\"{version}\",\"_meta\":{{\"io.modelcontextprotocol.registry/publisher-provided\":{{\"a\":["
+    );
+    // 990 strings: the walk counts the server, its four fields, `_meta`,
+    // the metadata object, its list and the strings (998 values).
+    let room = (32 << 10) - head.len() - 4 - 990 * 3;
+    let each = room / 990;
+    let items: Vec<String> = (0..990)
+        .map(|_| format!("\"{}\"", "x".repeat(each)))
+        .collect();
+    let mut bytes = format!("{head}{}]}}}}}}", items.join(",")).into_bytes();
+    assert!(bytes.len() <= 32 << 10, "{}", bytes.len());
+    bytes.resize(32 << 10, b' ');
+    bytes
+}
+
+/// The versions a server's part lists, in its order, and the one marked
+/// latest.
+fn rendered(t: &StarlarkType, files: &[MemberFileView]) -> (Vec<String>, Vec<String>) {
+    let ctx = RenderCtx {
+        base_path: "/acme/mcp".into(),
+        public_url: "https://registry.example/".into(),
+        repo_id: String::new(),
+        params: Default::default(),
+    };
+    let docs = t
+        .render_package(&ctx, "io.github.acme/weather", files)
+        .unwrap();
+    assert_eq!(docs.len(), 1);
+    let lines: Vec<Value> = serde_json::from_slice(&docs[0].bytes).unwrap();
+    let version = |l: &Value| l["server"]["version"].as_str().unwrap().to_owned();
+    let latest = lines
+        .iter()
+        .filter(|l| l["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"] == true)
+        .map(version)
+        .collect();
+    (lines.iter().map(version).collect(), latest)
+}
+
+/// Code review 10.2 F295: a server's part holds its newest versions within
+/// a budget below the host's render limits, the latest always among them:
+/// 250 versions of the largest server.json render (past about 190 the
+/// whole set failed `ext.limit_exceeded`), the oldest left out, whatever
+/// order the host lists the files in.
+#[test]
+fn a_server_of_250_of_the_largest_versions_renders_its_newest() {
+    let t = load(MCP);
+    let mut files = Vec::new();
+    for i in 0..250i64 {
+        let version = format!("1.0.{i}");
+        let text = largest_server_json(&version);
+        let a = ArchiveReader::from_bytes(text.clone());
+        let up = UploadInput {
+            package: "io.github.acme/weather".into(),
+            version: version.clone(),
+            filename: "server.json".into(),
+            size: a.size(),
+            source: UploadSource::Client,
+        };
+        let v = t.validate(&up, &a).unwrap();
+        let facts = t.facts(&v, &a).unwrap();
+        assert_eq!(facts["extra"]["values"], 998, "{version}");
+        files.push(MemberFileView {
+            version,
+            filename: "server.json".into(),
+            digest: None,
+            size: i64::try_from(text.len()).unwrap(),
+            yanked: false,
+            facts,
+            uploaded_at: Some(1_766_000_000_000 + i * 1000),
+            yank_reason: None,
+            yanked_at: None,
+            provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
+        });
+    }
+    let (kept, latest) = rendered(&t, &files);
+    assert_eq!(latest, ["1.0.249"]);
+    // 150 000 values at 998 + 10 a version.
+    assert_eq!(kept.len(), 148, "{kept:?}");
+    let newest: Vec<String> = (102..250).map(|i| format!("1.0.{i}")).collect();
+    assert_eq!(kept, newest, "the newest, in the host's order");
+    let mut reversed = files.clone();
+    reversed.reverse();
+    let (mut again, latest) = rendered(&t, &reversed);
+    assert_eq!(latest, ["1.0.249"]);
+    again.reverse();
+    assert_eq!(again, newest, "whatever the order");
+    // The latest is kept even when it is the oldest publication: a later
+    // version yanked, every newer one is still the window's.
+    let mut yanked = files.clone();
+    for f in yanked.iter_mut().skip(1) {
+        f.yanked = true;
+    }
+    let (kept, latest) = rendered(&t, &yanked);
+    assert_eq!(latest, ["1.0.0"]);
+    assert_eq!(kept.len(), 148);
+    assert_eq!(kept[0], "1.0.0");
+    // A file with no `values` fact counts the most a server.json holds.
+    let mut unknown = files.clone();
+    for f in &mut unknown {
+        f.facts["extra"].as_object_mut().unwrap().remove("values");
+    }
+    assert_eq!(rendered(&t, &unknown).0.len(), 148);
 }

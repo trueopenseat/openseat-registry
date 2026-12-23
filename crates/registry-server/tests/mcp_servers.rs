@@ -13,7 +13,16 @@
 //!   without it); an invalid `server.json` is refused naming the field;
 //!   and the registry never fetches a package, remote, icon or site a
 //!   `server.json` names (every such URL points at a listener that counts
-//!   connections, and it counts none);
+//!   connections, and it counts none; and the registry's one outbound
+//!   client, whose URL guard refuses that loopback listener before it
+//!   connects, counts no attempt either: `registry.upstream.attempts`
+//!   stays put across uploads, scans, renders and API reads, and moves
+//!   for a proxy repository's fetch, code review 10.2 F298);
+//! - a yank is a status change `updated_since` finds (code review 10.2
+//!   F296: `statusChangedAt` and `updatedAt` are the yank's time);
+//! - a package render that fails every attempt is a `job.dead` event
+//!   naming the repository and the package, counted by
+//!   `registry.jobs.dead` (code review 10.2 F295);
 //! - crit 4: a second upload of a published version with other bytes is
 //!   `artifact.version_exists`;
 //! - the fixtures' `server.json` files validate against the official
@@ -31,6 +40,8 @@
 mod common;
 
 use common::{Backend, Reg, Resp, backends, config_text_timed, start_text_clocked};
+use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use registry_lifecycle::NewVerdict;
 use registry_types::time::OffsetClock;
 use reqwest::StatusCode;
@@ -203,8 +214,62 @@ async fn record(reg: &Reg, digest: &str) {
         .unwrap();
 }
 
-/// Uploads and publishes `name` `version` (a clean verdict recorded).
-async fn publish(reg: &Reg, repo: &str, name: &str, version: &str, trap: &str) -> Vec<u8> {
+/// The registry's metrics, exported to memory: installed once, before
+/// the registries of this binary start (their instruments are made from
+/// the global provider then).
+struct Meters {
+    exporter: InMemoryMetricExporter,
+    provider: SdkMeterProvider,
+}
+
+impl Meters {
+    fn install() -> Self {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        opentelemetry::global::set_meter_provider(provider.clone());
+        Meters { exporter, provider }
+    }
+
+    /// The sum of counter `name` so far over the points whose attributes
+    /// hold every `(key, value)` of `with`.
+    fn count(&self, name: &str, with: &[(&str, &str)]) -> u64 {
+        self.provider.force_flush().unwrap();
+        let mut sum = 0;
+        for rm in self.exporter.get_finished_metrics().unwrap() {
+            for sm in rm.scope_metrics() {
+                for m in sm.metrics() {
+                    if m.name() != name {
+                        continue;
+                    }
+                    if let AggregatedMetrics::U64(MetricData::Sum(s)) = m.data() {
+                        // Cumulative: the last export holds the total.
+                        sum = s
+                            .data_points()
+                            .filter(|p| {
+                                with.iter().all(|(k, v)| {
+                                    p.attributes()
+                                        .any(|a| a.key.as_str() == *k && a.value.as_str() == *v)
+                                })
+                            })
+                            .map(|p| p.value())
+                            .sum();
+                    }
+                }
+            }
+        }
+        sum
+    }
+
+    fn upstream_attempts(&self) -> u64 {
+        self.count(openseat_telemetry::names::UPSTREAM_ATTEMPTS, &[])
+    }
+}
+
+/// Uploads and publishes `name` `version` (a clean verdict recorded); the
+/// decision's id.
+async fn publish(reg: &Reg, repo: &str, name: &str, version: &str, trap: &str) -> String {
     let body = server_json(name, version, "Weather forecasts for agents.", trap)
         .to_string()
         .into_bytes();
@@ -216,7 +281,7 @@ async fn publish(reg: &Reg, repo: &str, name: &str, version: &str, trap: &str) -
         (reg.decision(&id).await["state"] == "published").then_some(())
     })
     .await;
-    body
+    id
 }
 
 /// A reader of `repo` and a token of theirs.
@@ -472,6 +537,7 @@ fn url_encode(s: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() {
+    let meters = Meters::install();
     let detail = pinned("server.schema.2025-10-17.json");
     let detail = validator(&detail);
     let (trap_url, hits) = trap().await;
@@ -490,10 +556,18 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
     assert!(one.is_valid(&json!({"server": fixture.clone(), "_meta": {}})));
     for b in backends() {
         let reg = start(b).await;
+        // Code review 10.2 F298: no outbound request is attempted from
+        // here to the end of this backend's run (the proxy's below is the
+        // positive control).
+        let attempts = meters.upstream_attempts();
+        let mut weather = String::new();
         for (name, visibility) in [("mcp", "public"), ("team-mcp", "private")] {
             repo(&reg, name, visibility).await;
             publish(&reg, name, "com.example/files", "1.0.0", &trap_url).await;
-            publish(&reg, name, "io.github.acme/weather", "1.0.0", &trap_url).await;
+            let id = publish(&reg, name, "io.github.acme/weather", "1.0.0", &trap_url).await;
+            if name == "mcp" {
+                weather = id;
+            }
             publish(&reg, name, "io.github.acme/weather", "1.1.0", &trap_url).await;
             publish(&reg, name, "dev.tools/ci", "0.1.0", &trap_url).await;
         }
@@ -668,9 +742,88 @@ async fn mcp_clients_read_vetted_servers_from_public_and_private_repositories() 
             }
         }
         assert_eq!(registry_ext::calls(), calls, "serving ran Starlark");
+
+        // Code review 10.2 F296: a yank is found by `updated_since` after
+        // the last publication, as a status change made when it was made.
+        let list = openapi("ServerListResponse");
+        let page = public
+            .ok("/v0.1/servers", &list, "ServerListResponse")
+            .await;
+        let official = |s: &Value| s["_meta"]["io.modelcontextprotocol.registry/official"].clone();
+        let last_published = page["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| official(s)["publishedAt"].as_str().unwrap().to_owned())
+            .max()
+            .unwrap();
+        let since = format!(
+            "/v0.1/servers?updated_since={}",
+            url_encode(&last_published)
+        );
+        let before = public.ok(&since, &list, "ServerListResponse").await;
+        assert_eq!(before["metadata"], json!({"count": 0}), "{before}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let yank = reg
+            .post(
+                &format!("/api/v1/decisions/{weather}/transitions"),
+                json!({ "transition": "yank", "note": "use 1.1.0",
+                        "revision": reg.decision(&weather).await["revision"] }),
+            )
+            .await;
+        assert!(yank.status.is_success(), "{}", yank.json());
+        let after = until("the yank in updated_since", || async {
+            let p = public.ok(&since, &list, "ServerListResponse").await;
+            (p["metadata"]["count"] == 1).then_some(p)
+        })
+        .await;
+        assert_eq!(keys(&after), ["io.github.acme/weather:1.0.0"]);
+        let m = official(&after["servers"][0]);
+        assert_eq!(m["status"], "deprecated", "{m}");
+        assert_eq!(m["statusMessage"], "use 1.1.0", "{m}");
+        assert!(
+            m["statusChangedAt"].as_str().unwrap() > m["publishedAt"].as_str().unwrap(),
+            "{m}"
+        );
+        assert_eq!(m["updatedAt"], m["statusChangedAt"], "{m}");
+        assert!(
+            m["statusChangedAt"].as_str().unwrap() > last_published.as_str(),
+            "{m}"
+        );
+
+        // Code review 10.2 F298: uploads, scans, renders and the API reads
+        // above attempted no outbound request; a proxy repository's fetch
+        // does (the positive control: the counter sees this client).
+        reg.settle().await;
+        assert_eq!(
+            meters.upstream_attempts(),
+            attempts,
+            "the registry attempted an outbound request for MCP metadata"
+        );
+        let (upstream, upstream_hits) = trap().await;
+        let proxy = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "proxied", "kind": "proxy", "repo_type": "stub",
+                        "config": { "upstream": { "url": upstream }, "allow_unscanned": true } }),
+            )
+            .await;
+        assert_eq!(proxy.status, StatusCode::CREATED, "{}", proxy.json());
+        let _ = reg
+            .get("/default/proxied/files/demo/1.0/demo-1.0.tar.gz")
+            .await;
+        until("a proxy fetch counted", || async {
+            (meters.upstream_attempts() > attempts).then_some(())
+        })
+        .await;
+        assert!(
+            upstream_hits.load(Ordering::SeqCst) > 0,
+            "the proxy connected"
+        );
         reg.stop().await;
     }
     an_mcp_repository_no_adapter_covers_needs_allow_unscanned().await;
+    a_package_render_that_always_fails_is_an_event_and_a_metric(&meters).await;
     // Metadata only: nothing a server.json names was ever fetched.
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -722,6 +875,110 @@ async fn an_mcp_repository_no_adapter_covers_needs_allow_unscanned() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
         let id = r.json()["decision_id"].as_str().unwrap().to_owned();
         reg.wait_state(&id, "published").await;
+        reg.stop().await;
+    }
+}
+
+/// Code review 10.2 F295: a package render that fails every attempt is
+/// visible to the operator: a `job.dead` event naming the repository and
+/// the package, and `registry.jobs.dead{kind = index.render}` counts it;
+/// the corpus as it was stays served. Run from the main test, beside the
+/// metrics it installs.
+async fn a_package_render_that_always_fails_is_an_event_and_a_metric(meters: &Meters) {
+    for b in backends() {
+        let scripts = tempfile::tempdir().unwrap();
+        let script = scripts.path().join(registry_eco_agent::MCP.file_name);
+        let marker = "def render_package(ctx, package, files):\n";
+        assert!(registry_eco_agent::MCP.text.contains(marker));
+        std::fs::write(
+            &script,
+            registry_eco_agent::MCP.text.replace(
+                marker,
+                &format!(
+                    "{marker}    if package == \"io.github.acme/broken\":\n        fail(\"mcp.test_render\", \"this render always fails\")\n"
+                ),
+            ),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{}\n[extensions.repo_types.mcp]\nscript = \"{}\"\n",
+            config_text_timed(b, dir.path(), SCANNERS, FAST).await,
+            script.display()
+        );
+        let clock = Arc::new(OffsetClock::at(registry_types::time::now_ms()));
+        let reg =
+            start_text_clocked(b, dir, &text, registry_server::app::type_registry(), clock).await;
+        let r = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+        assert!(r.status == StatusCode::CREATED || r.status == StatusCode::CONFLICT);
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "mcp", "kind": "hosted", "repo_type": "mcp", "visibility": "public" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let repo_id = r.json()["id"].as_str().unwrap().to_owned();
+        let dead = meters.count(
+            openseat_telemetry::names::JOBS_DEAD,
+            &[("kind", "index.render")],
+        );
+        publish(
+            &reg,
+            "mcp",
+            "io.github.acme/weather",
+            "1.0.0",
+            "https://acme.example",
+        )
+        .await;
+        reg.wait_json("/default/mcp/v0.1/servers", |v| {
+            v["servers"].as_array().is_some_and(|s| s.len() == 1)
+        })
+        .await;
+        publish(
+            &reg,
+            "mcp",
+            "io.github.acme/broken",
+            "1.0.0",
+            "https://acme.example",
+        )
+        .await;
+        let event = until("the dead render's event", || async {
+            let mut cursor = 0;
+            loop {
+                let page = reg.events(cursor).await;
+                let last = page.last()?["seq"].as_i64().unwrap();
+                if let Some(e) = page.into_iter().find(|e| {
+                    e["type"] == "job.dead"
+                        && e["payload"]["kind"] == "index.render"
+                        && e["package"] == "io.github.acme/broken"
+                }) {
+                    return Some(e);
+                }
+                cursor = last;
+            }
+        })
+        .await;
+        assert_eq!(event["repo_id"], repo_id.as_str(), "{event}");
+        assert_eq!(event["package"], "io.github.acme/broken", "{event}");
+        assert!(
+            event["payload"]["last_error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{event}"
+        );
+        until("the dead render counted", || async {
+            (meters.count(
+                openseat_telemetry::names::JOBS_DEAD,
+                &[("kind", "index.render")],
+            ) > dead)
+                .then_some(())
+        })
+        .await;
+        // The corpus as it was stays served; the broken server is in no
+        // answer.
+        let page = reg.get("/default/mcp/v0.1/servers").await.json();
+        assert_eq!(keys(&page), ["io.github.acme/weather:1.0.0"], "{page}");
         reg.stop().await;
     }
 }
