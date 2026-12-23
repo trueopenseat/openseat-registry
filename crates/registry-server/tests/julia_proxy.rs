@@ -611,8 +611,12 @@ async fn review_serve_then_scan_checks_the_tree_hash() {
             let url = format!("{}{path}", reg.base);
             let token = reg.token.clone();
             async move {
-                let r = client.get(url).bearer_auth(token).send().await.unwrap();
-                (r.status(), r.bytes().await)
+                // Bytes cut off before their first chunk end the connection
+                // before the status line is written: no response at all.
+                match client.get(url).bearer_auth(token).send().await {
+                    Ok(r) => (Some(r.status()), r.bytes().await.map_err(|e| e.to_string())),
+                    Err(e) => (None, Err(e.to_string())),
+                }
             }
         };
         let good = format!(
@@ -620,7 +624,7 @@ async fn review_serve_then_scan_checks_the_tree_hash() {
             g.tree("Example", "0.2.0")
         );
         let (status, body) = get(good).await;
-        assert_eq!(status, StatusCode::OK, "{b:?}");
+        assert_eq!(status, Some(StatusCode::OK), "{b:?}");
         assert_eq!(tree_hash_of(&body.unwrap()), g.tree("Example", "0.2.0"));
         let evil = Pkg::new("Dep", DEP, "0.1.0").payload("evil").tarball();
         g.up.swap(g.tree("Dep", "0.1.0"), evil.clone());
