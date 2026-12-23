@@ -5,9 +5,9 @@
 //!   the imported snapshot's top N plus closure with a binary, and why each
 //!   other package has none; `?format=markdown` is the dated RC-evidence
 //!   export.
-//! - `GET /builds/failures` (`target`, `class`, `state`, `limit`,
-//!   `cursor`), `GET /builds/failures/{id}`: failed builds with their class
-//!   and triage state.
+//! - `GET /builds/failures` (`target`, `class`, `state`, `superseded`,
+//!   `limit`, `cursor`), `GET /builds/failures/{id}`: failed builds with
+//!   their class and triage state.
 //! - `POST /builds/failures/{id}/triage` `{note}`: triaged with a note,
 //!   audited (`build.failure_triaged`).
 
@@ -104,6 +104,14 @@ async fn list_failures(
         Some("triaged") => Some(true),
         Some(_) => return Err(invalid("state", "untriaged or triaged").into()),
     };
+    // Story 6.3 review F428: the failures of superseded versions (left out
+    // of the shares) listed apart.
+    let superseded = match q.get("superseded").map(String::as_str) {
+        None => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => return Err(invalid("superseded", "true or false").into()),
+    };
     let after = q.get("cursor").cloned().unwrap_or_default();
     let mut all = state
         .builds
@@ -112,6 +120,7 @@ async fn list_failures(
     all.retain(|f| {
         class.is_none_or(|c| f.class == c)
             && triaged.is_none_or(|t| f.triaged() == t)
+            && superseded.is_none_or(|s| f.superseded == s)
             && f.id.to_string() > after
     });
     all.sort_by_key(|f| f.id.to_string());

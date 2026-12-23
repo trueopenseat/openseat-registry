@@ -69,6 +69,13 @@ impl Releases {
         Ok(Self(out))
     }
 
+    /// R's current minor at `at` (the newest released by then) and its
+    /// release day: OKR-2's "current R minor" (story 6.3 review F422),
+    /// whether or not a target has an image for it.
+    pub fn current(&self, at: Millis) -> Option<(String, Millis)> {
+        self.0.iter().rev().find(|(_, day)| *day <= at).cloned()
+    }
+
     /// The minors to build a version first published at `at` for: the
     /// newest released by then and the [`WINDOW`]` - 1` before it, oldest
     /// first. Empty before the first release in the table.
@@ -107,6 +114,12 @@ mod tests {
         assert_eq!(r.window(at("2026-06-01")), ["4.4", "4.5", "4.6"]);
         assert_eq!(r.window(at("2020-05-01")), ["4.0"]);
         assert!(r.window(at("2019-01-01")).is_empty());
+        assert_eq!(
+            r.current(at("2026-06-01")),
+            Some(("4.6".to_owned(), at("2026-04-24")))
+        );
+        assert_eq!(r.current(at("2026-04-23")).unwrap().0, "4.5");
+        assert_eq!(r.current(at("2019-01-01")), None);
     }
 
     #[test]

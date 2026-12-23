@@ -164,9 +164,14 @@ pub struct Missing {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MinorReport {
     pub r_minor: String,
-    /// The newest R minor released as of the report that the target
-    /// builds (OKR-2 is judged on it).
+    /// R's newest minor released as of the report, per the release table,
+    /// whether or not the target has an image for it (OKR-2 is judged on
+    /// it; story 6.3 review F422).
     pub current: bool,
+    /// Whether the target has an image for it. The current minor without
+    /// one is listed unconfigured, nothing covered: OKR-2 is not met until
+    /// its image is added and built.
+    pub configured: bool,
     pub packages: usize,
     pub covered: usize,
     pub missing: Vec<Missing>,
@@ -207,8 +212,71 @@ impl MinorReport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetReport {
     pub target: String,
+    /// R's current minor (story 6.3 review F422), configured here or not.
+    pub current_r_minor: Option<String>,
     pub minors: Vec<MinorReport>,
     pub failures: failure::Stats,
+}
+
+impl TargetReport {
+    /// The current minor's row (configured or not).
+    pub fn current(&self) -> Option<&MinorReport> {
+        self.minors.iter().find(|m| m.current)
+    }
+
+    /// `registry.build.coverage{target}`: the current minor's share, 0
+    /// when the target has no image for it or no minor is current (story
+    /// 6.3 review F424).
+    pub fn current_share(&self) -> f64 {
+        self.current().map_or(0.0, MinorReport::share)
+    }
+}
+
+/// R's current minor as the report reads it (story 6.3 review F422).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurrentMinor {
+    pub r_minor: String,
+    /// Its `x.y.0` release day, `YYYY-MM-DD`.
+    pub released: String,
+    /// The release table it comes from: `shipped` or `[build] r_releases`.
+    pub table: &'static str,
+}
+
+/// The last `build.rank` of a CRAN proxy (story 6.3 review F421): what the
+/// ranked tier built from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankRun {
+    /// `<org>/<repo>`.
+    pub repository: String,
+    /// The UTC day ranked, `None` when the proxy was never ranked.
+    pub day: Option<String>,
+    /// The job's state: `done`, `failed` (retrying), `dead`, or `none`.
+    pub state: String,
+    /// The job's result (`source`, `ranked`, `missing`, `fetched`) when
+    /// done.
+    pub result: Option<Value>,
+    /// The job's last error when it failed.
+    pub error: Option<String>,
+}
+
+impl RankRun {
+    fn source(&self) -> Option<&str> {
+        self.result.as_ref().and_then(|r| r["source"].as_str())
+    }
+
+    fn to_json(&self) -> Value {
+        let n = |k: &str| self.result.as_ref().map_or(Value::Null, |r| r[k].clone());
+        json!({
+            "repository": self.repository,
+            "day": self.day,
+            "state": self.state,
+            "source": self.source(),
+            "ranked": n("ranked"),
+            "missing": n("missing"),
+            "fetched": n("fetched"),
+            "error": self.error,
+        })
+    }
 }
 
 /// A coverage report.
@@ -221,6 +289,10 @@ pub struct Report {
     pub ranking_file: String,
     pub packages_file: String,
     pub closure: Closure,
+    /// R's current minor, when the release table has one by now.
+    pub current_r_minor: Option<CurrentMinor>,
+    /// The last `build.rank` of each CRAN proxy building binaries.
+    pub ranked_tier: Vec<RankRun>,
     pub targets: Vec<TargetReport>,
 }
 
@@ -228,7 +300,9 @@ pub struct Report {
 /// and its published binaries.
 pub struct TargetState<'a> {
     pub target: &'a str,
+    /// The minors the target has an image for, in R order.
     pub minors: Vec<String>,
+    /// R's current minor (an image for it or not).
     pub current: Option<String>,
     pub subjects: &'a [BuildSubject],
     pub triages: &'a [BuildTriage],
@@ -336,6 +410,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
         let mut report = MinorReport {
             r_minor: minor.clone(),
             current: t.current.as_deref() == Some(minor.as_str()),
+            configured: true,
             packages: closure.packages.len(),
             covered: 0,
             missing: Vec::new(),
@@ -367,8 +442,22 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             .collect();
         minors.push(report);
     }
+    // Story 6.3 review F422: R's current minor without an image here is
+    // listed, nothing covered, so the verdict reads "not met".
+    if let Some(current) = t.current.as_ref().filter(|c| !t.minors.contains(c)) {
+        minors.push(MinorReport {
+            r_minor: current.clone(),
+            current: true,
+            configured: false,
+            packages: closure.packages.len(),
+            covered: 0,
+            missing: Vec::new(),
+            sample: Vec::new(),
+        });
+    }
     TargetReport {
         target: t.target.to_owned(),
+        current_r_minor: t.current.clone(),
         minors,
         failures: stats,
     }
@@ -403,12 +492,20 @@ impl Report {
             },
             "passable": PASSABLE,
             "untriaged_max": UNTRIAGED_MAX,
+            "current_r_minor": self.current_r_minor.as_ref().map(|c| json!({
+                "r_minor": c.r_minor,
+                "released": c.released,
+                "release_table": c.table,
+            })),
+            "ranked_tier": self.ranked_tier.iter().map(RankRun::to_json).collect::<Vec<_>>(),
             "targets": self.targets.iter().map(|t| json!({
                 "target": t.target,
+                "current_r_minor": t.current_r_minor,
                 "failures": t.failures.to_json(),
                 "r_minors": t.minors.iter().map(|m| json!({
                     "r_minor": m.r_minor,
                     "current": m.current,
+                    "configured": m.configured,
                     "packages": m.packages,
                     "covered": m.covered,
                     "share": m.share(),
@@ -470,6 +567,54 @@ impl Report {
             pct(PASSABLE),
             pct(UNTRIAGED_MAX)
         );
+        match &self.current_r_minor {
+            Some(c) => {
+                let table = if c.table == "shipped" {
+                    "shipped".to_owned()
+                } else {
+                    format!("`{}`", c.table)
+                };
+                let _ = writeln!(
+                    o,
+                    "- Current R minor: {} (released {}; release table: {table})",
+                    c.r_minor, c.released
+                );
+            }
+            None => {
+                let _ = writeln!(o, "- Current R minor: none released per the release table");
+            }
+        }
+        if self.ranked_tier.is_empty() {
+            let _ = writeln!(o, "- Ranked tier: no CRAN proxy builds binaries");
+        }
+        for r in &self.ranked_tier {
+            let _ = match (&r.day, &r.result) {
+                (Some(day), Some(x)) => writeln!(
+                    o,
+                    "- Ranked tier of `{}`: last `build.rank` {day} ({}): source {}, {} ranked, {} not held, {} fetched",
+                    r.repository,
+                    r.state,
+                    r.source().unwrap_or("unknown"),
+                    x["ranked"],
+                    x["missing"],
+                    x["fetched"]
+                ),
+                (Some(day), None) => writeln!(
+                    o,
+                    "- Ranked tier of `{}`: last `build.rank` {day} {}: {}",
+                    r.repository,
+                    r.state,
+                    r.error.as_deref().unwrap_or("no result")
+                ),
+                (None, _) => writeln!(o, "- Ranked tier of `{}`: never ranked", r.repository),
+            };
+            if r.result.is_some() && r.source() != Some("top_list") {
+                let _ = writeln!(
+                    o,
+                    "  - the ranked tier followed local downloads, not the snapshot"
+                );
+            }
+        }
         if assessable {
             let _ = writeln!(
                 o,
@@ -485,6 +630,15 @@ impl Report {
         }
         for t in &self.targets {
             let _ = writeln!(o, "## {}\n", t.target);
+            if let Some(c) = &t.current_r_minor {
+                let _ = writeln!(o, "Current R minor: {c}.\n");
+            }
+            if t.current().is_some_and(|m| !m.configured) {
+                let _ = writeln!(
+                    o,
+                    "No image for the current R minor on this target: OKR-2 Passable not met.\n"
+                );
+            }
             let _ = writeln!(
                 o,
                 "| R minor | current | covered | packages | share | OKR-2 Passable |"
@@ -495,7 +649,11 @@ impl Report {
                     o,
                     "| {} | {} | {} | {} | {} | {} |",
                     m.r_minor,
-                    if m.current { "yes" } else { "no" },
+                    match (m.current, m.configured) {
+                        (true, true) => "yes",
+                        (true, false) => "yes (no image)",
+                        _ => "no",
+                    },
                     m.covered,
                     m.packages,
                     pct(m.share()),
@@ -505,12 +663,13 @@ impl Report {
             let f = &t.failures;
             let _ = writeln!(
                 o,
-                "\nFailures: {} attempted builds, {} failed, {} untriaged ({}; counter-metric {}).\n",
+                "\nFailures: {} attempted builds, {} failed, {} untriaged ({}; counter-metric {}); {} failures of superseded versions not counted.\n",
                 f.attempted,
                 f.failed,
                 f.untriaged,
                 pct(f.untriaged_share()),
-                verdict(f.untriaged_share() < UNTRIAGED_MAX)
+                verdict(f.untriaged_share() < UNTRIAGED_MAX),
+                f.superseded
             );
             let _ = writeln!(o, "| class | untriaged | triaged |");
             let _ = writeln!(o, "|---|---|---|");
@@ -518,7 +677,7 @@ impl Report {
                 let n = |tr| f.by_class.get(&(c, tr)).copied().unwrap_or(0);
                 let _ = writeln!(o, "| {} | {} | {} |", c.as_str(), n(false), n(true));
             }
-            for m in &t.minors {
+            for m in t.minors.iter().filter(|m| m.configured) {
                 let _ = writeln!(o, "\n### R {}: without a binary\n", m.r_minor);
                 for (reason, n) in m.by_reason() {
                     let _ = writeln!(o, "- {reason}: {n}");
@@ -676,6 +835,17 @@ mod tests {
         subjects: &[BuildSubject],
         binaries: &[PublishedBinary],
     ) -> Report {
+        report_at(c, minors, minors.last().copied(), subjects, binaries)
+    }
+
+    /// A report whose current R minor is `current` (configured or not).
+    fn report_at(
+        c: &Coverage,
+        minors: &[&str],
+        current: Option<&str>,
+        subjects: &[BuildSubject],
+        binaries: &[PublishedBinary],
+    ) -> Report {
         let closure = c.snapshot.closure(c.top);
         let t = target_report(
             c,
@@ -683,7 +853,7 @@ mod tests {
             &TargetState {
                 target: "t",
                 minors: minors.iter().map(|m| (*m).to_owned()).collect(),
-                current: minors.last().map(|m| (*m).to_owned()),
+                current: current.map(str::to_owned),
                 subjects,
                 triages: &[],
                 binaries,
@@ -697,8 +867,170 @@ mod tests {
             ranking_file: c.ranking_file.clone(),
             packages_file: c.packages_file.clone(),
             closure,
+            current_r_minor: current.map(|m| CurrentMinor {
+                r_minor: m.to_owned(),
+                released: "2026-04-24".into(),
+                table: "shipped",
+            }),
+            ranked_tier: Vec::new(),
             targets: vec![t],
         }
+    }
+
+    /// A ranking naming `appa` then enough names for the reference scale.
+    fn reference_ranking() -> String {
+        let mut ranking = String::from("# source: s\n# date: 2026-12-01\nappa\n");
+        for i in 1..REFERENCE_TOP {
+            ranking.push_str(&format!("rank{i}\n"));
+        }
+        ranking
+    }
+
+    /// Story 6.3 review F422: "current" is R's newest released minor; a
+    /// target with no image for it lists it unconfigured, nothing covered,
+    /// and its verdict is "not met" (`passable: false` at the reference
+    /// scale, null at fixture scale); the configured older minor is not
+    /// current, and `registry.build.coverage{target}` reads 0.
+    #[test]
+    fn the_current_minor_without_an_image_is_listed_and_not_met() {
+        let packages = "Package: appa\nVersion: 1.0\n";
+        let full = coverage_of(&reference_ranking(), packages, REFERENCE_TOP);
+        let binaries = [binary("appa", "1.0", "4.5", "default/r")];
+        let r = report_at(&full, &["4.5"], Some("4.6"), &[], &binaries);
+        let t = &r.targets[0];
+        assert_eq!(t.current_r_minor.as_deref(), Some("4.6"));
+        let rows: Vec<(&str, bool, bool, usize, usize)> = t
+            .minors
+            .iter()
+            .map(|m| {
+                (
+                    m.r_minor.as_str(),
+                    m.current,
+                    m.configured,
+                    m.covered,
+                    m.packages,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [("4.5", false, true, 1, 1), ("4.6", true, false, 0, 1)]
+        );
+        assert_eq!(t.current_share(), 0.0);
+        let j = r.to_json();
+        let row = &j["targets"][0]["r_minors"][1];
+        assert_eq!(row["configured"], false);
+        assert_eq!(row["current"], true);
+        assert_eq!(row["share"], 0.0);
+        assert_eq!(row["passable"], false);
+        assert_eq!(row["missing"], json!([]));
+        assert_eq!(row["install_sample"], json!([]));
+        assert_eq!(j["targets"][0]["r_minors"][0]["configured"], true);
+        assert_eq!(j["targets"][0]["current_r_minor"], "4.6");
+        assert_eq!(j["current_r_minor"]["release_table"], "shipped");
+        let md = r.evidence_markdown();
+        assert!(
+            md.contains("- Current R minor: 4.6 (released 2026-04-24; release table: shipped)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("No image for the current R minor on this target: OKR-2 Passable not met"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| 4.6 | yes (no image) | 0 | 1 | 0.00 % | not met |"),
+            "{md}"
+        );
+        assert!(md.contains("| 4.5 | no | 1 | 1 | 100.00 % | met |"), "{md}");
+        // Configured: current, no such line, and the share is its own.
+        let r = report_at(&full, &["4.5", "4.6"], Some("4.6"), &[], &binaries);
+        assert_eq!(r.targets[0].minors.len(), 2);
+        assert!(r.targets[0].minors.iter().all(|m| m.configured));
+        assert!(!r.evidence_markdown().contains("No image for the current"));
+        // Fixture scale: listed the same, no verdict in the JSON.
+        let small = coverage_of("# source: s\n# date: 2026-12-01\nappa\n", packages, 5_000);
+        let r = report_at(&small, &["4.5"], Some("4.6"), &[], &binaries);
+        assert_eq!(
+            r.to_json()["targets"][0]["r_minors"][1]["passable"],
+            Value::Null
+        );
+    }
+
+    /// Story 6.3 review F421: the report and the evidence carry each
+    /// proxy's last ranking, and the evidence says when the ranked tier
+    /// followed local downloads rather than the snapshot.
+    #[test]
+    fn the_report_carries_the_ranked_tiers_last_ranking() {
+        let c = coverage_of(
+            "# source: s\n# date: 2026-12-01\nappa\n",
+            "Package: appa\nVersion: 1.0\n",
+            5_000,
+        );
+        let mut r = report(&c, &["4.5"], &[], &[]);
+        let run = |repo: &str, source: &str| RankRun {
+            repository: repo.into(),
+            day: Some("2026-12-22".into()),
+            state: "done".into(),
+            result: Some(json!({ "source": source, "ranked": 5000, "missing": 10, "fetched": 10 })),
+            error: None,
+        };
+        r.ranked_tier = vec![
+            run("default/pinned", "top_list"),
+            run("default/local", "downloads"),
+            RankRun {
+                repository: "default/broken".into(),
+                day: Some("2026-12-23".into()),
+                state: "dead".into(),
+                result: None,
+                error: Some("config.invalid: the top list cannot be read".into()),
+            },
+        ];
+        let j = r.to_json();
+        assert_eq!(
+            j["ranked_tier"][0],
+            json!({ "repository": "default/pinned", "day": "2026-12-22", "state": "done",
+                    "source": "top_list", "ranked": 5000, "missing": 10, "fetched": 10, "error": null })
+        );
+        assert_eq!(j["ranked_tier"][2]["state"], "dead");
+        let md = r.evidence_markdown();
+        assert!(
+            md.contains("- Ranked tier of `default/pinned`: last `build.rank` 2026-12-22 (done): source top_list, 5000 ranked, 10 not held, 10 fetched\n- Ranked tier of `default/local`"),
+            "{md}"
+        );
+        assert!(
+            md.contains("source downloads, 5000 ranked, 10 not held, 10 fetched\n  - the ranked tier followed local downloads, not the snapshot\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- Ranked tier of `default/broken`: last `build.rank` 2026-12-23 dead: config.invalid: the top list cannot be read\n- "),
+            "{md}"
+        );
+        assert_eq!(md.matches("followed local downloads").count(), 1, "{md}");
+    }
+
+    /// Story 6.3 review F428: the evidence states how many failures of
+    /// superseded versions the counts leave out.
+    #[test]
+    fn the_evidence_counts_superseded_failures_apart() {
+        let c = coverage_of(
+            "# source: s\n# date: 2026-12-01\npkg\n",
+            "Package: pkg\nVersion: 2.0\n",
+            5_000,
+        );
+        let subjects = [
+            failed(subject("pkg", "1.9", "4.5"), 1),
+            failed(subject("pkg", "1.10", "4.5"), 2),
+        ];
+        let r = report(&c, &["4.5"], &subjects, &[]);
+        let f = &r.targets[0].failures;
+        assert_eq!((f.failed, f.untriaged, f.superseded), (1, 1, 1));
+        assert_eq!(r.to_json()["targets"][0]["failures"]["superseded"], 1);
+        assert!(
+            r.evidence_markdown()
+                .contains("; 1 failures of superseded versions not counted."),
+            "{}",
+            r.evidence_markdown()
+        );
     }
 
     fn reason(m: &MinorReport, package: &str) -> (&'static str, Value) {
@@ -837,11 +1169,7 @@ mod tests {
         let j = r.to_json();
         assert_eq!(j["ranking"]["scale"], "fixture");
         assert_eq!(j["targets"][0]["r_minors"][0]["passable"], Value::Null);
-        let mut ranking = String::from("# source: s\n# date: 2026-12-01\nappa\n");
-        for i in 1..REFERENCE_TOP {
-            ranking.push_str(&format!("rank{i}\n"));
-        }
-        let full = coverage_of(&ranking, packages, REFERENCE_TOP);
+        let full = coverage_of(&reference_ranking(), packages, REFERENCE_TOP);
         let r = report(&full, &["4.5"], &[], &binaries);
         assert!(r.assessable());
         let md = r.evidence_markdown();

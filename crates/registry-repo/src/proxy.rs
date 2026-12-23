@@ -1915,6 +1915,34 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(top_list_ranking(read_top_list(&path, t.as_ref()).await))
     }
 
+    /// E06 story 6.3 review F421 (`[build] ranked_source = "top_list"`):
+    /// the type's top list, required: `config.invalid` when none is
+    /// configured, it cannot be read, or it names no package (the caller
+    /// must not fall back to downloads).
+    pub async fn required_top_ranking(&self, repo: &Repository) -> Result<Vec<String>> {
+        let refused = |problem: &str| {
+            Error::new(
+                RegistryCode::ConfigInvalid,
+                format!(
+                    "build.ranked_source is top_list but the {} top list {problem}",
+                    repo.repo_type
+                ),
+            )
+            .with_detail(json!({ "key": "build.ranked_source", "problem": problem }))
+        };
+        let Some(path) = self.top_list(repo) else {
+            return Err(refused("is not configured"));
+        };
+        let t = self.repo_type(repo)?;
+        let list = read_top_list(&path, t.as_ref())
+            .await
+            .map_err(|_| refused("cannot be read"))?;
+        if list.is_empty() {
+            return Err(refused("names no package"));
+        }
+        Ok(list)
+    }
+
     /// A seed of `repo` and how far it got (api-v1 `getSeed`).
     pub async fn seed_status(&self, repo: &Repository, id: RowId) -> Result<Option<SeedStatus>> {
         let Some(seed) = self.store.seed(id).await?.filter(|s| s.repo_id == repo.id) else {

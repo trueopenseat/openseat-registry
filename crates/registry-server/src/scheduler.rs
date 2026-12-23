@@ -378,8 +378,9 @@ async fn retry_dead_builds(state: &AppState) {
     }
 }
 
-/// E06 story 6.3: `registry.build.coverage` (with an imported snapshot),
-/// `registry.build.untriaged_failures`, `registry.build.failures` and
+/// E06 story 6.3: `registry.build.coverage{target}` (R's current minor)
+/// and `registry.build.minor_coverage{target,r_minor}` (with an imported
+/// snapshot), `registry.build.untriaged_failures`, `registry.build.failures` and
 /// `registry.build.infrastructure_attempts` of each enabled target.
 async fn report_build_metrics(state: &AppState) {
     let cfg = state.builds.config();
@@ -390,8 +391,11 @@ async fn report_build_metrics(state: &AppState) {
     match state.builds.metrics().await {
         Ok(targets) => {
             for t in targets {
-                for (minor, share) in &t.coverage {
-                    m.build_coverage(&t.target, minor, *share);
+                if let Some(share) = t.coverage {
+                    m.build_coverage(&t.target, share);
+                }
+                for (minor, share) in &t.minor_coverage {
+                    m.build_minor_coverage(&t.target, minor, *share);
                 }
                 m.build_untriaged_failures(&t.target, t.failures.untriaged_share());
                 for c in registry_build::failure::Class::ALL {

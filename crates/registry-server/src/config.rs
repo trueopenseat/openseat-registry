@@ -553,6 +553,15 @@ pub struct BuildCfg {
     pub policy: Vec<String>,
     /// N of the ranked tier.
     pub ranked_top: u32,
+    /// Story 6.3 review F421: the most ranked packages one daily
+    /// `build.rank` fetches into a proxy that does not hold them yet
+    /// (1–10,000; default 100).
+    pub ranked_prefetch: u32,
+    /// Story 6.3 review F421: `auto` (story 6.2's rule: the proxy's
+    /// downloads once 30 days of them exist, the type's top list before)
+    /// or `top_list` (always the top list; a list that cannot be read
+    /// fails the ranking and prunes nothing).
+    pub ranked_source: String,
     /// At most this many builds run at once, installation-wide.
     pub max_concurrent: u32,
     /// CPU-hours a UTC day may spend on builds (each attempt's wall time
@@ -600,6 +609,8 @@ impl Default for BuildCfg {
             max_output: Size(2 << 30),
             policy: vec!["hosted".into(), "on_demand".into(), "ranked".into()],
             ranked_top: 5_000,
+            ranked_prefetch: registry_build::RANKED_PREFETCH,
+            ranked_source: "auto".into(),
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
@@ -702,6 +713,11 @@ impl BuildCfg {
                 "must be at least 1 (leave ranked out of build.policy to build none)",
             ));
         }
+        if !(1..=10_000).contains(&self.ranked_prefetch) {
+            return Err(invalid("build.ranked_prefetch", "must be 1 to 10000"));
+        }
+        let ranked_source = registry_build::RankedSource::parse(&self.ranked_source)
+            .ok_or_else(|| invalid("build.ranked_source", "auto or top_list"))?;
         if self.retry_after.0.is_zero() {
             return Err(invalid("build.retry_after", "must be longer than 0"));
         }
@@ -738,6 +754,9 @@ impl BuildCfg {
             max_output: self.max_output.0,
             policy,
             ranked_top: self.ranked_top,
+            ranked_prefetch: self.ranked_prefetch,
+            ranked_source,
+            r_releases_configured: self.r_releases.is_some(),
             max_concurrent: Some(self.max_concurrent),
             daily_cpu_hours: self.daily_cpu_hours,
             cpus: self.cpus,
@@ -2095,6 +2114,33 @@ mod tests {
         assert_eq!(refused_key("[build]\nranked_top = 0\n"), "build.ranked_top");
         let c = parse("[build]\nranked_top = 0\npolicy = [\"hosted\"]\n").unwrap();
         assert!(c.check(&["stub"]).is_ok(), "no ranked tier: any N");
+    }
+
+    /// Story 6.3 review F421: the ranked tier's prefetch bound and its
+    /// ranking source are checked; the defaults keep story 6.2's rule.
+    #[test]
+    fn the_ranked_prefetch_and_source_are_checked() {
+        for bad in ["0", "10001"] {
+            assert_eq!(
+                refused_key(&format!("[build]\nranked_prefetch = {bad}\n")),
+                "build.ranked_prefetch"
+            );
+        }
+        assert_eq!(
+            refused_key("[build]\nranked_source = \"snapshot\"\n"),
+            "build.ranked_source"
+        );
+        let b = parse("[build]\nranked_prefetch = 5000\nranked_source = \"top_list\"\n")
+            .unwrap()
+            .build
+            .parsed()
+            .unwrap();
+        assert_eq!(b.ranked_prefetch, 5_000);
+        assert_eq!(b.ranked_source, registry_build::RankedSource::TopList);
+        let d = BuildCfg::default().parsed().unwrap();
+        assert_eq!(d.ranked_prefetch, 100);
+        assert_eq!(d.ranked_source, registry_build::RankedSource::Auto);
+        assert!(!d.r_releases_configured);
     }
 
     #[test]

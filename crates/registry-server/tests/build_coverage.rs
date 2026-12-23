@@ -4,7 +4,8 @@
 //! - crit 1: `GET /api/v1/builds/coverage` over an imported, dated
 //!   snapshot answers per target and R minor (count, share, the packages
 //!   without a binary with their reason, the ranking source and date), and
-//!   `registry.build.coverage{target}` exports the same share;
+//!   `registry.build.coverage{target}` exports the current R minor's share
+//!   and `registry.build.minor_coverage{target,r_minor}` each minor's;
 //! - crit 2: fixture builds failing for a missing system library, a compile
 //!   error, a blocked dependency, a timeout and a runner crash are classed,
 //!   start untriaged and are triaged through `/api/v1` (audited);
@@ -237,6 +238,9 @@ Package: appe\nVersion: 1.0\n\n\
 Package: depx\nVersion: 1.0\n\n\
 Package: depz\nVersion: 1.0\n";
 
+/// The shipped release table's newest R minor (story 6.3 review F422).
+const NEWEST: &str = "4.6";
+
 /// How a missing system library shows in a real build's log.
 const MISSING_HEADER: &str = "xml.c:3:10: fatal error: libxml/parser.h: No such file or directory\n\
 compilation terminated.\nERROR: compilation failed for package 'depz'";
@@ -247,12 +251,20 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
     meters();
     for b in backends() {
         let files = tempfile::tempdir().unwrap();
-        let reg = start(b, &snapshot(files.path(), RANKING, PACKAGES, 5_000), "15s").await;
+        // Story 6.3 review F422: the release table's newest minor is the
+        // current one; this target builds it.
+        let reg = start_minors(
+            b,
+            &[NEWEST],
+            &snapshot(files.path(), RANKING, PACKAGES, 5_000),
+            "15s",
+        )
+        .await;
         hosted(&reg, "internal-r").await;
         // No build yet: the report answers, every package not yet built.
         let r = reg.admin_get("/api/v1/builds/coverage").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        assert_eq!(minor(&r.json(), "4.5")["covered"], 0);
+        assert_eq!(minor(&r.json(), NEWEST)["covered"], 0);
 
         for (p, extra) in [
             ("depx", ""),
@@ -273,7 +285,7 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
             .log_failure("depz", MISSING_HEADER)
             .times_out(&["apptime"])
             .exit_code("appcrash", 125);
-        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        let (runner, _work) = sched::runner(&reg, &fake, &[NEWEST]).await;
         run_all(&reg, &runner).await;
 
         // Crit 1: per target and R minor, with reasons and the source.
@@ -288,8 +300,17 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
         assert_eq!(report["closure"]["packages"], 9);
         assert_eq!(report["closure"]["outside_index"], json!(["BiocGenerics"]));
         assert_eq!(report["targets"][0]["target"], TARGET);
-        let m = minor(&report, "4.5");
+        let m = minor(&report, NEWEST);
         assert_eq!(m["current"], true);
+        assert_eq!(m["configured"], true);
+        assert_eq!(report["targets"][0]["current_r_minor"], NEWEST);
+        assert_eq!(report["current_r_minor"]["r_minor"], NEWEST);
+        assert_eq!(report["current_r_minor"]["release_table"], "shipped");
+        assert_eq!(
+            report["targets"][0]["r_minors"].as_array().unwrap().len(),
+            1,
+            "no unconfigured row: the current minor is built"
+        );
         assert_eq!(
             (m["covered"].as_u64(), m["packages"].as_u64()),
             (Some(3), Some(9))
@@ -321,9 +342,17 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
         let mut sorted = sample.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, ["appa", "appb", "depx"], "covered binaries only");
+        // Story 6.3 review F424: `{target}` is the current minor's share;
+        // `minor_coverage{target,r_minor}` each configured minor's.
         wait_gauge(
             openseat_telemetry::names::BUILD_COVERAGE,
-            &[("target", TARGET), ("r_minor", "4.5")],
+            &[("target", TARGET)],
+            3.0 / 9.0,
+        )
+        .await;
+        wait_gauge(
+            openseat_telemetry::names::BUILD_MINOR_COVERAGE,
+            &[("target", TARGET), ("r_minor", NEWEST)],
             3.0 / 9.0,
         )
         .await;
@@ -477,7 +506,7 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
         );
         assert!(md.contains("- Ranking date: 2026-12-01"), "{md}");
         assert!(
-            md.contains("| 4.5 | yes | 3 | 9 | 33.33 % | not assessable (fixture scale) |"),
+            md.contains("| 4.6 | yes | 3 | 9 | 33.33 % | not assessable (fixture scale) |"),
             "{md}"
         );
         assert!(
@@ -488,6 +517,146 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
         // Only admins read it.
         let r = reg.get("/api/v1/builds/coverage").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        reg.stop().await;
+    }
+}
+
+/// Story 6.3 review F422, F424: a target building only an older minor
+/// (4.5) while R's current one is 4.6 (the shipped release table): the
+/// report lists 4.6 unconfigured, nothing covered, and 4.5 not current;
+/// the evidence names the current minor and its table and says OKR-2 is not
+/// met; `registry.build.coverage{target}` reads 0 while
+/// `registry.build.minor_coverage{target,r_minor="4.5"}` reads 4.5's share.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_current_r_minor_without_an_image_reads_not_met() {
+    let _serial = SERIAL.lock().await;
+    meters();
+    for b in backends() {
+        let files = tempfile::tempdir().unwrap();
+        let reg = start(b, &snapshot(files.path(), RANKING, PACKAGES, 5_000), "15s").await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "appc", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 1).await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        run_all(&reg, &runner).await;
+        let until = Instant::now() + Duration::from_secs(60);
+        let report = loop {
+            let r = reg.admin_get("/api/v1/builds/coverage").await.json();
+            if minor(&r, "4.5")["covered"] == 1 {
+                break r;
+            }
+            assert!(Instant::now() < until, "appc never covered: {r:#}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(report["targets"][0]["current_r_minor"], NEWEST);
+        let old = minor(&report, "4.5");
+        assert_eq!(
+            (old["current"].as_bool(), old["configured"].as_bool()),
+            (Some(false), Some(true))
+        );
+        let cur = minor(&report, NEWEST);
+        assert_eq!(
+            (
+                cur["current"].as_bool(),
+                cur["configured"].as_bool(),
+                cur["covered"].as_u64(),
+                cur["packages"].as_u64(),
+            ),
+            (Some(true), Some(false), Some(0), Some(9)),
+            "{cur:#}"
+        );
+        assert_eq!(cur["share"], 0.0);
+        assert_eq!(cur["missing"], json!([]));
+        assert_eq!(cur["install_sample"], json!([]));
+        assert_eq!(cur["passable"], Value::Null, "fixture scale");
+        let md = common::build::text(
+            &reg.admin_get("/api/v1/builds/coverage?format=markdown")
+                .await,
+        );
+        assert!(
+            md.contains("- Current R minor: 4.6 (released 2026-04-24; release table: shipped)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("No image for the current R minor on this target: OKR-2 Passable not met"),
+            "{md}"
+        );
+        assert!(md.contains("| 4.6 | yes (no image) | 0 | 9 |"), "{md}");
+        assert!(md.contains("| 4.5 | no | 1 | 9 |"), "{md}");
+        wait_gauge(
+            openseat_telemetry::names::BUILD_COVERAGE,
+            &[("target", TARGET)],
+            0.0,
+        )
+        .await;
+        wait_gauge(
+            openseat_telemetry::names::BUILD_MINOR_COVERAGE,
+            &[("target", TARGET), ("r_minor", "4.5")],
+            1.0 / 9.0,
+        )
+        .await;
+        reg.stop().await;
+    }
+}
+
+/// Story 6.3 review F428: a failure of a version a newer one supersedes
+/// (appc 1.0 after 1.1 failed too) is listed `superseded`, filtered with
+/// `?superseded=`, counted in no share, and counted apart in the report's
+/// failures (`superseded`) and the evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_failures_are_counted_apart_and_filtered() {
+    let _serial = SERIAL.lock().await;
+    meters();
+    for b in backends() {
+        let files = tempfile::tempdir().unwrap();
+        let reg = start(b, &snapshot(files.path(), RANKING, PACKAGES, 5_000), "15s").await;
+        hosted(&reg, "internal-r").await;
+        let fake = FakeEngine::new().failing(&["appc"]);
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        publish(&reg, "internal-r", "appc", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 1).await;
+        quiet(&reg).await;
+        run_all(&reg, &runner).await;
+        publish(&reg, "internal-r", "appc", "1.1", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 2).await;
+        quiet(&reg).await;
+        run_all(&reg, &runner).await;
+        let all = failures(&reg, "").await;
+        assert_eq!(all.len(), 2, "{all:#?}");
+        let old = failures(&reg, "?superseded=true").await;
+        assert_eq!(old.len(), 1, "{old:#?}");
+        assert_eq!(
+            (old[0]["version"].as_str(), old[0]["superseded"].as_bool()),
+            (Some("1.0"), Some(true))
+        );
+        let new = failures(&reg, "?superseded=false&state=untriaged").await;
+        assert_eq!(new.len(), 1, "{new:#?}");
+        assert_eq!(new[0]["version"], "1.1");
+        let r = reg
+            .admin_get("/api/v1/builds/failures?superseded=yes")
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        let report = reg.admin_get("/api/v1/builds/coverage").await.json();
+        let f = &report["targets"][0]["failures"];
+        assert_eq!(
+            (
+                f["attempted"].as_u64(),
+                f["failed"].as_u64(),
+                f["superseded"].as_u64()
+            ),
+            (Some(1), Some(1), Some(1)),
+            "{f:#}"
+        );
+        let md = common::build::text(
+            &reg.admin_get("/api/v1/builds/coverage?format=markdown")
+                .await,
+        );
+        assert!(
+            md.contains("; 1 failures of superseded versions not counted."),
+            "{md}"
+        );
         reg.stop().await;
     }
 }

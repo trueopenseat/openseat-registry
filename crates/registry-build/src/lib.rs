@@ -62,8 +62,13 @@ pub const CRAN: &str = "cran";
 const MAX_CLOSURE: usize = 500;
 
 /// The most missing dependencies a plan fetches into a proxy at once (a
-/// closure cut at [`MAX_CLOSURE`] can name many more).
+/// closure cut at [`MAX_CLOSURE`] can name many more). The daily ranking's
+/// own bound is `[build] ranked_prefetch` (story 6.3 review F421).
 const MAX_PREFETCH: usize = 100;
+
+/// The default of `[build] ranked_prefetch`: the most ranked packages one
+/// `build.rank` fetches into a proxy that does not hold them yet.
+pub const RANKED_PREFETCH: u32 = 100;
 
 /// A build request's version meaning the newest published (a ranked
 /// package the proxy did not hold yet).
@@ -114,6 +119,37 @@ impl Tier {
     }
 }
 
+/// Where the ranked tier's ranking comes from (`[build] ranked_source`,
+/// story 6.3 review F421).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RankedSource {
+    /// Story 6.2's rule: the proxy's downloads once 30 days of them exist,
+    /// before that the type's top list when configured.
+    #[default]
+    Auto,
+    /// Always the type's top list (`[cran.proxy] top_list`), whatever the
+    /// age of the downloads; a list missing, unreadable or naming no
+    /// package fails `build.rank` and prunes nothing.
+    TopList,
+}
+
+impl RankedSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RankedSource::Auto => "auto",
+            RankedSource::TopList => "top_list",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(RankedSource::Auto),
+            "top_list" => Some(RankedSource::TopList),
+            _ => None,
+        }
+    }
+}
+
 /// `[build]` as the server parsed it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildConfig {
@@ -127,6 +163,14 @@ pub struct BuildConfig {
     pub policy: Vec<Tier>,
     /// N of the ranked tier.
     pub ranked_top: u32,
+    /// The most ranked packages one `build.rank` fetches into a proxy
+    /// (story 6.3 review F421; default [`RANKED_PREFETCH`]).
+    pub ranked_prefetch: u32,
+    /// Where the ranking comes from (story 6.3 review F421).
+    pub ranked_source: RankedSource,
+    /// Whether `releases` is the operator's `[build] r_releases` (not the
+    /// table this release ships): named in the coverage evidence.
+    pub r_releases_configured: bool,
     /// At most this many builds leased at once, installation-wide.
     pub max_concurrent: Option<u32>,
     /// CPU-hours a UTC day may spend; past it, only the hosted and
@@ -152,6 +196,9 @@ impl Default for BuildConfig {
             max_output: 2 << 30,
             policy: vec![Tier::Hosted, Tier::OnDemand, Tier::Ranked],
             ranked_top: 5_000,
+            ranked_prefetch: RANKED_PREFETCH,
+            ranked_source: RankedSource::Auto,
+            r_releases_configured: false,
             max_concurrent: Some(4),
             daily_cpu_hours: None,
             cpus: 2,
@@ -177,8 +224,13 @@ pub fn retry_delay(after: i64, max: i64, retries: i64) -> i64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetMetrics {
     pub target: String,
-    /// Coverage share per R minor (when a snapshot is imported).
-    pub coverage: Vec<(String, f64)>,
+    /// `registry.build.coverage{target}` (with a snapshot): the share of
+    /// R's current minor, 0 without an image for it (story 6.3 review
+    /// F424: the OKR-2 number, as AD-21 names it).
+    pub coverage: Option<f64>,
+    /// `registry.build.minor_coverage{target,r_minor}`: the share of each
+    /// configured R minor.
+    pub minor_coverage: Vec<(String, f64)>,
     pub failures: failure::Stats,
 }
 
@@ -800,7 +852,10 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// configured, else the downloads so far. Each gets ranked requests
     /// for its OQ-3 window on every target and is planned (with its
     /// closure, at the ranked band); one the proxy does not hold yet is
-    /// fetched and planned when it is published.
+    /// fetched (at most `ranked_prefetch` a run) and planned when it is
+    /// published. With `ranked_source = "top_list"` the top list always
+    /// ranks, and one that cannot be read fails the job before any prune
+    /// (story 6.3 review F421).
     pub async fn rank(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         if !self.cfg.policy.contains(&Tier::Ranked) || self.cfg.targets.is_empty() {
@@ -873,8 +928,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             before: self.clock.now(),
         });
         // Story 6.2 review F206: a bounded round, as a plan's; the next
-        // day's ranking (and each publication's plan) takes the next.
-        let fetched = missing.len().min(MAX_PREFETCH);
+        // day's ranking (and each publication's plan) takes the next. The
+        // bound is the operator's (story 6.3 review F421: a reference run
+        // fetches its top 5,000 in a day, not in 50).
+        let prefetch = usize::try_from(self.cfg.ranked_prefetch).unwrap_or(usize::MAX);
+        let fetched = missing.len().min(prefetch);
         if fetched > 0 {
             ob.extend(
                 self.repos
@@ -893,11 +951,19 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// The ranking of `repo` and where it came from (`downloads` or
-    /// `top_list`).
+    /// `top_list`). With `[build] ranked_source = "top_list"` (story 6.3
+    /// review F421) the top list always ranks; when it is missing,
+    /// unreadable or names no package this fails (the job with it), never
+    /// falling back to downloads: the prune after a ranking would drop
+    /// every ranked request on one bad read.
     async fn ranking(&self, repo: &Repository) -> Result<(Vec<String>, &'static str)> {
         let now = self.clock.now();
         let since = now - RANKING_WINDOW_MS;
         let top = usize::try_from(self.cfg.ranked_top).unwrap_or(usize::MAX);
+        if self.cfg.ranked_source == RankedSource::TopList {
+            let list = self.repos.required_top_ranking(repo).await?;
+            return Ok((list.into_iter().take(top).collect(), "top_list"));
+        }
         let full = self
             .store
             .first_download(repo.id)
@@ -1476,41 +1542,115 @@ impl<S: Store + Send + Sync> Builds<S> {
         )))
     }
 
-    /// The enabled targets' R minors (in R order) and the current one: the
-    /// newest released as of now that the target has an image for.
-    fn minors_of(&self, t: &Target) -> (Vec<String>, Option<String>) {
+    /// The target's R minors (those it has an image for, in R order).
+    fn minors_of(t: &Target) -> Vec<String> {
         let mut minors: Vec<String> = t.images.keys().cloned().collect();
         minors.sort_by(|a, b| compare_r_versions(a, b));
-        let current = self
-            .cfg
+        minors
+    }
+
+    /// R's current minor as of now: the newest released per the release
+    /// table, whether or not a target has an image for it (story 6.3
+    /// review F422: "current R minor" in crit 4 is R's current release).
+    fn current_minor(&self) -> Option<coverage::CurrentMinor> {
+        self.cfg
             .releases
-            .window(self.clock.now())
+            .current(self.clock.now())
+            .map(|(r_minor, at)| coverage::CurrentMinor {
+                r_minor,
+                released: registry_types::time::utc_date(at),
+                table: if self.cfg.r_releases_configured {
+                    "[build] r_releases"
+                } else {
+                    "shipped"
+                },
+            })
+    }
+
+    /// Story 6.3 review F421: the last `build.rank` of each CRAN proxy
+    /// building binaries (the newest of the last 30 UTC days that ran:
+    /// done, failed or dead), so the report says what the ranked tier
+    /// built from.
+    async fn ranked_tier(&self) -> Result<Vec<coverage::RankRun>> {
+        let mut out = Vec::new();
+        if !self.cfg.policy.contains(&Tier::Ranked) {
+            return Ok(out);
+        }
+        let mut proxies: Vec<Repository> = self
+            .repos
+            .repositories_of_type(CRAN)
+            .await?
             .into_iter()
-            .rev()
-            .find(|m| t.images.contains_key(m));
-        (minors, current)
+            .filter(|r| hosts_builds(r) && r.kind == RepoKind::Proxy)
+            .collect();
+        proxies.sort_by_key(|r| r.id.to_string());
+        let now = self.clock.now();
+        for repo in proxies {
+            let org = self
+                .store
+                .org(repo.org_id)
+                .await?
+                .map_or_else(|| repo.org_id.to_string(), |o| o.name);
+            let mut run = coverage::RankRun {
+                repository: format!("{org}/{}", repo.name),
+                day: None,
+                state: "none".to_owned(),
+                result: None,
+                error: None,
+            };
+            for back in 0..=30 {
+                let day = registry_types::time::utc_date(now - back * 86_400_000);
+                let key = registry_store::kinds::build_rank_job(repo.id, &day).idempotency_key;
+                let Some(j) = self
+                    .store
+                    .job_by_key(registry_types::event::kind::BUILD_RANK, &key)
+                    .await?
+                else {
+                    continue;
+                };
+                if !matches!(j.state, JobState::Done | JobState::Failed | JobState::Dead) {
+                    continue;
+                }
+                run.day = Some(day);
+                run.state = j.state.as_str().to_owned();
+                if j.state == JobState::Done {
+                    run.result = j.result;
+                } else {
+                    run.error = j.last_error;
+                }
+                break;
+            }
+            out.push(run);
+        }
+        Ok(out)
     }
 
     /// Story 6.3 crit 1 (R7): the coverage report over the imported
     /// snapshot, per enabled target and R minor; `None` without one.
     pub async fn coverage(&self) -> Result<Option<coverage::Report>> {
+        self.coverage_report(true).await
+    }
+
+    /// The report, with the ranked tier's last rankings when `ranks` (the
+    /// metrics need none).
+    async fn coverage_report(&self, ranks: bool) -> Result<Option<coverage::Report>> {
         let Some(c) = self.cfg.coverage.clone() else {
             return Ok(None);
         };
+        let current = self.current_minor();
         let closure = c.snapshot.closure(c.top);
         let mut targets = Vec::new();
         for t in &self.cfg.targets {
             let subjects = self.store.build_subjects(Some(&t.name)).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let binaries = self.store.published_binaries(&t.name).await?;
-            let (minors, current) = self.minors_of(t);
             targets.push(coverage::target_report(
                 &c,
                 &closure,
                 &coverage::TargetState {
                     target: &t.name,
-                    minors,
-                    current,
+                    minors: Self::minors_of(t),
+                    current: current.as_ref().map(|m| m.r_minor.clone()),
                     subjects: &subjects,
                     triages: &triages,
                     binaries: &binaries,
@@ -1525,6 +1665,12 @@ impl<S: Store + Send + Sync> Builds<S> {
             ranking_file: c.ranking_file.clone(),
             packages_file: c.packages_file.clone(),
             closure,
+            current_r_minor: current,
+            ranked_tier: if ranks {
+                self.ranked_tier().await?
+            } else {
+                Vec::new()
+            },
             targets,
         }))
     }
@@ -1532,14 +1678,16 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// Story 6.3: per enabled target, the coverage shares (with a snapshot)
     /// and the failure counts the metrics export.
     pub async fn metrics(&self) -> Result<Vec<TargetMetrics>> {
-        if let Some(r) = self.coverage().await? {
+        if let Some(r) = self.coverage_report(false).await? {
             return Ok(r
                 .targets
                 .into_iter()
                 .map(|t| TargetMetrics {
-                    coverage: t
+                    coverage: Some(t.current_share()),
+                    minor_coverage: t
                         .minors
                         .iter()
+                        .filter(|m| m.configured)
                         .map(|m| (m.r_minor.clone(), m.share()))
                         .collect(),
                     target: t.target,
@@ -1554,7 +1702,8 @@ impl<S: Store + Send + Sync> Builds<S> {
             let f = failure::failures(&subjects, &triages);
             out.push(TargetMetrics {
                 target: t.name.clone(),
-                coverage: Vec::new(),
+                coverage: None,
+                minor_coverage: Vec::new(),
                 failures: failure::Stats::of(&subjects, &f),
             });
         }

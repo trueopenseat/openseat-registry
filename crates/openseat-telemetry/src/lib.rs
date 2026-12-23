@@ -70,9 +70,13 @@ pub mod names {
     /// the packages that do not fit, code review 10.3 F1; a dated one is
     /// not written), by repository type.
     pub const AGGREGATE_OVERSIZE: &str = "registry.index.aggregate_oversize";
-    /// E06 story 6.3 (R7, OKR-2): the share of the imported top-N CRAN
-    /// packages plus closure with a binary, by target and R minor.
+    /// E06 story 6.3 (R7, OKR-2; AD-21): the share of the imported top-N
+    /// CRAN packages plus closure with a binary for R's current minor, by
+    /// target (0 when the target has no image for it; review F424).
     pub const BUILD_COVERAGE: &str = "registry.build.coverage";
+    /// E06 story 6.3 (review F424, additive): the same share for each R
+    /// minor the target has an image for, by target and R minor.
+    pub const BUILD_MINOR_COVERAGE: &str = "registry.build.minor_coverage";
     /// E06 story 6.3 (R8, PRD counter-metric): untriaged failed builds
     /// over attempted builds (blocked ones are neither), by target.
     pub const BUILD_UNTRIAGED_FAILURES: &str = "registry.build.untriaged_failures";
@@ -107,6 +111,7 @@ pub mod names {
         UPSTREAM_ATTEMPTS,
         AGGREGATE_OVERSIZE,
         BUILD_COVERAGE,
+        BUILD_MINOR_COVERAGE,
         BUILD_UNTRIAGED_FAILURES,
         BUILD_FAILURES,
         BUILD_INFRASTRUCTURE_ATTEMPTS,
@@ -178,6 +183,7 @@ pub struct Metrics {
     pub upstream_attempts: Counter<u64>,
     pub aggregate_oversize: Counter<u64>,
     pub build_coverage: Gauge<f64>,
+    pub build_minor_coverage: Gauge<f64>,
     pub build_untriaged_failures: Gauge<f64>,
     pub build_failures: Gauge<i64>,
     pub build_infrastructure_attempts: Gauge<i64>,
@@ -308,7 +314,13 @@ impl Metrics {
             build_coverage: meter
                 .f64_gauge(names::BUILD_COVERAGE)
                 .with_description(
-                    "Share of the imported top-N CRAN packages plus closure with a binary, by target and R minor.",
+                    "Share of the imported top-N CRAN packages plus closure with a binary for the current R minor, by target.",
+                )
+                .build(),
+            build_minor_coverage: meter
+                .f64_gauge(names::BUILD_MINOR_COVERAGE)
+                .with_description(
+                    "Share of the imported top-N CRAN packages plus closure with a binary, by target and configured R minor.",
                 )
                 .build(),
             build_untriaged_failures: meter
@@ -483,9 +495,16 @@ impl Metrics {
             .add(1, &[KeyValue::new(attr::KIND, kind.to_owned())]);
     }
 
-    /// E06 story 6.3: the coverage share of `target` on `r_minor`.
-    pub fn build_coverage(&self, target: &str, r_minor: &str, share: f64) {
-        self.build_coverage.record(
+    /// E06 story 6.3: the coverage share of `target` on R's current minor.
+    pub fn build_coverage(&self, target: &str, share: f64) {
+        self.build_coverage
+            .record(share, &[KeyValue::new(attr::TARGET, target.to_owned())]);
+    }
+
+    /// E06 story 6.3 (review F424): the coverage share of `target` on
+    /// `r_minor`, an R minor it has an image for.
+    pub fn build_minor_coverage(&self, target: &str, r_minor: &str, share: f64) {
+        self.build_minor_coverage.record(
             share,
             &[
                 KeyValue::new(attr::TARGET, target.to_owned()),

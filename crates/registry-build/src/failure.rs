@@ -262,6 +262,9 @@ pub struct Stats {
     /// Every current failure (blocked ones included) by class and triage
     /// state.
     pub by_class: BTreeMap<(Class, bool), usize>,
+    /// Failures of superseded versions, left out of every count above
+    /// (story 6.3 review F428: shown so the narrowing is visible).
+    pub superseded: usize,
 }
 
 impl Stats {
@@ -274,6 +277,7 @@ impl Stats {
                 .count(),
             ..Stats::default()
         };
+        s.superseded = failures.iter().filter(|f| f.superseded).count();
         for f in failures.iter().filter(|f| !f.superseded) {
             *s.by_class.entry((f.class, f.triaged())).or_default() += 1;
             if f.attempted {
@@ -310,6 +314,7 @@ impl Stats {
             "failed": self.failed,
             "untriaged": self.untriaged,
             "untriaged_share": self.untriaged_share(),
+            "superseded": self.superseded,
             "by_class": classes,
         })
     }
@@ -469,6 +474,9 @@ mod tests {
         // there) untriaged.
         assert_eq!((st.attempted, st.failed, st.untriaged), (2, 1, 1));
         assert_eq!(st.by_class.values().sum::<usize>(), 1);
+        // Story 6.3 review F428: the failure left out is counted apart.
+        assert_eq!(st.superseded, 1);
+        assert_eq!(st.to_json()["superseded"], 1);
     }
 
     /// A triage counts for the failure it was made on only: the same job
