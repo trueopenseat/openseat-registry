@@ -44,10 +44,82 @@ fn the_mcp_type_passes_the_kit_at_n_and_n_minus_1() {
     passes_the_kit(MCP);
 }
 
+/// Code review 10.3 V1, F394: the bundled aggregates' bounds, as the
+/// scripts declare them, and the marketplace's git view. A bundled
+/// script declares `max_bytes` only with a cited client limit: the
+/// marketplace's 5 MiB (Claude Code's catalog download, F283). No skills
+/// client's index limit is known, and the MCP corpus's size is a host
+/// matter (F122), so neither declares one.
+#[test]
+fn the_bundled_aggregates_are_bounded_and_the_marketplace_has_its_git_view() {
+    use registry_repo::types::RouteKind;
+    for (b, key, max) in [
+        (
+            AGENT_PLUGIN,
+            ".claude-plugin/marketplace.json",
+            Some(5_242_880),
+        ),
+        (AGENT_SKILLS, "skills/index.json", None),
+        (MCP, "-/mcp/v0.1/servers/corpus", None),
+    ] {
+        let t = StarlarkType::load(b.file_name, b.text, ExtLimits::default()).unwrap();
+        let a = &t.manifest().aggregates;
+        assert_eq!(a.len(), 1, "{}", b.name);
+        assert_eq!(a[0].key, key, "{}", b.name);
+        assert_eq!(a[0].max_bytes, max, "{}", b.name);
+        let git: Vec<(&str, &str)> = t
+            .routes()
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RouteKind::Git { key } => Some((r.pattern.as_str(), key.as_str())),
+                _ => None,
+            })
+            .collect();
+        if b.name == "agent-plugin" {
+            assert_eq!(
+                git,
+                [
+                    ("marketplace.git/info/refs", key),
+                    ("marketplace.git/git-upload-pack", key),
+                    ("marketplace.git/git-receive-pack", key),
+                ],
+                "{}",
+                b.name
+            );
+        } else {
+            assert!(git.is_empty(), "{}", b.name);
+        }
+    }
+}
+
+/// Story 10.3 crit 4 (R7, R9): the fixture second format of the
+/// `agent-plugin` family, `example-agent` (a type declaring `family`),
+/// passes the kit at N and N−1 like any type.
+#[test]
+fn the_example_agent_fixture_format_passes_the_kit_at_n_and_n_minus_1() {
+    let dir = registry_eco_agent::fixture_dir("example-agent");
+    let text = std::fs::read_to_string(dir.join("example-agent.star")).unwrap();
+    assert!(text.contains("family = \"agent-plugin\""));
+    // Leaked once per test run: the kit's `Bundled` holds static text.
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    passes_the_kit_in(
+        &dir,
+        Bundled {
+            name: "example-agent",
+            file_name: "example-agent.star",
+            text,
+        },
+    );
+}
+
 /// The bundled type `b` matches its golden files on the release host, and
 /// on the pair host at api 1 (N−1) and as the same script at api 2 (N).
 fn passes_the_kit(b: Bundled) {
-    let k = kit::load_dir(&type_dir(b.name), None).unwrap();
+    passes_the_kit_in(&type_dir(b.name), b);
+}
+
+fn passes_the_kit_in(dir: &std::path::Path, b: Bundled) {
+    let k = kit::load_dir(dir, None).unwrap();
     assert_eq!(
         std::fs::read_to_string(&k.script).unwrap(),
         b.text,

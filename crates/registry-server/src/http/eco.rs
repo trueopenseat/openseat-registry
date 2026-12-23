@@ -391,6 +391,15 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             super::advisories::answer(&state, &r, &view, &base, req).await
         }
         RouteKind::JsonApi { .. } => Err(no_route()),
+        // Story 10.3: the read-only git view, while the repository's
+        // switch is on; else as an unknown path.
+        RouteKind::Git { key } => {
+            if super::git::switched_on(&r) {
+                super::git::answer_route(&state, &r, &view, &rest, &key, req).await
+            } else {
+                Err(no_route())
+            }
+        }
     };
     let pending = Some(state.repos.retry_after_secs());
     let choice = matches!(matched.kind, RouteKind::BlobChoice(_));

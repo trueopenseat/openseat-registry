@@ -6,7 +6,8 @@
 //! only; it never links the Starlark runtime (`xtask check-deps`).
 //!
 //! Story 10.1: `agent-plugin` in its 1.0 format `claude-code`; story
-//! 10.2: `agent-skills` and `mcp`. Each kit project (script, `cases.json`,
+//! 10.2: `agent-skills` and `mcp`; story 10.3: the families
+//! ([`FAMILIES`]) whose further formats load without a release. Each kit project (script, `cases.json`,
 //! `golden/`) is `types/<name>/`; `openseat-registry ext check` runs on
 //! it as on any third-party type.
 
@@ -44,20 +45,20 @@ pub const MCP: Bundled = Bundled {
 /// Every bundled script, in load order.
 pub const BUNDLED: &[Bundled] = &[AGENT_PLUGIN, AGENT_SKILLS, MCP];
 
-/// The repository setting naming a family type's format
-/// (`config.format`).
-pub const FORMAT_FIELD: &str = "format";
+/// The family types bundled here and their built-in formats (story
+/// 10.3): `agent-plugin`'s own script is its 1.0 format `claude-code`.
+/// A further format is a Starlark type declaring `family =
+/// "agent-plugin"`, loaded from config or the admin API without a
+/// release; a repository names it in `config.format`.
+pub const FAMILIES: &[(&str, &[&str])] = &[("agent-plugin", &["claude-code"])];
 
-/// The formats a family type takes, for the repository setting
-/// `config.format`; `None` for a type that has no formats (every other
-/// type, which then refuses the setting). 1.0 ships one format of the
-/// `agent-plugin` family, `claude-code`, which the bundled script is
-/// (story 10.3 loads further formats from config).
-pub fn formats(repo_type: &str) -> Option<&'static [&'static str]> {
-    match repo_type {
-        "agent-plugin" => Some(&["claude-code"]),
-        _ => None,
-    }
+/// The kit project of the test fixture format `name` in a checkout
+/// (story 10.3: `fixtures/example-agent/`, a second `agent-plugin`
+/// format; never bundled).
+pub fn fixture_dir(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(name)
 }
 
 /// The directory of the `agent-plugin` kit project in a checkout.
@@ -86,7 +87,6 @@ mod tests {
                 b.file_name
             );
         }
-        assert_eq!(formats("agent-plugin"), Some(&["claude-code"][..]));
-        assert_eq!(formats("pypi"), None);
+        assert_eq!(FAMILIES, &[("agent-plugin", &["claude-code"][..])]);
     }
 }

@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "conformance/adapter", "xtask"]
 # ADR-006: cargo-fuzz targets build on nightly in a workspace of their own.
-exclude = ["crates/openseat-sigstore/fuzz"]
+exclude = ["crates/openseat-sigstore/fuzz", "crates/registry-repo/fuzz"]
 
 [workspace.package]
 version = "0.1.0"

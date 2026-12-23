@@ -89,6 +89,7 @@ pub const MANIFEST_KEYS: &[&str] = &[
     "redirect_unnormalised",
     "sidecars",
     "params",
+    "family",
 ];
 /// The keys of `names = {...}`.
 /// `namespace`: story 10.2 (MCP registry names, `io.github.acme/weather`).
@@ -114,6 +115,7 @@ pub const AGGREGATE_KEYS: &[&str] = &[
     "separator",
     "prefix",
     "suffix",
+    "max_bytes",
 ];
 /// The longest `prefix` or `suffix` of an aggregate.
 pub const MAX_AGGREGATE_FRAME: usize = 4096;
@@ -125,6 +127,15 @@ pub const ROUTE_KINDS: &[&str] = &[
     "json_api",
     "form_upload",
     "provenance",
+    "git",
+];
+/// The endpoints a `git` route may be (story 10.3): the last segments of
+/// its pattern, with the method each takes. `git-receive-pack` is
+/// declared to be refused: the host never accepts a push.
+pub const GIT_ENDPOINTS: &[(&str, &str)] = &[
+    ("info/refs", "GET"),
+    ("git-upload-pack", "POST"),
+    ("git-receive-pack", "POST"),
 ];
 /// The route methods.
 pub const ROUTE_METHODS: &[&str] = &["GET", "PUT", "POST"];
@@ -259,6 +270,9 @@ pub struct Declared {
     pub manifest: Manifest,
     pub routes: Vec<Route>,
     pub names: NameRule,
+    /// Story 10.3: the family the type is a format of (`agent-plugin`):
+    /// a repository of the family names it in `config.format`.
+    pub family: Option<String>,
 }
 
 fn str_of<'a>(d: &'a serde_json::Map<String, Json>, key: &str) -> Result<&'a str, String> {
@@ -535,6 +549,19 @@ fn aggregates(list: Option<&Json>) -> Result<Vec<Aggregate>, String> {
         // replaced at assembly.
         let prefix = text("prefix", MAX_AGGREGATE_FRAME)?;
         let suffix = text("suffix", MAX_AGGREGATE_FRAME)?;
+        // Story 10.3 (code review 10.1 F283): the largest document the
+        // type's clients take; the host keeps the aggregate within it.
+        let max_bytes = match a.get("max_bytes") {
+            None | Some(Json::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    return Err(format!(
+                        "repo_type(): aggregate `{key}`: `max_bytes` must be a positive integer"
+                    ));
+                }
+            },
+        };
         out.push(Aggregate {
             key,
             gzip_key,
@@ -542,6 +569,7 @@ fn aggregates(list: Option<&Json>) -> Result<Vec<Aggregate>, String> {
             separator,
             prefix,
             suffix,
+            max_bytes,
         });
     }
     Ok(out)
@@ -886,6 +914,8 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             // Story 5.3: a blob route may prefer a file by User-Agent.
             Some("blob") => &["filename", "headers", "prefer"],
             Some("upload") => &["filename"],
+            // Story 10.3: the document a generated git repository holds.
+            Some("git") => &["key"],
             _ => &[],
         };
         // E08 story 8.1: a `package` template names the package of a path
@@ -1017,6 +1047,32 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
             "json_api" => RouteKind::JsonApi {
                 name: str_of(r, "name")?.to_owned(),
             },
+            // Story 10.3: a read-only git repository the host generates,
+            // holding the root document `key` at its own path.
+            "git" => {
+                let m = str_of(r, "method")?;
+                let ok = GIT_ENDPOINTS.iter().any(|(end, want)| {
+                    *want == m && (pattern == *end || pattern.ends_with(&format!("/{end}")))
+                });
+                if !ok || !holes(&pattern).is_empty() {
+                    return Err(format!(
+                        "repo_type(): route `{pattern}`: a git route is GET `<path>/info/refs`, POST `<path>/git-upload-pack` or POST `<path>/git-receive-pack`, without placeholders"
+                    ));
+                }
+                let key = str_of(r, "key")?.to_owned();
+                if key.is_empty()
+                    || key.starts_with('/')
+                    || key.contains('{')
+                    || key
+                        .split('/')
+                        .any(|s| s.is_empty() || s == "." || s == ".." || s == ".git")
+                {
+                    return Err(format!(
+                        "repo_type(): route `{pattern}`: a git route's `key` is a root document key (relative, no placeholder, no `.git` segment)"
+                    ));
+                }
+                RouteKind::Git { key }
+            }
             k => return Err(format!("repo_type(): route kind `{k}` is unknown")),
         };
         routes.push(Route {
@@ -1053,6 +1109,16 @@ fn parse_declared(d: &serde_json::Map<String, Json>) -> Result<Declared, String>
         },
         routes,
         names,
+        family: match d.get("family") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(f)) if is_type_name(f) && f != name => Some(f.clone()),
+            Some(_) => {
+                return Err(
+                    "repo_type(): `family` must name another type (the family it is a format of)"
+                        .to_owned(),
+                );
+            }
+        },
     })
 }
 
@@ -1111,6 +1177,71 @@ mod tests {
         );
     }
 
+    /// Story 10.3: `family` names another type; `max_bytes` is a positive
+    /// integer; a git route is one of git's endpoints, without
+    /// placeholders, its key a root document key.
+    #[test]
+    fn families_bounds_and_git_routes_are_checked() {
+        let fam = |f: Json| declared(json!({ "family": f }));
+        assert_eq!(
+            parse(&fam(json!("agent-plugin")), &Apis::HOST)
+                .unwrap()
+                .family
+                .as_deref(),
+            Some("agent-plugin")
+        );
+        assert_eq!(
+            parse(&declared(json!({})), &Apis::HOST).unwrap().family,
+            None
+        );
+        for bad in [json!("probe"), json!("Not A Type"), json!(1)] {
+            assert!(parse(&fam(bad.clone()), &Apis::HOST).is_err(), "{bad}");
+        }
+        let agg = |max: Json| {
+            declared(
+                json!({ "aggregates": [{"key": "a.json", "media_type": "t", "max_bytes": max}] }),
+            )
+        };
+        assert_eq!(
+            parse(&agg(json!(5242880)), &Apis::HOST)
+                .unwrap()
+                .manifest
+                .aggregates[0]
+                .max_bytes,
+            Some(5242880)
+        );
+        for bad in [json!(0), json!(-1), json!("5"), json!(1.5)] {
+            assert!(parse(&agg(bad.clone()), &Apis::HOST).is_err(), "{bad}");
+        }
+        let git = |m: &str, pattern: &str, key: &str| {
+            declared(
+                json!({ "routes": [{"method": m, "pattern": pattern, "kind": "git", "key": key}] }),
+            )
+        };
+        for (m, p) in [
+            ("GET", "marketplace.git/info/refs"),
+            ("POST", "marketplace.git/git-upload-pack"),
+            ("POST", "marketplace.git/git-receive-pack"),
+        ] {
+            let d = parse(&git(m, p, ".claude-plugin/marketplace.json"), &Apis::HOST).unwrap();
+            assert!(
+                matches!(&d.routes[0].kind, RouteKind::Git { key } if key == ".claude-plugin/marketplace.json")
+            );
+        }
+        for (m, p, k) in [
+            ("POST", "marketplace.git/info/refs", "a.json"),
+            ("GET", "marketplace.git/git-upload-pack", "a.json"),
+            ("GET", "marketplace.git/HEAD", "a.json"),
+            ("GET", "{package}.git/info/refs", "a.json"),
+            ("GET", "m.git/info/refs", "{package}.json"),
+            ("GET", "m.git/info/refs", "/a.json"),
+            ("GET", "m.git/info/refs", ".git/config"),
+            ("GET", "m.git/info/refs", "a//b"),
+        ] {
+            assert!(parse(&git(m, p, k), &Apis::HOST).is_err(), "{m} {p} {k}");
+        }
+    }
+
     /// The key lists the surface check records are the ones the parser
     /// takes: every method and kind parses, every name key is known.
     #[test]
@@ -1129,6 +1260,15 @@ mod tests {
                         json!({"method": m, "pattern": "i/{package}/{version}/{filename}/p",
                         "kind": k})
                     }
+                    // Story 10.3: a git route names its endpoint by its
+                    // last segments (GET info/refs, POST the packs).
+                    "git" if *m == "PUT" => continue,
+                    "git" if *m == "GET" => {
+                        json!({"method": m, "pattern": "m.git/info/refs", "kind": k, "key": "a.json"})
+                    }
+                    "git" => {
+                        json!({"method": m, "pattern": "m.git/git-upload-pack", "kind": k, "key": "a.json"})
+                    }
                     _ => json!({"method": m, "pattern": "x/", "kind": k}),
                 };
                 parse(&declared(json!({ "routes": [route] })), &Apis::HOST)
@@ -1145,13 +1285,14 @@ mod tests {
             "redirect_unnormalised": false,
             "sidecars": [],
             "params": [],
+            "family": "agent-plugin",
         }));
         assert_eq!(all.len(), MANIFEST_KEYS.len());
         parse(&all, &Apis::HOST).unwrap();
         // Story 5.1: a blob route's `filename`, an aggregate's every key.
         // Story 10.1: its frame.
         let agg = json!({"key": "PACKAGES", "gzip_key": "PACKAGES.gz", "media_type": "t", "separator": "\n",
-                         "prefix": "[{org}/{repo}:", "suffix": "]"});
+                         "prefix": "[{org}/{repo}:", "suffix": "]", "max_bytes": 1024});
         assert_eq!(agg.as_object().unwrap().len(), AGGREGATE_KEYS.len());
         let blob = json!({"method": "GET", "pattern": "f/{package}_{version}.tgz", "kind": "blob",
                           "filename": "{package}_{version}.tgz"});

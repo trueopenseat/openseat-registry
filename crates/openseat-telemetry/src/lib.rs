@@ -65,6 +65,11 @@ pub mod names {
     /// Code review 10.2 F298: outbound upstream requests attempted, counted
     /// before the URL guard, so a refused one counts too.
     pub const UPSTREAM_ATTEMPTS: &str = "registry.upstream.attempts";
+    /// Story 10.3 (code review 10.1 F283): aggregate assemblies that
+    /// would pass their type's `max_bytes` (a live one is written without
+    /// the packages that do not fit, code review 10.3 F1; a dated one is
+    /// not written), by repository type.
+    pub const AGGREGATE_OVERSIZE: &str = "registry.index.aggregate_oversize";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -87,6 +92,7 @@ pub mod names {
         ATTESTATIONS_ROOT_AGE,
         JOBS_DEAD,
         UPSTREAM_ATTEMPTS,
+        AGGREGATE_OVERSIZE,
     ];
 }
 
@@ -150,6 +156,7 @@ pub struct Metrics {
     pub gate_unbacked_downloads: Counter<u64>,
     pub jobs_dead: Counter<u64>,
     pub upstream_attempts: Counter<u64>,
+    pub aggregate_oversize: Counter<u64>,
 }
 
 impl Metrics {
@@ -266,6 +273,12 @@ impl Metrics {
                 .u64_counter(names::UPSTREAM_ATTEMPTS)
                 .with_description(
                     "Outbound upstream requests attempted, refused by the URL guard included.",
+                )
+                .build(),
+            aggregate_oversize: meter
+                .u64_counter(names::AGGREGATE_OVERSIZE)
+                .with_description(
+                    "Aggregate documents not written because they would pass their type's max_bytes, by repository type.",
                 )
                 .build(),
         }
@@ -429,6 +442,15 @@ impl Metrics {
     /// One outbound upstream request attempted (code review 10.2 F298).
     pub fn upstream_attempt(&self) {
         self.upstream_attempts.add(1, &[]);
+    }
+
+    /// An aggregate document of a repository served by `repo_type` (its
+    /// format's type for a family's repository) would pass the type's
+    /// `max_bytes`: written without its growth, or not at all (story
+    /// 10.3).
+    pub fn aggregate_oversize(&self, repo_type: &str) {
+        self.aggregate_oversize
+            .add(1, &[KeyValue::new(attr::REPO_TYPE, repo_type.to_owned())]);
     }
 }
 

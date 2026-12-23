@@ -486,7 +486,18 @@ pub struct Aggregate {
     pub prefix: String,
     /// Text written after the last part, as `prefix`.
     pub suffix: String,
+    /// Story 10.3 (code review 10.1 F283): the largest the assembled
+    /// document may be, a client's limit (Claude Code's 5 MiB catalog).
+    /// An upload adding a package is refused while the live document plus
+    /// [`AGGREGATE_RESERVE`] would pass it; a live assembly past it lists
+    /// only the current parts that fit (code review 10.3 F1, see
+    /// `within_bound`), and a dated one is not written. `None`: unbounded.
+    pub max_bytes: Option<u64>,
 }
+
+/// What an upload adding a package reserves in a bounded aggregate
+/// (story 10.3): the most one entry of the bundled types takes.
+pub const AGGREGATE_RESERVE: u64 = 4096;
 
 /// The variant a package's part of an [`Aggregate`] is returned under.
 pub const PART_VARIANT: &str = "part";
@@ -614,6 +625,12 @@ pub enum RouteKind {
     /// version or package; refused `artifact.unpublish_unsupported`
     /// (INV-3).
     Unpublish,
+    /// Story 10.3 (Host API 1 `git`): one endpoint of a read-only git
+    /// repository the host generates over git's smart HTTP protocol,
+    /// holding the root document `key` at its own path in one commit
+    /// (`info/refs`, `git-upload-pack`; `git-receive-pack` is refused).
+    /// Served only while the repository's `config.git_marketplace` is on.
+    Git { key: String },
 }
 
 /// The path placeholder that selects a view (story 5.3; Host API 1):
@@ -1713,6 +1730,12 @@ pub trait RepoType: Send + Sync + 'static {
     /// and index doc the type produces, and calls a type that has one off
     /// the async runtime, on the extension pool.
     fn script_digest(&self) -> Option<&str> {
+        None
+    }
+    /// Story 10.3: the family this type is a format of (a Starlark
+    /// type's `family`): it serves the repositories of that family whose
+    /// `config.format` names it. `None` for every other type.
+    fn family(&self) -> Option<&str> {
         None
     }
     /// The sidecars of a validated artifact, stored with it, besides those

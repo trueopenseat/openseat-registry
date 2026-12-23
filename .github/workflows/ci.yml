@@ -327,12 +327,14 @@ jobs:
       - name: npm, pnpm and yarn (stories 8.1, 8.2, 8.3) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients --locked
       # Story 10.1 (E10 R1-R3, R6, R9; UJ-6): the agent-plugin type and the
-      # pinned Claude Code against public and private marketplaces.
-      - name: Agent plugins, skills and MCP servers, Claude Code and MCP clients (stories 10.1, 10.2) on Postgres ${{ matrix.postgres }}
+      # pinned Claude Code against public and private marketplaces. Story
+      # 10.3 (R7-R9): formats loaded without a release and the git
+      # marketplace (agent_formats.rs, with the runner's git).
+      - name: Agent plugins, formats, skills and MCP servers, Claude Code and MCP clients (stories 10.1-10.3) on Postgres ${{ matrix.postgres }}
         env:
           REGISTRY_TEST_REQUIRE_CLAUDE: "1"
           REGISTRY_TEST_REQUIRE_SKILLS_REF: "1"
-        run: cargo test -p registry-server --features test-fixtures --test agent_plugins --test claude_clients --test agent_skills --test mcp_servers --locked
+        run: cargo test -p registry-server --features test-fixtures --test agent_plugins --test agent_formats --test claude_clients --test agent_skills --test mcp_servers --locked
       - name: concurrent npm installs through the proxy hold (story 8.1 F55) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test npm_clients_load --locked -- --nocapture
       # Story 9.1 crit 1-4 (E09 R1-R4): the julia type's uploads, generated
@@ -658,8 +660,9 @@ jobs:
   # mutants of the real sampleproject attestation, and the bundle adapter
   # over mutants of the real npm provenance bundle: code review 8.2
   # F103), 60 s each from the
-  # committed seeds (crash regressions among them). A crash fails the job
-  # and uploads its input.
+  # committed seeds (crash regressions among them); and the git view's
+  # request parser (code review 10.3). A crash fails the job and uploads
+  # its input.
   fuzz-smoke:
     runs-on: ubuntu-24.04
     steps:
@@ -675,12 +678,22 @@ jobs:
             mkdir -p "$RUNNER_TEMP/corpus/$t"
             cargo +nightly fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=60
           done
+      # Code review 10.3 (I7): the read-only git view's request parser
+      # (pkt-lines, gzip bodies, upload-pack negotiation), unauthenticated
+      # input on a public repository.
+      - name: Fuzz git_request for 60 s
+        working-directory: crates/registry-repo
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus/git_request"
+          cargo +nightly fuzz run git_request "$RUNNER_TEMP/corpus/git_request" fuzz/seeds/git_request -- -max_total_time=60
       - name: Crash inputs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-artifacts
-          path: crates/openseat-sigstore/fuzz/artifacts
+          path: |
+            crates/openseat-sigstore/fuzz/artifacts
+            crates/registry-repo/fuzz/artifacts
           if-no-files-found: ignore
 
   trusted-publishing-github:

@@ -651,8 +651,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             docs = crate::qualify_parts(t.as_ref(), p, docs)?;
         }
         if let Some(parts) = parts {
-            let assembled =
-                crate::assemble(&crate::framed(&t.manifest().aggregates, ctx, repo), &parts);
+            let aggregates = crate::framed(&t.manifest().aggregates, ctx, repo);
+            let over = crate::oversize(&aggregates, &parts);
+            for (doc_key, (len, max)) in &over {
+                // Labelled by the format's type (code review 10.3 I10).
+                let format = &t.manifest().name;
+                tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %doc_key, bytes = len, max_bytes = max, "a view's aggregate document would pass its type's max_bytes: not written");
+                self.metrics.aggregate_oversize(format);
+            }
+            let skip = over.into_keys().collect();
+            let assembled = crate::assemble(&aggregates, &parts, &skip);
             // Story 9.2: documents the type derives from the view's
             // aggregates (Julia's registry tarball and `registries`), or a
             // virtual's from its members' as of the view. A view's
@@ -1342,7 +1350,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     continue;
                 }
                 let mut kept = BTreeMap::new();
-                match self.previous_layout(&m.repo, &a.key).await? {
+                match self.previous_layout(&m.repo, &a.key).await?.parts {
                     Some((layout, body)) => {
                         for (pkg, at) in &layout {
                             if allows(pkg)
@@ -1380,7 +1388,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .collect();
             out.push(MemberRoot {
                 ctx: self.view_ctx(&m.repo, &View::Live).await?,
-                assembled: crate::assemble(&t.manifest().aggregates, &parts),
+                assembled: member_assembled(&t.manifest().aggregates, &parts),
                 claimed,
                 proxy: m.repo.kind == RepoKind::Proxy,
             });
@@ -1448,7 +1456,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .into_iter()
                 .filter(|(n, _)| names.contains(n))
                 .collect();
-            let assembled: Vec<Doc> = crate::assemble(&t.manifest().aggregates, &parts);
+            let assembled: Vec<Doc> = member_assembled(&t.manifest().aggregates, &parts);
             out.push(MemberRoot {
                 ctx,
                 assembled,
@@ -1554,4 +1562,14 @@ fn root_doc_key(t: &dyn RepoType) -> Option<String> {
         RouteKind::IndexDoc { key } if !key.contains('{') => Some(key.clone()),
         _ => None,
     })
+}
+
+/// A member's aggregate documents as a virtual's derived root documents
+/// see them (story 9.2): assembled as the member's view would be, so a
+/// document past its type's `max_bytes` is left out, as a dated or
+/// virtual view over its bound answers missing (story 10.3), never an
+/// unbounded document.
+fn member_assembled(aggregates: &[crate::types::Aggregate], parts: &crate::Parts) -> Vec<Doc> {
+    let skip = crate::oversize(aggregates, parts).into_keys().collect();
+    crate::assemble(aggregates, parts, &skip)
 }

@@ -315,10 +315,11 @@ async fn repo_policy_json(
     let org_row = state.store.policy_set(o.id, None).await?;
     let own_row = state.store.policy_set(o.id, Some(r.id)).await?;
     let eff = Effective::of(stated_of(org_row.as_ref())?, stated_of(own_row.as_ref())?);
+    // A family's repository is its format's media types (code review
+    // 10.3 B4).
     let media: Vec<String> = state
         .repos
-        .types()
-        .get(&r.repo_type)
+        .repo_type(r)
         .map(|t| t.manifest().media_types.clone())
         .unwrap_or_default();
     let mut required: Vec<String> = media
