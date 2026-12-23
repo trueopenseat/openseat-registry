@@ -137,6 +137,8 @@ pub enum Source {
     Prescan,
     /// `openseat-registry seed`.
     Seed,
+    /// E06 story 6.4: a binary imported from an upstream import source.
+    Import,
 }
 
 impl Source {
@@ -146,6 +148,7 @@ impl Source {
             Source::ProxyFetch => "proxy_fetch",
             Source::Prescan => "prescan",
             Source::Seed => "seed",
+            Source::Import => "import",
         }
     }
 
@@ -155,6 +158,7 @@ impl Source {
             "proxy_fetch" => Some(Source::ProxyFetch),
             "prescan" => Some(Source::Prescan),
             "seed" => Some(Source::Seed),
+            "import" => Some(Source::Import),
             _ => None,
         }
     }
