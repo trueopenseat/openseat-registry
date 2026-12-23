@@ -1738,6 +1738,30 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .virtual_live_files(repo, pkg, views::Upstream::Recorded, &mut false)
                 .await?
                 .0),
+            (RepoKind::Proxy, settings::IndexMode::ScannedOnly) => {
+                let mut files = self.member_views(repo, pkg).await?;
+                // As in `upstream` mode (code review 9.2 F-B4): what the
+                // upstream says of a fetched file now, for a type that
+                // renders from it.
+                if self.repo_type(repo)?.keeps_upstream_meta() {
+                    let now: BTreeMap<(String, String), serde_json::Value> = self
+                        .store
+                        .upstream_files(repo.id, pkg)
+                        .await?
+                        .into_iter()
+                        .filter(|u| !u.meta.is_null())
+                        .map(|u| ((u.version, u.filename), u.meta))
+                        .collect();
+                    for f in &mut files {
+                        if let Some(meta) = now.get(&(f.version.clone(), f.filename.clone()))
+                            && let Some(facts) = f.facts.as_object_mut()
+                        {
+                            facts.insert("upstream".to_owned(), meta.clone());
+                        }
+                    }
+                }
+                Ok(files)
+            }
             (_, settings::IndexMode::ScannedOnly) => self.member_views(repo, pkg).await,
             (_, settings::IndexMode::Upstream) => self.upstream_views(repo, pkg).await,
         }
@@ -2376,10 +2400,12 @@ impl<S: Store + Send + Sync> Repos<S> {
             if let Some(member) = out.get_mut(&key) {
                 // A fetched file keeps what the upstream says of it now
                 // (story 5.1 review F16: whether the upstream still lists
-                // it), beside its own facts.
+                // it), beside its own facts: in a live view, in place of
+                // what it said at fetch time (code review 9.2 F-B4: General
+                // edits a released version's compat; dated views keep the
+                // stored copy).
                 if !u.meta.is_null()
                     && let Some(facts) = member.facts.as_object_mut()
-                    && !facts.contains_key("upstream")
                 {
                     facts.insert("upstream".to_owned(), u.meta.clone());
                 }

@@ -102,9 +102,19 @@ impl FakePkgServer {
             .insert(hash.to_owned(), bytes);
     }
 
+    /// The files of the registry it builds now, by path.
+    pub fn registry_files(&self) -> BTreeMap<String, Vec<u8>> {
+        self.inner.registry.lock().unwrap().files()
+    }
+
     /// Serves a registry of exactly these files (path → bytes).
     pub fn serve_registry_files(&self, files: BTreeMap<String, Vec<u8>>) {
         *self.inner.raw.lock().unwrap() = Some(files);
+    }
+
+    /// While `down`, `registries` answers `503`.
+    pub fn registries_down(&self, down: bool) {
+        self.inner.registries_down.store(down, Ordering::SeqCst);
     }
 
     pub fn delay_files(&self, ms: u64) {
