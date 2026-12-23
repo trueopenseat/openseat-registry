@@ -107,6 +107,59 @@ pub struct Runner {
     limits: Limits,
 }
 
+/// Why the registry refused a heartbeat, from its 409's detail (E06 story
+/// 6.3: `reason` `expired`, `fencing` or `ended`, `current_fencing`,
+/// `lease_expires_at`); `unknown` and empty when it does not say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: String,
+    pub current_fencing: String,
+    pub lease_expires_at: String,
+}
+
+impl Refusal {
+    pub fn of(e: &Error) -> Self {
+        let d = e.detail.clone().unwrap_or_default();
+        Self {
+            reason: d["reason"].as_str().unwrap_or("unknown").to_owned(),
+            current_fencing: d["current_fencing"].to_string(),
+            lease_expires_at: d["lease_expires_at"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        }
+    }
+}
+
+/// Whether `e` is a registry refusing a failure's `rule` (a release before
+/// E06 story 6.3: `Failure` takes no unknown field).
+fn refuses_rule(e: &Error) -> bool {
+    e.code == RegistryCode::JobsResultInvalid
+        && e.detail.as_ref().is_some_and(|d| {
+            d["problem"]
+                .as_str()
+                .is_some_and(|p| p.contains("unknown field `rule`"))
+        })
+}
+
+/// `body` with its failure's `rule` folded into the message, for a registry
+/// that predates rules; `None` when it names no rule.
+fn without_rule(body: &JobResult) -> Option<JobResult> {
+    let mut result = body.result.clone()?;
+    let failure = result.get_mut("failure")?.as_object_mut()?;
+    let rule = failure.remove("rule")?;
+    let rule = rule.as_str()?.to_owned();
+    let message = failure
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let message = format!("{message} (rule {rule})");
+    failure.insert("message".into(), message.into());
+    let mut older = body.clone();
+    older.result = Some(result);
+    Some(older)
+}
+
 /// What a job's work came to, before it is posted.
 enum Executed {
     Built {
@@ -433,6 +486,14 @@ impl Runner {
         // once the last of them returns.
         let (busy, mut idle) = mpsc::channel::<()>(1);
         let mut work = Box::pin(self.work(&job, &dir, &name, cancel.clone(), busy));
+        // The heartbeats in flight, each on its own task, and when each was
+        // sent (dropped with the loop: none outlives the job).
+        let mut beats: tokio::task::JoinSet<(
+            Instant,
+            Result<registry_worker_kit::Heartbeat, Error>,
+        )> = tokio::task::JoinSet::new();
+        let mut sent_at: Vec<(Instant, tokio::task::AbortHandle)> = Vec::new();
+        let ttl = Duration::from_millis(u64::try_from(job.lease_ttl_ms).unwrap_or(0)).max(every);
         let left = loop {
             tokio::select! {
                 end = &mut work => break Ok(end),
@@ -442,18 +503,14 @@ impl Runner {
                         break Err(Left::Stopped);
                     }
                 }
-                _ = tick.tick() => {
-                    // E06 story 6.3 (deferred ci-podman-crit5-leaselost):
-                    // each heartbeat's round trip, and the registry's reason
-                    // when it refuses one, are logged; a heartbeat with no
-                    // answer within its interval is left to finish on its
-                    // own thread, so the next one is still sent on time.
-                    let sent = Instant::now();
-                    let beat = tokio::time::timeout(every, self.client.heartbeat(&job.id, job.fencing)).await;
+                Some(done) = beats.join_next(), if !beats.is_empty() => {
+                    // An aborted heartbeat (older than the lease) has no
+                    // answer to read.
+                    let Ok((sent, beat)) = done else { continue };
                     let rtt = millis(sent.elapsed());
                     let since_ok = millis(last_ok.elapsed());
                     match beat {
-                        Ok(Ok(h)) => {
+                        Ok(h) => {
                             last_ok = Instant::now();
                             if rtt > millis(every) / 2 {
                                 tracing::warn!(job = %job.id, rtt_ms = rtt, since_ok_ms = since_ok, every_ms = millis(every), event = "runner.heartbeat_slow", "a heartbeat took more than half its interval");
@@ -464,15 +521,15 @@ impl Runner {
                                 break Err(Left::CalledOff);
                             }
                         }
-                        Ok(Err(e)) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
-                            let detail = e.detail.clone().unwrap_or_default();
+                        Err(e) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
+                            let r = Refusal::of(&e);
                             tracing::warn!(
                                 job = %job.id,
                                 fencing = job.fencing,
                                 code = %e.code,
-                                reason = detail["reason"].as_str().unwrap_or("unknown"),
-                                current_fencing = %detail["current_fencing"],
-                                lease_expires_at = detail["lease_expires_at"].as_str().unwrap_or(""),
+                                reason = r.reason,
+                                current_fencing = %r.current_fencing,
+                                lease_expires_at = r.lease_expires_at,
                                 rtt_ms = rtt,
                                 since_ok_ms = since_ok,
                                 lease_ttl_ms = job.lease_ttl_ms,
@@ -481,9 +538,34 @@ impl Runner {
                             );
                             break Err(Left::LeaseLost);
                         }
-                        Ok(Err(e)) => tracing::warn!(job = %job.id, code = %e.code, error = %e.message, rtt_ms = rtt, since_ok_ms = since_ok, event = "runner.heartbeat_failed", "a heartbeat failed"),
-                        Err(_) => tracing::warn!(job = %job.id, waited_ms = rtt, since_ok_ms = since_ok, lease_ttl_ms = job.lease_ttl_ms, event = "runner.heartbeat_unanswered", "a heartbeat got no answer within its interval"),
+                        Err(e) => tracing::warn!(job = %job.id, code = %e.code, error = %e.message, rtt_ms = rtt, since_ok_ms = since_ok, event = "runner.heartbeat_failed", "a heartbeat failed"),
                     }
+                }
+                _ = tick.tick() => {
+                    // E06 story 6.3 (deferred ci-podman-crit5-leaselost):
+                    // each heartbeat's round trip, and the registry's reason
+                    // when it refuses one, are logged. A heartbeat runs on
+                    // its own task (story 6.3 review): one with no answer
+                    // within its interval is left to finish (a late renewal
+                    // still renews) while the next one is sent on time; one
+                    // older than the lease can renew nothing and is dropped.
+                    sent_at.retain(|(at, h)| {
+                        if h.is_finished() {
+                            false
+                        } else if at.elapsed() >= ttl {
+                            h.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some((at, _)) = sent_at.iter().find(|(at, _)| at.elapsed() >= every) {
+                        tracing::warn!(job = %job.id, waited_ms = millis(at.elapsed()), since_ok_ms = millis(last_ok.elapsed()), in_flight = sent_at.len(), lease_ttl_ms = job.lease_ttl_ms, event = "runner.heartbeat_unanswered", "a heartbeat got no answer within its interval");
+                    }
+                    let (client, id, fencing) = (self.client.clone(), job.id.clone(), job.fencing);
+                    let sent = Instant::now();
+                    let h = beats.spawn(async move { (sent, client.heartbeat(&id, fencing).await) });
+                    sent_at.push((sent, h));
                 }
             }
         };
@@ -717,10 +799,25 @@ impl Runner {
     }
 
     async fn post(&self, job: &LeasedJob, body: JobResult, what: BuildStatusOrRetry) -> JobEnd {
-        match self.client.result(&job.id, body).await {
+        let older = without_rule(&body);
+        let end = |r: Result<ResultStatus, Error>, what| match r {
             Ok(s) => JobEnd::Posted(what, s),
             Err(e) if e.code == RegistryCode::JobsLeaseLost => JobEnd::LeaseLost,
             Err(e) => JobEnd::Unposted(format!("{}: {}", e.code, e.message)),
+        };
+        match self.client.result(&job.id, body).await {
+            // A registry older than the failure rules (before E06 story
+            // 6.3) refuses the field: the failure is posted again without
+            // it, the rule kept in its message (story 6.3 review), so the
+            // package failure still reaches the negative cache.
+            Err(e) if refuses_rule(&e) => match older {
+                Some(older) => {
+                    tracing::warn!(job = %job.id, event = "runner.rule_refused", "the registry predates failure rules: the failure is posted again with its rule in the message");
+                    end(self.client.result(&job.id, older).await, what)
+                }
+                None => end(Err(e), what),
+            },
+            r => end(r, what),
         }
     }
 
@@ -1441,6 +1538,9 @@ mod tests {
         CallOff,
         /// The heartbeat after `after` never answers; later ones do.
         Hang,
+        /// The heartbeat after `after` answers after 200 ms (two intervals of
+        /// a 300 ms lease, within the lease); the others at once.
+        Late,
     }
 
     /// A registry with one job: it records results and outputs, answers
@@ -1463,6 +1563,11 @@ mod tests {
         results: Mutex<Vec<JobResult>>,
         outputs: Mutex<Vec<u64>>,
         dir: tempfile::TempDir,
+        /// Late heartbeats that ran to their answer (a renewal committed).
+        late_answered: Arc<AtomicUsize>,
+        /// Refuses a failure naming a `rule`, as a registry before story
+        /// 6.3 does (`Failure` takes no unknown field).
+        before_rules: bool,
     }
 
     fn source(package: &str) -> Vec<u8> {
@@ -1537,6 +1642,8 @@ mod tests {
                 results: Mutex::new(Vec::new()),
                 outputs: Mutex::new(Vec::new()),
                 dir: tempfile::tempdir().unwrap(),
+                late_answered: Arc::new(AtomicUsize::new(0)),
+                before_rules: false,
             })
         }
 
@@ -1573,12 +1680,19 @@ mod tests {
             let beat = match self.beat {
                 Beat::Hang if n == self.after + 1 => Beat::Hang,
                 Beat::Hang => Beat::Fine,
+                Beat::Late if n == self.after + 1 => Beat::Late,
+                Beat::Late => Beat::Fine,
                 b if n > self.after => b,
                 _ => Beat::Fine,
             };
+            let late = self.late_answered.clone();
             Box::pin(async move {
                 if beat == Beat::Hang {
                     std::future::pending::<()>().await;
+                }
+                if beat == Beat::Late {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    late.fetch_add(1, Ordering::SeqCst);
                 }
                 match beat {
                     Beat::LeaseLost => Err(Error::new(RegistryCode::JobsLeaseLost, "lost")),
@@ -1590,7 +1704,23 @@ mod tests {
             })
         }
         fn result(&self, _: &str, r: JobResult) -> BoxFuture<'_, Result<ResultStatus, Error>> {
+            let ruled = r
+                .result
+                .as_ref()
+                .is_some_and(|v| v["failure"].get("rule").is_some());
             self.results.lock().unwrap().push(r);
+            if self.before_rules && ruled {
+                return Box::pin(async {
+                    Err(Error::new(
+                        RegistryCode::JobsResultInvalid,
+                        "the result does not fit the build result",
+                    )
+                    .with_detail(serde_json::json!({
+                        "field": "failure",
+                        "problem": "unknown field `rule`, expected `class` or `message`",
+                    })))
+                });
+            }
             Box::pin(async { Ok(ResultStatus::Recorded) })
         }
         fn read_blob(&self, _: &str, _: BlobLimits) -> BoxFuture<'_, Result<std::fs::File, Error>> {
@@ -1912,6 +2042,84 @@ mod tests {
             beats >= 4,
             "heartbeats went on after the one unanswered: {beats}"
         );
+    }
+
+    /// Story 6.3 review: a heartbeat answered after its interval but
+    /// within the lease still renews it (it runs to its answer on its own
+    /// task, not cancelled at the interval), and the next ones go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_heartbeat_runs_to_its_answer() {
+        let engine = fake::FakeEngine::new();
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000).with(|s| {
+            s.slow = true;
+            s.beat = Beat::Late;
+            s.after = 1;
+        });
+        let end = one(&stub, &engine).await;
+        assert!(
+            matches!(end, JobEnd::Posted(BuildStatusOrRetry::Built, _)),
+            "{end:?}"
+        );
+        assert_eq!(
+            stub.late_answered.load(Ordering::SeqCst),
+            1,
+            "the late heartbeat was answered"
+        );
+        assert!(stub.beat_times.lock().unwrap().len() >= 4);
+    }
+
+    /// Story 6.3 review: the reason a refused heartbeat's 409 gives, as the
+    /// registry's `refused_heartbeat` writes it.
+    #[test]
+    fn a_refusal_names_its_reason() {
+        let e = Error::new(RegistryCode::JobsLeaseLost, "the lease was lost").with_detail(
+            serde_json::json!({
+                "current_fencing": 3,
+                "reason": "expired",
+                "lease_expires_at": "2026-12-23T10:00:00.000Z",
+            }),
+        );
+        assert_eq!(
+            Refusal::of(&e),
+            Refusal {
+                reason: "expired".into(),
+                current_fencing: "3".into(),
+                lease_expires_at: "2026-12-23T10:00:00.000Z".into(),
+            }
+        );
+        let bare = Refusal::of(&Error::new(RegistryCode::JobsLeaseLost, "lost"));
+        assert_eq!(
+            (bare.reason.as_str(), bare.lease_expires_at.as_str()),
+            ("unknown", "")
+        );
+    }
+
+    /// Story 6.3 review (upgrade order): a registry before story 6.3
+    /// refuses a failure's `rule`; the runner posts the failure again with
+    /// the rule in its message, so it is still recorded (negative cache).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_registry_before_rules_still_gets_the_failure() {
+        let engine = fake::FakeEngine::new().failing(&["a"]);
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000).with(|s| {
+            s.before_rules = true;
+        });
+        let end = one(&stub, &engine).await;
+        assert_eq!(
+            end,
+            JobEnd::Posted(
+                BuildStatusOrRetry::Failed(FailureClass::Compile),
+                ResultStatus::Recorded
+            )
+        );
+        let results = stub.results.lock().unwrap();
+        assert_eq!(results.len(), 2, "{results:?}");
+        let f = &results[1].result.as_ref().unwrap()["failure"];
+        assert!(f.get("rule").is_none(), "{f}");
+        assert!(
+            f["message"].as_str().unwrap().ends_with("(rule 1:default)"),
+            "{f}"
+        );
+        assert_eq!(f["class"], "compile");
     }
 
     #[tokio::test(flavor = "multi_thread")]

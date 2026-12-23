@@ -145,6 +145,37 @@ mod tests {
         assert_eq!(rule("timeout"), "1:timeout");
     }
 
+    /// Story 6.3 review: the rules are versioned with the runner. The
+    /// digest of the log rules (order, names, classes, needles) is the one
+    /// recorded for [`RULES_VERSION`]: a rule changed without raising the
+    /// version (and recording the new digest) fails here.
+    #[test]
+    fn the_rules_match_their_version() {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        for r in LOG_RULES {
+            h.update(format!("{}\0{:?}\0", r.name, r.class));
+            for all in r.any {
+                h.update(format!("{all:?}\0"));
+            }
+            h.update(b"\n");
+        }
+        let digest = hex::encode(h.finalize());
+        let recorded = [(
+            "1",
+            "0f102f067c39e497daca349386127d550816717baa482717ac58346586cdde1f",
+        )];
+        let want = recorded
+            .iter()
+            .find(|(v, _)| *v == RULES_VERSION)
+            .map(|(_, d)| *d);
+        assert_eq!(
+            Some(digest.as_str()),
+            want,
+            "the log rules changed: raise RULES_VERSION and record this digest for it"
+        );
+    }
+
     /// The first rule in order wins: a missing R package before the
     /// header its absence leaves missing.
     #[test]
