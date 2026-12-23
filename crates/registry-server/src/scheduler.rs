@@ -338,8 +338,82 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         sweep_expired_tokens(state).await;
         queue_proxy_syncs(state).await;
         queue_build_ranks(state).await;
+        retry_dead_builds(state).await;
+        report_build_metrics(state).await;
     }
     Ok(())
+}
+
+/// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
+/// over are queued again, and what they blocked is planned again.
+async fn retry_dead_builds(state: &AppState) {
+    if state.builds.config().targets.is_empty() {
+        return;
+    }
+    match state.builds.retry_dead().await {
+        Ok((0, _)) => {}
+        Ok((n, ob)) => {
+            if !ob.jobs.is_empty()
+                && let Err(e) =
+                    registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+                        .await
+            {
+                tracing::warn!(error = %e, "queueing the re-plans of retried builds failed");
+            }
+            tracing::info!(retried = n, "builds dead for infrastructure queued again");
+            state.jobs.notify_enqueued();
+        }
+        Err(e) => tracing::warn!(code = %e.code, error = %e.message, "retrying dead builds failed"),
+    }
+}
+
+/// E06 story 6.3: `registry.build.coverage` (with an imported snapshot),
+/// `registry.build.untriaged_failures`, `registry.build.failures` and
+/// `registry.build.infrastructure_attempts` of each enabled target.
+async fn report_build_metrics(state: &AppState) {
+    let cfg = state.builds.config();
+    if cfg.targets.is_empty() {
+        return;
+    }
+    let m = &state.lease.metrics;
+    match state.builds.metrics().await {
+        Ok(targets) => {
+            for t in targets {
+                for (minor, share) in &t.coverage {
+                    m.build_coverage(&t.target, minor, *share);
+                }
+                m.build_untriaged_failures(&t.target, t.failures.untriaged_share());
+                for c in registry_build::failure::Class::ALL {
+                    for (triaged, label) in [(false, "untriaged"), (true, "triaged")] {
+                        let n = t.failures.by_class.get(&(c, triaged)).copied().unwrap_or(0);
+                        m.build_failures(
+                            &t.target,
+                            c.as_str(),
+                            label,
+                            i64::try_from(n).unwrap_or(i64::MAX),
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::warn!(code = %e.code, error = %e.message, "computing the build metrics failed"),
+    }
+    let since = state.clock.now().saturating_sub(86_400_000);
+    match registry_store::BuildRepo::build_attempt_outcomes(&state.store, since).await {
+        Ok(rows) => {
+            for t in &cfg.targets {
+                for (outcome, reason) in [("lease_lost", "lease_lost"), ("infrastructure", "runner")] {
+                    let n = rows
+                        .iter()
+                        .filter(|(target, o, _)| target == &t.name && o == outcome)
+                        .map(|(_, _, n)| *n)
+                        .sum();
+                    m.build_infrastructure_attempts(&t.name, reason, n);
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "counting build attempts failed"),
+    }
 }
 
 /// Queues the day's `build.rank` of each active CRAN proxy when the ranked

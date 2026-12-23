@@ -70,6 +70,19 @@ pub mod names {
     /// the packages that do not fit, code review 10.3 F1; a dated one is
     /// not written), by repository type.
     pub const AGGREGATE_OVERSIZE: &str = "registry.index.aggregate_oversize";
+    /// E06 story 6.3 (R7, OKR-2): the share of the imported top-N CRAN
+    /// packages plus closure with a binary, by target and R minor.
+    pub const BUILD_COVERAGE: &str = "registry.build.coverage";
+    /// E06 story 6.3 (R8, PRD counter-metric): untriaged failed builds
+    /// over attempted builds (blocked ones are neither), by target.
+    pub const BUILD_UNTRIAGED_FAILURES: &str = "registry.build.untriaged_failures";
+    /// E06 story 6.3: failed builds now, by target, class and triage state.
+    pub const BUILD_FAILURES: &str = "registry.build.failures";
+    /// E06 story 6.3: build attempts of the last 24 hours that ended for
+    /// infrastructure, by target and reason (`lease_lost`: the lease ran
+    /// out; `runner`: the runner posted an infrastructure failure), even
+    /// when a retry then built: a retry never hides them.
+    pub const BUILD_INFRASTRUCTURE_ATTEMPTS: &str = "registry.build.infrastructure_attempts";
 
     pub const ALL: &[&str] = &[
         FIRST_FETCH_DURATION,
@@ -93,6 +106,10 @@ pub mod names {
         JOBS_DEAD,
         UPSTREAM_ATTEMPTS,
         AGGREGATE_OVERSIZE,
+        BUILD_COVERAGE,
+        BUILD_UNTRIAGED_FAILURES,
+        BUILD_FAILURES,
+        BUILD_INFRASTRUCTURE_ATTEMPTS,
     ];
 }
 
@@ -110,6 +127,9 @@ pub mod attr {
     pub const EGRESS: &str = "egress";
     pub const PRIORITY_BAND: &str = "priority_band";
     pub const STATE: &str = "state";
+    pub const TARGET: &str = "target";
+    pub const R_MINOR: &str = "r_minor";
+    pub const CLASS: &str = "class";
 }
 
 /// Second buckets; 12 and 15 resolve the PyPI first-fetch hold (12 s, inside
@@ -157,6 +177,10 @@ pub struct Metrics {
     pub jobs_dead: Counter<u64>,
     pub upstream_attempts: Counter<u64>,
     pub aggregate_oversize: Counter<u64>,
+    pub build_coverage: Gauge<f64>,
+    pub build_untriaged_failures: Gauge<f64>,
+    pub build_failures: Gauge<i64>,
+    pub build_infrastructure_attempts: Gauge<i64>,
 }
 
 impl Metrics {
@@ -279,6 +303,26 @@ impl Metrics {
                 .u64_counter(names::AGGREGATE_OVERSIZE)
                 .with_description(
                     "Aggregate documents not written because they would pass their type's max_bytes, by repository type.",
+                )
+                .build(),
+            build_coverage: meter
+                .f64_gauge(names::BUILD_COVERAGE)
+                .with_description(
+                    "Share of the imported top-N CRAN packages plus closure with a binary, by target and R minor.",
+                )
+                .build(),
+            build_untriaged_failures: meter
+                .f64_gauge(names::BUILD_UNTRIAGED_FAILURES)
+                .with_description("Untriaged failed builds over attempted builds, by target.")
+                .build(),
+            build_failures: meter
+                .i64_gauge(names::BUILD_FAILURES)
+                .with_description("Failed builds, by target, class and triage state.")
+                .build(),
+            build_infrastructure_attempts: meter
+                .i64_gauge(names::BUILD_INFRASTRUCTURE_ATTEMPTS)
+                .with_description(
+                    "Build attempts of the last 24 hours that ended for infrastructure, by target and reason.",
                 )
                 .build(),
         }
@@ -437,6 +481,48 @@ impl Metrics {
     pub fn job_dead(&self, kind: &str) {
         self.jobs_dead
             .add(1, &[KeyValue::new(attr::KIND, kind.to_owned())]);
+    }
+
+    /// E06 story 6.3: the coverage share of `target` on `r_minor`.
+    pub fn build_coverage(&self, target: &str, r_minor: &str, share: f64) {
+        self.build_coverage.record(
+            share,
+            &[
+                KeyValue::new(attr::TARGET, target.to_owned()),
+                KeyValue::new(attr::R_MINOR, r_minor.to_owned()),
+            ],
+        );
+    }
+
+    /// E06 story 6.3: untriaged failures over attempted builds of `target`.
+    pub fn build_untriaged_failures(&self, target: &str, share: f64) {
+        self.build_untriaged_failures
+            .record(share, &[KeyValue::new(attr::TARGET, target.to_owned())]);
+    }
+
+    /// E06 story 6.3: the failed builds of `target` in `class` and `state`
+    /// (`untriaged` or `triaged`).
+    pub fn build_failures(&self, target: &str, class: &str, state: &str, n: i64) {
+        self.build_failures.record(
+            n,
+            &[
+                KeyValue::new(attr::TARGET, target.to_owned()),
+                KeyValue::new(attr::CLASS, class.to_owned()),
+                KeyValue::new(attr::STATE, state.to_owned()),
+            ],
+        );
+    }
+
+    /// E06 story 6.3: build attempts of `target` that ended for
+    /// infrastructure in the last 24 hours, by `reason`.
+    pub fn build_infrastructure_attempts(&self, target: &str, reason: &str, n: i64) {
+        self.build_infrastructure_attempts.record(
+            n,
+            &[
+                KeyValue::new(attr::TARGET, target.to_owned()),
+                KeyValue::new(attr::REASON, reason.to_owned()),
+            ],
+        );
     }
 
     /// One outbound upstream request attempted (code review 10.2 F298).

@@ -563,6 +563,32 @@ pub struct BuildCfg {
     /// The CPUs each build may use (the runner's `--cpus`) and is budgeted
     /// at.
     pub cpus: u32,
+    /// Story 6.3 crit 3: a build that went dead for infrastructure is
+    /// queued again this long after, the wait doubling per retry up to
+    /// `retry_max`.
+    pub retry_after: Dur,
+    pub retry_max: Dur,
+    /// Story 6.3 crit 1: `[build.coverage]`, the imported ranking snapshot
+    /// of the coverage report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<BuildCoverageCfg>,
+}
+
+/// `[build.coverage]` (E06 story 6.3, R7): a dated ranking (story 6.2's
+/// top-list shape with `# source:` and `# date:` header lines) and the
+/// CRAN `PACKAGES` file recorded with it; read at start, never fetched.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildCoverageCfg {
+    pub ranking: PathBuf,
+    pub packages: PathBuf,
+    /// N of the top N (OKR-2: 5,000).
+    #[serde(default = "default_coverage_top")]
+    pub top: u32,
+}
+
+fn default_coverage_top() -> u32 {
+    5_000
 }
 
 impl Default for BuildCfg {
@@ -577,6 +603,9 @@ impl Default for BuildCfg {
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
+            retry_after: Dur::secs(3600),
+            retry_max: Dur::secs(86_400),
+            coverage: None,
         }
     }
 }
@@ -673,7 +702,33 @@ impl BuildCfg {
                 "must be at least 1 (leave ranked out of build.policy to build none)",
             ));
         }
+        if self.retry_after.0.is_zero() {
+            return Err(invalid("build.retry_after", "must be longer than 0"));
+        }
+        if self.retry_max.0 < self.retry_after.0 {
+            return Err(invalid("build.retry_max", "must be at least build.retry_after"));
+        }
+        let coverage = match &self.coverage {
+            None => None,
+            Some(c) => {
+                if c.top == 0 {
+                    return Err(invalid("build.coverage.top", "must be at least 1"));
+                }
+                let snapshot = registry_build::coverage::Snapshot::load(&c.ranking, &c.packages)
+                    .map_err(|e| invalid("build.coverage", &e))?;
+                Some(std::sync::Arc::new(registry_build::coverage::Coverage {
+                    snapshot,
+                    top: usize::try_from(c.top).unwrap_or(usize::MAX),
+                    ranking_file: c.ranking.display().to_string(),
+                    packages_file: c.packages.display().to_string(),
+                }))
+            }
+        };
+        let ms = |d: &Dur| i64::try_from(d.0.as_millis()).unwrap_or(i64::MAX);
         Ok(registry_build::BuildConfig {
+            retry_after_ms: ms(&self.retry_after),
+            retry_max_ms: ms(&self.retry_max),
+            coverage,
             targets,
             releases,
             timeout_ms: i64::try_from(self.timeout.0.as_millis()).unwrap_or(i64::MAX),

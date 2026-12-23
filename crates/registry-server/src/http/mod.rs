@@ -9,6 +9,7 @@ mod api;
 mod attest;
 mod audit;
 mod blobs;
+mod builds;
 mod eco;
 mod federation;
 mod gate;
