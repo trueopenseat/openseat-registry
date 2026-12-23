@@ -1556,9 +1556,16 @@ async fn review_a_later_sync_leaves_the_root_to_its_render_job() {
             b,
             dir.path(),
             &osv_scanner(&dir.path().join("osv-db")),
-            &FAST.replace("[scheduler]\n", "[scheduler]\nworkers = 0\n"),
+            FAST,
         )
         .await;
+        // Serve only: no scheduler, so no worker takes the root's render job
+        // before it is looked at (`workers = 0` still runs one per kind).
+        let cfg = cfg.replacen(
+            "listen = \"127.0.0.1:0\"",
+            "listen = \"127.0.0.1:0\"\nroles = [\"serve\"]",
+            1,
+        );
         let reg = start_text(b, dir, &cfg).await;
         proxy(&reg, "cran-proxy", &up.url, json!({})).await;
         // The first read holds for the first sync, which renders the root.
