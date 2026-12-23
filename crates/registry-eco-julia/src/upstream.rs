@@ -168,6 +168,13 @@ fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
         .and_then(toml::Value::as_str)
         .filter(|n| !n.is_empty())
         .ok_or_else(|| bad("Registry.toml has no name"))?;
+    // Pkg keeps a registry under `registries/<name>` of the depot: a name
+    // is an identifier, never a path (code review 9.2 F-B8).
+    if !name::valid_name(rname) {
+        return Err(bad(format!(
+            "Registry.toml's name {rname:?} is no registry name"
+        )));
+    }
     // Its description is left out: it would be stored with every version
     // (General's is 400 bytes, times 176 000 versions).
     Ok(json!({ "uuid": uuid, "name": rname }))
@@ -250,7 +257,9 @@ pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
                 size: None,
                 yanked: yanked.then(String::new),
                 upload_time: None,
-                prerelease: v.contains('-'),
+                // A pre-release has one; `1.2.3+build-1` is a build
+                // (code review 9.2 E7).
+                prerelease: name::upstream_version(v).is_some_and(|x| !x.pre.is_empty()),
                 facts_extra: BTreeMap::new(),
             });
         }
@@ -261,10 +270,14 @@ pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
     Ok(out)
 }
 
+/// How many chunks a tree check queues for its walk before the stream
+/// waits for it.
+const TREE_CHECK_QUEUE: usize = 64;
+
 /// Checks a fetched tarball's tree hash as it streams in, on a thread of
 /// its own (the bytes are hashed as Pkg hashes them, never held whole).
 struct TreeCheck {
-    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     walk: Option<std::thread::JoinHandle<Result<String, String>>>,
     want: String,
 }
@@ -295,7 +308,9 @@ impl Read for ChannelReader {
 
 impl TreeCheck {
     fn new(want: &str) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        // Bounded (code review 9.2 F-B10): a walk that falls behind holds
+        // the stream back rather than queueing the whole file in memory.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(TREE_CHECK_QUEUE);
         let walk = std::thread::spawn(move || {
             let mut r = ChannelReader {
                 rx,
@@ -377,10 +392,16 @@ impl UpstreamCodec for PkgServer {
     fn index_redirects(&self, url: &str, body: &[u8]) -> Option<Vec<String>> {
         let base = url.strip_suffix("/registries")?;
         let text = String::from_utf8_lossy(body);
-        let line = text
+        // A `registries` naming no registry (empty, or an error page served
+        // as 200) names no index; its body is no registry tarball (code
+        // review 9.2 F-B11).
+        let Some(line) = text
             .lines()
             .map(str::trim)
-            .find(|l| l.starts_with("/registry/"))?;
+            .find(|l| l.starts_with("/registry/"))
+        else {
+            return Some(Vec::new());
+        };
         let mut segs = line.trim_start_matches("/registry/").split('/');
         let (Some(u), Some(h), None) = (segs.next(), segs.next(), segs.next()) else {
             return Some(Vec::new());
@@ -468,6 +489,85 @@ mod tests {
             c.index_redirects("http://up/x/other", body.as_bytes()),
             None
         );
+        // Code review 9.2 F-B11: naming no registry is naming no index.
+        for none in [&b""[..], b"<html>busy</html>\n"] {
+            assert_eq!(
+                c.index_redirects("http://up/x/registries", none),
+                Some(Vec::new())
+            );
+        }
+    }
+
+    /// Code review 9.2 F-B10: more chunks than the tree check queues go
+    /// through it, a good tree and a bad one alike.
+    #[test]
+    fn a_tree_check_takes_more_chunks_than_it_queues() {
+        let mut x: u64 = 1;
+        let noise: String = (0..20_000)
+            .map(|_| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                char::from(b'a' + u8::try_from(x >> 59).unwrap_or(0) % 26)
+            })
+            .collect();
+        let (hash, bytes) =
+            crate::fixture::artifact(&[crate::fixture::file("share/big.txt", &noise)]);
+        let run = |want: &str| {
+            let mut c = PkgServer
+                .fetch_check(&json!({ "git_tree_sha1": want }))
+                .unwrap();
+            for chunk in bytes.chunks(1) {
+                c.update(chunk);
+            }
+            c.finish()
+        };
+        assert!(bytes.len() > TREE_CHECK_QUEUE * 4);
+        assert_eq!(run(&hash), Ok(()));
+        assert!(run("0123456789abcdef0123456789abcdef01234567").is_err());
+    }
+
+    fn registry_of(files: &[(&str, &str)]) -> Vec<u8> {
+        let files: BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), t.as_bytes().to_vec()))
+            .collect();
+        crate::render::tarball(&files).unwrap()
+    }
+
+    /// Code review 9.2 F-B8: Pkg makes a registry's name a depot
+    /// directory; a name that is no identifier is refused.
+    #[test]
+    fn a_registry_name_is_an_identifier() {
+        let uuid = "23338594-aafe-5451-b93e-139f81909106";
+        for bad_name in ["../evil", "a/b", "x\u{1}", "Gen eral"] {
+            let reg = format!("name = {bad_name:?}\nuuid = \"{uuid}\"\n[packages]\n");
+            let e = parse_registry(&registry_of(&[("Registry.toml", &reg)])).unwrap_err();
+            assert_eq!(e.code, "julia.bad_registry", "{bad_name}");
+        }
+        let reg = format!("name = \"General\"\nuuid = \"{uuid}\"\n[packages]\n");
+        assert!(parse_registry(&registry_of(&[("Registry.toml", &reg)])).is_ok());
+    }
+
+    /// Code review 9.2 E7: a build whose metadata has a hyphen is no
+    /// pre-release; a pre-release is.
+    #[test]
+    fn a_hyphen_in_build_metadata_is_no_prerelease() {
+        let uuid = "23338594-aafe-5451-b93e-139f81909106";
+        let pkg = "7876af07-990d-54b4-ab0e-111111111111";
+        let reg = format!(
+            "name = \"General\"\nuuid = \"{uuid}\"\n[packages]\n\"{pkg}\" = {{ name = \"X\", path = \"X/X\" }}\n"
+        );
+        let h = "0123456789abcdef0123456789abcdef01234567";
+        let versions = format!(
+            "[\"1.2.3+build-1\"]\ngit-tree-sha1 = \"{h}\"\n[\"1.2.4-rc.1\"]\ngit-tree-sha1 = \"{h}\"\n"
+        );
+        let idx = parse_registry(&registry_of(&[
+            ("Registry.toml", &reg),
+            ("X/X/Versions.toml", &versions),
+        ]))
+        .unwrap();
+        let pre = |v: &str| idx["X"].iter().find(|e| e.version == v).unwrap().prerelease;
+        assert!(!pre("1.2.3+build-1"));
+        assert!(pre("1.2.4-rc.1"));
     }
 
     #[test]

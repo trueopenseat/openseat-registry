@@ -34,6 +34,20 @@ pub fn registry_uuid(ctx: &RenderCtx) -> String {
 }
 
 /// A TOML basic string.
+/// A TOML key: bare when it may be (every Julia package name, so hosted
+/// output is unchanged), else quoted (code review 9.2 F-B7: a proxy's
+/// dependency names are its upstream's table keys, any string).
+fn toml_key(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        s.to_owned()
+    } else {
+        q(s)
+    }
+}
+
 fn q(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -101,7 +115,7 @@ fn per_version(vers: &[Ver], key: &str, value: impl Fn(&Value) -> String) -> Opt
         }
         let _ = writeln!(out, "[{}]", q(k));
         for (n, x) in m {
-            let _ = writeln!(out, "{n} = {}", value(x));
+            let _ = writeln!(out, "{} = {}", toml_key(n), value(x));
         }
     }
     (!out.is_empty()).then_some(out)
@@ -158,7 +172,7 @@ pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
         .min_by(|a, b| {
             a.0.uploaded
                 .cmp(&b.0.uploaded)
-                .then_with(|| name::compare(a.0.version, b.0.version))
+                .then_with(|| name::compare_upstream(a.0.version, b.0.version))
         })
         .map(|v| v.1.to_owned())
     else {
@@ -505,4 +519,62 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
     }
     docs.push(registries_doc(&lines));
     Ok(docs)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// Code review 9.2 F-B7: an upstream dependency name that is no bare
+    /// key is written quoted, so the file stays the TOML it says.
+    #[test]
+    fn a_dependency_name_that_is_no_bare_key_is_quoted() {
+        let extra = json!({ "deps": { "Good_1": "x", "a\"]\n[\"0.0.1\"]\nb": "y" } });
+        let vers = [Ver {
+            version: "1.0.0",
+            filename: "X-1.0.0.tar.gz",
+            tree: "0123456789abcdef0123456789abcdef01234567",
+            yanked: false,
+            extra: &extra,
+            uploaded: 0,
+        }];
+        let text = per_version(&vers, "deps", |v| q(v.as_str().unwrap_or_default())).unwrap();
+        let t: toml::Table = text.parse().expect("valid TOML");
+        assert_eq!(t.len(), 1, "{text}");
+        let deps = t["1.0.0"].as_table().unwrap();
+        assert_eq!(deps["Good_1"].as_str(), Some("x"));
+        assert_eq!(deps["a\"]\n[\"0.0.1\"]\nb"].as_str(), Some("y"));
+        assert!(text.contains("Good_1 = "), "bare as before: {text}");
+    }
+
+    /// Code review 9.2 E7: with no upload times (proxied versions not
+    /// fetched), the package's UUID is its lowest version's in upstream
+    /// order, build versions included.
+    #[test]
+    fn with_no_upload_times_the_lowest_upstream_version_names_the_uuid() {
+        let view = |version: &str, uuid: &str| MemberFileView {
+            version: version.into(),
+            filename: format!("X-{version}.tar.gz"),
+            digest: None,
+            size: 0,
+            yanked: false,
+            facts: json!({ "upstream": { "uuid": uuid,
+                "git_tree_sha1": "0123456789abcdef0123456789abcdef01234567" } }),
+            uploaded_at: None,
+            yank_reason: None,
+            provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
+        };
+        let a = "7876af07-990d-54b4-ab0e-111111111111";
+        let b = "7876af07-990d-54b4-ab0e-222222222222";
+        let docs = package("X", &[view("1.0.0+0", b), view("0.9.0", a)]);
+        let aliases: Vec<&str> = docs
+            .iter()
+            .filter(|d| d.key.starts_with("package/"))
+            .map(|d| d.key.as_str())
+            .collect();
+        assert!(!aliases.is_empty());
+        assert!(aliases.iter().all(|k| k.contains(a)), "{aliases:?}");
+    }
 }

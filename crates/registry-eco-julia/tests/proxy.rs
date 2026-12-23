@@ -363,3 +363,35 @@ fn a_fetched_tarball_is_checked_against_its_tree_hash() {
     let facts = t.facts(&v, &ArchiveReader::from_bytes(bare)).unwrap();
     assert!(facts["extra"]["git_tree_sha1"].is_string());
 }
+
+/// Code review 9.2 E2: an allowlist admits a Julia virtual's artifacts
+/// with `artifact-*` (a name, then the start of one, is normal as
+/// written), so an allowlisted virtual serves its JLL packages' artifacts
+/// without `*`; a client still uploads no artifact.
+#[test]
+fn an_allowlist_admits_artifacts_by_their_prefix() {
+    use registry_repo::settings::RepoSettings;
+    let t = JuliaType::new();
+    let s = RepoSettings::parse(
+        registry_types::RepoKind::Virtual,
+        &json!({ "members": ["general-proxy"], "allowlist": ["Acme*", "OpenSSL_jll", "artifact-*"] }),
+    )
+    .unwrap();
+    s.check_allowlist(&t)
+        .expect("artifact-* is a normal pattern");
+    let (hash, _) = artifact(&[file("bin/hello", "hi\n")]);
+    assert!(s.allows(&registry_eco_julia::name::artifact_package(&hash)));
+    assert!(s.allows("OpenSSL_jll"));
+    assert!(!s.allows("Example"));
+    for raw in ["artifact-", "artifact-0a"] {
+        let up = UploadInput {
+            package: raw.into(),
+            version: "1.0.0".into(),
+            filename: format!("{raw}-1.0.0.tar.gz"),
+            size: 1,
+            source: UploadSource::Client,
+        };
+        let a = ArchiveReader::from_bytes(Pkg::new("X", EX, "1.0.0").tarball());
+        assert_eq!(t.validate(&up, &a).unwrap_err().code, "julia.invalid_name");
+    }
+}

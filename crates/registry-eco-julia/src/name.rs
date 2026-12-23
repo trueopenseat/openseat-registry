@@ -126,6 +126,17 @@ pub fn artifact_hash(package: &str) -> Option<&str> {
         .filter(|h| tree_hash(h))
 }
 
+/// Whether `name` starts an artifact pseudo-package name: the prefix,
+/// then at most a tree hash's lowercase hex digits. An allowlist names
+/// artifacts with it (`artifact-*`; code review 9.2 E2).
+pub fn artifact_name_prefix(name: &str) -> bool {
+    name.strip_prefix(ARTIFACT_PREFIX).is_some_and(|h| {
+        h.len() <= 40
+            && h.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
 /// The pseudo-package of the artifact `hash`.
 pub fn artifact_package(hash: &str) -> String {
     format!("{ARTIFACT_PREFIX}{hash}")

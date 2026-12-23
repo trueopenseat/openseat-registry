@@ -240,7 +240,9 @@ impl RepoType for JuliaType {
     }
 
     fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
-        if name::valid_name(raw) || name::artifact_hash(raw).is_some() {
+        // An artifact's name, or the start of one (an allowlist's
+        // `artifact-*`, code review 9.2 E2), is normal as written.
+        if name::valid_name(raw) || name::artifact_name_prefix(raw) {
             Ok(raw.to_owned())
         } else {
             Err(refuse(
@@ -260,7 +262,7 @@ impl RepoType for JuliaType {
             return validate_upstream(up, archive);
         }
         let package = self.normalise_name(&up.package)?;
-        if name::artifact_hash(&package).is_some() {
+        if package.starts_with(name::ARTIFACT_PREFIX) {
             return Err(refuse(
                 "julia.invalid_name",
                 format!("`{package}` names an artifact: a hosted repository takes packages only"),
