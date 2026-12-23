@@ -118,6 +118,12 @@ pub const PACKAGE_DEPRECATED: &str = "package.deprecated";
 /// versions its catalog does not list.
 pub const INDEX_AGGREGATE_OVERSIZE: &str = "index.aggregate_oversize";
 
+/// E06 story 6.3 (R8): an admin triaged a failed build with a note
+/// (`subject` = the build failure, by its build job's id; payload
+/// `cache_key`, `package`, `version`, `target`, `r_minor`, `class`, `rule`,
+/// `failed_at`, `note`, `previous_note`; `reason` = the class).
+pub const BUILD_FAILURE_TRIAGED: &str = "build.failure_triaged";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";
@@ -148,6 +154,8 @@ pub mod subject {
     pub const EXEMPTION: &str = "exemption";
     /// E03: a rescan run (id = its row id).
     pub const RESCAN_RUN: &str = "rescan_run";
+    /// E06 story 6.3: a failed build (id = its build job's id).
+    pub const BUILD_FAILURE: &str = "build_failure";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

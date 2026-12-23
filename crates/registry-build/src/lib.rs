@@ -24,7 +24,9 @@
 //!   every repository holding the published source and its dependencies,
 //!   as a derived artifact ([`Builds::publish_key`]).
 
+pub mod coverage;
 pub mod deps;
+pub mod failure;
 pub mod key;
 pub mod releases;
 pub mod target;
@@ -132,6 +134,13 @@ pub struct BuildConfig {
     pub daily_cpu_hours: Option<f64>,
     /// The CPUs each build may use (`--cpus`), and is budgeted at.
     pub cpus: u32,
+    /// Story 6.3 crit 3: a build dead for infrastructure is queued again
+    /// this long after it went dead, doubling per retry up to `retry_max_ms`.
+    pub retry_after_ms: i64,
+    pub retry_max_ms: i64,
+    /// Story 6.3 crit 1: the imported ranking snapshot of the coverage
+    /// report (`[build.coverage]`), if any.
+    pub coverage: Option<Arc<coverage::Coverage>>,
 }
 
 impl Default for BuildConfig {
@@ -146,8 +155,31 @@ impl Default for BuildConfig {
             max_concurrent: Some(4),
             daily_cpu_hours: None,
             cpus: 2,
+            retry_after_ms: 3_600_000,
+            retry_max_ms: 86_400_000,
+            coverage: None,
         }
     }
+}
+
+/// The most dead builds one retry sweep queues again.
+const MAX_RETRIES_PER_SWEEP: usize = 100;
+
+/// The wait before a dead build's next scheduled retry: `after` doubled
+/// per retry so far, at most `max` (story 6.3 crit 3).
+pub fn retry_delay(after: i64, max: i64, retries: i64) -> i64 {
+    let exp = u32::try_from(retries.clamp(0, 30)).unwrap_or(30);
+    after.saturating_mul(1i64 << exp).min(max).max(0)
+}
+
+/// What one target's builds come to now (story 6.3): the metrics read
+/// this.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetMetrics {
+    pub target: String,
+    /// Coverage share per R minor (when a snapshot is imported).
+    pub coverage: Vec<(String, f64)>,
+    pub failures: failure::Stats,
 }
 
 /// Whether binaries are built into `repo`: an active hosted or proxy
@@ -1348,6 +1380,229 @@ impl<S: Store + Send + Sync> Builds<S> {
         ))
     }
 
+    /// Story 6.3 (R8): the failed builds of `target` (all when `None`),
+    /// with their triage, by cache key.
+    pub async fn failures(&self, target: Option<&str>) -> Result<Vec<failure::Failure>> {
+        let subjects = self.store.build_subjects(target).await?;
+        let triages = self.store.build_triages(target).await?;
+        Ok(failure::failures(&subjects, &triages))
+    }
+
+    /// The failure of build job `id` as it is now, if it is one.
+    pub async fn failure(&self, id: registry_types::id::JobId) -> Result<Option<failure::Failure>> {
+        let Some(s) = self.store.build_subject_of_job(id).await? else {
+            return Ok(None);
+        };
+        let triages = self.store.build_triages(Some(&s.target)).await?;
+        Ok(failure::failures(std::slice::from_ref(&s), &triages)
+            .into_iter()
+            .next())
+    }
+
+    /// Triages the failure of build job `id` with `note` (R8), audited:
+    /// event `build.failure_triaged` in the same commit. A failure triaged
+    /// again keeps its latest note.
+    pub async fn triage(
+        &self,
+        principal: &registry_types::Principal,
+        id: registry_types::id::JobId,
+        note: &str,
+    ) -> std::result::Result<failure::Failure, failure::TriageRefused> {
+        failure::check_note(note)?;
+        let refused = failure::TriageRefused::Error;
+        let f = self
+            .failure(id)
+            .await
+            .map_err(refused)?
+            .ok_or(failure::TriageRefused::NotFound)?;
+        let now = self.clock.now();
+        let t = registry_store::BuildTriage {
+            job_id: id,
+            failed_at: f.failed_at,
+            note: note.to_owned(),
+            principal: principal.clone(),
+            triaged_at: now,
+        };
+        let mut ob = Outbox::new();
+        let mut e = registry_store::NewEvent::new(
+            registry_types::event::BUILD_FAILURE_TRIAGED,
+            principal,
+            registry_types::event::subject::BUILD_FAILURE,
+            id,
+            json!({
+                "cache_key": f.cache_key,
+                "package": f.package,
+                "version": f.version,
+                "target": f.target,
+                "r_minor": f.r_minor,
+                "class": f.class.as_str(),
+                "rule": f.rule,
+                "failed_at": registry_types::time::rfc3339(f.failed_at),
+                "note": note,
+                "previous_note": f.triage.as_ref().map(|t| t.note.clone()),
+            }),
+        );
+        e.package = Some(f.package.clone());
+        e.reason = Some(f.class.as_str().to_owned());
+        ob.event(e);
+        let written = self
+            .store
+            .triage_build_failure(&t, ob, now)
+            .await
+            .map_err(|e| refused(Error::from(e)))?;
+        if !written {
+            return Err(failure::TriageRefused::NotFound);
+        }
+        self.failure(id)
+            .await
+            .map_err(refused)?
+            .ok_or(failure::TriageRefused::NotFound)
+    }
+
+    /// The enabled targets' R minors (in R order) and the current one: the
+    /// newest released as of now that the target has an image for.
+    fn minors_of(&self, t: &Target) -> (Vec<String>, Option<String>) {
+        let mut minors: Vec<String> = t.images.keys().cloned().collect();
+        minors.sort_by(|a, b| compare_r_versions(a, b));
+        let current = self
+            .cfg
+            .releases
+            .window(self.clock.now())
+            .into_iter()
+            .rev()
+            .find(|m| t.images.contains_key(m));
+        (minors, current)
+    }
+
+    /// Story 6.3 crit 1 (R7): the coverage report over the imported
+    /// snapshot, per enabled target and R minor; `None` without one.
+    pub async fn coverage(&self) -> Result<Option<coverage::Report>> {
+        let Some(c) = self.cfg.coverage.clone() else {
+            return Ok(None);
+        };
+        let closure = c.snapshot.closure(c.top);
+        let mut targets = Vec::new();
+        for t in &self.cfg.targets {
+            let subjects = self.store.build_subjects(Some(&t.name)).await?;
+            let triages = self.store.build_triages(Some(&t.name)).await?;
+            let binaries = self.store.published_binaries(&t.name).await?;
+            let (minors, current) = self.minors_of(t);
+            targets.push(coverage::target_report(
+                &c,
+                &closure,
+                &coverage::TargetState {
+                    target: &t.name,
+                    minors,
+                    current,
+                    subjects: &subjects,
+                    triages: &triages,
+                    binaries: &binaries,
+                },
+            ));
+        }
+        Ok(Some(coverage::Report {
+            generated_at: self.clock.now(),
+            source: c.snapshot.source.clone(),
+            date: c.snapshot.date.clone(),
+            top: c.top,
+            ranking_file: c.ranking_file.clone(),
+            packages_file: c.packages_file.clone(),
+            closure,
+            targets,
+        }))
+    }
+
+    /// Story 6.3: per enabled target, the coverage shares (with a snapshot)
+    /// and the failure counts the metrics export.
+    pub async fn metrics(&self) -> Result<Vec<TargetMetrics>> {
+        if let Some(r) = self.coverage().await? {
+            return Ok(r
+                .targets
+                .into_iter()
+                .map(|t| TargetMetrics {
+                    coverage: t.minors.iter().map(|m| (m.r_minor.clone(), m.share())).collect(),
+                    target: t.target,
+                    failures: t.failures,
+                })
+                .collect());
+        }
+        let mut out = Vec::new();
+        for t in &self.cfg.targets {
+            let subjects = self.store.build_subjects(Some(&t.name)).await?;
+            let triages = self.store.build_triages(Some(&t.name)).await?;
+            let f = failure::failures(&subjects, &triages);
+            out.push(TargetMetrics {
+                target: t.name.clone(),
+                coverage: Vec::new(),
+                failures: failure::Stats::of(&subjects, &f),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Story 6.3 crit 3 (R8; build-job.yaml `scheduling.dead_dependency`):
+    /// each build dead for infrastructure (no key: never the negative
+    /// cache) whose wait is over (`retry_after` doubled per earlier retry,
+    /// at most `retry_max`) is queued again, and the builds it blocked
+    /// (transitively, `job_ended`) are planned again, which re-arms them
+    /// parked on it. Package failures (a failed key) are never retried.
+    /// Returns how many were queued again and the re-plans to write.
+    pub async fn retry_dead(&self) -> Result<(usize, Outbox)> {
+        let now = self.clock.now();
+        let subjects = self.store.build_subjects(None).await?;
+        let mut retried: HashSet<String> = HashSet::new();
+        for s in &subjects {
+            if retried.len() >= MAX_RETRIES_PER_SWEEP {
+                break;
+            }
+            let Some(f) = failure::failure_of(s) else {
+                continue;
+            };
+            if f.class != failure::Class::Infrastructure || s.key_state.is_some() {
+                continue;
+            }
+            let due = f
+                .failed_at
+                .saturating_add(retry_delay(self.cfg.retry_after_ms, self.cfg.retry_max_ms, s.retries));
+            if due > now {
+                continue;
+            }
+            if self.store.retry_dead_build(f.id, f.failed_at, now).await? {
+                tracing::info!(job = %f.id, key = %f.cache_key, package = %f.package, retries = s.retries + 1, event = "build.retried", "a build dead for infrastructure is queued again");
+                retried.insert(s.cache_key.clone());
+            }
+        }
+        let mut ob = Outbox::new();
+        if retried.is_empty() {
+            return Ok((0, ob));
+        }
+        // The builds blocked by a retried one, and by those in turn.
+        let mut ended: HashSet<String> = retried.clone();
+        let mut sources: BTreeSet<Digest> = BTreeSet::new();
+        loop {
+            let mut more = false;
+            for s in subjects.iter().filter(|s| failure::blocked(s)) {
+                let by = s
+                    .dead_result
+                    .as_ref()
+                    .and_then(|r| r["blocked_by"]["cache_key"].as_str());
+                if by.is_some_and(|k| ended.contains(k)) && ended.insert(s.cache_key.clone()) {
+                    more = true;
+                    if let Some(d) = s.subject_digest {
+                        sources.insert(d);
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        for d in sources {
+            ob.extend(self.replan(d).await?);
+        }
+        Ok((retried.len(), ob))
+    }
+
     /// The provenance record of a built binary, by its digest.
     pub async fn provenance(&self, binary: Digest) -> Result<Option<Value>> {
         Ok(self
@@ -1408,6 +1663,18 @@ mod tests {
             published_required: None,
             derived_from: None,
         }
+    }
+
+    /// Story 6.3 crit 3: the scheduled retry of a dead build waits
+    /// `retry_after`, doubled per retry so far, at most `retry_max`.
+    #[test]
+    fn dead_build_retries_back_off() {
+        let (after, max) = (3_600_000, 86_400_000);
+        assert_eq!(retry_delay(after, max, 0), 3_600_000);
+        assert_eq!(retry_delay(after, max, 1), 7_200_000);
+        assert_eq!(retry_delay(after, max, 4), 57_600_000);
+        assert_eq!(retry_delay(after, max, 5), max);
+        assert_eq!(retry_delay(after, max, 1_000), max, "no overflow");
     }
 
     /// Story 6.2 review F233: a quarantine plans (its listings re-render)

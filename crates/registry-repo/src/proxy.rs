@@ -263,7 +263,7 @@ async fn read_top_list(path: &std::path::Path, t: &dyn RepoType) -> Result<Vec<S
 /// export (`package,count`, a cranlogs ranking: story 6.2 review F234)
 /// whose first field is the name and whose header row is skipped. Blank
 /// lines, `#` comments and names `normalise` refuses are left out.
-fn parse_top_list(text: &str, normalise: impl Fn(&str) -> Option<String>) -> Vec<String> {
+pub fn parse_top_list(text: &str, normalise: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
