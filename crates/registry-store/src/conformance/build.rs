@@ -811,7 +811,10 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
         "a second opinion"
     );
     // Retry: once per dead instance; the key's rounds count; a failed key
-    // is never re-armed.
+    // is never re-armed. The second call with the same `failed_at` is what
+    // a sweep pass that outlived the scheduler's lease would make while a
+    // newer scheduler's pass already retried it (story 6.3 review F426):
+    // it retries nothing.
     assert!(!s.retry_dead_build(j1.id, T0 + 5, T0 + 9).await.unwrap());
     assert!(!s.retry_dead_build(j2.id, T0 + 6, T0 + 9).await.unwrap());
     assert!(s.retry_dead_build(j2.id, T0 + 7, T0 + 9).await.unwrap());
