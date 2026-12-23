@@ -417,6 +417,7 @@ mod tests {
         assert!(!f[0].triaged());
         let st = Stats::of(std::slice::from_ref(&s), &f);
         assert_eq!(st.to_json()["by_class"]["infrastructure"]["untriaged"], 1);
+        assert_eq!(Stats::default().untriaged_share(), 0.0, "none attempted");
         assert_eq!(check_note(" "), Err(TriageRefused::Note("required")));
         assert!(check_note(&"x".repeat(1001)).is_err());
         assert!(check_note("known upstream bug").is_ok());

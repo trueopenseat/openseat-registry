@@ -30,7 +30,8 @@ struct LogRule {
 /// In order: the first rule a line of the log matches classes the build.
 /// A missing R package comes first (a dependency's absence also breaks
 /// what follows), then the system's missing headers, libraries and
-/// configure checks; anything else is the package's code (compile).
+/// configure checks; anything else is the package's code (compile, rule
+/// `default`).
 const LOG_RULES: &[LogRule] = &[
     LogRule {
         name: "dependency_unavailable",
@@ -85,7 +86,7 @@ pub fn failed_build(log: &str) -> (FailureClass, String) {
             return (r.class, rule(r.name));
         }
     }
-    (FailureClass::Compile, rule("compile_error"))
+    (FailureClass::Compile, rule("default"))
 }
 
 #[cfg(test)]
@@ -134,7 +135,7 @@ mod tests {
             (
                 "foo.c:1: error: expected ';' before '}' token",
                 FailureClass::Compile,
-                "compile_error",
+                "default",
             ),
         ];
         for (log, class, name) in cases {

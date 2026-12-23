@@ -336,7 +336,7 @@ async fn crit1_crit2_the_report_answers_and_failures_are_classed_and_triaged() {
             assert_eq!(f["state"], "untriaged", "{f:#}");
         }
         assert_eq!(find(&all, "depz")["rule"], "1:missing_header");
-        assert_eq!(find(&all, "appc")["rule"], "1:compile_error");
+        assert_eq!(find(&all, "appc")["rule"], "1:default");
         assert_eq!(find(&all, "apptime")["rule"], "1:timeout");
         assert!(
             find(&all, "appcrash")["message"]
@@ -477,6 +477,10 @@ async fn crit3_infrastructure_failures_retry_and_package_failures_do_not() {
     for b in backends() {
         let reg = start(b, "retry_after = \"1s\"\nretry_max = \"2s\"", "15s").await;
         hosted(&reg, "internal-r").await;
+        // No snapshot imported: no report, the failures still listed.
+        let r = reg.admin_get("/api/v1/builds/coverage").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
+        assert_eq!(r.json()["code"], "request.not_found");
         publish(&reg, "internal-r", "flakydep", "1.0", "").await;
         publish(
             &reg,
@@ -616,6 +620,29 @@ async fn a_lost_lease_is_an_infrastructure_failure_and_its_refusal_names_why() {
         assert_eq!(r.json()["detail"]["reason"], "expired", "{}", r.json());
         let all = failures(&reg, "").await;
         assert_eq!(find(&all, "vanishing")["class"], "infrastructure");
+        // A job that finished meanwhile (here: called off) refuses its
+        // holder's heartbeat as `ended`.
+        publish(&reg, "internal-r", "ending", "1.0", "").await;
+        wait_builds(&reg, 60, |j| of(j, "ending").len() == 1).await;
+        quiet(&reg).await;
+        let until = Instant::now() + Duration::from_secs(30);
+        let held = loop {
+            if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
+                break j;
+            }
+            assert!(Instant::now() < until, "{:#?}", reg.jobs("build").await);
+        };
+        let r = reg
+            .post(
+                &format!("/api/v1/jobs/{}/result", held["id"].as_str().unwrap()),
+                json!({ "fencing": held["fencing"], "idempotency_key": held["idempotency_key"],
+                        "outcome": "cancelled" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let r = heartbeat(&reg, &held).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+        assert_eq!(r.json()["detail"]["reason"], "ended", "{}", r.json());
         wait_gauge(
             openseat_telemetry::names::BUILD_INFRASTRUCTURE_ATTEMPTS,
             &[("target", TARGET), ("reason", "lease_lost")],
