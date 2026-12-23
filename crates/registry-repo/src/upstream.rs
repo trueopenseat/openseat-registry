@@ -317,6 +317,17 @@ impl Upstream {
         url: &str,
         accept: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.call_as(base, url, accept, false)
+    }
+
+    /// [`Upstream::call`], as a HEAD when `head`.
+    fn call_as(
+        &self,
+        base: &str,
+        url: &str,
+        accept: Option<&str>,
+        head: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut target = url.to_owned();
         for _ in 0..=MAX_HOPS {
             if !file_url_allowed(base, &target) {
@@ -330,7 +341,11 @@ impl Upstream {
             } else {
                 &self.guarded
             };
-            let mut req = agent.get(&target);
+            let mut req = if head {
+                agent.head(&target)
+            } else {
+                agent.get(&target)
+            };
             if let Some(a) = accept {
                 req = req.header("accept", a);
             }
@@ -379,6 +394,26 @@ impl Upstream {
                 return Err(unreachable(&target, "the document is too large"));
             }
             Ok(Some(body))
+        })
+        .await
+        .map_err(|e| unreachable(url, e))?
+    }
+
+    /// Whether the upstream at `base` has the file at `url`, by a HEAD
+    /// (code review 9.2 F-B2): `false` when it says it has none (404 or
+    /// 410); `true` on 2xx, and when it takes no HEAD (405, 501: the
+    /// fetch finds out).
+    pub async fn has_file(&self, base: &str, url: &str) -> Result<bool> {
+        let this = self.clone();
+        let base = base.to_owned();
+        let target = url.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let resp = this.call_as(&base, &target, None, true)?;
+            match resp.status().as_u16() {
+                404 | 410 => Ok(false),
+                200..=299 | 405 | 501 => Ok(true),
+                status => Err(unreachable(&target, format!("status {status}"))),
+            }
         })
         .await
         .map_err(|e| unreachable(url, e))?

@@ -178,6 +178,58 @@ fn codec(t: &Arc<dyn RepoType>) -> Result<&dyn UpstreamCodec> {
     })
 }
 
+/// `stream`, checked by `check` as it goes: the last chunk is held back
+/// until the check passes, and the stream ends in an error in its place
+/// when it does not, so a client never gets the whole of bytes the check
+/// refuses (as [`registry_blob::verify_digest`] does for a digest).
+fn checked_stream(
+    stream: registry_blob::ByteStream,
+    check: Box<dyn crate::types::FetchCheck>,
+) -> registry_blob::ByteStream {
+    use futures_util::StreamExt;
+    struct State {
+        inner: registry_blob::ByteStream,
+        check: Option<Box<dyn crate::types::FetchCheck>>,
+        held: Option<bytes::Bytes>,
+    }
+    let state = State {
+        inner: stream,
+        check: Some(check),
+        held: None,
+    };
+    futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            st.check.as_ref()?;
+            match st.inner.next().await {
+                Some(Ok(chunk)) => {
+                    if let Some(c) = st.check.as_mut() {
+                        c.update(&chunk);
+                    }
+                    if let Some(prev) = st.held.replace(chunk) {
+                        return Some((Ok(prev), st));
+                    }
+                }
+                Some(Err(e)) => {
+                    st.check = None;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    let c = st.check.take()?;
+                    let done = tokio::task::spawn_blocking(move || c.finish())
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    if let Err(why) = done {
+                        return Some((Err(std::io::Error::other(why)), st));
+                    }
+                    let last = st.held.take()?;
+                    return Some((Ok(last), st));
+                }
+            }
+        }
+    })
+    .boxed()
+}
+
 /// The name an index sync is recorded under in the upstream checks: no
 /// package has it.
 const SYNC_KEY: &str = "";
@@ -431,8 +483,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             .as_deref()
             .ok_or_else(|| kind_mismatch(repo))?;
         // Story 9.2: files named by the package's name alone (a Julia
-        // artifact) are observed as named, without an upstream read; the
-        // fetch finds out whether the upstream has them.
+        // artifact) are observed as named, once the upstream says it has
+        // them (code review 9.2 F-B2: a name anyone can make up records
+        // nothing, and queues no fetch, until the upstream has its file).
         if let Some(entries) = codec.synthesize(base, package) {
             let doc = format!("{base}/");
             let files: Vec<ObservedFile> = entries
@@ -440,6 +493,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .filter(|e| file_url_allowed(base, &resolve(&doc, &e.url)))
                 .map(|e| observed(&doc, e))
                 .collect();
+            for f in &files {
+                if !self.upstream.has_file(base, &f.url).await? {
+                    return Ok(false);
+                }
+            }
             let mut ob = Outbox::new();
             ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
             let found = !files.is_empty();
@@ -681,9 +739,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             };
             for (url, body) in docs {
                 found = true;
-                let parsed = codec
-                    .parse_index_at(&url, &body)
-                    .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
+                // Off the async runtime (code review 9.2 F-B3): a whole
+                // registry parses for seconds.
+                let (pt, purl) = (t.clone(), url.clone());
+                let parsed = tokio::task::spawn_blocking(move || {
+                    crate::proxy::codec(&pt).map(|c| c.parse_index_at(&purl, &body))
+                })
+                .await
+                .map_err(|e| unreachable(&url, e))??
+                .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
                 for (name, entries) in parsed {
                     let files = index.entry(name).or_default();
                     for e in entries {
@@ -2013,9 +2077,19 @@ impl<S: Store + Send + Sync> Repos<S> {
             let base = s.upstream_url.clone().unwrap_or_default();
             let (body, length) = self.upstream.get_stream(&base, &file.url).await?;
             // Bytes that are not what the upstream announced are cut off
-            // before their end, as the gate's own fetch would refuse them.
+            // before their end, as the gate's own fetch would refuse them:
+            // by their digest, and by the type's own check (code review
+            // 9.2 F-B6: a Julia tree hash).
             let body = match digest {
                 Some(expect) => registry_blob::verify_digest(body, expect),
+                None => body,
+            };
+            let body = match self
+                .repo_type(repo)?
+                .upstream()
+                .and_then(|c| c.fetch_check(&file.meta))
+            {
+                Some(check) => checked_stream(body, check),
                 None => body,
             };
             return Ok(Served::Upstream {

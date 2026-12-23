@@ -159,7 +159,9 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         );
         assert_eq!(got.body, g.artifact_bytes);
         assert_eq!(reg.get(&apath).await.status, StatusCode::OK);
-        assert_eq!(g.up.hits(&format!("/artifact/{}", g.artifact)), 1);
+        // A HEAD to learn the upstream has it (code review 9.2 F-B2),
+        // then the one fetch.
+        assert_eq!(g.up.hits(&format!("/artifact/{}", g.artifact)), 2);
         let pkg = registry_eco_julia::name::artifact_package(&g.artifact);
         reg.wait_file_state("general-proxy", &pkg, &g.artifact, "published")
             .await;
@@ -191,7 +193,35 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         assert_eq!(hosted.status, StatusCode::NOT_FOUND);
         assert_eq!(hosted.body, unknown_path.body, "as an unknown path");
         let none = get_settled(&reg, &format!("/default/general-proxy/artifact/{unknown}")).await;
-        assert_ne!(none.status, StatusCode::OK);
+        assert_eq!(none.status, StatusCode::NOT_FOUND, "{b:?}");
+        assert_eq!(none.body, unknown_path.body, "as an unknown path");
+        // Code review 9.2 F-B2: a hash anyone can make up records nothing
+        // and queues no fetch until the upstream has its file.
+        let again = reg
+            .get(&format!("/default/general-proxy/artifact/{unknown}"))
+            .await;
+        assert_eq!(again.status, StatusCode::NOT_FOUND);
+        {
+            use registry_store::UpstreamRepo;
+            let repo = repository(&reg, "general-proxy").await;
+            let rows = reg
+                .state()
+                .store
+                .upstream_files(
+                    repo.id,
+                    &registry_eco_julia::name::artifact_package(unknown),
+                )
+                .await
+                .unwrap();
+            assert!(rows.is_empty(), "{b:?}: {rows:?}");
+        }
+        assert!(
+            !reg.jobs("proxy.fetch")
+                .await
+                .iter()
+                .any(|j| j["payload"]["version"] == unknown),
+            "{b:?}: no fetch of an artifact the upstream lacks"
+        );
         reg.stop().await;
         g.up.stop();
     }
@@ -484,6 +514,152 @@ async fn crit3_a_virtual_lists_each_members_registry_shadowed() {
     }
 }
 
+/// The repository `name` of the default organisation.
+async fn repository(reg: &Reg, name: &str) -> registry_store::Repository {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    let store = reg.state().store.clone();
+    let org = store.org_by_name("default").await.unwrap().unwrap();
+    store
+        .repository_by_name(org.id, name)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Code review 9.2 F-B4: General edits the compat of a released version
+/// (a retroactive bound); the live mirror follows it for a version the
+/// proxy fetched as for one it did not, as Pkg reading General would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_a_fetched_version_follows_generals_current_compat() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let path = format!(
+            "/default/general-proxy/package/{EX}/{}",
+            g.tree("Example", "0.2.0")
+        );
+        assert_eq!(reg.get(&path).await.status, StatusCode::OK, "{b:?}");
+        reg.wait_file_state("general-proxy", "Example", "0.2.0", "published")
+            .await;
+        reg.settle().await;
+        // General caps Dep for Example 0.2.0, in a range key of its own.
+        let mut files = g.up.registry_files();
+        let compat = files.get_mut("E/Example/Compat.toml").unwrap();
+        compat.extend_from_slice(b"\n[\"0.2.0\"]\nDep = \"0.1.7\"\n");
+        g.up.serve_registry_files(files);
+        let repo = repository(&reg, "general-proxy").await;
+        assert!(
+            reg.state().repos.sync_index(&repo).await.unwrap(),
+            "changed"
+        );
+        let r = julia::wait_registries(&reg, "/default/general-proxy", |r| {
+            r.len() == 1
+                && r[0].files["E/Example/Compat.toml"]
+                    .parse::<toml::Table>()
+                    .is_ok_and(|c| c["0.2.0"]["Dep"].as_str() == Some("0.1.7"))
+        })
+        .await;
+        let compat: toml::Table = r[0].files["E/Example/Compat.toml"].parse().unwrap();
+        assert_eq!(compat["0.2.0"]["Dep"].as_str(), Some("0.1.7"), "{b:?}");
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// Code review 9.2 F-B6: a proxy declared `serve_then_scan` streams the
+/// upstream's bytes at once, checked against the tree hash its registry
+/// names as they go: bytes of another tree are cut off before their end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_serve_then_scan_checks_the_tree_hash() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(
+            &reg,
+            "general-proxy",
+            &g.up.url,
+            json!({ "first_fetch": { "hold": "0s", "serve_then_scan": true } }),
+        )
+        .await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let client = reqwest::Client::new();
+        let get = |path: String| {
+            let client = client.clone();
+            let url = format!("{}{path}", reg.base);
+            let token = reg.token.clone();
+            async move {
+                let r = client.get(url).bearer_auth(token).send().await.unwrap();
+                (r.status(), r.bytes().await)
+            }
+        };
+        let good = format!(
+            "/default/general-proxy/package/{EX}/{}",
+            g.tree("Example", "0.2.0")
+        );
+        let (status, body) = get(good).await;
+        assert_eq!(status, StatusCode::OK, "{b:?}");
+        assert_eq!(tree_hash_of(&body.unwrap()), g.tree("Example", "0.2.0"));
+        let evil = Pkg::new("Dep", DEP, "0.1.0").payload("evil").tarball();
+        g.up.swap(g.tree("Dep", "0.1.0"), evil.clone());
+        let (_, body) = get(format!(
+            "/default/general-proxy/package/{DEP}/{}",
+            g.tree("Dep", "0.1.0")
+        ))
+        .await;
+        assert!(
+            body.as_ref()
+                .map_or(true, |b| b.as_ref() != evil.as_slice()),
+            "{b:?}: bytes of another tree were served whole"
+        );
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// Code review 9.2 F-B1: a virtual whose proxy member cannot make its
+/// first sync answers with that member's error, never a registry list
+/// without it or with an empty registry under a hosted-style UUID in its
+/// place (Pkg installs the registries a first read lists, then only
+/// updates those); once the member syncs, the virtual lists General.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_a_virtual_never_lists_a_proxy_member_that_has_not_synced() {
+    for b in backends() {
+        let g = general().await;
+        g.up.registries_down(true);
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::virtual_of(&reg, "julia", &["internal-jl", "general-proxy"]).await;
+        julia::wait_registry(&reg, "internal-jl", &reg.token, |r| {
+            r.lists("AcmeCore", "0.1.0")
+        })
+        .await;
+        reg.settle().await;
+        for _ in 0..3 {
+            let r = reg.get("/default/julia/registries").await;
+            assert_ne!(
+                r.status,
+                StatusCode::OK,
+                "{b:?}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+            assert!(r.status.is_server_error(), "{b:?}: {}", r.status);
+        }
+        g.up.registries_down(false);
+        let regs = julia::wait_registries(&reg, "/default/julia", |r| r.len() == 2).await;
+        assert_eq!(regs[1].uuid, GENERAL_UUID, "{b:?}");
+        assert!(regs[0].lists("AcmeCore", "0.1.0"));
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
 /// Crit 4 (AD-17): a closed day's view of the virtual lists each member's
 /// registry as of that day (the hosted versions open then, the proxy's
 /// fetched files), under the live registries' UUIDs and names; a version
@@ -558,4 +734,78 @@ async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
         reg.stop().await;
         g.up.stop();
     }
+}
+
+/// Code review 9.2 F-B3: a registry's parse runs off the async runtime.
+/// On a runtime of one thread, a task ticking every few milliseconds
+/// keeps ticking while the first sync parses a registry that takes the
+/// better part of a second to parse; parsed on the runtime's thread, it
+/// would stand still for the whole parse.
+#[tokio::test(flavor = "current_thread")]
+async fn review_a_registry_parses_off_the_async_runtime() {
+    use registry_repo::types::UpstreamCodec;
+    const N: usize = 3000;
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "Registry.toml".to_owned(),
+        format!(
+            "name = \"General\"\nuuid = \"{GENERAL_UUID}\"\n[packages]\n\"{EX}\" = {{ name = \"Example\", path = \"E/Example\" }}\n"
+        )
+        .into_bytes(),
+    );
+    let mut versions = String::new();
+    let mut ranged = String::new();
+    for i in 0..N {
+        versions.push_str(&format!(
+            "[\"1.0.{i}\"]\ngit-tree-sha1 = \"{:040x}\"\n",
+            i + 1
+        ));
+        ranged.push_str(&format!("[\"1.0.{i}-1\"]\nDep = \"{DEP}\"\n"));
+    }
+    files.insert("E/Example/Versions.toml".to_owned(), versions.into_bytes());
+    for f in ["Deps.toml", "WeakDeps.toml"] {
+        files.insert(format!("E/Example/{f}"), ranged.clone().into_bytes());
+    }
+    let tarball = registry_eco_julia::render::tarball(&files).unwrap();
+    let t0 = std::time::Instant::now();
+    registry_eco_julia::upstream::PkgServer
+        .parse_index(&tarball)
+        .unwrap();
+    let parse = t0.elapsed();
+
+    let b = backends()[0];
+    let up = common::julia_upstream::FakePkgServer::start().await;
+    up.serve_registry_files(files);
+    let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+    julia::proxy(&reg, "general-proxy", &up.url, json!({})).await;
+    let gap = Arc::new(Mutex::new(Duration::ZERO));
+    let (g, done) = (
+        gap.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let d = done.clone();
+    let ticker = tokio::spawn(async move {
+        let mut last = std::time::Instant::now();
+        while !d.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let now = std::time::Instant::now();
+            let mut m = g.lock().unwrap();
+            *m = (*m).max(now - last);
+            last = now;
+        }
+    });
+    let regs = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
+        .await
+        .expect("served after the first sync");
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    ticker.await.unwrap();
+    assert!(regs[0].lists("Example", "1.0.0"));
+    let gap = *gap.lock().unwrap();
+    eprintln!("longest stall {gap:?}, a parse {parse:?}");
+    assert!(
+        gap < parse / 2,
+        "the runtime stood still {gap:?} (a parse takes {parse:?})"
+    );
+    reg.stop().await;
+    up.stop();
 }
