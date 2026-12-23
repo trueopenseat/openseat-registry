@@ -609,6 +609,60 @@ The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
 sample before the reference run.
 
+## Binary import (E06 story 6.4)
+
+Binaries can come from upstream sources as well as from the runners: other
+OpenSeat registries, r-universe and Posit Public Package Manager (OQ-6).
+Imported binaries are proxied artifacts: each passes the full gate (the
+required adapters scan it, the policy decides) before it is listed, and
+the gate audit counts its downloads by its own verdicts.
+
+**Sources.** An installation admin saves each source, then records its
+terms check, then enables it:
+
+```sh
+curl -X PUT  $R/api/v1/builds/import-sources/ru -d '{"kind":"r-universe","url":"https://cran.r-universe.dev"}'
+curl -X POST $R/api/v1/builds/import-sources/ru/terms-check -d '{"outcome":"passed","reference":"LEGAL-42"}'
+curl -X PUT  $R/api/v1/builds/import-sources/ru -d '{"kind":"r-universe","url":"https://cran.r-universe.dev","enabled":true,"priority":10}'
+```
+
+`enabled: true` without a passed check answers `409
+config.terms_check_missing` (`detail.source`, `detail.check: "terms"`). The
+check records the caller and the time with the reference; `failed` turns an
+enabled source off. Each save and check is an audit event. `GET
+/api/v1/builds/import-sources` lists the sources and the legal review
+status of each kind (release notes, "Source status").
+
+**What is imported.** Each hour (or at once, `POST /api/v1/builds/imports`)
+a `build.import` job of each active, public CRAN proxy asks the enabled
+sources, lowest `priority` first, for the binaries of its published
+sources that have none, on each `[[build.targets]]` target and R minor. A
+private repository is never imported for, and a request to a source is a
+GET naming a public package version, never an artifact (INV-10). Where a
+source keeps them:
+
+| kind | binary directory (under the source URL) |
+|---|---|
+| `openseat` | `bin/linux/<target>/<minor>/src/contrib/` (a repository URL, `https://host/<org>/<repo>`) |
+| `r-universe` | `bin/linux/<codename>-<x86_64\|aarch64>/<minor>/src/contrib/` |
+| `posit-ppm` | `latest/bin/linux/<minor>-<codename>[-arm64]/contrib/<minor>/` (a repository URL, `https://p3m.dev/cran`) |
+
+`<codename>` is PPM's distribution name (`noble` for Ubuntu 24.04). Each
+file must match its index's `MD5sum`; a mismatch or a missing checksum is
+refused, recorded and not asked of that source again (`GET
+/api/v1/builds/imports?outcome=refused`). At most `[build] import_max`
+files (default 1000) a run; the next run takes the rest.
+
+**Built and imported.** An imported binary is stored as
+`<target>/<minor>/imported/<pkg>_<ver>.tar.gz` and served at the
+binary's usual paths (`bin/linux/<target>/<minor>/src/contrib/…` and the
+PPM-compatible ones) while the repository has no built binary of that
+package version. A built binary of the same key takes over the listing and
+the paths; the imported one stays published, unlisted. A build is not
+planned where the repository already serves an imported binary
+(`build.import_skipped` in the log). The coverage report counts both,
+with `by_origin` per R minor (`built`, `import:<source>`).
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

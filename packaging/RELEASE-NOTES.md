@@ -130,6 +130,42 @@
   without pruning a ranked request. The OKR-2 reference run sets both
   (README.md, "The reference run"). Defaults change nothing.
 
+- **R binaries can be imported from upstream sources (E06 story 6.4,
+  OQ-6).** An installation admin saves import sources through
+  `/api/v1/builds/import-sources`: another OpenSeat registry
+  (`openseat`), r-universe (`r-universe`) or Posit Public Package Manager
+  (`posit-ppm`). A source is enabled only once a passed terms check is
+  recorded for it (who, when, reference: `POST …/{name}/terms-check`);
+  enabling one without it is refused `409 config.terms_check_missing`, a
+  failed check turns it off, and every change is an audit event
+  (`import_source.saved`, `import_source.terms_checked`). An hourly
+  `build.import` of each public CRAN proxy fetches the binaries its
+  published sources lack on the configured targets, checks each against
+  the source's `MD5sum` (a mismatch, or no checksum, is refused and not
+  asked again: `binary.import_refused`) and stages it through the full
+  gate: required scans, policy, never basis `derived`. A built binary is
+  served over an imported one of the same package, version, target and R
+  minor; the imported one is kept, unlisted. Private repositories are never
+  imported for. The coverage report breaks its share down by origin
+  (`by_origin`). New key `[build] import_max` (default 1000 files a run).
+  See README.md, "Binary import".
+
+  **Source status in this release.** Any source without a passed check
+  ships disabled; this release ships no source configured. The product's
+  legal review of each kind (OQ-6), as the code records it
+  (`registry_build::import::LEGAL_REVIEWS`, shown by `GET
+  /api/v1/builds/import-sources`):
+
+  | kind | legal review | shipped |
+  |---|---|---|
+  | `openseat` | `not_required` | disabled until an installation records its terms check of that registry |
+  | `r-universe` | `not_recorded` | disabled: the legal review (OQ-6) has no recorded outcome yet |
+  | `posit-ppm` | `not_recorded` | disabled: the legal review (OQ-6) has no recorded outcome yet |
+
+  The r-universe and Posit outcomes are the project owner's to record
+  (legal review, before E06 ships); until then an installation's own
+  terms check is the only way to enable such a source.
+
 - **The build sweeps run off the scheduler's loop.** The dead-build retry
   and the build metrics run on their own task, one pass at a time, so a
   slow pass cannot hold the scheduler's lease renewal; each pass logs its

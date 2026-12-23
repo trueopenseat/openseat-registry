@@ -103,6 +103,10 @@ roles = ["serve", "scheduler"]
 # # [cran.proxy] top_list before. "top_list": the top list always ranks; a
 # # list that cannot be read fails the day's ranking and prunes nothing.
 # ranked_source = "auto"
+# # Story 6.4: the most binary files one build.import fetches from the
+# # import sources (1-100000; default 1000). The sources themselves are
+# # saved through /api/v1/builds/import-sources (README, "Binary import").
+# import_max = 1000
 # [build.coverage]
 # ranking = "/etc/openseat-registry/coverage/top-2026-12-01.csv"
 # packages = "/etc/openseat-registry/coverage/PACKAGES-2026-12-01"
