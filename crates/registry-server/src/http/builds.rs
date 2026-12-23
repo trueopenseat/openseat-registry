@@ -10,6 +10,22 @@
 //!   their class and triage state.
 //! - `POST /builds/failures/{id}/triage` `{note}`: triaged with a note,
 //!   audited (`build.failure_triaged`).
+//!
+//! E06 story 6.4 (R9; OQ-6): upstream binary import.
+//!
+//! - `GET /builds/import-sources`, `GET /builds/import-sources/{name}`:
+//!   the saved sources, each with its terms check and its kind's legal
+//!   review status.
+//! - `PUT /builds/import-sources/{name}` `{kind, url, enabled, priority}`:
+//!   saves a source (201 new, 200 updated), audited
+//!   (`import_source.saved`); `enabled: true` without a passed terms check
+//!   is refused 409 `config.terms_check_missing`.
+//! - `POST /builds/import-sources/{name}/terms-check` `{outcome,
+//!   reference}`: records the check (who: the caller, when: now), audited
+//!   (`import_source.terms_checked`); `failed` turns the source off.
+//! - `POST /builds/imports`: queues a `build.import` of every public CRAN
+//!   proxy now (202 `{queued}`); `GET /builds/imports` (`repository`,
+//!   `outcome`): what was asked of the sources, and what they answered.
 
 use super::api::{ApiResult, body, invalid, json_response};
 use super::{State, not_found, require};
@@ -21,6 +37,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use registry_auth::{Action, Target};
 use registry_build::failure::{Class, TriageRefused};
+use registry_build::import;
 use registry_types::Error;
 use registry_types::id::JobId;
 use serde::Deserialize;
@@ -33,6 +50,157 @@ pub fn router() -> Router<State> {
         .route("/builds/failures", get(list_failures))
         .route("/builds/failures/{id}", get(get_failure))
         .route("/builds/failures/{id}/triage", post(triage))
+        .route("/builds/import-sources", get(list_sources))
+        .route(
+            "/builds/import-sources/{name}",
+            get(get_source).put(save_source),
+        )
+        .route(
+            "/builds/import-sources/{name}/terms-check",
+            post(terms_check),
+        )
+        .route("/builds/imports", get(list_imports).post(run_imports))
+}
+
+async fn list_sources(St(state): St<State>, headers: HeaderMap) -> ApiResult {
+    require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let items: Vec<_> = state
+        .builds
+        .import_sources()
+        .await?
+        .iter()
+        .map(import::source_json)
+        .collect();
+    let kinds: Vec<_> = import::LEGAL_REVIEWS
+        .iter()
+        .map(|(k, s)| json!({ "kind": k, "legal_review": s }))
+        .collect();
+    Ok(json_response(
+        StatusCode::OK,
+        json!({ "items": items, "kinds": kinds }),
+    ))
+}
+
+async fn get_source(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> ApiResult {
+    require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let s = state
+        .builds
+        .import_source(&name)
+        .await?
+        .ok_or_else(|| not_found("import source"))?;
+    Ok(json_response(StatusCode::OK, import::source_json(&s)))
+}
+
+async fn save_source(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let req: import::SourceInput = body(&raw)?;
+    let (s, created) = state
+        .builds
+        .save_import_source(&c.principal, &name, &req)
+        .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(json_response(status, import::source_json(&s)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsReq {
+    outcome: String,
+    reference: String,
+}
+
+async fn terms_check(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let req: TermsReq = body(&raw)?;
+    let s = state
+        .builds
+        .record_terms_check(&c.principal, &name, &req.outcome, &req.reference)
+        .await?
+        .ok_or_else(|| not_found("import source"))?;
+    Ok(json_response(StatusCode::OK, import::source_json(&s)))
+}
+
+async fn run_imports(St(state): St<State>, headers: HeaderMap) -> ApiResult {
+    require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let now = state.clock.now();
+    let ob = state.builds.import_jobs(&format!("run:{now}")).await?;
+    let queued = ob.jobs.len();
+    if queued > 0 {
+        registry_store::LifecycleRepo::write_outbox(&state.store, ob, now)
+            .await
+            .map_err(Error::from)?;
+        state.jobs.notify_enqueued();
+    }
+    Ok(json_response(
+        StatusCode::ACCEPTED,
+        json!({ "queued": queued }),
+    ))
+}
+
+async fn list_imports(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    use registry_store::{ImportRepo, OrgRepo, RepositoryRepo};
+    require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let repo = match q.get("repository") {
+        None => None,
+        Some(full) => {
+            let (org, name) = full
+                .split_once('/')
+                .ok_or_else(|| invalid("repository", "<org>/<repository>"))?;
+            let r = match state.store.org_by_name(org).await? {
+                Some(o) => state.store.repository_by_name(o.id, name).await?,
+                None => None,
+            };
+            match r {
+                Some(r) => Some(r.id),
+                None => return Ok(json_response(StatusCode::OK, json!({ "items": [] }))),
+            }
+        }
+    };
+    let outcome = q.get("outcome").map(String::as_str);
+    if outcome.is_some_and(|o| o != "imported" && o != "refused") {
+        return Err(invalid("outcome", "imported or refused").into());
+    }
+    let mut names: HashMap<registry_types::id::RepoId, String> = HashMap::new();
+    let mut items = Vec::new();
+    for i in state.store.binary_imports(repo).await? {
+        if outcome.is_some_and(|o| o != i.outcome) {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = names.entry(i.repo_id) {
+            let full = match state.store.repository(i.repo_id).await? {
+                Some(r) => {
+                    let org = state.store.org(r.org_id).await?.map(|o| o.name);
+                    format!("{}/{}", org.unwrap_or_default(), r.name)
+                }
+                None => i.repo_id.to_string(),
+            };
+            slot.insert(full);
+        }
+        items.push(import::import_json(&i, &names[&i.repo_id]));
+    }
+    Ok(json_response(StatusCode::OK, json!({ "items": items })))
 }
 
 fn failure_id(text: &str) -> Result<JobId, Error> {

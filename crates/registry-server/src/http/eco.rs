@@ -1001,18 +1001,53 @@ async fn download(
     head: bool,
     who: &Downloader<'_>,
 ) -> Result<Response, Error> {
-    let fetch = |range| {
-        state.repos.download_view(
-            r,
-            view,
-            m.param("package"),
-            m.param("version"),
-            filename,
-            range,
-            head,
-        )
+    let fetch = |name: String, range| async move {
+        state
+            .repos
+            .download_view(
+                r,
+                view,
+                m.param("package"),
+                m.param("version"),
+                &name,
+                range,
+                head,
+            )
+            .await
     };
-    let mut served = fetch(range(headers)).await?;
+    // E06 story 6.4: a file the repository does not have falls back to
+    // the type's alternates in order (a built binary's name to the
+    // imported binary of the same key); any other answer is final.
+    let mut name = filename.to_owned();
+    let mut served = match fetch(name.clone(), range(headers)).await {
+        Ok(s) => s,
+        Err(e) if e.code == RegistryCode::ArtifactNotFound => {
+            let alternates = state
+                .repos
+                .repo_type(r)
+                .map(|t| t.alternates(filename))
+                .unwrap_or_default();
+            let mut found = None;
+            for alt in alternates {
+                match fetch(alt.clone(), range(headers)).await {
+                    Ok(s) => {
+                        found = Some((alt, s));
+                        break;
+                    }
+                    Err(e) if e.code == RegistryCode::ArtifactNotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match found {
+                Some((alt, s)) => {
+                    name = alt;
+                    s
+                }
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     // Review F13: a range resumes only the file it names (`If-Range`
     // holds its ETag); any other file is sent whole. A route that picks
     // the file by `User-Agent` serves different files at one URL.
@@ -1021,7 +1056,7 @@ async fn download(
         && (dl.body.range.start > 0 || dl.body.range.end < dl.body.total)
         && cond.as_bytes() != etag(&dl.file.digest).as_bytes()
     {
-        served = fetch(None).await?;
+        served = fetch(name, None).await?;
     }
     // HEAD sends no bytes and is not logged.
     if !head {

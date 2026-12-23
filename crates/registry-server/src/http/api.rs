@@ -255,6 +255,21 @@ pub(super) async fn decision_json(
     {
         v["provenance"] = p;
     }
+    // E06 story 6.4: an imported binary names the source it came from.
+    if a.filename.contains("/imported/") {
+        let rows = registry_store::ImportRepo::binary_imports_of_file(
+            &state.store,
+            d.repo_id,
+            &a.filename,
+        )
+        .await?;
+        if let Some(i) = rows
+            .iter()
+            .find(|i| i.filename == a.filename && i.digest == Some(a.digest))
+        {
+            v["imported_from"] = json!({ "source": i.source, "url": i.url });
+        }
+    }
     let flags = state.store.decision_flags(d.repo_id, d.artifact_id).await?;
     v["flags"] = json!(
         flags

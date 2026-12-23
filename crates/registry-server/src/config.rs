@@ -562,6 +562,10 @@ pub struct BuildCfg {
     /// or `top_list` (always the top list; a list that cannot be read
     /// fails the ranking and prunes nothing).
     pub ranked_source: String,
+    /// E06 story 6.4: the most binary files one `build.import` fetches
+    /// from the import sources (1–100,000; default 1000); the next run
+    /// takes the rest.
+    pub import_max: u32,
     /// At most this many builds run at once, installation-wide.
     pub max_concurrent: u32,
     /// CPU-hours a UTC day may spend on builds (each attempt's wall time
@@ -611,6 +615,7 @@ impl Default for BuildCfg {
             ranked_top: 5_000,
             ranked_prefetch: registry_build::RANKED_PREFETCH,
             ranked_source: "auto".into(),
+            import_max: registry_build::import::IMPORT_MAX,
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
@@ -716,6 +721,9 @@ impl BuildCfg {
         if !(1..=10_000).contains(&self.ranked_prefetch) {
             return Err(invalid("build.ranked_prefetch", "must be 1 to 10000"));
         }
+        if !(1..=100_000).contains(&self.import_max) {
+            return Err(invalid("build.import_max", "must be 1 to 100000"));
+        }
         let ranked_source = registry_build::RankedSource::parse(&self.ranked_source)
             .ok_or_else(|| invalid("build.ranked_source", "auto or top_list"))?;
         if self.retry_after.0.is_zero() {
@@ -760,6 +768,7 @@ impl BuildCfg {
             max_concurrent: Some(self.max_concurrent),
             daily_cpu_hours: self.daily_cpu_hours,
             cpus: self.cpus,
+            import_max: self.import_max,
         })
     }
 }
@@ -2139,6 +2148,14 @@ mod tests {
         assert_eq!(b.ranked_source, registry_build::RankedSource::TopList);
         let d = BuildCfg::default().parsed().unwrap();
         assert_eq!(d.ranked_prefetch, 100);
+        // Story 6.4: the import bound.
+        assert_eq!(d.import_max, 1000);
+        for bad in ["0", "100001"] {
+            assert_eq!(
+                refused_key(&format!("[build]\nimport_max = {bad}\n")),
+                "build.import_max"
+            );
+        }
         assert_eq!(d.ranked_source, registry_build::RankedSource::Auto);
         assert!(!d.r_releases_configured);
     }
