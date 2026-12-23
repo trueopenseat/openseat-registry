@@ -611,14 +611,23 @@ struct RepoCreate {
 /// patterns in the type's normal form, plus the save-time rule of OQ-28:
 /// a repository whose type no enabled required scanner covers is refused
 /// unless it declares `allow_unscanned = true`.
+///
+/// `saved` is an update's stored settings (code review 10.3 E4, E5): a
+/// format it names that is no longer loaded, and a git switch it has on
+/// that its type no longer serves, are kept rather than refused, so the
+/// repository's other settings can still change.
 fn check_repo_config(
     state: &State,
     kind: RepoKind,
     repo_type: &str,
     config: &Value,
+    saved: Option<&RepoSettings>,
 ) -> Result<RepoSettings, Error> {
     let settings = RepoSettings::parse(kind, config)?;
-    check_format(state, repo_type, &settings)?;
+    let kept_format = saved.is_some_and(|s| s.format.is_some() && s.format == settings.format);
+    if !kept_format {
+        check_format(state, repo_type, &settings)?;
+    }
     state.repos.check_proxy_timings(&settings)?;
     // An opt-in names registered content adapters only (AD-60).
     if let Some(bad) = settings.content_opt_in.iter().find(|n| {
@@ -642,7 +651,9 @@ fn check_repo_config(
         .repos
         .types()
         .format_type(repo_type, settings.format.as_deref());
-    check_git(t.as_deref(), &settings)?;
+    if !saved.is_some_and(|s| s.git_marketplace) {
+        check_git(t.as_deref(), &settings)?;
+    }
     if let Some(t) = t {
         // Names are matched normalised (AD-45): a pattern the type would
         // write otherwise could never match (review F6).
@@ -878,7 +889,7 @@ async fn create_repo(
         Some(_) => {}
     }
     let config = req.config.unwrap_or_else(|| json!({}));
-    let settings = check_repo_config(&state, req.kind, &req.repo_type, &config)?;
+    let settings = check_repo_config(&state, req.kind, &req.repo_type, &config, None)?;
     let visibility = req.visibility.unwrap_or(Visibility::Public);
     let members = if req.kind == RepoKind::Virtual {
         Some(virtual_members(&state, &c, &o, &req.repo_type, visibility, (&settings, &[])).await?)
@@ -1019,7 +1030,8 @@ async fn update_repo(
         {
             obj.insert(registry_repo::FORMAT_FIELD.to_owned(), json!(f));
         }
-        let settings = check_repo_config(&state, r.kind, &r.repo_type, &c)?;
+        let stored = RepoSettings::parse(r.kind, &r.config).ok();
+        let settings = check_repo_config(&state, r.kind, &r.repo_type, &c, stored.as_ref())?;
         // Story 5.2: parameters are fixed at creation (a release
         // repository stays that release; its virtuals stay consistent).
         let saved = RepoSettings::parse(r.kind, &r.config)
@@ -1028,12 +1040,13 @@ async fn update_repo(
         // A parameter its type declares that the saved config lacks (the
         // type gained it since) may be set once (review F5); a set one
         // keeps its value.
+        // The format's type for a family's repository (code review 10.3
+        // B4).
         let declared = |k: &str| {
             state
                 .repos
-                .types()
-                .get(&r.repo_type)
-                .is_some_and(|t| t.manifest().params.iter().any(|d| d.name == k))
+                .repo_type(&r)
+                .is_ok_and(|t| t.manifest().params.iter().any(|d| d.name == k))
         };
         let changed = saved.iter().any(|(k, v)| settings.params.get(k) != Some(v))
             || settings

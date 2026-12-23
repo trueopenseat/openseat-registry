@@ -44,6 +44,47 @@ fn the_mcp_type_passes_the_kit_at_n_and_n_minus_1() {
     passes_the_kit(MCP);
 }
 
+/// Code review 10.3 V1: the bundled aggregates' bounds (F283: the
+/// marketplace's 5 MiB, the skills index's 16 MiB, the MCP corpus's 64
+/// MiB) and the marketplace's git view, as the scripts declare them.
+#[test]
+fn the_bundled_aggregates_are_bounded_and_the_marketplace_has_its_git_view() {
+    use registry_repo::types::RouteKind;
+    for (b, key, max) in [
+        (AGENT_PLUGIN, ".claude-plugin/marketplace.json", 5_242_880),
+        (AGENT_SKILLS, "skills/index.json", 16_777_216),
+        (MCP, "-/mcp/v0.1/servers/corpus", 67_108_864),
+    ] {
+        let t = StarlarkType::load(b.file_name, b.text, ExtLimits::default()).unwrap();
+        let a = &t.manifest().aggregates;
+        assert_eq!(a.len(), 1, "{}", b.name);
+        assert_eq!(a[0].key, key, "{}", b.name);
+        assert_eq!(a[0].max_bytes, Some(max), "{}", b.name);
+        let git: Vec<(&str, &str)> = t
+            .routes()
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RouteKind::Git { key } => Some((r.pattern.as_str(), key.as_str())),
+                _ => None,
+            })
+            .collect();
+        if b.name == "agent-plugin" {
+            assert_eq!(
+                git,
+                [
+                    ("marketplace.git/info/refs", key),
+                    ("marketplace.git/git-upload-pack", key),
+                    ("marketplace.git/git-receive-pack", key),
+                ],
+                "{}",
+                b.name
+            );
+        } else {
+            assert!(git.is_empty(), "{}", b.name);
+        }
+    }
+}
+
 /// Story 10.3 crit 4 (R7, R9): the fixture second format of the
 /// `agent-plugin` family, `example-agent` (a type declaring `family`),
 /// passes the kit at N and N−1 like any type.

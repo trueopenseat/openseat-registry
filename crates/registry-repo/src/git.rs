@@ -165,8 +165,11 @@ pub fn advertisement(commit: &str) -> Vec<u8> {
 pub struct Request {
     pub wants: Vec<String>,
     pub haves: usize,
-    /// The client asked for a shallow history (`deepen`, `deepen-since`
-    /// or `deepen-not`): the answer starts with the shallow section.
+    /// The client asked for a shallow history (`deepen`): the answer
+    /// starts with the shallow section. `deepen-since` and `deepen-not`
+    /// are not advertised, so git refuses `--shallow-since` and
+    /// `--shallow-exclude` before asking, and a request naming them is
+    /// refused (code review 10.3 E2).
     pub deepen: bool,
     /// `done`: the answer carries the pack.
     pub done: bool,
@@ -235,7 +238,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, String> {
                     return Err("a `shallow` names no object id".to_owned());
                 }
             }
-            "deepen" | "deepen-since" | "deepen-not" => r.deepen = true,
+            "deepen" => r.deepen = true,
             "done" => r.done = true,
             _ => return Err(format!("`{word}` is not part of an upload-pack request")),
         }
@@ -299,6 +302,43 @@ mod tests {
         assert!(text.ends_with(" refs/heads/main\n0000"));
     }
 
+    /// Code review 10.3 E2: what is not advertised is not taken.
+    #[test]
+    fn deepen_since_and_deepen_not_are_refused() {
+        for line in ["deepen-since 1700000000\n", "deepen-not refs/heads/main\n"] {
+            let mut body = pkt(format!("want {}\n", "b".repeat(40)).as_bytes());
+            body.extend_from_slice(&pkt(line.as_bytes()));
+            body.extend_from_slice(FLUSH);
+            assert!(parse_request(&body).is_err(), "{line}");
+        }
+        assert!(!CAPABILITIES.contains("deepen-"));
+    }
+
+    /// Code review 10.3 V2: a gzip body (git compresses one over 1 KiB)
+    /// is read, and one that inflates past the bound is refused.
+    #[test]
+    fn gzip_requests_are_read_and_bounded() {
+        use flate2::write::GzEncoder;
+        let gz = |b: &[u8]| {
+            let mut z = GzEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(b).unwrap();
+            z.finish().unwrap()
+        };
+        let id = "b".repeat(40);
+        let mut body = pkt(format!("want {id}\n").as_bytes());
+        body.extend_from_slice(FLUSH);
+        for _ in 0..64 {
+            body.extend_from_slice(&pkt(format!("have {}\n", "c".repeat(40)).as_bytes()));
+        }
+        body.extend_from_slice(&pkt(b"done\n"));
+        let r = parse_request(&gunzip(&gz(&body)).unwrap()).unwrap();
+        assert_eq!((r.wants, r.haves, r.done), (vec![id], 64, true));
+        let bomb = gunzip(&gz(&vec![b'0'; 8 * MAX_REQUEST])).unwrap();
+        assert_eq!(bomb.len(), MAX_REQUEST + 1);
+        assert!(parse_request(&bomb).is_err());
+        assert!(gunzip(b"not gzip").is_err());
+    }
+
     #[test]
     fn requests_are_read_and_bounded() {
         let id = "b".repeat(40);
@@ -358,6 +398,11 @@ mod tests {
     #[test]
     fn git_reads_the_pack_and_the_file() {
         if Command::new("git").arg("--version").output().is_err() {
+            // Required where the client tests are (code review 10.3 V7).
+            assert!(
+                std::env::var_os("REGISTRY_TEST_REQUIRE_CLAUDE").is_none(),
+                "git is needed"
+            );
             eprintln!("git not installed: pack not checked with git");
             return;
         }

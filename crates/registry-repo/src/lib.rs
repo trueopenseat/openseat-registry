@@ -2267,28 +2267,43 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             parts.insert(key.clone(), out);
         }
-        let over = oversize(aggregates, &parts);
-        for (key, (len, max)) in &over {
-            tracing::error!(repo = %repo.id, repo_type = %repo.repo_type, doc_key = %key, bytes = len, max_bytes = max, "an aggregate document would pass its type's max_bytes: not written, the previous document stays");
-            self.metrics.aggregate_oversize(&repo.repo_type);
+        // Story 10.3 (code review 10.3 I3, B1): a document that would pass
+        // its bound takes no growth, but every change that does not grow
+        // it (a quarantine, a yank, a deletion) is still written.
+        let mut skip = std::collections::BTreeSet::new();
+        for (key, (len, max)) in oversize(aggregates, &parts) {
+            let format = &t.manifest().name;
+            self.metrics.aggregate_oversize(format);
+            let (Some(a), Some(ps), Some(ds)) = (
+                aggregates.iter().find(|a| a.matches(&key).is_some()),
+                parts.get(&key),
+                digests.get(&key),
+            ) else {
+                skip.insert(key);
+                continue;
+            };
+            let previous = self.previous_layout(repo, &key).await?;
+            match within_bound(a, max, ps, ds, previous.as_ref()) {
+                Some((kept, kept_digests)) => {
+                    tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %key, bytes = len, max_bytes = max, listed = kept.len(), parts = ps.len(), "an aggregate document would pass its type's max_bytes: written without what would grow it (new packages are not listed, a grown entry keeps its previous bytes)");
+                    parts.insert(key.clone(), kept);
+                    digests.insert(key, kept_digests);
+                }
+                None => {
+                    tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %key, bytes = len, max_bytes = max, "an aggregate document would pass its type's max_bytes: not written, the previous document stays");
+                    skip.insert(key);
+                }
+            }
         }
-        let skip: std::collections::BTreeSet<String> = over.into_keys().collect();
         let mut docs = assemble(aggregates, &parts, &skip);
         docs.extend(layouts(aggregates, &parts, &digests, &skip));
         // A placeholder aggregate (one per binary target) whose parts are
         // all gone takes its documents with it.
         for d in self.store.list_index_docs(repo.id).await? {
-            if d.variant != DEFAULT_VARIANT || docs.iter().any(|n| n.key == d.doc_key) {
+            if d.variant != DEFAULT_VARIANT {
                 continue;
             }
-            let ours = aggregates.iter().any(|a| {
-                a.key.contains('{')
-                    && (a.matches(&d.doc_key).is_some()
-                        || a.gzip_key
-                            .as_ref()
-                            .is_some_and(|g| types::match_pattern(g, &d.doc_key).is_some()))
-            });
-            if ours {
+            if placeholder_doc_gone(aggregates, &docs, &skip, &d.doc_key) {
                 for variant in [DEFAULT_VARIANT, LAYOUT_VARIANT] {
                     self.store
                         .delete_index_doc(repo.id, &d.doc_key, variant, seq)
@@ -2904,13 +2919,104 @@ pub(crate) fn oversize(
         let Some(max) = a.max_bytes else {
             continue;
         };
-        let sep = a.separator.len() * ps.len().saturating_sub(1);
-        let len = a.prefix.len() + a.suffix.len() + sep + ps.values().map(Vec::len).sum::<usize>();
+        let len = assembled_len(a, ps);
         if len as u64 > max {
             out.insert(key.clone(), (len, max));
         }
     }
     out
+}
+
+/// The length of [`assemble_one`]'s body for `ps`, without building it.
+fn assembled_len(a: &types::Aggregate, ps: &BTreeMap<String, Vec<u8>>) -> usize {
+    let sep = a.separator.len() * ps.len().saturating_sub(1);
+    a.prefix.len() + a.suffix.len() + sep + ps.values().map(Vec::len).sum::<usize>()
+}
+
+/// Story 10.3 (code review 10.3 I3, B1): the parts of an aggregate
+/// document that would pass `max`, with what would grow it refused, from
+/// the `previous` document's layout and bytes: only the packages it
+/// lists (a new package is not listed; one gone stays gone), each with its
+/// new part, or, while that is still too large, every part that grew with
+/// its previous bytes. `Some` when that document fits the bound or is no
+/// larger than the previous one (one stored before the bound existed
+/// still shrinks); `None` (the previous document stays) when there is no
+/// usable previous layout or nothing fits.
+#[allow(clippy::type_complexity)]
+pub(crate) fn within_bound(
+    a: &types::Aggregate,
+    max: u64,
+    parts: &BTreeMap<String, Vec<u8>>,
+    digests: &BTreeMap<String, Digest>,
+    previous: Option<&(BTreeMap<String, PartAt>, Vec<u8>)>,
+) -> Option<(BTreeMap<String, Vec<u8>>, BTreeMap<String, Digest>)> {
+    let (layout, body) = previous?;
+    let fits = |ps: &BTreeMap<String, Vec<u8>>| {
+        let len = assembled_len(a, ps);
+        len as u64 <= max || len <= body.len()
+    };
+    let mut kept = BTreeMap::new();
+    let mut kept_digests = BTreeMap::new();
+    for (pkg, bytes) in parts {
+        if let (true, Some(d)) = (layout.contains_key(pkg), digests.get(pkg)) {
+            kept.insert(pkg.clone(), bytes.clone());
+            kept_digests.insert(pkg.clone(), *d);
+        }
+    }
+    if fits(&kept) {
+        return Some((kept, kept_digests));
+    }
+    for (pkg, at) in layout {
+        let Some(new) = kept.get(pkg) else {
+            continue;
+        };
+        if new.len() <= at.len {
+            continue;
+        }
+        match part_bytes(body, at) {
+            Some(old) => {
+                kept.insert(pkg.clone(), old);
+                kept_digests.insert(pkg.clone(), at.digest);
+            }
+            None => {
+                kept.remove(pkg);
+                kept_digests.remove(pkg);
+            }
+        }
+    }
+    fits(&kept).then_some((kept, kept_digests))
+}
+
+/// Whether the stored DEFAULT document `doc_key` is a placeholder
+/// aggregate's (one per binary target) whose parts are all gone, so its
+/// documents go: not one a render writes now (`docs`), nor one kept
+/// because its new assembly would pass its bound (`skip`, with its gzip;
+/// code review 10.3 B2).
+pub(crate) fn placeholder_doc_gone(
+    aggregates: &[types::Aggregate],
+    docs: &[types::Doc],
+    skip: &std::collections::BTreeSet<String>,
+    doc_key: &str,
+) -> bool {
+    if docs.iter().any(|n| n.key == doc_key) {
+        return false;
+    }
+    let kept = skip.contains(doc_key)
+        || skip.iter().any(|k| {
+            aggregates
+                .iter()
+                .any(|a| a.gzip_for(k).as_deref() == Some(doc_key))
+        });
+    if kept {
+        return false;
+    }
+    aggregates.iter().any(|a| {
+        a.key.contains('{')
+            && (a.matches(doc_key).is_some()
+                || a.gzip_key
+                    .as_ref()
+                    .is_some_and(|g| types::match_pattern(g, doc_key).is_some()))
+    })
 }
 
 /// One aggregate doc's body: its prefix, its parts in package order
@@ -3093,6 +3199,107 @@ mod tests {
         assert_eq!(part_bytes(body, &at(0, 11)).as_deref(), Some(&body[..11]));
         assert_eq!(part_bytes(body, &at(12, 99)), None);
         assert_eq!(part_bytes(body, &at(usize::MAX, 2)), None);
+    }
+
+    fn bounded() -> types::Aggregate {
+        types::Aggregate {
+            key: "catalog.json".into(),
+            media_type: "application/json".into(),
+            separator: ",".into(),
+            prefix: "[".into(),
+            suffix: "]".into(),
+            max_bytes: Some(20),
+            ..types::Aggregate::default()
+        }
+    }
+
+    /// Code review 10.3 I3, B1: an assembly past its bound takes no
+    /// growth, but what removes or shrinks a part is written.
+    #[test]
+    fn an_over_bound_assembly_refuses_only_growth() {
+        let a = bounded();
+        let d = |b: &[u8]| registry_blob::digest_of(b);
+        let part = |pairs: &[(&str, &[u8])]| -> BTreeMap<String, Vec<u8>> {
+            pairs
+                .iter()
+                .map(|(p, b)| ((*p).to_owned(), b.to_vec()))
+                .collect()
+        };
+        let digests = |ps: &BTreeMap<String, Vec<u8>>| -> BTreeMap<String, Digest> {
+            ps.iter().map(|(p, b)| (p.clone(), d(b))).collect()
+        };
+        // Stored: [aaaa,bbbb,cccc] (16 bytes), every part's layout.
+        let stored = part(&[("a", b"aaaa"), ("b", b"bbbb"), ("c", b"cccc")]);
+        let layout = |ps: &BTreeMap<String, Vec<u8>>| {
+            let docs = layouts(
+                std::slice::from_ref(&a),
+                &BTreeMap::from([("catalog.json".to_owned(), ps.clone())]),
+                &BTreeMap::from([("catalog.json".to_owned(), digests(ps))]),
+                &Default::default(),
+            );
+            let v: serde_json::Value = serde_json::from_slice(&docs[0].bytes).unwrap();
+            let mut out = BTreeMap::new();
+            for row in v["parts"].as_array().unwrap() {
+                out.insert(
+                    row[0].as_str().unwrap().to_owned(),
+                    PartAt {
+                        digest: Digest::from_hex(row[1].as_str().unwrap()).unwrap(),
+                        offset: row[2].as_u64().unwrap() as usize,
+                        len: row[3].as_u64().unwrap() as usize,
+                    },
+                );
+            }
+            (out, assemble_one(&a, ps))
+        };
+        let previous = layout(&stored);
+        // A new package `d` would pass 20 bytes: it is left out, and the
+        // removal of `c` and the shrink of `b` are written.
+        let next = part(&[("a", b"aaaa"), ("b", b"bb"), ("d", b"dddddddddd")]);
+        let (kept, kd) = within_bound(&a, 20, &next, &digests(&next), Some(&previous)).unwrap();
+        assert_eq!(kept, part(&[("a", b"aaaa"), ("b", b"bb")]));
+        assert_eq!(kd, digests(&kept));
+        // `a` grew and `c` shrank, all past the bound: `a` keeps its
+        // previous bytes (and digest), `c` its new ones.
+        let next = part(&[("a", b"aaaaaaaaaaaaaa"), ("b", b"bbbb"), ("c", b"c")]);
+        let (kept, kd) = within_bound(&a, 20, &next, &digests(&next), Some(&previous)).unwrap();
+        assert_eq!(kept, part(&[("a", b"aaaa"), ("b", b"bbbb"), ("c", b"c")]));
+        assert_eq!(kd["a"], d(b"aaaa"));
+        assert_eq!(kd["c"], d(b"c"));
+        // A document stored past a bound set later shrinks while it stays
+        // past it.
+        let shrunk = part(&[("a", b"aaaa"), ("b", b"bbbb")]);
+        let (kept, _) = within_bound(&a, 4, &shrunk, &digests(&shrunk), Some(&previous)).unwrap();
+        assert_eq!(kept, shrunk);
+        // No previous layout: nothing is written.
+        assert!(within_bound(&a, 20, &next, &digests(&next), None).is_none());
+    }
+
+    /// Code review 10.3 B2: a placeholder aggregate's document kept
+    /// because its assembly would pass its bound is not deleted with the
+    /// documents of targets whose parts are gone.
+    #[test]
+    fn a_kept_placeholder_document_is_not_deleted() {
+        let a = types::Aggregate {
+            key: "t/{target}/index.json".into(),
+            gzip_key: Some("t/{target}/index.json.gz".into()),
+            max_bytes: Some(10),
+            ..types::Aggregate::default()
+        };
+        let aggregates = std::slice::from_ref(&a);
+        let skip = std::collections::BTreeSet::from(["t/x/index.json".to_owned()]);
+        for kept in ["t/x/index.json", "t/x/index.json.gz"] {
+            assert!(
+                !placeholder_doc_gone(aggregates, &[], &skip, kept),
+                "{kept}"
+            );
+        }
+        assert!(placeholder_doc_gone(
+            aggregates,
+            &[],
+            &skip,
+            "t/y/index.json"
+        ));
+        assert!(!placeholder_doc_gone(aggregates, &[], &skip, "other.json"));
     }
     /// Code review 9.1 F158: the host's alias variant is a name no manifest
     /// can declare. A scripted type's own `alias` variant is an ordinary

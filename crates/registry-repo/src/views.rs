@@ -642,8 +642,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             let aggregates = crate::framed(&t.manifest().aggregates, ctx, repo);
             let over = crate::oversize(&aggregates, &parts);
             for (doc_key, (len, max)) in &over {
-                tracing::error!(repo = %repo.id, repo_type = %repo.repo_type, doc_key = %doc_key, bytes = len, max_bytes = max, "a view's aggregate document would pass its type's max_bytes: not written");
-                self.metrics.aggregate_oversize(&repo.repo_type);
+                // Labelled by the format's type (code review 10.3 I10).
+                let format = &t.manifest().name;
+                tracing::error!(repo = %repo.id, repo_type = %format, doc_key = %doc_key, bytes = len, max_bytes = max, "a view's aggregate document would pass its type's max_bytes: not written");
+                self.metrics.aggregate_oversize(format);
             }
             let skip = over.into_keys().collect();
             docs.extend(crate::assemble(&aggregates, &parts, &skip));

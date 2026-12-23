@@ -149,6 +149,15 @@ fn check_family(types: &TypeRegistry, name: &str, family: Option<&str>) -> Resul
             .into());
         }
     }
+    // A bundled type keeps its family too, also when the configuration
+    // replaces it (its bundled script is then never loaded; code review
+    // 10.3 B3): the bundled types are no formats.
+    if family.is_some() && registry_eco_agent::BUNDLED.iter().any(|b| b.name == name) {
+        return Err(format!(
+            "`{name}` is bundled with this release without a family: a script of that name declares none (a format takes another name)"
+        )
+        .into());
+    }
     if let Some(held) = types.get(name)
         && held.family() != family
     {
@@ -767,7 +776,8 @@ impl Extensions {
     /// record (F260). Returns the bundled digest, the digest replaced and
     /// the repositories queued, or `None` when no API script was in force
     /// (nothing recorded). A name this release does not bundle is
-    /// `request.invalid`; a config-managed one `conflict.revision`.
+    /// `request.invalid` (checked first); a bundled one the configuration
+    /// replaces `conflict.revision`.
     pub async fn restore_bundled(
         &self,
         repos: &Repos<SqlStore>,
@@ -776,6 +786,16 @@ impl Extensions {
         principal: &Principal,
         name: &str,
     ) -> Result<(String, Option<(Option<String>, usize)>), Error> {
+        // A name not bundled first (`400`, also when the configuration
+        // manages it), then a bundled one the configuration replaces
+        // (`409`), as the ticket orders them (code review 10.3 I5).
+        if !registry_eco_agent::BUNDLED.iter().any(|b| b.name == name) {
+            return Err(Error::new(
+                RegistryCode::RequestInvalid,
+                "the repository type is not bundled with this release: there is no bundled script to restore",
+            )
+            .with_detail(json!({ "field": "name", "repo_type": name })));
+        }
         if self.config_types.contains(name) {
             return Err(Error::new(
                 RegistryCode::ConflictRevision,
@@ -978,6 +998,21 @@ mod tests {
     use super::*;
     use registry_repo::ext_pool::ExtPool;
     use registry_repo::types::TypeError;
+
+    /// Code review 10.3 B3: a script named like a bundled type cannot
+    /// make it a format, also when the bundled one is not loaded (a
+    /// config script replaces it).
+    #[test]
+    fn a_bundled_type_never_takes_a_family() {
+        let types = TypeRegistry::new();
+        types.declare_family("agent-plugin", &["claude-code"]);
+        for name in ["mcp", "agent-skills"] {
+            let e = check_family(&types, name, Some("agent-plugin")).unwrap_err();
+            assert!(e.message.contains("bundled"), "{}", e.message);
+            assert!(check_family(&types, name, None).is_ok());
+        }
+        assert!(check_family(&types, "example-agent", Some("agent-plugin")).is_ok());
+    }
 
     fn script(text: &str) -> DecideScript {
         DecideScript {

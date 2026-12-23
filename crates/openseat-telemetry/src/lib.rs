@@ -443,8 +443,10 @@ impl Metrics {
         self.upstream_attempts.add(1, &[]);
     }
 
-    /// An aggregate document of a `repo_type` repository was not written:
-    /// it would pass the type's `max_bytes` (story 10.3).
+    /// An aggregate document of a repository served by `repo_type` (its
+    /// format's type for a family's repository) would pass the type's
+    /// `max_bytes`: written without its growth, or not at all (story
+    /// 10.3).
     pub fn aggregate_oversize(&self, repo_type: &str) {
         self.aggregate_oversize
             .add(1, &[KeyValue::new(attr::REPO_TYPE, repo_type.to_owned())]);

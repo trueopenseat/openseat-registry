@@ -316,6 +316,7 @@ async fn agent_plugin_formats_load_without_a_release_and_bound_their_catalogs() 
         formats_load_from_config_and_the_api(b).await;
         aggregates_are_bounded(b, &meters).await;
         a_bundled_script_is_restored(b).await;
+        a_format_repository_is_checked_by_its_format(b).await;
         the_git_marketplace_is_generated_and_read_only(b).await;
     }
 }
@@ -445,11 +446,12 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
         )
         .await;
     invalid(&r, "repo_type");
-    // A config-managed format is not the API's to replace or restore.
+    // A config-managed format is not the API's to replace; nor to
+    // restore, as it is not bundled (code review 10.3 I5: 400 first).
     let r = put_type(&reg, "example-agent", &fixture()).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
     let r = delete_type(&reg, &reg.token, "example-agent").await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+    invalid(&r, "name");
 
     // Crit 1, separately: a second format through the API while running.
     let second = renamed(&fixture(), "second-agent");
@@ -548,6 +550,10 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
         .replace("def validate(upload):", "def validate(upload)");
     let r = put_type(&reg, "broken-agent", &broken).await;
     invalid(&r, "script");
+    // The script's own error, where it is (code review 10.3 V4).
+    let problem = r.json()["detail"]["problem"].as_str().unwrap().to_owned();
+    assert!(problem.contains("Parse error"), "{problem}");
+    assert!(problem.contains("broken-agent.star:43:"), "{problem}");
     assert!(
         r.json()["detail"]["problem"]
             .as_str()
@@ -571,13 +577,51 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
         "{}",
         r.json()
     );
-    // Recorded as a rejected decision, never published.
+    // Recorded as a rejected decision, never published (code review
+    // 10.3 V5: there is one).
     let files = reg.files("slow", "data-tools").await;
+    assert!(!files.is_empty(), "the refusal is recorded");
     assert!(files.iter().all(|d| d["state"] == "rejected"), "{files:?}");
+    // Code review 10.3 V6: after every load above, the claude-code
+    // catalog is still the same bytes.
+    reg.settle().await;
+    let end = reg.admin_get(path).await;
+    assert_eq!(end.header("etag"), Some(etag.as_str()));
+    assert_eq!(end.body, before.body);
+    // Code review 10.3 E4: started without the format, its repository's
+    // other settings still change (the saved format is kept).
+    let reg = reg.restart(&plain).await;
+    let cur = reg
+        .admin_get("/api/v1/orgs/default/repos/agents")
+        .await
+        .json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/agents",
+            json!({ "revision": cur["revision"], "config": { "allow_unscanned": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(
+        r.json()["config"]["format"],
+        "example-agent",
+        "{}",
+        r.json()
+    );
+    // Another format is still refused.
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/agents",
+            json!({ "revision": r.json()["revision"], "config": { "allow_unscanned": true, "format": "claude-code" } }),
+        )
+        .await;
+    invalid(&r, "config.format");
     // At a start, the configuration's script with a syntax error stops it.
     std::fs::write(&script, fixture().replace("def facts(a):", "def facts(a)")).unwrap();
     let (code, message) = reg.restart_refused(&with).await;
     assert_eq!(code, "config.invalid", "{message}");
+    assert!(message.contains("Parse error"), "{message}");
+    assert!(message.contains("example-agent.star:77:"), "{message}");
     assert!(
         message.contains("extensions.repo_types.example-agent"),
         "{message}"
@@ -585,7 +629,8 @@ async fn formats_load_from_config_and_the_api(b: Backend) {
 }
 
 /// F283: a new package with no room is refused before staging; an
-/// assembly past the bound is not written.
+/// assembly past the bound takes no growth (code review 10.3 I3: but a
+/// yank that shrinks it is still written).
 async fn aggregates_are_bounded(b: Backend, meters: &Meters) {
     let dir = tempfile::tempdir().unwrap();
     let plain = config_text_timed(b, dir.path(), "", FAST).await;
@@ -594,43 +639,113 @@ async fn aggregates_are_bounded(b: Backend, meters: &Meters) {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
     let r = repo(&reg, "tight", "public", json!({ "format": "tight-agent" })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-    let versions = |c: &Value| c["agents"][0]["versions"].as_array().map_or(0, Vec::len);
-    for (i, v) in ["1.0.0", "1.1.0"].into_iter().enumerate() {
-        let r = upload_agent(&reg, "tight", "a", v, v.as_bytes().to_vec()).await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        catalog(&reg, "tight", |c| versions(c) == i + 1).await;
-    }
-    // ~2 250 bytes live: a new package's 4 KiB reserve passes 6 000.
+    let listed = |c: &Value, name: &str| {
+        c["agents"]
+            .as_array()
+            .and_then(|a| a.iter().find(|p| p["name"] == name))
+            .and_then(|p| p["versions"].as_array())
+            .map(Vec::len)
+    };
+    let r = upload_agent(&reg, "tight", "a", "1.0.0", b"1.0.0".to_vec()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    catalog(&reg, "tight", |c| listed(c, "a") == Some(1)).await;
+    // ~1 100 bytes live: room for one more package.
     let r = upload_agent(&reg, "tight", "b", "1.0.0", b"b".to_vec()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let b_id = r.json()["decision_id"].as_str().unwrap().to_owned();
+    reg.wait_state(&b_id, "published").await;
+    catalog(&reg, "tight", |c| listed(c, "b") == Some(1)).await;
+    let r = upload_agent(&reg, "tight", "a", "1.1.0", b"1.1.0".to_vec()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    catalog(&reg, "tight", |c| listed(c, "a") == Some(2)).await;
+    // ~3 300 bytes live: a new package's 4 KiB reserve passes 6 000.
+    let r = upload_agent(&reg, "tight", "c", "1.0.0", b"c".to_vec()).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.json());
     assert_eq!(r.json()["code"], "request.too_large", "{}", r.json());
     assert_eq!(r.json()["detail"]["limit"], 6000, "{}", r.json());
-    assert!(reg.files("tight", "b").await.is_empty(), "nothing staged");
+    assert!(reg.files("tight", "c").await.is_empty(), "nothing staged");
     // The listed package takes more versions until the catalog would
-    // pass 6 000 bytes: that one is not written.
+    // pass 6 000 bytes: that growth is not written.
     let oversize = |m: &Meters| {
         m.count(
             openseat_telemetry::names::AGGREGATE_OVERSIZE,
-            &[("repo_type", "agent-plugin")],
+            // Labelled by the format (code review 10.3 I10).
+            &[("repo_type", "tight-agent")],
         )
     };
     let counted = oversize(meters);
-    for (i, v) in ["1.2.0", "1.3.0", "1.4.0"].into_iter().enumerate() {
+    for (i, v) in ["1.2.0", "1.3.0"].into_iter().enumerate() {
         let r = upload_agent(&reg, "tight", "a", v, v.as_bytes().to_vec()).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-        catalog(&reg, "tight", |c| versions(c) == i + 3).await;
+        catalog(&reg, "tight", |c| listed(c, "a") == Some(i + 3)).await;
     }
     let five = reg.admin_get("/default/tight/catalog.json").await;
     assert!(five.body.len() <= 6000, "{}", five.body.len());
-    let r = upload_agent(&reg, "tight", "a", "1.5.0", b"1.5.0".to_vec()).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    for v in ["1.4.0", "1.5.0"] {
+        let r = upload_agent(&reg, "tight", "a", v, v.as_bytes().to_vec()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    }
     until("the oversize assembly counted", || async {
         (oversize(meters) > counted).then_some(())
     })
     .await;
     reg.settle().await;
     let still = reg.admin_get("/default/tight/catalog.json").await;
-    assert_eq!(still.body, five.body, "the previous document stays");
+    assert_eq!(still.body, five.body, "the growth is not written");
+    // A yank of `b` shrinks the catalog, which is still past the bound
+    // with `a`'s six versions: written, `a` keeping its listed four.
+    let r = reg.transition(&b_id, "yank").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let c = catalog(&reg, "tight", |c| listed(c, "b") == Some(0)).await;
+    assert_eq!(listed(&c, "a"), Some(4), "{c}");
+    let served = reg.admin_get("/default/tight/catalog.json").await;
+    assert!(served.body.len() <= 6000, "{}", served.body.len());
+    reg.stop().await;
+}
+
+/// Code review 10.3 B4: a format's repository reports the scanners its
+/// format's media types require, and takes a parameter its format
+/// declares since it was created, not its family type's.
+async fn a_format_repository_is_checked_by_its_format(b: Backend) {
+    let dir = tempfile::tempdir().unwrap();
+    let scanners = r#"
+[scanners.stub]
+required = true
+media_types = ["application/vnd.openseat.tight-agent.plugin"]
+embedded = true
+egress = "none"
+"#;
+    let plain = config_text_timed(b, dir.path(), scanners, FAST).await;
+    let reg = common::start_text(b, dir, &plain).await;
+    let r = put_type(&reg, "tight-agent", TIGHT).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let r = repo(&reg, "tight", "public", json!({ "format": "tight-agent" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let p = reg
+        .admin_get("/api/v1/orgs/default/repos/tight/policy")
+        .await
+        .json();
+    assert_eq!(p["required_adapters"], json!(["stub"]), "{p}");
+    // The format gains a parameter: set once on an update.
+    let with_param = TIGHT.replace(
+        "    purl_type = \"generic\",\n",
+        "    purl_type = \"generic\",\n    params = [{\"name\": \"release\", \"form\": \"minor_version\"}],\n",
+    );
+    assert_ne!(with_param, TIGHT);
+    let r = put_type(&reg, "tight-agent", &with_param).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let cur = reg
+        .admin_get("/api/v1/orgs/default/repos/tight")
+        .await
+        .json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/tight",
+            json!({ "revision": cur["revision"],
+                    "config": { "allow_unscanned": true, "params": { "release": "3.22" } } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     reg.stop().await;
 }
 
@@ -668,15 +783,18 @@ async fn a_bundled_script_is_restored(b: Backend) {
         says("the admin API")(&reg.admin_get(path).await.json()).then_some(())
     })
     .await;
-    // Installation admins only.
+    // Installation admins only (code review 10.3 V3: a reader is 403,
+    // no token 401).
     let dev = reader(&reg, "default/plugins").await;
     let r = delete_type(&reg, &dev, "agent-plugin").await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::UNAUTHORIZED,
-        "{} {}",
-        r.status,
-        r.json()
-    );
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json());
+    let r = reg
+        .send(
+            reg.http
+                .delete(format!("{}/api/v1/repo-types/agent-plugin", reg.base)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.json());
     let r = delete_type(&reg, &reg.token, "agent-plugin").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     let j = r.json();
@@ -712,6 +830,59 @@ async fn a_bundled_script_is_restored(b: Backend) {
         let r = delete_type(&reg, &reg.token, name).await;
         invalid(&r, "name");
     }
+    // Code review 10.3 V3: another process follows the bundled record a
+    // DELETE wrote. Here: the API script again, then the record of the
+    // restore above written as that other process wrote it.
+    let r = put_type(&reg, "agent-plugin", &api).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    until("the API script's catalog again", || async {
+        says("the admin API")(&reg.admin_get(path).await.json()).then_some(())
+    })
+    .await;
+    {
+        let state = reg.state();
+        let mut payload = last["payload"].clone();
+        payload["previous_digest"] = json!(api_digest);
+        let mut ob = registry_store::Outbox::new();
+        ob.event(registry_store::NewEvent::new(
+            registry_types::event::REPO_TYPE_LOADED,
+            &registry_types::Principal::system(),
+            registry_types::event::subject::REPO_TYPE,
+            "agent-plugin",
+            payload,
+        ));
+        registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+            .await
+            .unwrap();
+        state
+            .extensions
+            .follow(&state.repos, &state.store)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .repos
+                .types()
+                .get("agent-plugin")
+                .unwrap()
+                .script_digest(),
+            Some(bundled.as_str()),
+            "the bundled script serves here too"
+        );
+    }
+    // Code review 10.3 V3: a bundled type the configuration replaces is
+    // the configuration's: 409.
+    let scripts = tempfile::tempdir().unwrap();
+    let script = scripts.path().join("agent-plugin.star");
+    std::fs::write(&script, registry_eco_agent::AGENT_PLUGIN.text).unwrap();
+    let with = format!(
+        "{plain}\n[extensions.repo_types.agent-plugin]\nscript = \"{}\"\n",
+        script.display()
+    );
+    let reg = reg.restart(&with).await;
+    let r = delete_type(&reg, &reg.token, "agent-plugin").await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+    assert_eq!(r.json()["code"], "conflict.revision", "{}", r.json());
     reg.stop().await;
 }
 
@@ -853,6 +1024,75 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
         Some("application/x-git-upload-pack-advertisement")
     );
     assert_eq!(reg.get(refs).await.body, a.body);
+    // Code review 10.3 I2: a catalog published between a client's
+    // `info/refs` and its upload-pack request; the commit it was shown is
+    // the one it gets.
+    let shown = advertised(&a.body);
+    let sha3 = publish_claude(&reg, "plugins", "yaml-tools", "1.0.0").await;
+    let now = reg.get(refs).await;
+    assert_ne!(advertised(&now.body), shown);
+    let mut want = registry_repo::git::pkt(format!("want {shown}\n").as_bytes());
+    want.extend_from_slice(registry_repo::git::FLUSH);
+    want.extend_from_slice(&registry_repo::git::pkt(b"done\n"));
+    let r = reg
+        .send(
+            reg.http
+                .post(format!("{url}/git-upload-pack"))
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(want),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    assert!(
+        r.body.starts_with(b"0008NAK\nPACK"),
+        "{:?}",
+        &r.body[..12.min(r.body.len())]
+    );
+    // Code review 10.3 V2: a fetch of a clone with many commits of its
+    // own negotiates over several requests, gzipped (git compresses a
+    // request over 1 KiB).
+    for i in 0..80 {
+        std::fs::write(clone.join("x"), format!("{i}")).unwrap();
+        assert!(
+            git(&clone, &["commit", "-qam", &format!("{i}")], &id)
+                .status
+                .success()
+        );
+    }
+    let trace = work.path().join("trace");
+    let o = git(
+        &clone,
+        &["fetch", "-q", "origin"],
+        &[
+            ("GIT_TRACE_CURL", trace.to_str().unwrap()),
+            ("GIT_TRACE_CURL_NO_DATA", "1"),
+        ],
+    );
+    assert!(o.status.success(), "{b:?} fetch with haves: {}", show(&o));
+    let traced = std::fs::read_to_string(&trace).unwrap();
+    assert!(
+        traced
+            .matches("POST /default/plugins/marketplace.git/git-upload-pack")
+            .count()
+            > 1,
+        "several rounds: {traced}"
+    );
+    assert!(traced.contains("Content-Encoding: gzip"), "{traced}");
+    let o = git(
+        &clone,
+        &["show", "origin/main:.claude-plugin/marketplace.json"],
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains(&sha3),
+        "{}",
+        show(&o)
+    );
     // A malformed upload-pack request.
     let r = reg
         .send(
@@ -917,6 +1157,60 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
     assert_eq!(off.status, unknown.status);
     assert_eq!(off.status, StatusCode::NOT_FOUND);
     assert_eq!(off.body, unknown.body);
+    // Code review 10.3 V8: a type without git routes answers its git
+    // paths as unknown ones.
+    let r = reg
+        .post(
+            "/api/v1/orgs/default/repos",
+            json!({ "name": "skills", "kind": "hosted", "repo_type": "agent-skills",
+                    "config": { "allow_unscanned": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let skills_unknown = reg
+        .get("/default/skills/nowhere.git/info/refs?service=git-upload-pack")
+        .await;
+    let skills_git = reg
+        .get("/default/skills/marketplace.git/info/refs?service=git-upload-pack")
+        .await;
+    assert_eq!(skills_git.status, StatusCode::NOT_FOUND);
+    assert_eq!(skills_git.status, skills_unknown.status);
+    assert_eq!(skills_git.body, skills_unknown.body);
+    // Code review 10.3 E5: a type that no longer serves a git view keeps
+    // a saved switch through an update; switching one on stays refused.
+    let gitless: String = registry_eco_agent::AGENT_PLUGIN
+        .text
+        .lines()
+        .filter(|l| !l.contains("\"kind\": \"git\""))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let r = put_type(&reg, "agent-plugin", &gitless).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let cur = reg
+        .admin_get("/api/v1/orgs/default/repos/plugins")
+        .await
+        .json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/plugins",
+            json!({ "revision": cur["revision"], "config": { "allow_unscanned": true, "git_marketplace": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let cur = reg
+        .admin_get("/api/v1/orgs/default/repos/plain")
+        .await
+        .json();
+    let r = reg
+        .send_patch(
+            "/api/v1/orgs/default/repos/plain",
+            json!({ "revision": cur["revision"], "config": { "allow_unscanned": true, "git_marketplace": true } }),
+        )
+        .await;
+    invalid(&r, "config.git_marketplace");
+    let r = delete_type(&reg, &reg.token, "agent-plugin").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(r.json()["restored"], true, "{}", r.json());
     // Turned off on an update, the cloned URL goes too.
     let cur = reg
         .admin_get("/api/v1/orgs/default/repos/plugins")
@@ -954,6 +1248,14 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
         .await;
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
     assert_eq!(anon.body, nowhere.body);
+    // Code review 10.3 V8: with the switch off too.
+    let r = repo(&reg, "secret-off", "private", json!({})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let off = reg
+        .get("/default/secret-off/marketplace.git/info/refs?service=git-upload-pack")
+        .await;
+    assert_eq!(off.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(off.body, nowhere.body);
     assert!(anon.header("www-authenticate").unwrap().contains("Basic"));
     let secret_url = format!("{}/default/secret/marketplace.git", reg.base);
     let o = git(work.path(), &["clone", "-q", &secret_url, "anon"], &[]);
@@ -982,6 +1284,13 @@ async fn the_git_marketplace_is_generated_and_read_only(b: Backend) {
         show(&o)
     );
     reg.stop().await;
+}
+
+/// The commit an upload-pack advertisement names (its `HEAD` line).
+fn advertised(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let head = text.split_once("0000").unwrap().1;
+    head[4..44].to_owned()
 }
 
 /// A developer bound to `reader` on `repo` and a read token of theirs.
