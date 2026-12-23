@@ -277,6 +277,23 @@ async fn scheduler_tick(state: &AppState, ticks: u64) -> std::result::Result<(),
         Ok(reaped) => {
             for j in &reaped {
                 crate::lease::after_dead(state.lifecycle(), j).await;
+                if j.kind == kind::BUILD {
+                    // E06 story 6.3: the attempt lost its lease (its runner
+                    // died or could not heartbeat): an infrastructure
+                    // failure the metrics show even when a retry builds.
+                    tracing::warn!(job = %j.id, key = %j.idempotency_key, state = j.state.as_str(), attempts = j.attempts, event = "build.lease_lost", "a build's lease ran out");
+                    if let Err(e) = registry_store::BuildRepo::end_build_attempt(
+                        &state.store,
+                        j.id,
+                        "lease_lost",
+                        Some("lease expired"),
+                        state.clock.now(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(job = %j.id, error = %e, "ending a build attempt failed");
+                    }
+                }
             }
         }
         Err(e) if fenced(&e) => return Err(FencedOut),

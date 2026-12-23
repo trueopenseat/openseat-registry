@@ -151,7 +151,9 @@ pub struct Provenance {
 
 /// Why a build failed (E06 R8 classes; story 6.3 adds triage). A failure
 /// of the runner's own infrastructure is never posted as a result: the
-/// runner posts `outcome: failed`, and the job is retried.
+/// runner posts `outcome: failed`, and the job is retried (the registry
+/// classes it `infrastructure`). `Dependency` is reported as
+/// `dependency_blocked`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureClass {
@@ -177,6 +179,12 @@ impl FailureClass {
 pub struct Failure {
     pub class: FailureClass,
     pub message: String,
+    /// E06 story 6.3 (R8): the classification rule that chose `class`, as
+    /// `<rules version>:<rule>` (the runner's `classify` rules, versioned
+    /// with it); triage corrects a misclassification. Absent from runners
+    /// before 6.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

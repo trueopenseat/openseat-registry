@@ -70,6 +70,11 @@ pub struct FakeEngine {
     padding: usize,
     /// Packages whose build fills `/build` past its limit.
     fills: Arc<BTreeSet<String>>,
+    /// Packages whose build exits 1 after writing this to the log (E06
+    /// story 6.3: a failure as a real build's log shows it).
+    logs: Arc<BTreeMap<String, String>>,
+    /// Packages whose build passes its limit (the run ends `timed_out`).
+    timeouts: Arc<BTreeSet<String>>,
 }
 
 /// Something package code may leave at the binary's name in `/build/out`.
@@ -211,6 +216,22 @@ impl FakeEngine {
         self
     }
 
+    /// The build of `package` fails (exit 1) with `log` in its log.
+    #[must_use]
+    pub fn log_failure(mut self, package: &str, log: &str) -> Self {
+        let mut l = (*self.logs).clone();
+        l.insert(package.to_owned(), log.to_owned());
+        self.logs = Arc::new(l);
+        self
+    }
+
+    /// Builds of these packages pass their limit (`timed_out`).
+    #[must_use]
+    pub fn times_out(mut self, packages: &[&str]) -> Self {
+        self.timeouts = Arc::new(packages.iter().map(|p| (*p).to_owned()).collect());
+        self
+    }
+
     /// Each binary carries `bytes` more (incompressible).
     #[must_use]
     pub fn pad_binary(mut self, bytes: usize) -> Self {
@@ -336,6 +357,17 @@ impl FakeEngine {
             return Ok(RunOutcome {
                 exit: None,
                 dir_full: true,
+                ..RunOutcome::exited(0)
+            });
+        }
+        if let Some(text) = self.logs.get(&name) {
+            return fail(&mut log, text);
+        }
+        if self.timeouts.contains(&name) {
+            let _ = writeln!(log, "fake: the build runs past its limit");
+            return Ok(RunOutcome {
+                exit: None,
+                timed_out: true,
                 ..RunOutcome::exited(0)
             });
         }

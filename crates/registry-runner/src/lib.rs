@@ -11,6 +11,7 @@
 //!
 //! The registry never builds; this is the only build executor.
 
+pub mod classify;
 pub mod config;
 pub mod engine;
 #[cfg(feature = "test-fixtures")]
@@ -121,6 +122,10 @@ enum Left {
     LeaseLost,
     CalledOff,
     Stopped,
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn infra(e: impl std::fmt::Display) -> String {
@@ -421,6 +426,8 @@ impl Runner {
             Duration::from_millis(u64::try_from(job.lease_ttl_ms / 3).unwrap_or(1000).max(100));
         let mut tick = tokio::time::interval(every);
         tick.tick().await;
+        // The lease was granted (renewed) last when the job was leased.
+        let mut last_ok = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
         // Every blocking task of the job holds a sender: the channel closes
         // once the last of them returns.
@@ -436,13 +443,46 @@ impl Runner {
                     }
                 }
                 _ = tick.tick() => {
-                    match self.client.heartbeat(&job.id, job.fencing).await {
-                        Ok(h) if h.cancel => break Err(Left::CalledOff),
-                        Ok(_) => {}
-                        Err(e) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
+                    // E06 story 6.3 (deferred ci-podman-crit5-leaselost):
+                    // each heartbeat's round trip, and the registry's reason
+                    // when it refuses one, are logged; a heartbeat with no
+                    // answer within its interval is left to finish on its
+                    // own thread, so the next one is still sent on time.
+                    let sent = Instant::now();
+                    let beat = tokio::time::timeout(every, self.client.heartbeat(&job.id, job.fencing)).await;
+                    let rtt = millis(sent.elapsed());
+                    let since_ok = millis(last_ok.elapsed());
+                    match beat {
+                        Ok(Ok(h)) => {
+                            last_ok = Instant::now();
+                            if rtt > millis(every) / 2 {
+                                tracing::warn!(job = %job.id, rtt_ms = rtt, since_ok_ms = since_ok, every_ms = millis(every), event = "runner.heartbeat_slow", "a heartbeat took more than half its interval");
+                            } else {
+                                tracing::debug!(job = %job.id, rtt_ms = rtt, event = "runner.heartbeat", "heartbeat");
+                            }
+                            if h.cancel {
+                                break Err(Left::CalledOff);
+                            }
+                        }
+                        Ok(Err(e)) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
+                            let detail = e.detail.clone().unwrap_or_default();
+                            tracing::warn!(
+                                job = %job.id,
+                                fencing = job.fencing,
+                                code = %e.code,
+                                reason = detail["reason"].as_str().unwrap_or("unknown"),
+                                current_fencing = %detail["current_fencing"],
+                                lease_expires_at = detail["lease_expires_at"].as_str().unwrap_or(""),
+                                rtt_ms = rtt,
+                                since_ok_ms = since_ok,
+                                lease_ttl_ms = job.lease_ttl_ms,
+                                event = "runner.lease_lost",
+                                "the registry refused the heartbeat"
+                            );
                             break Err(Left::LeaseLost);
                         }
-                        Err(e) => tracing::warn!(job = %job.id, code = %e.code, "a heartbeat failed"),
+                        Ok(Err(e)) => tracing::warn!(job = %job.id, code = %e.code, error = %e.message, rtt_ms = rtt, since_ok_ms = since_ok, event = "runner.heartbeat_failed", "a heartbeat failed"),
+                        Err(_) => tracing::warn!(job = %job.id, waited_ms = rtt, since_ok_ms = since_ok, lease_ttl_ms = job.lease_ttl_ms, event = "runner.heartbeat_unanswered", "a heartbeat got no answer within its interval"),
                     }
                 }
             }
@@ -579,6 +619,7 @@ impl Runner {
             Executed::Failed(Failure {
                 class: FailureClass::Dependency,
                 message,
+                rule: Some(classify::rule("unresolved_in_payload")),
             })
         };
         drop(busy);
@@ -916,6 +957,7 @@ fn sysreqs_image(
         return Ok(Err(Failure {
             class: FailureClass::SystemRequirement,
             message: format!("`{bad}` is not a package name"),
+            rule: Some(classify::rule("sysreqs_name")),
         }));
     }
     let tag = sysreqs_tag(&p.image_digest, packages);
@@ -994,6 +1036,7 @@ fn sysreqs_image(
         Ok(o) if o.exit == Some(SYSREQS_UNRESOLVED) => Ok(Err(Failure {
             class: FailureClass::SystemRequirement,
             message: format!("the distribution has no package of {list}"),
+            rule: Some(classify::rule("sysreqs_unavailable")),
         })),
         Ok(o) if o.cancelled => Err("the build was called off".into()),
         Ok(o) => Err(format!(
@@ -1183,6 +1226,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
             return Ok(Executed::Failed(Failure {
                 class: FailureClass::Timeout,
                 message: format!("the build passed its {} s limit", left.as_secs()),
+                rule: Some(classify::rule("timeout")),
             }));
         }
         return Err(format!(
@@ -1198,6 +1242,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
                 "the build passed its directory limit ({})",
                 size_text(j.dir_limit)
             ),
+            rule: Some(classify::rule("dir_limit")),
         }));
     }
     if o.log_full {
@@ -1207,6 +1252,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
                 "the build's output passed the log's {} MiB limit",
                 j.limits.log >> 20
             ),
+            rule: Some(classify::rule("log_limit")),
         }));
     }
     let tail = || {
@@ -1222,9 +1268,12 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
         ));
     }
     if !o.success() {
+        // E06 story 6.3: the class from the log, by the versioned rules.
+        let (class, rule) = classify::failed_build(&engine::tail(&log, 64 << 10));
         return Ok(Executed::Failed(Failure {
-            class: FailureClass::Compile,
+            class,
             message: format!("R CMD INSTALL failed (exit {:?}): {}", o.exit, tail()),
+            rule: Some(rule),
         }));
     }
     let p = j.p;
@@ -1233,6 +1282,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
         Ok(Executed::Failed(Failure {
             class: FailureClass::Compile,
             message,
+            rule: Some(classify::rule("no_binary")),
         }))
     };
     if !std::fs::symlink_metadata(&out).is_ok_and(|m| m.is_dir()) {
@@ -1389,6 +1439,8 @@ mod tests {
         Fine,
         LeaseLost,
         CallOff,
+        /// The heartbeat after `after` never answers; later ones do.
+        Hang,
     }
 
     /// A registry with one job: it records results and outputs, answers
@@ -1518,12 +1570,16 @@ mod tests {
         fn heartbeat(&self, _: &str, _: i64) -> BoxFuture<'_, Result<Heartbeat, Error>> {
             let n = self.beats.fetch_add(1, Ordering::SeqCst) + 1;
             self.beat_times.lock().unwrap().push(Instant::now());
-            let beat = if n > self.after {
-                self.beat
-            } else {
-                Beat::Fine
+            let beat = match self.beat {
+                Beat::Hang if n == self.after + 1 => Beat::Hang,
+                Beat::Hang => Beat::Fine,
+                b if n > self.after => b,
+                _ => Beat::Fine,
             };
             Box::pin(async move {
+                if beat == Beat::Hang {
+                    std::future::pending::<()>().await;
+                }
                 match beat {
                     Beat::LeaseLost => Err(Error::new(RegistryCode::JobsLeaseLost, "lost")),
                     b => Ok(Heartbeat {
@@ -1833,6 +1889,26 @@ mod tests {
             })
             .count();
         assert!(during >= 3, "heartbeats while copying: {during}");
+    }
+
+    /// E06 story 6.3 (deferred ci-podman-crit5-leaselost): a heartbeat
+    /// the registry never answers does not hold back the next ones (the
+    /// lease would run out behind it); the build goes on and is posted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unanswered_heartbeat_does_not_stop_the_next_ones() {
+        let engine = fake::FakeEngine::new();
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000).with(|s| {
+            s.slow = true;
+            s.beat = Beat::Hang;
+            s.after = 1;
+        });
+        let end = one(&stub, &engine).await;
+        assert!(
+            matches!(end, JobEnd::Posted(BuildStatusOrRetry::Built, _)),
+            "{end:?}"
+        );
+        let beats = stub.beat_times.lock().unwrap().len();
+        assert!(beats >= 4, "heartbeats went on after the one unanswered: {beats}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

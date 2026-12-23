@@ -817,6 +817,46 @@ impl LeaseBackend {
             .collect())
     }
 
+    /// A refused heartbeat's error with why it was refused (E06 story 6.3,
+    /// deferred ci-podman-crit5-leaselost), logged here as the worker logs
+    /// it: `expired` (the lease ran out, the job was reaped or not yet),
+    /// `fencing` (the job was leased again: another fencing number holds
+    /// it), or `ended` (the job finished meanwhile).
+    async fn refused_heartbeat(&self, id: JobId, fencing: i64, e: Error) -> Error {
+        let now = self.clock.now();
+        let Ok(Some(j)) = self.store.job(id).await else {
+            return e;
+        };
+        let reason = if j.fencing != fencing {
+            "fencing"
+        } else if j.state == JobState::Leased || j.last_error.as_deref() == Some("lease expired") {
+            "expired"
+        } else {
+            "ended"
+        };
+        let expires = j.lease_expires_at.map(rfc3339);
+        tracing::warn!(
+            job = %j.id,
+            kind = %j.kind,
+            fencing,
+            current_fencing = j.fencing,
+            state = j.state.as_str(),
+            reason,
+            lease_expires_at = expires.as_deref().unwrap_or(""),
+            last_error = j.last_error.as_deref().unwrap_or(""),
+            now = %rfc3339(now),
+            event = "jobs.heartbeat_refused",
+            "a heartbeat was refused"
+        );
+        Error::new(RegistryCode::JobsLeaseLost, "the lease was lost").with_detail(
+            serde_json::json!({
+                "current_fencing": j.fencing,
+                "reason": reason,
+                "lease_expires_at": expires,
+            }),
+        )
+    }
+
     /// A heartbeat by a caller limited to `pools`.
     pub async fn heartbeat_in(&self, job: &str, fencing: i64, pools: &Pools) -> Result<Heartbeat> {
         self.heartbeat_for(job, fencing, pools, &None).await
@@ -836,7 +876,13 @@ impl LeaseBackend {
         let id = job_id(job)?;
         let v = self.visible_job(id, pools).await?;
         Self::answers_for(&v, scanners)?;
-        let j = self.jobs.heartbeat(id, fencing).await?;
+        let j = match self.jobs.heartbeat(id, fencing).await {
+            Ok(j) => j,
+            Err(e) if e.code == RegistryCode::JobsLeaseLost => {
+                return Err(self.refused_heartbeat(id, fencing, e).await);
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Heartbeat {
             lease_expires_at: rfc3339(j.lease_expires_at.unwrap_or_default()),
             cancel: self.cancelled(&j).await?,
