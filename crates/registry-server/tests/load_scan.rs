@@ -200,8 +200,27 @@ async fn scan_latency_stays_within_its_budget_per_hold() {
             "install_success": installed as f64 / run.files as f64,
         }));
     }
-    provider.force_flush().unwrap();
-    let hists = scan_hists(&exporter);
+    // A file's scan records its duration after its verdict, which is what
+    // releases the client's hold (`lease.rs`: `record_verdict`, then
+    // `complete`, then the metric): the last clients can be served before
+    // the last samples are recorded. Flushed until every file's first-fetch
+    // scan is there, to a deadline (code review 9.2 V2).
+    let files: usize = file.runs.iter().map(|r| r.files).sum();
+    let first_fetch_scans = |h: &BTreeMap<Labels, Hist>| -> u64 {
+        h.iter()
+            .filter(|((a, e, band), _)| a == "osv" && e == "metadata" && band == "first_fetch")
+            .map(|(_, (count, _, _))| *count)
+            .sum()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let hists = loop {
+        provider.force_flush().unwrap();
+        let h = scan_hists(&exporter);
+        if first_fetch_scans(&h) >= files as u64 || Instant::now() >= deadline {
+            break h;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let mut scans = Vec::new();
     for ((adapter, egress, band), (count, bounds, buckets)) in &hists {
         scans.push(json!({
@@ -236,7 +255,6 @@ async fn scan_latency_stays_within_its_budget_per_hold() {
         .filter(|s| s["adapter"] == "osv" && s["egress"] == "metadata")
         .collect();
     let samples: u64 = osv.iter().map(|s| s["samples"].as_u64().unwrap()).sum();
-    let files: usize = file.runs.iter().map(|r| r.files).sum();
     assert!(samples >= files as u64, "{samples} scans for {files} files");
     // Review F28: at first-fetch priority, as the metric labels it.
     let first_fetch: u64 = osv

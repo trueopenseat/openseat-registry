@@ -184,6 +184,18 @@ async fn crit1_registry_packages_and_artifacts_are_gated_within_the_hold() {
         assert_ne!(bad.status, StatusCode::OK, "{b:?}");
         assert!(bad.status.is_server_error(), "{}", bad.status);
         assert!(reg.files("general-proxy", "Dep").await.is_empty());
+        // The fetch failed on the tree hash, not on anything else (code
+        // review 9.2 V8).
+        let fetches = reg.jobs("proxy.fetch").await;
+        assert!(
+            fetches.iter().any(|j| {
+                j["payload"]["package"] == "Dep"
+                    && j["last_error"]
+                        .as_str()
+                        .is_some_and(|e| e == "proxy.upstream_digest_mismatch")
+            }),
+            "{b:?}: {fetches:?}"
+        );
         // An artifact the upstream does not have; a hosted repository's.
         let unknown = "0123456789abcdef0123456789abcdef01234567";
         let hosted = reg
@@ -266,6 +278,12 @@ async fn crit1_a_slower_scan_answers_503_with_retry_after() {
         assert!(r.header("content-type").unwrap().starts_with("text/plain"));
         let body = String::from_utf8(r.body.clone()).unwrap();
         assert!(body.starts_with("proxy.first_fetch_pending: "), "{body}");
+        // The package path's status line too (code review 9.2 V11).
+        assert_eq!(
+            julia::status_line(&reg, &path).await,
+            "HTTP/1.1 503 proxy.first_fetch_pending",
+            "{b:?}"
+        );
         let line = julia::status_line(
             &reg,
             &format!("/default/general-proxy/artifact/{}", g.artifact),
@@ -668,6 +686,14 @@ async fn review_a_virtual_never_lists_a_proxy_member_that_has_not_synced() {
 async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
     for b in backends() {
         let g = general().await;
+        // General packages that would stand in for hosted ones (code
+        // review 9.2 V7: shadowing holds in a dated view too).
+        let utils_9 = g.up.add(&Pkg::new(
+            "AcmeUtils",
+            "8b9c0d1e-2f3a-4b4c-9d5e-6f7a8b9c0d1e",
+            "9.0.0",
+        ));
+        let impostor = g.up.add(&Pkg::new("Impostor", CORE, "9.0.0"));
         let (reg, clock) = start(b, &julia::scanner(), midnight() + 22 * HOUR).await;
         let _scan = julia::scanner_for(&reg);
         julia::repo(&reg, "internal-jl", "public").await;
@@ -679,6 +705,18 @@ async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
         let ex = format!("/default/julia/package/{EX}/{}", g.tree("Example", "0.2.0"));
         assert_eq!(reg.get(&ex).await.status, StatusCode::OK);
         reg.wait_file_state("general-proxy", "Example", "0.2.0", "published")
+            .await;
+        // Fetched through the proxy's own path before the day closes.
+        for (uuid, tree) in [
+            ("8b9c0d1e-2f3a-4b4c-9d5e-6f7a8b9c0d1e", &utils_9),
+            (CORE, &impostor),
+        ] {
+            let p = format!("/default/general-proxy/package/{uuid}/{tree}");
+            assert_eq!(get_settled(&reg, &p).await.status, StatusCode::OK, "{p}");
+        }
+        reg.wait_file_state("general-proxy", "Impostor", "9.0.0", "published")
+            .await;
+        reg.wait_file_state("general-proxy", "AcmeUtils", "9.0.0", "published")
             .await;
         reg.settle().await;
 
@@ -701,9 +739,63 @@ async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
         );
         assert!(dated[0].lists("AcmeUtils", "0.3.0"));
         assert!(!dated[0].lists("AcmeUtils", "0.4.0"), "{b:?}");
-        // The proxy as of the day: what it had fetched.
+        // The proxy as of the day: what it had fetched, the hosted
+        // member's names and UUIDs shadowed in the virtual's view.
         assert!(dated[1].lists("Example", "0.2.0"));
         assert!(!dated[1].lists("HelloArt", "1.0.0"));
+        for shadowed in ["A/AcmeUtils", "I/Impostor"] {
+            assert!(
+                !dated[1]
+                    .files
+                    .contains_key(&format!("{shadowed}/Versions.toml")),
+                "{b:?}: {shadowed} is shadowed as of the day"
+            );
+        }
+        let own_proxy =
+            julia::wait_registries(&reg, &format!("/default/general-proxy@{DAY}"), |r| {
+                r.len() == 1
+            })
+            .await;
+        assert!(own_proxy[0].lists("Impostor", "9.0.0"), "{b:?}");
+        assert!(own_proxy[0].lists("AcmeUtils", "9.0.0"));
+        // A proxy version General lists and the proxy fetches after the
+        // day: neither listed nor served as of the day.
+        let ex4 = g.up.add(&Pkg::new("Example", EX, "0.4.0"));
+        let repo = repository(&reg, "general-proxy").await;
+        assert!(reg.state().repos.sync_index(&repo).await.unwrap());
+        reg.settle().await;
+        let p = format!("/default/general-proxy/package/{EX}/{ex4}");
+        assert_eq!(get_settled(&reg, &p).await.status, StatusCode::OK);
+        reg.wait_file_state("general-proxy", "Example", "0.4.0", "published")
+            .await;
+        julia::wait_registries(&reg, "/default/julia", |r| {
+            r.len() == 2 && r[1].lists("Example", "0.4.0")
+        })
+        .await;
+        reg.settle().await;
+        let dated =
+            julia::wait_registries(&reg, &format!("/default/julia@{DAY}"), |r| r.len() == 2).await;
+        assert!(!dated[1].lists("Example", "0.4.0"), "{b:?}");
+        assert_eq!(
+            reg.get(&format!("/default/julia@{DAY}/package/{EX}/{ex4}"))
+                .await
+                .status,
+            StatusCode::NOT_FOUND,
+            "{b:?}"
+        );
+        // A day before the virtual was observed.
+        let r = reg
+            .get(&format!(
+                "/default/julia@{}/registries",
+                registry_types::time::utc_date(midnight() - DAY_MS)
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?}");
+        assert!(
+            String::from_utf8_lossy(&r.body).starts_with("snapshot.before_observation"),
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
         let new_tree = live[0].tree_of("AcmeUtils", "0.4.0").unwrap();
         let old_tree = dated[0].tree_of("AcmeUtils", "0.3.0").unwrap();
         let at = |t: &str| format!("/default/julia@{DAY}/package/{UTILS}/{t}");

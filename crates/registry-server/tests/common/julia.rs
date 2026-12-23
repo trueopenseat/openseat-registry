@@ -348,15 +348,18 @@ pub async fn wait_registries(
 /// The status line (`HTTP/1.1 403 artifact.quarantined`) of a GET of
 /// `path`, read off the wire: the reason phrase Pkg prints.
 pub async fn status_line(reg: &Reg, path: &str) -> String {
+    status_line_as(reg, path, Some(&reg.token)).await
+}
+
+/// [`status_line`] with `token` as the bearer credential, or none.
+pub async fn status_line_as(reg: &Reg, path: &str, token: Option<&str>) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = reg.base.trim_start_matches("http://").to_owned();
     let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     s.write_all(
-        format!(
-            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            reg.token
-        )
-        .as_bytes(),
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
+            .as_bytes(),
     )
     .await
     .unwrap();

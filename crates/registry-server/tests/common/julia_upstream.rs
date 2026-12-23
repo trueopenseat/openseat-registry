@@ -238,10 +238,62 @@ impl General {
     }
 }
 
+/// The host an artifact's `Artifacts.toml` names as its download (Pkg's
+/// own fallback when a Pkg server refuses the artifact; code review 9.2
+/// V1): it counts requests, and serves the artifact's bytes only when
+/// told to (else `404`, as a host the deployment's egress refuses).
+#[derive(Clone)]
+pub struct FallbackHost {
+    pub url: String,
+    bytes: Arc<Mutex<Option<Vec<u8>>>>,
+    hits: Arc<AtomicU64>,
+}
+
+impl FallbackHost {
+    pub async fn start() -> FallbackHost {
+        let bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let hits = Arc::new(AtomicU64::new(0));
+        let (b, h) = (bytes.clone(), hits.clone());
+        let app = Router::new().route(
+            "/hello.tar.gz",
+            get(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                let served = b.lock().unwrap().clone();
+                async move {
+                    match served {
+                        Some(x) => x.into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hello.tar.gz", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FallbackHost { url, bytes, hits }
+    }
+
+    /// Serves `bytes` from now on.
+    pub fn serve(&self, bytes: Vec<u8>) {
+        *self.bytes.lock().unwrap() = Some(bytes);
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
 /// A fixture General: `Dep`, `Example` (0.1.0 yanked, 0.2.0 depending on
 /// `Dep`, a `0.3.0+0` build) and `HelloArt`, whose `Artifacts.toml` names
-/// one platform-independent artifact.
+/// one platform-independent artifact (its download on a closed port).
 pub async fn general() -> General {
+    general_with_fallback("http://127.0.0.1:9/hello.tar.gz").await
+}
+
+/// [`general`], `HelloArt`'s artifact naming `fallback` as its download.
+pub async fn general_with_fallback(fallback: &str) -> General {
     let up = FakePkgServer::start().await;
     let (artifact, artifact_bytes) = fx::artifact(&[
         fx::file("share/hello.txt", "hello from an artifact\n"),
@@ -263,7 +315,7 @@ pub async fn general() -> General {
             &artifacts_toml(
                 "hello",
                 &artifact,
-                "http://127.0.0.1:9/hello.tar.gz",
+                fallback,
                 &super::sha256_hex(&artifact_bytes),
             ),
         )),

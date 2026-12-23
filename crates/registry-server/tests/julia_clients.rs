@@ -884,13 +884,29 @@ async fn pkg_adds_from_each_member_of_a_virtual_and_no_impostor() {
         let (reg, _scan) = julia::start(b, "").await;
         julia::repo(&reg, "internal-jl", "public").await;
         julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
-        julia::publish(&reg, "internal-jl", &utils("0.3.0")).await;
+        // Its compat admits the impostor's 9.0.0 (code review 9.2 V5): only
+        // the shadowing keeps Pkg from resolving AcmeCore's UUID to it.
+        let mut wide = utils("0.3.0");
+        for (n, c) in &mut wide.compat {
+            if n == "AcmeCore" {
+                *c = "0.1, 9".to_owned();
+            }
+        }
+        julia::publish(&reg, "internal-jl", &wide).await;
         julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
         julia::virtual_of(&reg, "julia", &["internal-jl", "general-proxy"]).await;
         let regs = julia::wait_registries(&reg, "/default/julia", |r| {
             r.len() == 2 && r[0].lists("AcmeUtils", "0.3.0") && r[1].lists("Example", "0.2.0")
         })
         .await;
+        let compat: toml::Table = regs[0].files["A/AcmeUtils/Compat.toml"].parse().unwrap();
+        assert!(
+            compat
+                .values()
+                .any(|t| t["AcmeCore"].as_array().is_some_and(|a| a.len() == 2)
+                    || t["AcmeCore"].as_str().is_some_and(|c| c.contains('9'))),
+            "the hosted compat admits 9: {compat:?}"
+        );
         let uuids = format!("{},{}", regs[0].uuid, regs[1].uuid);
         let work = tempfile::tempdir().unwrap();
         let depot = work.path().join("depot");
@@ -1007,12 +1023,19 @@ async fn pkg_adds_from_a_dated_view_of_the_virtual() {
 /// artifact three times a second apart and prints each source's status
 /// line, where the type puts the code: `503 proxy.first_fetch_pending`.
 /// Once the scans are done it installs. A quarantined artifact then fails
-/// a fresh depot's install with `403 artifact.quarantined` in Pkg's error.
+/// a fresh depot's install with `403 artifact.quarantined` in Pkg's error
+/// while the artifact's own download host refuses; Pkg tries that host
+/// after the server each time, and where it answers, installs from it
+/// past the gate (code review 9.2 V1; decision F341).
 #[tokio::test(flavor = "multi_thread")]
 async fn hold_versus_timeout_and_a_quarantined_artifact() {
     let Some(bin) = julia_bin() else { return };
     for b in backends() {
-        let g = common::julia_upstream::general().await;
+        // The artifact's own download URL is reachable and counts what
+        // Pkg asks of it (code review 9.2 V1): refusing at first, as an
+        // egress-blocked host does.
+        let fallback = common::julia_upstream::FallbackHost::start().await;
+        let g = common::julia_upstream::general_with_fallback(&fallback.url).await;
         let dir = tempfile::tempdir().unwrap();
         let text = common::config_text_with(b, dir.path(), &julia::scanner()).await;
         let reg = common::start_text(b, dir, &text).await;
@@ -1069,6 +1092,20 @@ async fn hold_versus_timeout_and_a_quarantined_artifact() {
             json!({ "backend": format!("{b:?}"), "scenario": "hold shorter than the scan: Pkg fails", "ok": !first.ok, "out": first.out }),
         );
         assert!(!first.ok, "{b:?}: {}", first.out);
+        // It failed on the held package, not on the registry (code review
+        // 9.2 V6): the package was asked of the upstream, nothing of its
+        // artifact was.
+        assert!(first.out.contains("HelloArt"), "{}", first.out);
+        assert!(
+            g.up.hits(&format!(
+                "/package/{}/{}",
+                common::julia_upstream::HELLO,
+                g.tree("HelloArt", "1.0.0")
+            )) >= 1,
+            "{}",
+            first.out
+        );
+        assert_eq!(fallback.hits(), 0, "{}", first.out);
         reg.wait_file_state("general-proxy", "HelloArt", "1.0.0", "published")
             .await;
         // The package is ready; the artifact's first fetch is past the
@@ -1083,6 +1120,10 @@ async fn hold_versus_timeout_and_a_quarantined_artifact() {
             "{}",
             second.out
         );
+        // Pkg then turned to the artifact's own download URL, past the
+        // gate (decision F341): only its refusal failed the install.
+        let tried = fallback.hits();
+        assert!(tried >= 1, "{b:?}: {}", second.out);
         let d = reg
             .wait_file_state("general-proxy", &art, &g.artifact, "published")
             .await;
@@ -1104,13 +1145,31 @@ async fn hold_versus_timeout_and_a_quarantined_artifact() {
         assert!(q.status.is_success(), "{}", q.json());
         let fourth = add("fresh", "env3").await;
         record(
-            json!({ "backend": format!("{b:?}"), "scenario": "a quarantined artifact: Pkg shows 403 artifact.quarantined", "ok": !fourth.ok, "out": fourth.out }),
+            json!({ "backend": format!("{b:?}"), "scenario": "a quarantined artifact, its download host refusing: Pkg shows 403 artifact.quarantined", "ok": !fourth.ok, "out": fourth.out }),
         );
         assert!(!fourth.ok, "{b:?}: {}", fourth.out);
         assert!(
             fourth.out.contains("403 artifact.quarantined"),
             "{}",
             fourth.out
+        );
+        assert!(fallback.hits() > tried, "{b:?}: {}", fourth.out);
+        // What happens where the download host is reachable (code review
+        // 9.2 V1, decision F341): Pkg installs the quarantined artifact
+        // from it, past the gate. Recorded as the known behaviour; the
+        // gate holds for artifacts only with egress to their hosts refused.
+        fallback.serve(g.artifact_bytes.clone());
+        let before = fallback.hits();
+        let fifth = add("fresh2", "env4").await;
+        record(
+            json!({ "backend": format!("{b:?}"), "scenario": "a quarantined artifact with its download host reachable: Pkg installs it from there (gate bypass, decision F341)", "ok": fifth.ok, "out": fifth.out }),
+        );
+        assert!(fallback.hits() > before, "{b:?}: {}", fifth.out);
+        assert!(fifth.ok, "{b:?}: {}", fifth.out);
+        assert!(
+            fifth.out.contains(&format!("ARTIFACT {} true", g.artifact)),
+            "{}",
+            fifth.out
         );
         reg.stop().await;
         g.up.stop();
@@ -1183,6 +1242,18 @@ for (u, e) in up.pkgs
         R.query_deps_for_version(a.deps, a.weak_deps, v) == R.query_deps_for_version(b.deps, b.weak_deps, v) || push!(bad, "deps $(e.name) $v")
         R.query_compat_for_version(a, v) == R.query_compat_for_version(b, v) || push!(bad, "compat $(e.name) $v")
         global n += 1
+    end
+end
+# Code review 9.2 V9: and nothing the mirror lists that General does not.
+for (u, e) in mine.pkgs
+    if !haskey(up.pkgs, u)
+        push!(bad, "extra $(e.name)"); continue
+    end
+    up.pkgs[u].name == e.name || push!(bad, "name $(e.name)")
+    a = R.registry_info(up, up.pkgs[u])
+    b = R.registry_info(mine, e)
+    for v in keys(b.version_info)
+        haskey(a.version_info, v) || push!(bad, "$(e.name) $v extra")
     end
 end
 println("CHECKED ", n, " ", mine.name)

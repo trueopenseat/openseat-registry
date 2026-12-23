@@ -367,6 +367,19 @@ async fn crit3_refresh_tokens_mint_access_tokens() {
         let uniform = answer(&reg.get(&format!("{base}/registries")).await);
         assert_eq!(uniform.0, StatusCode::UNAUTHORIZED);
         assert_eq!(uniform.3.as_deref(), Some("auth.unauthorized"));
+        // Story 9.2 names a type's code in the status line (what Pkg
+        // prints); the uniform 401 is the host's, before any type, and
+        // keeps its canonical status line (code review 9.2 V11).
+        for path in [
+            format!("{base}/registries"),
+            "/default/nope/registries".to_owned(),
+        ] {
+            assert_eq!(
+                julia::status_line_as(&reg, &path, None).await,
+                "HTTP/1.1 401 Unauthorized",
+                "{b:?} {path}"
+            );
+        }
         for path in [
             format!("{base}/registries"),
             format!("{base}/registry/{}/{}", "0".repeat(8), "1".repeat(40)),
@@ -1038,11 +1051,14 @@ async fn review_expired_access_tokens_are_swept_after_their_retention() {
             .await
             .json());
         assert_eq!(old.len(), 1, "{b:?}");
-        // 30 days and 2 hours on: the first expired 30 days and an hour
-        // ago; one minted now is fresh.
-        let later = registry_types::time::now_ms() + 30 * 86_400_000 + 2 * 3_600_000;
-        clock.set(later);
+        // 29 days on, a second one (code review 9.2 V10); then 30 days
+        // and 2 hours on: the first expired 30 days and an hour ago, the
+        // second a day and an hour ago (expired, within its retention).
+        let start = registry_types::time::now_ms();
+        clock.set(start + 29 * 86_400_000);
         mint(&reg, &refresh).await;
+        let later = start + 30 * 86_400_000 + 2 * 3_600_000;
+        clock.set(later);
         let state = reg.state();
         let mut left = Vec::new();
         for _ in 0..400 {
@@ -1060,6 +1076,18 @@ async fn review_expired_access_tokens_are_swept_after_their_retention() {
         }
         assert_eq!(left.len(), 1, "{b:?}: {left:?}");
         assert_ne!(left[0], old[0]);
+        let kept = reg
+            .admin_get("/api/v1/tokens?kind=julia_access")
+            .await
+            .json()["items"][0]["expires_at"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // RFC 3339 in one format: ordered as text.
+        assert!(
+            kept < registry_types::time::rfc3339(later - 86_400_000),
+            "{b:?}: the token kept ({kept}) expired over a day before the sweep"
+        );
         let issued: Vec<Value> = reg
             .events(seq)
             .await
