@@ -173,6 +173,57 @@ impl NameRule {
             };
         ok.then_some(n)
     }
+
+    /// The rule in words, for a refusal's message (code review 10.2 F292,
+    /// F293: a refusal names the rule it applies).
+    pub fn describe(&self) -> String {
+        let letters = if self.lowercase {
+            "ASCII lowercase letters a-z"
+        } else {
+            "ASCII letters"
+        };
+        let part = |extra: &str| {
+            if extra.is_empty() {
+                format!("{letters} and digits")
+            } else {
+                format!("{letters}, digits and `{extra}`")
+            }
+        };
+        let never_first = |extra: &str| {
+            let chars: Vec<String> = extra.chars().map(|c| format!("`{c}`")).collect();
+            match chars.len() {
+                0 => String::new(),
+                1 => format!(", never with {}", chars[0]),
+                n => format!(
+                    ", never with {} or {}",
+                    chars[..n - 1].join(", "),
+                    chars[n - 1]
+                ),
+            }
+        };
+        match &self.namespace {
+            None => format!(
+                "a name is at most {} {}, starting with a letter or digit{}",
+                self.max_len,
+                part(&self.extra),
+                never_first(&self.extra)
+            ),
+            Some(ns) => {
+                let mut all: Vec<char> = ns.chars().chain(self.extra.chars()).collect();
+                all.sort_unstable();
+                all.dedup();
+                let all: String = all.into_iter().collect();
+                format!(
+                    "a name is `<namespace>/<name>`, at most {} characters: the namespace of {}, \
+                     the name of {}; each part starts with a letter or digit{}",
+                    self.max_len,
+                    part(ns),
+                    part(&self.extra),
+                    never_first(&all)
+                )
+            }
+        }
+    }
 }
 
 /// Why a declaration was refused.
@@ -1384,9 +1435,29 @@ mod tests {
             ".io/weather",
             "io/-weather",
             "io.github.acme/weather-xy",
+            "io.github.acme/_internal",
+            "io.github.acme/-x",
         ] {
             assert_eq!(n(bad), None, "{bad}");
         }
+        // Code review 10.2 F293: the refusal names the rule, the parts'
+        // first character included.
+        assert_eq!(
+            d.names.describe(),
+            "a name is `<namespace>/<name>`, at most 24 characters: the namespace of ASCII \
+             letters, digits and `.-`, the name of ASCII letters, digits and `._-`; each part \
+             starts with a letter or digit, never with `-`, `.` or `_`"
+        );
+        let plain = parse(
+            &declared(json!({"names": {"lowercase": true, "max_len": 64, "extra": "-"}})),
+            &Apis::HOST,
+        )
+        .unwrap();
+        assert_eq!(
+            plain.names.describe(),
+            "a name is at most 64 ASCII lowercase letters a-z, digits and `-`, starting with a \
+             letter or digit, never with `-`"
+        );
     }
 
     /// F23: variants, the redirect flag, sidecars and form uploads are

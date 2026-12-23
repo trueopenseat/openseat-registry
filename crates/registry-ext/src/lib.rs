@@ -753,7 +753,10 @@ impl RepoType for StarlarkType {
 
     fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
         self.names.normalise(raw).ok_or_else(|| {
-            TypeError::new(&self.names.code, format!("`{raw}` is not a package name"))
+            TypeError::new(
+                &self.names.code,
+                format!("`{raw}` is not a package name: {}", self.names.describe()),
+            )
         })
     }
 
@@ -841,6 +844,7 @@ impl RepoType for StarlarkType {
                     "sha256": f.digest.map(|d| d.hex()),
                     "size": f.size, "yanked": f.yanked, "facts": f.facts,
                     "uploaded_at": f.uploaded_at, "yank_reason": f.yank_reason,
+                    "yanked_at": f.yanked_at,
                     "provenance": f.provenance,
                 })
             })

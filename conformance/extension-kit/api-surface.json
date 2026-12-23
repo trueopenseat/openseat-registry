@@ -164,7 +164,8 @@
           "uploaded_at",
           "version",
           "yank_reason",
-          "yanked"
+          "yanked",
+          "yanked_at"
         ],
         "render_ctx": [
           "base_path",

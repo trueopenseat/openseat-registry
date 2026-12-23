@@ -114,10 +114,13 @@ def render_root(ctx, names):              # -> [doc(...), ...]
 - `render_package(ctx, package, files)` gets
   `ctx{base_path, public_url, params}` (`params` the repository's
   values, `{}` without any) and the package's files `[{version, filename,
-  sha256, size, yanked, facts, uploaded_at, yank_reason, provenance}]`
+  sha256, size, yanked, facts, uploaded_at, yank_reason, yanked_at,
+  provenance}]`
   (`sha256` may be `None` for a proxied file not fetched yet; `provenance`
   is `True` when a verified attestation is stored for the file, so a
-  `provenance` route serves it);
+  `provenance` route serves it; `yanked_at` is when the yank in force was
+  made, ms since the epoch, `None` when the file is not yanked or only its
+  upstream announces the yank: added within api 1, story 10.2);
   `render_root(ctx, names)` gets the sorted package names. Both return
   `doc(key, media_type, json = …)` or `doc(key, media_type, text = …)`.
   JSON is encoded with sorted keys and no spaces, so output is
@@ -163,7 +166,7 @@ them one golden file).
 |---|---|
 | `normalise_name` | `{raw}` |
 | `validate`, `facts` | `{upload: {package, version, filename, size}, archive}` (`facts` runs `validate` first) |
-| `render_package` | `{ctx: {base_path, public_url, params}, package, files: [{version, filename, sha256, size, yanked, facts}]}` |
+| `render_package` | `{ctx: {base_path, public_url, params}, package, files: [{version, filename, sha256, size, yanked, facts, uploaded_at?, yank_reason?, yanked_at?}]}` |
 | `render_root` | `{ctx, names}` |
 | `decide` | `{ctx}` (policy scripts) |
 

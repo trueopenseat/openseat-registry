@@ -28,6 +28,8 @@ const MAX_HOPS: usize = 5;
 pub struct Upstream {
     trusted: ureq::Agent,
     guarded: ureq::Agent,
+    /// Counts every request attempted (code review 10.2 F298).
+    metrics: openseat_telemetry::Metrics,
 }
 
 /// A resolver that refuses a host any of whose addresses is internal
@@ -299,7 +301,16 @@ impl Upstream {
         Self {
             trusted: ureq::Agent::new_with_config(config),
             guarded,
+            metrics: openseat_telemetry::Metrics::global(),
         }
+    }
+
+    /// This client, counting its requests on `metrics`
+    /// (`registry.upstream.attempts`).
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: openseat_telemetry::Metrics) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// GETs `url` for the upstream at `base`, following at most
@@ -311,6 +322,9 @@ impl Upstream {
         url: &str,
         accept: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        // Code review 10.2 F298: counted on entry, before the URL guard, so
+        // a request the guard refuses is an attempt too.
+        self.metrics.upstream_attempt();
         let mut target = url.to_owned();
         for _ in 0..=MAX_HOPS {
             if !file_url_allowed(base, &target) {

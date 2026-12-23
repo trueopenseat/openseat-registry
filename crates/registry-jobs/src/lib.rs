@@ -10,6 +10,7 @@ use registry_store::{Completion, Job, LeaseCap, LeaseQuery, Outbox, Store};
 
 /// A boxed future (the lease cap is computed per attempt).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use registry_types::JobState;
 use registry_types::id::JobId;
 use registry_types::time::SharedClock;
 use registry_types::{Error, Millis, RegistryCode, Result};
@@ -246,10 +247,14 @@ impl<S: Store + Send + Sync> Jobs<S> {
             self.cfg.backoff_base,
             self.cfg.backoff_max,
         );
-        Ok(self
+        let failed = self
             .store
             .fail_job(job.id, fencing, error, delay, self.clock.now())
-            .await?)
+            .await?;
+        if failed.state == JobState::Dead {
+            self.metrics.job_dead(&failed.kind);
+        }
+        Ok(failed)
     }
 
     /// Turns expired leases into retries or dead jobs.
@@ -262,7 +267,11 @@ impl<S: Store + Send + Sync> Jobs<S> {
     pub async fn reap_fenced(&self, fence: Option<registry_store::Fence<'_>>) -> Result<Vec<Job>> {
         let (base, max) = (self.cfg.backoff_base, self.cfg.backoff_max);
         let f = move |attempts: i64, id: JobId| backoff(attempts, id, base, max);
-        Ok(self.store.reap_expired(self.clock.now(), &f, fence).await?)
+        let reaped = self.store.reap_expired(self.clock.now(), &f, fence).await?;
+        for j in reaped.iter().filter(|j| j.state == JobState::Dead) {
+            self.metrics.job_dead(&j.kind);
+        }
+        Ok(reaped)
     }
 
     /// Reports the queue depth of every kind.
@@ -470,7 +479,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_long_internal_run_heartbeats_and_runs_once() {
         use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
-        use registry_types::JobState;
         use registry_types::time::SystemClock;
         let dir = tempfile::tempdir().unwrap();
         let store = SqlStore::open(
@@ -555,7 +563,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_heartbeat_never_stalls_a_run_holding_the_writer() {
         use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
-        use registry_types::JobState;
         use registry_types::time::SystemClock;
         let dir = tempfile::tempdir().unwrap();
         let store = SqlStore::open(
@@ -629,7 +636,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_kept_for_better_bands_leaves_the_rest() {
         use registry_store::{JobRepo, LifecycleRepo, SqlStore, StoreTarget};
-        use registry_types::JobState;
         use registry_types::time::SystemClock;
         let dir = tempfile::tempdir().unwrap();
         let store = SqlStore::open(

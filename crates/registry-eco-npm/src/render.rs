@@ -462,6 +462,7 @@ mod tests {
             }}),
             uploaded_at: Some(1_765_000_000_000),
             yank_reason: None,
+            yanked_at: None,
             provenance: false,
             tags: Vec::new(),
             deprecated: None,
