@@ -25,7 +25,10 @@
 //!   (`import_source.terms_checked`); `failed` turns the source off.
 //! - `POST /builds/imports`: queues a `build.import` of every public CRAN
 //!   proxy now (202 `{queued}`); `GET /builds/imports` (`repository`,
-//!   `outcome`): what was asked of the sources, and what they answered.
+//!   `outcome`): what was asked of the sources, and what they answered;
+//!   `DELETE /builds/imports?repository=<org>/<repo>[&filename=][&source=]`
+//!   (code review 6.4): clears refusals so the next run asks again (200
+//!   `{deleted}`), audited (`binary.import_reset`); imports are kept.
 
 use super::api::{ApiResult, body, invalid, json_response};
 use super::{State, not_found, require};
@@ -59,7 +62,10 @@ pub fn router() -> Router<State> {
             "/builds/import-sources/{name}/terms-check",
             post(terms_check),
         )
-        .route("/builds/imports", get(list_imports).post(run_imports))
+        .route(
+            "/builds/imports",
+            get(list_imports).post(run_imports).delete(reset_imports),
+        )
 }
 
 async fn list_sources(St(state): St<State>, headers: HeaderMap) -> ApiResult {
@@ -201,6 +207,36 @@ async fn list_imports(
         items.push(import::import_json(&i, &names[&i.repo_id]));
     }
     Ok(json_response(StatusCode::OK, json!({ "items": items })))
+}
+
+async fn reset_imports(
+    St(state): St<State>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
+    let full = q
+        .get("repository")
+        .ok_or_else(|| invalid("repository", "<org>/<repository>"))?;
+    let (org, name) = full
+        .split_once('/')
+        .ok_or_else(|| invalid("repository", "<org>/<repository>"))?;
+    let repo = match state.store.org_by_name(org).await? {
+        Some(o) => state.store.repository_by_name(o.id, name).await?,
+        None => None,
+    }
+    .ok_or_else(|| not_found("repository"))?;
+    let deleted = state
+        .builds
+        .reset_imports(
+            &c.principal,
+            &repo,
+            q.get("filename").map(String::as_str),
+            q.get("source").map(String::as_str),
+        )
+        .await?;
+    Ok(json_response(StatusCode::OK, json!({ "deleted": deleted })))
 }
 
 fn failure_id(text: &str) -> Result<JobId, Error> {

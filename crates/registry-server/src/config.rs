@@ -566,6 +566,10 @@ pub struct BuildCfg {
     /// from the import sources (1–100,000; default 1000); the next run
     /// takes the rest.
     pub import_max: u32,
+    /// E06 story 6.4 (code review 6.4): how long an import source may
+    /// send no byte of a file before the file is given up for the run
+    /// (1 s to 1 h; default 60 s).
+    pub import_stall: Dur,
     /// At most this many builds run at once, installation-wide.
     pub max_concurrent: u32,
     /// CPU-hours a UTC day may spend on builds (each attempt's wall time
@@ -616,6 +620,7 @@ impl Default for BuildCfg {
             ranked_prefetch: registry_build::RANKED_PREFETCH,
             ranked_source: "auto".into(),
             import_max: registry_build::import::IMPORT_MAX,
+            import_stall: Dur::secs(60),
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
@@ -724,6 +729,9 @@ impl BuildCfg {
         if !(1..=100_000).contains(&self.import_max) {
             return Err(invalid("build.import_max", "must be 1 to 100000"));
         }
+        if !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&self.import_stall.0) {
+            return Err(invalid("build.import_stall", "must be 1s to 1h"));
+        }
         let ranked_source = registry_build::RankedSource::parse(&self.ranked_source)
             .ok_or_else(|| invalid("build.ranked_source", "auto or top_list"))?;
         if self.retry_after.0.is_zero() {
@@ -769,6 +777,7 @@ impl BuildCfg {
             daily_cpu_hours: self.daily_cpu_hours,
             cpus: self.cpus,
             import_max: self.import_max,
+            import_stall: self.import_stall.0,
         })
     }
 }
@@ -2154,6 +2163,13 @@ mod tests {
             assert_eq!(
                 refused_key(&format!("[build]\nimport_max = {bad}\n")),
                 "build.import_max"
+            );
+        }
+        assert_eq!(d.import_stall, Duration::from_secs(60));
+        for bad in ["\"0s\"", "\"2h\""] {
+            assert_eq!(
+                refused_key(&format!("[build]\nimport_stall = {bad}\n")),
+                "build.import_stall"
             );
         }
         assert_eq!(d.ranked_source, registry_build::RankedSource::Auto);

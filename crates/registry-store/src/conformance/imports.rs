@@ -32,6 +32,7 @@ fn row(repo: registry_types::id::RepoId, filename: &str, src: &str, outcome: &st
         digest: (outcome == "imported").then(|| digest(7)),
         outcome: outcome.to_owned(),
         error: (outcome == "refused").then(|| "md5 differs".to_owned()),
+        asked_md5: Some("0".repeat(32)),
         created_at: T0,
     }
 }
@@ -68,6 +69,8 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
         reference: "LEGAL-1".to_owned(),
         by: by.clone(),
         at: T0 + 5,
+        kind: "r-universe".to_owned(),
+        url: "https://cran.r-universe.dev".to_owned(),
     });
     b.enabled = true;
     b.revision = 2;
@@ -90,7 +93,13 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
     ));
     let got = s.import_source("ru").await.unwrap().unwrap();
     assert_eq!(got, b);
-    assert_eq!(got.terms.unwrap().by, by);
+    let t = got.terms.unwrap();
+    assert_eq!(t.by, by);
+    assert_eq!(
+        (t.kind.as_str(), t.url.as_str()),
+        ("r-universe", "https://cran.r-universe.dev"),
+        "a check names the source it was made for"
+    );
     s.save_import_source(&source("aa"), None, Outbox::new(), T0)
         .await
         .unwrap();
@@ -153,6 +162,72 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
     assert_eq!(mine.len(), 2);
     assert_eq!(mine[1].outcome, "imported");
     assert_eq!(mine[1].created_at, T0 + 9);
+    assert_eq!(mine[1].asked_md5.as_deref(), Some("0".repeat(32).as_str()));
+    // Code review 6.4: a refusal never replaces an `imported` record (two
+    // runs racing); its outbox is not written either.
+    let seq = s.last_seq().await.unwrap();
+    let mut late = row(r.id, file, "ru", "refused");
+    late.created_at = T0 + 10;
+    assert!(
+        !s.record_binary_import(
+            &late,
+            super::outbox(vec![event("binary.import_refused", "pkg")]),
+            T0
+        )
+        .await
+        .unwrap()
+    );
+    let mine = s.binary_imports(Some(r.id)).await.unwrap();
+    assert_eq!(
+        (mine[1].outcome.as_str(), mine[1].digest, mine[1].created_at),
+        ("imported", Some(digest(7)), T0 + 9),
+        "kept"
+    );
+    assert_eq!(s.last_seq().await.unwrap(), seq, "no event");
+    // An admin's reset deletes refusals only, of one file and source or
+    // all of the repository's.
+    s.record_binary_import(
+        &row(r.id, "t/4.5/imported/q_1.0.tar.gz", "ru", "refused"),
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    s.record_binary_import(
+        &row(r.id, "t/4.5/imported/q_1.0.tar.gz", "ppm", "refused"),
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.reset_binary_imports(
+            r.id,
+            Some("t/4.5/imported/q_1.0.tar.gz"),
+            Some("ru"),
+            super::outbox(vec![event("binary.import_reset", "q")]),
+            T0
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.reset_binary_imports(r.id, None, None, Outbox::new(), T0)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.reset_binary_imports(r.id, None, None, Outbox::new(), T0)
+            .await
+            .unwrap(),
+        0
+    );
+    let mine = s.binary_imports(Some(r.id)).await.unwrap();
+    assert_eq!(mine.len(), 2, "imported records are kept: {mine:#?}");
+    assert!(mine.iter().all(|i| i.outcome == "imported"));
+    assert_eq!(s.binary_imports(Some(other.id)).await.unwrap().len(), 1);
 
     // A published imported file is a binary of its target, with its source
     // (a non-derived file with no import record is not).

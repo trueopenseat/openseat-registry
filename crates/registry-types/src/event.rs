@@ -138,10 +138,17 @@ pub const IMPORT_SOURCE_TERMS_CHECKED: &str = "import_source.terms_checked";
 /// E06 story 6.4 (R9): a `build.import` job fetched a binary from a source
 /// and staged it through the gate (`subject` = the decision; payload
 /// `source`, `kind`, `url`, `filename`, `target`, `r_minor`, `digest`), or
-/// refused it (`subject` = the repository; payload as above with `error`
-/// and no `digest`; `reason` `proxy.upstream_digest_mismatch`).
+/// refused it (`subject` = the repository; payload as above with `error`,
+/// `asked_md5` (the index's MD5sum) and no `digest`; `reason` the code:
+/// `proxy.upstream_digest_mismatch`, or the type's `artifact.invalid` /
+/// `artifact.version_exists`).
 pub const BINARY_IMPORTED: &str = "binary.imported";
 pub const BINARY_IMPORT_REFUSED: &str = "binary.import_refused";
+
+/// E06 story 6.4 (code review 6.4): an admin cleared a repository's import
+/// refusals, so the next run asks the sources again (`subject` = the
+/// repository; payload `filename`, `source`: null when all).
+pub const BINARY_IMPORT_RESET: &str = "binary.import_reset";
 
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {

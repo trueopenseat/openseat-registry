@@ -1335,7 +1335,9 @@ pub struct ImportSource {
     pub updated_at: Millis,
 }
 
-/// A source's terms check as recorded (who, when, reference).
+/// A source's terms check as recorded (who, when, reference), and the
+/// source it was made for (code review 6.4 F1: a check holds only while
+/// the source's `kind` and `url` are these).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TermsCheck {
     /// `passed` or `failed`.
@@ -1343,6 +1345,9 @@ pub struct TermsCheck {
     pub reference: String,
     pub by: Principal,
     pub at: Millis,
+    /// The source's kind and URL when the check was recorded.
+    pub kind: String,
+    pub url: String,
 }
 
 /// One binary file a `build.import` job asked a source for (migration
@@ -1365,6 +1370,10 @@ pub struct BinaryImport {
     pub outcome: String,
     /// Why it was refused.
     pub error: Option<String>,
+    /// The `MD5sum` the source's index gave for the file when it was
+    /// asked (code review 6.4: a refusal holds while the index gives the
+    /// same).
+    pub asked_md5: Option<String>,
     pub created_at: Millis,
 }
 

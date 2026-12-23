@@ -700,13 +700,27 @@ pub trait ImportRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Records what one source answered for one file of a repository
     /// (replacing that source's earlier record of the file), with the
-    /// outbox in one commit.
+    /// outbox in one commit. An `imported` record is never replaced by a
+    /// refusal (code review 6.4: two runs racing): then nothing is written
+    /// and `false` is returned.
     fn record_binary_import(
         &self,
         row: &BinaryImport,
         outbox: Outbox,
         now: Millis,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Deletes the `refused` records of `repo` (code review 6.4: an
+    /// admin's reset), of the stored file `filename` and the source
+    /// `source` when given, with the outbox in one commit; `imported`
+    /// records are kept. How many were deleted.
+    fn reset_binary_imports(
+        &self,
+        repo: RepoId,
+        filename: Option<&str>,
+        source: Option<&str>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// The import records of `repo` (all repositories when `None`), by
     /// repository, file name and source.
     fn binary_imports(

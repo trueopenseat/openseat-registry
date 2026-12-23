@@ -9,7 +9,10 @@ use registry_types::{Millis, Principal, PrincipalKind};
 use sqlx::any::AnyRow;
 
 const SOURCE_COLUMNS: &str = "name, kind, url, enabled, priority, terms_outcome, terms_reference,
-    terms_by_kind, terms_by_id, terms_at, revision, created_at, updated_at";
+    terms_by_kind, terms_by_id, terms_at, terms_kind, terms_url, revision, created_at, updated_at";
+
+const IMPORT_COLUMNS: &str = "repo_id, filename, source, package, version, target, r_minor, url,
+    digest, outcome, error, asked_md5, created_at";
 
 fn source_row(r: &AnyRow) -> StoreResult<ImportSource> {
     let outcome: Option<String> = get(r, "terms_outcome")?;
@@ -27,6 +30,8 @@ fn source_row(r: &AnyRow) -> StoreResult<ImportSource> {
                     token_id: None,
                 },
                 at: get::<Option<i64>>(r, "terms_at")?.unwrap_or_default(),
+                kind: get::<Option<String>>(r, "terms_kind")?.unwrap_or_default(),
+                url: get::<Option<String>>(r, "terms_url")?.unwrap_or_default(),
             })
         }
     };
@@ -56,6 +61,7 @@ fn import_row(r: &AnyRow) -> StoreResult<BinaryImport> {
         digest: parsed_opt(r, "digest")?,
         outcome: get(r, "outcome")?,
         error: get(r, "error")?,
+        asked_md5: get(r, "asked_md5")?,
         created_at: get(r, "created_at")?,
     })
 }
@@ -93,14 +99,15 @@ impl ImportRepo for SqlStore {
         let t = s.terms.as_ref();
         let insert =
             "INSERT INTO import_sources (name, kind, url, enabled, priority, terms_outcome,
-                terms_reference, terms_by_kind, terms_by_id, terms_at, revision, created_at,
-                updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                terms_reference, terms_by_kind, terms_by_id, terms_at, terms_kind, terms_url,
+                revision, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (name) DO NOTHING";
         let update = "UPDATE import_sources SET kind = $2, url = $3, enabled = $4, priority = $5,
                 terms_outcome = $6, terms_reference = $7, terms_by_kind = $8, terms_by_id = $9,
-                terms_at = $10, revision = $11, created_at = $12, updated_at = $13
-             WHERE name = $1 AND revision = $14";
+                terms_at = $10, terms_kind = $11, terms_url = $12, revision = $13,
+                created_at = $14, updated_at = $15
+             WHERE name = $1 AND revision = $16";
         let q = sqlx::query(if expected.is_none() { insert } else { update })
             .bind(s.name.clone())
             .bind(s.kind.clone())
@@ -112,6 +119,8 @@ impl ImportRepo for SqlStore {
             .bind(t.map(|t| t.by.kind.as_str().to_owned()))
             .bind(t.and_then(|t| t.by.id.clone()))
             .bind(t.map(|t| t.at))
+            .bind(t.map(|t| t.kind.clone()))
+            .bind(t.map(|t| t.url.clone()))
             .bind(s.revision)
             .bind(s.created_at)
             .bind(s.updated_at);
@@ -138,16 +147,18 @@ impl ImportRepo for SqlStore {
         row: &BinaryImport,
         outbox: Outbox,
         now: Millis,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
-        sqlx::query(
-            "INSERT INTO binary_imports (repo_id, filename, source, package, version, target,
-                r_minor, url, digest, outcome, error, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        // Code review 6.4: a refusal never replaces an `imported` record
+        // (two runs racing, the second refused for the first's bytes).
+        let n = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO binary_imports ({IMPORT_COLUMNS})
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (repo_id, filename, source) DO UPDATE SET url = excluded.url,
                 digest = excluded.digest, outcome = excluded.outcome, error = excluded.error,
-                created_at = excluded.created_at",
-        )
+                asked_md5 = excluded.asked_md5, created_at = excluded.created_at
+             WHERE binary_imports.outcome <> 'imported' OR excluded.outcome = 'imported'"
+        )))
         .bind(row.repo_id.to_string())
         .bind(row.filename.clone())
         .bind(row.source.clone())
@@ -159,22 +170,54 @@ impl ImportRepo for SqlStore {
         .bind(row.digest.map(|d| d.to_string()))
         .bind(row.outcome.clone())
         .bind(row.error.clone())
+        .bind(row.asked_md5.clone())
         .bind(row.created_at)
         .execute(&mut *tx)
         .await
-        .map_err(map_error)?;
+        .map_err(map_error)?
+        .rows_affected();
+        if n == 0 {
+            tx.rollback().await.map_err(map_error)?;
+            return Ok(false);
+        }
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(())
+        Ok(true)
+    }
+
+    async fn reset_binary_imports(
+        &self,
+        repo: RepoId,
+        filename: Option<&str>,
+        source: Option<&str>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<u64> {
+        let mut tx = self.begin_write().await?;
+        let n = sqlx::query(
+            "DELETE FROM binary_imports WHERE repo_id = $1 AND outcome = 'refused'
+                AND ($2 = '' OR filename = $2) AND ($3 = '' OR source = $3)",
+        )
+        .bind(repo.to_string())
+        .bind(filename.unwrap_or_default().to_owned())
+        .bind(source.unwrap_or_default().to_owned())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?
+        .rows_affected();
+        if n > 0 {
+            write_outbox(self, &mut tx, &outbox, now).await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(n)
     }
 
     async fn binary_imports(&self, repo: Option<RepoId>) -> StoreResult<Vec<BinaryImport>> {
-        let rows = sqlx::query(
-            "SELECT repo_id, filename, source, package, version, target, r_minor, url, digest,
-                outcome, error, created_at
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {IMPORT_COLUMNS}
              FROM binary_imports WHERE ($1 = '' OR repo_id = $1)
-             ORDER BY repo_id, filename, source",
-        )
+             ORDER BY repo_id, filename, source"
+        )))
         .bind(repo.map(|r| r.to_string()).unwrap_or_default())
         .fetch_all(&self.readers)
         .await
@@ -187,11 +230,10 @@ impl ImportRepo for SqlStore {
         repo: RepoId,
         filename: &str,
     ) -> StoreResult<Vec<BinaryImport>> {
-        let rows = sqlx::query(
-            "SELECT repo_id, filename, source, package, version, target, r_minor, url, digest,
-                outcome, error, created_at
-             FROM binary_imports WHERE repo_id = $1 AND filename = $2 ORDER BY source",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {IMPORT_COLUMNS}
+             FROM binary_imports WHERE repo_id = $1 AND filename = $2 ORDER BY source"
+        )))
         .bind(repo.to_string())
         .bind(filename.to_owned())
         .fetch_all(&self.readers)

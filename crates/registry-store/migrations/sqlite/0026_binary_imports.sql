@@ -4,13 +4,16 @@
 -- admin saved (another OpenSeat registry, r-universe or Posit Public
 -- Package Manager: `kind`), whether it is enabled, and its terms check as
 -- last recorded (outcome `passed` or `failed`, the reference, who and
--- when; every check is also an audit event). A source is enabled only
--- with a passed check. `binary_imports` records each binary file a
+-- when, and the `kind` and `url` it was made for; every check is also an
+-- audit event). A source is enabled only with a passed check made for
+-- its kind and URL as they are. `binary_imports` records each binary file a
 -- `build.import` job asked a source for, per repository and stored file
 -- name (`<target>/<r_minor>/imported/<package>_<version>.tar.gz`) and
 -- source: `imported` (staged through the full gate, `digest` its bytes) or
--- `refused` (its bytes did not match the source's MD5sum, or the source
--- gave none; never asked of that source again).
+-- `refused` (its bytes did not match the source's MD5sum, or the type
+-- refused them; `asked_md5` the MD5sum the source's index gave: not asked
+-- of that source again while its index gives the same, and an admin can
+-- clear a refusal). An `imported` record is never replaced by a refusal.
 -- Additive: new tables a binary of an older schema ignores. Forward-only:
 -- never edit after a release contains it. The other backend's file of the
 -- same number holds the same logical schema (AD-27).
@@ -25,6 +28,8 @@ CREATE TABLE import_sources (
     terms_by_kind TEXT,
     terms_by_id TEXT,
     terms_at INTEGER,
+    terms_kind TEXT,
+    terms_url TEXT,
     revision INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -41,7 +46,7 @@ CREATE TABLE binary_imports (
     digest TEXT,
     outcome TEXT NOT NULL,
     error TEXT,
+    asked_md5 TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (repo_id, filename, source)
 ) STRICT;
-CREATE INDEX binary_imports_by_target ON binary_imports (target, r_minor, outcome);

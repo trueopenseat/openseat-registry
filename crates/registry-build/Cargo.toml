@@ -20,8 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
+# Story 6.4 (code review 6.4): the import lease is renewed on a task.
 tokio.workspace = true
 
 [lints]

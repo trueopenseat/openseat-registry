@@ -6,17 +6,30 @@
 //!   (`posit-ppm`), saved by an installation admin. It is enabled only once
 //!   a passed **terms check** is recorded for it (who, when, reference);
 //!   saving it enabled without one is refused `config.terms_check_missing`;
-//!   a failed check turns it off. Every change is an audit event.
+//!   a failed check turns it off. A check holds for the `kind` and `url`
+//!   it was made for: a save that changes either clears it (and the
+//!   source is saved disabled). A kind whose product legal review is
+//!   `failed` cannot be enabled. Every change is an audit event. A source
+//!   URL is `https://` (`http://` only to a loopback host: fixtures).
 //! - A `build.import` job of a public CRAN proxy asks the enabled sources,
-//!   in priority order, for the binaries of the repository's published
-//!   sources that have none on a configured target and R minor: each
-//!   source's binary `PACKAGES` for that target and minor, then each file
-//!   it lists at the wanted version, checked against its `MD5sum` and
+//!   in priority order, for the binaries of the repository's current
+//!   published sources that have none on a configured target and R minor
+//!   (one run per repository at a time, cluster-wide: a named lease; the
+//!   source and the repository are checked again before each read): each
+//!   source's binary `PACKAGES` for that target and minor (a conditional
+//!   GET after the first read), then each file it lists at the wanted
+//!   version, checked against its `MD5sum` (a file that stalls is given up
+//!   for the run) and
 //!   staged as a proxied artifact (required scans, policy; never basis
 //!   `derived`: OQ-21) under its own stored name
 //!   (`<target>/<minor>/imported/<pkg>_<ver>.tar.gz`). The canonical and
 //!   PPM-compatible paths serve a built binary first, then the imported
-//!   one (the `cran` type's alternates).
+//!   one (the `cran` type's alternates), whichever is a member.
+//! - A refusal (bytes that differ from the index's `MD5sum`, or that the
+//!   type refuses) is recorded with the `MD5sum` asked: that source is
+//!   not asked for the file again while its index gives the same one; an
+//!   admin can clear refusals. An index entry without an `MD5sum` (or two
+//!   entries that disagree) is skipped, never recorded.
 //! - INV-10: a private repository is never imported for, and a request to
 //!   a source is a GET naming a public package version, never an artifact.
 //! - [`LEGAL_REVIEWS`]: the product's legal status of each source kind
@@ -24,7 +37,8 @@
 //!   not recorded yet, so they ship with no source enabled.
 
 use crate::{Builds, CRAN, Target};
-use registry_eco_r::{dcf, imported_filename, source_filename};
+use registry_eco_r::{compare_r_versions, dcf, imported_filename, source_filename};
+use registry_repo::upstream::CondDoc;
 use registry_store::{
     BinaryImport, ImportSource, Job, NewEvent, Outbox, Repository, Store, StoreError, TermsCheck,
 };
@@ -40,6 +54,34 @@ const MAX_INDEX: u64 = 64 << 20;
 /// The default of `[build] import_max`: the most files one `build.import`
 /// fetches (the next run takes the rest).
 pub const IMPORT_MAX: u32 = 1000;
+
+/// The default of `[build] import_stall`: how long a source may send no
+/// byte of a file before the file is given up for the run.
+pub const IMPORT_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The named lease that keeps one `build.import` of a repository running
+/// at a time across replicas, renewed while the run goes on.
+const LEASE_TTL: i64 = 60_000;
+
+/// The index reads of this process, by index URL: what named the
+/// document's version and what it listed.
+pub type IndexCache = std::sync::Arc<
+    std::sync::Mutex<HashMap<String, (registry_repo::upstream::Validators, std::sync::Arc<Index>)>>,
+>;
+
+/// A source's binary index: each (package, version) it lists.
+pub type Index = BTreeMap<(String, String), Listed>;
+
+/// What an index says of one (package, version).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// Its `MD5sum` (as the index gives it, trimmed).
+    Md5(String),
+    /// No `MD5sum`: not fetched (nothing to check the bytes against).
+    NoChecksum,
+    /// Listed more than once with different `MD5sum`s: not fetched.
+    Ambiguous,
+}
 
 /// The kinds of import source OQ-6 allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,12 +189,28 @@ pub fn check_name(name: &str) -> Result<()> {
         .ok_or_else(|| invalid("name", "1 to 64 of a-z, 0-9 and -, not starting with -"))
 }
 
-/// Whether `url` is a source URL: `http://` or `https://`, a host, no
-/// credentials, query or fragment, at most 1024 bytes.
+/// Whether `host` (an authority, port included) is a loopback host.
+fn loopback(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `url` is a source URL: `https://` (code review 6.4: the index
+/// and the file come over one channel, so plain `http` would let anyone
+/// on the path rewrite both; `http://` is taken only for a loopback host,
+/// a local fixture), a host, no credentials, query or fragment, at most
+/// 1024 bytes.
 pub fn check_url(url: &str) -> Result<()> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
+    let rest = url.strip_prefix("https://").or_else(|| {
+        url.strip_prefix("http://")
+            .filter(|r| loopback(r.split('/').next().unwrap_or("")))
+    });
     let ok = url.len() <= 1024
         && rest.is_some_and(|r| {
             let host = r.split('/').next().unwrap_or("");
@@ -164,7 +222,7 @@ pub fn check_url(url: &str) -> Result<()> {
     ok.then_some(()).ok_or_else(|| {
         invalid(
             "url",
-            "an http(s) URL with a host, no credentials, query or fragment",
+            "an https URL (http only to a loopback host) with a host, no credentials, query or fragment",
         )
     })
 }
@@ -179,9 +237,70 @@ pub fn hosts_imports(repo: &Repository) -> bool {
         && repo.visibility == Visibility::Public
 }
 
-/// Whether `s` may be asked for binaries: enabled, with a passed check.
+/// Whether `check` holds for `s`: it was made for the source's kind and
+/// URL as they are (code review 6.4).
+fn check_holds(s: &ImportSource, check: &TermsCheck) -> bool {
+    check.kind == s.kind && check.url == s.url
+}
+
+/// Whether `s` may be asked for binaries: enabled, with a passed check
+/// made for its kind and URL, of a kind whose legal review did not fail.
 pub fn usable(s: &ImportSource) -> bool {
-    s.enabled && s.terms.as_ref().is_some_and(|t| t.outcome == "passed")
+    s.enabled
+        && legal_review(&s.kind) != "failed"
+        && s.terms
+            .as_ref()
+            .is_some_and(|t| t.outcome == "passed" && check_holds(s, t))
+}
+
+/// The refusal of enabling a source of `kind` whose terms check (as it
+/// holds for the source being saved) is `terms`, if refused: no passed
+/// check, or a product legal review of the kind that `failed` (code review
+/// 6.4, I6).
+fn enable_refusal(
+    name: &str,
+    kind: &str,
+    terms: Option<&TermsCheck>,
+    cleared: bool,
+) -> Option<Error> {
+    enable_refusal_for(name, kind, legal_review(kind), terms, cleared)
+}
+
+/// [`enable_refusal`] for a kind whose legal review is `legal`.
+fn enable_refusal_for(
+    name: &str,
+    kind: &str,
+    legal: &str,
+    terms: Option<&TermsCheck>,
+    cleared: bool,
+) -> Option<Error> {
+    let refusal = |detail: Value| {
+        Error::new(
+            RegistryCode::ConfigTermsCheckMissing,
+            "an import source is enabled only once a passed terms check is recorded for it",
+        )
+        .with_detail(detail)
+    };
+    if legal == "failed" {
+        return Some(refusal(json!({
+            "source": name,
+            "check": "legal_review",
+            "kind": kind,
+            "outcome": "failed",
+        })));
+    }
+    if terms.is_none_or(|t| t.outcome != "passed") {
+        let mut detail = json!({
+            "source": name,
+            "check": "terms",
+            "outcome": terms.map(|t| t.outcome.clone()),
+        });
+        if cleared {
+            detail["reason"] = json!("kind_or_url_changed");
+        }
+        return Some(refusal(detail));
+    }
+    None
 }
 
 /// A source as the API shows it.
@@ -197,6 +316,8 @@ pub fn source_json(s: &ImportSource) -> Value {
             "reference": t.reference,
             "by": { "kind": t.by.kind.as_str(), "id": t.by.id },
             "at": registry_types::time::rfc3339(t.at),
+            "kind": t.kind,
+            "url": t.url,
         })),
         "legal_review": legal_review(&s.kind),
         "revision": s.revision,
@@ -219,6 +340,7 @@ pub fn import_json(i: &BinaryImport, repository: &str) -> Value {
         "digest": i.digest.map(|d| d.to_string()),
         "outcome": i.outcome,
         "error": i.error,
+        "asked_md5": i.asked_md5,
         "at": registry_types::time::rfc3339(i.created_at),
     })
 }
@@ -234,28 +356,36 @@ pub struct SourceInput {
     pub priority: Option<i64>,
 }
 
-/// The newest `Version` and `MD5sum` of each package a binary `PACKAGES`
-/// lists (one stanza per package and version; the newest version kept per
-/// name is irrelevant here: every listed version is kept).
-pub fn parse_index(text: &str) -> BTreeMap<(String, String), Option<String>> {
-    let mut out = BTreeMap::new();
-    let Ok(paras) = dcf::parse(text) else {
-        return out;
-    };
+/// Each (package, version) a binary `PACKAGES` lists, with its `MD5sum`
+/// (every listed version is kept). A version listed twice (code review
+/// 6.4: a source mid-publish) keeps the one `MD5sum` given, or is
+/// [`Listed::Ambiguous`] when two differ. `None` when the text is not a
+/// DCF document.
+pub fn parse_index(text: &str) -> Option<Index> {
+    let paras = dcf::parse(text).ok()?;
+    let mut out = Index::new();
     for p in paras {
         let (Some(name), Some(version)) = (p.get("Package"), p.get("Version")) else {
             continue;
         };
-        let md5 = p.get("MD5sum").map(|m| dcf::one_line(m).trim().to_owned());
-        out.insert(
-            (
-                dcf::one_line(name).trim().to_owned(),
-                dcf::one_line(version).trim().to_owned(),
-            ),
-            md5,
+        let listed = match p.get("MD5sum").map(|m| dcf::one_line(m).trim().to_owned()) {
+            Some(m) if !m.is_empty() => Listed::Md5(m),
+            _ => Listed::NoChecksum,
+        };
+        let key = (
+            dcf::one_line(name).trim().to_owned(),
+            dcf::one_line(version).trim().to_owned(),
         );
+        let merged = match (out.remove(&key), listed) {
+            (None, l) => l,
+            (Some(Listed::Ambiguous), _) => Listed::Ambiguous,
+            (Some(Listed::NoChecksum), l) | (Some(l), Listed::NoChecksum) => l,
+            (Some(Listed::Md5(a)), Listed::Md5(b)) if a.eq_ignore_ascii_case(&b) => Listed::Md5(a),
+            (Some(Listed::Md5(_)), _) => Listed::Ambiguous,
+        };
+        out.insert(key, merged);
     }
-    out
+    Some(out)
 }
 
 /// A repository's claim on the in-process import slot, released on drop.
@@ -285,6 +415,92 @@ impl Drop for Running {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.repo);
+    }
+}
+
+/// A run's hold on the cluster-wide import slot of a repository (code
+/// review 6.4, B8): the named lease `build.import:<repo>`, renewed every
+/// third of its TTL while the run goes on; `lost` once a renewal fails.
+struct ImportLease<S: Store> {
+    store: S,
+    clock: registry_types::time::SharedClock,
+    name: String,
+    holder: String,
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    renew: tokio::task::JoinHandle<()>,
+}
+
+impl<S: Store + Send + Sync> ImportLease<S> {
+    async fn take(
+        store: &S,
+        clock: &registry_types::time::SharedClock,
+        repo: RepoId,
+        job: &Job,
+    ) -> Result<Option<Self>> {
+        let name = format!("{}:{repo}", registry_types::event::kind::BUILD_IMPORT);
+        let holder = format!("{}:{}", job.id, registry_types::id::RowId::new());
+        if store
+            .acquire_lease(&name, &holder, LEASE_TTL, clock.now())
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let renew = {
+            let (store, clock, name, holder, lost) = (
+                store.clone(),
+                clock.clone(),
+                name.clone(),
+                holder.clone(),
+                lost.clone(),
+            );
+            tokio::spawn(async move {
+                let every = std::time::Duration::from_millis(
+                    u64::try_from(LEASE_TTL / 3).unwrap_or(20_000),
+                );
+                loop {
+                    tokio::time::sleep(every).await;
+                    match store
+                        .acquire_lease(&name, &holder, LEASE_TTL, clock.now())
+                        .await
+                    {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        // Renewed at the next try, or lost then.
+                        Err(e) => {
+                            tracing::warn!(lease = %name, error = %e, "renewing the import lease failed");
+                        }
+                    }
+                }
+            })
+        };
+        Ok(Some(ImportLease {
+            store: store.clone(),
+            clock: clock.clone(),
+            name,
+            holder,
+            lost,
+            renew,
+        }))
+    }
+
+    fn lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn release(self) {
+        self.renew.abort();
+        if let Err(e) = self
+            .store
+            .release_lease(&self.name, &self.holder, self.clock.now())
+            .await
+        {
+            tracing::warn!(lease = %self.name, error = %e, "releasing the import lease failed; it expires");
+        }
     }
 }
 
@@ -329,17 +545,17 @@ impl<S: Store + Send + Sync> Builds<S> {
         for _ in 0..3 {
             let old = self.store.import_source(name).await?;
             let now = self.clock.now();
-            let terms = old.as_ref().and_then(|o| o.terms.clone());
-            if input.enabled && terms.as_ref().is_none_or(|t| t.outcome != "passed") {
-                return Err(Error::new(
-                    RegistryCode::ConfigTermsCheckMissing,
-                    "an import source is enabled only once a passed terms check is recorded for it",
-                )
-                .with_detail(json!({
-                    "source": name,
-                    "check": "terms",
-                    "outcome": terms.map(|t| t.outcome),
-                })));
+            // Code review 6.4 (I1): a check holds for the kind and URL it
+            // was made for; a save that changes either clears it.
+            let recorded = old.as_ref().and_then(|o| o.terms.clone());
+            let terms = recorded
+                .clone()
+                .filter(|t| t.kind == kind.as_str() && t.url == input.url);
+            let cleared = recorded.is_some() && terms.is_none();
+            if input.enabled
+                && let Some(e) = enable_refusal(name, kind.as_str(), terms.as_ref(), cleared)
+            {
+                return Err(e);
             }
             let s = ImportSource {
                 name: name.to_owned(),
@@ -350,7 +566,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .priority
                     .or(old.as_ref().map(|o| o.priority))
                     .unwrap_or(100),
-                terms: old.as_ref().and_then(|o| o.terms.clone()),
+                terms,
                 revision: old.as_ref().map_or(1, |o| o.revision + 1),
                 created_at: old.as_ref().map_or(now, |o| o.created_at),
                 updated_at: now,
@@ -367,6 +583,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     "url": s.url,
                     "enabled": s.enabled,
                     "priority": s.priority,
+                    "terms_cleared": cleared,
                     "previous": old.as_ref().map(source_json),
                 }),
             ));
@@ -416,6 +633,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 reference: reference.to_owned(),
                 by: p.clone(),
                 at: now,
+                kind: old.kind.clone(),
+                url: old.url.clone(),
             });
             s.enabled = old.enabled && outcome == "passed";
             s.revision += 1;
@@ -468,11 +687,12 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
-    /// `build.import`: the binaries of the proxy's published sources that
-    /// have none on a configured target and R minor, from the usable
-    /// sources (priority, then name, order; the first holding the version
-    /// wins), at most `import_max` files; each staged through the full
-    /// gate. Nothing for a repository that is not imported into.
+    /// `build.import`: the binaries of the proxy's current published
+    /// sources that have none on a configured target and R minor, from the
+    /// usable sources (priority, then name, order; the first holding the
+    /// version wins), at most `import_max` files; each staged through the
+    /// full gate. Nothing for a repository that is not imported into, or
+    /// whose import another run (on any replica) holds.
     pub async fn import(&self, job: &Job) -> Result<Outbox> {
         let repo_id: RepoId = job
             .payload
@@ -500,24 +720,111 @@ impl<S: Store + Send + Sync> Builds<S> {
         // One import of a repository at a time here: a run queued while
         // another runs (the hour's and an admin's) leaves it to that one.
         let Some(_running) = Running::claim(&self.importing, repo.id) else {
-            tracing::info!(repo = %repo.id, "an import of this repository is running; this one leaves it the work");
+            tracing::info!(repo = %repo.id, job = %job.id, "an import of this repository is running; this one leaves it the work");
             return Ok(Outbox::new());
         };
-        let wants = self.import_wants(&repo).await?;
+        // Code review 6.4 (B8): and across replicas, by a named lease held
+        // (renewed) for the run.
+        let Some(lease) = ImportLease::take(&self.store, &self.clock, repo.id, job).await? else {
+            tracing::info!(repo = %repo.id, job = %job.id, "an import of this repository runs on another replica; this one leaves it the work");
+            return Ok(Outbox::new());
+        };
+        let out = self.import_run(&repo, &sources, &lease).await;
+        lease.release().await;
+        out
+    }
+
+    /// Whether the run may go on asking `src` for `repo` (code review 6.4,
+    /// B3/B4): the lease is still held, the repository is still imported
+    /// into (a repository made private stops the run) and the source is
+    /// still usable as it was when the run began. `Err(())`: stop the run.
+    async fn still(
+        &self,
+        repo: &Repository,
+        src: &ImportSource,
+        lease: &ImportLease<S>,
+    ) -> Result<std::result::Result<bool, ()>> {
+        if lease.lost() {
+            tracing::warn!(repo = %repo.id, "the import lease was lost; the run stops");
+            return Ok(Err(()));
+        }
+        match self.store.repository(repo.id).await? {
+            Some(r) if hosts_imports(&r) => {}
+            _ => {
+                tracing::info!(repo = %repo.id, "the repository is no longer imported into; the run stops");
+                return Ok(Err(()));
+            }
+        }
+        Ok(Ok(self.store.import_source(&src.name).await?.is_some_and(
+            |now| usable(&now) && now.kind == src.kind && now.url == src.url,
+        )))
+    }
+
+    /// The index of `dir` at `src`: a conditional GET of what this
+    /// process read last (code review 6.4, E1). `None`: none to read.
+    async fn index_of(&self, src: &ImportSource, dir: &str) -> Option<std::sync::Arc<Index>> {
+        let url = format!("{dir}PACKAGES");
+        let known = self
+            .indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&url)
+            .cloned();
+        let got = self
+            .repos
+            .import_doc(&src.url, &url, MAX_INDEX, known.as_ref().map(|k| &k.0))
+            .await;
+        match got {
+            // Validators are sent only for an index known here.
+            Ok(CondDoc::NotModified) => known.map(|(_, index)| index),
+            Ok(CondDoc::Missing) => {
+                tracing::info!(source = %src.name, %dir, event = "build.import_index_missing", "an import source has no binary index there");
+                None
+            }
+            Ok(CondDoc::Doc { body, validators }) => {
+                let Some(index) = parse_index(&String::from_utf8_lossy(&body)) else {
+                    tracing::warn!(source = %src.name, %dir, event = "build.import_index_failed", "an import source's binary index is not a PACKAGES document");
+                    return None;
+                };
+                let index = std::sync::Arc::new(index);
+                if validators.etag.is_some() || validators.last_modified.is_some() {
+                    self.indexes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(url, (validators, index.clone()));
+                }
+                Some(index)
+            }
+            Err(e) => {
+                tracing::warn!(source = %src.name, %dir, code = %e.code, error = %e.message, event = "build.import_index_failed", "an import source's binary index could not be read");
+                None
+            }
+        }
+    }
+
+    async fn import_run(
+        &self,
+        repo: &Repository,
+        sources: &[ImportSource],
+        lease: &ImportLease<S>,
+    ) -> Result<Outbox> {
+        let records = self.store.binary_imports(Some(repo.id)).await?;
+        let wants = self.import_wants(repo, &records).await?;
         if wants.is_empty() {
             return Ok(Outbox::new());
         }
-        // What was asked of each source already (refused: never again).
-        let mut refused: BTreeSet<(String, String)> = BTreeSet::new();
-        for i in self.store.binary_imports(Some(repo.id)).await? {
+        // What each source refused, and for which MD5sum of its index: not
+        // asked again while the index gives the same one.
+        let mut refused: HashMap<(String, String), Option<String>> = HashMap::new();
+        for i in records {
             if i.outcome == "refused" {
-                refused.insert((i.filename, i.source));
+                refused.insert((i.filename, i.source), i.asked_md5);
             }
         }
         let mut left: BTreeSet<Want> = wants;
         let mut fetched = 0usize;
         let max = usize::try_from(self.cfg.import_max).unwrap_or(usize::MAX);
-        for src in &sources {
+        'sources: for src in sources {
             let Some(kind) = Kind::parse(&src.kind) else {
                 continue;
             };
@@ -533,50 +840,55 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let Some(dir) = kind.binary_dir(&src.url, target, &minor) else {
                     continue;
                 };
-                let index = match self
-                    .repos
-                    .import_doc(&src.url, &format!("{dir}PACKAGES"), MAX_INDEX)
-                    .await
-                {
-                    Ok(Some(b)) => parse_index(&String::from_utf8_lossy(&b)),
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!(source = %src.name, %dir, code = %e.code, error = %e.message, event = "build.import_index_failed", "an import source's binary index could not be read");
-                        continue;
-                    }
+                match self.still(repo, src, lease).await? {
+                    Err(()) => return Ok(Outbox::new()),
+                    Ok(false) => continue 'sources,
+                    Ok(true) => {}
+                }
+                let Some(index) = self.index_of(src, &dir).await else {
+                    continue;
                 };
+                let mut unchecked = 0usize;
                 for w in ws {
                     if fetched >= max {
                         tracing::info!(repo = %repo.id, max, "import bound reached; the next run takes the rest");
                         return Ok(Outbox::new());
                     }
                     let filename = imported_filename(&w.package, &w.version, &target.name, &minor);
-                    if refused.contains(&(filename.clone(), src.name.clone())) {
+                    let md5 = match index.get(&(w.package.clone(), w.version.clone())) {
+                        None => continue,
+                        Some(Listed::NoChecksum | Listed::Ambiguous) => {
+                            unchecked += 1;
+                            continue;
+                        }
+                        Some(Listed::Md5(m)) => m.clone(),
+                    };
+                    let key = (filename.clone(), src.name.clone());
+                    if refused
+                        .get(&key)
+                        .is_some_and(|asked| asked.as_deref() == Some(md5.as_str()))
+                    {
                         continue;
                     }
-                    let Some(md5) = index.get(&(w.package.clone(), w.version.clone())) else {
-                        continue;
-                    };
+                    match self.still(repo, src, lease).await? {
+                        Err(()) => return Ok(Outbox::new()),
+                        Ok(false) => continue 'sources,
+                        Ok(true) => {}
+                    }
                     fetched += 1;
                     let url = format!("{dir}{}", source_filename(&w.package, &w.version));
-                    let got = match md5 {
-                        Some(md5) => {
-                            self.repos
-                                .import_binary(
-                                    &repo,
-                                    &src.url,
-                                    &url,
-                                    md5,
-                                    (&w.package, &w.version, &filename),
-                                    priority::IMPORT,
-                                )
-                                .await
-                        }
-                        None => Err(Error::new(
-                            RegistryCode::ProxyUpstreamDigestMismatch,
-                            "the import source's index gives no MD5sum",
-                        )),
-                    };
+                    let got = self
+                        .repos
+                        .import_binary(
+                            repo,
+                            &src.url,
+                            &url,
+                            &md5,
+                            (&w.package, &w.version, &filename),
+                            priority::IMPORT,
+                            self.cfg.import_stall,
+                        )
+                        .await;
                     let mut row = BinaryImport {
                         repo_id: repo.id,
                         filename: filename.clone(),
@@ -589,6 +901,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                         digest: None,
                         outcome: "imported".to_owned(),
                         error: None,
+                        asked_md5: Some(md5.clone()),
                         created_at: self.clock.now(),
                     };
                     let payload = json!({
@@ -619,23 +932,24 @@ impl<S: Store + Send + Sync> Builds<S> {
                             ob.event(e);
                             tracing::info!(repo = %repo.id, source = %src.name, %filename, decision = %up.decision.id, state = up.decision.state.as_str(), event = "build.imported", "a binary was imported and staged through the gate");
                         }
-                        // Bytes the type refused were staged and decided
-                        // (rejected): the gate recorded why.
+                        // Bytes that differ from the index's MD5sum (staged
+                        // nothing), or that the type refused (nothing
+                        // stored), or a name other bytes hold: refused,
+                        // under the code that says which (code review 6.4).
                         Err(e)
                             if matches!(
                                 e.code,
-                                RegistryCode::ArtifactInvalid | RegistryCode::ArtifactVersionExists
+                                RegistryCode::ProxyUpstreamDigestMismatch
+                                    | RegistryCode::ArtifactInvalid
+                                    | RegistryCode::ArtifactVersionExists
                             ) =>
                         {
-                            row.outcome = "refused".to_owned();
-                            row.error = Some(format!("{}: {}", e.code.as_str(), e.message));
-                        }
-                        Err(e) if e.code == RegistryCode::ProxyUpstreamDigestMismatch => {
-                            tracing::warn!(repo = %repo.id, source = %src.name, %filename, detail = ?e.detail, event = "build.import_refused", "an imported binary differs from its source's MD5sum; refused");
+                            tracing::warn!(repo = %repo.id, source = %src.name, %filename, code = %e.code, detail = ?e.detail, event = "build.import_refused", "an imported binary was refused");
                             row.outcome = "refused".to_owned();
                             row.error = Some(format!("{}: {}", e.code.as_str(), e.message));
                             let mut payload = payload;
                             payload["error"] = json!(e.message);
+                            payload["asked_md5"] = json!(md5);
                             let mut ev = NewEvent::new(
                                 event::BINARY_IMPORT_REFUSED,
                                 &Principal::scheduler(),
@@ -648,39 +962,75 @@ impl<S: Store + Send + Sync> Builds<S> {
                             ev.reason = Some(e.code.as_str().to_owned());
                             ob.event(ev);
                         }
-                        // The source or the blob store failed this time:
-                        // nothing recorded, the next run asks again.
+                        // The source or the blob store failed this time (a
+                        // stall included): nothing recorded, the next run
+                        // asks again.
                         Err(e) => {
                             tracing::warn!(repo = %repo.id, source = %src.name, %filename, code = %e.code, error = %e.message, event = "build.import_failed", "importing a binary failed; the next run tries again");
                             continue;
                         }
                     }
                     let imported = row.outcome == "imported";
-                    self.store
+                    let written = self
+                        .store
                         .record_binary_import(&row, ob, self.clock.now())
                         .await?;
-                    if imported {
+                    if imported || !written {
+                        // Not written: another run imported the file.
                         left.remove(&w);
                     } else {
-                        refused.insert((filename, src.name.clone()));
+                        refused.insert(key, Some(md5));
                     }
+                }
+                if unchecked > 0 {
+                    tracing::warn!(repo = %repo.id, source = %src.name, %dir, files = unchecked, event = "build.import_unchecked", "an import source's index gives no single MD5sum for wanted files; they are not fetched");
                 }
             }
         }
         Ok(Outbox::new())
     }
 
-    /// The binaries `repo` lacks: each current published, unyanked source
-    /// version on each configured target and R minor, with neither a built
-    /// nor an imported binary listed, nor an imported file already decided.
-    async fn import_wants(&self, repo: &Repository) -> Result<BTreeSet<Want>> {
-        let decided: HashMap<String, ()> = self
+    /// Code review 6.4 (B9): an admin clears the refusals of `repo` (of
+    /// the stored file `filename` and the source `source` when given), so
+    /// the next run asks again. Audited (`binary.import_reset`). How many.
+    pub async fn reset_imports(
+        &self,
+        p: &Principal,
+        repo: &Repository,
+        filename: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<u64> {
+        let mut ob = Outbox::new();
+        ob.event(
+            NewEvent::new(
+                event::BINARY_IMPORT_RESET,
+                p,
+                subject::REPOSITORY,
+                repo.id,
+                json!({ "filename": filename, "source": source }),
+            )
+            .repo(repo.org_id, repo.id),
+        );
+        Ok(self
             .store
-            .binary_imports(Some(repo.id))
-            .await?
-            .into_iter()
+            .reset_binary_imports(repo.id, filename, source, ob, self.clock.now())
+            .await?)
+    }
+
+    /// The binaries `repo` lacks: for each package, its current source
+    /// version (the newest one that is published, not yanked, and still
+    /// listed upstream: code review 6.4, B7) on each configured target and
+    /// R minor, with neither a built nor an imported binary held, nor an
+    /// imported file already decided (`records`).
+    async fn import_wants(
+        &self,
+        repo: &Repository,
+        records: &[BinaryImport],
+    ) -> Result<BTreeSet<Want>> {
+        let decided: BTreeSet<&str> = records
+            .iter()
             .filter(|i| i.outcome == "imported")
-            .map(|i| (i.filename, ()))
+            .map(|i| i.filename.as_str())
             .collect();
         let mut out = BTreeSet::new();
         let mut after: Option<String> = None;
@@ -698,28 +1048,50 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .iter()
                     .map(|f| f.membership.filename.as_str())
                     .collect();
-                for f in &files {
-                    let m = &f.membership;
-                    if m.yanked || m.filename != source_filename(package, &m.version) {
+                let mut candidates: Vec<&str> = files
+                    .iter()
+                    .map(|f| &f.membership)
+                    .filter(|m| !m.yanked && m.filename == source_filename(package, &m.version))
+                    .map(|m| m.version.as_str())
+                    .collect();
+                candidates.sort_by(|a, b| compare_r_versions(b, a));
+                let mut current = None;
+                for v in candidates {
+                    // A version the upstream archived or yanked is not
+                    // current (`src/contrib/PACKAGES` no longer lists it).
+                    let up = self
+                        .store
+                        .upstream_file(repo.id, package, v, &source_filename(package, v))
+                        .await?;
+                    if up.as_ref().is_some_and(|u| {
+                        u.meta[registry_eco_r::codec::ARCHIVED] == true
+                            || u.announced.yanked.is_some()
+                    }) {
                         continue;
                     }
-                    for (ti, t) in self.cfg.targets.iter().enumerate() {
-                        for minor in t.images.keys() {
-                            let built = format!("{}/{minor}/{}", t.name, m.filename);
-                            let imported = imported_filename(package, &m.version, &t.name, minor);
-                            if held.contains(built.as_str())
-                                || held.contains(imported.as_str())
-                                || decided.contains_key(&imported)
-                            {
-                                continue;
-                            }
-                            out.insert(Want {
-                                target: ti,
-                                minor: minor.clone(),
-                                package: package.clone(),
-                                version: m.version.clone(),
-                            });
+                    current = Some(v);
+                    break;
+                }
+                let Some(version) = current else {
+                    continue;
+                };
+                let source = source_filename(package, version);
+                for (ti, t) in self.cfg.targets.iter().enumerate() {
+                    for minor in t.images.keys() {
+                        let built = format!("{}/{minor}/{source}", t.name);
+                        let imported = imported_filename(package, version, &t.name, minor);
+                        if held.contains(built.as_str())
+                            || held.contains(imported.as_str())
+                            || decided.contains(imported.as_str())
+                        {
+                            continue;
                         }
+                        out.insert(Want {
+                            target: ti,
+                            minor: minor.clone(),
+                            package: package.clone(),
+                            version: version.to_owned(),
+                        });
                     }
                 }
             }
@@ -765,6 +1137,12 @@ mod tests {
         }
     }
 
+    /// The layouts as this release assumes them (code review 6.4, V12):
+    /// the `openseat` one is this codebase's own route, the `posit-ppm` one
+    /// the binary repository the PPM emulation serves (`ppm.rs`), the
+    /// `r-universe` one its documented Linux scheme. Not checked against
+    /// the live services (no network in tests): an assumption, not
+    /// evidence; the fixtures are built from the same assumption.
     #[test]
     fn each_kind_names_its_binary_directory() {
         let x = target("ubuntu-24.04-x86_64");
@@ -824,10 +1202,20 @@ mod tests {
         for bad in ["", "-a", "A", "a_b", "a.b", &"a".repeat(65)] {
             assert!(check_name(bad).is_err(), "{bad:?}");
         }
-        for ok in ["https://cran.r-universe.dev", "http://127.0.0.1:8080/x/y"] {
+        for ok in [
+            "https://cran.r-universe.dev",
+            "http://127.0.0.1:8080/x/y",
+            "http://localhost/x",
+            "http://[::1]:9/x",
+        ] {
             check_url(ok).unwrap();
         }
+        // Code review 6.4: https only, but for a loopback fixture.
         for bad in [
+            "http://cran.r-universe.dev",
+            "http://mirror.internal/cran",
+            "http://127.0.0.1.example/x",
+            "http://10.0.0.1/x",
             "ftp://x",
             "https://",
             "https://u:p@x",
@@ -874,24 +1262,82 @@ mod tests {
             reference: "LEGAL-1".into(),
             by: Principal::system(),
             at: 0,
+            kind: "r-universe".into(),
+            url: "https://u".into(),
         };
         s.terms = Some(check("failed"));
         assert!(!usable(&s));
         s.terms = Some(check("passed"));
         assert!(usable(&s));
+        // Code review 6.4 (I1): a check made for another kind or URL does
+        // not hold (a row changed under it).
+        s.url = "https://elsewhere".into();
+        assert!(!usable(&s), "the URL changed");
+        s.url = "https://u".into();
+        s.kind = "posit-ppm".into();
+        assert!(!usable(&s), "the kind changed");
+        s.kind = "r-universe".into();
         s.enabled = false;
         assert!(!usable(&s));
+    }
+
+    /// Code review 6.4 (I6): a kind whose product legal review failed is
+    /// never enabled, whatever the installation's own check; without a
+    /// passed check the refusal names the terms check, and says when it was
+    /// cleared by a change of kind or URL.
+    #[test]
+    fn enabling_needs_a_passed_check_and_a_legal_review_that_did_not_fail() {
+        let passed = TermsCheck {
+            outcome: "passed".into(),
+            reference: "LEGAL-1".into(),
+            by: Principal::system(),
+            at: 0,
+            kind: "openseat".into(),
+            url: "https://u".into(),
+        };
+        assert!(enable_refusal("os", "openseat", Some(&passed), false).is_none());
+        let e = enable_refusal("os", "openseat", None, true).unwrap();
+        assert_eq!(e.code, RegistryCode::ConfigTermsCheckMissing);
+        let d = e.detail.unwrap();
+        assert_eq!(
+            (&d["check"], &d["reason"]),
+            (&json!("terms"), &json!("kind_or_url_changed"))
+        );
+        // A kind recorded `failed` (the release's table records none).
+        let e = enable_refusal_for("os", "x", "failed", Some(&passed), false).unwrap();
+        assert_eq!(e.detail.unwrap()["check"], "legal_review");
+        assert!(enable_refusal_for("os", "x", "not_recorded", Some(&passed), false).is_none());
     }
 
     #[test]
     fn the_index_gives_each_version_and_its_checksum() {
         let idx = parse_index(
-            "Package: a\nVersion: 1.0\nMD5sum: AA\n\nPackage: a\nVersion: 2.0\nMD5sum: bb\n\nPackage: b\nVersion: 1.0\n\nVersion: 3\n",
-        );
-        assert_eq!(idx.len(), 3);
-        assert_eq!(idx[&("a".into(), "1.0".into())].as_deref(), Some("AA"));
-        assert_eq!(idx[&("a".into(), "2.0".into())].as_deref(), Some("bb"));
-        assert_eq!(idx[&("b".into(), "1.0".into())], None);
-        assert!(parse_index("not: a\n dcf\n\u{0}").len() <= 1);
+            "Package: a\nVersion: 1.0\nMD5sum: AA\n\nPackage: a\nVersion: 2.0\nMD5sum: bb\n\nPackage: b\nVersion: 1.0\n\nPackage: e\nVersion: 1.0\nMD5sum: \n\nVersion: 3\n",
+        )
+        .unwrap();
+        assert_eq!(idx.len(), 4);
+        assert_eq!(idx[&("a".into(), "1.0".into())], Listed::Md5("AA".into()));
+        assert_eq!(idx[&("a".into(), "2.0".into())], Listed::Md5("bb".into()));
+        assert_eq!(idx[&("b".into(), "1.0".into())], Listed::NoChecksum);
+        assert_eq!(idx[&("e".into(), "1.0".into())], Listed::NoChecksum);
+        assert!(parse_index("not: a\n dcf\n\u{0}").is_none_or(|i| i.len() <= 1));
+    }
+
+    /// Code review 6.4 (E3): a version listed twice keeps the one MD5sum
+    /// given; two that differ make it ambiguous (not fetched, not refused).
+    #[test]
+    fn a_version_listed_twice_is_fetched_only_when_its_checksums_agree() {
+        let idx = parse_index(concat!(
+            "Package: a\nVersion: 1.0\nMD5sum: aa\n\nPackage: a\nVersion: 1.0\n\n",
+            "Package: b\nVersion: 1.0\n\nPackage: b\nVersion: 1.0\nMD5sum: bb\n\n",
+            "Package: c\nVersion: 1.0\nMD5sum: c1\n\nPackage: c\nVersion: 1.0\nMD5sum: c2\n\n",
+            "Package: c\nVersion: 1.0\nMD5sum: c1\n\n",
+            "Package: d\nVersion: 1.0\nMD5sum: DD\n\nPackage: d\nVersion: 1.0\nMD5sum: dd\n",
+        ))
+        .unwrap();
+        assert_eq!(idx[&("a".into(), "1.0".into())], Listed::Md5("aa".into()));
+        assert_eq!(idx[&("b".into(), "1.0".into())], Listed::Md5("bb".into()));
+        assert_eq!(idx[&("c".into(), "1.0".into())], Listed::Ambiguous);
+        assert_eq!(idx[&("d".into(), "1.0".into())], Listed::Md5("DD".into()));
     }
 }

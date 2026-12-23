@@ -188,6 +188,9 @@ pub struct BuildConfig {
     pub coverage: Option<Arc<coverage::Coverage>>,
     /// Story 6.4: the most binary files one `build.import` fetches.
     pub import_max: u32,
+    /// Story 6.4 (code review 6.4): how long an import source may send no
+    /// byte of a file before the file is given up for this run.
+    pub import_stall: std::time::Duration,
 }
 
 impl Default for BuildConfig {
@@ -209,6 +212,7 @@ impl Default for BuildConfig {
             retry_max_ms: 86_400_000,
             coverage: None,
             import_max: import::IMPORT_MAX,
+            import_stall: import::IMPORT_STALL,
         }
     }
 }
@@ -339,6 +343,9 @@ pub struct Builds<S> {
     /// Story 6.4: the repositories a `build.import` runs for in this
     /// process (one at a time per repository).
     importing: Arc<std::sync::Mutex<HashSet<RepoId>>>,
+    /// Story 6.4 (code review 6.4): each source index read, by URL, with
+    /// what names its version (a conditional GET next time).
+    indexes: import::IndexCache,
 }
 
 impl<S: Store + Send + Sync> Builds<S> {
@@ -349,6 +356,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             cfg: Arc::new(cfg),
             clock,
             importing: Arc::default(),
+            indexes: Arc::default(),
         }
     }
 

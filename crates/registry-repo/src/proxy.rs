@@ -178,6 +178,37 @@ fn codec(t: &Arc<dyn RepoType>) -> Result<&dyn UpstreamCodec> {
     })
 }
 
+/// `body`, cut off with an error (and `stalled` set) when no chunk comes
+/// for `stall` (code review 6.4: a source that sends its headers and
+/// then nothing would hold an import for the whole body timeout).
+fn stall_guard(
+    body: registry_blob::ByteStream,
+    stall: Duration,
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+) -> registry_blob::ByteStream {
+    use futures_util::StreamExt;
+    Box::pin(futures_util::stream::unfold(Some(body), move |state| {
+        let stalled = stalled.clone();
+        async move {
+            let mut body = state?;
+            match tokio::time::timeout(stall, body.next()).await {
+                Ok(Some(item)) => Some((item, Some(body))),
+                Ok(None) => None,
+                Err(_) => {
+                    stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the upstream sent no byte in time",
+                        )),
+                        None,
+                    ))
+                }
+            }
+        }
+    }))
+}
+
 /// `stream`, checked by `check` as it goes: the last chunk is held back
 /// until the check passes, and the stream ends in an error in its place
 /// when it does not, so a client never gets the whole of bytes the check
@@ -2116,8 +2147,16 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// E06 story 6.4: a document of an upstream binary import source (its
     /// binary `PACKAGES`), at most `max` bytes; `None` when it has none.
     /// A GET with no body: nothing of the registry's is sent (INV-10).
-    pub async fn import_doc(&self, base: &str, url: &str, max: u64) -> Result<Option<Vec<u8>>> {
-        self.upstream.get_doc(base, url, max, None).await
+    /// Code review 6.4: a conditional GET when `known` (what the last read
+    /// gave) is set: a source's index is read every hour.
+    pub async fn import_doc(
+        &self,
+        base: &str,
+        url: &str,
+        max: u64,
+        known: Option<&crate::upstream::Validators>,
+    ) -> Result<crate::upstream::CondDoc> {
+        self.upstream.get_doc_if(base, url, max, known).await
     }
 
     /// E06 story 6.4 (R9): fetches the binary at `url` of the import
@@ -2127,7 +2166,11 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// decides (a proxied artifact: never basis `derived`, OQ-21). The
     /// bytes must match the source's `md5` (its `MD5sum`), checked as they
     /// stream into staging; a mismatch, or no usable checksum, stages
-    /// nothing (`proxy.upstream_digest_mismatch`). A GET with no body.
+    /// nothing (`proxy.upstream_digest_mismatch`). A GET with no body; a
+    /// body that sends no byte for `stall` is cut off and nothing is
+    /// staged (`proxy.upstream_unreachable`: code review 6.4, the next run
+    /// asks again).
+    #[allow(clippy::too_many_arguments)]
     pub async fn import_binary(
         &self,
         repo: &Repository,
@@ -2136,6 +2179,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         md5: &str,
         names: (&str, &str, &str),
         prio: i64,
+        stall: Duration,
     ) -> Result<Uploaded> {
         if repo.kind != RepoKind::Proxy {
             return Err(kind_mismatch(repo));
@@ -2155,6 +2199,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Err(refused("the index gives no usable MD5sum"));
         };
         let (body, _) = self.upstream.get_stream(base, url).await?;
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body = stall_guard(body, stall, stalled.clone());
         let state = Arc::new(Mutex::new(Some(check)));
         let body: registry_blob::ByteStream = {
             use futures_util::StreamExt;
@@ -2168,7 +2214,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                 chunk
             }))
         };
-        let staged = self.blobs.stage(body, self.max_upload).await?;
+        let staged = match self.blobs.stage(body, self.max_upload).await {
+            Ok(s) => s,
+            Err(_) if stalled.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(unreachable(
+                    url,
+                    format!("no byte for {} s", stall.as_secs_f64()),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         let check = state.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(c) = check
             && let Err(why) = c.finish()
