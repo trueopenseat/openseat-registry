@@ -2463,8 +2463,8 @@ impl<S: Store + Send + Sync> Repos<S> {
 /// ([`types::RepoType::pinned_upstream_meta`]), which stay as they were
 /// stored at its fetch: the stored bytes are those. The upstream changing
 /// one is warned of, never followed (Julia: a re-pointed tree hash would
-/// list a tree the stored bytes do not have). For a type that keeps the
-/// upstream's metadata, an upstream yank is followed too.
+/// list a tree the stored bytes do not have). An upstream yank is followed
+/// as for every proxy (`file_views`, story 7.1 F4).
 fn follow_upstream(
     t: &dyn types::RepoType,
     repo: &Repository,
@@ -2472,13 +2472,6 @@ fn follow_upstream(
     f: &mut MemberFileView,
     u: &registry_store::UpstreamFile,
 ) {
-    if t.keeps_upstream_meta()
-        && let Some(reason) = &u.announced.yanked
-        && !f.yanked
-    {
-        f.yanked = true;
-        f.yank_reason = Some(reason.clone()).filter(|r| !r.is_empty());
-    }
     if u.meta.is_null() {
         return;
     }

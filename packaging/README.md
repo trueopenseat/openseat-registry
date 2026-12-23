@@ -223,6 +223,79 @@ npm lists every installed version of that name under it and offers no fix
 for a real advisory on the same name. Fetch the version through the
 repository to get it scanned.
 
+## Julia proxies
+
+A `julia` proxy of a Pkg server (pkg.julialang.org serves General) is a
+gated mirror of the upstream's registry, under the upstream's UUID and
+name.
+
+**Client egress is the gate's condition for Julia.** Pkg installs an
+artifact the registry holds or refuses (`503 proxy.first_fetch_pending`,
+`403 artifact.quarantined`) from the download URLs in the package's own
+`Artifacts.toml`, which can name any host and are part of the tree-hashed
+package, so the registry cannot remove them. When a fresh depot's first
+`/registries` read fails (a `503` while a new proxy's first sync runs), Pkg
+git-clones General from GitHub into it, and that copy's `repo` URLs give
+every package a git fallback too. The one sound rule: **machines that run Pkg may
+reach only the registry host** (an egress firewall or proxy that allows the
+registry alone). Blocking `github.com` is not enough. Where clients can
+reach other hosts, the registry still answers every path as its gate says,
+but the client installs past it. If a Julia virtual or proxy has an
+allowlist, include `artifact-*`, or every artifact is refused and goes to
+that fallback. (PRD INV-4/INV-5 Julia qualifier, owner decision 2026-12-23.)
+
+**Sync a new General proxy before clients use it.** Its first sync reads
+the whole registry; at General's size it can outlast the 30 s hold (only
+fixture scale is measured in 1.0; a General-scale run is a release gate).
+Read its `/registries` once, or wait for its first scheduled sync, before
+pointing depots at it.
+
+**Serve Pkg over HTTP/1.1 end to end.** Pkg prints a failed download's
+status line and never its body, so the registry puts the error code in the
+HTTP/1 reason phrase (`HTTP/1.1 403 artifact.quarantined`). A TLS front
+that negotiates HTTP/2 with clients, or a proxy that rewrites reason
+phrases, leaves Pkg showing only `403 Forbidden`. The body is always the
+plain-text code and message.
+
+**One registry per proxy, pinned.** A proxy mirrors the first registry its
+upstream's `registries` lists; each sync that sees more logs a warning with
+the count and the registry mirrored, and records the count. The registry's
+UUID is pinned at the first sync: a later upstream registry of another UUID
+fails the sync (`julia.bad_registry` in the error's `detail.type_code`),
+and what the proxy fetched stays served. To mirror another registry, create
+another proxy. The name follows the upstream.
+
+**What a fetched version lists.** A live view lists General's current
+deps, compat and yank for every version, fetched or not, and keeps the
+UUID and tree hash a fetched version's stored bytes have (a warning is
+logged if General re-points it). A dated view lists, for a fetched version,
+what General said when the proxy fetched it, not what it said on that day.
+
+**Shadowing in a virtual is a listing rule.** A virtual's registry leaves
+out a later member's package whose name or UUID an earlier member holds, so
+Pkg resolves the private one. The virtual still serves that package's bytes
+by path (`/package/{uuid}/{hash}`) to a client that got the hash
+elsewhere: they are the proxy member's own gated public file. A depot that
+adds General directly beside a private registry is not protected.
+
+**Upstream tarballs the registry does not take.** Package and artifact
+tarballs go through the same tree walk as uploads. A tree it refuses (two
+paths differing only by case or Unicode normalisation, an execute bit for
+group or others only, a hard link of another mode, a `.git` member) is
+rejected once (`artifact.invalid`; the `decision.rejected` event's
+`type_code` names the rule, such as `julia.bad_tarball`) and not fetched
+again. Pkg would install some of these; a lenient upstream walk is planned.
+
+**Artifact identifiers.** An artifact is stored as the package
+`artifact-<tree hash>`, purl `pkg:julia/artifact-<tree hash>@<tree hash>`.
+That purl is a registry-internal identifier, not a purl-spec `julia` purl
+(which names packages, with a `uuid` qualifier): it appears in decisions,
+events and scanner requests, and an SBOM built from the registry's records
+carries it as it is. No public advisory feed names it, so an artifact is
+quarantined by an operator or by a feed entry written for it. The OSV adapter
+reaches Julia packages only with `julia = "Julia"` under
+`[scanners.osv.settings.ecosystems]`.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,
