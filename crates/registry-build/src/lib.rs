@@ -27,6 +27,7 @@
 pub mod coverage;
 pub mod deps;
 pub mod failure;
+pub mod import;
 pub mod key;
 pub mod releases;
 pub mod target;
@@ -185,6 +186,8 @@ pub struct BuildConfig {
     /// Story 6.3 crit 1: the imported ranking snapshot of the coverage
     /// report (`[build.coverage]`), if any.
     pub coverage: Option<Arc<coverage::Coverage>>,
+    /// Story 6.4: the most binary files one `build.import` fetches.
+    pub import_max: u32,
 }
 
 impl Default for BuildConfig {
@@ -205,6 +208,7 @@ impl Default for BuildConfig {
             retry_after_ms: 3_600_000,
             retry_max_ms: 86_400_000,
             coverage: None,
+            import_max: import::IMPORT_MAX,
         }
     }
 }
@@ -332,6 +336,9 @@ pub struct Builds<S> {
     repos: Repos<S>,
     cfg: Arc<BuildConfig>,
     clock: SharedClock,
+    /// Story 6.4: the repositories a `build.import` runs for in this
+    /// process (one at a time per repository).
+    importing: Arc<std::sync::Mutex<HashSet<RepoId>>>,
 }
 
 impl<S: Store + Send + Sync> Builds<S> {
@@ -341,6 +348,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             repos,
             cfg: Arc::new(cfg),
             clock,
+            importing: Arc::default(),
         }
     }
 
@@ -638,6 +646,18 @@ impl<S: Store + Send + Sync> Builds<S> {
                     }
                     Some(_) => {
                         tracing::info!(%key, "a failed build key is not built again until an input changes");
+                    }
+                    // Story 6.4: the repository serves an imported binary
+                    // of the key's file: none is built for it here (the
+                    // import saved the build); it counts as built for its
+                    // dependants, whose dependencies install from source.
+                    None if self
+                        .serves_imported(repo, (&n.input.package, &n.input.version, &t.name, minor))
+                        .await? =>
+                    {
+                        tracing::info!(repo = %repo.id, %key, package = %n.input.package, event = "build.import_skipped", "not built: the repository serves an imported binary");
+                        keys.insert(name, (key, Some(BuildState::Built)));
+                        continue;
                     }
                     None if self
                         .holds_binary(repo, (&n.input.package, &n.input.version, &t.name, minor))
