@@ -261,6 +261,39 @@ offering one to teams:
   request the registry attempts (one refused by its URL guard included);
   MCP uploads, scans and reads never move it.
 
+## Agent plugin repositories: the git marketplace and the catalog bound
+
+A `claude-code` repository (`repo_type = "agent-plugin"`) can also serve
+its catalog as a read-only git marketplace: set `config.git_marketplace =
+true` and add `<base>/{org}/{repo}/marketplace.git` in Claude Code. The
+repository is generated from the stored `marketplace.json` (one commit per
+catalog, no history; clients re-clone), and pushes are refused. Read these
+before offering one:
+
+- **Private repositories: the git marketplace lists, it does not
+  install.** Git clones a private repository's git marketplace with a read
+  token (`https://x:<osr_ token>@…` or `http.extraHeader`), but Claude Code
+  (2.1.340) sends no credential when it downloads the plugin archives a git
+  marketplace lists, so every install from it ends at `401`. Give users of
+  a private repository the URL marketplace
+  (`<base>/{org}/{repo}/.claude-plugin/marketplace.json`) with a
+  `headersHelper` instead; the git marketplace installs fully for public
+  repositories only (decision F391, pending).
+- **Clients.** The git view speaks git's smart HTTP protocol version 0
+  (clone, shallow clone with `--depth`, fetch). It is tested with the
+  system `git` as Claude Code runs it; other git implementations
+  (libgit2, JGit, go-git) are untested. `--shallow-since` and
+  `--shallow-exclude` are not offered.
+- **The catalog has a size bound.** `marketplace.json` stays within 5 MiB,
+  Claude Code's largest catalog download. An upload adding a plugin to a
+  catalog without room for one more entry is refused `413
+  request.too_large`. When a catalog would still pass the bound (new
+  versions that grow entries, uploads racing the render), the growth is
+  not written: new plugins are not listed and a grown entry keeps its
+  previous listing, while removals (a quarantine, a yank, a deletion) are
+  still written. Each such render logs an error and counts
+  `registry.index.aggregate_oversize{repo_type}`; alert on it above zero.
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,
