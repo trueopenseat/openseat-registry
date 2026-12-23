@@ -127,25 +127,50 @@ fn is_r_minor(s: &str) -> bool {
         && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// The directory segment of an imported binary's stored name (E06 story
+/// 6.4): `<target>/<r-minor>/imported/<package>_<version>.tar.gz`.
+pub const IMPORTED_DIR: &str = "imported";
+
 /// What a stored file name says: a source package, or a binary for a
-/// target and R minor (`<target>/<r-minor>/<package>_<version>.tar.gz`).
+/// target and R minor: built here (`<target>/<r-minor>/<package>_<version>.tar.gz`)
+/// or imported from an upstream source (story 6.4: the same under
+/// `imported/`). Both are served at the binary's one path, the built one
+/// first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Source,
-    Binary { target: String, r_minor: String },
+    Binary {
+        target: String,
+        r_minor: String,
+        imported: bool,
+    },
 }
 
 /// The kind of a stored file name for `package` `version`, if it is one.
 pub fn file_kind(package: &str, version: &str, filename: &str) -> Option<FileKind> {
     let expected = source_filename(package, version);
-    match filename.split('/').collect::<Vec<_>>()[..] {
-        [f] if f == expected => Some(FileKind::Source),
-        [t, r, f] if f == expected && is_target(t) && is_r_minor(r) => Some(FileKind::Binary {
+    let binary = |t: &str, r: &str, imported| {
+        (is_target(t) && is_r_minor(r)).then(|| FileKind::Binary {
             target: t.to_owned(),
             r_minor: r.to_owned(),
-        }),
+            imported,
+        })
+    };
+    match filename.split('/').collect::<Vec<_>>()[..] {
+        [f] if f == expected => Some(FileKind::Source),
+        [t, r, f] if f == expected => binary(t, r, false),
+        [t, r, d, f] if f == expected && d == IMPORTED_DIR => binary(t, r, true),
         _ => None,
     }
+}
+
+/// The stored name of the binary of `package` `version` for `target` and
+/// `r_minor` imported from an upstream source (story 6.4).
+pub fn imported_filename(package: &str, version: &str, target: &str, r_minor: &str) -> String {
+    format!(
+        "{target}/{r_minor}/{IMPORTED_DIR}/{}",
+        source_filename(package, version)
+    )
 }
 
 fn refuse(code: &str, message: impl Into<String>) -> TypeError {
@@ -574,7 +599,9 @@ impl RepoType for CranType {
                     format!("pkg:cran/{}@{}", up.package, up.version),
                 )
             }
-            FileKind::Binary { target, r_minor } => {
+            FileKind::Binary {
+                target, r_minor, ..
+            } => {
                 // `Built: R 4.5.1; x86_64-pc-linux-gnu; …`
                 let Some(built) = built.as_deref().filter(|b| b.starts_with("R ")) else {
                     return Err(refuse(
@@ -652,10 +679,16 @@ impl RepoType for CranType {
         {
             extra[registry_repo::proxy::PUBLISHED_FACT] = json!(at);
         }
-        if let Some(FileKind::Binary { target, r_minor }) =
-            file_kind(&a.package, &a.version, &a.filename)
+        if let Some(FileKind::Binary {
+            target,
+            r_minor,
+            imported,
+        }) = file_kind(&a.package, &a.version, &a.filename)
         {
             extra["binary"] = json!({ "target": target, "r_minor": r_minor });
+            if imported {
+                extra["binary"]["imported"] = json!(true);
+            }
         }
         let mut facts = json!({
             "purl": a.purl,
@@ -680,14 +713,32 @@ impl RepoType for CranType {
         files: &[MemberFileView],
     ) -> Result<Vec<Doc>, TypeError> {
         let mut sources: Vec<&MemberFileView> = Vec::new();
+        // Story 6.4: one binary per (target, R minor, version), the built
+        // one over an imported one (which stays stored, not listed).
         let mut binaries: BTreeMap<(String, String), Vec<&MemberFileView>> = BTreeMap::new();
+        let mut imported: BTreeMap<(String, String), Vec<&MemberFileView>> = BTreeMap::new();
         for f in files {
             match file_kind(package, &f.version, &f.filename) {
                 Some(FileKind::Source) => sources.push(f),
-                Some(FileKind::Binary { target, r_minor }) => {
-                    binaries.entry((target, r_minor)).or_default().push(f)
-                }
+                Some(FileKind::Binary {
+                    target,
+                    r_minor,
+                    imported: false,
+                }) => binaries.entry((target, r_minor)).or_default().push(f),
+                Some(FileKind::Binary {
+                    target,
+                    r_minor,
+                    imported: true,
+                }) => imported.entry((target, r_minor)).or_default().push(f),
                 None => {}
+            }
+        }
+        for (key, fs) in imported {
+            let built = binaries.entry(key).or_default();
+            for f in fs {
+                if !built.iter().any(|b| b.version == f.version) {
+                    built.push(f);
+                }
             }
         }
         let mut docs = Vec::new();
@@ -771,6 +822,20 @@ impl RepoType for CranType {
 
     fn upstream(&self) -> Option<&dyn UpstreamCodec> {
         Some(&CranCodec)
+    }
+
+    /// Story 6.4: a built binary's name falls back to the imported binary
+    /// of the same package, version, target and R minor.
+    fn alternates(&self, filename: &str) -> Vec<String> {
+        let Some((dir, file)) = filename.rsplit_once('/') else {
+            return Vec::new();
+        };
+        match dir.split('/').collect::<Vec<_>>()[..] {
+            [t, r] if is_target(t) && is_r_minor(r) && file.ends_with(".tar.gz") => {
+                vec![format!("{t}/{r}/{IMPORTED_DIR}/{file}")]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// `Rcpp` and `rcpp` are distinct names to R, but CRAN refuses a new

@@ -11,7 +11,7 @@
 use crate::settings::RepoSettings;
 use crate::types::{RepoType, UpstreamCodec, UpstreamEntry};
 use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
-use crate::{Repos, Served};
+use crate::{Repos, Served, Uploaded};
 use registry_blob::ByteRange;
 use registry_lifecycle::Source;
 use registry_store::kinds::{fetch_job, seed_job, seed_package_job};
@@ -2111,6 +2111,84 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// E06 story 6.4: a document of an upstream binary import source (its
+    /// binary `PACKAGES`), at most `max` bytes; `None` when it has none.
+    /// A GET with no body: nothing of the registry's is sent (INV-10).
+    pub async fn import_doc(&self, base: &str, url: &str, max: u64) -> Result<Option<Vec<u8>>> {
+        self.upstream.get_doc(base, url, max, None).await
+    }
+
+    /// E06 story 6.4 (R9): fetches the binary at `url` of the import
+    /// source at `base` and stages it in the proxy `repo` as `names`
+    /// (package, version, stored file name) through the full gate: the
+    /// type validates it, the required adapters scan it and the policy
+    /// decides (a proxied artifact: never basis `derived`, OQ-21). The
+    /// bytes must match the source's `md5` (its `MD5sum`), checked as they
+    /// stream into staging; a mismatch, or no usable checksum, stages
+    /// nothing (`proxy.upstream_digest_mismatch`). A GET with no body.
+    pub async fn import_binary(
+        &self,
+        repo: &Repository,
+        base: &str,
+        url: &str,
+        md5: &str,
+        names: (&str, &str, &str),
+        prio: i64,
+    ) -> Result<Uploaded> {
+        if repo.kind != RepoKind::Proxy {
+            return Err(kind_mismatch(repo));
+        }
+        let t = self.repo_type(repo)?;
+        let refused = |problem: &str| {
+            Error::new(
+                RegistryCode::ProxyUpstreamDigestMismatch,
+                "the import source's bytes differ from what its index says",
+            )
+            .with_detail(json!({ "upstream": crate::upstream::redact(url), "problem": problem }))
+        };
+        let Some(check) = t
+            .upstream()
+            .and_then(|c| c.fetch_check(&json!({ "MD5sum": md5 })))
+        else {
+            return Err(refused("the index gives no usable MD5sum"));
+        };
+        let (body, _) = self.upstream.get_stream(base, url).await?;
+        let state = Arc::new(Mutex::new(Some(check)));
+        let body: registry_blob::ByteStream = {
+            use futures_util::StreamExt;
+            let state = state.clone();
+            Box::pin(body.map(move |chunk| {
+                if let Ok(b) = &chunk
+                    && let Some(c) = state.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    c.update(b);
+                }
+                chunk
+            }))
+        };
+        let staged = self.blobs.stage(body, self.max_upload).await?;
+        let check = state.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(c) = check
+            && let Err(why) = c.finish()
+        {
+            self.blobs.discard(staged).await;
+            return Err(refused(&why.to_string()));
+        }
+        let blob = self.blobs.promote(staged, None).await?;
+        self.ingest(
+            &Principal::scheduler(),
+            repo,
+            &t,
+            &blob,
+            names,
+            Source::Import,
+            prio,
+            false,
+            None,
+        )
+        .await
     }
 
     /// A download from a proxy repository: decided files go through

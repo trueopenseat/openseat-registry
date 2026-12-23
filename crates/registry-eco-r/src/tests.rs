@@ -464,3 +464,112 @@ fn routes_cover_the_cran_layout() {
         "no route uploads a binary"
     );
 }
+
+/// Story 6.4: an imported binary's stored name is its own (beside a built
+/// one), validated as a binary; the canonical name falls back to it.
+#[test]
+fn an_imported_binary_is_stored_apart_and_served_behind_the_built_name() {
+    let file = imported_filename("acmeutils", "1.2.0", "ubuntu-24.04-x86_64", "4.5");
+    assert_eq!(
+        file,
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.2.0.tar.gz"
+    );
+    assert_eq!(
+        file_kind("acmeutils", "1.2.0", &file),
+        Some(FileKind::Binary {
+            target: "ubuntu-24.04-x86_64".into(),
+            r_minor: "4.5".into(),
+            imported: true,
+        })
+    );
+    let (v, f) = judge(
+        "acmeutils",
+        "1.2.0",
+        &file,
+        binary_package("acmeutils", "1.2.0", "4.5.1"),
+    )
+    .unwrap();
+    assert_eq!(v.media_type, BINARY_MEDIA_TYPE);
+    assert_eq!(f["extra"]["binary"]["imported"], true);
+    // A source under the imported name is no binary.
+    let e = judge(
+        "acmeutils",
+        "1.2.0",
+        &file,
+        source_package("acmeutils", "1.2.0", ""),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "cran.field_missing");
+    for bad in [
+        "ubuntu-24.04-x86_64/4.5/other/acmeutils_1.2.0.tar.gz",
+        "ubuntu-24.04-x86_64/45/imported/acmeutils_1.2.0.tar.gz",
+        "imported/acmeutils_1.2.0.tar.gz",
+    ] {
+        assert_eq!(file_kind("acmeutils", "1.2.0", bad), None, "{bad}");
+    }
+    let t = CranType::new();
+    assert_eq!(
+        t.alternates("ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz"),
+        std::slice::from_ref(&file)
+    );
+    for none in [
+        "acmeutils_1.2.0.tar.gz",
+        file.as_str(),
+        "ubuntu-24.04-x86_64/45/acmeutils_1.2.0.tar.gz",
+    ] {
+        assert!(t.alternates(none).is_empty(), "{none}");
+    }
+}
+
+/// Story 6.4 crit 3: per (target, R minor, version) the built binary is
+/// listed over an imported one; an imported binary of a version with no
+/// built one is listed, and the newest version wins as before.
+#[test]
+fn the_listing_takes_the_built_binary_over_the_imported_one() {
+    let t = CranType::new();
+    let ctx = RenderCtx {
+        base_path: "/acme/cran".into(),
+        public_url: "https://r.example".into(),
+        repo_id: String::new(),
+        params: Default::default(),
+        upstream_index: None,
+    };
+    let bin = |files: &[MemberFileView], key: &str| -> Option<String> {
+        t.render_package(&ctx, "acmeutils", files)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.key == key)
+            .map(|d| String::from_utf8_lossy(&d.bytes).into_owned())
+    };
+    let key = "bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib/PACKAGES";
+    let built = view(
+        "1.2.0",
+        "ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz",
+        false,
+        hosted_facts("1.2.0", "built"),
+    );
+    let imported = view(
+        "1.2.0",
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.2.0.tar.gz",
+        false,
+        hosted_facts("1.2.0", "imported"),
+    );
+    let only = bin(std::slice::from_ref(&imported), key).unwrap();
+    assert!(only.contains("MD5sum: imported\n"), "{only}");
+    for files in [
+        vec![imported.clone(), built.clone()],
+        vec![built.clone(), imported.clone()],
+    ] {
+        let both = bin(&files, key).unwrap();
+        assert!(both.contains("MD5sum: built\n"), "{both}");
+        assert!(!both.contains("imported"), "{both}");
+    }
+    let newer = view(
+        "1.3.0",
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.3.0.tar.gz",
+        false,
+        hosted_facts("1.3.0", "newer"),
+    );
+    let both = bin(&[built, imported, newer], key).unwrap();
+    assert!(both.contains("Version: 1.3.0\n"), "{both}");
+}

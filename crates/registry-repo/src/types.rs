@@ -1814,6 +1814,14 @@ pub trait RepoType: Send + Sync + 'static {
     fn keeps_upstream_meta(&self) -> bool {
         false
     }
+    /// Native only (E06 story 6.4): the stored file names a download of
+    /// `filename` falls back to, in order, when the repository has no
+    /// file of that name (`artifact.not_found`; any other answer, a
+    /// quarantine, is final). The `cran` type serves an imported binary
+    /// behind the canonical name of a built one. None by default.
+    fn alternates(&self, _filename: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Native only (code review 9.2 F344, amended): the keys of a fetched
     /// file's kept upstream metadata that name its bytes (Julia: `uuid`,
     /// `git_tree_sha1`, `registry`). A live view reads the upstream's
