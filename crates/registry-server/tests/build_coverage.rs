@@ -847,7 +847,10 @@ async fn a_lost_replan_after_a_retry_is_planned_by_the_next_sweep() {
 
 /// Story 6.3 review (B5): a build dead for infrastructure on an R minor
 /// (or image) no longer configured is not queued again (no runner would
-/// lease it); configured again, it is.
+/// lease it); configured again, it is. Since story 6.5 the `build.scope`
+/// pass also queues it once when its minor comes back, so the scheduled
+/// retry is shown on its next death, with that pass over (code review 6.5
+/// V1).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dead_build_no_longer_configured_is_not_retried() {
     let _serial = SERIAL.lock().await;
@@ -897,6 +900,31 @@ async fn a_dead_build_no_longer_configured_is_not_retried() {
         };
         let jobs = wait_builds(&reg, 30, |j| r45(j)["state"] == "queued").await;
         assert_eq!(r45(&jobs)["attempts"], 0);
+        quiet(&reg).await;
+        let key = r45(&jobs)["idempotency_key"].clone();
+        let retries = async || {
+            let state = reg.state();
+            let all = registry_store::BuildRepo::build_subjects(&state.store, None);
+            let all = all.await.unwrap();
+            all.iter().find(|s| key == s.cache_key).unwrap().retries
+        };
+        let before = retries().await;
+        // Dead again on the minor configured now: only the retry sweep
+        // queues it from here.
+        let (runner, _w2) = sched::runner(&reg, &bad, &["4.5"]).await;
+        let until = Instant::now() + Duration::from_secs(60);
+        while retries().await == before {
+            assert!(Instant::now() < until, "never retried: {before} retries");
+            // Fails what is queued; a dead build waits for the sweep.
+            if r45(&reg.jobs("build").await)["state"] != "dead" {
+                runner.run_once("1s").await.unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        let scope = reg.jobs("build.scope").await;
+        assert!(scope.iter().all(|j| j["state"] == "done"), "{scope:#?}");
+        drop(runner);
         reg.stop().await;
     }
 }

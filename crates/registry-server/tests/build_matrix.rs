@@ -14,7 +14,10 @@
 //!   is built and nothing else;
 //! - a target added to a registry holding published packages gets their
 //!   builds, page by page, once;
-//! - a target's own `max_concurrent`.
+//! - a target's own `max_concurrent`;
+//! - an image replaced under a target: its queued builds are cancelled and
+//!   planned on the new one; a scheduler that lost its lease cancels
+//!   nothing.
 //!
 //! The image digests are made up (`registry.invalid`).
 
@@ -807,6 +810,163 @@ async fn a_target_at_its_cap_leaves_room_for_another() {
                 .count()
         };
         assert_eq!((n(X86), n(ARM)), (1, 3), "{leased:#?}");
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.5 V2: the digest of a target and R minor replaced. What
+/// waits for the old image is cancelled (no runner of the new one would
+/// lease it) and planned on the new one; the other target is untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_image_moves_its_queued_builds() {
+    for b in backends() {
+        let (reg, _, text) =
+            sched::start_config(b, &matrix("", &[(X86, ""), (ARM, "")]), None).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
+        wait_builds(&reg, 30, |j| j.len() == 2).await;
+        quiet(&reg).await;
+        let new = format!("registry.invalid/fake-r@sha256:{:064}", 99);
+        let replaced = text.replace(&image(ARM), &new);
+        assert_ne!(text, replaced);
+        let reg = reg.restart(&replaced).await;
+        let jobs = wait_builds(&reg, 30, |j| on(j, ARM, "acmeutils").len() == 2).await;
+        quiet(&reg).await;
+        let digest = |image: &str| image.rsplit_once('@').unwrap().1.to_owned();
+        for (image, state) in [(image(ARM), "dead"), (new, "queued")] {
+            let j = on(&jobs, ARM, "acmeutils")
+                .into_iter()
+                .find(|j| j["payload"]["image_digest"] == digest(&image))
+                .unwrap_or_else(|| panic!("no build on {image}: {jobs:#?}"));
+            assert_eq!(j["state"], state, "{j}");
+            assert_eq!(cancelled(j), state == "dead", "{j}");
+        }
+        assert_eq!(state(&jobs, X86, "acmeutils"), "queued");
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.5 V4: the scheduler applies its scope under its fence. One
+/// that lost the lease cancels nothing a newer one, with another
+/// configuration, planned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduler_that_lost_its_lease_cancels_nothing() {
+    use registry_server::scheduler::apply_build_scope;
+    use registry_store::{JobRepo, LeaseRepo, LifecycleRepo};
+    use registry_types::time::now_ms;
+    use std::sync::atomic::Ordering;
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
+        let state = reg.state();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        // Another process takes the lease and holds it for an hour.
+        let newer = loop {
+            let store = &state.store;
+            store
+                .release_lease("scheduler", &state.instance, now_ms())
+                .await
+                .unwrap();
+            let got = store
+                .acquire_lease("scheduler", "newer", 3_600_000, now_ms())
+                .await
+                .unwrap();
+            if let Some(l) = got {
+                break l;
+            }
+            assert!(std::time::Instant::now() < until, "the lease never came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        while state.scheduler_active.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < until, "never stood down");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.scheduler_fencing.load(Ordering::SeqCst) < newer.fencing);
+        // It wants more, and planned it.
+        let cap = registry_worker_kit::build::capability(ARM, "4.5", "sha256:newer");
+        let mut ob = registry_store::Outbox::new();
+        ob.job(registry_store::kinds::build_job(
+            "build:newer",
+            registry_blob::digest_of(b"newer"),
+            POOL,
+            &cap,
+            json!({}),
+            60_000,
+            60,
+            false,
+        ));
+        state.store.write_outbox(ob, now_ms()).await.unwrap();
+        let queued = async || {
+            let j = state.store.job_by_key("build", "build:newer").await;
+            j.unwrap().unwrap().state == registry_types::JobState::Queued
+        };
+        apply_build_scope(&state).await;
+        assert!(queued().await, "fenced out: nothing is cancelled");
+        // The same call under the lease in force does cancel it.
+        state
+            .scheduler_fencing
+            .store(newer.fencing, Ordering::SeqCst);
+        apply_build_scope(&state).await;
+        assert!(!queued().await);
+        drop(state);
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.5 V5, V6: a run of the pass leaves a scope another
+/// configuration recorded as it is, and a source it cannot plan gets a plan
+/// of its own instead of being skipped or stopping the pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
+    use registry_store::{BuildScope, JobRepo};
+    use sqlx::Connection;
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "good", "1.0", "").await;
+        let bad = publish(&reg, "internal-r", "badpkg", "1.0", "").await;
+        wait_builds(&reg, 30, |j| j.len() == 2).await;
+        let (x86, _w, _) = runner(&reg, "x86", AMD, &[X86]).await;
+        for _ in 0..2 {
+            x86.run_once("5s").await.unwrap().unwrap();
+        }
+        quiet(&reg).await;
+        let state = reg.state();
+        let mut job = state
+            .store
+            .job_by_key("build.scope", "build.scope")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pass = BuildScope::of(job.result.as_ref()).unwrap();
+        pass.complete = false;
+        // badpkg's key cannot be read: planning it fails.
+        let mut conn = common::writable_db(&reg).await;
+        let n = sqlx::query("UPDATE build_keys SET failure = '{' WHERE package = 'badpkg'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(n.rows_affected(), 1);
+        conn.close().await.unwrap();
+
+        job.result = Some(pass.to_json());
+        let ob = state.builds.scope_pass(&job).await.unwrap();
+        let replans: Vec<&Value> = ob
+            .jobs
+            .iter()
+            .filter(|j| j.kind == "build.plan")
+            .map(|j| &j.payload["decision_id"])
+            .collect();
+        assert_eq!(replans, [&json!(bad)], "its own plan, with retries");
+        let after = BuildScope::of(ob.result.as_ref()).unwrap();
+        assert!(after.complete, "the pass went on to the end");
+
+        // Recorded by a scheduler with another configuration.
+        pass.scope = vec!["build:rhel-8-arm64:4.5:sha256:other".into()];
+        job.result = Some(pass.to_json());
+        let ob = state.builds.scope_pass(&job).await.unwrap();
+        assert!(ob.jobs.is_empty(), "{:?}", ob.jobs);
+        assert_eq!(ob.result, job.result, "left as it is");
+        drop(state);
         reg.stop().await;
     }
 }
