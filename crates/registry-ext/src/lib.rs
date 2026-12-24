@@ -62,6 +62,16 @@ pub const FACT_KEYS: &[&str] = &[
 /// Per-function limits (host-api-v1 Limits). Defaults may be raised within
 /// api 1, never lowered; an operator sets them per type, below
 /// [`ExtLimits::caps`].
+///
+/// Can a loaded host report `ext.limit_exceeded` for a script that did
+/// nothing wrong? Yes, but only for the wall clock. It is time passed from
+/// when the evaluation starts running, not CPU time, so a host too busy to
+/// run a started evaluation for the rest of its limit ends it as
+/// `wall_clock limit`. (An evaluation the host never started within 5 s is
+/// `request.busy`.) It is the machine's fault, never a verdict: a top-level
+/// 503, no `rejected` decision, and the same request may be retried. The
+/// tick, heap, result and read limits are counted and do not depend on
+/// load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtLimits {
     pub load: Limits,
@@ -983,8 +993,11 @@ mod tests {
         let e = StarlarkType::try_load_in(&Pool::new(4), "spin.star", spin, l).unwrap_err();
         assert_eq!(e.fault, Some(RegistryCode::ExtLimitExceeded), "{e}");
         // A script that is wrong is the script's.
-        let e = StarlarkType::try_load_in(&Pool::new(4), "bad.star", "x = (", ExtLimits::default())
-            .unwrap_err();
+        // (Under a wall clock no loaded machine reaches: this is not about
+        // it.)
+        let mut l = ExtLimits::default();
+        l.load.wall = Duration::from_secs(60);
+        let e = StarlarkType::try_load_in(&Pool::new(4), "bad.star", "x = (", l).unwrap_err();
         assert_eq!(e.fault, None, "{e}");
     }
 

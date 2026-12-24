@@ -4,13 +4,15 @@
 //! closed on — the machine's (wall clock, a full pool) told apart from the
 //! script's.
 
-use registry_ext::policy::{Answer, PolicyLimits, PolicyLoadError, PolicyScript, Pool};
+mod budget;
+
+use registry_ext::policy::{Answer, PolicyLoadError, PolicyScript, Pool};
 use registry_types::RegistryCode;
 use serde_json::json;
 use std::time::Duration;
 
 fn load(text: &str) -> Result<PolicyScript, PolicyLoadError> {
-    PolicyScript::load_in(&Pool::new(4), text, PolicyLimits::default())
+    PolicyScript::load_in(&Pool::new(4), text, budget::policy())
 }
 
 fn script(body: &str) -> PolicyScript {
@@ -148,7 +150,7 @@ fn failures_are_faults_and_only_the_wall_clock_is_transient() {
         assert_eq!(f.code, RegistryCode::ExtBadResult, "{ret}: {f:?}");
         assert!(!f.transient);
     }
-    let mut limits = PolicyLimits::default();
+    let mut limits = budget::policy();
     // Ticks are reached long before this wall clock on any machine.
     limits.decide.wall = Duration::from_secs(60);
     let spins_ticks = PolicyScript::load_in(
@@ -162,7 +164,7 @@ fn failures_are_faults_and_only_the_wall_clock_is_transient() {
     assert!(f.message.contains("ticks"), "{}", f.message);
     assert!(!f.transient);
     // A wall clock far below the ticks one is passed first on any machine.
-    let mut limits = PolicyLimits::default();
+    let mut limits = budget::policy();
     limits.decide.ticks = u64::MAX;
     limits.decide.wall = Duration::from_millis(1);
     let slow = PolicyScript::load_in(
@@ -180,7 +182,7 @@ fn failures_are_faults_and_only_the_wall_clock_is_transient() {
 #[test]
 fn a_full_pool_is_the_machines_fault() {
     let pool = Pool::new(1);
-    let mut limits = PolicyLimits::default();
+    let mut limits = budget::policy();
     limits.decide.ticks = u64::MAX;
     limits.decide.wall = Duration::from_secs(5);
     let slow = std::sync::Arc::new(
@@ -194,7 +196,7 @@ fn a_full_pool_is_the_machines_fault() {
     let quick = PolicyScript::load_in(
         &pool,
         "policy(api = 1)\ndef decide(ctx):\n    return allow\n",
-        PolicyLimits::default(),
+        budget::policy(),
     )
     .unwrap();
     let busy = {
@@ -224,7 +226,7 @@ fn a_full_pool_is_the_machines_fault() {
 fn load_limits_are_named_and_only_the_wall_clock_is_transient() {
     let heavy =
         "policy(api = 1)\nX = [i for i in range(100000000)]\ndef decide(ctx):\n    return allow\n";
-    let mut limits = PolicyLimits::default();
+    let mut limits = budget::policy();
     limits.load.wall = Duration::from_secs(60);
     match PolicyScript::load_in(&Pool::new(1), heavy, limits) {
         Err(PolicyLoadError::Invalid(m)) => {
@@ -233,7 +235,7 @@ fn load_limits_are_named_and_only_the_wall_clock_is_transient() {
         }
         other => panic!("{other:?}"),
     }
-    let mut limits = PolicyLimits::default();
+    let mut limits = budget::policy();
     limits.load.ticks = u64::MAX;
     limits.load.heap = u64::MAX;
     limits.load.wall = Duration::from_millis(1);

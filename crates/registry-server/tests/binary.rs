@@ -645,7 +645,10 @@ fn check_loads_extension_types_like_serve() {
     std::fs::write(
         &good,
         format!(
-            "[server]\nlisten = \"127.0.0.1:0\"\n[extensions.repo_types.stubstar]\nscript = {:?}\n",
+            // The load's wall clock at its cap: on a loaded machine the
+            // shipped 500 ms can pass while the script does nothing wrong.
+            "[server]\nlisten = \"127.0.0.1:0\"\n[extensions.repo_types.stubstar]\nscript = {:?}\n\
+             [extensions.repo_types.stubstar.limits.load]\nwall = \"2s\"\n",
             script.to_str().unwrap()
         ),
     )
