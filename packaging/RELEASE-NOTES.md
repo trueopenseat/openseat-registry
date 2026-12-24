@@ -43,12 +43,17 @@
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
   `max_concurrent` per target. This is the registry side only, tested
-  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone. An image digest used for two targets or R minors is now refused
+  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
-  the configuration are cancelled instead of waiting for good, and
-  published packages are planned again once when the configured targets
-  grow, also on the first start of this version: packages published before
-  builds were enabled get binaries then. See README.md, "Build targets".
+  the configuration are cancelled instead of waiting for good. When the
+  configured targets grow, and on the first start of this version, hosted
+  packages published before are planned again once: those published before
+  builds were enabled get binaries then. In a proxy that covers only
+  packages already requested for the target and R minor; a new target's
+  ranked packages follow with the next day's ranking. A result, built or
+  failed, from a runner of another architecture than its target's is
+  refused and records nothing. See README.md, "Build targets".
 
 ### Known limitations
 

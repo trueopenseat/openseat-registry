@@ -620,7 +620,7 @@ knows eight: `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and `rhel-8`, each
 **What this version builds.** The registry plans, leases, checks and serves
 all eight targets. The runner of this version installs system requirements
 with `apt-get` only and does not report its host's architecture. So an
-arm64 result is refused (it names no platform), and a `rhel-*` package with
+arm64 result, built or failed, is refused (it names no platform), and a `rhel-*` package with
 system requirements fails. Real builds have run for `ubuntu-24.04-x86_64`
 only. Leave the other entries out, or `enabled = false`,
 until your runner's release notes say it builds them.
@@ -653,22 +653,35 @@ is not published over the file already there (until story 6.7).
 leased at once, under `[build] max_concurrent` of the installation. Set it
 on a target whose queue would otherwise hold every slot.
 
+**Pools.** A changed `pool` applies to builds queued from then on. Builds
+that wait already stay in the old pool; switching the target off and on
+again moves them.
+
 **Architectures.** A runner only ever leases the targets it is configured
 for, so give an arm64 host's token the arm64 pools only and configure its
-arm64 targets only. The registry does not rely on that. A built result
-names the platform it was built on (`provenance.engine`, for example
+arm64 targets only. The registry does not rely on that. A result, built
+or failed, names the platform it ran on (`provenance.engine`, for example
 `podman 5.0.3, rootless, linux/arm64`), and a binary names its own. When
 either is not the target's, the result is refused (`400
-jobs.result_invalid`), nothing is recorded or published, and the build is
-retried as an infrastructure failure. Emulated builds are not supported.
+jobs.result_invalid`), nothing is recorded or published (a failure does not
+enter the negative cache), and the build is retried as an infrastructure
+failure. A runner from before this version names no platform: its results,
+built or failed, are accepted for `-x86_64` targets and refused for
+`-arm64` ones. Emulated builds are not supported.
+
+A build refused this way fails with `last_error` `lease expired`, and it is
+retried for as long as the runner is misconfigured. The cause is in the
+registry's log (`build.platform_refused`, with the job and the runner) and
+in the runner's (`jobs.result_invalid`): take the target out of that
+runner's configuration.
 
 **Switching a target off.** Set `enabled = false` (or remove the entry) and
 restart. From the scheduler's first sweep:
 
 - nothing new is planned, ranked, imported or retried for it;
 - its builds that wait for a runner are cancelled: `dead`, with
-  `last_error` `build.out_of_scope`. They are no failures and are not
-  negative-cached;
+  `last_error` `build.out_of_scope`, their number logged per target
+  (`build.cancelled`). They are no failures and are not negative-cached;
 - a build already running finishes, and its binary is published;
 - every binary it has stays listed and served, and quarantines go on
   holding them;
@@ -677,20 +690,36 @@ restart. From the scheduler's first sweep:
 The same happens to an R minor removed from a target's images, and to
 builds planned on an image digest that was replaced.
 
-**Switching it on again**, or adding a target or R minor, plans every
-published hosted package again, and each proxy package with a recorded
-request (on demand or ranked). What is missing is built; what was built, or
-failed, is not built again. The pass runs once per change, in pages
-(`build.scope` under `GET /api/v1/jobs`), also after the upgrade to this
-version. Packages that enter a proxy's ranking while the target is off are
-requested for it by the next day's ranking.
+A tier taken out of `[build] policy` is different: nothing more is planned
+for it, but builds it queued already stay queued. A tier added applies to
+what is asked for or ranked from then on.
+
+**Switching it on again**, or adding a target or R minor, plans the
+published packages again:
+
+- in a hosted repository, every published package;
+- in a proxy, the packages with a recorded request (on demand or ranked)
+  for that target and R minor.
+
+What is missing is built; what was built, or failed, is not built again.
+The pass runs once per change, in pages (`build.scope` under `GET
+/api/v1/jobs`), also after the upgrade to this version.
+
+A request names one target and one R minor. So a target or R minor that is
+new to the installation has none yet, and the pass plans nothing for it in
+a proxy. The proxy's ranked packages are requested for it by the next UTC
+day's ranking, and any other package when a client first asks for its
+binary there. The same holds for packages that enter a proxy's ranking
+while the target is off.
 
 **Rolling restarts and upgrades.** A switch is complete once every node
 runs the new configuration. Until then a node with the old one may still
 plan for the target; the new scheduler cancels it. Upgrade every node
 before adding a target other than `ubuntu-24.04-x86_64`: an older node
 refuses the configuration, and one that takes a runner's result does not
-check its architecture.
+check its architecture. If an older node was the scheduler after a pass had
+finished, packages published in that time have no build for the new target:
+switch the target off, restart, and on again to plan everything once more.
 
 ## Binary import (E06 story 6.4)
 
