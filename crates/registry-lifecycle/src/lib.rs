@@ -214,16 +214,17 @@ pub struct Lifecycle<S> {
     rescan: RescanCfg,
     /// Runs `[decide]` scripts (E04 story 4.4); none by default.
     scripts: Arc<dyn DecideRunner>,
-    /// Jobs enqueued in the transaction that publishes a decision (E06:
-    /// the build plan of a hosted R source); none by default.
+    /// What is queued in the transaction that makes a decision available
+    /// (E06: the build plan of an R source); nothing by default.
     publish_jobs: PublishJobs,
 }
 
-/// The jobs to enqueue with a decision's publication, or its quarantine
-/// (E06 story 6.2: the binaries built with it are held), given the decision
-/// in the state the transition leaves it in (see [`Lifecycle::publish_jobs`]).
-pub type PublishJobs =
-    Arc<dyn Fn(&Repository, &Decision) -> Vec<registry_store::NewJob> + Send + Sync>;
+/// What to write with a decision's publication, its unyank (story 6.5,
+/// ruling F481) or its quarantine (E06 story 6.2: the binaries built with
+/// it are held), given the decision in the state the transition leaves it
+/// in (see [`Lifecycle::publish_jobs`]): jobs, or a write that queues one
+/// when the store, read in the same transaction, says so (ruling F484).
+pub type PublishJobs = Arc<dyn Fn(&Repository, &Decision) -> Outbox + Send + Sync>;
 
 /// The rescan throttle (config-schema.json `[rescan]`, AD-62).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,13 +356,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             on_released_clean: Arc::new(|_| {}),
             rescan: RescanCfg::default(),
             scripts: Arc::new(policy::NoScripts),
-            publish_jobs: Arc::new(|_, _| Vec::new()),
+            publish_jobs: Arc::new(|_, _| Outbox::new()),
         }
     }
 
-    /// Jobs to enqueue in the same transaction as each publication
-    /// (`allow`, `approve`, `clear`) of a decision that is not derived
-    /// (E06: a hosted R source's `build.plan`).
+    /// What to write in the same transaction as each publication (`allow`,
+    /// `approve`, `clear`), unyank and quarantine of a decision that is not
+    /// derived (E06: an R source's `build.plan`).
     #[must_use]
     pub fn publish_jobs(mut self, f: PublishJobs) -> Self {
         self.publish_jobs = f;
@@ -3427,7 +3428,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         state: DecisionState::Published,
                         ..d.clone()
                     };
-                    ob.jobs.extend((self.publish_jobs)(repo, &after));
+                    ob.extend((self.publish_jobs)(repo, &after));
                 }
                 MembershipOp::Open {
                     id: m,
@@ -3469,7 +3470,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         state: DecisionState::Quarantined,
                         ..d.clone()
                     };
-                    ob.jobs.extend((self.publish_jobs)(repo, &after));
+                    ob.extend((self.publish_jobs)(repo, &after));
                 }
                 MembershipOp::Close { event: e }
             }
@@ -3483,6 +3484,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let close = ob.event(removed("yank_reopen"));
                 let m = MembershipId::new();
                 let open = ob.event(added(m, yanked));
+                // E06 story 6.5 (ruling F481): a yanked source is not
+                // planned (its own publication, a pass or a re-plan may
+                // have found it so), and packages that need it watch it as
+                // missing. Both are planned from here, in this commit.
+                if !yanked && d.derived_from.is_none() {
+                    let after = Decision {
+                        state: DecisionState::Published,
+                        ..d.clone()
+                    };
+                    ob.extend((self.publish_jobs)(repo, &after));
+                }
                 MembershipOp::Reopen {
                     close_event: close,
                     id: m,

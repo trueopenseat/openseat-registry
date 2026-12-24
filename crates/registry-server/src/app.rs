@@ -775,9 +775,7 @@ pub async fn start_with_apis(
             names.get(ty).and_then(|t| t.normalise_name(n).ok())
         }))
         .publish_jobs(Arc::new(move |repo, d| {
-            registry_build::plan_job_for(&plan_cfg, repo, d)
-                .into_iter()
-                .collect()
+            registry_build::plan_on_publish(&plan_cfg, repo, d)
         }));
 
     policies_name_registered_adapters(&store, &lifecycle).await?;

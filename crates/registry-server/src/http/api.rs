@@ -1156,6 +1156,9 @@ async fn update_repo(
         )
         .repo(o.id, r.id),
     );
+    // E06 story 6.5: its sources are planned again when it gets binaries
+    // and is active again.
+    ob.extend(registry_build::on_repository_update(&r, &next));
     let saved = match &members {
         Some(ids) => {
             state
