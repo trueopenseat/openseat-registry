@@ -137,7 +137,8 @@ pub(crate) async fn enqueue(
     for from in requeue_from {
         sqlx::query(
             "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $6, payload = $2,
-                pool = $7, capabilities_required = $8, timeout_ms = $9, lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
+                pool = $7, capabilities_required = $8, timeout_ms = $9,
+                lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
                 last_error = NULL, updated_at = $1, revision = revision + 1
              WHERE kind = $3 AND idempotency_key = $4 AND state = $5",
         )
