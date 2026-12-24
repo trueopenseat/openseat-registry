@@ -9,7 +9,7 @@ use crate::model::{
     PARKED, PublishedBinary, ScopeEntered,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
-use registry_types::event::kind;
+use registry_types::event::{kind, priority};
 use registry_types::id::{DecisionId, JobId, RepoId};
 use registry_types::{DecisionState, Digest, JobState, Millis, Principal, PrincipalKind};
 use serde_json::{Value, json};
@@ -130,6 +130,23 @@ pub(crate) async fn apply(
                 .await
                 .map_err(map_error)?;
             }
+            BuildWrite::PlanIfScoped { repo, decision } => {
+                // Scopes are recorded in a `begin_write` transaction too:
+                // one recorded after this one commits starts a pass that
+                // finds the source published (ruling F484).
+                let (_, scope) = recorded_scope(tx).await?;
+                if scope.is_some_and(|s| !s.scope.is_empty()) {
+                    let job = crate::kinds::build_plan_job(*repo, *decision);
+                    super::jobs::enqueue(tx, &job, now).await?;
+                }
+            }
+            BuildWrite::RestartScope => {
+                let (_, scope) = recorded_scope(tx).await?;
+                if let Some(s) = scope.filter(|s| !s.scope.is_empty()) {
+                    super::jobs::enqueue(tx, &crate::kinds::build_scope_job(), now).await?;
+                    write_scope(tx, s.generation + 1, s.scope, false).await?;
+                }
+            }
         }
     }
     Ok(())
@@ -169,13 +186,11 @@ async fn subject(
     Ok(())
 }
 
-/// Records `scope` as the `build.scope` job's state and queues the job when
-/// sources are to be planned for it (whether it was).
-async fn record_scope(
+/// The `build.scope` job's state (`None`: no such job) and the scope it
+/// records.
+async fn recorded_scope(
     tx: &mut Transaction<'static, Any>,
-    scope: &[String],
-    now: Millis,
-) -> StoreResult<bool> {
+) -> StoreResult<(Option<String>, Option<BuildScope>)> {
     let row =
         sqlx::query("SELECT state, result FROM jobs WHERE kind = $1 AND idempotency_key = $2")
             .bind(kind::BUILD_SCOPE)
@@ -183,16 +198,49 @@ async fn record_scope(
             .fetch_optional(&mut **tx)
             .await
             .map_err(map_error)?;
-    if row.is_none() && scope.is_empty() {
+    let Some(row) = row else {
+        return Ok((None, None));
+    };
+    let result = json_opt(&row, "result")?;
+    Ok((Some(get(&row, "state")?), BuildScope::of(result.as_ref())))
+}
+
+/// Writes the state a pass starts from (or, `complete`, needs none for)
+/// into the `build.scope` job.
+async fn write_scope(
+    tx: &mut Transaction<'static, Any>,
+    generation: i64,
+    scope: Vec<String>,
+    complete: bool,
+) -> StoreResult<()> {
+    let state = BuildScope {
+        generation,
+        scope,
+        after: None,
+        complete,
+    };
+    sqlx::query("UPDATE jobs SET result = $1 WHERE kind = $2 AND idempotency_key = $3")
+        .bind(state.to_json().to_string())
+        .bind(kind::BUILD_SCOPE)
+        .bind(crate::kinds::BUILD_SCOPE_KEY)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    Ok(())
+}
+
+/// Records `scope` as the `build.scope` job's state and queues the job when
+/// sources are to be planned for it (whether it was).
+async fn record_scope(
+    tx: &mut Transaction<'static, Any>,
+    scope: &[String],
+    now: Millis,
+) -> StoreResult<bool> {
+    let (state, last) = recorded_scope(tx).await?;
+    if state.is_none() && scope.is_empty() {
         // Nothing was ever built here.
         return Ok(false);
     }
-    let state: Option<String> = row.as_ref().map(|r| get(r, "state")).transpose()?;
-    let result = match &row {
-        Some(r) => json_opt(r, "result")?,
-        None => None,
-    };
-    let last = BuildScope::of(result.as_ref());
     // Always a new one, also for a scope recorded before: a run still going
     // read an older generation, and its page is dropped when it completes
     // (`complete_job`; code review 6.5 E1).
@@ -210,22 +258,7 @@ async fn record_scope(
     if !shrank {
         super::jobs::enqueue(tx, &crate::kinds::build_scope_job(), now).await?;
     }
-    sqlx::query("UPDATE jobs SET result = $1 WHERE kind = $2 AND idempotency_key = $3")
-        .bind(
-            BuildScope {
-                generation,
-                scope: scope.to_vec(),
-                after: None,
-                complete: shrank,
-            }
-            .to_json()
-            .to_string(),
-        )
-        .bind(kind::BUILD_SCOPE)
-        .bind(crate::kinds::BUILD_SCOPE_KEY)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_error)?;
+    write_scope(tx, generation, scope.to_vec(), shrank).await?;
     Ok(!shrank)
 }
 
@@ -1227,12 +1260,15 @@ impl BuildRepo for SqlStore {
         let filter = if kept.is_empty() {
             String::new()
         } else {
-            let at: Vec<String> = (0..kept.len()).map(|i| format!("${}", i + 4)).collect();
+            let at: Vec<String> = (0..kept.len()).map(|i| format!("${}", i + 5)).collect();
             format!(" AND capabilities_required NOT IN ({})", at.join(", "))
         };
+        // Its band goes too: an enqueue only raises, so the plan that
+        // queues it again would otherwise leave it at the old one (ruling
+        // F482).
         let sql = format!(
             "UPDATE jobs SET state = 'dead', last_error = $1, result = $2, finished_at = $3,
-                not_before = $3, updated_at = $3, revision = revision + 1
+                not_before = $3, updated_at = $3, priority = $4, revision = revision + 1
              WHERE kind = 'build' AND state IN ('queued', 'failed'){filter}
              RETURNING capabilities_required"
         );
@@ -1245,7 +1281,8 @@ impl BuildRepo for SqlStore {
                 "{BUILD_OUT_OF_SCOPE}: its target, R minor or image is not configured now"
             ))
             .bind(json!({ "cancelled": { "reason": "out_of_scope" } }).to_string())
-            .bind(now);
+            .bind(now)
+            .bind(priority::BUILD_CANCELLED);
         for k in kept {
             q = q.bind(k);
         }

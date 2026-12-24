@@ -101,6 +101,10 @@ where
     build::a_rearmed_build_takes_its_new_pool(&open().await).await;
     build::a_dead_scope_pass_goes_on_from_its_cursor(&open().await).await;
     build::a_scope_recorded_during_a_run_is_not_written_over(&open().await).await;
+    build::a_scope_pass_restarts(&open().await).await;
+    build::plans_follow_the_recorded_scope(&open().await).await;
+    build::a_cancelled_build_loses_its_band(&open().await).await;
+    build::a_scope_and_a_publication_never_miss_each_other(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

@@ -479,7 +479,9 @@ so a reader can redo it.
 2. Provide runner capacity: rootless podman hosts running
    `openseat-registry-runner` for the target's pool (packaging/runner.toml
    .example). `[build] max_concurrent` caps the builds at once,
-   `daily_cpu_hours` the spend (unset: no budget).
+   `daily_cpu_hours` the spend of ranked builds and of the backlog a pass
+   queues ("Build targets"); hosted publications and on-demand requests are
+   built past it (unset: no budget).
 3. Wait for the day's `build.rank` (housekeeping queues it once a UTC day):
    it fetches up to `ranked_prefetch` ranked packages not yet held and
    plans each with its closure; the report's `ranked_tier` (and the
@@ -724,7 +726,9 @@ builds planned on an image digest that was replaced.
 
 A tier taken out of `[build] policy` is different: nothing more is planned
 for it, but builds it queued already stay queued. A tier added applies to
-what is asked for or ranked from then on.
+what is asked for or ranked from then on. Hosted packages published while
+`hosted` was out of the policy are not planned when it returns; switch a
+target off and on to plan them.
 
 **Switching it on again**, or adding a target or R minor, plans the
 published packages again:
@@ -734,8 +738,21 @@ published packages again:
   for that target and R minor.
 
 What is missing is built; what was built, or failed, is not built again.
-The pass runs once per change, in pages (`build.scope` under `GET
+One pass is made per change, in short runs (`build.scope` under `GET
 /api/v1/jobs`), also after the upgrade to this version.
+
+A package that was yanked, or in a repository that was read-only or
+archived, is planned when it is unyanked or the repository is active again.
+Setting a repository active plans every published package of the
+installation once more.
+
+Builds queued by this pass run after new publications and on-demand
+requests and before ranked builds (priority 63). They count against
+`daily_cpu_hours` and stop when it is spent. If hosted and on-demand builds
+use the whole budget every day, or always hold every slot, the backlog does
+not move: raise the budget or the cap until it has run. It is visible as
+queued `build` jobs with priority 63. Every published version is planned,
+not only the newest.
 
 A request names one target and one R minor. So a target or R minor that is
 new to the installation has none yet, and the pass plans nothing for it in
@@ -744,14 +761,17 @@ day's ranking, and any other package when a client first asks for its
 binary there. The same holds for packages that enter a proxy's ranking
 while the target is off.
 
-**Rolling restarts and upgrades.** A switch is complete once every node
-runs the new configuration. Until then a node with the old one may still
-plan for the target; the new scheduler cancels it. Upgrade every node
-before adding a target other than `ubuntu-24.04-x86_64`: an older node
-refuses the configuration, and one that takes a runner's result does not
-check its architecture. If an older node was the scheduler after a pass had
-finished, packages published in that time have no build for the new target:
-switch the target off, restart, and on again to plan everything once more.
+**Rolling restarts and upgrades.** A switch is complete once every node runs
+the new configuration. Until then a node with the old one may still plan for
+the target; the new scheduler cancels it. A package published on a node that
+has no target yet is still planned, by the node that schedules. Upgrade
+every node before adding a target other than `ubuntu-24.04-x86_64`: an older
+node refuses the configuration, and one that takes a runner's result does
+not check its architecture. If an older node was the scheduler after a pass
+had finished, packages published in that time have no build for the new
+target. Nor has a package that an older node unyanked, or whose repository
+an older node set active again. Once every node is upgraded, switch the
+target off, restart, and on again to plan everything once more.
 
 ## Binary import (E06 story 6.4)
 

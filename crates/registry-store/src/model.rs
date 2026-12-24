@@ -500,6 +500,18 @@ pub enum BuildWrite {
         before: Millis,
         scope: Vec<(String, String)>,
     },
+    /// Plan `decision` (`build.plan`) when the installation's recorded
+    /// scope ([`BuildScope`]) is not empty, read in this transaction: a
+    /// node that builds nothing itself published it, and the node that
+    /// schedules may (E06 story 6.5, ruling F484). Nothing is written
+    /// where nothing is built.
+    PlanIfScoped { repo: RepoId, decision: DecisionId },
+    /// The `build.scope` pass starts again from the first source, for the
+    /// scope recorded, as a new generation (a run in flight is dropped
+    /// when it completes). Nothing where no scope, or an empty one, is
+    /// recorded. A repository set active again (story 6.5, ruling F481):
+    /// a pass skipped its sources while it was not.
+    RestartScope,
 }
 
 /// A dependency key a parked build waits on.
