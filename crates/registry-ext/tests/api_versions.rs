@@ -4,8 +4,10 @@
 //! kit proves the pair with a test-only host at api 2 whose api 1 is N−1
 //! (`Apis::TEST_PAIR`; its api 2 drops `archive.list`).
 
-use registry_ext::policy::{PolicyLimits, PolicyLoadError, PolicyScript};
-use registry_ext::{Apis, ExtLimits, Pool, StarlarkType, kit};
+mod budget;
+
+use registry_ext::policy::{PolicyLoadError, PolicyScript};
+use registry_ext::{Apis, Pool, StarlarkType, kit};
 use registry_repo::types::{ArchiveReader, RepoType, UploadInput};
 use std::path::PathBuf;
 
@@ -18,7 +20,7 @@ fn text(rel: &str) -> String {
 }
 
 fn load(text: &str, apis: Apis) -> Result<StarlarkType, registry_ext::LoadError> {
-    StarlarkType::try_load_at(&Pool::shared(), "t.star", text, ExtLimits::default(), apis)
+    StarlarkType::try_load_at(&Pool::shared(), "t.star", text, budget::ext(), apis)
 }
 
 /// The stub at api N (2) and at api N−1 (1) both load on the pair host
@@ -153,7 +155,7 @@ fn policy_scripts_run_at_n_and_n_minus_1() {
         let e = PolicyScript::load_at(
             &Pool::shared(),
             &v1.replace("policy(api = 1)", &format!("policy(api = {api})")),
-            PolicyLimits::default(),
+            budget::policy(),
             apis,
         )
         .unwrap_err();
@@ -205,7 +207,7 @@ fn a_newer_policy_with_a_new_argument_is_refused_for_its_api() {
     let e = PolicyScript::load_at(
         &Pool::shared(),
         "policy(api = 3, newkey = 1)\n\ndef decide(ctx):\n    return allow\n",
-        PolicyLimits::default(),
+        budget::policy(),
         Apis::TEST_PAIR,
     )
     .unwrap_err();
@@ -308,7 +310,7 @@ fn a_newer_script_using_new_names_is_refused_naming_the_range() {
     let e = PolicyScript::load_at(
         &Pool::shared(),
         "policy(api = 3)\n\ndef decide(ctx):\n    return verdict.of(ctx)\n",
-        PolicyLimits::default(),
+        budget::policy(),
         Apis::TEST_PAIR,
     )
     .unwrap_err();

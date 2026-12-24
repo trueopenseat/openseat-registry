@@ -52,6 +52,12 @@ const ARG_TEXT: usize = 1 << 20;
 /// evaluation to report the limit itself before abandoning it.
 const GRACE: Duration = Duration::from_millis(100);
 
+/// How long the caller waits for a new evaluation thread to start running.
+/// The wall clock starts with the thread, so time the machine takes to
+/// schedule it is not the script's; this bounds the caller when it never
+/// does.
+const START_WAIT: Duration = Duration::from_secs(5);
+
 /// Limits of one evaluation (a load or a call).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -61,7 +67,17 @@ pub struct Limits {
     /// Peak bytes of the script's heap plus bytes charged by host
     /// functions.
     pub heap: u64,
-    /// Host-side wall clock, from the start of the evaluation.
+    /// Host-side wall clock, from when the evaluation's thread starts
+    /// running (not from when it is spawned). The caller waits at most 5 s
+    /// for that start ([`Failure::Busy`] when it does not come: nothing
+    /// ran), then this limit plus 100 ms.
+    ///
+    /// It is time passed, not CPU time: once the thread has started, a
+    /// host too loaded to schedule it for the rest of the limit still ends
+    /// the evaluation with [`LimitKind::WallClock`], although the script
+    /// did nothing wrong. An embedder must treat that kind as a fault of
+    /// the machine that may be retried, never as a verdict on the script
+    /// or its input.
     pub wall: Duration,
     /// Parts (values) of the returned value.
     pub result_nodes: usize,
@@ -176,7 +192,8 @@ pub enum Failure {
     /// function, a non-string dict key, an integer beyond 64 bits, or one
     /// nested too deep.
     BadResult(String),
-    /// The pool had no free place: nothing ran.
+    /// The pool had no free place, or the machine did not start the
+    /// evaluation's thread in time: nothing ran.
     Busy(String),
     /// Anything else: the script is wrong. First line says what.
     Script(String),
@@ -811,11 +828,26 @@ fn call_on_thread(
 }
 
 /// Runs `job` on a new thread with a fresh [`State`] holding `host`, and
-/// waits for it at most the wall-clock limit plus [`GRACE`].
+/// waits for it at most [`START_WAIT`] to start, then the wall-clock limit
+/// plus [`GRACE`].
 fn on_thread<H: Host, T: Send + 'static>(
     pool: &Pool,
     limits: &Limits,
     host: H,
+    job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
+) -> Outcome<(T, H)> {
+    on_thread_after(pool, limits, host, START_WAIT, || (), job)
+}
+
+/// As [`on_thread`], waiting `start_wait` for the thread to start.
+/// `before_start` runs on the new thread ahead of everything else: tests
+/// hold the thread there, as a machine that does not schedule it would.
+fn on_thread_after<H: Host, T: Send + 'static>(
+    pool: &Pool,
+    limits: &Limits,
+    host: H,
+    start_wait: Duration,
+    before_start: impl FnOnce() + Send + 'static,
     job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
 ) -> Outcome<(T, H)> {
     let Some(slot) = pool.try_enter() else {
@@ -828,12 +860,8 @@ fn on_thread<H: Host, T: Send + 'static>(
         };
     };
     let (tx, rx) = mpsc::channel::<(Result<(T, H), Failure>, Usage)>();
+    let (start_tx, start_rx) = mpsc::channel::<()>();
     let abandoned = Arc::new(AtomicBool::new(false));
-    let started = Instant::now();
-    // A limit too large for the clock means no deadline in practice.
-    let deadline = started
-        .checked_add(limits.wall)
-        .unwrap_or_else(|| started + Duration::from_secs(100 * 365 * 24 * 3600));
     let thread_limits = limits.clone();
     let thread_abandoned = Arc::clone(&abandoned);
     let spawned = std::thread::Builder::new()
@@ -842,6 +870,21 @@ fn on_thread<H: Host, T: Send + 'static>(
         .spawn(move || {
             // Held until this thread is done, abandoned or not.
             let slot = slot;
+            before_start();
+            // The wall clock starts here, where the thread runs, not where
+            // it was spawned.
+            let started = Instant::now();
+            // The caller gave up on the start: run nothing. (Giving up
+            // just after this send sets `abandoned`, which stops the
+            // evaluation at its first check.)
+            if start_tx.send(()).is_err() {
+                return;
+            }
+            // A limit too large for the clock means no deadline in
+            // practice.
+            let deadline = started
+                .checked_add(thread_limits.wall)
+                .unwrap_or_else(|| started + Duration::from_secs(100 * 365 * 24 * 3600));
             let host = Rc::new(RefCell::new(host));
             let state = Rc::new(State {
                 limits: thread_limits,
@@ -877,6 +920,17 @@ fn on_thread<H: Host, T: Send + 'static>(
             usage: Usage::default(),
         };
     }
+    if let Err(mpsc::RecvTimeoutError::Timeout) = start_rx.recv_timeout(start_wait) {
+        abandoned.store(true, Ordering::Relaxed);
+        return Outcome {
+            result: Err(Failure::Busy(format!(
+                "the machine did not start the evaluation within {} ms",
+                start_wait.as_millis()
+            ))),
+            usage: Usage::default(),
+        };
+    }
+    let started = Instant::now();
     let wait = limits.wall.saturating_add(GRACE);
     match rx.recv_timeout(wait) {
         Ok((result, usage)) => Outcome { result, usage },

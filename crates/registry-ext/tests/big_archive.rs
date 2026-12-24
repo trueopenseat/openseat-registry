@@ -3,12 +3,14 @@
 //! raises the process's peak resident memory by less than 64 MiB. Its own
 //! test binary, so no other test's allocations count.
 
-use openseat_starlark_host::{Failure, LimitKind};
+mod budget;
+
 use registry_ext::{ExtLimits, StarlarkType};
 use registry_repo::types::*;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The bound on peak memory growth while validating.
 const BOUND: u64 = 64 << 20;
@@ -106,7 +108,7 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
     assert!(size > 1 << 30, "the archive is over 1 GiB: {size}");
     let archive = ArchiveReader::new(Arc::new(OnDisk(file, size)));
 
-    let t = StarlarkType::load("big.star", SCRIPT, ExtLimits::default()).unwrap();
+    let t = StarlarkType::load("big.star", SCRIPT, budget::ext()).unwrap();
     let up = UploadInput {
         package: "big".into(),
         version: "1.0".into(),
@@ -129,12 +131,13 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
     // never holding it: a listing that walks `n` bytes, then a second walk
     // over the same bytes (charged once). At the bound (`MAX_UNPACKED`)
     // the second walk is `archive.sha256`, cut by the bound. The read
-    // limit and wall clock are raised to their caps.
-    let mut limits = ExtLimits::default();
-    limits.validate.read = ExtLimits::caps().validate.read;
-    limits.validate.wall = ExtLimits::caps().validate.wall;
-    let cap = limits.validate.wall;
-    let walk = |n: u64| {
+    // limit is raised to its cap; the wall clock, which is not what this
+    // test is about, is `wall`.
+    let cap = ExtLimits::caps().validate;
+    let walk = |n: u64, wall: Duration| {
+        let mut limits = budget::ext();
+        limits.validate.read = cap.read;
+        limits.validate.wall = wall;
         let second = if n == registry_ext::MAX_UNPACKED {
             "    if archive.sha256(\"data.bin\") != None:\n        fail(\"big.hash\", \"past the bound\")\n".to_owned()
         } else {
@@ -149,9 +152,9 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
             ),
         );
         assert_ne!(walker, SCRIPT);
-        let t = StarlarkType::load("walk.star", &walker, limits.clone()).unwrap();
+        let t = StarlarkType::load("walk.star", &walker, limits).unwrap();
         let before = peak_rss();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let out = t.call(
             "validate",
             vec![serde_json::json!({
@@ -170,36 +173,23 @@ fn a_one_gib_archive_validates_within_the_memory_bound() {
         (out, took)
     };
 
-    // How fast this machine inflates, from one walk of `PROBE` bytes; the
-    // walk is then sized to need about a quarter of the cap (two walks of
-    // `n`, or a listing and a hash at the bound), so a slow or busy runner
-    // walks less but still well past the memory bound.
+    // How fast this machine inflates now, from two walks of `PROBE` bytes.
+    // The walk that counts is sized to need about a quarter of the wall
+    // clock's cap (two walks of `n`, or a listing and a hash at the bound),
+    // so a slow or busy runner walks less, but always twice the memory
+    // bound. Its wall clock is ten times what it should need: a spike of
+    // load after the probe is not a failure.
     const PROBE: u64 = 32 << 20;
-    let (_, probe) = walk(PROBE);
-    let rate = PROBE as f64 / probe.as_secs_f64().max(1e-3);
-    let mut n =
-        ((rate * cap.as_secs_f64() / 8.0) as u64 >> 20 << 20).min(registry_ext::MAX_UNPACKED);
-    eprintln!("inflating {rate:.0} bytes/s: walking {n} bytes");
-    // A spike of load after the probe: walk half as far and try again.
-    let mut tries = 0;
-    let out = loop {
-        assert!(
-            n > BOUND,
-            "this machine inflates {rate:.0} bytes/s: too slow to walk past the memory bound within {cap:?}"
-        );
-        let (out, took) = walk(n);
-        match &out.result {
-            Err(Failure::Limit {
-                kind: LimitKind::WallClock,
-                ..
-            }) if tries < 2 => {
-                eprintln!("walking {n} bytes ran out of time ({took:?}); walking half as far");
-                tries += 1;
-                n /= 2;
-            }
-            _ => break out,
-        }
-    };
+    let (out, probe) = walk(PROBE, Duration::from_secs(300));
+    assert!(out.result.is_ok(), "probing: {:?}", out.result);
+    let rate = 2.0 * PROBE as f64 / probe.as_secs_f64().max(1e-3);
+    let n = ((rate * cap.wall.as_secs_f64() / 8.0) as u64 >> 20 << 20)
+        .clamp(2 * BOUND, registry_ext::MAX_UNPACKED);
+    let wall = cap
+        .wall
+        .max(Duration::from_secs_f64(10.0 * 2.0 * n as f64 / rate));
+    eprintln!("inflating {rate:.0} bytes/s: walking {n} bytes within {wall:?}");
+    let (out, _) = walk(n, wall);
     assert!(out.result.is_ok(), "walking {n} bytes: {:?}", out.result);
     // Both walks went through the large member to `n`; the second went
     // over bytes the first had inflated, so they are charged once.

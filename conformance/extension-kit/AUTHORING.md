@@ -175,6 +175,14 @@ Parsers return `None` rather than failing, so you choose the refusal code.
 - Each call runs under tick, heap, wall-clock, result and read limits
   (host-api-v1 Limits). A breach fails the call with
   `ext.limit_exceeded`, and the upload is not published.
+- The wall clock is time passed, not CPU time. It starts when your script
+  starts running, but a registry host that is too loaded to keep running it
+  can still end a correct script with `ext.limit_exceeded` and a message
+  naming `wall_clock limit`. That is an HTTP 503 and never a rejection of
+  the upload: the client may send it again. Seen often, it means an
+  overloaded host, or a `wall` limit too low for it
+  (`[extensions.repo_types.<name>.limits.<function>]`). The tick, heap,
+  result and read limits are counted, so load does not change them.
 - A script is installed by an operator, not a publisher.
 
 ## 3. Write cases
