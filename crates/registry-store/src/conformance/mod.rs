@@ -95,6 +95,7 @@ where
     build::build_target_caps_hold(&open().await).await;
     build::builds_out_of_scope_are_cancelled(&open().await).await;
     build::plannable_sources_are_paged(&open().await).await;
+    build::cancelling_and_leasing_race_apart(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

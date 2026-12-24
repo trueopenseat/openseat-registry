@@ -686,7 +686,7 @@ impl BuildCfg {
                 if let Some(other) = digests.insert(image.digest.clone(), here) {
                     return Err(invalid(
                         &format!("build.targets[{i}].images.{minor}"),
-                        &format!(
+                        format!(
                             "{} is already the image of {other}: pin one image per target and R minor (never a multi-arch index)",
                             image.digest
                         ),

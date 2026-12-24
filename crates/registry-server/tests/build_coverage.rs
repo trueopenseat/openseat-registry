@@ -883,8 +883,20 @@ async fn a_dead_build_no_longer_configured_is_not_retried() {
                 common::build::build_section(&["4.5"], retry)
             ))
             .await;
-        let jobs = wait_builds(&reg, 30, |j| one(j, "flakydep")["state"] == "queued").await;
-        assert_eq!(one(&jobs, "flakydep")["attempts"], 0);
+        // Story 6.5: 4.4, configured in between, has a build of its own:
+        // exactly one job for each minor.
+        let r45 = |jobs: &[Value]| -> Value {
+            let mut of: Vec<&Value> = jobs
+                .iter()
+                .filter(|j| j["payload"]["source"]["package"] == "flakydep")
+                .collect();
+            of.sort_by_key(|j| j["payload"]["r_minor"].to_string());
+            let minors: Vec<&Value> = of.iter().map(|j| &j["payload"]["r_minor"]).collect();
+            assert_eq!(minors, ["4.4", "4.5"], "{jobs:#?}");
+            of[1].clone()
+        };
+        let jobs = wait_builds(&reg, 30, |j| r45(j)["state"] == "queued").await;
+        assert_eq!(r45(&jobs)["attempts"], 0);
         reg.stop().await;
     }
 }

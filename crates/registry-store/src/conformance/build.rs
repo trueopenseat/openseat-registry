@@ -1282,3 +1282,52 @@ pub async fn plannable_sources_are_paged<S: Store>(s: &S) {
             .is_empty()
     );
 }
+
+/// Story 6.5: a lease and the cancelling sweep racing for the same builds:
+/// each build goes to one of them, so what a runner was given is never
+/// cancelled under it.
+pub async fn cancelling_and_leasing_race_apart<S: Store + Send + Sync>(s: &S) {
+    use registry_types::JobState;
+    let target = "rhel-8-arm64";
+    for round in 0..5i64 {
+        let now = T0 + round * 1_000_000;
+        let key = |i: usize| format!("build:race{round}:{i}");
+        let jobs = (0..16).map(|i| target_build(&key(i), target, 60)).collect();
+        enqueue(s, jobs, now).await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(5));
+        let mut leasers = Vec::new();
+        for w in 0..4 {
+            let (s, barrier) = (s.clone(), barrier.clone());
+            let mut q = lease_query(&["build"], &[], 3);
+            q.capabilities = vec![capability_of(target)];
+            q.holder = format!("runner-{w}");
+            leasers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let got = s.lease_jobs(&q, now).await.unwrap();
+                got.into_iter()
+                    .map(|j| j.idempotency_key)
+                    .collect::<Vec<_>>()
+            }));
+        }
+        barrier.wait().await;
+        let cancelled = s.cancel_queued_builds(&[], None, now).await.unwrap();
+        let mut leased = std::collections::BTreeSet::new();
+        for l in leasers {
+            for k in l.await.unwrap() {
+                assert!(leased.insert(k), "leased twice");
+            }
+        }
+        let mut dead = 0;
+        for i in 0..16 {
+            let j = s.job_by_key("build", &key(i)).await.unwrap().unwrap();
+            let wanted = if leased.contains(&key(i)) {
+                JobState::Leased
+            } else {
+                dead += 1;
+                JobState::Dead
+            };
+            assert_eq!(j.state, wanted, "round {round}: {j:?}");
+        }
+        assert_eq!(dead, cancelled, "round {round}");
+    }
+}
