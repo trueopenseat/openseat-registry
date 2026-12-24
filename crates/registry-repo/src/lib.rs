@@ -1574,7 +1574,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // E06 story 6.4 (code review 6.4 F2; ruling F451): a name with
         // alternates (a built binary's) is never an upstream file, so it is
         // resolved here only, with no first fetch: the key's binary (of it
-        // and its alternates, the member with the lowest `added_seq`, the
+        // and its alternates, the member with the lowest `key_seq`, the
         // rule the listing uses) is served, or refused with its own answer
         // (a hold on it is the key's answer: the other never steps in);
         // when none is a member, the name's own answer (a quarantine of
@@ -1605,7 +1605,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// A download from a dated view of `repo` at `seq` (AD-17, AD-30),
     /// with the type's alternates (E06 story 6.4, ruling F451): the key's
     /// binary as of `seq` (of the name and its alternates that were members
-    /// then, the one with the lowest `added_seq`) is served, so a snapshot
+    /// then, the one with the lowest `key_seq`) is served, so a snapshot
     /// keeps the bytes it listed; else the name's own answer.
     pub(crate) async fn download_at(
         &self,
@@ -1630,7 +1630,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// E06 story 6.4 (ruling F451): the stored name a download of
     /// `filename` (a name with `alternates`) serves: of it and its
     /// alternates, the member (open now, or at `seq`) with the lowest
-    /// membership `added_seq` (the name itself on a tie); `filename` when
+    /// membership `key_seq` (the name itself on a tie); `filename` when
     /// none is a member. The listing keeps the same one ([`key_members`]).
     async fn key_file(
         &self,
@@ -1656,9 +1656,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             if let Some(m) = member
                 && first
                     .as_ref()
-                    .is_none_or(|(added, _)| m.membership.added_seq < *added)
+                    .is_none_or(|(place, _)| m.membership.key_seq < *place)
             {
-                first = Some((m.membership.added_seq, name));
+                first = Some((m.membership.key_seq, name));
             }
         }
         Ok(first.map_or_else(|| filename.to_owned(), |(_, name)| name))
@@ -2521,10 +2521,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             t.as_ref(),
             self.store.open_member_files(repo.id, pkg).await?,
         );
+        // Ruling F452: an imported binary is listed only while the source
+        // of its package and version is published or yanked.
+        let open = self.imports_listed(repo, pkg, open).await?;
         for f in open {
-            // Ruling F452: an imported binary is listed only while the
-            // source of its package and version is published or yanked.
-            if !self.import_listed(repo, &f).await? {
+            // An import is never derived.
+            if repo.kind == RepoKind::Proxy
+                && registry_store::is_import_name(&f.membership.filename)
+            {
+                files.push(f);
                 continue;
             }
             // A derived file (an E06 binary) is listed only while its
@@ -2554,32 +2559,43 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.file_views(files, None).await
     }
 
-    /// Ruling F452: whether the gate lets `f`, a member file of `repo`,
-    /// through as far as an import's source goes: a file that is no
-    /// import (no proxy's, or derived), or one whose source of its package
-    /// and version in `repo` is published or yanked. The gate
-    /// (`registry-lifecycle`), the listings, coverage and the planner read
-    /// the same [`registry_store::ImportRepo::import_source_state`].
-    pub(crate) async fn import_listed(
+    /// Ruling F452: `files` of `package` in `repo` less the imports the
+    /// gate would refuse for their source: an import (its stored name says
+    /// so) is kept only while the source of its package and version in
+    /// `repo` is published or yanked, and never without an import record
+    /// (follow-up review R2). One query for the package, and none when no
+    /// file is an import (R5: no other type's files are). The gate
+    /// (`registry-lifecycle`), coverage and the planner read the same
+    /// state ([`registry_store::ImportRepo`]).
+    async fn imports_listed(
         &self,
         repo: &Repository,
-        f: &registry_store::MemberFile,
-    ) -> Result<bool> {
-        if repo.kind != RepoKind::Proxy {
-            return Ok(true);
+        package: &str,
+        mut files: Vec<registry_store::MemberFile>,
+    ) -> Result<Vec<registry_store::MemberFile>> {
+        let import =
+            |f: &registry_store::MemberFile| registry_store::is_import_name(&f.membership.filename);
+        if repo.kind != RepoKind::Proxy || !files.iter().any(import) {
+            return Ok(files);
         }
-        let m = &f.membership;
-        Ok(matches!(
-            self.store
-                .import_source_state(repo.id, &m.package, &m.version, &m.filename)
-                .await?,
-            None | Some(DecisionState::Published | DecisionState::Yanked)
-        ))
+        let states = self.store.import_source_states(repo.id, package).await?;
+        files.retain(|f| {
+            !import(f)
+                || matches!(
+                    states.get(&f.membership.filename),
+                    Some(DecisionState::Published | DecisionState::Yanked)
+                )
+        });
+        Ok(files)
     }
 
     /// The member files of `package` in `repo` open at `seq` as a dated
     /// listing gives them: the key's binary only (ruling F451), and an
-    /// import only while its source serves (ruling F452).
+    /// import only while its source serves (ruling F452), as it does when
+    /// the day is rendered: the listing is not written again, while the
+    /// gate on a dated download is live. A built binary is listed by
+    /// membership alone, held or not (deferred work
+    /// `dated-listing-gate-drift`).
     pub(crate) async fn dated_rows(
         &self,
         repo: &Repository,
@@ -2587,16 +2603,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         seq: i64,
     ) -> Result<Vec<registry_store::MemberFile>> {
         let t = self.repo_type(repo)?;
-        let mut out = Vec::new();
-        for f in key_members(
+        let files = key_members(
             t.as_ref(),
             self.store.member_files_at(repo.id, package, seq).await?,
-        ) {
-            if self.import_listed(repo, &f).await? {
-                out.push(f);
-            }
-        }
-        Ok(out)
+        );
+        self.imports_listed(repo, package, files).await
     }
 
     /// What a render sees of member files: their upload time and, for a
@@ -3441,7 +3452,7 @@ where
 
 /// E06 story 6.4 (ruling F451): a name with alternates and its alternates
 /// are one key. Of each key's files among `files`, only the one with the
-/// lowest membership `added_seq` (the name itself on a tie) is kept: it is
+/// lowest membership `key_seq` (the name itself on a tie) is kept: it is
 /// the key's only listed and served binary; the others stay stored and
 /// published, unlisted, until it leaves membership. Run before any gate
 /// filter: a refusal of the first leaves the key with nothing.
@@ -3476,7 +3487,7 @@ pub(crate) fn key_members(
         let first = key
             .iter()
             .copied()
-            .min_by_key(|&j| (files[j].membership.added_seq, j != i))
+            .min_by_key(|&j| (files[j].membership.key_seq, j != i))
             .unwrap_or(i);
         for j in key {
             if j != first {

@@ -3695,24 +3695,28 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             Some(_) => return Err(not_found()),
         }
         // E06 story 6.4 (ruling F452): an imported binary (a proxy's, never
-        // derived) serves only while the source of its package and version
-        // in the repository is published or yanked; its own verdicts gate
-        // its bytes, and an import has no dependency hold.
-        if d.derived_from.is_none() && repo.kind == registry_types::RepoKind::Proxy {
+        // derived; its stored name says it is one) serves only while the
+        // source of its package and version in the repository is published
+        // or yanked; its own verdicts gate its bytes, and an import has no
+        // dependency hold. With no import record it is not served: nothing
+        // says which source it follows (follow-up review R2).
+        if repo.kind == registry_types::RepoKind::Proxy
+            && registry_store::is_import_name(&file.membership.filename)
+        {
             let m = &file.membership;
             match self
                 .store
                 .import_source_state(repo.id, &m.package, &m.version, &m.filename)
                 .await?
             {
-                None | Some(DecisionState::Published | DecisionState::Yanked) => {}
+                Some(DecisionState::Published | DecisionState::Yanked) => {}
                 Some(DecisionState::Quarantined) => {
                     return Err(quarantined(file.digest, &d).with_detail(json!({
                         "digest": file.digest.to_string(),
                         "reason": "source_quarantined",
                     })));
                 }
-                Some(_) => return Err(not_found()),
+                None | Some(_) => return Err(not_found()),
             }
         }
         // An unsatisfiable range is ignored: the whole file is served.

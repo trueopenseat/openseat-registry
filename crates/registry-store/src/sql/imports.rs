@@ -8,6 +8,7 @@ use registry_types::DecisionState;
 use registry_types::id::RepoId;
 use registry_types::{Millis, Principal, PrincipalKind};
 use sqlx::any::AnyRow;
+use std::collections::{BTreeMap, HashMap};
 
 const SOURCE_COLUMNS: &str = "name, kind, url, enabled, priority, terms_outcome, terms_reference,
     terms_by_kind, terms_by_id, terms_at, terms_kind, terms_url, revision, created_at, updated_at";
@@ -66,6 +67,43 @@ fn import_row(r: &AnyRow) -> StoreResult<BinaryImport> {
         asked_md5: get(r, "asked_md5")?,
         created_at: get(r, "created_at")?,
     })
+}
+
+impl SqlStore {
+    /// The state of the source file's current decision of every `imported`
+    /// record (of `repo` and `package` when given), by repository and
+    /// stored file name, in one statement: the claim holder's, else
+    /// rejected (as [`ImportRepo::import_source_state`] reads it).
+    pub(super) async fn import_states(
+        &self,
+        of: Option<(RepoId, &str)>,
+    ) -> StoreResult<HashMap<(String, String), DecisionState>> {
+        let narrow = match of {
+            Some(_) => "AND bi.repo_id = $1 AND bi.package = $2",
+            None => "",
+        };
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT bi.repo_id AS repo_id, bi.filename AS filename, d.state AS state
+             FROM binary_imports bi
+             LEFT JOIN decisions d ON d.repo_id = bi.repo_id AND d.package = bi.package
+                AND d.version = bi.version AND d.filename = bi.source_filename
+                AND d.current = 1 AND d.state <> 'rejected'
+             WHERE bi.outcome = 'imported' {narrow}"
+        )));
+        if let Some((repo, package)) = of {
+            q = q.bind(repo.to_string()).bind(package.to_owned());
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
+        let mut out = HashMap::new();
+        for r in &rows {
+            let state = match get::<Option<String>>(r, "state")? {
+                Some(s) => DecisionState::parse(&s).ok_or_else(|| super::corrupt("state", &s))?,
+                None => DecisionState::Rejected,
+            };
+            out.insert((get(r, "repo_id")?, get(r, "filename")?), state);
+        }
+        Ok(out)
+    }
 }
 
 impl ImportRepo for SqlStore {
@@ -275,5 +313,18 @@ impl ImportRepo for SqlStore {
                 .await?
                 .map_or(DecisionState::Rejected, |d| d.state),
         ))
+    }
+
+    async fn import_source_states(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> StoreResult<BTreeMap<String, DecisionState>> {
+        Ok(self
+            .import_states(Some((repo, package)))
+            .await?
+            .into_iter()
+            .map(|((_, filename), state)| (filename, state))
+            .collect())
     }
 }

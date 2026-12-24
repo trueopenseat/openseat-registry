@@ -135,7 +135,9 @@
   `/api/v1/builds/import-sources`: another OpenSeat registry
   (`openseat`), r-universe (`r-universe`) or Posit Public Package Manager
   (`posit-ppm`). A source is enabled only once a passed terms check is
-  recorded for it (who, when, reference: `POST …/{name}/terms-check`);
+  recorded for it (who, when, reference, and the kind and URL reviewed:
+  `POST …/{name}/terms-check`, refused `409 conflict.revision` when the
+  source has others by then);
   enabling one without it is refused `409 config.terms_check_missing`, a
   failed check turns it off, a check holds only for the kind and URL it
   was made for, a kind whose product legal review has no recorded passing
@@ -153,7 +155,8 @@
   of the same package, version, target and R minor, the one that became a
   member first is the only one listed and served; the other is kept,
   unlisted, and serves only after the first leaves membership through an
-  audited quarantine, rejection or purge. A hold on the first leaves the
+  audited quarantine, rejection or purge (a yank or an unyank changes
+  nothing). A hold on the first leaves the
   key with no binary (clients install the source); the other does not
   step in. An import is listed and served only while the source of its
   package and version is published or yanked (a quarantined source:

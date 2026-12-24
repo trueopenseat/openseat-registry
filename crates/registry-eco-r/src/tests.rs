@@ -615,7 +615,8 @@ fn two_binaries_of_one_key_are_a_host_bug() {
 }
 
 /// Ruling F455: an imported binary built for another arch than its
-/// target's is refused `cran.binary_mismatch`; an empty platform (no
+/// target's, or for another system than Linux, is refused
+/// `cran.binary_mismatch`; an empty platform (no
 /// compiled code) and the right arch are accepted; a built binary is not
 /// checked here (the runner's result is).
 #[test]
@@ -638,13 +639,17 @@ fn an_imported_binary_must_be_built_for_its_targets_arch() {
     for (file, platform, arch) in [
         (&x86, "aarch64-unknown-linux-gnu", "x86_64"),
         (&arm, "x86_64-pc-linux-gnu", "aarch64"),
+        // Follow-up review R12: the right arch, another system.
+        (&arm, "aarch64-apple-darwin20", "aarch64"),
+        (&x86, "x86_64-w64-mingw32", "x86_64"),
+        (&x86, "x86_64-apple-darwin20", "x86_64"),
     ] {
         let bytes = binary_package_for("acmeutils", "1.2.0", "4.5.1", platform);
         let e = judge("acmeutils", "1.2.0", file, bytes).unwrap_err();
         assert_eq!(e.code, "cran.binary_mismatch", "{file}");
         assert_eq!(
             e.message,
-            format!("field `Built`: built for `{platform}`, the path names `{arch}`")
+            format!("field `Built`: built for `{platform}`, the path names Linux on `{arch}`")
         );
     }
     let built = binary_package_for("acmeutils", "1.2.0", "4.5.1", "aarch64-unknown-linux-gnu");

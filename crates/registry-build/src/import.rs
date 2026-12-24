@@ -16,8 +16,11 @@
 //! - A `build.import` job of a public CRAN proxy asks the enabled sources,
 //!   in priority order, for the binaries of the repository's current
 //!   published sources that have none on a configured target and R minor
-//!   (one run per repository at a time, cluster-wide: a named lease; the
-//!   source and the repository are checked again before each read): each
+//!   (one run per repository at a time, cluster-wide: a named lease, whose
+//!   loss ends the run, as the scheduler's stop does: the job then runs
+//!   again; the source and the repository are checked again before each
+//!   read; a source that fails to answer three files in a row is left for
+//!   the run): each
 //!   source's binary `PACKAGES` for that target and minor (a conditional
 //!   GET after the first read), then each file it lists at the wanted
 //!   version, checked against its `MD5sum` (a file that stalls is given up
@@ -27,10 +30,12 @@
 //!   (`<target>/<minor>/imported/<pkg>_<ver>.tar.gz`). The canonical and
 //!   PPM-compatible paths serve, of a built and an imported binary of one
 //!   key (the `cran` type's alternates), the one that became a member
-//!   first; the other is kept, unlisted, until the first leaves
+//!   first (a yank or an unyank changes no place); the other is kept, unlisted, until the first leaves
 //!   membership, and a hold on the first leaves the key with no binary
 //!   (ruling F451). An import is listed and served only while the source
-//!   of its package and version is published or yanked (ruling F452). An
+//!   of its package and version is published or yanked (ruling F452), and
+//!   only once its import record is written: one staged by a run that died
+//!   before recording it is fetched again by the next and recorded. An
 //!   `openseat` source's entries marked `OpenSeat-Origin: import` (that
 //!   registry's own imports) are skipped (ruling F453).
 //! - A refusal (bytes that differ from the index's `MD5sum`, or that the
@@ -70,6 +75,11 @@ pub const IMPORT_STALL: std::time::Duration = std::time::Duration::from_secs(60)
 /// The named lease that keeps one `build.import` of a repository running
 /// at a time across replicas, renewed while the run goes on.
 const LEASE_TTL: i64 = 60_000;
+
+/// How many files in a row a source may fail to answer (unreachable, or
+/// stalled for `[build] import_stall`) before the run leaves it (follow-up
+/// review R11).
+const GIVE_UP_AFTER: u32 = 3;
 
 /// The index reads of this process, by index URL: what named the
 /// document's version and what it listed.
@@ -363,6 +373,17 @@ pub fn import_json(i: &BinaryImport, repository: &str) -> Value {
     })
 }
 
+/// A terms check to record (api-v1 `recordTermsCheck`): what its reviewer
+/// found, and the kind and URL reviewed.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TermsInput {
+    pub outcome: String,
+    pub reference: String,
+    pub kind: String,
+    pub url: String,
+}
+
 /// What an admin saves of a source (`PUT /api/v1/builds/import-sources/{name}`).
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -456,17 +477,33 @@ impl Drop for Running {
 
 /// A run's hold on the cluster-wide import slot of a repository (code
 /// review 6.4, B8): the named lease `build.import:<repo>`, renewed every
-/// third of its TTL while the run goes on; `lost` once a renewal fails.
+/// third of its TTL while the run goes on. It is lost once another holds
+/// it, or once its TTL has passed since the last renewal that worked,
+/// whatever the store answers meanwhile (follow-up review R8). Dropped
+/// with its run (a job lease lost, a panic), it stops renewing and expires
+/// by itself (R3).
 struct ImportLease<S: Store> {
     store: S,
     clock: registry_types::time::SharedClock,
     name: String,
     holder: String,
-    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the lease runs out unless renewed (`i64::MIN`: lost).
+    until: std::sync::Arc<std::sync::atomic::AtomicI64>,
     renew: tokio::task::JoinHandle<()>,
 }
 
+impl<S: Store> Drop for ImportLease<S> {
+    fn drop(&mut self) {
+        self.renew.abort();
+    }
+}
+
 impl<S: Store + Send + Sync> ImportLease<S> {
+    /// The lease of `repo`'s import for `job`; `None` when another job's
+    /// run holds it (that run does the work). Held by an earlier attempt of
+    /// this same job (its process died), it is waited for: at most its TTL,
+    /// so the retry does the work instead of leaving it to a run that is
+    /// gone (follow-up review R9).
     async fn take(
         store: &S,
         clock: &registry_types::time::SharedClock,
@@ -474,39 +511,67 @@ impl<S: Store + Send + Sync> ImportLease<S> {
         job: &Job,
     ) -> Result<Option<Self>> {
         let name = format!("{}:{repo}", registry_types::event::kind::BUILD_IMPORT);
-        let holder = format!("{}:{}", job.id, registry_types::id::RowId::new());
+        let of_job = format!("{}:", job.id);
+        let holder = format!("{of_job}{}", registry_types::id::RowId::new());
+        loop {
+            if let Some(l) = Self::acquire(store, clock, &name, &holder, LEASE_TTL).await? {
+                return Ok(Some(l));
+            }
+            if store
+                .lease_holder(&name, clock.now())
+                .await?
+                .is_some_and(|h| !h.starts_with(&of_job))
+            {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn acquire(
+        store: &S,
+        clock: &registry_types::time::SharedClock,
+        name: &str,
+        holder: &str,
+        ttl: i64,
+    ) -> Result<Option<Self>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // From before the write: never later than the store's own expiry.
+        let asked = clock.now();
         if store
-            .acquire_lease(&name, &holder, LEASE_TTL, clock.now())
+            .acquire_lease(name, holder, ttl, asked)
             .await?
             .is_none()
         {
             return Ok(None);
         }
-        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let until = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(asked + ttl));
         let renew = {
-            let (store, clock, name, holder, lost) = (
+            let (store, clock, name, holder, until) = (
                 store.clone(),
                 clock.clone(),
-                name.clone(),
-                holder.clone(),
-                lost.clone(),
+                name.to_owned(),
+                holder.to_owned(),
+                until.clone(),
             );
             tokio::spawn(async move {
-                let every = std::time::Duration::from_millis(
-                    u64::try_from(LEASE_TTL / 3).unwrap_or(20_000),
-                );
+                let every =
+                    std::time::Duration::from_millis(u64::try_from(ttl / 3).unwrap_or(20_000));
                 loop {
                     tokio::time::sleep(every).await;
-                    match store
-                        .acquire_lease(&name, &holder, LEASE_TTL, clock.now())
-                        .await
-                    {
-                        Ok(Some(_)) => {}
+                    let asked = clock.now();
+                    if asked >= until.load(SeqCst) {
+                        // Run out: another run may have had it since.
+                        until.store(i64::MIN, SeqCst);
+                        return;
+                    }
+                    match store.acquire_lease(&name, &holder, ttl, asked).await {
+                        Ok(Some(_)) => until.store(asked + ttl, SeqCst),
                         Ok(None) => {
-                            lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                            until.store(i64::MIN, SeqCst);
                             return;
                         }
-                        // Renewed at the next try, or lost then.
+                        // Renewed at the next try, or run out by then.
                         Err(e) => {
                             tracing::warn!(lease = %name, error = %e, "renewing the import lease failed");
                         }
@@ -517,15 +582,22 @@ impl<S: Store + Send + Sync> ImportLease<S> {
         Ok(Some(ImportLease {
             store: store.clone(),
             clock: clock.clone(),
-            name,
-            holder,
-            lost,
+            name: name.to_owned(),
+            holder: holder.to_owned(),
+            until,
             renew,
         }))
     }
 
     fn lost(&self) -> bool {
-        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+        self.clock.now() >= self.until.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends once the lease is lost.
+    async fn gone(&self) {
+        while !self.lost() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
 
     async fn release(self) {
@@ -538,6 +610,29 @@ impl<S: Store + Send + Sync> ImportLease<S> {
             tracing::warn!(lease = %self.name, error = %e, "releasing the import lease failed; it expires");
         }
     }
+}
+
+/// Ends once `stop` turns true (or its sender is gone).
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// The run was cut short with work left: the job fails and runs again,
+/// never completes (follow-up review R9, R11).
+fn cut_short(why: &str) -> Error {
+    Error::new(
+        RegistryCode::JobsLeaseLost,
+        format!("the import was cut short ({why}); it runs again"),
+    )
+}
+
+/// What the run does next (see [`Builds::next`]).
+enum Next {
+    Ask,
+    /// The source is no longer usable as it was.
+    LeaveSource,
+    /// The repository is no longer imported into.
+    End,
 }
 
 /// One binary the job looks for.
@@ -687,20 +782,22 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// Records the terms check of the source `name` (who: `p`, when: now,
-    /// `reference`; `outcome` `passed` or `failed`). A failed check turns
-    /// an enabled source off in the same write. Audited
-    /// (`import_source.terms_checked`). `None`: no such source.
+    /// `reference`; `outcome` `passed` or `failed`), made for the `kind`
+    /// and `url` its reviewer states: a source saved with others since is
+    /// refused `conflict.revision`, nothing recorded (follow-up review R7).
+    /// A failed check turns an enabled source off in the same write.
+    /// Audited (`import_source.terms_checked`). `None`: no such source.
     pub async fn record_terms_check(
         &self,
         p: &Principal,
         name: &str,
-        outcome: &str,
-        reference: &str,
+        input: &TermsInput,
     ) -> Result<Option<ImportSource>> {
+        let outcome = input.outcome.as_str();
         if outcome != "passed" && outcome != "failed" {
             return Err(invalid("outcome", "passed or failed"));
         }
-        let reference = reference.trim();
+        let reference = input.reference.trim();
         if reference.is_empty() || reference.chars().count() > 1000 {
             return Err(invalid("reference", "1 to 1000 characters"));
         }
@@ -708,6 +805,18 @@ impl<S: Store + Send + Sync> Builds<S> {
             let Some(old) = self.store.import_source(name).await? else {
                 return Ok(None);
             };
+            if old.kind != input.kind || old.url != input.url {
+                return Err(Error::new(
+                    RegistryCode::ConflictRevision,
+                    "the import source is not the one reviewed: its kind or URL differs",
+                )
+                .with_detail(json!({
+                    "source": name,
+                    "reason": "kind_or_url_changed",
+                    "kind": old.kind,
+                    "url": old.url,
+                })));
+            }
             let now = self.clock.now();
             let disabled = outcome == "failed" && old.enabled;
             let mut s = old.clone();
@@ -731,6 +840,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 json!({
                     "name": name,
                     "kind": s.kind,
+                    "url": s.url,
                     "outcome": outcome,
                     "reference": reference,
                     "disabled": disabled,
@@ -782,8 +892,14 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// usable sources (priority, then name, order; the first holding the
     /// version wins), at most `import_max` files; each staged through the
     /// full gate. Nothing for a repository that is not imported into, or
-    /// whose import another run (on any replica) holds.
-    pub async fn import(&self, job: &Job) -> Result<Outbox> {
+    /// whose import another run (on any replica) holds. An error (the job
+    /// runs again) when the run is cut short: its lease lost, or `stop`
+    /// turned true (the scheduler stops: a file under way is given up).
+    pub async fn import(
+        &self,
+        job: &Job,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Outbox> {
         let repo_id: RepoId = job
             .payload
             .get("repo_id")
@@ -815,39 +931,52 @@ impl<S: Store + Send + Sync> Builds<S> {
         };
         // Code review 6.4 (B8): and across replicas, by a named lease held
         // (renewed) for the run.
-        let Some(lease) = ImportLease::take(&self.store, &self.clock, repo.id, job).await? else {
+        let lease = tokio::select! {
+            l = ImportLease::take(&self.store, &self.clock, repo.id, job) => l?,
+            () = stopped(&mut stop) => return Err(cut_short("the scheduler stops")),
+        };
+        let Some(lease) = lease else {
             tracing::info!(repo = %repo.id, job = %job.id, "an import of this repository runs on another replica; this one leaves it the work");
             return Ok(Outbox::new());
         };
-        let out = self.import_run(&repo, &sources, &lease).await;
+        let out = tokio::select! {
+            out = self.import_run(&repo, &sources, &lease) => out,
+            () = lease.gone() => Err(cut_short("its lease was lost")),
+            () = stopped(&mut stop) => Err(cut_short("the scheduler stops")),
+        };
         lease.release().await;
         out
     }
 
     /// Whether the run may go on asking `src` for `repo` (code review 6.4,
-    /// B3/B4): the lease is still held, the repository is still imported
-    /// into (a repository made private stops the run) and the source is
-    /// still usable as it was when the run began. `Err(())`: stop the run.
-    async fn still(
+    /// B3/B4): the lease is still held (an error when not: the job runs
+    /// again), the repository is still imported into (a repository made
+    /// private ends the run) and the source is still usable as it was when
+    /// the run began.
+    async fn next(
         &self,
         repo: &Repository,
         src: &ImportSource,
         lease: &ImportLease<S>,
-    ) -> Result<std::result::Result<bool, ()>> {
+    ) -> Result<Next> {
         if lease.lost() {
-            tracing::warn!(repo = %repo.id, "the import lease was lost; the run stops");
-            return Ok(Err(()));
+            return Err(cut_short("its lease was lost"));
         }
         match self.store.repository(repo.id).await? {
             Some(r) if hosts_imports(&r) => {}
             _ => {
                 tracing::info!(repo = %repo.id, "the repository is no longer imported into; the run stops");
-                return Ok(Err(()));
+                return Ok(Next::End);
             }
         }
-        Ok(Ok(self.store.import_source(&src.name).await?.is_some_and(
-            |now| self.source_usable(&now) && now.kind == src.kind && now.url == src.url,
-        )))
+        let usable = self
+            .store
+            .import_source(&src.name)
+            .await?
+            .is_some_and(|now| {
+                self.source_usable(&now) && now.kind == src.kind && now.url == src.url
+            });
+        Ok(if usable { Next::Ask } else { Next::LeaveSource })
     }
 
     /// The index of `dir` at `src`: a conditional GET of what this
@@ -924,6 +1053,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             let Some(kind) = Kind::parse(&src.kind) else {
                 continue;
             };
+            let mut silent = 0u32;
             // Each (target, minor) index once per source.
             let mut dirs: BTreeMap<(usize, String), Vec<Want>> = BTreeMap::new();
             for w in &left {
@@ -936,10 +1066,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let Some(dir) = kind.binary_dir(&src.url, target, &minor) else {
                     continue;
                 };
-                match self.still(repo, src, lease).await? {
-                    Err(()) => return Ok(Outbox::new()),
-                    Ok(false) => continue 'sources,
-                    Ok(true) => {}
+                match self.next(repo, src, lease).await? {
+                    Next::End => return Ok(Outbox::new()),
+                    Next::LeaveSource => continue 'sources,
+                    Next::Ask => {}
                 }
                 let Some(index) = self.index_of(src, &dir).await else {
                     continue;
@@ -966,10 +1096,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                     {
                         continue;
                     }
-                    match self.still(repo, src, lease).await? {
-                        Err(()) => return Ok(Outbox::new()),
-                        Ok(false) => continue 'sources,
-                        Ok(true) => {}
+                    match self.next(repo, src, lease).await? {
+                        Next::End => return Ok(Outbox::new()),
+                        Next::LeaveSource => continue 'sources,
+                        Next::Ask => {}
                     }
                     fetched += 1;
                     let url = format!("{dir}{}", source_filename(&w.package, &w.version));
@@ -1010,8 +1140,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                         "r_minor": minor,
                     });
                     let mut ob = Outbox::new();
+                    let mut staged = None;
                     match got {
                         Ok(up) => {
+                            staged = Some(up.decision.id);
                             row.digest = Some(up.digest);
                             let mut payload = payload;
                             payload["digest"] = json!(up.digest.to_string());
@@ -1064,14 +1196,25 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // asks again.
                         Err(e) => {
                             tracing::warn!(repo = %repo.id, source = %src.name, %filename, code = %e.code, error = %e.message, event = "build.import_failed", "importing a binary failed; the next run tries again");
+                            if e.code == RegistryCode::ProxyUpstreamUnreachable {
+                                silent += 1;
+                                if silent >= GIVE_UP_AFTER {
+                                    tracing::warn!(repo = %repo.id, source = %src.name, files = silent, event = "build.import_source_left", "an import source failed to answer several files in a row; the run leaves it");
+                                    continue 'sources;
+                                }
+                            }
                             continue;
                         }
                     }
+                    silent = 0;
                     let imported = row.outcome == "imported";
                     let written = self
                         .store
                         .record_binary_import(&row, ob, self.clock.now())
                         .await?;
+                    if imported && written {
+                        self.list_recorded(repo, &w.package, staged).await?;
+                    }
                     if imported || !written {
                         // Not written: another run imported the file.
                         left.remove(&w);
@@ -1085,6 +1228,33 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         Ok(Outbox::new())
+    }
+
+    /// An import is listed only once its record is written (follow-up
+    /// review R2). One published before (its scans ended first, or a run
+    /// before this one died between the two) was left out of the listing
+    /// written then: the package is rendered again. One published from now
+    /// on is rendered by its own decision.
+    async fn list_recorded(
+        &self,
+        repo: &Repository,
+        package: &str,
+        decision: Option<registry_types::id::DecisionId>,
+    ) -> Result<()> {
+        let Some(id) = decision else { return Ok(()) };
+        if !self.store.decision(id).await?.is_some_and(|d| {
+            matches!(
+                d.state,
+                registry_types::DecisionState::Published | registry_types::DecisionState::Yanked
+            )
+        }) {
+            return Ok(());
+        }
+        let mut ob = Outbox::new();
+        ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
+        ob.job(registry_store::kinds::render_job(repo.id, None));
+        self.store.write_outbox(ob, self.clock.now()).await?;
+        Ok(())
     }
 
     /// Code review 6.4 (B9): an admin clears the refusals of `repo` (of
@@ -1118,7 +1288,10 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// version (the newest one that is published, not yanked, and still
     /// listed upstream: code review 6.4, B7) on each configured target and
     /// R minor, with neither a built nor an imported binary held, nor an
-    /// imported file already decided (`records`).
+    /// imported file already recorded (`records`). An imported file held
+    /// with no record (a run died before writing it) is wanted: fetched
+    /// again, it is recorded, and served from then on (follow-up review
+    /// R2).
     async fn import_wants(
         &self,
         repo: &Repository,
@@ -1177,9 +1350,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                     for minor in t.images.keys() {
                         let built = format!("{}/{minor}/{source}", t.name);
                         let imported = imported_filename(package, version, &t.name, minor);
-                        if held.contains(built.as_str())
-                            || held.contains(imported.as_str())
-                            || decided.contains(imported.as_str())
+                        if decided.contains(imported.as_str())
+                            || (held.contains(built.as_str()) && !held.contains(imported.as_str()))
                         {
                             continue;
                         }
@@ -1486,5 +1658,94 @@ mod tests {
         );
         let (all, skipped) = parse_index_of(text, false).unwrap();
         assert_eq!((all.len(), skipped), (4, 0));
+    }
+
+    async fn store() -> (tempfile::TempDir, registry_store::SqlStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = registry_store::SqlStore::open(
+            &registry_store::StoreTarget::Sqlite {
+                path: dir.path().join("registry.db"),
+                readers: 2,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        (dir, s)
+    }
+
+    /// Follow-up review R3, R8, R16: the lease is renewed while its run
+    /// goes on; dropped with its run it is renewed no more and runs out;
+    /// released it is free at once; it is lost when another holds it, and
+    /// when its TTL passes with no renewal.
+    #[tokio::test]
+    async fn the_import_lease_lives_and_dies_with_its_run() {
+        use registry_store::LeaseRepo;
+        use registry_types::time::Clock;
+        const TTL: i64 = 900;
+        let long = std::time::Duration::from_millis(1500);
+        let (_dir, s) = store().await;
+        let offset = std::sync::Arc::new(registry_types::time::OffsetClock::default());
+        let clock: registry_types::time::SharedClock = offset.clone();
+        let take = async |holder: &str, ttl: i64| {
+            ImportLease::acquire(&s, &clock, "build.import:x", holder, ttl)
+                .await
+                .unwrap()
+        };
+        let held = async || {
+            s.lease_holder("build.import:x", offset.now())
+                .await
+                .unwrap()
+        };
+
+        let a = take("a", TTL).await.expect("free");
+        tokio::time::sleep(long).await;
+        assert!(!a.lost());
+        assert!(take("b", TTL).await.is_none(), "renewed past its TTL");
+        // Its run is dropped (its job's lease lost, a panic).
+        drop(a);
+        tokio::time::sleep(long).await;
+        assert_eq!(held().await, None, "renewed after its run was dropped");
+
+        let b = take("b", TTL).await.expect("run out");
+        b.release().await;
+        let c = take("c", TTL).await.expect("released");
+
+        // Another holds it: lost at the next renewal.
+        s.release_lease("build.import:x", "c", offset.now())
+            .await
+            .unwrap();
+        let d = take("d", 60_000).await.expect("freed under c");
+        tokio::time::timeout(long, c.gone())
+            .await
+            .expect("c lost it");
+        drop(c);
+        assert_eq!(held().await.as_deref(), Some("d"));
+
+        // No renewal came through for the TTL: lost, though none said so.
+        assert!(!d.lost());
+        offset.set(offset.now() + 60_001);
+        assert!(d.lost());
+        tokio::time::timeout(long, d.gone())
+            .await
+            .expect("d ran out");
+    }
+
+    /// The store and the `cran` type agree on what an import's stored name
+    /// is (follow-up review R2: the name alone makes a file an import).
+    #[test]
+    fn an_imports_stored_name_says_so() {
+        use registry_store::is_import_name;
+        let t = "ubuntu-24.04-x86_64";
+        assert!(is_import_name(&imported_filename("a", "1.0", t, "4.5")));
+        for other in [
+            source_filename("a", "1.0"),
+            format!("{t}/4.5/a_1.0.tar.gz"),
+            "imported/a_1.0.tar.gz".to_owned(),
+            "x/imported/a_1.0.tar.gz".to_owned(),
+            "a/b/c/imported/a_1.0.tar.gz".to_owned(),
+        ] {
+            assert!(!is_import_name(&other), "{other}");
+        }
     }
 }

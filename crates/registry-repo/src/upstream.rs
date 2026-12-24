@@ -80,8 +80,6 @@ impl Default for Upstream {
     }
 }
 
-/// Where an upstream URL points, for error details: scheme, host and path,
-/// never a query (which may carry a token).
 /// What an upstream said names a document's version (`ETag`,
 /// `Last-Modified`), for a conditional GET.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -103,6 +101,8 @@ pub enum CondDoc {
     },
 }
 
+/// Where an upstream URL points, for error details: scheme, host and path,
+/// never a query (which may carry a token).
 pub fn redact(url: &str) -> String {
     url.split(['?', '#']).next().unwrap_or("").to_owned()
 }

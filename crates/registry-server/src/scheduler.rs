@@ -121,15 +121,16 @@ impl InternalHandler for BuildRankHandler {
 }
 
 /// `build.import` (E06 story 6.4): a proxy's binary import from the
-/// enabled upstream sources, through the full gate.
-struct BuildImportHandler(registry_build::Builds<SqlStore>);
+/// enabled upstream sources, through the full gate. A run can be long: it
+/// ends when the scheduler's work here stops, and the job runs again.
+struct BuildImportHandler(registry_build::Builds<SqlStore>, watch::Receiver<bool>);
 
 impl InternalHandler for BuildImportHandler {
     fn handle<'a>(
         &'a self,
         job: &'a Job,
     ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
-        Box::pin(self.0.import(job))
+        Box::pin(self.0.import(job, self.1.clone()))
     }
 }
 
@@ -824,7 +825,8 @@ fn start_workers(
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
-    let build_import: Arc<dyn InternalHandler> = Arc::new(BuildImportHandler(state.builds.clone()));
+    let build_import: Arc<dyn InternalHandler> =
+        Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),

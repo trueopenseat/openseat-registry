@@ -23,14 +23,16 @@
 //!   is a source of a kind whose legal review has no recorded passing
 //!   outcome (`check: "legal_review"`; owner decision F456).
 //! - `POST /builds/import-sources/{name}/terms-check` `{outcome,
-//!   reference}`: records the check (who: the caller, when: now), audited
-//!   (`import_source.terms_checked`); `failed` turns the source off.
+//!   reference, kind, url}`: records the check (who: the caller, when: now)
+//!   of the kind and URL reviewed (409 `conflict.revision` when the source
+//!   has others), audited (`import_source.terms_checked`); `failed` turns
+//!   the source off.
 //! - `POST /builds/imports`: queues a `build.import` of every public CRAN
 //!   proxy now (202 `{queued}`); `GET /builds/imports` (`repository`,
 //!   `outcome`): what was asked of the sources, and what they answered;
 //!   `DELETE /builds/imports?repository=<org>/<repo>[&filename=][&source=]`
 //!   (code review 6.4): clears refusals so the next run asks again (200
-//!   `{deleted}`), audited (`binary.import_reset`); imports are kept.
+//!   `{deleted}`; an empty filter is refused, never read as "all"), audited (`binary.import_reset`); imports are kept.
 
 use super::api::{ApiResult, body, invalid, json_response};
 use super::{State, not_found, require};
@@ -123,13 +125,6 @@ async fn save_source(
     Ok(json_response(status, state.builds.source_json(&s)))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TermsReq {
-    outcome: String,
-    reference: String,
-}
-
 async fn terms_check(
     St(state): St<State>,
     headers: HeaderMap,
@@ -137,10 +132,10 @@ async fn terms_check(
     raw: Bytes,
 ) -> ApiResult {
     let c = require(&state, &headers, Action::Admin, &Target::Installation).await?;
-    let req: TermsReq = body(&raw)?;
+    let req: import::TermsInput = body(&raw)?;
     let s = state
         .builds
-        .record_terms_check(&c.principal, &name, &req.outcome, &req.reference)
+        .record_terms_check(&c.principal, &name, &req)
         .await?
         .ok_or_else(|| not_found("import source"))?;
     Ok(json_response(StatusCode::OK, state.builds.source_json(&s)))
@@ -224,6 +219,12 @@ async fn reset_imports(
     let (org, name) = full
         .split_once('/')
         .ok_or_else(|| invalid("repository", "<org>/<repository>"))?;
+    // An unset shell variable must not clear every refusal (R13).
+    for filter in ["filename", "source"] {
+        if q.get(filter).is_some_and(|v| v.trim().is_empty()) {
+            return Err(invalid(filter, "must not be empty; leave it out for all").into());
+        }
+    }
     let repo = match state.store.org_by_name(org).await? {
         Some(o) => state.store.repository_by_name(o.id, name).await?,
         None => None,

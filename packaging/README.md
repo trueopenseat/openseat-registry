@@ -629,14 +629,16 @@ terms check, then enables it:
 
 ```sh
 curl -X PUT  $R/api/v1/builds/import-sources/hub -d '{"kind":"openseat","url":"https://hub.example/acme/cran"}'
-curl -X POST $R/api/v1/builds/import-sources/hub/terms-check -d '{"outcome":"passed","reference":"LEGAL-42"}'
+curl -X POST $R/api/v1/builds/import-sources/hub/terms-check -d '{"outcome":"passed","reference":"LEGAL-42","kind":"openseat","url":"https://hub.example/acme/cran"}'
 curl -X PUT  $R/api/v1/builds/import-sources/hub -d '{"kind":"openseat","url":"https://hub.example/acme/cran","enabled":true,"priority":10}'
 ```
 
 `enabled: true` without a passed check answers `409
 config.terms_check_missing` (`detail.source`, `detail.check: "terms"`). The
-check records the caller and the time with the reference, and the kind and
-URL it was made for: a save that changes either clears it (the source is
+check states the kind and URL that were reviewed, and records them with the
+caller, the time and the reference; when the stored source has another kind
+or URL by then, it is refused `409 conflict.revision` and nothing is
+recorded. A check holds only for that kind and URL: a save that changes either clears it (the source is
 saved disabled; `enabled: true` with a new kind or URL is refused,
 `detail.reason: "kind_or_url_changed"`). `failed` turns an enabled source
 off. A kind whose product legal review is `not_recorded` or `failed` is
@@ -685,9 +687,12 @@ source is not asked for the file again while its index gives the same
 ones, is skipped and logged (`build.import_unchecked`), never recorded. An
 admin clears refusals with `DELETE
 /api/v1/builds/imports?repository=<org>/<repo>[&filename=…][&source=…]`
-(audited, `binary.import_reset`); imports are kept. A file whose source
+(audited, `binary.import_reset`; an empty value is refused); imports are kept. A file whose source
 sends no byte for `[build] import_stall` (default 60 s) is given up for
-the run and asked again by the next. At most `[build] import_max` files
+the run and asked again by the next; a source that fails to answer three
+files in a row is left for that run, and the next source is asked. A run
+ends early when the scheduler stops or its lease is lost, and its job then
+runs again. At most `[build] import_max` files
 (default 1000) a run; the next run takes the rest.
 
 **Built and imported.** An imported binary is stored as
@@ -698,10 +703,13 @@ version, target, R minor) are two stored names, and one rule decides which
 the key serves (ruling F451): the one that became a member first is the
 key's only binary, listed and served. The other is kept, published and
 unlisted, and serves only after the first leaves membership through an
-audited quarantine, rejection or purge. A hold on the first (a dependency
+audited quarantine, rejection or purge. A yank or an unyank is no
+departure: a yanked binary is unlisted, its path keeps its bytes, and the
+other does not step in. A binary that left and is cleared comes back behind
+the other. A hold on the first (a dependency
 quarantined, its source quarantined) leaves the key with no binary:
-nothing is listed for it, the binary path answers the hold, and clients
-install the source; the other does not step in. So the bytes at a served
+nothing is listed for it, the binary and PPM paths answer the hold, and
+clients of the source index install the source; the other does not step in. So the bytes at a served
 path change only with an audited decision. An admin who quarantines one
 binary of a key for its content should quarantine the other too, or the
 source. An imported binary is listed and served only while the source of
@@ -709,10 +717,18 @@ its package and version in the repository is published or yanked (ruling
 F452): with the source quarantined it answers `403 artifact.quarantined`
 (`detail.reason: "source_quarantined"`), as a built binary does; it is
 matched to the source by package and version only, and its bytes are gated
-by their own verdicts. An import that is not published leaves the PPM path
+by their own verdicts. An imported file whose import record is missing (the
+run died before writing it) is neither listed nor served; while its version
+is current and a source still lists it, the next run fetches it again and
+records it. An import that is not published leaves the PPM path
 to serve the source. These names are never fetched from the CRAN
 upstream: an imported binary is served with the upstream down. A dated
-view lists and serves the key's binary of its day. Removing a target or an
+view lists and serves the key's binary of its day. A day's listing is
+written once, when the day closes, and the gate on a dated download is
+live, so the two can differ after a later quarantine or clear: a listed
+binary, built or imported, may be refused, and an import left out while its
+source was quarantined is served again at its dated path once that source
+is cleared, without being listed. Removing a target or an
 R minor from `[[build.targets]]` stops its imports, and leaves the binaries
 already imported listed and served, as it does for built ones. A build is
 not planned where the repository already serves an imported binary

@@ -16,6 +16,7 @@ use crate::model::*;
 use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, RowId, VerdictId};
 use registry_types::{DecisionState, Digest, Error, JobState, Millis, RegistryCode};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 
@@ -751,6 +752,14 @@ pub trait ImportRepo: Send + Sync {
         version: &str,
         filename: &str,
     ) -> impl Future<Output = StoreResult<Option<DecisionState>>> + Send;
+    /// [`ImportRepo::import_source_state`] of every imported file of
+    /// `package` in `repo`, by stored file name, in one query. A file not
+    /// in the map has no `imported` record.
+    fn import_source_states(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<BTreeMap<String, DecisionState>>> + Send;
 }
 
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
@@ -1296,6 +1305,12 @@ pub trait LeaseRepo: Send + Sync {
         holder: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Who holds the lease `name` now, unexpired.
+    fn lease_holder(
+        &self,
+        name: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Whether `fence` holds now: its lease is held with its fencing
     /// number and unexpired. A read that changes nothing; the scheduler
     /// checks it once before its unfenced, idempotent housekeeping

@@ -17,8 +17,14 @@
 -- `source_filename` names the source file of its package and version in
 -- the repository (`<package>_<version>.tar.gz`): an import is listed and
 -- served only while that file's current decision is published or yanked
--- (ruling F452).
--- Additive: new tables a binary of an older schema ignores. Forward-only:
+-- (ruling F452); a file stored under an import's name with no `imported`
+-- record is neither listed nor served.
+-- `membership.key_seq`: the place of the row in the order that picks the
+-- one binary of a key (ruling F451: a built and an imported binary). NULL:
+-- `added_seq`. A yank or an unyank closes the row and opens another, which
+-- carries the place; a file that left membership and returns gets a new one.
+-- Additive: new tables and a nullable column a binary of an older schema
+-- ignores. Forward-only:
 -- never edit after a release contains it. The other backend's file of the
 -- same number holds the same logical schema (AD-27).
 CREATE TABLE import_sources (
@@ -55,3 +61,5 @@ CREATE TABLE binary_imports (
     created_at BIGINT NOT NULL,
     PRIMARY KEY (repo_id, filename, source)
 );
+CREATE INDEX binary_imports_by_package ON binary_imports (repo_id, package);
+ALTER TABLE membership ADD COLUMN key_seq BIGINT;

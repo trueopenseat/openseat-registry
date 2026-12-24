@@ -653,9 +653,15 @@ pub async fn leases<S: Store>(s: &S) {
         .unwrap()
         .expect("expired lease passes");
     assert_eq!(b.fencing, 2);
+    // Who holds it, while it is valid (story 6.4 follow-up review, R9).
+    let holder = |name: &'static str, now| async move { s.lease_holder(name, now).await.unwrap() };
+    assert_eq!(holder("scheduler", T0 + 20_002).await.as_deref(), Some("b"));
+    assert_eq!(holder("scheduler", T0 + 20_001 + 15_000).await, None);
+    assert_eq!(holder("no-such-lease", T0).await, None);
     s.release_lease("scheduler", "b", T0 + 20_002)
         .await
         .unwrap();
+    assert_eq!(holder("scheduler", T0 + 20_002).await, None);
     let a2 = s
         .acquire_lease("scheduler", "a", 15_000, T0 + 20_003)
         .await

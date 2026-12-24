@@ -28,5 +28,8 @@ tracing.workspace = true
 # Story 6.4 (code review 6.4): the import lease is renewed on a task.
 tokio.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

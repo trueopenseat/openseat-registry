@@ -99,6 +99,18 @@ pub async fn memberships_at_a_seq<S: Store>(s: &S) {
     .unwrap();
     let s3 = s.last_seq().await.unwrap();
 
+    // Story 6.4 follow-up review (R1): the yank kept the file's place in its
+    // key, now and as of any seq; `added_seq` is the new row's.
+    let before = s.member_files_at(r.id, "pkg", s1).await.unwrap()[0]
+        .membership
+        .clone();
+    let after = s.member_files_at(r.id, "pkg", s3).await.unwrap()[0]
+        .membership
+        .clone();
+    assert_eq!(before.key_seq, before.added_seq);
+    assert_eq!(after.key_seq, before.added_seq);
+    assert!(after.added_seq > before.added_seq);
+
     let names = |v: Vec<MemberFile>| -> Vec<(String, bool)> {
         v.into_iter()
             .map(|f| (f.membership.version, f.membership.yanked))

@@ -126,6 +126,7 @@ filename = "text"
 yanked = "int"
 added_seq = "int"
 removed_seq = "int?"
+key_seq = "int?"
 
 [tables.index_docs]
 id = "text"

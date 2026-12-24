@@ -672,19 +672,21 @@ impl RepoType for CranType {
                     ));
                 }
                 // Ruling F455: an imported binary's platform (the second
-                // field) must name the target's arch. An empty one (no
+                // field) must name the target's arch, and Linux (follow-up
+                // review R12: every target is Linux). An empty one (no
                 // compiled code) is accepted; the distribution cannot be
                 // read from the file.
                 if matches!(kind, FileKind::Binary { imported: true, .. }) {
                     let platform = built.split(';').nth(1).map(str::trim).unwrap_or("");
                     if let Some(arch) = target_arch(target)
                         && !platform.is_empty()
-                        && platform.split('-').next() != Some(arch)
+                        && (platform.split('-').next() != Some(arch)
+                            || !platform.split('-').any(|p| p == "linux"))
                     {
                         return Err(refuse(
                             "cran.binary_mismatch",
                             format!(
-                                "field `Built`: built for `{platform}`, the path names `{arch}`"
+                                "field `Built`: built for `{platform}`, the path names Linux on `{arch}`"
                             ),
                         ));
                     }

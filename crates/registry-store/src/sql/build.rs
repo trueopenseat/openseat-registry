@@ -1099,28 +1099,49 @@ impl BuildRepo for SqlStore {
 
     async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {
         // Every member binary (derived or imported) of an active
-        // repository, published or yanked, with when it became a member.
+        // repository, published or yanked, with its place in its key and,
+        // for a derived one, the state of its source's current decision.
+        // Three statements whatever the number of binaries (follow-up
+        // review R6): the dependency holds and the imports' sources are
+        // each read as one set.
         let rows = sqlx::query(
             "SELECT d.id AS decision_id, d.repo_id AS repo_id, d.package AS package,
                 d.version AS version, d.filename AS filename, d.state AS state,
-                d.derived_from_decision_id AS derived_from, m.added_seq AS added_seq,
+                d.derived_from_decision_id AS derived_from, COALESCE(m.key_seq, m.added_seq) AS key_seq,
                 o.name AS org, r.name AS repo,
                 (SELECT MIN(bi.source) FROM binary_imports bi
                   WHERE bi.repo_id = d.repo_id AND bi.filename = d.filename
-                    AND bi.outcome = 'imported') AS imported_from
+                    AND bi.outcome = 'imported') AS imported_from,
+                (SELECT c.state FROM decisions s JOIN decisions c ON c.repo_id = s.repo_id
+                    AND c.artifact_id = s.artifact_id AND c.current = 1
+                  WHERE s.id = d.derived_from_decision_id LIMIT 1) AS source_state
              FROM decisions d JOIN repositories r ON r.id = d.repo_id
              JOIN organisations o ON o.id = r.org_id
              JOIN membership m ON m.decision_id = d.id AND m.removed_seq IS NULL
              WHERE d.current = 1 AND d.state IN ('published', 'yanked') AND r.state = 'active'
                 AND (d.derived_from_decision_id IS NOT NULL
-                    OR EXISTS (SELECT 1 FROM binary_imports bi
-                        WHERE bi.repo_id = d.repo_id AND bi.filename = d.filename
-                            AND bi.outcome = 'imported'))
+                    OR d.filename LIKE '%/imported/%')
              ORDER BY d.package, d.version, d.filename, o.name, r.name",
         )
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
+        let held: std::collections::HashSet<String> = sqlx::query_scalar(
+            "SELECT DISTINCT d.id FROM decisions dd
+             JOIN artifacts da ON da.id = dd.artifact_id
+             JOIN build_deps bd ON bd.digest = da.digest
+             JOIN build_keys k ON k.cache_key = bd.cache_key
+             JOIN artifacts a ON a.digest = k.binary_digest
+             JOIN decisions d ON d.artifact_id = a.id AND d.repo_id = dd.repo_id
+                AND d.current = 1 AND d.derived_from_decision_id IS NOT NULL
+             WHERE dd.current = 1 AND dd.state = 'quarantined'",
+        )
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?
+        .into_iter()
+        .collect();
+        let imports = self.import_states(None).await?;
         let prefix = format!("{target}/");
         // Ruling F451: per repository and key (package, version, R minor),
         // the member that became one first is the key's only binary. It
@@ -1129,12 +1150,9 @@ impl BuildRepo for SqlStore {
         // an import): a hold leaves the key uncovered, the other binary
         // does not step in.
         struct Row {
-            decision: DecisionId,
-            repo_id: RepoId,
-            published: bool,
-            derived: bool,
-            filename: String,
-            added_seq: i64,
+            /// Published, and the gate serves it.
+            serves: bool,
+            key_seq: i64,
             binary: PublishedBinary,
         }
         let mut first: std::collections::BTreeMap<(String, String, String, String), Row> =
@@ -1148,13 +1166,21 @@ impl BuildRepo for SqlStore {
                 continue;
             };
             let (org, repo): (String, String) = (get(r, "org")?, get(r, "repo")?);
+            let serving = |s: Option<DecisionState>| {
+                matches!(s, Some(DecisionState::Published | DecisionState::Yanked))
+            };
+            let gate = if get::<Option<String>>(r, "derived_from")?.is_some() {
+                let source: Option<String> = get(r, "source_state")?;
+                serving(source.as_deref().and_then(DecisionState::parse))
+                    && !held.contains(&get::<String>(r, "decision_id")?)
+            } else {
+                // No record: an import missing it, not served (R2).
+                let key = (get(r, "repo_id")?, filename.clone());
+                serving(imports.get(&key).copied())
+            };
             let row = Row {
-                decision: parsed(r, "decision_id")?,
-                repo_id: parsed(r, "repo_id")?,
-                published: get::<String>(r, "state")? == "published",
-                derived: get::<Option<String>>(r, "derived_from")?.is_some(),
-                filename: filename.clone(),
-                added_seq: get(r, "added_seq")?,
+                serves: gate && get::<String>(r, "state")? == "published",
+                key_seq: get(r, "key_seq")?,
                 binary: PublishedBinary {
                     package: get(r, "package")?,
                     version: get(r, "version")?,
@@ -1170,42 +1196,17 @@ impl BuildRepo for SqlStore {
                 row.binary.r_minor.clone(),
             );
             match first.get(&key) {
-                Some(f) if f.added_seq <= row.added_seq => {}
+                Some(f) if f.key_seq <= row.key_seq => {}
                 _ => {
                     first.insert(key, row);
                 }
             }
         }
-        let mut out = Vec::new();
-        for (_, row) in first {
-            if !row.published {
-                continue;
-            }
-            let serves = if row.derived {
-                matches!(
-                    crate::repo::LifecycleRepo::derived_source_state(self, row.decision).await?,
-                    Some(DecisionState::Published | DecisionState::Yanked)
-                ) && self
-                    .derived_dependency_quarantined(row.decision)
-                    .await?
-                    .is_none()
-            } else {
-                matches!(
-                    crate::repo::ImportRepo::import_source_state(
-                        self,
-                        row.repo_id,
-                        &row.binary.package,
-                        &row.binary.version,
-                        &row.filename,
-                    )
-                    .await?,
-                    Some(DecisionState::Published | DecisionState::Yanked)
-                )
-            };
-            if serves {
-                out.push(row.binary);
-            }
-        }
+        let mut out: Vec<PublishedBinary> = first
+            .into_values()
+            .filter(|row| row.serves)
+            .map(|row| row.binary)
+            .collect();
         out.sort_by(|a, b| {
             (&a.package, &a.version, &a.r_minor, &a.repository).cmp(&(
                 &b.package,

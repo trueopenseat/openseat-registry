@@ -1817,7 +1817,7 @@ pub trait RepoType: Send + Sync + 'static {
     /// Native only (E06 story 6.4): the stored file names a download of
     /// `filename` may serve instead. A name with alternates is resolved
     /// locally only (never fetched from an upstream). Ruling F451: the
-    /// member with the lowest `added_seq` among the name and its
+    /// member with the lowest `key_seq` among the name and its
     /// alternates (of the view) is the only one listed and served; a
     /// refusal of that member is the answer. When none is a member, the
     /// name's own answer. The host drops the others before a render, so

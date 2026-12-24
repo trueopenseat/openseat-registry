@@ -84,7 +84,8 @@ async fn enable(reg: &Reg, name: &str, kind: &str, url: &str, priority: i64) {
     let r = reg
         .post(
             &format!("{path}/terms-check"),
-            json!({ "outcome": "passed", "reference": format!("LEGAL-{name}") }),
+            json!({ "outcome": "passed", "reference": format!("LEGAL-{name}"),
+                    "kind": kind, "url": url }),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -250,7 +251,8 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
             let r = reg
                 .post(
                     &format!("{path}/terms-check"),
-                    json!({ "outcome": "passed", "reference": "LEGAL-42 (terms of 2026-12-01)" }),
+                    json!({ "outcome": "passed", "reference": "LEGAL-42 (terms of 2026-12-01)",
+                            "kind": kind, "url": url }),
                 )
                 .await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -285,12 +287,17 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
             checked[0]["payload"]["reference"],
             "LEGAL-42 (terms of 2026-12-01)"
         );
+        assert_eq!(
+            checked[0]["payload"]["url"],
+            "https://other.example/acme/cran"
+        );
         assert!(checked[0]["principal"].is_object(), "{}", checked[0]);
         // A failed check turns the source off, audited as such.
         let r = reg
             .post(
                 &format!("{SOURCES}/ru/terms-check"),
-                json!({ "outcome": "failed", "reference": "LEGAL-43" }),
+                json!({ "outcome": "failed", "reference": "LEGAL-43",
+                        "kind": "r-universe", "url": "https://cran.r-universe.dev" }),
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -345,9 +352,12 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
         .await;
         assert_eq!(r.json()["detail"]["field"], "name");
         for (body, field) in [
-            (json!({ "outcome": "maybe", "reference": "x" }), "outcome"),
             (
-                json!({ "outcome": "passed", "reference": " " }),
+                json!({ "outcome": "maybe", "reference": "x", "kind": "openseat", "url": "https://x" }),
+                "outcome",
+            ),
+            (
+                json!({ "outcome": "passed", "reference": " ", "kind": "openseat", "url": "https://x" }),
                 "reference",
             ),
         ] {
@@ -358,7 +368,7 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
         let r = reg
             .post(
                 &format!("{SOURCES}/nope/terms-check"),
-                json!({ "outcome": "passed", "reference": "x" }),
+                json!({ "outcome": "passed", "reference": "x", "kind": "openseat", "url": "https://x" }),
             )
             .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND);
@@ -415,6 +425,41 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
         let saved = events_of(&reg, seq, "import_source.saved").await;
         assert_eq!(saved.len(), 1, "{saved:#?}");
         assert_eq!(saved[0]["payload"]["terms_cleared"], true);
+        // Follow-up review R7: the check is of the kind and URL its reviewer
+        // states. The source was re-pointed after the review: refused, and
+        // nothing is recorded; so is a check that does not say.
+        let seq = reg.last_seq().await;
+        for (kind, url) in [
+            ("openseat", "https://other.example/acme/cran"),
+            ("posit-ppm", "https://another.example/acme/cran"),
+        ] {
+            let r = reg
+                .post(
+                    &format!("{os}/terms-check"),
+                    json!({ "outcome": "passed", "reference": "LEGAL-44", "kind": kind, "url": url }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+            assert_eq!(r.json()["code"], "conflict.revision");
+            assert_eq!(
+                r.json()["detail"],
+                json!({ "source": "os", "reason": "kind_or_url_changed", "kind": "openseat",
+                        "url": "https://another.example/acme/cran" })
+            );
+        }
+        let r = reg
+            .post(
+                &format!("{os}/terms-check"),
+                json!({ "outcome": "passed", "reference": "LEGAL-44" }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert_eq!(reg.admin_get(&os).await.json()["terms_check"], Value::Null);
+        assert!(
+            events_of(&reg, seq, "import_source.terms_checked")
+                .await
+                .is_empty()
+        );
         // A priority change keeps the check.
         let r = put_json(
             &reg,
@@ -1203,7 +1248,12 @@ async fn a_held_first_binary_leaves_its_key_without_one() {
         let ppm = reg
             .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
             .await;
-        assert_ne!(ppm.body, imported, "the import does not step in");
+        assert_eq!(
+            ppm.status,
+            StatusCode::FORBIDDEN,
+            "the hold's own answer: the import does not step in"
+        );
+        assert_eq!(ppm.header("x-openseat-error"), Some("artifact.quarantined"));
         let end = Instant::now() + Duration::from_secs(30);
         loop {
             let r = reg.get(&bin_index("cran")).await;
@@ -1295,7 +1345,12 @@ async fn an_import_is_held_while_its_source_is_quarantined() {
         let ppm = reg
             .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
             .await;
-        assert_ne!(ppm.body, imported, "the PPM path does not serve it");
+        assert_eq!(
+            ppm.status,
+            StatusCode::FORBIDDEN,
+            "the PPM path does not serve it, nor the quarantined source"
+        );
+        assert_eq!(ppm.header("x-openseat-error"), Some("artifact.quarantined"));
         let end = Instant::now() + Duration::from_secs(30);
         loop {
             let r = reg.get(&bin_index("cran")).await;
@@ -1437,7 +1492,7 @@ async fn f456_a_kind_without_a_recorded_legal_review_is_never_enabled() {
             let r = reg
                 .post(
                     &format!("{path}/terms-check"),
-                    json!({ "outcome": "passed", "reference": "LEGAL-1" }),
+                    json!({ "outcome": "passed", "reference": "LEGAL-1", "kind": kind, "url": url }),
                 )
                 .await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -1664,6 +1719,27 @@ async fn high_risk_100_imports_with_one_tampered_checksum() {
         // Code review 6.4 (B9): an admin clears the refusal; the next run
         // asks again (and refuses again: the bytes still differ).
         let seq = reg.last_seq().await;
+        // Follow-up review R13: an empty filter (an unset variable) is
+        // refused, never read as "all".
+        for (query, field) in [
+            ("&filename=", "filename"),
+            ("&source=", "source"),
+            ("&source=ru&filename=%20", "filename"),
+        ] {
+            let r = reg
+                .send(
+                    reqwest::Client::new()
+                        .delete(format!(
+                            "{}/api/v1/builds/imports?repository=default/cran{query}",
+                            reg.base
+                        ))
+                        .bearer_auth(&reg.token),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.json());
+            assert_eq!(r.json()["detail"]["field"], field);
+        }
+        assert_eq!(imports(&reg, "?outcome=refused").await.len(), 1, "kept");
         let r = reg
             .send(
                 reqwest::Client::new()
@@ -1854,7 +1930,8 @@ async fn a_run_stops_asking_once_its_source_or_repository_no_longer_qualifies() 
         let r = reg
             .post(
                 &format!("{SOURCES}/ru/terms-check"),
-                json!({ "outcome": "failed", "reference": "LEGAL-9" }),
+                json!({ "outcome": "failed", "reference": "LEGAL-9",
+                        "kind": "r-universe", "url": src.url }),
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
@@ -1869,7 +1946,8 @@ async fn a_run_stops_asking_once_its_source_or_repository_no_longer_qualifies() 
         let r = reg
             .post(
                 &format!("{SOURCES}/ru/terms-check"),
-                json!({ "outcome": "passed", "reference": "LEGAL-10" }),
+                json!({ "outcome": "passed", "reference": "LEGAL-10",
+                        "kind": "r-universe", "url": src.url }),
             )
             .await;
         assert_eq!(r.status, StatusCode::OK);
@@ -1975,9 +2053,22 @@ async fn only_the_current_version_of_a_package_is_imported_for() {
         let src = ImportUpstream::start().await;
         src.add_binary(&r_universe_dir("4.5"), "appv", "1.0", "4.5.1");
         let v2 = src.add_binary(&r_universe_dir("4.5"), "appv", "2.0", "4.5.1");
+        // Follow-up review R15: the newest version held is one the upstream
+        // archived; its current one is older.
+        up.add_package("appx", "1.0", "");
+        up.add_package("appx", "2.0", "");
+        up.withdraw("appx", "2.0");
+        let x1 = src.add_binary(&r_universe_dir("4.5"), "appx", "1.0", "4.5.1");
+        src.add_binary(&r_universe_dir("4.5"), "appx", "2.0", "4.5.1");
         let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
         sched::proxy(&reg, "cran", &up.url).await;
-        fetch_sources(&reg, "cran", &["appv".into()]).await;
+        fetch_sources(&reg, "cran", &["appv".into(), "appx".into()]).await;
+        for file in ["appx_1.0.tar.gz", "Archive/appx/appx_2.0.tar.gz"] {
+            reg.get(&format!("/default/cran/src/contrib/{file}")).await;
+        }
+        for v in ["1.0", "2.0"] {
+            reg.wait_file_state("cran", "appx", v, "published").await;
+        }
         reg.get("/default/cran/src/contrib/Archive/appv/appv_1.0.tar.gz")
             .await;
         reg.wait_file_state("cran", "appv", "1.0", "published")
@@ -1990,6 +2081,10 @@ async fn only_the_current_version_of_a_package_is_imported_for() {
         assert_eq!(src.hits("appv_2.0.tar.gz"), 1);
         let got = reg.get(&binary_path("cran", "4.5", "appv", "2.0")).await;
         assert_eq!(got.body, v2);
+        assert_eq!(src.hits("appx_2.0.tar.gz"), 0, "archived upstream");
+        assert_eq!(src.hits("appx_1.0.tar.gz"), 1);
+        let got = reg.get(&binary_path("cran", "4.5", "appx", "1.0")).await;
+        assert_eq!(got.body, x1);
         // Code review 6.4 (V10): a policy change re-decides the import,
         // which stays on its verdicts, never `derived`.
         let r = reg
@@ -2099,6 +2194,397 @@ async fn a_dated_view_keeps_the_imported_binary_it_listed() {
         let index = reg.get(&at(&bin_index("cran"), DAY3)).await;
         let index = String::from_utf8_lossy(&index.body).into_owned();
         assert!(!index.contains("Package: appr\n"), "{index}");
+        // Follow-up review R16, R4: the gate on a dated download is live
+        // (refused while the source is quarantined, on every day; served
+        // again once it is cleared), the day's listing is what was written
+        // when the day was rendered (deferred work
+        // `dated-listing-gate-drift`).
+        for day in [DAY, DAY3] {
+            let got = reg.get(&at(&live, day)).await;
+            assert_eq!(got.status, StatusCode::FORBIDDEN, "{day}");
+            assert_eq!(got.header("x-openseat-error"), Some("artifact.quarantined"));
+        }
+        let r = reg.transition(&source, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&source, "published").await;
+        reg.settle().await;
+        for day in [DAY, DAY3] {
+            let got = reg.get(&at(&live, day)).await;
+            assert_eq!(got.status, StatusCode::OK, "{day}");
+            assert_eq!(got.body, imported, "{day}");
+        }
+        let index = reg.get(&at(&bin_index("cran"), DAY3)).await;
+        let index = String::from_utf8_lossy(&index.body).into_owned();
+        assert!(!index.contains("Package: appr\n"), "as written: {index}");
+        reg.stop().await;
+    }
+}
+
+/// The binary index at `path`; empty when the target lists nothing (404).
+async fn text(reg: &Reg, path: &str) -> String {
+    let r = reg.get(path).await;
+    if r.status == StatusCode::NOT_FOUND {
+        return String::new();
+    }
+    assert_eq!(r.status, StatusCode::OK, "{path}");
+    String::from_utf8_lossy(&r.body).into_owned()
+}
+
+/// Follow-up review R1, R10, R16: a yank or an unyank never changes which
+/// binary a key serves. With an import (first) and a build both members,
+/// yanking the import keeps its bytes at the canonical and PPM paths and
+/// lists nothing in its place (the built one does not step in), in the
+/// repository, through a virtual, and in the days closed meanwhile;
+/// unyanking it lists it again. Only a departure moves the key: once
+/// quarantined and cleared, the import comes back behind the built one.
+/// An import whose source is yanked still serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yank_keeps_the_keys_binary_and_a_quarantine_does_not() {
+    const DAY: &str = "2030-04-14";
+    const DAY2: &str = "2030-04-15";
+    const HOUR: i64 = 3_600_000;
+    let midnight = registry_types::time::parse_utc_date(DAY).unwrap();
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", Some(midnight + 22 * HOUR)).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "all", "kind": "virtual", "repo_type": "cran",
+                        "visibility": "public", "config": { "members": ["cran"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        let got = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(got.header("x-package-type"), Some("source"));
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        assert_eq!(sched::run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        reg.settle().await;
+        settle(&reg).await;
+        let id_of = |d: Value| d["id"].as_str().unwrap().to_owned();
+        let import = id_of(
+            decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+                .await
+                .unwrap(),
+        );
+        let built = decision_of(
+            &reg,
+            "cran",
+            "appr",
+            &format!("{TARGET}/4.5/appr_1.0.tar.gz"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(built["state"], "published");
+        let listed = format!("MD5sum: {}\n", md5_hex(&imported));
+
+        // `day` of the repository and of the virtual, or both live.
+        let at = |p: String, day: Option<&str>| match day {
+            None => p,
+            Some(d) => p.replacen("cran/", &format!("cran@{d}/"), 1).replacen(
+                "/all/",
+                &format!("/all@{d}/"),
+                1,
+            ),
+        };
+        let serves = async |day: Option<&str>, bytes: &[u8], why: &str| {
+            for repo in ["cran", "all"] {
+                let path = at(binary_path(repo, "4.5", "appr", "1.0"), day);
+                let got = reg.get(&path).await;
+                assert_eq!(got.status, StatusCode::OK, "{why}: {path}");
+                assert_eq!(got.body, bytes, "{why}: {path}");
+            }
+            if day.is_none() {
+                let ppm = reg
+                    .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+                    .await;
+                assert_eq!(ppm.header("x-package-type"), Some("binary"), "{why}");
+                assert_eq!(ppm.body, bytes, "{why}: the PPM path");
+            }
+        };
+        let step = async |id: &str, transition: &str, state: &str| {
+            let r = reg.transition(id, transition).await;
+            assert_eq!(r.status, StatusCode::OK, "{transition}: {}", r.json());
+            reg.wait_state(id, state).await;
+            reg.settle().await;
+        };
+
+        serves(None, &imported, "before").await;
+        step(&import, "yank", "yanked").await;
+        serves(None, &imported, "yanked").await;
+        for repo in ["cran", "all"] {
+            let index = text(&reg, &bin_index(repo)).await;
+            assert!(
+                !index.contains("Package: appr\n"),
+                "{repo}: the built binary does not step in: {index}"
+            );
+        }
+        let bins = registry_store::BuildRepo::published_binaries(&reg.state().store, TARGET)
+            .await
+            .unwrap();
+        assert!(bins.is_empty(), "a yanked key covers nothing: {bins:?}");
+        clock.set(midnight + 24 * HOUR + HOUR / 2);
+        reg.wait_closed(DAY).await;
+        serves(Some(DAY), &imported, "the day of the yank").await;
+
+        step(&import, "unyank", "published").await;
+        serves(None, &imported, "unyanked").await;
+        for repo in ["cran", "all"] {
+            reg.wait_text(&bin_index(repo), |t| t.contains(&listed))
+                .await;
+        }
+        let bins = registry_store::BuildRepo::published_binaries(&reg.state().store, TARGET)
+            .await
+            .unwrap();
+        assert_eq!(bins.len(), 1);
+        assert_eq!(bins[0].imported_from.as_deref(), Some("ru"));
+        clock.set(midnight + 48 * HOUR + HOUR / 2);
+        reg.wait_closed(DAY2).await;
+        serves(Some(DAY2), &imported, "the day after").await;
+        for repo in ["cran", "all"] {
+            let index = text(&reg, &at(bin_index(repo), Some(DAY2))).await;
+            assert!(index.contains(&listed), "{repo}: {index}");
+            let index = text(&reg, &at(bin_index(repo), Some(DAY))).await;
+            assert!(!index.contains("Package: appr\n"), "{repo}: {index}");
+        }
+
+        // A yanked source: its import still serves (ruling F452).
+        let source = id_of(
+            decision_of(&reg, "cran", "appr", "appr_1.0.tar.gz")
+                .await
+                .unwrap(),
+        );
+        step(&source, "yank", "yanked").await;
+        serves(None, &imported, "the source yanked").await;
+        step(&source, "unyank", "published").await;
+
+        // Quarantined, then cleared: the import returns behind the build,
+        // so the key stays with the binary it moved to; a yank of the
+        // import then changes nothing.
+        step(&import, "quarantine", "quarantined").await;
+        let after = reg.get(&binary_path("cran", "4.5", "appr", "1.0")).await;
+        assert_eq!(after.status, StatusCode::OK);
+        assert_eq!(
+            format!("sha256:{}", common::sha256_hex(&after.body)),
+            built["artifact"]["digest"].as_str().unwrap()
+        );
+        step(&import, "clear", "published").await;
+        serves(None, &after.body, "the import back").await;
+        step(&import, "yank", "yanked").await;
+        step(&import, "unyank", "published").await;
+        serves(None, &after.body, "the import yanked and unyanked").await;
+        serves(Some(DAY), &imported, "the past keeps its binary").await;
+        reg.stop().await;
+    }
+}
+
+/// Follow-up review R2: a file stored under an import's name with no
+/// import record (its run died between the staging and the record) is
+/// neither listed nor served, though published; the next run fetches it
+/// again, records it, and it is listed and served.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_without_its_record_is_not_served_until_it_is_recorded() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        hour_job_done(&reg).await;
+        let canonical = binary_path("cran", "4.5", "appr", "1.0");
+        assert_eq!(reg.get(&canonical).await.body, imported);
+        assert_eq!(src.hits("appr_1.0.tar.gz"), 1);
+
+        {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            let n = sqlx::query("DELETE FROM binary_imports")
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected();
+            assert_eq!(n, 1);
+            db.close().await.unwrap();
+        }
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::NOT_FOUND, "no record, not served");
+        let ppm = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(ppm.status, StatusCode::OK);
+        assert_eq!(ppm.header("x-package-type"), Some("source"));
+        let repo = repo_id(&reg, "cran").await;
+        let mut ob = registry_store::Outbox::new();
+        ob.job(registry_store::kinds::render_job(repo, Some("appr")));
+        ob.job(registry_store::kinds::render_job(repo, None));
+        registry_store::LifecycleRepo::write_outbox(
+            &reg.state().store,
+            ob,
+            reg.state().clock.now(),
+        )
+        .await
+        .unwrap();
+        reg.settle().await;
+        let index = text(&reg, &bin_index("cran")).await;
+        assert!(!index.contains("Package: appr\n"), "{index}");
+
+        import_now(&reg).await;
+        assert_eq!(src.hits("appr_1.0.tar.gz"), 2, "fetched again");
+        let rows = imports(&reg, "").await;
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0]["outcome"], "imported");
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, imported);
+        reg.wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&imported)))
+            .await;
+        // Recorded: asked no more.
+        import_now(&reg).await;
+        assert_eq!(src.hits("appr_1.0.tar.gz"), 2);
+        reg.stop().await;
+    }
+}
+
+/// Follow-up review R8, R9, R11: a run is cut short, its job failing (so
+/// it runs again) and never completing, when the scheduler stops and when
+/// its lease runs out; and a retry that finds the lease of its own dead
+/// attempt waits for it and does the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cut_short_fails_and_its_retry_does_the_work() {
+    use registry_store::{JobRepo, LeaseRepo};
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let src = ImportUpstream::start().await;
+        for p in ["appa", "appb", "appc"] {
+            up.add_package(p, "1.0", "");
+            src.add_binary(&r_universe_dir("4.5"), p, "1.0", "4.5.1");
+        }
+        // Away from an hour's end: only the runs below.
+        let now = registry_types::time::now_ms();
+        let at = now - now.rem_euclid(3_600_000) + 60_000;
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", Some(at)).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appa".into()]).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        hour_job_done(&reg).await;
+        assert_eq!(src.arrived("appa_1.0.tar.gz"), 1);
+        fetch_sources(&reg, "cran", &["appb".into()]).await;
+
+        let store = reg.state().store.clone();
+        let builds = reg.state().builds.clone();
+        let lease = format!("build.import:{}", repo_id(&reg, "cran").await);
+        let id = reg.jobs("build.import").await[0]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let job = store.job(id).await.unwrap().unwrap();
+        let run = |stop: tokio::sync::watch::Receiver<bool>| {
+            let (builds, job) = (builds.clone(), job.clone());
+            tokio::spawn(async move { builds.import(&job, stop).await })
+        };
+        let within = Duration::from_secs(10);
+
+        // The scheduler stops while appb's file is on its way.
+        src.hold("appb_1.0.tar.gz");
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let r = run(rx);
+        until("appb asked", || src.arrived("appb_1.0.tar.gz") == 1).await;
+        stop.send(true).unwrap();
+        let out = tokio::time::timeout(within, r).await.expect("prompt");
+        assert_eq!(out.unwrap().unwrap_err().code.as_str(), "jobs.lease_lost");
+        assert_eq!(
+            store.lease_holder(&lease, clock.now()).await.unwrap(),
+            None,
+            "released"
+        );
+
+        // Its lease runs out while the file is on its way.
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let r = run(rx);
+        until("appb asked again", || src.arrived("appb_1.0.tar.gz") == 2).await;
+        clock.set(clock.now() + 61_000);
+        let out = tokio::time::timeout(within, r).await.expect("prompt");
+        assert_eq!(out.unwrap().unwrap_err().code.as_str(), "jobs.lease_lost");
+        src.release_holds();
+
+        // The job's earlier attempt died holding the lease: the retry waits
+        // for it to run out, then imports.
+        store
+            .acquire_lease(&lease, &format!("{id}:dead"), 3_000, clock.now())
+            .await
+            .unwrap()
+            .expect("free");
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let out = tokio::time::timeout(within * 3, run(rx))
+            .await
+            .expect("ends");
+        out.unwrap().unwrap();
+        settle(&reg).await;
+        assert_eq!(src.arrived("appb_1.0.tar.gz"), 3);
+        let got = reg.get(&binary_path("cran", "4.5", "appb", "1.0")).await;
+        assert_eq!(got.status, StatusCode::OK);
+
+        // The registry's own shutdown does not wait for a run's file.
+        fetch_sources(&reg, "cran", &["appc".into()]).await;
+        src.hold("appc_1.0.tar.gz");
+        let r = reg.post("/api/v1/builds/imports", json!({})).await;
+        assert_eq!(r.json()["queued"], 1, "{}", r.json());
+        until("appc asked", || src.arrived("appc_1.0.tar.gz") == 1).await;
+        tokio::time::timeout(Duration::from_secs(20), reg.stop())
+            .await
+            .expect("the shutdown waits for no import");
+        src.release_holds();
+    }
+}
+
+/// Follow-up review R11: a source that fails to answer three files in a
+/// row is left for the run, and the next source is asked for the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_keeps_stalling_is_left_for_the_run() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let (slow, good) = (ImportUpstream::start().await, ImportUpstream::start().await);
+        let names: Vec<String> = (0..6).map(|i| format!("appk{i}")).collect();
+        for n in &names {
+            up.add_package(n, "1.0", "");
+            slow.add_binary(&r_universe_dir("4.5"), n, "1.0", "4.5.1");
+            good.add_binary(&r_universe_dir("4.5"), n, "1.0", "4.5.2");
+        }
+        slow.stall("appk");
+        let build = format!("{POLICY}\nimport_stall = \"1s\"");
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &names).await;
+        // The hour's own run, with `slow` alone.
+        enable(&reg, "slow", "r-universe", &slow.url, 10).await;
+        hour_job_done(&reg).await;
+        assert_eq!(slow.arrived("appk"), 3, "left after three");
+        assert!(imports(&reg, "").await.is_empty());
+        enable(&reg, "good", "r-universe", &good.url, 20).await;
+        import_now(&reg).await;
+        assert_eq!(slow.arrived("appk"), 6, "asked again by the next run");
+        let rows = imports(&reg, "").await;
+        assert_eq!(rows.len(), 6, "{rows:#?}");
+        assert!(
+            rows.iter()
+                .all(|r| r["source"] == "good" && r["outcome"] == "imported"),
+            "{rows:#?}"
+        );
         reg.stop().await;
     }
 }

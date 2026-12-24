@@ -123,6 +123,12 @@ pub struct Membership {
     pub yanked: bool,
     pub added_seq: i64,
     pub removed_seq: Option<i64>,
+    /// The file's place among the files of one key (E06 story 6.4, ruling
+    /// F451): the lowest is the key's only listed and served one. The
+    /// `added_seq` of the row that opened its present stay in membership:
+    /// a yank or an unyank (a close and a reopen) keeps it, a return after
+    /// a quarantine, a rejection or a purge does not.
+    pub key_seq: i64,
 }
 
 /// An open membership with the artifact facts a download or a render needs.
@@ -682,7 +688,8 @@ pub enum MembershipOp {
     Close {
         event: usize,
     },
-    /// Closes the open row and opens a new one with `yanked` set.
+    /// Closes the open row and opens a new one with `yanked` set, which
+    /// keeps the closed one's `key_seq`.
     Reopen {
         close_event: usize,
         id: MembershipId,
@@ -1406,4 +1413,22 @@ pub struct BuildKey {
     pub job_id: Option<JobId>,
     pub created_at: Millis,
     pub updated_at: Millis,
+}
+
+/// Whether `filename` is the stored name of a binary imported from an
+/// upstream source (E06 story 6.4): `<target>/<r_minor>/imported/<file>`.
+/// The name alone says so: such a file with no `imported` record is an
+/// import whose record is missing, and is neither listed nor served.
+pub fn is_import_name(filename: &str) -> bool {
+    let mut parts = filename.split('/');
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next()
+        ),
+        (Some(_), Some(_), Some("imported"), Some(_), None)
+    )
 }

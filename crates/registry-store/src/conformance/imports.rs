@@ -257,6 +257,30 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
             .unwrap(),
         Some(registry_types::DecisionState::Published)
     );
+    // The same state for a whole package, in one read; a file with no
+    // `imported` record is not in it.
+    let states = s.import_source_states(r.id, "pkg").await.unwrap();
+    assert_eq!(
+        states.into_iter().collect::<Vec<_>>(),
+        [(file.to_owned(), registry_types::DecisionState::Published)]
+    );
+    assert!(
+        s.import_source_states(r.id, "other")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // An import whose record is missing (its run died before writing it) is
+    // no served binary (follow-up review R2).
+    publish_file(
+        s,
+        &r,
+        "pkg",
+        "1.0",
+        Some("t/4.4/imported/pkg_1.0.tar.gz"),
+        digest(10),
+    )
+    .await;
     let bins = s.published_binaries("t").await.unwrap();
     assert_eq!(
         bins,
@@ -289,6 +313,10 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
             .await
             .unwrap(),
         Some(registry_types::DecisionState::Quarantined)
+    );
+    assert_eq!(
+        s.import_source_states(r.id, "pkg").await.unwrap().get(file),
+        Some(&registry_types::DecisionState::Quarantined)
     );
     assert!(
         s.published_binaries("t").await.unwrap().is_empty(),

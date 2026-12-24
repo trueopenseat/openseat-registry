@@ -458,6 +458,7 @@ where
     for sql in [
         "DROP TABLE binary_imports",
         "DROP TABLE import_sources",
+        "ALTER TABLE membership DROP COLUMN key_seq",
         "DELETE FROM schema_migrations WHERE number = 26",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql))

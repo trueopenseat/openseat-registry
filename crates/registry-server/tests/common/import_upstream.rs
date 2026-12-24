@@ -208,6 +208,13 @@ impl ImportUpstream {
         n
     }
 
+    /// Answers every held file, now and from now on.
+    pub fn release_holds(&self) {
+        for (_, n) in self.inner.holds.lock().unwrap().drain(..) {
+            n.notify_waiters();
+        }
+    }
+
     /// A file whose path names `needle` sends its headers and a few bytes,
     /// then nothing (until `unstall`).
     pub fn stall(&self, needle: &str) {
