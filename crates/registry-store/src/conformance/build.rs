@@ -272,6 +272,7 @@ pub async fn build_lease_caps_hold<S: Store>(s: &S) {
             kind: "build".into(),
             max_leased,
             max_priority,
+            per_capability: vec![],
         });
         q
     };
@@ -572,6 +573,18 @@ pub async fn build_ranked_requests_are_pruned<S: Store>(s: &S) {
     ob.build(req("gone", "ranked"));
     ob.build(req("kept", "ranked"));
     ob.build(req("asked", "on_demand"));
+    // Story 6.5: a request of a target or minor the ranking does not write
+    // now (switched off) is kept.
+    for (target, minor) in [("rhel-8-arm64", "4.5"), ("ubuntu-24.04-x86_64", "4.3")] {
+        ob.build(BuildWrite::Request(BuildRequest {
+            repo,
+            package: "off".into(),
+            version: "*".into(),
+            target: target.into(),
+            r_minor: minor.into(),
+            tier: "ranked".into(),
+        }));
+    }
     s.write_outbox(ob, T0).await.unwrap();
     let mut ob = Outbox::new();
     ob.build(req("kept", "ranked"));
@@ -579,6 +592,7 @@ pub async fn build_ranked_requests_are_pruned<S: Store>(s: &S) {
         repo,
         tier: "ranked".into(),
         before: T0 + 10,
+        scope: vec![("ubuntu-24.04-x86_64".into(), "4.5".into())],
     });
     s.write_outbox(ob, T0 + 10).await.unwrap();
     assert!(
@@ -588,6 +602,7 @@ pub async fn build_ranked_requests_are_pruned<S: Store>(s: &S) {
     requested_sources_are_the_published_ones(s).await;
     assert!(s.build_requests(repo, "gone").await.unwrap().is_empty());
     assert_eq!(s.build_requests(repo, "kept").await.unwrap().len(), 1);
+    assert_eq!(s.build_requests(repo, "off").await.unwrap().len(), 2);
     assert_eq!(s.build_requests(repo, "asked").await.unwrap().len(), 1);
 }
 
@@ -699,6 +714,7 @@ pub async fn build_lease_caps_hold_concurrently<S: Store + Send + Sync>(s: &S) {
                     kind: "build".into(),
                     max_leased: Some(4),
                     max_priority: None,
+                    per_capability: vec![],
                 });
                 barrier.wait().await;
                 s.lease_jobs(&q, now).await.unwrap().len()
@@ -953,4 +969,316 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
             .any(|x| x.cache_key == "build:s3" && x.package == "pkgc")
     );
     assert_eq!(s.fill_build_subjects().await.unwrap(), 0, "once");
+}
+
+/// Story 6.5: a build of `target` as the planner queues it, with its one
+/// capability and its (shared) pool.
+fn target_build(key: &str, target: &str, priority: i64) -> crate::model::NewJob {
+    let mut j = new_job("build", key, priority, Dedupe::RearmOnDead);
+    j.capabilities_required = vec![capability_of(target)];
+    j.pool = Some("build".into());
+    j
+}
+
+fn capability_of(target: &str) -> String {
+    format!("build:{target}:4.5:sha256:{target}")
+}
+
+/// Story 6.5 (R10): with builds of both architectures in one pool, callers
+/// that offer one architecture's capabilities, leasing at once, never get a
+/// build of the other, whatever is left over.
+pub async fn builds_never_cross_architectures<S: Store + Send + Sync>(s: &S) {
+    let (x86, arm) = ("ubuntu-24.04-x86_64", "ubuntu-24.04-arm64");
+    let jobs = (0..6)
+        .flat_map(|i| {
+            [
+                target_build(&format!("build:x{i}"), x86, 60),
+                target_build(&format!("build:a{i}"), arm, 60),
+            ]
+        })
+        .collect();
+    enqueue(s, jobs, T0).await;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for w in 0..8 {
+        let (s, barrier) = (s.clone(), barrier.clone());
+        tasks.push(tokio::spawn(async move {
+            let target = if w < 6 { x86 } else { arm };
+            let mut q = lease_query(&["build"], &[], 2);
+            q.capabilities = vec![capability_of(target)];
+            q.pools = Some(vec!["build".into()]);
+            q.holder = format!("runner-{w}");
+            barrier.wait().await;
+            let mut got = Vec::new();
+            for _ in 0..4 {
+                got.extend(s.lease_jobs(&q, T0).await.unwrap());
+            }
+            for j in &got {
+                assert_eq!(j.capabilities_required, [capability_of(target)], "{j:?}");
+            }
+            (target, got.len())
+        }));
+    }
+    let mut leased = std::collections::BTreeMap::new();
+    for t in tasks {
+        let (target, n) = t.await.unwrap();
+        *leased.entry(target).or_insert(0) += n;
+    }
+    assert_eq!(leased[x86], 6, "every x86_64 build, and no other");
+    assert_eq!(leased[arm], 6);
+}
+
+/// Story 6.5: a target at its own cap leases nothing more while another
+/// target does, also when more of its builds than a lease page holds are
+/// ahead; the installation's cap stays above both; leasers racing never
+/// pass a target's cap.
+pub async fn build_target_caps_hold<S: Store + Send + Sync>(s: &S) {
+    use crate::model::LeaseCap;
+    let (flood, other) = ("ubuntu-24.04-x86_64", "rhel-8-arm64");
+    let mut jobs: Vec<_> = (0..250)
+        .map(|i| target_build(&format!("build:f{i:03}"), flood, 60))
+        .collect();
+    jobs.extend((0..4).map(|i| target_build(&format!("build:o{i}"), other, 66)));
+    enqueue(s, jobs, T0).await;
+    let capped = |max: usize, per: &[(&str, usize)]| {
+        let mut q = lease_query(&["build"], &[], max);
+        q.capabilities = vec![capability_of(flood), capability_of(other)];
+        q.pools = Some(vec!["build".into()]);
+        q.cap = Some(LeaseCap {
+            kind: "build".into(),
+            max_leased: Some(5),
+            max_priority: None,
+            per_capability: per
+                .iter()
+                .map(|(t, n)| (format!("build:{t}:"), *n))
+                .collect(),
+        });
+        q
+    };
+    let count = |got: &[crate::model::Job], target: &str| {
+        got.iter()
+            .filter(|j| j.capabilities_required == [capability_of(target)])
+            .count()
+    };
+    let got = s.lease_jobs(&capped(1, &[(flood, 1)]), T0).await.unwrap();
+    assert_eq!((got.len(), count(&got, flood)), (1, 1));
+    let got = s
+        .lease_jobs(&capped(10, &[(flood, 1), (other, 3)]), T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        (count(&got, flood), count(&got, other)),
+        (0, 3),
+        "the flooded target is at its cap, the other goes on to its own"
+    );
+    // The installation's fifth place, for whichever target has room.
+    let got = s
+        .lease_jobs(&capped(10, &[(flood, 2), (other, 3)]), T0)
+        .await
+        .unwrap();
+    assert_eq!((count(&got, flood), count(&got, other)), (1, 0));
+    assert!(
+        s.lease_jobs(&capped(10, &[(flood, 9), (other, 9)]), T0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "five run at once"
+    );
+    // Those leases have expired; eight race for the target's two places.
+    let later = T0 + 1_000_000;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for w in 0..8 {
+        let (s, barrier) = (s.clone(), barrier.clone());
+        let mut q = capped(3, &[(flood, 2), (other, 0)]);
+        q.holder = format!("runner-{w}");
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            s.lease_jobs(&q, later).await.unwrap().len()
+        }));
+    }
+    let mut total = 0;
+    for t in tasks {
+        total += t.await.unwrap();
+    }
+    assert_eq!(total, 2, "two of the target leased between them");
+}
+
+/// Story 6.5 (R11): queued, parked and retry-waiting builds out of scope go
+/// dead with no key and lose their waits; leased ones and those in scope
+/// are left; planning one again queues it afresh; a fence no longer held
+/// cancels nothing.
+pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
+    use crate::model::{BUILD_OUT_OF_SCOPE, BuildDep, BuildWrite, Fence, Outbox, PARKED};
+    use crate::repo::StoreError;
+    use registry_types::JobState;
+    let (gone, kept) = ("rhel-8-arm64", "ubuntu-24.04-x86_64");
+    let mut parked = target_build("build:parked", gone, 60);
+    parked.not_before = Some(PARKED);
+    let wait = |key: &str| BuildWrite::Wait {
+        cache_key: key.into(),
+        deps: vec![BuildDep {
+            cache_key: "build:queued".into(),
+            package: "depa".into(),
+            version: "1.0".into(),
+        }],
+        payload: serde_json::json!({}),
+    };
+    // The first two leased: one runs on, one fails and waits for a retry.
+    enqueue(
+        s,
+        vec![
+            target_build("build:leased", gone, 10),
+            target_build("build:retrying", gone, 11),
+        ],
+        T0,
+    )
+    .await;
+    let mut q = lease_query(&["build"], &[], 2);
+    q.capabilities = vec![capability_of(gone)];
+    let leased = s.lease_jobs(&q, T0).await.unwrap();
+    assert_eq!(leased.len(), 2);
+    s.fail_job(leased[1].id, leased[1].fencing, "x", 60_000, T0)
+        .await
+        .unwrap();
+    let mut ob = Outbox::new();
+    ob.job(target_build("build:queued", gone, 60));
+    ob.job(parked.clone());
+    ob.job(target_build("build:kept", kept, 60));
+    ob.build(wait("build:parked"));
+    s.write_outbox(ob, T0).await.unwrap();
+
+    let scope = [capability_of(kept)];
+    let stale = Fence {
+        lease: "scheduler",
+        fencing: 7,
+    };
+    assert_eq!(
+        s.cancel_queued_builds(&scope, Some(stale), T0 + 1).await,
+        Err(StoreError::FencedOut)
+    );
+    let lease = s
+        .acquire_lease("scheduler", "node", 60_000, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence = Fence {
+        lease: "scheduler",
+        fencing: lease.fencing,
+    };
+    assert_eq!(
+        s.cancel_queued_builds(&scope, Some(fence), T0 + 1)
+            .await
+            .unwrap(),
+        3
+    );
+    let state = async |key: &str| {
+        let j = s.job_by_key("build", key).await.unwrap().unwrap();
+        (j.state, j.last_error, j.result)
+    };
+    for key in ["build:queued", "build:parked", "build:retrying"] {
+        let (st, e, r) = state(key).await;
+        assert_eq!(st, JobState::Dead, "{key}");
+        assert!(e.unwrap().starts_with(BUILD_OUT_OF_SCOPE), "{key}");
+        assert_eq!(r.unwrap()["cancelled"]["reason"], "out_of_scope");
+        assert!(s.build_key(key).await.unwrap().is_none(), "{key}: no key");
+    }
+    assert_eq!(state("build:kept").await.0, JobState::Queued);
+    assert_eq!(state("build:leased").await.0, JobState::Leased);
+    assert_eq!(
+        s.cancel_queued_builds(&scope, None, T0 + 2).await.unwrap(),
+        0,
+        "once"
+    );
+    // Planned again: queued with fresh attempts, parked again on the other.
+    let mut ob = Outbox::new();
+    ob.job(target_build("build:queued", gone, 60));
+    ob.job(parked);
+    ob.build(wait("build:parked"));
+    s.write_outbox(ob, T0 + 3).await.unwrap();
+    assert_eq!(state("build:queued").await.0, JobState::Queued);
+    let p = s
+        .job_by_key("build", "build:parked")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((p.state, p.not_before), (JobState::Queued, PARKED));
+    // Everything out of scope (every target switched off).
+    assert_eq!(s.cancel_queued_builds(&[], None, T0 + 4).await.unwrap(), 3);
+}
+
+/// Story 6.5: the sources a `build.scope` pass plans, page by page: every
+/// published source of an active hosted repository, and of a proxy only
+/// those a request names.
+pub async fn plannable_sources_are_paged<S: Store>(s: &S) {
+    use super::{digest, org_and_repo, publish_file, repo};
+    use crate::model::{BuildRequest, BuildWrite, Outbox};
+    let (org, r) = org_and_repo(s, "plannable").await;
+    // In a proxy only the version a request names, or any for `*`.
+    let mut proxy = repo(&org, "plannable-proxy");
+    proxy.kind = registry_types::RepoKind::Proxy;
+    s.insert_repository(&proxy, Outbox::new(), T0)
+        .await
+        .unwrap();
+    let mut want = Vec::new();
+    for (i, (package, file)) in [
+        ("one", "one_1.0.tar.gz"),
+        ("two", "two_1.0.tar.gz"),
+        ("three", "ubuntu-24.04-x86_64/4.5/three_1.0.tar.gz"),
+        ("four", "four_1.0.tar.gz"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = u8::try_from(i).unwrap() + 200;
+        let id = publish_file(s, &r, package, "1.0", Some(file), digest(n))
+            .await
+            .id;
+        if !file.contains('/') {
+            want.push(id);
+        }
+    }
+    let mut ob = Outbox::new();
+    for (package, version) in [("asked", "2.0"), ("newest", "*")] {
+        ob.build(BuildWrite::Request(BuildRequest {
+            repo: proxy.id,
+            package: package.into(),
+            version: version.into(),
+            target: "ubuntu-24.04-x86_64".into(),
+            r_minor: "4.5".into(),
+            tier: "ranked".into(),
+        }));
+    }
+    s.write_outbox(ob, T0).await.unwrap();
+    for (i, (package, version, wanted)) in [
+        ("asked", "1.0", false),
+        ("asked", "2.0", true),
+        ("newest", "1.0", true),
+        ("mirrored", "1.0", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = format!("{package}_{version}.tar.gz");
+        let n = u8::try_from(i).unwrap() + 210;
+        let id = publish_file(s, &proxy, package, version, Some(&file), digest(n))
+            .await
+            .id;
+        if wanted {
+            want.push(id);
+        }
+    }
+    want.sort_by_key(ToString::to_string);
+    let page = |after, limit| s.plannable_sources(&r.repo_type, after, limit);
+    let mut got = page(None, 2).await.unwrap();
+    assert_eq!(got.len(), 2);
+    got.extend(page(got.last().copied(), 10).await.unwrap());
+    assert_eq!(got, want, "in id order; no binary, nothing unasked");
+    assert!(page(got.last().copied(), 2).await.unwrap().is_empty());
+    assert!(
+        s.plannable_sources("another", None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

@@ -5,7 +5,7 @@ use super::{
     Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
     write_outbox,
 };
-use crate::model::{Completion, Dedupe, Job, LeaseQuery, NewJob, Outbox};
+use crate::model::{Completion, Dedupe, Job, LeaseCap, LeaseQuery, NewJob, Outbox};
 use crate::repo::{JobRepo, StoreError, StoreResult};
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis};
@@ -183,6 +183,28 @@ pub(crate) async fn enqueue(
     Ok(())
 }
 
+/// Which of `cap`'s capability prefixes a job requiring `caps` counts in.
+fn prefix_of(cap: &LeaseCap, caps: &Value) -> Option<usize> {
+    let first = caps.get(0)?.as_str()?;
+    cap.per_capability
+        .iter()
+        .position(|(prefix, _)| first.starts_with(prefix.as_str()))
+}
+
+/// The `LIKE` pattern (escape `!`) of a stored `capabilities_required`
+/// whose first capability starts with `prefix`: `["<prefix>…`.
+fn capability_like(prefix: &str) -> String {
+    let mut out = String::from("[\"");
+    for c in prefix.chars() {
+        if matches!(c, '!' | '%' | '_') {
+            out.push('!');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 impl SqlStore {
     async fn job_in(tx: &mut Transaction<'static, Any>, id: JobId) -> StoreResult<Option<Job>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -301,15 +323,26 @@ impl JobRepo for SqlStore {
         // the page itself, so a full cap never pages through every queued
         // job of its kind under the lock. `$n` after the pools.
         let cap_at = 6 + q.kinds.len() + q.pools.as_ref().map_or(0, Vec::len);
-        let page_sql = |exclude_kind: bool, max_priority: bool| {
+        // `prefixes`: how many capability prefixes are at their own cap
+        // (story 6.5), bound after the rest.
+        let page_sql = |exclude_kind: bool, max_priority: bool, prefixes: usize| {
             let mut cap_filter = String::new();
             if exclude_kind {
                 cap_filter.push_str(&format!(" AND kind <> ${cap_at}"));
-            } else if max_priority {
-                cap_filter.push_str(&format!(
-                    " AND NOT (kind = ${cap_at} AND priority > ${})",
-                    cap_at + 1
-                ));
+            } else {
+                let mut next = cap_at + 1;
+                if max_priority {
+                    cap_filter.push_str(&format!(
+                        " AND NOT (kind = ${cap_at} AND priority > ${next})"
+                    ));
+                    next += 1;
+                }
+                for i in 0..prefixes {
+                    cap_filter.push_str(&format!(
+                        " AND NOT (kind = ${cap_at} AND capabilities_required LIKE ${} ESCAPE '!')",
+                        next + i
+                    ));
+                }
             }
             format!(
                 "SELECT id, kind, priority, not_before, capabilities_required FROM jobs
@@ -339,7 +372,13 @@ impl JobRepo for SqlStore {
         // on Postgres so concurrent leasers cannot both take the last
         // place (SQLite has one writer).
         let mut capped_leased = 0usize;
-        if let Some(cap) = q.cap.as_ref().filter(|c| c.max_leased.is_some()) {
+        // Leased now of each capability prefix with its own cap.
+        let mut prefix_leased = vec![0usize; q.cap.as_ref().map_or(0, |c| c.per_capability.len())];
+        if let Some(cap) = q
+            .cap
+            .as_ref()
+            .filter(|c| c.max_leased.is_some() || !c.per_capability.is_empty())
+        {
             if self.backend == Backend::Postgres {
                 sqlx::query("SELECT pg_advisory_xact_lock($1)")
                     .bind(LEASE_CAP_LOCK)
@@ -347,16 +386,21 @@ impl JobRepo for SqlStore {
                     .await
                     .map_err(map_error)?;
             }
-            let n: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM jobs
+            let rows = sqlx::query(
+                "SELECT capabilities_required FROM jobs
                  WHERE kind = $1 AND state = 'leased' AND lease_expires_at > $2",
             )
             .bind(cap.kind.clone())
             .bind(now)
-            .fetch_one(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_error)?;
-            capped_leased = usize::try_from(n).unwrap_or(0);
+            capped_leased = rows.len();
+            for r in &rows {
+                if let Some(i) = prefix_of(cap, &json(r, "capabilities_required")?) {
+                    prefix_leased[i] += 1;
+                }
+            }
         }
         let mut leased = Vec::new();
         let mut after: Option<(i64, i64, String)> = None;
@@ -368,7 +412,13 @@ impl JobRepo for SqlStore {
             if full && q.kinds.iter().all(|k| cap.is_some_and(|c| &c.kind == k)) {
                 break;
             }
-            let sql = page_sql(full, banded);
+            let full_prefixes: Vec<String> = cap
+                .into_iter()
+                .flat_map(|c| c.per_capability.iter().zip(&prefix_leased))
+                .filter(|((_, max), leased)| *leased >= max)
+                .map(|((prefix, _), _)| capability_like(prefix))
+                .collect();
+            let sql = page_sql(full, banded, full_prefixes.len());
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(now)
                 .bind(i64::from(after.is_some()))
@@ -381,10 +431,15 @@ impl JobRepo for SqlStore {
             for p in q.pools.iter().flatten() {
                 query = query.bind(p.clone());
             }
-            if let Some(c) = cap.filter(|_| full || banded) {
+            if let Some(c) = cap.filter(|_| full || banded || !full_prefixes.is_empty()) {
                 query = query.bind(c.kind.clone());
                 if !full {
-                    query = query.bind(c.max_priority.unwrap_or(i64::MAX));
+                    if let Some(m) = c.max_priority {
+                        query = query.bind(m);
+                    }
+                    for p in full_prefixes {
+                        query = query.bind(p);
+                    }
                 }
             }
             let candidates = query.fetch_all(&mut *tx).await.map_err(map_error)?;
@@ -404,6 +459,13 @@ impl JobRepo for SqlStore {
                     continue;
                 }
                 let caps = json(row, "capabilities_required")?;
+                // A prefix that reached its cap within this page.
+                let prefix = capped.and_then(|c| prefix_of(c, &caps));
+                if let (Some(c), Some(i)) = (capped, prefix)
+                    && prefix_leased[i] >= c.per_capability[i].1
+                {
+                    continue;
+                }
                 let fits = caps
                     .as_array()
                     .into_iter()
@@ -424,6 +486,9 @@ impl JobRepo for SqlStore {
                 if let Some(row) = row {
                     if capped.is_some() {
                         capped_leased += 1;
+                    }
+                    if let Some(i) = prefix {
+                        prefix_leased[i] += 1;
                     }
                     leased.push(job_from(&row)?);
                 }

@@ -317,6 +317,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                 kind: cap_kind.clone(),
                 max_leased: None,
                 max_priority: Some(m),
+                per_capability: Vec::new(),
             });
             Box::pin(async move { c })
         };

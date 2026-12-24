@@ -91,6 +91,10 @@ where
     build::build_ranked_requests_are_pruned(&open().await).await;
     build::build_lease_caps_hold_concurrently(&open().await).await;
     build::build_subjects_triage_and_retry(&open().await).await;
+    build::builds_never_cross_architectures(&open().await).await;
+    build::build_target_caps_hold(&open().await).await;
+    build::builds_out_of_scope_are_cancelled(&open().await).await;
+    build::plannable_sources_are_paged(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

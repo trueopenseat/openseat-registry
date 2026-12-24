@@ -4,8 +4,9 @@
 
 use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
 use crate::model::{
-    BUILD_BLOCKED_BY, Blob, BuildAttemptCount, BuildDep, BuildKey, BuildRequest, BuildState,
-    BuildSubject, BuildTriage, BuildWrite, Outbox, PARKED, PublishedBinary,
+    BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, Blob, BuildAttemptCount, BuildDep, BuildKey,
+    BuildRequest, BuildState, BuildSubject, BuildTriage, BuildWrite, Fence, Outbox, PARKED,
+    PublishedBinary,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::id::{DecisionId, JobId, RepoId};
@@ -85,16 +86,26 @@ pub(crate) async fn apply(
                     .map_err(map_error)?;
                 }
             }
-            BuildWrite::PruneRequests { repo, tier, before } => {
-                sqlx::query(
-                    "DELETE FROM build_requests WHERE repo_id = $1 AND tier = $2 AND updated_at < $3",
-                )
-                .bind(repo.to_string())
-                .bind(tier.clone())
-                .bind(*before)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_error)?;
+            BuildWrite::PruneRequests {
+                repo,
+                tier,
+                before,
+                scope,
+            } => {
+                for (target, minor) in scope {
+                    sqlx::query(
+                        "DELETE FROM build_requests WHERE repo_id = $1 AND tier = $2
+                            AND updated_at < $3 AND target = $4 AND r_minor = $5",
+                    )
+                    .bind(repo.to_string())
+                    .bind(tier.clone())
+                    .bind(*before)
+                    .bind(target.clone())
+                    .bind(minor.clone())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_error)?;
+                }
             }
             BuildWrite::Request(r) => {
                 // `on_demand` sorts before `ranked`: the better band stays.
@@ -1136,6 +1147,91 @@ impl BuildRepo for SqlStore {
         .map_err(map_error)?;
         tx.commit().await.map_err(map_error)?;
         Ok(true)
+    }
+
+    async fn cancel_queued_builds(
+        &self,
+        in_scope: &[String],
+        fence: Option<Fence<'_>>,
+        now: Millis,
+    ) -> StoreResult<u64> {
+        // A lease of one of these running now commits first (its row is
+        // locked, and the state is read again: not cancelled) or finds it
+        // dead. A build's one capability names its target, R minor and
+        // image; it is compared as `enqueue` writes it.
+        let kept: Vec<String> = in_scope
+            .iter()
+            .map(|c| Value::from(vec![c.clone()]).to_string())
+            .collect();
+        let filter = if kept.is_empty() {
+            String::new()
+        } else {
+            let at: Vec<String> = (0..kept.len()).map(|i| format!("${}", i + 4)).collect();
+            format!(" AND capabilities_required NOT IN ({})", at.join(", "))
+        };
+        let sql = format!(
+            "UPDATE jobs SET state = 'dead', last_error = $1, result = $2, finished_at = $3,
+                not_before = $3, updated_at = $3, revision = revision + 1
+             WHERE kind = 'build' AND state IN ('queued', 'failed'){filter}"
+        );
+        let mut tx = self.begin_write().await?;
+        if let Some(f) = fence {
+            self.check_fence(&mut tx, f, now).await?;
+        }
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(format!(
+                "{BUILD_OUT_OF_SCOPE}: its target, R minor or image is not configured now"
+            ))
+            .bind(json!({ "cancelled": { "reason": "out_of_scope" } }).to_string())
+            .bind(now);
+        for k in kept {
+            q = q.bind(k);
+        }
+        let n = q
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?
+            .rows_affected();
+        if n > 0 {
+            // What waited on them has the same target, minor and image, so
+            // it was cancelled with them.
+            sqlx::query(
+                "DELETE FROM build_waits WHERE cache_key IN (SELECT idempotency_key FROM jobs
+                    WHERE kind = 'build' AND state = 'dead' AND last_error LIKE $1)",
+            )
+            .bind(format!("{BUILD_OUT_OF_SCOPE}:%"))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(n)
+    }
+
+    async fn plannable_sources(
+        &self,
+        repo_type: &str,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> StoreResult<Vec<DecisionId>> {
+        let rows = sqlx::query(
+            "SELECT d.id AS id FROM decisions d JOIN repositories r ON r.id = d.repo_id
+             WHERE d.id > $1 AND d.current = 1 AND d.state = 'published'
+                AND d.derived_from_decision_id IS NULL
+                AND d.filename = d.package || '_' || d.version || '.tar.gz'
+                AND r.repo_type = $2 AND r.state = 'active'
+                AND (r.kind = 'hosted' OR (r.kind = 'proxy' AND EXISTS (
+                    SELECT 1 FROM build_requests q WHERE q.repo_id = d.repo_id
+                        AND q.package = d.package AND q.version IN (d.version, '*'))))
+             ORDER BY d.id LIMIT $3",
+        )
+        .bind(after.map(|a| a.to_string()).unwrap_or_default())
+        .bind(repo_type.to_owned())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(|r| parsed(r, "id")).collect()
     }
 
     async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {

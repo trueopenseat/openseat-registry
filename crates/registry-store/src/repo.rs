@@ -636,6 +636,27 @@ pub trait BuildRepo: Send + Sync {
         finished_at: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// E06 story 6.5: every `build` job waiting for a lease (queued, parked
+    /// or waiting for a retry) whose capability is not one of `in_scope`
+    /// goes dead now with `build.out_of_scope`, no key recorded, and its
+    /// waits are dropped; leased ones are left to finish. One transaction,
+    /// under the scheduler's `fence` when given. How many were cancelled.
+    fn cancel_queued_builds(
+        &self,
+        in_scope: &[String],
+        fence: Option<crate::model::Fence<'_>>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// E06 story 6.5: the current published source decisions that builds may
+    /// be planned for, in id order after `after`, at most `limit`: every one
+    /// of an active hosted `repo_type` repository, and in an active proxy
+    /// those a build request names.
+    fn plannable_sources(
+        &self,
+        repo_type: &str,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
     /// The binaries of `target` that active repositories serve, once per
     /// repository and key (package, version, R minor): derived ones and
     /// (story 6.4) imported ones, each with its source. Ruling F451: of a

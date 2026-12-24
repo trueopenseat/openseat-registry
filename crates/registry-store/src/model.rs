@@ -327,6 +327,12 @@ pub struct LeaseCap {
     pub max_leased: Option<usize>,
     /// Only jobs of the kind at this priority or a lower number.
     pub max_priority: Option<i64>,
+    /// E06 story 6.5 (`[[build.targets]] max_concurrent`): under
+    /// `max_leased`, at most this many jobs of the kind leased at once
+    /// among those whose first required capability starts with the prefix
+    /// (`build:<target>:`). A job's capability names its target whichever
+    /// release planned it.
+    pub per_capability: Vec<(String, usize)>,
 }
 
 /// The outcome of a job result.
@@ -389,6 +395,12 @@ pub const PARKED: Millis = 9_999_999_999_999;
 /// 6.2): it is never attempted until it is planned again.
 pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
 
+/// `last_error` prefix of a build job cancelled because its target, R
+/// minor or image left the configuration (E06 story 6.5; code
+/// `build.out_of_scope`): dead with no key, never a failure, and queued
+/// again when it is planned again.
+pub const BUILD_OUT_OF_SCOPE: &str = "build.out_of_scope";
+
 /// A build scheduler write of an outbox (E06 story 6.2; migration 0021).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildWrite {
@@ -424,11 +436,15 @@ pub enum BuildWrite {
     /// better (lower) band.
     Request(BuildRequest),
     /// The `tier` requests of `repo` not written again since `before` are
-    /// gone (story 6.2 review F232: a package that left the ranking).
+    /// gone (story 6.2 review F232: a package that left the ranking), of
+    /// the (target, R minor) pairs of `scope` only: a run writes no
+    /// request of a target switched off, whose requests are kept for when
+    /// it is switched on again (story 6.5).
     PruneRequests {
         repo: RepoId,
         tier: String,
         before: Millis,
+        scope: Vec<(String, String)>,
     },
 }
 

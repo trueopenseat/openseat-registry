@@ -220,6 +220,10 @@ pub mod kind {
     /// E06 story 6.4: a proxy's binary import from the enabled upstream
     /// sources (the binaries of its published sources that have none).
     pub const BUILD_IMPORT: &str = "build.import";
+    /// E06 story 6.5: plans the published sources again after the
+    /// configuration came to build more (a target, R minor or image added
+    /// or switched on again), page by page.
+    pub const BUILD_SCOPE: &str = "build.scope";
 }
 
 /// Job priority bands: lower runs first (AD-32).

@@ -23,6 +23,10 @@
 //!   are released or blocked there) and publishes the key's binary into
 //!   every repository holding the published source and its dependencies,
 //!   as a derived artifact ([`Builds::publish_key`]).
+//! - One predicate ([`scope`]) says whether a build is wanted by the
+//!   configuration now. Queued builds that left it are cancelled
+//!   ([`Builds::cancel_out_of_scope`]), and when it grows the published
+//!   sources are planned again ([`Builds::scope_pass`]).
 
 pub mod coverage;
 pub mod deps;
@@ -30,6 +34,7 @@ pub mod failure;
 pub mod import;
 pub mod key;
 pub mod releases;
+pub mod scope;
 pub mod target;
 
 use registry_eco_r::{compare_r_versions, source_filename};
@@ -260,7 +265,7 @@ pub fn plan_job_for(cfg: &BuildConfig, repo: &Repository, d: &Decision) -> Optio
     if !source || d.derived_from.is_some() || repo.repo_type != CRAN {
         return None;
     }
-    let builds = !cfg.targets.is_empty() && hosts_builds(repo);
+    let builds = cfg.builds() && hosts_builds(repo);
     (builds || d.state == DecisionState::Quarantined).then(|| build_plan_job(repo.id, d.id))
 }
 
@@ -275,13 +280,9 @@ pub fn demand_job_for(
     day: &str,
 ) -> Option<NewJob> {
     let (target, minor) = (wanted.get("target")?, wanted.get("r_minor")?);
-    (cfg.policy.contains(&Tier::OnDemand)
-        && hosts_builds(repo)
-        && cfg
-            .targets
-            .iter()
-            .any(|t| &t.name == target && t.images.contains_key(minor)))
-    .then(|| registry_store::kinds::build_demand_job(repo.id, package, version, target, minor, day))
+    (hosts_builds(repo) && cfg.in_scope(target, minor, Some(Tier::OnDemand)).is_some()).then(|| {
+        registry_store::kinds::build_demand_job(repo.id, package, version, target, minor, day)
+    })
 }
 
 /// A package of a dependency graph.
@@ -320,6 +321,66 @@ fn result_invalid(field: &str, problem: &str) -> Error {
 fn lease_lost(job: &Job) -> Error {
     Error::new(RegistryCode::JobsLeaseLost, "the lease was lost")
         .with_detail(json!({ "current_fencing": job.fencing }))
+}
+
+/// Whether a runner's `engine` string (`podman 5.0.3, rootless,
+/// linux/arm64`; story 6.5) names the container platform of `arch`. The
+/// third part is absent from runners before 6.5, which built x86_64 only:
+/// accepted there, refused for any other arch.
+fn engine_fits(engine: &str, arch: &str) -> std::result::Result<(), String> {
+    let wanted = target::container_platform(arch);
+    match engine.split(',').nth(2).map(str::trim) {
+        Some(p) if p == wanted => Ok(()),
+        Some(p) => Err(format!("built on `{p}`, the target is {wanted}")),
+        None if arch == "x86_64" => Ok(()),
+        None => Err(format!(
+            "the engine names no platform, the target is {wanted}"
+        )),
+    }
+}
+
+/// Sources one `build.scope` run plans.
+const SCOPE_PAGE: i64 = 10;
+
+/// The state of the `build.scope` pass, kept as its job's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopePass {
+    /// The scope it plans for (each target, R minor and image digest).
+    scope: Vec<String>,
+    /// The last source planned, while unfinished.
+    after: Option<DecisionId>,
+    complete: bool,
+}
+
+impl ScopePass {
+    fn done(scope: Vec<String>) -> Self {
+        Self {
+            scope,
+            after: None,
+            complete: true,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "scope": self.scope,
+            "after": self.after.map(|a| a.to_string()),
+            "complete": self.complete,
+        })
+    }
+
+    fn of(result: Option<&Value>) -> Option<Self> {
+        let r = result?;
+        Some(Self {
+            scope: r["scope"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
+            after: r["after"].as_str().and_then(|a| a.parse().ok()),
+            complete: r["complete"].as_bool()?,
+        })
+    }
 }
 
 /// What to do with a build job after its result was accepted.
@@ -525,7 +586,7 @@ impl<S: Store + Send + Sync> Builds<S> {
     ) -> Result<BTreeMap<(String, String), Tier>> {
         let mut wants: BTreeMap<(String, String), Tier> = BTreeMap::new();
         let mut want = |target: &str, minor: &str, tier: Tier| {
-            if self.cfg.policy.contains(&tier) {
+            if self.cfg.in_scope(target, minor, Some(tier)).is_some() {
                 let e = wants
                     .entry((target.to_owned(), minor.to_owned()))
                     .or_insert(tier);
@@ -628,12 +689,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             .map(|n| (*n, deps::reach(n, &g.needs)))
             .collect();
         for ((target, minor), tier) in wants {
-            let Some(t) = self.cfg.targets.iter().find(|t| &t.name == target) else {
-                tracing::info!(%target, "a build wanted on a target that is not enabled");
-                continue;
-            };
-            let Some(image) = t.images.get(minor) else {
-                tracing::info!(%target, %minor, "a build wanted for an R minor without an image");
+            let Some(scope::InScope {
+                target: t, image, ..
+            }) = self.cfg.in_scope(target, minor, Some(*tier))
+            else {
+                tracing::info!(%target, %minor, tier = tier.as_str(), "a build wanted that is not in scope now");
                 continue;
             };
             // (key, state) of each package planned so far, by name.
@@ -887,17 +947,13 @@ impl<S: Store + Send + Sync> Builds<S> {
             tracing::warn!(job = %job.id, %package, %version, "build.demand without a package version");
             return Ok(ob);
         }
-        if !self.cfg.policy.contains(&Tier::OnDemand) {
-            return Ok(ob);
-        }
         let Some(repo) = self.store.repository(repo_id).await?.filter(hosts_builds) else {
             return Ok(ob);
         };
-        if !self
+        if self
             .cfg
-            .targets
-            .iter()
-            .any(|t| t.name == target && t.images.contains_key(&minor))
+            .in_scope(&target, &minor, Some(Tier::OnDemand))
+            .is_none()
         {
             tracing::info!(%target, %minor, %package, "a binary was wanted for a target or R minor this installation does not build");
             return Ok(ob);
@@ -939,7 +995,7 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// (story 6.3 review F421).
     pub async fn rank(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        if !self.cfg.policy.contains(&Tier::Ranked) || self.cfg.targets.is_empty() {
+        if !self.cfg.policy.contains(&Tier::Ranked) || !self.cfg.builds() {
             return Ok(ob);
         }
         let Some(repo) = job.payload["repo_id"]
@@ -1003,14 +1059,14 @@ impl<S: Store + Send + Sync> Builds<S> {
                     )
                 }
             };
-            for t in &self.cfg.targets {
-                for minor in &minors {
+            for s in self.cfg.scope() {
+                if minors.iter().any(|m| m == s.r_minor) {
                     ob.build(BuildWrite::Request(BuildRequest {
                         repo: repo.id,
                         package: name.clone(),
                         version: version.clone(),
-                        target: t.name.clone(),
-                        r_minor: minor.clone(),
+                        target: s.target.name.clone(),
+                        r_minor: s.r_minor.to_owned(),
                         tier: Tier::Ranked.as_str().to_owned(),
                     }));
                 }
@@ -1025,6 +1081,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             repo: repo.id,
             tier: Tier::Ranked.as_str().to_owned(),
             before: self.clock.now(),
+            scope: self
+                .cfg
+                .scope()
+                .map(|s| (s.target.name.clone(), s.r_minor.to_owned()))
+                .collect(),
         });
         // Story 6.2 review F206: a bounded round, as a plan's; the next
         // day's ranking (and each publication's plan) takes the next. The
@@ -1466,6 +1527,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .as_ref()
                     .ok_or_else(|| result_invalid("binary", "required"))?;
                 let digest = self.uploaded(job, bin, "binary").await?;
+                let arch = p.target.rsplit('-').next().unwrap_or("");
                 let prov = r
                     .provenance
                     .as_ref()
@@ -1512,6 +1574,28 @@ impl<S: Store + Send + Sync> Builds<S> {
                 ];
                 if let Some((field, _)) = checks.iter().find(|(_, ok)| !ok) {
                     return Err(result_invalid(field, "does not match the job"));
+                }
+                // Story 6.5: the runner's platform and the binary's own
+                // must be the target's. A disagreement is the runner's
+                // fault, never the package's: refused before the key is
+                // recorded, so it is no failed key.
+                if let Err(problem) = engine_fits(&prov.engine, arch) {
+                    return Err(result_invalid("provenance.engine", &problem));
+                }
+                let platform = self
+                    .repos
+                    .read_output(digest, |a| {
+                        registry_eco_r::binary_platform(&p.source.package, &p.source.version, a)
+                    })
+                    .await?
+                    .flatten();
+                if let Some(platform) = platform
+                    && !registry_eco_r::platform_fits(&p.target, &platform)
+                {
+                    return Err(result_invalid(
+                        "binary",
+                        &format!("built for `{platform}`, the target is {}", p.target),
+                    ));
                 }
                 key.state = BuildState::Built;
                 key.binary = Some((digest, i64::try_from(bin.size).unwrap_or(i64::MAX)));
@@ -1641,9 +1725,15 @@ impl<S: Store + Send + Sync> Builds<S> {
         )))
     }
 
-    /// The target's R minors (those it has an image for, in R order).
-    fn minors_of(t: &Target) -> Vec<String> {
-        let mut minors: Vec<String> = t.images.keys().cloned().collect();
+    /// The target's R minors in scope (those it has an image for), in R
+    /// order.
+    fn minors_of(&self, t: &Target) -> Vec<String> {
+        let mut minors: Vec<String> = self
+            .cfg
+            .scope()
+            .filter(|s| s.target.name == t.name)
+            .map(|s| s.r_minor.to_owned())
+            .collect();
         minors.sort_by(|a, b| compare_r_versions(a, b));
         minors
     }
@@ -1748,7 +1838,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 &closure,
                 &coverage::TargetState {
                     target: &t.name,
-                    minors: Self::minors_of(t),
+                    minors: self.minors_of(t),
                     current: current.as_ref().map(|m| m.r_minor.clone()),
                     subjects: &subjects,
                     triages: &triages,
@@ -1914,23 +2004,116 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// Whether the dead build of `s` is still one a runner would lease:
     /// its target and R minor configured, with the image it was planned on.
     async fn still_configured(&self, s: &registry_store::BuildSubject) -> Result<bool> {
-        let Some(image) = self
-            .cfg
-            .targets
-            .iter()
-            .find(|t| t.name == s.target)
-            .and_then(|t| t.images.get(&s.r_minor))
-        else {
+        let (Some(id), Some(_)) = (s.job_id, self.cfg.in_scope(&s.target, &s.r_minor, None)) else {
             return Ok(false);
         };
-        let Some(id) = s.job_id else {
-            return Ok(false);
-        };
+        Ok(self.store.job(id).await?.is_some_and(|j| {
+            j.payload["image_digest"]
+                .as_str()
+                .is_some_and(|d| self.cfg.image_in_scope(&s.target, &s.r_minor, d))
+        }))
+    }
+
+    /// Story 6.5 (R11): every build waiting for a lease whose target, R
+    /// minor or image is not in scope now is cancelled: dead with
+    /// `build.out_of_scope`, no key recorded, never a failure. A leased one
+    /// finishes. Under the scheduler's `fence`, so a scheduler that lost
+    /// its lease cancels nothing a newer one planned.
+    pub async fn cancel_out_of_scope(
+        &self,
+        fence: Option<registry_store::Fence<'_>>,
+    ) -> Result<u64> {
         Ok(self
             .store
-            .job(id)
+            .cancel_queued_builds(&self.cfg.scope_text(), fence, self.clock.now())
+            .await?)
+    }
+
+    /// The `build.scope` job, when the last finished pass did not plan for
+    /// the scope as it is now and none is waiting or running; `None` too
+    /// where nothing was ever built and nothing is configured.
+    pub async fn scope_job(&self) -> Result<Option<NewJob>> {
+        let due = match self
+            .store
+            .job_by_key(
+                registry_types::event::kind::BUILD_SCOPE,
+                registry_store::kinds::BUILD_SCOPE_KEY,
+            )
             .await?
-            .is_some_and(|j| j.payload["image_digest"].as_str() == Some(image.digest.as_str())))
+        {
+            None => self.cfg.builds(),
+            Some(j) => {
+                matches!(j.state, JobState::Done | JobState::Dead)
+                    && !ScopePass::of(j.result.as_ref())
+                        .is_some_and(|p| p.complete && p.scope == self.cfg.scope_text())
+            }
+        };
+        Ok(due.then(registry_store::kinds::build_scope_job))
+    }
+
+    /// `build.scope` (story 6.5): plans the published sources again for a
+    /// scope that grew since the last finished pass: a page of them, in id
+    /// order, then the job again for the next page. Planning is idempotent
+    /// (a built or failed key is left as it is; a cancelled build is queued
+    /// again), and a source published meanwhile is planned by its own
+    /// publication. A scope that only shrank is recorded and plans
+    /// nothing. The pass (its scope, its cursor, whether it finished) is
+    /// the job's result, written in the commit that queues the page's
+    /// builds, so one cut short goes on where it was.
+    pub async fn scope_pass(&self, job: &Job) -> Result<Outbox> {
+        let scope = self.cfg.scope_text();
+        let last = ScopePass::of(job.result.as_ref());
+        let mut ob = Outbox::new();
+        let after = match last {
+            Some(p) if p.scope == scope && !p.complete => p.after,
+            Some(p) if p.complete && scope.iter().all(|s| p.scope.contains(s)) => {
+                ob.result = Some(ScopePass::done(scope).to_json());
+                return Ok(ob);
+            }
+            _ => None,
+        };
+        if after.is_none() {
+            tracing::info!(
+                builds = scope.len(),
+                event = "build.scope_grew",
+                "more is built now; the published sources are planned again"
+            );
+        }
+        let page = self
+            .store
+            .plannable_sources(CRAN, after, SCOPE_PAGE)
+            .await?;
+        for id in &page {
+            let Some((d, repo, a)) = self.published_source(*id).await? else {
+                continue;
+            };
+            let wants = self.wants(&repo, &a).await?;
+            match self.plan_wants(&repo, &d, &a, &wants).await {
+                Ok(o) => ob.extend(o),
+                // One source's trouble stops neither the pass nor its own
+                // plan, which gets its own job and retries.
+                Err(e) => {
+                    tracing::warn!(decision = %d.id, code = %e.code, error = %e.message, "planning a source again failed; it gets its own plan");
+                    ob.job(build_replan_job(repo.id, d.id));
+                }
+            }
+        }
+        let full = i64::try_from(page.len()).unwrap_or(i64::MAX) >= SCOPE_PAGE;
+        ob.result = Some(
+            match page.last().filter(|_| full) {
+                Some(id) => {
+                    ob.job(registry_store::kinds::build_scope_job());
+                    ScopePass {
+                        scope,
+                        after: Some(*id),
+                        complete: false,
+                    }
+                }
+                None => ScopePass::done(scope),
+            }
+            .to_json(),
+        );
+        Ok(ob)
     }
 
     /// The provenance record of a built binary, by its digest.
@@ -2026,5 +2209,49 @@ mod tests {
             plan_job_for(&off, &stub, &q).is_none(),
             "not an R repository"
         );
+    }
+
+    /// Story 6.5: the platform an engine string names against the target's.
+    #[test]
+    fn an_engine_must_name_the_targets_platform() {
+        for (engine, arch, ok) in [
+            ("podman 5.0.3, rootless, linux/arm64", "arm64", true),
+            ("podman 5.0.3, rootless, linux/amd64", "arm64", false),
+            ("podman 5.0.3, rootless", "arm64", false),
+            ("podman 5.0.3, rootless, ", "arm64", false),
+            ("podman 5.0.3, rootless, linux/amd64", "x86_64", true),
+            ("podman 5.0.3, rootless", "x86_64", true),
+            ("podman 5.0.3, rootless, linux/arm64", "x86_64", false),
+        ] {
+            assert_eq!(engine_fits(engine, arch).is_ok(), ok, "{engine} {arch}");
+        }
+    }
+
+    /// Story 6.5: a build cancelled because it left the scope is no
+    /// failure (never `infrastructure`, so never retried or counted).
+    #[test]
+    fn a_build_out_of_scope_is_no_failure() {
+        let mut s = registry_store::BuildSubject {
+            cache_key: "k".into(),
+            package: "p".into(),
+            version: "1.0".into(),
+            target: "rhel-8-arm64".into(),
+            r_minor: "4.5".into(),
+            key_state: None,
+            key_failure: None,
+            key_updated_at: None,
+            job_id: Some(registry_types::id::JobId::new()),
+            job_state: Some(JobState::Dead),
+            parked: false,
+            last_error: Some("runner.infrastructure".into()),
+            finished_at: Some(5),
+            dead_result: None,
+            subject_digest: None,
+            retries: 0,
+            attempts: 1,
+        };
+        assert!(failure::failure_of(&s).is_some());
+        s.last_error = Some(format!("{}: x", registry_store::BUILD_OUT_OF_SCOPE));
+        assert_eq!(failure::failure_of(&s), None);
     }
 }
