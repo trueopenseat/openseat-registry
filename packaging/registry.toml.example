@@ -92,7 +92,7 @@ roles = ["serve", "scheduler"]
 # # A newer Sigstore trust root after a key rotation (see the README).
 # # trusted_root = "/etc/openseat-registry/sigstore-trusted-root.json"
 
-# --- R binary builds (E06; packaging/README.md, "Build coverage report") ---
+# --- R binary builds (E06; packaging/README.md, "Build targets") ---
 # [build]
 # policy = ["hosted", "on_demand", "ranked"]
 # ranked_top = 5000
@@ -110,6 +110,20 @@ roles = ["serve", "scheduler"]
 # # How long a source may send no byte of a file before the file is given
 # # up for the run (1s-1h; default 60s): the next run asks again.
 # import_stall = "60s"
+# # One entry per target, each with one image per R minor, pinned by its
+# # own digest (never a multi-arch index: a digest used twice is refused).
+# # Names: ubuntu-24.04, ubuntu-22.04, rhel-9, rhel-8, each -x86_64 or
+# # -arm64.
+# [[build.targets]]
+# name = "ubuntu-24.04-x86_64"
+# # false: nothing new is built for it; what is built stays served.
+# enabled = true
+# # The worker pool its jobs are leased from (default build-<name>).
+# # pool = "build-ubuntu-24.04-x86_64"
+# # At most this many of its builds at once, under [build] max_concurrent.
+# # max_concurrent = 2
+# [build.targets.images]
+# "4.5" = "docker.io/rstudio/r-base@sha256:<hex>"
 # [build.coverage]
 # ranking = "/etc/openseat-registry/coverage/top-2026-12-01.csv"
 # packages = "/etc/openseat-registry/coverage/PACKAGES-2026-12-01"

@@ -541,8 +541,8 @@ retry_after` (1 h), doubling per round up to `retry_max` (24 h). Rounds
 are not capped (decision F427): a build that fails for infrastructure
 every time is retried at most once a day, its cost bounded by `[build]
 daily_cpu_hours`, and each failure shows its `retries`. A build of a
-target, R minor or image no longer configured is not retried. The builds such a build blocked are
-planned again by every sweep until their plan has re-armed them.
+target, R minor or image no longer configured is not retried (see "Build
+targets"). The builds such a build blocked are planned again by every sweep until their plan has re-armed them.
 
 ### Lease losses
 
@@ -608,6 +608,89 @@ unresolved as unverified.
 The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
 sample before the reference run.
+
+## Build targets (E06 story 6.5)
+
+A target is a distribution, a release and an architecture. The registry
+knows eight: `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and `rhel-8`, each
+`-x86_64` or `-arm64`. The `rhel-*` targets are built on Rocky Linux 9 and
+8 images, and their system requirements are Rocky's. Any other name is
+`config.invalid`.
+
+**What this version builds.** The registry plans, leases, checks and serves
+all eight targets. The runner of this version installs system requirements
+with `apt-get` only and does not report its host's architecture. So an
+arm64 result is refused (it names no platform), and a `rhel-*` package with
+system requirements fails. Real builds have run for `ubuntu-24.04-x86_64`
+only. Leave the other entries out, or `enabled = false`,
+until your runner's release notes say it builds them.
+
+```toml
+[build]
+max_concurrent = 8
+
+[[build.targets]]
+name = "ubuntu-24.04-x86_64"
+max_concurrent = 6
+[build.targets.images]
+"4.5" = "docker.io/rstudio/r-base@sha256:<hex>"
+
+[[build.targets]]
+name = "rhel-8-arm64"
+enabled = false
+[build.targets.images]
+"4.5" = "docker.io/posit/r-base@sha256:<hex>"
+```
+
+**Images.** Pin the image of the target's own architecture, never a
+multi-arch index: one digest belongs to one target and one R minor, and a
+configuration that uses a digest twice is refused, disabled entries
+included. Do not change the digest of a target and R minor that already has
+binaries. A new digest makes new cache keys, and a binary built under one
+is not published over the file already there (until story 6.7).
+
+**Caps.** `max_concurrent` of a target limits how many of its builds are
+leased at once, under `[build] max_concurrent` of the installation. Set it
+on a target whose queue would otherwise hold every slot.
+
+**Architectures.** A runner only ever leases the targets it is configured
+for, so give an arm64 host's token the arm64 pools only and configure its
+arm64 targets only. The registry does not rely on that. A built result
+names the platform it was built on (`provenance.engine`, for example
+`podman 5.0.3, rootless, linux/arm64`), and a binary names its own. When
+either is not the target's, the result is refused (`400
+jobs.result_invalid`), nothing is recorded or published, and the build is
+retried as an infrastructure failure. Emulated builds are not supported.
+
+**Switching a target off.** Set `enabled = false` (or remove the entry) and
+restart. From the scheduler's first sweep:
+
+- nothing new is planned, ranked, imported or retried for it;
+- its builds that wait for a runner are cancelled: `dead`, with
+  `last_error` `build.out_of_scope`. They are no failures and are not
+  negative-cached;
+- a build already running finishes, and its binary is published;
+- every binary it has stays listed and served, and quarantines go on
+  holding them;
+- its coverage report row and its metrics are gone.
+
+The same happens to an R minor removed from a target's images, and to
+builds planned on an image digest that was replaced.
+
+**Switching it on again**, or adding a target or R minor, plans every
+published hosted package again, and each proxy package with a recorded
+request (on demand or ranked). What is missing is built; what was built, or
+failed, is not built again. The pass runs once per change, in pages
+(`build.scope` under `GET /api/v1/jobs`), also after the upgrade to this
+version. Packages that enter a proxy's ranking while the target is off are
+requested for it by the next day's ranking.
+
+**Rolling restarts and upgrades.** A switch is complete once every node
+runs the new configuration. Until then a node with the old one may still
+plan for the target; the new scheduler cancels it. Upgrade every node
+before adding a target other than `ubuntu-24.04-x86_64`: an older node
+refuses the configuration, and one that takes a runner's result does not
+check its architecture.
 
 ## Binary import (E06 story 6.4)
 
