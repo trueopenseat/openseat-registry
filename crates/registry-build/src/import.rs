@@ -8,9 +8,11 @@
 //!   saving it enabled without one is refused `config.terms_check_missing`;
 //!   a failed check turns it off. A check holds for the `kind` and `url`
 //!   it was made for: a save that changes either clears it (and the
-//!   source is saved disabled). A kind whose product legal review is
-//!   `failed` cannot be enabled. Every change is an audit event. A source
-//!   URL is `https://` (`http://` only to a loopback host: fixtures).
+//!   source is saved disabled). A kind whose product legal review has no
+//!   recorded passing outcome (`not_recorded`, `failed`) can be neither
+//!   enabled nor asked, with no override (owner decision F456). Every
+//!   change is an audit event. A source URL is `https://` (`http://` only
+//!   to a loopback host: fixtures).
 //! - A `build.import` job of a public CRAN proxy asks the enabled sources,
 //!   in priority order, for the binaries of the repository's current
 //!   published sources that have none on a configured target and R minor
@@ -40,7 +42,7 @@
 //!   a source is a GET naming a public package version, never an artifact.
 //! - [`LEGAL_REVIEWS`]: the product's legal status of each source kind
 //!   (OQ-6), listed in the release documentation; r-universe and Posit are
-//!   not recorded yet, so they ship with no source enabled.
+//!   not recorded yet, so no source of either can be enabled.
 
 use crate::{Builds, CRAN, Target};
 use registry_eco_r::{compare_r_versions, dcf, imported_filename, source_filename};
@@ -159,8 +161,9 @@ impl Kind {
 /// The product's legal review of each source kind (OQ-6), as this release
 /// records it: `not_required` (another OpenSeat registry: its operator's
 /// own terms, checked per installation), `not_recorded` (the review has no
-/// recorded outcome: the release ships no such source enabled), `passed`,
-/// `failed`. The release documentation lists the same table
+/// recorded outcome), `passed`, `failed`. `not_recorded` blocks enabling
+/// and use as `failed` does, with no override (owner decision F456; see
+/// [`legal_allows`]). The release documentation lists the same table
 /// (`packaging/RELEASE-NOTES.md`); the owner records outcomes there and
 /// here.
 pub const LEGAL_REVIEWS: &[(&str, &str)] = &[
@@ -176,6 +179,17 @@ pub fn legal_review(kind: &str) -> &'static str {
         .find(|(k, _)| *k == kind)
         .map_or("not_recorded", |(_, s)| *s)
 }
+
+/// Whether a kind whose legal review is `legal` may be enabled and used:
+/// only a recorded pass, or a kind that needs no review (owner decision
+/// F456). Any other status blocks.
+fn legal_allows(legal: &str) -> bool {
+    matches!(legal, "passed" | "not_required")
+}
+
+/// The legal review statuses a test set, by source kind.
+#[cfg(feature = "test-fixtures")]
+pub(crate) type TestLegalReviews = std::sync::Arc<std::sync::Mutex<HashMap<String, &'static str>>>;
 
 fn invalid(field: &str, problem: &str) -> Error {
     Error::new(RegistryCode::RequestInvalid, "the request is not valid")
@@ -251,50 +265,43 @@ fn check_holds(s: &ImportSource, check: &TermsCheck) -> bool {
 }
 
 /// Whether `s` may be asked for binaries: enabled, with a passed check
-/// made for its kind and URL, of a kind whose legal review did not fail.
-pub fn usable(s: &ImportSource) -> bool {
+/// made for its kind and URL, of a kind whose legal review (`legal`)
+/// allows it.
+fn usable(s: &ImportSource, legal: &str) -> bool {
     s.enabled
-        && legal_review(&s.kind) != "failed"
+        && legal_allows(legal)
         && s.terms
             .as_ref()
             .is_some_and(|t| t.outcome == "passed" && check_holds(s, t))
 }
 
-/// The refusal of enabling a source of `kind` whose terms check (as it
-/// holds for the source being saved) is `terms`, if refused: no passed
-/// check, or a product legal review of the kind that `failed` (code review
-/// 6.4, I6).
+/// The refusal of enabling a source of `kind` whose legal review is
+/// `legal` and whose terms check (as it holds for the source being saved)
+/// is `terms`, if refused: a legal review with no recorded passing outcome
+/// (`check: "legal_review"`; owner decision F456), whatever the
+/// installation's own check, else no passed check (`check: "terms"`).
 fn enable_refusal(
-    name: &str,
-    kind: &str,
-    terms: Option<&TermsCheck>,
-    cleared: bool,
-) -> Option<Error> {
-    enable_refusal_for(name, kind, legal_review(kind), terms, cleared)
-}
-
-/// [`enable_refusal`] for a kind whose legal review is `legal`.
-fn enable_refusal_for(
     name: &str,
     kind: &str,
     legal: &str,
     terms: Option<&TermsCheck>,
     cleared: bool,
 ) -> Option<Error> {
-    let refusal = |detail: Value| {
-        Error::new(
-            RegistryCode::ConfigTermsCheckMissing,
-            "an import source is enabled only once a passed terms check is recorded for it",
-        )
-        .with_detail(detail)
+    let refusal = |message: String, detail: Value| {
+        Error::new(RegistryCode::ConfigTermsCheckMissing, message).with_detail(detail)
     };
-    if legal == "failed" {
-        return Some(refusal(json!({
-            "source": name,
-            "check": "legal_review",
-            "kind": kind,
-            "outcome": "failed",
-        })));
+    if !legal_allows(legal) {
+        return Some(refusal(
+            format!(
+                "this release cannot enable a `{kind}` import source: the product legal review of that kind is `{legal}`, and a terms check does not replace it"
+            ),
+            json!({
+                "source": name,
+                "check": "legal_review",
+                "kind": kind,
+                "outcome": legal,
+            }),
+        ));
     }
     if terms.is_none_or(|t| t.outcome != "passed") {
         let mut detail = json!({
@@ -305,13 +312,17 @@ fn enable_refusal_for(
         if cleared {
             detail["reason"] = json!("kind_or_url_changed");
         }
-        return Some(refusal(detail));
+        return Some(refusal(
+            "an import source is enabled only once a passed terms check is recorded for it"
+                .to_owned(),
+            detail,
+        ));
     }
     None
 }
 
-/// A source as the API shows it.
-pub fn source_json(s: &ImportSource) -> Value {
+/// A source as the API shows it, its kind's legal review being `legal`.
+fn source_json(s: &ImportSource, legal: &str) -> Value {
     json!({
         "name": s.name,
         "kind": s.kind,
@@ -326,7 +337,7 @@ pub fn source_json(s: &ImportSource) -> Value {
             "kind": t.kind,
             "url": t.url,
         })),
-        "legal_review": legal_review(&s.kind),
+        "legal_review": legal,
         "revision": s.revision,
         "created_at": registry_types::time::rfc3339(s.created_at),
         "updated_at": registry_types::time::rfc3339(s.updated_at),
@@ -539,6 +550,46 @@ struct Want {
 }
 
 impl<S: Store + Send + Sync> Builds<S> {
+    /// The legal review status of `kind`, as this release records it
+    /// ([`LEGAL_REVIEWS`]). Only a test-fixtures build can answer another.
+    pub fn legal_review(&self, kind: &str) -> &'static str {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(s) = self
+            .test_legal_reviews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(kind)
+        {
+            return s;
+        }
+        legal_review(kind)
+    }
+
+    /// Test fixture: this service takes `status` as the legal review of
+    /// `kind` (`None`: the release's own again). Records no outcome; not
+    /// in a release build.
+    #[cfg(feature = "test-fixtures")]
+    pub fn test_set_legal_review(&self, kind: &str, status: Option<&'static str>) {
+        let mut set = self
+            .test_legal_reviews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match status {
+            Some(s) => set.insert(kind.to_owned(), s),
+            None => set.remove(kind),
+        };
+    }
+
+    /// Whether `s` may be asked for binaries now (see [`usable`]).
+    fn source_usable(&self, s: &ImportSource) -> bool {
+        usable(s, self.legal_review(&s.kind))
+    }
+
+    /// A source as the API shows it.
+    pub fn source_json(&self, s: &ImportSource) -> Value {
+        source_json(s, self.legal_review(&s.kind))
+    }
+
     /// Every saved import source.
     pub async fn import_sources(&self) -> Result<Vec<ImportSource>> {
         Ok(self.store.import_sources().await?)
@@ -550,7 +601,8 @@ impl<S: Store + Send + Sync> Builds<S> {
 
     /// Saves the source `name` (creating it when new): `enabled` is
     /// refused `config.terms_check_missing` unless a passed terms check is
-    /// recorded for it. Audited (`import_source.saved`). `true` when new.
+    /// recorded for it and the legal review of its kind allows it (F456).
+    /// Audited (`import_source.saved`). `true` when new.
     pub async fn save_import_source(
         &self,
         p: &Principal,
@@ -578,7 +630,13 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .filter(|t| t.kind == kind.as_str() && t.url == input.url);
             let cleared = recorded.is_some() && terms.is_none();
             if input.enabled
-                && let Some(e) = enable_refusal(name, kind.as_str(), terms.as_ref(), cleared)
+                && let Some(e) = enable_refusal(
+                    name,
+                    kind.as_str(),
+                    self.legal_review(kind.as_str()),
+                    terms.as_ref(),
+                    cleared,
+                )
             {
                 return Err(e);
             }
@@ -609,7 +667,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     "enabled": s.enabled,
                     "priority": s.priority,
                     "terms_cleared": cleared,
-                    "previous": old.as_ref().map(source_json),
+                    "previous": old.as_ref().map(|o| self.source_json(o)),
                 }),
             ));
             match self
@@ -701,7 +759,14 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// exist.
     pub async fn import_jobs(&self, slot: &str) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        if self.cfg.targets.is_empty() || !self.store.import_sources().await?.iter().any(usable) {
+        if self.cfg.targets.is_empty()
+            || !self
+                .store
+                .import_sources()
+                .await?
+                .iter()
+                .any(|s| self.source_usable(s))
+        {
             return Ok(ob);
         }
         for r in self.repos.repositories_of_type(CRAN).await? {
@@ -736,7 +801,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             .import_sources()
             .await?
             .into_iter()
-            .filter(usable)
+            .filter(|s| self.source_usable(s))
             .collect();
         if sources.is_empty() {
             return Ok(Outbox::new());
@@ -781,7 +846,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         Ok(Ok(self.store.import_source(&src.name).await?.is_some_and(
-            |now| usable(&now) && now.kind == src.kind && now.url == src.url,
+            |now| self.source_usable(&now) && now.kind == src.kind && now.url == src.url,
         )))
     }
 
@@ -1299,7 +1364,10 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        assert!(!usable(&s), "enabled with no check (a tampered row)");
+        assert!(
+            !usable(&s, "passed"),
+            "enabled with no check (a tampered row)"
+        );
         let check = |outcome: &str| TermsCheck {
             outcome: outcome.into(),
             reference: "LEGAL-1".into(),
@@ -1309,27 +1377,34 @@ mod tests {
             url: "https://u".into(),
         };
         s.terms = Some(check("failed"));
-        assert!(!usable(&s));
+        assert!(!usable(&s, "passed"));
         s.terms = Some(check("passed"));
-        assert!(usable(&s));
+        assert!(usable(&s, "passed"));
+        // F456: only a recorded pass, or a kind that needs none, allows it.
+        assert!(usable(&s, "not_required"));
+        for legal in ["not_recorded", "failed", ""] {
+            assert!(!usable(&s, legal), "{legal:?}");
+        }
+        assert!(!usable(&s, legal_review(&s.kind)), "as released");
         // Code review 6.4 (I1): a check made for another kind or URL does
         // not hold (a row changed under it).
         s.url = "https://elsewhere".into();
-        assert!(!usable(&s), "the URL changed");
+        assert!(!usable(&s, "passed"), "the URL changed");
         s.url = "https://u".into();
         s.kind = "posit-ppm".into();
-        assert!(!usable(&s), "the kind changed");
+        assert!(!usable(&s, "passed"), "the kind changed");
         s.kind = "r-universe".into();
         s.enabled = false;
-        assert!(!usable(&s));
+        assert!(!usable(&s, "passed"));
     }
 
-    /// Code review 6.4 (I6): a kind whose product legal review failed is
-    /// never enabled, whatever the installation's own check; without a
-    /// passed check the refusal names the terms check, and says when it was
-    /// cleared by a change of kind or URL.
+    /// Code review 6.4 (I6), owner decision F456: a kind whose product
+    /// legal review has no recorded passing outcome is never enabled,
+    /// whatever the installation's own check, and the refusal names the
+    /// legal review; without a passed check it names the terms check, and
+    /// says when it was cleared by a change of kind or URL.
     #[test]
-    fn enabling_needs_a_passed_check_and_a_legal_review_that_did_not_fail() {
+    fn enabling_needs_a_passed_check_and_a_legal_review_that_allows_it() {
         let passed = TermsCheck {
             outcome: "passed".into(),
             reference: "LEGAL-1".into(),
@@ -1338,18 +1413,27 @@ mod tests {
             kind: "openseat".into(),
             url: "https://u".into(),
         };
-        assert!(enable_refusal("os", "openseat", Some(&passed), false).is_none());
-        let e = enable_refusal("os", "openseat", None, true).unwrap();
+        assert!(enable_refusal("os", "openseat", "not_required", Some(&passed), false).is_none());
+        let e = enable_refusal("os", "openseat", "not_required", None, true).unwrap();
         assert_eq!(e.code, RegistryCode::ConfigTermsCheckMissing);
         let d = e.detail.unwrap();
         assert_eq!(
             (&d["check"], &d["reason"]),
             (&json!("terms"), &json!("kind_or_url_changed"))
         );
-        // A kind recorded `failed` (the release's table records none).
-        let e = enable_refusal_for("os", "x", "failed", Some(&passed), false).unwrap();
-        assert_eq!(e.detail.unwrap()["check"], "legal_review");
-        assert!(enable_refusal_for("os", "x", "not_recorded", Some(&passed), false).is_none());
+        for legal in ["not_recorded", "failed"] {
+            for terms in [Some(&passed), None] {
+                let e = enable_refusal("ru", "r-universe", legal, terms, false).unwrap();
+                assert_eq!(e.code, RegistryCode::ConfigTermsCheckMissing);
+                assert!(e.message.contains(legal), "{}", e.message);
+                assert_eq!(
+                    e.detail.unwrap(),
+                    json!({ "source": "ru", "check": "legal_review",
+                            "kind": "r-universe", "outcome": legal })
+                );
+            }
+        }
+        assert!(enable_refusal("ru", "r-universe", "passed", Some(&passed), false).is_none());
     }
 
     #[test]

@@ -22,7 +22,11 @@
 //!   published or yanked. Ruling F453: imports are marked in the index,
 //!   and an `openseat` source's marked entries are not imported.
 //! - crit 5: the release notes list each source kind's legal status, and
-//!   no source ships enabled.
+//!   no source ships enabled. Owner decision F456: a kind whose legal
+//!   review has no recorded passing outcome can be neither enabled nor
+//!   asked; the tests of the import itself set the status of their kinds
+//!   ([`legal`], a test-fixtures hook), the F456 tests run on the
+//!   release's own.
 //! - The high-risk check: 100 fixture r-universe binaries with one
 //!   tampered checksum: it is refused, never listed, and the gate audit
 //!   counts every served import download as backed.
@@ -57,9 +61,18 @@ async fn put_json(reg: &Reg, path: &str, body: Value) -> common::Resp {
     .await
 }
 
+/// Takes `status` as the legal review of r-universe and Posit in `reg`
+/// (`None`: the release's own). Only a test-fixtures build can.
+fn legal(reg: &Reg, status: Option<&'static str>) {
+    for kind in ["r-universe", "posit-ppm"] {
+        reg.state().builds.test_set_legal_review(kind, status);
+    }
+}
+
 /// Saves `name` (`kind` at `url`), records a passed terms check and
-/// enables it.
+/// enables it, with the third-party kinds' legal review taken as passed.
 async fn enable(reg: &Reg, name: &str, kind: &str, url: &str, priority: i64) {
+    legal(reg, Some("passed"));
     let path = format!("{SOURCES}/{name}");
     let r = put_json(
         reg,
@@ -203,6 +216,7 @@ async fn events_of(reg: &Reg, after: i64, ty: &str) -> Vec<Value> {
 async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
     for b in backends() {
         let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        legal(&reg, Some("passed"));
         let seq = reg.last_seq().await;
         for (name, kind, url) in [
             ("os", "openseat", "https://other.example/acme/cran"),
@@ -551,9 +565,12 @@ async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
             StatusCode::NOT_FOUND
         );
 
+        let seq = reg.last_seq().await;
         enable(&reg, "ru", "r-universe", &src.url, 10).await;
         enable(&reg, "ppm", "posit-ppm", &src.url, 20).await;
-        let seq = reg.last_seq().await;
+        // The hour's own run may have begun with `ru` alone enabled, and a
+        // run asked for meanwhile leaves it the work: let it end first.
+        hour_job_done(&reg).await;
         assert_eq!(import_now(&reg).await, 1, "the public proxy only");
 
         // appa (r-universe) and appb (Posit): published through the gate.
@@ -1379,6 +1396,8 @@ async fn crit5_the_release_lists_each_sources_status_and_none_ships_enabled() {
         notes.contains("ships disabled"),
         "the release notes say sources without a passed check ship disabled"
     );
+    // F456: and that a kind not recorded can't be enabled in this release.
+    assert!(notes.contains("cannot be enabled in this release.**"));
     for b in backends() {
         let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
         let list = reg.admin_get(SOURCES).await.json();
@@ -1394,6 +1413,131 @@ async fn crit5_the_release_lists_each_sources_status_and_none_ships_enabled() {
             reg.post("/api/v1/builds/imports", json!({})).await.json()["queued"],
             0
         );
+        reg.stop().await;
+    }
+}
+
+/// Owner decision F456: as released (r-universe and Posit `not_recorded`),
+/// a source of either kind is refused enabling with a passed terms check of
+/// the installation, and the refusal names the legal review, not the terms
+/// check; `openseat` is unaffected. `failed` blocks the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn f456_a_kind_without_a_recorded_legal_review_is_never_enabled() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        for (name, kind, url) in [
+            ("ru", "r-universe", "https://cran.r-universe.dev"),
+            ("ppm", "posit-ppm", "https://p3m.dev/cran"),
+            ("os", "openseat", "https://other.example/acme/cran"),
+        ] {
+            let path = format!("{SOURCES}/{name}");
+            let on = json!({ "kind": kind, "url": url, "enabled": true });
+            let r = put_json(&reg, &path, json!({ "kind": kind, "url": url })).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+            let r = reg
+                .post(
+                    &format!("{path}/terms-check"),
+                    json!({ "outcome": "passed", "reference": "LEGAL-1" }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            assert_eq!(r.json()["terms_check"]["outcome"], "passed");
+            let r = put_json(&reg, &path, on.clone()).await;
+            if kind == "openseat" {
+                assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+                assert_eq!(r.json()["enabled"], true);
+                continue;
+            }
+            for (status, outcome) in [(None, "not_recorded"), (Some("failed"), "failed")] {
+                legal(&reg, status);
+                let r = put_json(&reg, &path, on.clone()).await;
+                assert_eq!(r.status, StatusCode::CONFLICT, "{kind}: {}", r.json());
+                assert_eq!(r.json()["code"], "config.terms_check_missing");
+                assert_eq!(
+                    r.json()["detail"],
+                    json!({ "source": name, "check": "legal_review",
+                            "kind": kind, "outcome": outcome })
+                );
+            }
+            legal(&reg, None);
+            let kept = reg.admin_get(&path).await.json();
+            assert_eq!(kept["enabled"], false, "{kept}");
+            assert_eq!(kept["legal_review"], "not_recorded", "{kept}");
+        }
+        reg.stop().await;
+    }
+}
+
+/// Owner decision F456: a source already enabled in the database (saved
+/// before the rule, its terms check passed) of a kind whose legal review is
+/// not recorded is not asked for anything: no run is queued for it, a run
+/// queued already leaves it, and one going on stops at its next check.
+#[tokio::test(flavor = "multi_thread")]
+async fn f456_an_enabled_source_without_a_recorded_legal_review_is_not_asked() {
+    use registry_store::{ImportRepo, ImportSource, Outbox, TermsCheck};
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        let src = ImportUpstream::start().await;
+        let names = ["appa", "appb"];
+        for p in names {
+            up.add_package(p, "1.0", "");
+            for dir in [r_universe_dir("4.5"), posit_dir("4.5")] {
+                src.add_binary(&dir, p, "1.0", "4.5.1");
+            }
+        }
+        // Away from an hour's end: the hour's own job is counted below.
+        let now = registry_types::time::now_ms();
+        let at = now - now.rem_euclid(3_600_000) + 60_000;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", Some(at)).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appa".into(), "appb".into()]).await;
+        let repo = repo_id(&reg, "cran").await;
+        let store = reg.state().store.clone();
+        for (name, kind) in [("ru", "r-universe"), ("ppm", "posit-ppm")] {
+            let s = ImportSource {
+                name: name.into(),
+                kind: kind.into(),
+                url: src.url.clone(),
+                enabled: true,
+                priority: 10,
+                terms: Some(TermsCheck {
+                    outcome: "passed".into(),
+                    reference: "LEGAL-1".into(),
+                    by: registry_types::Principal::system(),
+                    at,
+                    kind: kind.into(),
+                    url: src.url.clone(),
+                }),
+                revision: 1,
+                created_at: at,
+                updated_at: at,
+            };
+            let mut ob = Outbox::new();
+            ob.job(registry_store::kinds::build_import_job(
+                repo,
+                &format!("run:{name}"),
+            ));
+            store.save_import_source(&s, None, ob, at).await.unwrap();
+        }
+        settle(&reg).await;
+        let jobs = reg.jobs("build.import").await;
+        assert_eq!(jobs.len(), 2, "only the two queued here: {jobs:#?}");
+        assert!(jobs.iter().all(|j| j["state"] == "done"), "{jobs:#?}");
+        assert_eq!(import_now(&reg).await, 0, "none is queued");
+        assert!(src.requests().is_empty(), "{:?}", src.requests());
+        assert!(imports(&reg, "").await.is_empty());
+
+        // Mid-run: the review is taken as passed until appa's file is on
+        // its way. The run asks neither source for appb.
+        let gate = src.hold("appa_1.0.tar.gz");
+        legal(&reg, Some("passed"));
+        let r = reg.post("/api/v1/builds/imports", json!({})).await;
+        assert_eq!(r.json()["queued"], 1, "{}", r.json());
+        until("appa asked", || src.arrived("appa_1.0.tar.gz") == 1).await;
+        legal(&reg, None);
+        gate.notify_waiters();
+        settle(&reg).await;
+        assert_eq!(src.arrived("appb_1.0.tar.gz"), 0);
         reg.stop().await;
     }
 }

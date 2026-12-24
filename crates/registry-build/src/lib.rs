@@ -346,6 +346,10 @@ pub struct Builds<S> {
     /// Story 6.4 (code review 6.4): each source index read, by URL, with
     /// what names its version (a conditional GET next time).
     indexes: import::IndexCache,
+    /// Test fixture: the legal review statuses a test set (story 6.4,
+    /// F456), by source kind.
+    #[cfg(feature = "test-fixtures")]
+    test_legal_reviews: import::TestLegalReviews,
 }
 
 impl<S: Store + Send + Sync> Builds<S> {
@@ -357,6 +361,8 @@ impl<S: Store + Send + Sync> Builds<S> {
             clock,
             importing: Arc::default(),
             indexes: Arc::default(),
+            #[cfg(feature = "test-fixtures")]
+            test_legal_reviews: Arc::default(),
         }
     }
 

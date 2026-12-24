@@ -19,7 +19,9 @@
 //! - `PUT /builds/import-sources/{name}` `{kind, url, enabled, priority}`:
 //!   saves a source (201 new, 200 updated), audited
 //!   (`import_source.saved`); `enabled: true` without a passed terms check
-//!   is refused 409 `config.terms_check_missing`.
+//!   is refused 409 `config.terms_check_missing` (`check: "terms"`), and so
+//!   is a source of a kind whose legal review has no recorded passing
+//!   outcome (`check: "legal_review"`; owner decision F456).
 //! - `POST /builds/import-sources/{name}/terms-check` `{outcome,
 //!   reference}`: records the check (who: the caller, when: now), audited
 //!   (`import_source.terms_checked`); `failed` turns the source off.
@@ -75,11 +77,11 @@ async fn list_sources(St(state): St<State>, headers: HeaderMap) -> ApiResult {
         .import_sources()
         .await?
         .iter()
-        .map(import::source_json)
+        .map(|s| state.builds.source_json(s))
         .collect();
     let kinds: Vec<_> = import::LEGAL_REVIEWS
         .iter()
-        .map(|(k, s)| json!({ "kind": k, "legal_review": s }))
+        .map(|(k, _)| json!({ "kind": k, "legal_review": state.builds.legal_review(k) }))
         .collect();
     Ok(json_response(
         StatusCode::OK,
@@ -98,7 +100,7 @@ async fn get_source(
         .import_source(&name)
         .await?
         .ok_or_else(|| not_found("import source"))?;
-    Ok(json_response(StatusCode::OK, import::source_json(&s)))
+    Ok(json_response(StatusCode::OK, state.builds.source_json(&s)))
 }
 
 async fn save_source(
@@ -118,7 +120,7 @@ async fn save_source(
     } else {
         StatusCode::OK
     };
-    Ok(json_response(status, import::source_json(&s)))
+    Ok(json_response(status, state.builds.source_json(&s)))
 }
 
 #[derive(Deserialize)]
@@ -141,7 +143,7 @@ async fn terms_check(
         .record_terms_check(&c.principal, &name, &req.outcome, &req.reference)
         .await?
         .ok_or_else(|| not_found("import source"))?;
-    Ok(json_response(StatusCode::OK, import::source_json(&s)))
+    Ok(json_response(StatusCode::OK, state.builds.source_json(&s)))
 }
 
 async fn run_imports(St(state): St<State>, headers: HeaderMap) -> ApiResult {

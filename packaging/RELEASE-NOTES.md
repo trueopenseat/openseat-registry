@@ -138,7 +138,8 @@
   recorded for it (who, when, reference: `POST …/{name}/terms-check`);
   enabling one without it is refused `409 config.terms_check_missing`, a
   failed check turns it off, a check holds only for the kind and URL it
-  was made for, a kind whose legal review failed cannot be enabled, source
+  was made for, a kind whose product legal review has no recorded passing
+  outcome cannot be enabled (see "Source status in this release"), source
   URLs are `https` only, and every change is an audit event
   (`import_source.saved`, `import_source.terms_checked`). An hourly
   `build.import` of each public CRAN proxy (one at a time across replicas)
@@ -176,12 +177,16 @@
   | kind | legal review | shipped |
   |---|---|---|
   | `openseat` | `not_required` | disabled until an installation records its terms check of that registry |
-  | `r-universe` | `not_recorded` | disabled: the legal review (OQ-6) has no recorded outcome yet |
-  | `posit-ppm` | `not_recorded` | disabled: the legal review (OQ-6) has no recorded outcome yet |
+  | `r-universe` | `not_recorded` | disabled, and cannot be enabled: the legal review (OQ-6) has no recorded outcome yet |
+  | `posit-ppm` | `not_recorded` | disabled, and cannot be enabled: the legal review (OQ-6) has no recorded outcome yet |
 
-  The r-universe and Posit outcomes are the project owner's to record
-  (legal review, before E06 ships); until then an installation's own
-  terms check is the only way to enable such a source.
+  **`r-universe` and `posit-ppm` sources cannot be enabled in this release.**
+  Until the project owner records a passing legal review of a kind, enabling
+  a source of it is refused `409 config.terms_check_missing`
+  (`detail.check: "legal_review"`), and one already enabled in the database
+  is not asked for binaries. An installation's own terms check does not
+  change that, and there is no setting that does. `openseat` sources are
+  not affected.
 
 - **The build sweeps run off the scheduler's loop.** The dead-build retry
   and the build metrics run on their own task, one pass at a time, so a

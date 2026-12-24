@@ -617,13 +617,20 @@ Imported binaries are proxied artifacts: each passes the full gate (the
 required adapters scan it, the policy decides) before it is listed, and
 the gate audit counts its downloads by its own verdicts.
 
+**In this release only `openseat` sources can be enabled.** The product's
+legal review (OQ-6) of `r-universe` and `posit-ppm` has no recorded outcome
+yet. Until a passing one is recorded, in a later release, a source of
+either kind can be saved but not enabled, and is never asked for binaries,
+even when it is already enabled in the database. Your own terms check does
+not replace that review, and no setting overrides it.
+
 **Sources.** An installation admin saves each source, then records its
 terms check, then enables it:
 
 ```sh
-curl -X PUT  $R/api/v1/builds/import-sources/ru -d '{"kind":"r-universe","url":"https://cran.r-universe.dev"}'
-curl -X POST $R/api/v1/builds/import-sources/ru/terms-check -d '{"outcome":"passed","reference":"LEGAL-42"}'
-curl -X PUT  $R/api/v1/builds/import-sources/ru -d '{"kind":"r-universe","url":"https://cran.r-universe.dev","enabled":true,"priority":10}'
+curl -X PUT  $R/api/v1/builds/import-sources/hub -d '{"kind":"openseat","url":"https://hub.example/acme/cran"}'
+curl -X POST $R/api/v1/builds/import-sources/hub/terms-check -d '{"outcome":"passed","reference":"LEGAL-42"}'
+curl -X PUT  $R/api/v1/builds/import-sources/hub -d '{"kind":"openseat","url":"https://hub.example/acme/cran","enabled":true,"priority":10}'
 ```
 
 `enabled: true` without a passed check answers `409
@@ -632,8 +639,10 @@ check records the caller and the time with the reference, and the kind and
 URL it was made for: a save that changes either clears it (the source is
 saved disabled; `enabled: true` with a new kind or URL is refused,
 `detail.reason: "kind_or_url_changed"`). `failed` turns an enabled source
-off, and a kind whose product legal review is `failed` cannot be enabled
-(`detail.check: "legal_review"`). A source URL is `https://` (`http://` is
+off. A kind whose product legal review is `not_recorded` or `failed` is
+refused with the same code and `detail.check: "legal_review"`,
+`detail.kind` and `detail.outcome` (the review's status), so the two
+causes can be told apart. A source URL is `https://` (`http://` is
 accepted only for a loopback host, a local fixture). Each save and check is
 an audit event. `GET /api/v1/builds/import-sources` lists the sources and
 the legal review status of each kind (release notes, "Source status").
