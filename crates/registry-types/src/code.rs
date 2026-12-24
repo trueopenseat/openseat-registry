@@ -66,6 +66,9 @@ openseat_error::codes! {
         StoreFencedOut => "store.fenced_out", None, Registry;
         ConfigInvalid => "config.invalid", None, Operator;
         ConfigUnknownKey => "config.unknown_key", None, Operator;
+        // E06 story 6.4 (OQ-6): an import source enabled with no passed
+        // terms check recorded (detail: source, check).
+        ConfigTermsCheckMissing => "config.terms_check_missing", Some(409), Operator;
         SnapshotBeforeObservation => "snapshot.before_observation", Some(404), Caller;
         SnapshotNotClosed => "snapshot.not_closed", Some(404), Caller;
         SnapshotInvalidDate => "snapshot.invalid_date", Some(400), Caller;
@@ -121,7 +124,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(91));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(92));
     }
 
     #[test]

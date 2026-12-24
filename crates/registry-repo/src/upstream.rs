@@ -80,6 +80,27 @@ impl Default for Upstream {
     }
 }
 
+/// What an upstream said names a document's version (`ETag`,
+/// `Last-Modified`), for a conditional GET.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+/// What a conditional GET of a document gave ([`Upstream::get_doc_if`]).
+#[derive(Debug)]
+pub enum CondDoc {
+    /// 304: the document is as it was.
+    NotModified,
+    /// 404 or 410.
+    Missing,
+    Doc {
+        body: Vec<u8>,
+        validators: Validators,
+    },
+}
+
 /// Where an upstream URL points, for error details: scheme, host and path,
 /// never a query (which may carry a token).
 pub fn redact(url: &str) -> String {
@@ -328,16 +349,18 @@ impl Upstream {
         url: &str,
         accept: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        self.call_as(base, url, accept, false)
+        self.call_as(base, url, accept, false, &[])
     }
 
-    /// [`Upstream::call`], as a HEAD when `head`.
+    /// [`Upstream::call`], as a HEAD when `head`, with the `extra`
+    /// request headers.
     fn call_as(
         &self,
         base: &str,
         url: &str,
         accept: Option<&str>,
         head: bool,
+        extra: &[(&'static str, String)],
     ) -> Result<ureq::http::Response<ureq::Body>> {
         // Code review 10.2 F298: counted on entry, before the URL guard, so
         // a request the guard refuses is an attempt too.
@@ -362,6 +385,9 @@ impl Upstream {
             };
             if let Some(a) = accept {
                 req = req.header("accept", a);
+            }
+            for (k, v) in extra {
+                req = req.header(*k, v.as_str());
             }
             let resp = req.call().map_err(|e| unreachable(&target, e))?;
             if !resp.status().is_redirection() {
@@ -413,6 +439,63 @@ impl Upstream {
         .map_err(|e| unreachable(url, e))?
     }
 
+    /// A conditional GET of a document of at most `max` bytes (E06 story
+    /// 6.4, code review 6.4: an import source's binary index, read every
+    /// hour): `If-None-Match` / `If-Modified-Since` from what an earlier
+    /// read gave; [`CondDoc::NotModified`] on 304.
+    pub async fn get_doc_if(
+        &self,
+        base: &str,
+        url: &str,
+        max: u64,
+        known: Option<&Validators>,
+    ) -> Result<CondDoc> {
+        let this = self.clone();
+        let base = base.to_owned();
+        let target = url.to_owned();
+        let mut extra: Vec<(&'static str, String)> = Vec::new();
+        if let Some(v) = known {
+            if let Some(e) = &v.etag {
+                extra.push(("if-none-match", e.clone()));
+            }
+            if let Some(m) = &v.last_modified {
+                extra.push(("if-modified-since", m.clone()));
+            }
+        }
+        tokio::task::spawn_blocking(move || -> Result<CondDoc> {
+            let mut resp = this.call_as(&base, &target, None, false, &extra)?;
+            let status = resp.status().as_u16();
+            match status {
+                304 => return Ok(CondDoc::NotModified),
+                404 | 410 => return Ok(CondDoc::Missing),
+                200..=299 => {}
+                _ => return Err(unreachable(&target, format!("status {status}"))),
+            }
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let validators = Validators {
+                etag: header("etag"),
+                last_modified: header("last-modified"),
+            };
+            let mut body = Vec::new();
+            resp.body_mut()
+                .as_reader()
+                .take(max.saturating_add(1))
+                .read_to_end(&mut body)
+                .map_err(|e| unreachable(&target, e))?;
+            if u64::try_from(body.len()).unwrap_or(u64::MAX) > max {
+                return Err(unreachable(&target, "the document is too large"));
+            }
+            Ok(CondDoc::Doc { body, validators })
+        })
+        .await
+        .map_err(|e| unreachable(url, e))?
+    }
+
     /// Whether the upstream at `base` has the file at `url`, by a HEAD
     /// (code review 9.2 F345): `false` when it says it has none (404 or
     /// 410); `true` on 2xx, and when it takes no HEAD (405, 501: the
@@ -422,7 +505,7 @@ impl Upstream {
         let base = base.to_owned();
         let target = url.to_owned();
         tokio::task::spawn_blocking(move || -> Result<bool> {
-            let resp = this.call_as(&base, &target, None, true)?;
+            let resp = this.call_as(&base, &target, None, true, &[])?;
             match resp.status().as_u16() {
                 404 | 410 => Ok(false),
                 200..=299 | 405 | 501 => Ok(true),

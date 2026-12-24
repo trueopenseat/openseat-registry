@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 25
+            binary: 26
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 25
+            binary: 26
         })
     );
 }
@@ -442,6 +442,78 @@ async fn postgres_upgrade_to_0025_backfills_build_subjects() {
     let (url, _schema) = fresh_schema(&base).await;
     let s = open_postgres(url.clone()).await;
     build_subjects_are_backfilled(s, || open_postgres(url)).await;
+}
+
+/// E06 story 6.4: migration 0026 is additive: a store at 0025 holding
+/// builds gains the empty import tables and keeps its rows. `s` is at the
+/// newest schema: 0026's tables are dropped and its row removed, then
+/// `reopen` applies it again.
+async fn binary_imports_are_added<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    use registry_store::ImportRepo;
+    let pool = s.writer_pool();
+    for sql in [
+        "DROP TABLE binary_imports",
+        "DROP TABLE import_sources",
+        "ALTER TABLE membership DROP COLUMN key_seq",
+        "DELETE FROM schema_migrations WHERE number = 26",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO build_subjects (cache_key, package, version, target, r_minor, created_at)
+         VALUES ('k', 'p', '1.0', 't', '4.5', $1)",
+    )
+    .bind(T0)
+    .execute(pool)
+    .await
+    .unwrap();
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    assert!(s.import_sources().await.unwrap().is_empty());
+    assert!(s.binary_imports(None).await.unwrap().is_empty());
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_subjects")
+        .fetch_one(s.writer_pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let applied: Vec<i64> = s
+        .applied_migrations()
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.number)
+        .collect();
+    assert_eq!(applied.last(), Some(&26));
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0026_adds_the_import_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    binary_imports_are_added(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0026_adds_the_import_tables() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    binary_imports_are_added(s, || open_postgres(url)).await;
 }
 
 fn postgres_url() -> Option<String> {

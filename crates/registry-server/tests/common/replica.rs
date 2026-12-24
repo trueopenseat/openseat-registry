@@ -176,18 +176,31 @@ log_format = "text"
 
     /// The scheduler lease: (holder, fencing, expires_at).
     pub async fn scheduler_lease(&self) -> Option<(String, i64, i64)> {
+        self.lease_row()
+            .await
+            .map(|l| (l.holder, l.fencing, l.expires_at))
+    }
+
+    /// The scheduler lease's row.
+    pub async fn lease_row(&self) -> Option<LeaseRow> {
         use sqlx::{Connection, Row};
         // Idempotent; the harness no longer registers the Any drivers as a
         // side effect of creating the schema.
         sqlx::any::install_default_drivers();
         let mut conn = sqlx::AnyConnection::connect(&self.db_url).await.unwrap();
-        let row =
-            sqlx::query("SELECT holder, fencing, expires_at FROM leases WHERE name = 'scheduler'")
-                .fetch_optional(&mut conn)
-                .await
-                .unwrap();
+        let row = sqlx::query(
+            "SELECT holder, fencing, expires_at, updated_at FROM leases WHERE name = 'scheduler'",
+        )
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap();
         let _ = conn.close().await;
-        row.map(|r| (r.get(0), r.get(1), r.get(2)))
+        row.map(|r| LeaseRow {
+            holder: r.get(0),
+            fencing: r.get(1),
+            expires_at: r.get(2),
+            updated_at: r.get(3),
+        })
     }
 
     /// Waits for a valid scheduler lease held by a holder `ok` accepts.
@@ -196,13 +209,23 @@ log_format = "text"
         within: Duration,
         ok: impl Fn(&str) -> bool,
     ) -> (String, i64, Duration) {
+        let (l, took) = self.wait_lease(within, ok).await;
+        (l.holder, l.fencing, took)
+    }
+
+    /// As [`HaCluster::wait_holder`], with the lease row that was seen.
+    pub async fn wait_lease(
+        &self,
+        within: Duration,
+        ok: impl Fn(&str) -> bool,
+    ) -> (LeaseRow, Duration) {
         let started = Instant::now();
         loop {
-            if let Some((holder, fencing, expires)) = self.scheduler_lease().await
-                && expires > registry_types::time::now_ms()
-                && ok(&holder)
+            if let Some(l) = self.lease_row().await
+                && l.expires_at > registry_types::time::now_ms()
+                && ok(&l.holder)
             {
-                return (holder, fencing, started.elapsed());
+                return (l, started.elapsed());
             }
             assert!(
                 started.elapsed() < within,
@@ -217,6 +240,17 @@ log_format = "text"
     pub fn client(&self, r: &Replica) -> Reg {
         Reg::remote(&r.base, TOKEN, Backend::Postgres)
     }
+}
+
+/// A row of `leases`, its times on the registry's clock (ms).
+#[derive(Clone, Debug)]
+pub struct LeaseRow {
+    pub holder: String,
+    pub fencing: i64,
+    pub expires_at: i64,
+    /// When its holder asked for it last (`now` of the write, read before
+    /// it waited for a connection, the row or the commit).
+    pub updated_at: i64,
 }
 
 /// One `openseat-registry serve` process.
@@ -293,6 +327,13 @@ impl Replica {
 
     pub fn log_text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// The last `n` lines of its log.
+    pub fn log_tail(&self, n: usize) -> String {
+        let text = self.log_text();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
     }
 }
 

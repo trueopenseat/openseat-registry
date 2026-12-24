@@ -581,9 +581,91 @@ pub async fn build_ranked_requests_are_pruned<S: Store>(s: &S) {
         before: T0 + 10,
     });
     s.write_outbox(ob, T0 + 10).await.unwrap();
+    assert!(
+        s.requested_sources(repo, None).await.unwrap().is_empty(),
+        "requested, nothing published"
+    );
+    requested_sources_are_the_published_ones(s).await;
     assert!(s.build_requests(repo, "gone").await.unwrap().is_empty());
     assert_eq!(s.build_requests(repo, "kept").await.unwrap().len(), 1);
     assert_eq!(s.build_requests(repo, "asked").await.unwrap().len(), 1);
+}
+
+/// A request names a repository's published, non-derived source files: its
+/// own version's, or every version's for `*`; read for one package, or for
+/// all requests of any version.
+async fn requested_sources_are_the_published_ones<S: Store>(s: &S) {
+    use super::{digest, org_and_repo, publish_file};
+    use crate::model::{BuildRequest, BuildWrite, Outbox};
+    let (_, r) = org_and_repo(s, "requested").await;
+    let (_, other) = org_and_repo(s, "requested-other").await;
+    let mut ob = Outbox::new();
+    for (package, version) in [("any", "*"), ("one", "1.0"), ("none", "*")] {
+        for minor in ["4.4", "4.5"] {
+            ob.build(BuildWrite::Request(BuildRequest {
+                repo: r.id,
+                package: package.into(),
+                version: version.into(),
+                target: "t".into(),
+                r_minor: minor.into(),
+                tier: "ranked".into(),
+            }));
+        }
+    }
+    s.write_outbox(ob, T0).await.unwrap();
+    let mut ids = Vec::new();
+    for (i, (package, version)) in [
+        ("any", "1.0"),
+        ("any", "2.0"),
+        ("one", "1.0"),
+        ("one", "2.0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = format!("{package}_{version}.tar.gz");
+        let n = u8::try_from(i).unwrap() + 40;
+        ids.push(
+            publish_file(s, &r, package, version, Some(&file), digest(n))
+                .await
+                .id,
+        );
+    }
+    // Not sources of a request: a binary of `any`, and another repository's.
+    publish_file(
+        s,
+        &r,
+        "any",
+        "3.0",
+        Some("t/4.5/any_3.0.tar.gz"),
+        digest(50),
+    )
+    .await;
+    publish_file(
+        s,
+        &other,
+        "none",
+        "1.0",
+        Some("none_1.0.tar.gz"),
+        digest(51),
+    )
+    .await;
+    let row =
+        |q: &str, p: &str, v: &str, i: usize| (q.to_owned(), p.to_owned(), v.to_owned(), ids[i]);
+    assert_eq!(
+        s.requested_sources(r.id, None).await.unwrap(),
+        [row("*", "any", "1.0", 0), row("*", "any", "2.0", 1)]
+    );
+    assert_eq!(
+        s.requested_sources(r.id, Some("one")).await.unwrap(),
+        [row("1.0", "one", "1.0", 2)]
+    );
+    assert!(
+        s.requested_sources(r.id, Some("none"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Story 6.2 review F220: leasers racing for the last places of

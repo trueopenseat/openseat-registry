@@ -16,6 +16,7 @@ use crate::model::*;
 use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, RowId, VerdictId};
 use registry_types::{DecisionState, Digest, Error, JobState, Millis, RegistryCode};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 
@@ -546,6 +547,14 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<BuildRequest>>> + Send;
+    /// The published sources of `repo` a request names, as (version
+    /// requested, package, version, decision): of `package`'s requests, or
+    /// of every request of any version (`*`) when `None`. One statement.
+    fn requested_sources(
+        &self,
+        repo: RepoId,
+        package: Option<&str>,
+    ) -> impl Future<Output = StoreResult<Vec<(String, String, String, DecisionId)>>> + Send;
     /// The decisions to plan again when a source of `package` is published
     /// in `repo`.
     fn build_watches(
@@ -627,8 +636,13 @@ pub trait BuildRepo: Send + Sync {
         finished_at: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// The current published derived binaries of `target` in active
-    /// repositories, each once per repository.
+    /// The binaries of `target` that active repositories serve, once per
+    /// repository and key (package, version, R minor): derived ones and
+    /// (story 6.4) imported ones, each with its source. Ruling F451: of a
+    /// key's member binaries, only the one with the lowest membership
+    /// `added_seq`, and only while it is published and the gate serves it
+    /// (a derived one: its source published or yanked and no dependency
+    /// held; an import: its source published or yanked, ruling F452).
     fn published_binaries(
         &self,
         target: &str,
@@ -675,6 +689,85 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+}
+
+/// Upstream binary import (E06 story 6.4, R9; OQ-6; migration 0026): the
+/// installation's import sources and the files imported from them.
+pub trait ImportRepo: Send + Sync {
+    /// Every saved import source, by name.
+    fn import_sources(&self) -> impl Future<Output = StoreResult<Vec<ImportSource>>> + Send;
+    fn import_source(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<ImportSource>>> + Send;
+    /// Writes `source` with the outbox (its audit event) in one commit:
+    /// a new source when `expected` is `None` (one of that name existing:
+    /// [`StoreError::Conflict`]), else over the stored row only while its
+    /// revision is still `expected` ([`StoreError::Conflict`] when not).
+    fn save_import_source(
+        &self,
+        source: &ImportSource,
+        expected: Option<i64>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Records what one source answered for one file of a repository
+    /// (replacing that source's earlier record of the file), with the
+    /// outbox in one commit. An `imported` record is never replaced by a
+    /// refusal (code review 6.4: two runs racing): then nothing is written
+    /// and `false` is returned.
+    fn record_binary_import(
+        &self,
+        row: &BinaryImport,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Deletes the `refused` records of `repo` (code review 6.4: an
+    /// admin's reset), of the stored file `filename` and the source
+    /// `source` when given, with the outbox in one commit; `imported`
+    /// records are kept. How many were deleted.
+    fn reset_binary_imports(
+        &self,
+        repo: RepoId,
+        filename: Option<&str>,
+        source: Option<&str>,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// The import records of `repo` (all repositories when `None`), by
+    /// repository, file name and source.
+    fn binary_imports(
+        &self,
+        repo: Option<RepoId>,
+    ) -> impl Future<Output = StoreResult<Vec<BinaryImport>>> + Send;
+    /// The import records of one stored file of `repo`, by source.
+    fn binary_imports_of_file(
+        &self,
+        repo: RepoId,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Vec<BinaryImport>>> + Send;
+    /// Ruling F452: for the stored file `filename` of `package` `version`
+    /// in `repo` that was imported (an `imported` record), the state of
+    /// the current decision of its source file (`source_filename`) in
+    /// `repo`; a source with no decision reads as `rejected`. `None` when
+    /// the file is no import. An import is listed and served only while
+    /// this is published or yanked. Not `derived_from_decision_id`: an
+    /// import's basis is never `derived`.
+    fn import_source_state(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Option<DecisionState>>> + Send;
+    /// [`ImportRepo::import_source_state`] of every imported file of
+    /// `package` in `repo`, by stored file name, in one query. A file not
+    /// in the map has no `imported` record.
+    fn import_source_states(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<BTreeMap<String, DecisionState>>> + Send;
 }
 
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
@@ -1220,6 +1313,12 @@ pub trait LeaseRepo: Send + Sync {
         holder: &str,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Who holds the lease `name` now, unexpired.
+    fn lease_holder(
+        &self,
+        name: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Whether `fence` holds now: its lease is held with its fencing
     /// number and unexpired. A read that changes nothing; the scheduler
     /// checks it once before its unfenced, idempotent housekeeping
@@ -1518,6 +1617,7 @@ pub trait Store:
     + FederationRepo
     + DownloadRepo
     + BuildRepo
+    + ImportRepo
     + StoreMeta
     + Clone
     + 'static
@@ -1544,6 +1644,7 @@ impl<T> Store for T where
         + FederationRepo
         + DownloadRepo
         + BuildRepo
+        + ImportRepo
         + StoreMeta
         + Clone
         + 'static

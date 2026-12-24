@@ -125,7 +125,8 @@ pub(crate) fn verdict_from(r: &AnyRow) -> StoreResult<Verdict> {
 }
 
 pub(crate) const MEMBERSHIP_COLS: &str = "m.id, m.repo_id, m.artifact_id, m.decision_id, \
-    m.package, m.version, m.filename, m.yanked, m.added_seq, m.removed_seq";
+    m.package, m.version, m.filename, m.yanked, m.added_seq, m.removed_seq, \
+    COALESCE(m.key_seq, m.added_seq) AS key_seq";
 
 pub(crate) fn membership_from(r: &AnyRow) -> StoreResult<Membership> {
     Ok(Membership {
@@ -139,6 +140,7 @@ pub(crate) fn membership_from(r: &AnyRow) -> StoreResult<Membership> {
         yanked: flag(r, "yanked")?,
         added_seq: get(r, "added_seq")?,
         removed_seq: get(r, "removed_seq")?,
+        key_seq: get(r, "key_seq")?,
     })
 }
 
@@ -146,6 +148,7 @@ pub(crate) fn membership_from(r: &AnyRow) -> StoreResult<Membership> {
 /// `a_*`.
 pub(crate) const MEMBER_FILE_COLS: &str = "m.id, m.repo_id, m.artifact_id, m.decision_id, \
     m.package, m.version, m.filename, m.yanked, m.added_seq, m.removed_seq, \
+    COALESCE(m.key_seq, m.added_seq) AS key_seq, \
     a.digest AS a_digest, a.size AS a_size, a.media_type AS a_media_type, a.facts AS a_facts";
 
 pub(crate) fn member_file_from(r: &AnyRow) -> StoreResult<MemberFile> {

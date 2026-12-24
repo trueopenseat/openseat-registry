@@ -323,6 +323,16 @@ impl LeaseRepo for SqlStore {
         Ok(())
     }
 
+    async fn lease_holder(&self, name: &str, now: Millis) -> StoreResult<Option<String>> {
+        // On the writer pool, as `fence_holds`.
+        sqlx::query_scalar("SELECT holder FROM leases WHERE name = $1 AND expires_at > $2")
+            .bind(name.to_owned())
+            .bind(now)
+            .fetch_optional(&self.writer)
+            .await
+            .map_err(map_error)
+    }
+
     async fn fence_holds(&self, fence: crate::model::Fence<'_>, now: Millis) -> StoreResult<bool> {
         // On the writer pool, so a takeover just committed is seen.
         let held = sqlx::query(

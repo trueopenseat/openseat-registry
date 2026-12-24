@@ -464,3 +464,202 @@ fn routes_cover_the_cran_layout() {
         "no route uploads a binary"
     );
 }
+
+/// Story 6.4: an imported binary's stored name is its own (beside a built
+/// one), validated as a binary; the canonical name falls back to it.
+#[test]
+fn an_imported_binary_is_stored_apart_and_served_behind_the_built_name() {
+    let file = imported_filename("acmeutils", "1.2.0", "ubuntu-24.04-x86_64", "4.5");
+    assert_eq!(
+        file,
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.2.0.tar.gz"
+    );
+    assert_eq!(
+        file_kind("acmeutils", "1.2.0", &file),
+        Some(FileKind::Binary {
+            target: "ubuntu-24.04-x86_64".into(),
+            r_minor: "4.5".into(),
+            imported: true,
+        })
+    );
+    let (v, f) = judge(
+        "acmeutils",
+        "1.2.0",
+        &file,
+        binary_package("acmeutils", "1.2.0", "4.5.1"),
+    )
+    .unwrap();
+    assert_eq!(v.media_type, BINARY_MEDIA_TYPE);
+    assert_eq!(f["extra"]["binary"]["imported"], true);
+    // A source under the imported name is no binary.
+    let e = judge(
+        "acmeutils",
+        "1.2.0",
+        &file,
+        source_package("acmeutils", "1.2.0", ""),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "cran.field_missing");
+    for bad in [
+        "ubuntu-24.04-x86_64/4.5/other/acmeutils_1.2.0.tar.gz",
+        "ubuntu-24.04-x86_64/45/imported/acmeutils_1.2.0.tar.gz",
+        "imported/acmeutils_1.2.0.tar.gz",
+    ] {
+        assert_eq!(file_kind("acmeutils", "1.2.0", bad), None, "{bad}");
+    }
+    let t = CranType::new();
+    assert_eq!(
+        t.alternates("ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz"),
+        std::slice::from_ref(&file)
+    );
+    for none in [
+        "acmeutils_1.2.0.tar.gz",
+        file.as_str(),
+        "ubuntu-24.04-x86_64/45/acmeutils_1.2.0.tar.gz",
+    ] {
+        assert!(t.alternates(none).is_empty(), "{none}");
+    }
+}
+
+/// Story 6.4 crit 3 (ruling F451): the host gives a render at most one
+/// binary per (target, R minor, version), the key's; the render lists it
+/// whether built or imported, and the newest version wins as before.
+/// Ruling F453: an imported binary's stanza says `OpenSeat-Origin:
+/// import`; a built one's, and a source's, say nothing of it, even when
+/// their DESCRIPTION gives the field.
+#[test]
+fn the_listing_lists_the_one_binary_of_each_key_and_marks_an_import() {
+    let t = CranType::new();
+    let ctx = RenderCtx {
+        base_path: "/acme/cran".into(),
+        public_url: "https://r.example".into(),
+        repo_id: String::new(),
+        params: Default::default(),
+        upstream_index: None,
+    };
+    let doc = |files: &[MemberFileView], key: &str| -> Option<String> {
+        t.render_package(&ctx, "acmeutils", files)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.key == key)
+            .map(|d| String::from_utf8_lossy(&d.bytes).into_owned())
+    };
+    let key = "bin/linux/ubuntu-24.04-x86_64/4.5/src/contrib/PACKAGES";
+    let mut built_facts = hosted_facts("1.2.0", "built");
+    built_facts["extra"]["description"]["OpenSeat-Origin"] = json!("import");
+    built_facts["extra"]["binary"] = json!({ "target": "ubuntu-24.04-x86_64", "r_minor": "4.5" });
+    let built = view(
+        "1.2.0",
+        "ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz",
+        false,
+        built_facts,
+    );
+    let mut imported_facts = hosted_facts("1.2.0", "imported");
+    imported_facts["extra"]["binary"] =
+        json!({ "target": "ubuntu-24.04-x86_64", "r_minor": "4.5", "imported": true });
+    let imported = view(
+        "1.2.0",
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.2.0.tar.gz",
+        false,
+        imported_facts.clone(),
+    );
+    let only = doc(std::slice::from_ref(&imported), key).unwrap();
+    assert!(only.contains("MD5sum: imported\n"), "{only}");
+    assert!(only.ends_with("OpenSeat-Origin: import\n"), "{only}");
+    let only = doc(std::slice::from_ref(&built), key).unwrap();
+    assert!(only.contains("MD5sum: built\n"), "{only}");
+    assert!(!only.contains("OpenSeat-Origin"), "{only}");
+    let mut source_facts = hosted_facts("1.2.0", "src");
+    source_facts["extra"]["description"]["OpenSeat-Origin"] = json!("import");
+    let source = view("1.2.0", "acmeutils_1.2.0.tar.gz", false, source_facts);
+    let src = doc(std::slice::from_ref(&source), "src/contrib/PACKAGES").unwrap();
+    assert!(!src.contains("OpenSeat-Origin"), "{src}");
+    let mut newer_facts = imported_facts;
+    newer_facts["extra"]["md5"] = json!("newer");
+    let newer = view(
+        "1.3.0",
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.3.0.tar.gz",
+        false,
+        newer_facts,
+    );
+    let both = doc(&[built, newer], key).unwrap();
+    assert!(both.contains("Version: 1.3.0\n"), "{both}");
+    assert!(both.contains("OpenSeat-Origin: import\n"), "{both}");
+}
+
+/// Ruling F451: two binaries of one key reaching a render is a host bug.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "two binaries of one key")]
+fn two_binaries_of_one_key_are_a_host_bug() {
+    let ctx = RenderCtx {
+        base_path: "/acme/cran".into(),
+        public_url: "https://r.example".into(),
+        repo_id: String::new(),
+        params: Default::default(),
+        upstream_index: None,
+    };
+    let built = view(
+        "1.2.0",
+        "ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz",
+        false,
+        hosted_facts("1.2.0", "built"),
+    );
+    let imported = view(
+        "1.2.0",
+        "ubuntu-24.04-x86_64/4.5/imported/acmeutils_1.2.0.tar.gz",
+        false,
+        hosted_facts("1.2.0", "imported"),
+    );
+    let _ = CranType::new().render_package(&ctx, "acmeutils", &[imported, built]);
+}
+
+/// Ruling F455: an imported binary built for another arch than its
+/// target's, or for another system than Linux, is refused
+/// `cran.binary_mismatch`; an empty platform (no
+/// compiled code) and the right arch are accepted; a built binary is not
+/// checked here (the runner's result is).
+#[test]
+fn an_imported_binary_must_be_built_for_its_targets_arch() {
+    use crate::fixture::binary_package_for;
+    let x86 = imported_filename("acmeutils", "1.2.0", "ubuntu-24.04-x86_64", "4.5");
+    let arm = imported_filename("acmeutils", "1.2.0", "ubuntu-24.04-arm64", "4.5");
+    for (file, platform) in [
+        (&x86, ""),
+        (&x86, "x86_64-pc-linux-gnu"),
+        (&arm, "aarch64-unknown-linux-gnu"),
+        (&arm, ""),
+    ] {
+        let bytes = binary_package_for("acmeutils", "1.2.0", "4.5.1", platform);
+        assert!(
+            judge("acmeutils", "1.2.0", file, bytes).is_ok(),
+            "{file} {platform}"
+        );
+    }
+    for (file, platform, arch) in [
+        (&x86, "aarch64-unknown-linux-gnu", "x86_64"),
+        (&arm, "x86_64-pc-linux-gnu", "aarch64"),
+        // Follow-up review R12: the right arch, another system.
+        (&arm, "aarch64-apple-darwin20", "aarch64"),
+        (&x86, "x86_64-w64-mingw32", "x86_64"),
+        (&x86, "x86_64-apple-darwin20", "x86_64"),
+    ] {
+        let bytes = binary_package_for("acmeutils", "1.2.0", "4.5.1", platform);
+        let e = judge("acmeutils", "1.2.0", file, bytes).unwrap_err();
+        assert_eq!(e.code, "cran.binary_mismatch", "{file}");
+        assert_eq!(
+            e.message,
+            format!("field `Built`: built for `{platform}`, the path names Linux on `{arch}`")
+        );
+    }
+    let built = binary_package_for("acmeutils", "1.2.0", "4.5.1", "aarch64-unknown-linux-gnu");
+    assert!(
+        judge(
+            "acmeutils",
+            "1.2.0",
+            "ubuntu-24.04-x86_64/4.5/acmeutils_1.2.0.tar.gz",
+            built
+        )
+        .is_ok()
+    );
+}

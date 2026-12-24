@@ -152,11 +152,28 @@ async fn crit3_one_scheduler_is_handed_over_safely() {
     let victim = replicas.iter().position(|r| r.name == first).unwrap();
     replicas[victim].kill();
     let killed_at = Instant::now();
-    let (second, fencing1, _) = c.wait_holder(Duration::from_secs(30), |h| h != first).await;
+    let killed_ms = registry_types::time::now_ms();
+    let left = c.lease_row().await.unwrap();
+    let (taken, _) = c.wait_lease(Duration::from_secs(30), |h| h != first).await;
     let took = killed_at.elapsed();
+    let seen_ms = registry_types::time::now_ms();
+    let (second, fencing1) = (taken.holder.clone(), taken.fencing);
+    // The split says where the time went: a standby that asked late (its
+    // loop, or no attempt that found the lease expired), or one that asked
+    // in time and was seen late (the row, the commit, this test's read).
     assert!(
         took <= TTL + RENEW + Duration::from_millis(250),
-        "takeover after {took:?} (lease TTL {TTL:?}, renew {RENEW:?})"
+        "takeover after {took:?} (lease TTL {TTL:?}, renew {RENEW:?}): the killed {first}'s lease \
+         ({left:?}) expired {} ms after the kill; {second} asked for it {} ms after that expiry \
+         ({taken:?}) and this test saw it {} ms after it was asked for{}",
+        left.expires_at - killed_ms,
+        taken.updated_at - left.expires_at,
+        seen_ms - taken.updated_at,
+        replicas
+            .iter()
+            .filter(|r| r.name != first)
+            .map(|r| format!("\n--- {} (log tail)\n{}", r.name, r.log_tail(60)))
+            .collect::<String>()
     );
     assert_eq!(fencing1, fencing0 + 1, "exactly one hand-over");
     // It stays with that one process.

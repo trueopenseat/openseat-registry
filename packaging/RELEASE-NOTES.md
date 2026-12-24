@@ -130,6 +130,67 @@
   without pruning a ranked request. The OKR-2 reference run sets both
   (README.md, "The reference run"). Defaults change nothing.
 
+- **R binaries can be imported from upstream sources (E06 story 6.4,
+  OQ-6).** An installation admin saves import sources through
+  `/api/v1/builds/import-sources`: another OpenSeat registry
+  (`openseat`), r-universe (`r-universe`) or Posit Public Package Manager
+  (`posit-ppm`). A source is enabled only once a passed terms check is
+  recorded for it (who, when, reference, and the kind and URL reviewed:
+  `POST …/{name}/terms-check`, refused `409 conflict.revision` when the
+  source has others by then);
+  enabling one without it is refused `409 config.terms_check_missing`, a
+  failed check turns it off, a check holds only for the kind and URL it
+  was made for, a kind whose product legal review has no recorded passing
+  outcome cannot be enabled (see "Source status in this release"), source
+  URLs are `https` only, and every change is an audit event
+  (`import_source.saved`, `import_source.terms_checked`). An hourly
+  `build.import` of each public CRAN proxy (one at a time across replicas)
+  fetches the binaries its current published sources lack on the
+  configured targets, checks each against the source's `MD5sum` (a
+  mismatch is refused and not asked again while the index gives the same
+  checksum: `binary.import_refused`; an entry with no checksum is skipped;
+  an admin clears refusals with `DELETE /api/v1/builds/imports`, audited
+  `binary.import_reset`) and stages it through the full gate: required
+  scans, policy, never basis `derived`. Of a built and an imported binary
+  of the same package, version, target and R minor, the one that became a
+  member first is the only one listed and served; the other is kept,
+  unlisted, and serves only after the first leaves membership through an
+  audited quarantine, rejection or purge (a yank or an unyank changes
+  nothing). A hold on the first leaves the
+  key with no binary (clients install the source); the other does not
+  step in. An import is listed and served only while the source of its
+  package and version is published or yanked (a quarantined source:
+  `403 artifact.quarantined`, reason `source_quarantined`). Imported
+  binaries carry `OpenSeat-Origin: import` in the binary `PACKAGES`, and
+  an `openseat` source's marked entries are not imported. An imported
+  binary built for another arch is refused `cran.binary_mismatch`.
+  Private repositories are not imported for (a product choice, stricter
+  than INV-10). The coverage report counts the binary each key serves and
+  breaks its share down by origin (`by_origin`). New keys `[build] import_max` (default 1000 files a run)
+  and `[build] import_stall` (default 60 s: a file that sends no byte for
+  that long is given up for the run).
+  See README.md, "Binary import".
+
+  **Source status in this release.** Any source without a passed check
+  ships disabled; this release ships no source configured. The product's
+  legal review of each kind (OQ-6), as the code records it
+  (`registry_build::import::LEGAL_REVIEWS`, shown by `GET
+  /api/v1/builds/import-sources`):
+
+  | kind | legal review | shipped |
+  |---|---|---|
+  | `openseat` | `not_required` | disabled until an installation records its terms check of that registry |
+  | `r-universe` | `not_recorded` | disabled, and cannot be enabled: the legal review (OQ-6) has no recorded outcome yet |
+  | `posit-ppm` | `not_recorded` | disabled, and cannot be enabled: the legal review (OQ-6) has no recorded outcome yet |
+
+  **`r-universe` and `posit-ppm` sources cannot be enabled in this release.**
+  Until the project owner records a passing legal review of a kind, enabling
+  a source of it is refused `409 config.terms_check_missing`
+  (`detail.check: "legal_review"`), and one already enabled in the database
+  is not asked for binaries. An installation's own terms check does not
+  change that, and there is no setting that does. `openseat` sources are
+  not affected.
+
 - **The build sweeps run off the scheduler's loop.** The dead-build retry
   and the build metrics run on their own task, one pass at a time, so a
   slow pass cannot hold the scheduler's lease renewal; each pass logs its

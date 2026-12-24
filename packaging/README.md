@@ -609,6 +609,132 @@ The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
 sample before the reference run.
 
+## Binary import (E06 story 6.4)
+
+Binaries can come from upstream sources as well as from the runners: other
+OpenSeat registries, r-universe and Posit Public Package Manager (OQ-6).
+Imported binaries are proxied artifacts: each passes the full gate (the
+required adapters scan it, the policy decides) before it is listed, and
+the gate audit counts its downloads by its own verdicts.
+
+**In this release only `openseat` sources can be enabled.** The product's
+legal review (OQ-6) of `r-universe` and `posit-ppm` has no recorded outcome
+yet. Until a passing one is recorded, in a later release, a source of
+either kind can be saved but not enabled, and is never asked for binaries,
+even when it is already enabled in the database. Your own terms check does
+not replace that review, and no setting overrides it.
+
+**Sources.** An installation admin saves each source, then records its
+terms check, then enables it:
+
+```sh
+curl -X PUT  $R/api/v1/builds/import-sources/hub -d '{"kind":"openseat","url":"https://hub.example/acme/cran"}'
+curl -X POST $R/api/v1/builds/import-sources/hub/terms-check -d '{"outcome":"passed","reference":"LEGAL-42","kind":"openseat","url":"https://hub.example/acme/cran"}'
+curl -X PUT  $R/api/v1/builds/import-sources/hub -d '{"kind":"openseat","url":"https://hub.example/acme/cran","enabled":true,"priority":10}'
+```
+
+`enabled: true` without a passed check answers `409
+config.terms_check_missing` (`detail.source`, `detail.check: "terms"`). The
+check states the kind and URL that were reviewed, and records them with the
+caller, the time and the reference; when the stored source has another kind
+or URL by then, it is refused `409 conflict.revision` and nothing is
+recorded. A check holds only for that kind and URL: a save that changes either clears it (the source is
+saved disabled; `enabled: true` with a new kind or URL is refused,
+`detail.reason: "kind_or_url_changed"`). `failed` turns an enabled source
+off. A kind whose product legal review is `not_recorded` or `failed` is
+refused with the same code and `detail.check: "legal_review"`,
+`detail.kind` and `detail.outcome` (the review's status), so the two
+causes can be told apart. A source URL is `https://` (`http://` is
+accepted only for a loopback host, a local fixture). Each save and check is
+an audit event. `GET /api/v1/builds/import-sources` lists the sources and
+the legal review status of each kind (release notes, "Source status").
+
+**What is imported.** Each hour (or at once, `POST /api/v1/builds/imports`)
+a `build.import` job of each active, public CRAN proxy asks the enabled
+sources, lowest `priority` first, for the binaries of its current
+published sources (each package's newest version that is not yanked and
+that the upstream still lists) that have none, on each `[[build.targets]]`
+target and R minor. One run of a repository goes at a time across
+replicas (a named lease); before each index read and each file the run
+checks again that the source is still usable and the repository still
+public. No request to a source carries an artifact (INV-10): each is a GET
+naming a public package version. A private repository is not imported for
+at all in this release; this is a product choice, stricter than INV-10.
+Where a source keeps them (the layouts are the documented or emulated
+ones, not yet checked against the live services):
+
+| kind | binary directory (under the source URL) |
+|---|---|
+| `openseat` | `bin/linux/<target>/<minor>/src/contrib/` (a repository URL, `https://host/<org>/<repo>`) |
+| `r-universe` | `bin/linux/<codename>-<x86_64\|aarch64>/<minor>/src/contrib/` |
+| `posit-ppm` | `latest/bin/linux/<minor>-<codename>[-arm64]/contrib/<minor>/` (a repository URL, `https://p3m.dev/cran`) |
+
+`<codename>` is PPM's distribution name (`noble` for Ubuntu 24.04). An
+index is read again with a conditional GET (`If-None-Match`,
+`If-Modified-Since`). A registry marks the binaries it imported
+(`OpenSeat-Origin: import` in its binary `PACKAGES`); another OpenSeat
+registry imports only binaries built there, skipping marked entries. An
+older or dishonest registry does not mark its entries: the installation's
+own terms check of that registry covers this. An imported binary whose
+`Built` platform names another arch than its target's is refused
+`cran.binary_mismatch` (an empty platform, a package with no compiled
+code, is accepted). The distribution cannot be read from the file: a
+binary for another distribution in the right directory is not detected. Each file must match its index's `MD5sum`: a
+mismatch (or bytes the type refuses) is refused and recorded with the
+`MD5sum` asked (`GET /api/v1/builds/imports?outcome=refused`), and that
+source is not asked for the file again while its index gives the same
+`MD5sum`. An index entry with no `MD5sum`, or listed twice with different
+ones, is skipped and logged (`build.import_unchecked`), never recorded. An
+admin clears refusals with `DELETE
+/api/v1/builds/imports?repository=<org>/<repo>[&filename=…][&source=…]`
+(audited, `binary.import_reset`; an empty value is refused); imports are kept. A file whose source
+sends no byte for `[build] import_stall` (default 60 s) is given up for
+the run and asked again by the next; a source that fails to answer three
+files in a row is left for that run, and the next source is asked. A run
+ends early when the scheduler stops or its lease is lost, and its job then
+runs again. At most `[build] import_max` files
+(default 1000) a run; the next run takes the rest.
+
+**Built and imported.** An imported binary is stored as
+`<target>/<minor>/imported/<pkg>_<ver>.tar.gz` and served at the
+binary's usual paths (`bin/linux/<target>/<minor>/src/contrib/…` and the
+PPM-compatible ones). A built and an imported binary of one key (package,
+version, target, R minor) are two stored names, and one rule decides which
+the key serves (ruling F451): the one that became a member first is the
+key's only binary, listed and served. The other is kept, published and
+unlisted, and serves only after the first leaves membership through an
+audited quarantine, rejection or purge. A yank or an unyank is no
+departure: a yanked binary is unlisted, its path keeps its bytes, and the
+other does not step in. A binary that left and is cleared comes back behind
+the other. A hold on the first (a dependency
+quarantined, its source quarantined) leaves the key with no binary:
+nothing is listed for it, the binary and PPM paths answer the hold, and
+clients of the source index install the source; the other does not step in. So the bytes at a served
+path change only with an audited decision. An admin who quarantines one
+binary of a key for its content should quarantine the other too, or the
+source. An imported binary is listed and served only while the source of
+its package and version in the repository is published or yanked (ruling
+F452): with the source quarantined it answers `403 artifact.quarantined`
+(`detail.reason: "source_quarantined"`), as a built binary does; it is
+matched to the source by package and version only, and its bytes are gated
+by their own verdicts. An imported file whose import record is missing (the
+run died before writing it) is neither listed nor served; while its version
+is current and a source still lists it, the next run fetches it again and
+records it. An import that is not published leaves the PPM path
+to serve the source. These names are never fetched from the CRAN
+upstream: an imported binary is served with the upstream down. A dated
+view lists and serves the key's binary of its day. A day's listing is
+written once, when the day closes, and the gate on a dated download is
+live, so the two can differ after a later quarantine or clear: a listed
+binary, built or imported, may be refused, and an import left out while its
+source was quarantined is served again at its dated path once that source
+is cleared, without being listed. Removing a target or an
+R minor from `[[build.targets]]` stops its imports, and leaves the binaries
+already imported listed and served, as it does for built ones. A build is
+not planned where the repository already serves an imported binary
+(`build.import_skipped` in the log). The coverage report counts the binary
+each key serves, with `by_origin` per R minor (`built`, `import:<source>`).
+
 ## CI
 
 - `ci.yml`, job `packaging` (every pull request): builds every artefact,

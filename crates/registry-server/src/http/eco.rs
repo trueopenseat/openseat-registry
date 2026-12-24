@@ -1012,6 +1012,8 @@ async fn download(
             head,
         )
     };
+    // E06 story 6.4: a built binary's name may serve the imported binary
+    // of the same key; the repository resolves that (`Repos::download`).
     let mut served = fetch(range(headers)).await?;
     // Review F13: a range resumes only the file it names (`If-Range`
     // holds its ETag); any other file is sent whole. A route that picks

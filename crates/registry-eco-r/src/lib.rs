@@ -70,6 +70,38 @@ pub const STANZA_FIELDS: &[&str] = &[
     "Built",
 ];
 
+/// The `PACKAGES` field that marks a binary this registry imported (E06
+/// story 6.4, ruling F453): `OpenSeat-Origin: import`. It says only "not
+/// built here" (no kind, no source); built binaries and sources carry
+/// none. Another OpenSeat registry importing from this one skips marked
+/// entries. R ignores the field.
+pub const ORIGIN_FIELD: &str = "OpenSeat-Origin";
+
+/// [`ORIGIN_FIELD`]'s value on an imported binary's stanza.
+pub const ORIGIN_IMPORT: &str = "import";
+
+/// The fields of a binary `PACKAGES` stanza: [`STANZA_FIELDS`], then
+/// [`ORIGIN_FIELD`] (imported binaries only).
+pub const BINARY_STANZA_FIELDS: &[&str] = &[
+    "Package",
+    "Version",
+    "Priority",
+    "Depends",
+    "Imports",
+    "LinkingTo",
+    "Suggests",
+    "Enhances",
+    "License",
+    "License_is_FOSS",
+    "License_restricts_use",
+    "OS_type",
+    "Archs",
+    "MD5sum",
+    "NeedsCompilation",
+    "Built",
+    ORIGIN_FIELD,
+];
+
 /// Whether `s` is an R package name: ASCII letters, digits and `.`,
 /// starting with a letter, not ending with `.`, at least two characters.
 pub fn is_name(s: &str) -> bool {
@@ -121,31 +153,68 @@ fn is_target(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+/// The arch a binary's `Built` platform names for `target`
+/// (`ubuntu-24.04-x86_64`: `x86_64`; `…-arm64`: `aarch64`), from the
+/// target name's last `-`-separated part; `None` for another.
+fn target_arch(target: &str) -> Option<&'static str> {
+    match target.rsplit('-').next() {
+        Some("x86_64") => Some("x86_64"),
+        Some("arm64" | "aarch64") => Some("aarch64"),
+        _ => None,
+    }
+}
+
 /// Whether `s` is an R minor version (`4.5`).
 fn is_r_minor(s: &str) -> bool {
     matches!(s.split_once('.'), Some((a, b)) if !a.is_empty() && !b.is_empty()
         && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// The directory segment of an imported binary's stored name (E06 story
+/// 6.4): `<target>/<r-minor>/imported/<package>_<version>.tar.gz`.
+pub const IMPORTED_DIR: &str = "imported";
+
 /// What a stored file name says: a source package, or a binary for a
-/// target and R minor (`<target>/<r-minor>/<package>_<version>.tar.gz`).
+/// target and R minor: built here (`<target>/<r-minor>/<package>_<version>.tar.gz`)
+/// or imported from an upstream source (story 6.4: the same under
+/// `imported/`). Both are served at the binary's one path: of the two,
+/// the one that became a member first (ruling F451; the host keeps only
+/// that one for a render and a download).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Source,
-    Binary { target: String, r_minor: String },
+    Binary {
+        target: String,
+        r_minor: String,
+        imported: bool,
+    },
 }
 
 /// The kind of a stored file name for `package` `version`, if it is one.
 pub fn file_kind(package: &str, version: &str, filename: &str) -> Option<FileKind> {
     let expected = source_filename(package, version);
-    match filename.split('/').collect::<Vec<_>>()[..] {
-        [f] if f == expected => Some(FileKind::Source),
-        [t, r, f] if f == expected && is_target(t) && is_r_minor(r) => Some(FileKind::Binary {
+    let binary = |t: &str, r: &str, imported| {
+        (is_target(t) && is_r_minor(r)).then(|| FileKind::Binary {
             target: t.to_owned(),
             r_minor: r.to_owned(),
-        }),
+            imported,
+        })
+    };
+    match filename.split('/').collect::<Vec<_>>()[..] {
+        [f] if f == expected => Some(FileKind::Source),
+        [t, r, f] if f == expected => binary(t, r, false),
+        [t, r, d, f] if f == expected && d == IMPORTED_DIR => binary(t, r, true),
         _ => None,
     }
+}
+
+/// The stored name of the binary of `package` `version` for `target` and
+/// `r_minor` imported from an upstream source (story 6.4).
+pub fn imported_filename(package: &str, version: &str, target: &str, r_minor: &str) -> String {
+    format!(
+        "{target}/{r_minor}/{IMPORTED_DIR}/{}",
+        source_filename(package, version)
+    )
 }
 
 fn refuse(code: &str, message: impl Into<String>) -> TypeError {
@@ -486,6 +555,12 @@ fn stanza(package: &str, f: &MemberFileView) -> BTreeMap<String, String> {
     if let Some(md5) = text(&f.facts["extra"]["md5"]) {
         out.insert("MD5sum".to_owned(), md5);
     }
+    // Ruling F453: an imported binary is marked; nothing else is, whatever
+    // its DESCRIPTION says.
+    out.remove(ORIGIN_FIELD);
+    if f.facts["extra"]["binary"]["imported"] == true {
+        out.insert(ORIGIN_FIELD.to_owned(), ORIGIN_IMPORT.to_owned());
+    }
     out.insert("Package".to_owned(), package.to_owned());
     out.insert("Version".to_owned(), f.version.clone());
     out
@@ -574,7 +649,9 @@ impl RepoType for CranType {
                     format!("pkg:cran/{}@{}", up.package, up.version),
                 )
             }
-            FileKind::Binary { target, r_minor } => {
+            FileKind::Binary {
+                target, r_minor, ..
+            } => {
                 // `Built: R 4.5.1; x86_64-pc-linux-gnu; …`
                 let Some(built) = built.as_deref().filter(|b| b.starts_with("R ")) else {
                     return Err(refuse(
@@ -593,6 +670,26 @@ impl RepoType for CranType {
                         "cran.binary_mismatch",
                         format!("field `Built`: built with R `{r}`, the path names R {r_minor}"),
                     ));
+                }
+                // Ruling F455: an imported binary's platform (the second
+                // field) must name the target's arch, and Linux (follow-up
+                // review R12: every target is Linux). An empty one (no
+                // compiled code) is accepted; the distribution cannot be
+                // read from the file.
+                if matches!(kind, FileKind::Binary { imported: true, .. }) {
+                    let platform = built.split(';').nth(1).map(str::trim).unwrap_or("");
+                    if let Some(arch) = target_arch(target)
+                        && !platform.is_empty()
+                        && (platform.split('-').next() != Some(arch)
+                            || !platform.split('-').any(|p| p == "linux"))
+                    {
+                        return Err(refuse(
+                            "cran.binary_mismatch",
+                            format!(
+                                "field `Built`: built for `{platform}`, the path names Linux on `{arch}`"
+                            ),
+                        ));
+                    }
                 }
                 (
                     BINARY_MEDIA_TYPE,
@@ -652,10 +749,16 @@ impl RepoType for CranType {
         {
             extra[registry_repo::proxy::PUBLISHED_FACT] = json!(at);
         }
-        if let Some(FileKind::Binary { target, r_minor }) =
-            file_kind(&a.package, &a.version, &a.filename)
+        if let Some(FileKind::Binary {
+            target,
+            r_minor,
+            imported,
+        }) = file_kind(&a.package, &a.version, &a.filename)
         {
             extra["binary"] = json!({ "target": target, "r_minor": r_minor });
+            if imported {
+                extra["binary"]["imported"] = json!(true);
+            }
         }
         let mut facts = json!({
             "purl": a.purl,
@@ -680,12 +783,31 @@ impl RepoType for CranType {
         files: &[MemberFileView],
     ) -> Result<Vec<Doc>, TypeError> {
         let mut sources: Vec<&MemberFileView> = Vec::new();
+        // Story 6.4 (ruling F451): the host gives at most one binary per
+        // (target, R minor, version), the key's (built or imported, the
+        // first member). Both arriving is a host bug: kept deterministic
+        // (the built one first), and asserted in debug builds.
         let mut binaries: BTreeMap<(String, String), Vec<&MemberFileView>> = BTreeMap::new();
         for f in files {
             match file_kind(package, &f.version, &f.filename) {
                 Some(FileKind::Source) => sources.push(f),
-                Some(FileKind::Binary { target, r_minor }) => {
-                    binaries.entry((target, r_minor)).or_default().push(f)
+                Some(FileKind::Binary {
+                    target, r_minor, ..
+                }) => {
+                    let key = binaries.entry((target, r_minor)).or_default();
+                    match key.iter().position(|b| b.version == f.version) {
+                        None => key.push(f),
+                        Some(i) => {
+                            debug_assert!(
+                                false,
+                                "two binaries of one key: {} and {}",
+                                key[i].filename, f.filename
+                            );
+                            if !f.filename.contains(&format!("/{IMPORTED_DIR}/")) {
+                                key[i] = f;
+                            }
+                        }
+                    }
                 }
                 None => {}
             }
@@ -709,10 +831,12 @@ impl RepoType for CranType {
         }
         for ((target, r_minor), fs) in &binaries {
             if let Some(f) = current(fs) {
-                docs.push(part(
-                    format!("bin/linux/{target}/{r_minor}/src/contrib/PACKAGES"),
-                    f,
-                ));
+                docs.push(Doc {
+                    key: format!("bin/linux/{target}/{r_minor}/src/contrib/PACKAGES"),
+                    variant: PART_VARIANT.to_owned(),
+                    media_type: PACKAGES_MEDIA_TYPE.to_owned(),
+                    bytes: dcf::write(&stanza(package, f), BINARY_STANZA_FIELDS).into_bytes(),
+                });
             }
         }
         // Archive/: every source version PACKAGES does not list.
@@ -771,6 +895,21 @@ impl RepoType for CranType {
 
     fn upstream(&self) -> Option<&dyn UpstreamCodec> {
         Some(&CranCodec)
+    }
+
+    /// Story 6.4: a built binary's name and the imported binary of the
+    /// same package, version, target and R minor are one key; the host
+    /// serves and lists the one that became a member first (ruling F451).
+    fn alternates(&self, filename: &str) -> Vec<String> {
+        let Some((dir, file)) = filename.rsplit_once('/') else {
+            return Vec::new();
+        };
+        match dir.split('/').collect::<Vec<_>>()[..] {
+            [t, r] if is_target(t) && is_r_minor(r) && file.ends_with(".tar.gz") => {
+                vec![format!("{t}/{r}/{IMPORTED_DIR}/{file}")]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// `Rcpp` and `rcpp` are distinct names to R, but CRAN refuses a new

@@ -119,7 +119,7 @@ impl SqlStore {
                 MembershipOp::None => {}
                 MembershipOp::Open { id, event, yanked } => {
                     let seq = seq_of(*event)?;
-                    open_membership(tx, &d, *id, *yanked, seq).await?;
+                    open_membership(tx, &d, *id, *yanked, seq, None).await?;
                     head = Some(seq);
                 }
                 MembershipOp::Close { event } => {
@@ -135,8 +135,18 @@ impl SqlStore {
                 } => {
                     let closed = seq_of(*close_event)?;
                     let opened = seq_of(*open_event)?;
+                    // The file never left: it keeps its place among the
+                    // files of its key (story 6.4 follow-up review, R1).
+                    let key_seq: Option<i64> = sqlx::query_scalar(
+                        "SELECT COALESCE(key_seq, added_seq) FROM membership
+                         WHERE decision_id = $1 AND removed_seq IS NULL",
+                    )
+                    .bind(d.id.to_string())
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(map_error)?;
                     close_membership(tx, d.id, closed).await?;
-                    open_membership(tx, &d, *id, *yanked, opened).await?;
+                    open_membership(tx, &d, *id, *yanked, opened, key_seq).await?;
                     head = Some(closed.max(opened));
                 }
             }
@@ -163,11 +173,12 @@ async fn open_membership(
     id: registry_types::id::MembershipId,
     yanked: bool,
     seq: i64,
+    key_seq: Option<i64>,
 ) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO membership (id, repo_id, artifact_id, decision_id, package, version,
-            filename, yanked, added_seq, removed_seq)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
+            filename, yanked, added_seq, removed_seq, key_seq)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10)",
     )
     .bind(id.to_string())
     .bind(d.repo_id.to_string())
@@ -178,6 +189,7 @@ async fn open_membership(
     .bind(d.filename.clone())
     .bind(i64::from(yanked))
     .bind(seq)
+    .bind(key_seq)
     .execute(&mut **tx)
     .await
     .map_err(|e| match map_error(e) {

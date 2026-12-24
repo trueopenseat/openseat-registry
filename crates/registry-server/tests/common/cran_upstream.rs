@@ -30,6 +30,8 @@ struct Inner {
     /// Packages CRAN removed: no longer in `PACKAGES`, every version under
     /// `Archive/` only.
     delisted: Mutex<std::collections::BTreeSet<String>>,
+    /// `<name>_<version>` moved to `Archive/` though newest.
+    withdrawn: Mutex<std::collections::BTreeSet<String>>,
     /// Files served with other bytes than their index's `MD5sum` says.
     swapped: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Story 5.3: when each `<name>_<version>` was published
@@ -152,6 +154,15 @@ impl CranUpstream {
         self.inner.delisted.lock().unwrap().insert(name.to_owned());
     }
 
+    /// Moves one version to `Archive/`: the newest other one is current.
+    pub fn withdraw(&self, name: &str, version: &str) {
+        self.inner
+            .withdrawn
+            .lock()
+            .unwrap()
+            .insert(format!("{name}_{version}"));
+    }
+
     /// Serves `bytes` for `<name>_<version>.tar.gz` while the index keeps
     /// the MD5sum of the original.
     pub fn swap_file(&self, name: &str, version: &str, bytes: Vec<u8>) {
@@ -193,6 +204,16 @@ impl CranUpstream {
     }
 }
 
+/// The version of `name` listed as current: the newest not withdrawn.
+fn current_of(s: &Inner, name: &str, versions: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    let withdrawn = s.withdrawn.lock().unwrap();
+    versions
+        .keys()
+        .filter(|v| !withdrawn.contains(&format!("{name}_{v}")))
+        .max_by_key(|v| version_key(v))
+        .cloned()
+}
+
 fn index_text(s: &Inner) -> String {
     let packages = s.packages.lock().unwrap();
     let fields = s.fields.lock().unwrap();
@@ -202,9 +223,10 @@ fn index_text(s: &Inner) -> String {
         if delisted.contains(name) {
             continue;
         }
-        let Some((v, bytes)) = versions.iter().max_by_key(|(v, _)| version_key(v)) else {
+        let Some(v) = current_of(s, name, versions) else {
             continue;
         };
+        let bytes = &versions[&v];
         if !out.is_empty() {
             out.push('\n');
         }
@@ -266,11 +288,7 @@ async fn serve_file(s: &Inner, name: &str, version: &str, archived: bool) -> Res
     let Some(versions) = packages.get(name) else {
         return (StatusCode::NOT_FOUND, "no such package").into_response();
     };
-    let newest = versions
-        .keys()
-        .max_by_key(|v| version_key(v))
-        .cloned()
-        .unwrap_or_default();
+    let newest = current_of(s, name, versions).unwrap_or_default();
     // As on CRAN: the current version under src/contrib/, the others under
     // Archive/ only (every version of a removed package).
     let current = newest == version && !s.delisted.lock().unwrap().contains(name);
@@ -311,11 +329,7 @@ async fn archive_listing(State(s): State<Arc<Inner>>, Path(package): Path<String
     let Some(versions) = packages.get(&package) else {
         return (StatusCode::NOT_FOUND, "no such package").into_response();
     };
-    let newest = versions
-        .keys()
-        .max_by_key(|v| version_key(v))
-        .cloned()
-        .unwrap_or_default();
+    let newest = current_of(&s, &package, versions).unwrap_or_default();
     let removed = s.delisted.lock().unwrap().contains(&package);
     let older: Vec<&String> = versions
         .keys()

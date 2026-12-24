@@ -124,6 +124,32 @@ pub const INDEX_AGGREGATE_OVERSIZE: &str = "index.aggregate_oversize";
 /// `failed_at`, `note`, `previous_note`; `reason` = the class).
 pub const BUILD_FAILURE_TRIAGED: &str = "build.failure_triaged";
 
+/// E06 story 6.4 (R9; OQ-6): an admin saved an upstream binary import
+/// source (`subject` = the source, by name; payload `name`, `kind`, `url`,
+/// `enabled`, `priority`, `previous` (the source as it was, or null)).
+pub const IMPORT_SOURCE_SAVED: &str = "import_source.saved";
+
+/// E06 story 6.4 (OQ-6): a person recorded a source's terms check
+/// (`subject` = the source; payload `name`, `kind`, `outcome`
+/// (`passed`/`failed`), `reference`, `disabled` (a failed check turned an
+/// enabled source off); the principal and `at` are the event's).
+pub const IMPORT_SOURCE_TERMS_CHECKED: &str = "import_source.terms_checked";
+
+/// E06 story 6.4 (R9): a `build.import` job fetched a binary from a source
+/// and staged it through the gate (`subject` = the decision; payload
+/// `source`, `kind`, `url`, `filename`, `target`, `r_minor`, `digest`), or
+/// refused it (`subject` = the repository; payload as above with `error`,
+/// `asked_md5` (the index's MD5sum) and no `digest`; `reason` the code:
+/// `proxy.upstream_digest_mismatch`, or the type's `artifact.invalid` /
+/// `artifact.version_exists`).
+pub const BINARY_IMPORTED: &str = "binary.imported";
+pub const BINARY_IMPORT_REFUSED: &str = "binary.import_refused";
+
+/// E06 story 6.4 (code review 6.4): an admin cleared a repository's import
+/// refusals, so the next run asks the sources again (`subject` = the
+/// repository; payload `filename`, `source`: null when all).
+pub const BINARY_IMPORT_RESET: &str = "binary.import_reset";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";
@@ -156,6 +182,8 @@ pub mod subject {
     pub const RESCAN_RUN: &str = "rescan_run";
     /// E06 story 6.3: a failed build (id = its build job's id).
     pub const BUILD_FAILURE: &str = "build_failure";
+    /// E06 story 6.4: an upstream binary import source (id = its name).
+    pub const IMPORT_SOURCE: &str = "import_source";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).
@@ -189,6 +217,9 @@ pub mod kind {
     /// E06 story 6.2: a repository's daily demand ranking (top N plus
     /// closure), the ranked tier.
     pub const BUILD_RANK: &str = "build.rank";
+    /// E06 story 6.4: a proxy's binary import from the enabled upstream
+    /// sources (the binaries of its published sources that have none).
+    pub const BUILD_IMPORT: &str = "build.import";
 }
 
 /// Job priority bands: lower runs first (AD-32).
@@ -205,6 +236,9 @@ pub mod priority {
     /// E06 tier 3 (demand-ranked top N plus closure), below hosted and on
     /// demand; past `build.daily_cpu_hours` its band is not leased.
     pub const BUILD_RANKED: i64 = 66;
+    /// E06 story 6.4: binary imports and the scans of what they stage,
+    /// between on-demand and ranked builds.
+    pub const IMPORT: i64 = 64;
     pub const RESCAN: i64 = 80;
     pub const HOUSEKEEPING: i64 = 90;
 }

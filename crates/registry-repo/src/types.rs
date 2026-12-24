@@ -1814,6 +1814,19 @@ pub trait RepoType: Send + Sync + 'static {
     fn keeps_upstream_meta(&self) -> bool {
         false
     }
+    /// Native only (E06 story 6.4): the stored file names a download of
+    /// `filename` may serve instead. A name with alternates is resolved
+    /// locally only (never fetched from an upstream). Ruling F451: the
+    /// member with the lowest `key_seq` among the name and its
+    /// alternates (of the view) is the only one listed and served; a
+    /// refusal of that member is the answer. When none is a member, the
+    /// name's own answer. The host drops the others before a render, so
+    /// a render sees at most one file of a key. The `cran` type serves an
+    /// imported binary behind the canonical name of a built one. None by
+    /// default.
+    fn alternates(&self, _filename: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Native only (code review 9.2 F344, amended): the keys of a fetched
     /// file's kept upstream metadata that name its bytes (Julia: `uuid`,
     /// `git_tree_sha1`, `registry`). A live view reads the upstream's

@@ -180,6 +180,18 @@ pub struct MinorReport {
     /// it), a stable pseudo-random pick for the snapshot's date: the install
     /// sample.
     pub sample: Vec<(String, String, String)>,
+    /// Story 6.4 crit 4: the covered packages by where their served binary
+    /// came from: `built`, or `import:<source>` (ruling F451: the store
+    /// gives each key's served binary only, the first member).
+    pub by_origin: BTreeMap<String, usize>,
+}
+
+/// The origin key of a binary in [`MinorReport::by_origin`].
+pub fn origin(b: &PublishedBinary) -> String {
+    match &b.imported_from {
+        None => "built".to_owned(),
+        Some(s) => format!("import:{s}"),
+    }
 }
 
 impl MinorReport {
@@ -189,6 +201,22 @@ impl MinorReport {
         } else {
             self.covered as f64 / self.packages as f64
         }
+    }
+
+    /// `by_origin` with each origin's share of the packages (`built`
+    /// always present).
+    fn origins_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("built".to_owned(), json!({ "covered": 0, "share": 0.0 }));
+        for (o, n) in &self.by_origin {
+            let share = if self.packages == 0 {
+                0.0
+            } else {
+                *n as f64 / self.packages as f64
+            };
+            m.insert(o.clone(), json!({ "covered": n, "share": share }));
+        }
+        Value::Object(m)
     }
 
     fn by_reason(&self) -> BTreeMap<&'static str, usize> {
@@ -396,6 +424,9 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
         // repository holding it: what the install sample installs.
         let mut covered: BTreeMap<&str, &PublishedBinary> = BTreeMap::new();
         for b in t.binaries.iter().filter(|b| &b.r_minor == minor) {
+            // Story 6.4 (ruling F451): the binary counted is the one served;
+            // the store gives one per repository and key, so a version
+            // held by two repositories counts the first one's.
             let newer = covered
                 .get(b.package.as_str())
                 .is_none_or(|c| compare_r_versions(&b.version, &c.version).is_gt());
@@ -415,12 +446,14 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             covered: 0,
             missing: Vec::new(),
             sample: Vec::new(),
+            by_origin: BTreeMap::new(),
         };
         let mut sample: Vec<(Vec<u8>, String, String, String)> = Vec::new();
         for p in &closure.packages {
             match covered.get(p.as_str()) {
                 Some(b) => {
                     report.covered += 1;
+                    *report.by_origin.entry(origin(b)).or_default() += 1;
                     sample.push((
                         sample_rank(&c.snapshot.date, p),
                         p.clone(),
@@ -453,6 +486,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             covered: 0,
             missing: Vec::new(),
             sample: Vec::new(),
+            by_origin: BTreeMap::new(),
         });
     }
     TargetReport {
@@ -511,6 +545,7 @@ impl Report {
                     "share": m.share(),
                     "passable": assessable.then_some(m.share() >= PASSABLE),
                     "by_reason": m.by_reason(),
+                    "by_origin": m.origins_json(),
                     "missing": m.missing.iter().map(|x| {
                         let mut v = json!({ "package": x.package, "reason": x.reason });
                         if let (Some(o), Value::Object(d)) = (v.as_object_mut(), x.detail.clone()) {
@@ -678,6 +713,32 @@ impl Report {
                 let _ = writeln!(o, "| {} | {} | {} |", c.as_str(), n(false), n(true));
             }
             for m in t.minors.iter().filter(|m| m.configured) {
+                // Story 6.4 crit 4: where the covered binaries came from.
+                let origins: Vec<String> = std::iter::once((
+                    "built".to_owned(),
+                    m.by_origin.get("built").copied().unwrap_or(0),
+                ))
+                .chain(
+                    m.by_origin
+                        .iter()
+                        .filter(|(o, _)| o.as_str() != "built")
+                        .map(|(o, n)| (o.clone(), *n)),
+                )
+                .map(|(o, n)| {
+                    let share = if m.packages == 0 {
+                        0.0
+                    } else {
+                        n as f64 / m.packages as f64
+                    };
+                    format!("{o} {n} ({})", pct(share))
+                })
+                .collect();
+                let _ = writeln!(
+                    o,
+                    "\nR {} covered by origin: {}",
+                    m.r_minor,
+                    origins.join(", ")
+                );
                 let _ = writeln!(o, "\n### R {}: without a binary\n", m.r_minor);
                 for (reason, n) in m.by_reason() {
                     let _ = writeln!(o, "- {reason}: {n}");
@@ -813,6 +874,7 @@ mod tests {
 
     fn binary(package: &str, version: &str, minor: &str, repo: &str) -> PublishedBinary {
         PublishedBinary {
+            imported_from: None,
             package: package.into(),
             version: version.into(),
             r_minor: minor.into(),
@@ -1031,6 +1093,58 @@ mod tests {
             "{}",
             r.evidence_markdown()
         );
+    }
+
+    /// Story 6.4 crit 4: built and imported binaries both cover; the
+    /// binary counted for a version is the served one the store gives
+    /// (ruling F451: the first member; the first repository's when two
+    /// hold it); the report and the evidence give the covered share by
+    /// built and by each import source.
+    #[test]
+    fn built_and_imported_binaries_cover_and_are_broken_down_by_origin() {
+        let c = coverage_of(
+            "# source: s\n# date: 2026-12-01\nappa\nappb\nappc\nappd\n",
+            "Package: appa\nVersion: 1.0\n\nPackage: appb\nVersion: 1.0\n\nPackage: appc\nVersion: 1.0\n\nPackage: appd\nVersion: 1.0\n",
+            5_000,
+        );
+        let imported = |p: &str, src: &str| PublishedBinary {
+            imported_from: Some(src.to_owned()),
+            ..binary(p, "1.0", "4.5", "default/cran")
+        };
+        let binaries = [
+            binary("appa", "1.0", "4.5", "default/cran"),
+            imported("appb", "ru"),
+            imported("appc", "ppm"),
+            // A second repository's import of a version: the first
+            // repository's binary counts.
+            PublishedBinary {
+                repository: "default/cran-b".to_owned(),
+                ..imported("appa", "ru")
+            },
+        ];
+        let r = report(&c, &["4.5"], &[], &binaries);
+        let m = &r.targets[0].minors[0];
+        assert_eq!((m.covered, m.packages), (3, 4));
+        assert_eq!(
+            m.by_origin,
+            BTreeMap::from([
+                ("built".to_owned(), 1),
+                ("import:ppm".to_owned(), 1),
+                ("import:ru".to_owned(), 1),
+            ])
+        );
+        let j = &r.to_json()["targets"][0]["r_minors"][0]["by_origin"];
+        assert_eq!(j["built"], json!({ "covered": 1, "share": 0.25 }));
+        assert_eq!(j["import:ru"], json!({ "covered": 1, "share": 0.25 }));
+        let md = r.evidence_markdown();
+        assert!(
+            md.contains("R 4.5 covered by origin: built 1 (25.00 %), import:ppm 1 (25.00 %), import:ru 1 (25.00 %)"),
+            "{md}"
+        );
+        // Nothing built: `built` is still listed, at 0.
+        let r = report(&c, &["4.5"], &[], &[imported("appb", "ru")]);
+        let j = &r.to_json()["targets"][0]["r_minors"][0]["by_origin"];
+        assert_eq!(j["built"], json!({ "covered": 0, "share": 0.0 }));
     }
 
     fn reason(m: &MinorReport, package: &str) -> (&'static str, Value) {

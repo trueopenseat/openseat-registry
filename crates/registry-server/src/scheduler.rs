@@ -120,6 +120,20 @@ impl InternalHandler for BuildRankHandler {
     }
 }
 
+/// `build.import` (E06 story 6.4): a proxy's binary import from the
+/// enabled upstream sources, through the full gate. A run can be long: it
+/// ends when the scheduler's work here stops, and the job runs again.
+struct BuildImportHandler(registry_build::Builds<SqlStore>, watch::Receiver<bool>);
+
+impl InternalHandler for BuildImportHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.import(job, self.1.clone()))
+    }
+}
+
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -446,6 +460,7 @@ async fn housekeeping_on_loop(
         sweep_expired_tokens(state).await;
         queue_proxy_syncs(state).await;
         queue_build_ranks(state).await;
+        queue_build_imports(state).await;
     }
     Ok(())
 }
@@ -566,6 +581,28 @@ async fn queue_build_ranks(state: &AppState) {
     match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now()).await {
         Ok(_) => state.jobs.notify_enqueued(),
         Err(e) => tracing::warn!(error = %e, "queueing build rankings failed"),
+    }
+}
+
+/// Queues the UTC hour's `build.import` of each public CRAN proxy when an
+/// enabled import source with a passed terms check and a target exist (E06
+/// story 6.4); keyed by the hour, so once an hour.
+async fn queue_build_imports(state: &AppState) {
+    let now = state.clock.now();
+    let hour = format!(
+        "{}T{:02}",
+        registry_types::time::utc_date(now),
+        (now.rem_euclid(86_400_000)) / 3_600_000
+    );
+    match state.builds.import_jobs(&hour).await {
+        Ok(ob) if ob.jobs.is_empty() => {}
+        Ok(ob) => match registry_store::LifecycleRepo::write_outbox(&state.store, ob, now).await {
+            Ok(_) => state.jobs.notify_enqueued(),
+            Err(e) => tracing::warn!(error = %e, "queueing binary imports failed"),
+        },
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "listing binary imports to queue failed")
+        }
     }
 }
 
@@ -788,6 +825,8 @@ fn start_workers(
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
+    let build_import: Arc<dyn InternalHandler> =
+        Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
@@ -800,6 +839,7 @@ fn start_workers(
         (kind::BUILD_PLAN, "build-plan", build_plan),
         (kind::BUILD_DEMAND, "build-demand", build_demand),
         (kind::BUILD_RANK, "build-rank", build_rank),
+        (kind::BUILD_IMPORT, "build-import", build_import),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

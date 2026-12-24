@@ -24,6 +24,7 @@ test-fixtures = [
     "dep:registry-testkit",
     "registry-ext/test-fixtures",
     "registry-eco-r/test-fixtures",
+    "registry-build/test-fixtures",
 ]
 
 [dependencies]
@@ -80,6 +81,8 @@ opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true
 sqlx.workspace = true
+# Story 6.4 follow-up review R5, R6: counting the store's statements.
+tracing-subscriber.workspace = true
 registry-testkit.workspace = true
 registry-eco-pypi = { workspace = true, features = ["fixtures"] }
 registry-eco-npm = { workspace = true, features = ["fixtures"] }

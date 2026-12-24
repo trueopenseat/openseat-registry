@@ -920,21 +920,13 @@ impl<S: Store + Send + Sync> Repos<S> {
                 if at.settings.allows(&package) {
                     for m in at.members {
                         if self.dated_holds(&m, &package, d.last_seq).await? {
-                            return self
-                                .lifecycle
-                                .resolve_download_at(&m.repo, file, d.last_seq, range)
-                                .await
-                                .map(|dl| Served::Blob(Box::new(dl)));
+                            return self.download_at(&m.repo, file, d.last_seq, range).await;
                         }
                     }
                 }
                 Err(no_file())
             }
-            (View::Dated(d), _) => self
-                .lifecycle
-                .resolve_download_at(repo, file, d.last_seq, range)
-                .await
-                .map(|dl| Served::Blob(Box::new(dl))),
+            (View::Dated(d), _) => self.download_at(repo, file, d.last_seq, range).await,
             (View::Live, _) => {
                 let v = RepoSettings::parse(repo.kind, &repo.config)?;
                 if !v.allows(&package) {
@@ -1242,7 +1234,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         seq: i64,
     ) -> Result<Vec<MemberFileView>> {
         if repo.kind != RepoKind::Virtual {
-            let files = self.store.member_files_at(repo.id, package, seq).await?;
+            let files = self.dated_rows(repo, package, seq).await?;
             return self.file_views(files, Some(seq)).await;
         }
         let at = self.virtual_at(repo, seq).await?;
@@ -1253,7 +1245,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             if !m.settings.allows(package) {
                 continue;
             }
-            let files = self.store.member_files_at(m.repo.id, package, seq).await?;
+            let files = self.dated_rows(&m.repo, package, seq).await?;
             if !files.is_empty() {
                 return self.file_views(files, Some(seq)).await;
             }
@@ -1425,7 +1417,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     if !allows(&p) {
                         continue;
                     }
-                    let rows = self.store.member_files_at(m.repo.id, &p, seq).await?;
+                    let rows = self.dated_rows(&m.repo, &p, seq).await?;
                     let files = self.file_views(rows, Some(seq)).await?;
                     if files.is_empty() {
                         continue;

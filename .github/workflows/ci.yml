@@ -297,6 +297,11 @@ jobs:
       # both Postgres versions, not only runner-podman's).
       - name: R build coverage and triage (story 6.3) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_coverage --locked
+      # Story 6.4 crit 1-5 (E06 R9; OQ-6): import sources and terms checks,
+      # imported binaries through the full gate, built over imported,
+      # coverage by origin, and the 100-binary tampered-checksum check.
+      - name: R binary import (story 6.4) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_import --test import_queries --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}

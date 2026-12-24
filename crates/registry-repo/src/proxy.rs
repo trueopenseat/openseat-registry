@@ -11,7 +11,7 @@
 use crate::settings::RepoSettings;
 use crate::types::{RepoType, UpstreamCodec, UpstreamEntry};
 use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
-use crate::{Repos, Served};
+use crate::{Repos, Served, Uploaded};
 use registry_blob::ByteRange;
 use registry_lifecycle::Source;
 use registry_store::kinds::{fetch_job, seed_job, seed_package_job};
@@ -176,6 +176,37 @@ fn codec(t: &Arc<dyn RepoType>) -> Result<&dyn UpstreamCodec> {
         )
         .with_detail(json!({ "repo_type": t.manifest().name }))
     })
+}
+
+/// `body`, cut off with an error (and `stalled` set) when no chunk comes
+/// for `stall` (code review 6.4: a source that sends its headers and
+/// then nothing would hold an import for the whole body timeout).
+fn stall_guard(
+    body: registry_blob::ByteStream,
+    stall: Duration,
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+) -> registry_blob::ByteStream {
+    use futures_util::StreamExt;
+    Box::pin(futures_util::stream::unfold(Some(body), move |state| {
+        let stalled = stalled.clone();
+        async move {
+            let mut body = state?;
+            match tokio::time::timeout(stall, body.next()).await {
+                Ok(Some(item)) => Some((item, Some(body))),
+                Ok(None) => None,
+                Err(_) => {
+                    stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the upstream sent no byte in time",
+                        )),
+                        None,
+                    ))
+                }
+            }
+        }
+    }))
 }
 
 /// `stream`, checked by `check` as it goes: the last chunk is held back
@@ -2111,6 +2142,108 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// E06 story 6.4: a document of an upstream binary import source (its
+    /// binary `PACKAGES`), at most `max` bytes; `None` when it has none.
+    /// A GET with no body: nothing of the registry's is sent (INV-10).
+    /// Code review 6.4: a conditional GET when `known` (what the last read
+    /// gave) is set: a source's index is read every hour.
+    pub async fn import_doc(
+        &self,
+        base: &str,
+        url: &str,
+        max: u64,
+        known: Option<&crate::upstream::Validators>,
+    ) -> Result<crate::upstream::CondDoc> {
+        self.upstream.get_doc_if(base, url, max, known).await
+    }
+
+    /// E06 story 6.4 (R9): fetches the binary at `url` of the import
+    /// source at `base` and stages it in the proxy `repo` as `names`
+    /// (package, version, stored file name) through the full gate: the
+    /// type validates it, the required adapters scan it and the policy
+    /// decides (a proxied artifact: never basis `derived`, OQ-21). The
+    /// bytes must match the source's `md5` (its `MD5sum`), checked as they
+    /// stream into staging; a mismatch, or no usable checksum, stages
+    /// nothing (`proxy.upstream_digest_mismatch`). A GET with no body; a
+    /// body that sends no byte for `stall` is cut off and nothing is
+    /// staged (`proxy.upstream_unreachable`: code review 6.4, the next run
+    /// asks again).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_binary(
+        &self,
+        repo: &Repository,
+        base: &str,
+        url: &str,
+        md5: &str,
+        names: (&str, &str, &str),
+        prio: i64,
+        stall: Duration,
+    ) -> Result<Uploaded> {
+        if repo.kind != RepoKind::Proxy {
+            return Err(kind_mismatch(repo));
+        }
+        let t = self.repo_type(repo)?;
+        let refused = |problem: &str| {
+            Error::new(
+                RegistryCode::ProxyUpstreamDigestMismatch,
+                "the import source's bytes differ from what its index says",
+            )
+            .with_detail(json!({ "upstream": crate::upstream::redact(url), "problem": problem }))
+        };
+        let Some(check) = t
+            .upstream()
+            .and_then(|c| c.fetch_check(&json!({ "MD5sum": md5 })))
+        else {
+            return Err(refused("the index gives no usable MD5sum"));
+        };
+        let (body, _) = self.upstream.get_stream(base, url).await?;
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body = stall_guard(body, stall, stalled.clone());
+        let state = Arc::new(Mutex::new(Some(check)));
+        let body: registry_blob::ByteStream = {
+            use futures_util::StreamExt;
+            let state = state.clone();
+            Box::pin(body.map(move |chunk| {
+                if let Ok(b) = &chunk
+                    && let Some(c) = state.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    c.update(b);
+                }
+                chunk
+            }))
+        };
+        let staged = match self.blobs.stage(body, self.max_upload).await {
+            Ok(s) => s,
+            Err(_) if stalled.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(unreachable(
+                    url,
+                    format!("no byte for {} s", stall.as_secs_f64()),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let check = state.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(c) = check
+            && let Err(why) = c.finish()
+        {
+            self.blobs.discard(staged).await;
+            return Err(refused(&why.to_string()));
+        }
+        let blob = self.blobs.promote(staged, None).await?;
+        self.ingest(
+            &Principal::scheduler(),
+            repo,
+            &t,
+            &blob,
+            names,
+            Source::Import,
+            prio,
+            false,
+            None,
+        )
+        .await
     }
 
     /// A download from a proxy repository: decided files go through
