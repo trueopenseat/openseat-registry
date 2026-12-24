@@ -128,13 +128,16 @@ pub(crate) async fn enqueue(
         Dedupe::Rearm => &["done", "dead"],
         Dedupe::RearmOnDead => &["dead"],
     };
+    // It is the job asked for now: who may lease it and for how long too
+    // (code review 6.5 E4: a build queued again after its target's pool
+    // changed would otherwise wait in the old pool, where nobody leases).
     // A re-armed job keeps the delay it asks for (story 5.1: a debounced
     // root render), never less than now.
     let not_before = job.not_before.map_or(now, |t| t.max(now));
     for from in requeue_from {
         sqlx::query(
             "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $6, payload = $2,
-                lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
+                pool = $7, capabilities_required = $8, timeout_ms = $9, lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
                 last_error = NULL, updated_at = $1, revision = revision + 1
              WHERE kind = $3 AND idempotency_key = $4 AND state = $5",
         )
@@ -144,6 +147,9 @@ pub(crate) async fn enqueue(
         .bind(job.idempotency_key.clone())
         .bind(*from)
         .bind(not_before)
+        .bind(job.pool.clone())
+        .bind(Value::from(job.capabilities_required.clone()).to_string())
+        .bind(job.timeout_ms)
         .execute(&mut **tx)
         .await
         .map_err(map_error)?;
