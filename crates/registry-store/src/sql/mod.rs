@@ -358,6 +358,7 @@ impl SqlStore {
     }
 
     pub(crate) async fn begin(&self) -> StoreResult<Transaction<'static, Any>> {
+        openseat_telemetry::store_transaction();
         self.writer.begin().await.map_err(map_error)
     }
 

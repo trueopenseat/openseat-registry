@@ -384,6 +384,10 @@ fn serve(c: Config) -> ExitCode {
         otlp_endpoint: c.telemetry.otlp_endpoint.clone(),
         service_name: c.telemetry.service_name.clone(),
         json_logs: c.telemetry.log_format == LogFormat::Json,
+        // Measurement runs of a test build only (E09 story 3: the
+        // first-sync load run); a release build has no such switch.
+        count_store: cfg!(feature = "test-fixtures")
+            && std::env::var_os("OPENSEAT_COUNT_STORE").is_some(),
     }) {
         Ok(t) => t,
         Err(e) => {
