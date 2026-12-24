@@ -5,6 +5,8 @@
 //! truncated members, corrupt headers) end in `None` or a limit, never a
 //! panic.
 
+mod budget;
+
 use registry_ext::{ExtLimits, LIMIT_EXCEEDED, StarlarkType, kit};
 use registry_repo::types::*;
 use serde_json::{Value, json};
@@ -87,7 +89,7 @@ def render_root(ctx, names):
 "#;
 
 fn probe() -> StarlarkType {
-    StarlarkType::load("probe.star", SCRIPT, ExtLimits::default()).unwrap()
+    StarlarkType::load("probe.star", SCRIPT, budget::ext()).unwrap()
 }
 
 fn artifact() -> ValidatedArtifact {
@@ -183,7 +185,7 @@ fn archive_functions_exist_only_where_an_archive_does() {
         "def render_root(ctx, names):\n    return []",
         "def render_root(ctx, names):\n    return [doc(key = 'simple/', media_type = 'a/b', text = archive.format() or '')]",
     );
-    let t = StarlarkType::load("p.star", &text, ExtLimits::default()).unwrap();
+    let t = StarlarkType::load("p.star", &text, budget::ext()).unwrap();
     let e = t
         .render_root(
             &RenderCtx {
@@ -328,7 +330,10 @@ fn mutants() -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn malformed_archives_end_in_none_or_a_limit_never_a_panic() {
-    let t = StarlarkType::load("all.star", PROBE_ALL, ExtLimits::default()).unwrap();
+    // Walks that end only at the wall clock keep the shipped one.
+    let mut limits = ExtLimits::default();
+    limits.load.wall = budget::wall();
+    let t = StarlarkType::load("all.star", PROBE_ALL, limits).unwrap();
     let up = UploadInput {
         package: "demo".into(),
         version: "1".into(),
@@ -376,7 +381,7 @@ fn read_by(body: &str, bytes: Vec<u8>) -> u64 {
         "def validate(u):\n",
         &format!("def validate(u):\n    {body}\n"),
     );
-    let t = StarlarkType::load("p.star", &text, ExtLimits::default()).unwrap();
+    let t = StarlarkType::load("p.star", &text, budget::ext()).unwrap();
     let out = t.call(
         "validate",
         vec![json!({"package": "demo", "version": "1", "filename": "demo-1.zip", "size": 1})],

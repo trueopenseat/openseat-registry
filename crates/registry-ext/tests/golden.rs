@@ -2,6 +2,8 @@
 //! `RepoType` trait, for the native stub (through the kit adapter) and the
 //! Starlark stub. `UPDATE_GOLDEN=1` rewrites them from the native stub.
 
+mod budget;
+
 use registry_ext::{ExtLimits, StarlarkType, kit};
 use registry_testkit::StubType;
 use serde_json::Value;
@@ -13,7 +15,7 @@ fn kit_dir() -> PathBuf {
 
 fn starlark_stub() -> StarlarkType {
     let text = std::fs::read_to_string(kit_dir().join("stub.star")).unwrap();
-    StarlarkType::load("stub.star", &text, ExtLimits::default()).unwrap()
+    StarlarkType::load("stub.star", &text, budget::ext()).unwrap()
 }
 
 #[test]
@@ -331,7 +333,7 @@ fn a_machine_fault_is_not_recorded() {
             wall: std::time::Duration::ZERO,
             ..ExtLimits::default().render_root
         },
-        ..ExtLimits::default()
+        ..budget::ext()
     };
     let t = StarlarkType::load("stub.star", &text, limits).unwrap();
     let case = serde_json::json!({"name": "r", "function": "render_root", "input": {

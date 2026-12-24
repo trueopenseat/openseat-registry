@@ -3,6 +3,8 @@
 //! machine-dependent wall clock); result checks (doc keys, purl, facts
 //! schema, shape) as `ext.bad_result`; manifest and api checks at load.
 
+mod budget;
+
 use openseat_starlark_host::Failure;
 use openseat_starlark_host::Limits;
 use registry_ext::{
@@ -10,7 +12,9 @@ use registry_ext::{
 };
 use registry_repo::types::*;
 use serde_json::json;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const HEAD: &str = r#"
 repo_type(
@@ -49,23 +53,24 @@ def _facts(a):
 "#;
 
 /// Small limits, the same for every function, so each kind is reached
-/// quickly; ticks and heap are counted, the wall clock is the host's.
+/// quickly; ticks and heap are counted. The wall clock is widened, so it
+/// never stands in for the limit under test on a loaded machine.
 fn small() -> ExtLimits {
     let l = Limits {
         ticks: 50_000,
         heap: 8 << 20,
-        wall: Duration::from_millis(300),
+        wall: Duration::ZERO, // widened below
         result_nodes: 1000,
         result_text: 64 << 10,
         read: 1 << 20,
     };
-    ExtLimits {
+    budget::widen(ExtLimits {
         load: l.clone(),
         validate: l.clone(),
         facts: l.clone(),
         render_package: l.clone(),
         render_root: l,
-    }
+    })
 }
 
 fn probe(api: u32, body: &str, limits: ExtLimits) -> Result<StarlarkType, String> {
@@ -134,7 +139,18 @@ fn every_limit_of_every_function_is_fatal_and_named() {
                 pick("render_package"),
                 pick("render_root"),
             );
-            let t = probe(1, &body, small()).unwrap();
+            let mut limits = small();
+            if kind == "wall_clock" {
+                // Short for the function that burns it, and only there.
+                let l = match function {
+                    "validate" => &mut limits.validate,
+                    "facts" => &mut limits.facts,
+                    "render_package" => &mut limits.render_package,
+                    _ => &mut limits.render_root,
+                };
+                l.wall = Duration::from_millis(300);
+            }
+            let t = probe(1, &body, limits).unwrap();
             let e = refusal(&t, function);
             assert_eq!(e.code, LIMIT_EXCEEDED, "{function}/{kind}: {e:?}");
             assert!(
@@ -164,7 +180,7 @@ fn archives_are_reachable_only_in_validate_and_facts() {
         "archive.list()",
         "archive.read('STUB.toml')",
     );
-    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let t = probe(1, &body, budget::ext()).unwrap();
     let a = ArchiveReader::from_bytes(archive());
     let v = t.validate(&upload(), &a).unwrap();
     t.facts(&v, &a).unwrap();
@@ -188,7 +204,7 @@ fn inputs_carry_no_principal_and_no_other_package() {
         "fail('keys', ','.join(sorted(ctx.keys())) + '|' + package + '|' + str(len(files)))",
         "fail('keys', ','.join(sorted(ctx.keys())) + '|' + ','.join(names))",
     );
-    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let t = probe(1, &body, budget::ext()).unwrap();
     assert_eq!(
         refusal(&t, "validate").message,
         "filename,package,size,source,version"
@@ -214,7 +230,7 @@ fn renders_see_the_repository_params() {
                 def render_root(ctx, names):\n    \
                 return [doc(key = 'simple/', media_type = 'text/plain', \
                 text = ctx['params']['release'] + '/' + ctx['params']['r_minor'])]\n";
-    let t = probe(1, body, ExtLimits::default()).unwrap();
+    let t = probe(1, body, budget::ext()).unwrap();
     let with = RenderCtx {
         params: [
             ("release".to_owned(), "3.22".to_owned()),
@@ -251,14 +267,14 @@ fn no_io_clock_randomness_load_or_print() {
         ("_host('archive.list')", "_host"),
     ] {
         let body = script(probe_expr, "pass", "pass", "pass");
-        let e = probe(1, &body, ExtLimits::default()).expect_err(what);
+        let e = probe(1, &body, budget::ext()).expect_err(what);
         assert!(
             e.contains("not found") && e.contains(&format!("`{what}`")),
             "{what}: {e}"
         );
     }
     let body = script("repo_type(name = 'x')", "pass", "pass", "pass");
-    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let t = probe(1, &body, budget::ext()).unwrap();
     let e = refusal(&t, "validate");
     assert_eq!(e.code, SCRIPT_ERROR);
     assert!(e.message.contains("called once"), "{}", e.message);
@@ -268,7 +284,7 @@ fn no_io_clock_randomness_load_or_print() {
             "load('other.star', 'x')\nAPI = 1\n{HEAD}\n{}",
             script("pass", "pass", "pass", "pass")
         ),
-        ExtLimits::default(),
+        budget::ext(),
     )
     .unwrap_err();
     assert!(e.contains("load"), "{e}");
@@ -277,9 +293,9 @@ fn no_io_clock_randomness_load_or_print() {
 #[test]
 fn the_host_api_version_is_checked_at_load() {
     let body = script("pass", "pass", "pass", "pass");
-    assert!(probe(1, &body, ExtLimits::default()).is_ok());
+    assert!(probe(1, &body, budget::ext()).is_ok());
     for api in [0, 2] {
-        let e = probe(api, &body, ExtLimits::default()).unwrap_err();
+        let e = probe(api, &body, budget::ext()).unwrap_err();
         assert!(e.contains("not supported"), "api {api}: {e}");
     }
 }
@@ -289,7 +305,7 @@ fn a_script_cannot_move_an_upload_or_skip_its_functions() {
     let t = probe(
         1,
         &script("u = dict(u, package = 'other')", "pass", "pass", "pass"),
-        ExtLimits::default(),
+        budget::ext(),
     )
     .unwrap();
     assert_eq!(refusal(&t, "validate").code, BAD_RESULT);
@@ -298,26 +314,16 @@ fn a_script_cannot_move_an_upload_or_skip_its_functions() {
         "u = dict(u, filename = 'x.tar.gz')",
         "return dict(_art(u), media_type = 'text/html')",
     ] {
-        let t = probe(
-            1,
-            &script(moved, "pass", "pass", "pass"),
-            ExtLimits::default(),
-        )
-        .unwrap();
+        let t = probe(1, &script(moved, "pass", "pass", "pass"), budget::ext()).unwrap();
         assert_eq!(refusal(&t, "validate").code, BAD_RESULT, "{moved}");
     }
-    let e = probe(1, "def validate(u):\n    pass\n", ExtLimits::default()).unwrap_err();
+    let e = probe(1, "def validate(u):\n    pass\n", budget::ext()).unwrap_err();
     assert!(e.contains("no function `facts`"), "{e}");
 }
 
 #[test]
 fn names_and_doc_keys_are_declared_not_scripted() {
-    let t = probe(
-        1,
-        &script("pass", "pass", "pass", "pass"),
-        ExtLimits::default(),
-    )
-    .unwrap();
+    let t = probe(1, &script("pass", "pass", "pass", "pass"), budget::ext()).unwrap();
     assert_eq!(t.normalise_name("Demo_1").unwrap(), "demo_1");
     assert_eq!(
         t.normalise_name("-x").unwrap_err().code,
@@ -337,7 +343,7 @@ fn a_doc_has_one_body_and_text_is_served_as_given() {
         let t = probe(
             1,
             &script("pass", "pass", "pass", &format!("return [{body}]")),
-            ExtLimits::default(),
+            budget::ext(),
         )
         .unwrap();
         t.render_root(&ctx(), &["demo".into()])
@@ -371,7 +377,7 @@ fn host_codes_are_the_hosts() {
         let t = probe(
             1,
             &script(&format!("fail('{code}', 'x')"), "pass", "pass", "pass"),
-            ExtLimits::default(),
+            budget::ext(),
         )
         .unwrap();
         let e = refusal(&t, "validate");
@@ -380,7 +386,7 @@ fn host_codes_are_the_hosts() {
     let t = probe(
         1,
         &script("fail('probe.no', 'x')", "pass", "pass", "pass"),
-        ExtLimits::default(),
+        budget::ext(),
     )
     .unwrap();
     assert_eq!(refusal(&t, "validate").code, "probe.no");
@@ -402,7 +408,7 @@ fn parsers_hand_no_floats_and_count_nesting_outside_strings() {
             "pass",
             "pass",
         ),
-        ExtLimits::default(),
+        budget::ext(),
     )
     .unwrap();
     assert_eq!(
@@ -416,7 +422,7 @@ fn two_uploads_of_one_file_keep_their_own_facts() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../conformance/extension-kit/stub");
     let text = std::fs::read_to_string(dir.join("stub.star")).unwrap();
-    let t = StarlarkType::load("stub.star", &text, ExtLimits::default()).unwrap();
+    let t = StarlarkType::load("stub.star", &text, budget::ext()).unwrap();
     let bytes = |verdict: &str| {
         kit::archive(&json!({"stub": {"name": "demo", "version": "1.0", "verdict": verdict}}))
     };
@@ -438,7 +444,7 @@ fn only_the_four_functions_can_be_called() {
         "{}def helper():\n    return 1\n",
         script("pass", "pass", "pass", "pass")
     );
-    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let t = probe(1, &body, budget::ext()).unwrap();
     let r = t.call("helper", vec![], None).result;
     assert!(
         matches!(&r, Err(Failure::Script(m)) if m.contains("not a Host API function")),
@@ -475,7 +481,7 @@ fn a_render_writes_only_the_doc_keys_the_route_table_declares_for_it() {
         let t = probe(
             1,
             &script("pass", "pass", package_body, root_body),
-            ExtLimits::default(),
+            budget::ext(),
         )
         .unwrap();
         let f = if package_body == "pass" {
@@ -496,7 +502,7 @@ fn a_render_writes_only_the_doc_keys_the_route_table_declares_for_it() {
             "return [doc(key = 'simple/demo/', media_type = 'a/b', text = 'x'), doc(key = 'simple/demo/', media_type = 'a/c', text = 'y', variant = 'html')]",
             "pass",
         ),
-        ExtLimits::default(),
+        budget::ext(),
     )
     .unwrap();
     // A variant the manifest does not declare is refused (F23): no
@@ -520,7 +526,7 @@ fn a_file_input_carries_its_upload_time_and_yank_note() {
         "fail('keys', ','.join(sorted(files[0].keys())) + '|' + str(files[0]['uploaded_at']) + '|' + files[0]['yank_reason'] + '|' + str(files[0]['yanked_at']))",
         "pass",
     );
-    let t = probe(1, &body, ExtLimits::default()).unwrap();
+    let t = probe(1, &body, budget::ext()).unwrap();
     let f = registry_repo::types::MemberFileView {
         version: "1.0".into(),
         filename: "demo-1.0.tar.gz".into(),
@@ -578,12 +584,7 @@ fn purl_facts_and_result_shapes_are_checked() {
         ),
         ("return 1.5", "pass", "value"),
     ] {
-        let t = probe(
-            1,
-            &script(validate, facts, "pass", "pass"),
-            ExtLimits::default(),
-        )
-        .unwrap();
+        let t = probe(1, &script(validate, facts, "pass", "pass"), budget::ext()).unwrap();
         let e = refusal(&t, "facts");
         assert_eq!(e.code, BAD_RESULT, "{validate} {facts}: {e:?}");
         assert!(!e.is_refusal());
@@ -628,7 +629,7 @@ fn a_purl_must_name_the_uploads_package_and_version() {
                 "pass",
                 "pass",
             ),
-            ExtLimits::default(),
+            budget::ext(),
         )
         .unwrap();
         let a = ArchiveReader::from_bytes(archive());
@@ -651,7 +652,7 @@ fn a_script_error_is_the_operators_fault() {
     let t = probe(
         1,
         &script("x = {}['missing']", "pass", "pass", "pass"),
-        ExtLimits::default(),
+        budget::ext(),
     )
     .unwrap();
     let e = refusal(&t, "validate");
@@ -719,13 +720,9 @@ fn one_operation_can_allocate_past_the_heap_limit_before_it_is_stopped() {
             "pass",
             "pass",
         ),
-        // A wall clock no busy machine reaches: the heap is what stops it
-        // (an abandoned call reports no usage).
-        {
-            let mut l = small();
-            l.validate.wall = Duration::from_secs(10);
-            l
-        },
+        // The heap is what stops it, not the wall clock (an abandoned call
+        // reports no usage).
+        small(),
     )
     .unwrap();
     let out = t.call(
@@ -771,37 +768,98 @@ fn bytes_read_from_a_zip_are_charged_to_the_read_limit() {
     assert!(e.is_refusal());
 }
 
-/// An archive whose every ranged read is slow, like an object store under
-/// load.
-struct Slow(Vec<u8>);
-
-impl RangeSource for Slow {
-    fn size(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::thread::sleep(Duration::from_millis(40));
-        self.0.read_at(offset, buf)
-    }
-}
-
-#[test]
-fn a_host_function_stops_at_the_wall_clock_and_gives_its_place_back() {
-    // Incompressible bytes: each 256 KiB ranged read is a fresh chunk.
+/// Incompressible bytes: each 256 KiB ranged read is a fresh chunk.
+fn noise(len: usize) -> Vec<u8> {
     let mut x = 0x2545_f491_4f6c_dd1du64;
-    let noise: Vec<u8> = (0..(16 << 20))
+    (0..len)
         .map(|_| {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             x as u8
         })
-        .collect();
-    let bytes = kit::tar_gz(&[("noise", &noise), ("last", b"x")]);
-    let a = ArchiveReader::new(std::sync::Arc::new(Slow(bytes)));
-    let mut limits = ExtLimits::default();
-    limits.validate.wall = Duration::from_millis(200);
+        .collect()
+}
+
+/// An archive whose ranged reads are slow, like an object store under
+/// load: all of them, or those made once it has been read to its end (a
+/// second walk of one call goes over bytes the first charged, so only the
+/// wall clock can stop it). It records when each slow read began.
+struct Slow {
+    bytes: Vec<u8>,
+    pause: Duration,
+    from_the_start: bool,
+    high: AtomicU64,
+    first: Mutex<Option<Instant>>,
+    slow: Mutex<Vec<Instant>>,
+}
+
+impl Slow {
+    fn new(bytes: Vec<u8>, pause: Duration, from_the_start: bool) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            pause,
+            from_the_start,
+            high: AtomicU64::new(0),
+            first: Mutex::new(None),
+            slow: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Waits for the evaluation to give its place back, then checks that
+    /// it stopped at its deadline, whatever the machine's load. The first
+    /// read began after the evaluation did, so the deadline is at most
+    /// `wall` later; past it, only the one read whose check came just
+    /// before may still begin. A walk that ran on until its caller gave up
+    /// (100 ms later) would begin more.
+    fn stopped_at(&self, wall: Duration, pool: &registry_ext::Pool) {
+        let returned = Instant::now();
+        let budget = budget::wall();
+        while pool.live() > 0 {
+            assert!(
+                returned.elapsed() < budget,
+                "the evaluation kept reading the archive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let deadline = self.first.lock().unwrap().expect("a read") + wall;
+        let slow = self.slow.lock().unwrap();
+        assert!(!slow.is_empty(), "no slow read was reached");
+        let late = slow.iter().filter(|began| **began > deadline).count();
+        assert!(
+            late <= 1,
+            "{late} reads of {} began past the deadline",
+            slow.len()
+        );
+    }
+}
+
+impl RangeSource for Slow {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let began = Instant::now();
+        self.first.lock().unwrap().get_or_insert(began);
+        if self.from_the_start || self.high.load(Ordering::SeqCst) >= self.size() {
+            self.slow.lock().unwrap().push(began);
+            std::thread::sleep(self.pause);
+        }
+        let n = self.bytes.read_at(offset, buf)?;
+        self.high.fetch_max(offset + n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_host_function_stops_at_the_wall_clock_and_gives_its_place_back() {
+    let bytes = kit::tar_gz(&[("noise", &noise(16 << 20)), ("last", b"x")]);
+    let source = Slow::new(bytes, Duration::from_millis(40), true);
+    let a = ArchiveReader::new(source.clone());
+    let wall = Duration::from_millis(200);
+    let mut limits = budget::ext();
+    limits.validate.wall = wall;
     let pool = registry_ext::Pool::new(1);
     let text = format!(
         "API = 1\n{HEAD}\n{}",
@@ -815,94 +873,44 @@ fn a_host_function_stops_at_the_wall_clock_and_gives_its_place_back() {
         "{}",
         e.message
     );
-    let returned = std::time::Instant::now();
-    while pool.live() > 0 {
-        assert!(
-            returned.elapsed() < Duration::from_secs(1),
-            "the abandoned evaluation kept reading the archive"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// An archive whose ranged reads are slow once it has been read to its
-/// end: a second walk of one call goes over bytes the first charged, so
-/// only the wall clock can stop it.
-struct SlowSecondTime {
-    bytes: Vec<u8>,
-    high: std::sync::atomic::AtomicU64,
-}
-
-impl RangeSource for SlowSecondTime {
-    fn size(&self) -> u64 {
-        self.bytes.len() as u64
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::sync::atomic::Ordering;
-        if self.high.load(Ordering::SeqCst) >= self.size() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let n = self.bytes.read_at(offset, buf)?;
-        self.high.fetch_max(offset + n as u64, Ordering::SeqCst);
-        Ok(n)
-    }
+    source.stopped_at(wall, &pool);
 }
 
 #[test]
 fn a_re_walk_that_charges_nothing_stops_at_the_wall_clock() {
-    // Incompressible bytes: each 256 KiB ranged read is a fresh chunk.
-    let mut x = 0x2545_f491_4f6c_dd1du64;
-    let noise: Vec<u8> = (0..(32 << 20))
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect();
-    let bytes = kit::tar_gz(&[("noise", &noise)]);
-    let a = ArchiveReader::new(std::sync::Arc::new(SlowSecondTime {
-        bytes,
-        high: 0.into(),
-    }));
-    let wall = Duration::from_millis(500);
-    let mut limits = ExtLimits::default();
-    limits.validate.wall = wall;
+    let bytes = kit::tar_gz(&[("noise", &noise(32 << 20))]);
+    let load = |pool: &registry_ext::Pool, limits, validate: &str| {
+        let text = format!(
+            "API = 1\n{HEAD}\n{}",
+            script(validate, "pass", "pass", "pass")
+        );
+        StarlarkType::load_in(pool, "probe.star", &text, limits).unwrap()
+    };
     let pool = registry_ext::Pool::new(1);
-    // The listing reads the archive once, quickly; the hash goes over the
-    // same bytes again, uncharged, at 20 ms a 256 KiB read (each well
-    // within the caller's grace): over two and a half seconds.
-    let text = format!(
-        "API = 1\n{HEAD}\n{}",
-        script(
-            "[archive.entries(), archive.sha256(\"noise\")]",
-            "pass",
-            "pass",
-            "pass"
-        )
+    // The listing must end within the limit for the re-walk to be reached,
+    // so the limit is scaled from how long a listing takes now.
+    let listing = load(&pool, budget::ext(), "archive.entries()");
+    let a = ArchiveReader::from_bytes(bytes.clone());
+    let started = Instant::now();
+    listing.validate(&upload(), &a).unwrap();
+    let wall = (started.elapsed() * 8).max(Duration::from_millis(500));
+    // The listing reads the archive once, quickly; each hash goes over the
+    // same bytes again, uncharged, at 20 ms a 256 KiB read: over two and a
+    // half seconds each, and hours for them all.
+    let source = Slow::new(bytes, Duration::from_millis(20), false);
+    let a = ArchiveReader::new(source.clone());
+    let mut limits = budget::ext();
+    limits.validate.wall = wall;
+    let t = load(
+        &pool,
+        limits,
+        "[archive.entries(), [archive.sha256(\"noise\") for i in range(10000)]]",
     );
-    let t = StarlarkType::load_in(&pool, "probe.star", &text, limits).unwrap();
-    let started = std::time::Instant::now();
     let e = t.validate(&upload(), &a).unwrap_err();
-    let took = started.elapsed();
-    // Stopped by the walk itself, within a read of the limit: not
-    // abandoned by the caller after the grace period.
     assert!(
-        e.message.starts_with("validate: wall_clock limit") && !e.message.contains("did not stop"),
+        e.message.starts_with("validate: wall_clock limit"),
         "{}",
         e.message
     );
-    assert!(
-        took < wall * 3,
-        "the walk ran {took:?} past a {wall:?} limit"
-    );
-    let returned = std::time::Instant::now();
-    while pool.live() > 0 {
-        assert!(
-            returned.elapsed() < Duration::from_secs(1),
-            "the evaluation kept reading the archive"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    source.stopped_at(wall, &pool);
 }

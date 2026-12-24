@@ -55,14 +55,23 @@ fn limits() -> Limits {
     }
 }
 
+/// [`limits`] with a wall clock no loaded machine reaches, for what is not
+/// about it.
+fn patient() -> Limits {
+    Limits {
+        wall: Duration::from_secs(60),
+        ..limits()
+    }
+}
+
 fn load(text: &str) -> Result<Script, Failure> {
-    Script::load("t.star", text, PRELUDE, &["f"], &limits(), TestHost)
+    Script::load("t.star", text, PRELUDE, &["f"], &patient(), TestHost)
         .result
         .map(|(s, _)| s)
 }
 
 fn run(text: &str, args: Vec<Json>) -> Result<Json, Failure> {
-    load(text)?.call("f", args, &limits(), TestHost).result
+    load(text)?.call("f", args, &patient(), TestHost).result
 }
 
 fn limit_kind(r: Result<Json, Failure>) -> LimitKind {
@@ -129,13 +138,9 @@ fn a_wall_clock_passed_while_the_prelude_runs_is_the_limit() {
 fn each_limit_is_named() {
     let spin =
         "def f():\n    n = 0\n    for i in range(100000000):\n        n += i\n    return n\n";
-    let patient = Limits {
-        wall: Duration::from_secs(30),
-        ..limits()
-    };
     let s = load(spin).unwrap();
     assert_eq!(
-        limit_kind(s.call("f", vec![], &patient, TestHost).result),
+        limit_kind(s.call("f", vec![], &patient(), TestHost).result),
         LimitKind::Ticks
     );
 
@@ -194,7 +199,7 @@ fn a_missing_function_is_refused_at_load() {
 #[test]
 fn ticks_are_calls_plus_loop_iterations() {
     let s = load("def g(x):\n    return x + 1\ndef f(n):\n    for i in range(n):\n        g(i)\n    return n\n").unwrap();
-    let out = s.call("f", vec![json!(10_000)], &limits(), TestHost);
+    let out = s.call("f", vec![json!(10_000)], &patient(), TestHost);
     assert_eq!(out.result.unwrap(), json!(10_000));
     // 10 000 iterations + 10 000 calls of g: each call costs a tick.
     assert!(
@@ -278,7 +283,7 @@ fn a_full_pool_refuses_at_once_and_abandoned_threads_keep_their_place() {
         "def f(n):\n    s = 'x' * 1000000\n    for i in range(n):\n        s.replace('y', 'z')\n    return 1\ndef g(ms):\n    sleep(ms)\n    return 1\n",
         PRELUDE,
         &["f", "g"],
-        &limits(),
+        &patient(),
         TestHost,
     )
     .result
@@ -316,6 +321,120 @@ fn a_full_pool_refuses_at_once_and_abandoned_threads_keep_their_place() {
         s.call("f", vec![json!(1)], &limits(), TestHost).result,
         Err(Failure::Busy(_))
     ));
+}
+
+/// Calls `f()` of `text` on a thread that first runs `before_start`, which
+/// holds it as a machine that does not schedule it would; the caller waits
+/// `start_wait` for the start.
+fn call_started_late(
+    pool: &Pool,
+    text: &str,
+    limits: &Limits,
+    start_wait: Duration,
+    before_start: impl FnOnce() + Send + 'static,
+) -> Outcome<Json> {
+    let module = load(text).unwrap().module;
+    let out = on_thread_after(
+        pool,
+        limits,
+        TestHost,
+        start_wait,
+        before_start,
+        move |state| call_on_thread(&module, "f", &[], state),
+    );
+    Outcome {
+        result: out.result.map(|(json, _)| json),
+        usage: out.usage,
+    }
+}
+
+#[test]
+fn the_wall_clock_starts_when_the_thread_runs_not_when_it_is_spawned() {
+    // The machine leaves the new thread unscheduled for four times the
+    // wall clock and the caller's grace together. The script does nothing
+    // wrong and must have its answer.
+    let l = limits();
+    let held = (l.wall + GRACE) * 4;
+    let out = call_started_late(
+        &Pool::new(1),
+        "def f():\n    return 1\n",
+        &l,
+        held * 10,
+        move || std::thread::sleep(held),
+    );
+    assert_eq!(out.result, Ok(json!(1)));
+}
+
+#[test]
+fn a_runaway_that_started_late_is_still_stopped() {
+    let pool = Pool::new(1);
+    let l = Limits {
+        ticks: u64::MAX / 2,
+        heap: u64::MAX / 2,
+        ..limits()
+    };
+    let held = (l.wall + GRACE) * 2;
+    let (tx, rx) = mpsc::channel();
+    let out = call_started_late(
+        &pool,
+        // Days of work.
+        "def f():\n    s = 'x' * 1000000\n    for i in range(1000000000):\n        s.replace('y', 'z')\n",
+        &l,
+        held * 10,
+        move || {
+            std::thread::sleep(held);
+            tx.send(Instant::now()).unwrap();
+        },
+    );
+    let ran = rx.recv().unwrap().elapsed();
+    assert_eq!(limit_kind(out.result), LimitKind::WallClock);
+    assert!(ran >= l.wall, "stopped early, after {ran:?}");
+    // It really stops: the thread ends and gives its place back.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pool.live() > 0 {
+        assert!(Instant::now() < deadline, "the runaway kept running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_thread_that_never_starts_does_not_hold_its_caller_and_runs_nothing() {
+    let pool = Pool::new(1);
+    let (release, held) = mpsc::channel::<()>();
+    let ran = Arc::new(AtomicBool::new(false));
+    let job_ran = Arc::clone(&ran);
+    // The thread is held until the caller has its answer, so returning at
+    // all shows that the caller is bounded.
+    let out = on_thread_after(
+        &pool,
+        &limits(),
+        TestHost,
+        Duration::from_millis(50),
+        move || {
+            let _ = held.recv();
+        },
+        move |_| {
+            job_ran.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    // Nothing ran, so it is the busy machine, not a limit of the script.
+    assert!(
+        matches!(&out.result, Err(Failure::Busy(m)) if m.contains("did not start")),
+        "{:?}",
+        out.result.err()
+    );
+    assert_eq!(pool.live(), 1, "the late thread keeps its place");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pool.live() > 0 {
+        assert!(Instant::now() < deadline, "the place was not given back");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "an abandoned start ran its job"
+    );
 }
 
 #[test]

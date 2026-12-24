@@ -5,6 +5,8 @@
 //! `conformance/extension-kit/api-surface.json`; removing or renaming any
 //! recorded name fails.
 
+mod budget;
+
 use registry_ext::surface::{compare, current};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -25,7 +27,7 @@ fn limits_json(l: &openseat_starlark_host::Limits) -> Value {
 /// The keys of each dict a type's functions receive, observed from a
 /// probe script that answers with them (`fail` carries them out).
 fn observed_inputs() -> Value {
-    use registry_ext::{ExtLimits, Pool, StarlarkType, kit};
+    use registry_ext::{Pool, StarlarkType, kit};
     use registry_repo::types::*;
     let probe = r#"
 repo_type(name = "probe", api = 1, media_types = ["application/x-p"], purl_type = "generic",
@@ -46,7 +48,7 @@ def render_package(ctx, package, files):
 def render_root(ctx, names):
     fail("probe.keys", _keys(ctx))
 "#;
-    let t = StarlarkType::try_load_in(&Pool::shared(), "probe.star", probe, ExtLimits::default())
+    let t = StarlarkType::try_load_in(&Pool::shared(), "probe.star", probe, budget::ext())
         .unwrap_or_else(|e| panic!("{}", e.message));
     let keys = |r: Result<(), TypeError>| -> String {
         let e = r.unwrap_err();
@@ -275,7 +277,7 @@ fn removing_or_renaming_a_name_fails() {
 /// so a prelude name whose arm was dropped or renamed fails here.
 #[test]
 fn every_recorded_host_function_is_dispatched() {
-    use registry_ext::{ExtLimits, Pool, StarlarkType, kit};
+    use registry_ext::{Pool, StarlarkType, kit};
     use registry_repo::types::{ArchiveReader, RepoType, UploadInput, UploadSource};
     let rec = recorded();
     let up = UploadInput {
@@ -325,9 +327,8 @@ def render_root(ctx, names):
 "#,
             args = args.join(", ")
         );
-        let t =
-            StarlarkType::try_load_in(&Pool::shared(), "probe.star", &script, ExtLimits::default())
-                .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+        let t = StarlarkType::try_load_in(&Pool::shared(), "probe.star", &script, budget::ext())
+            .unwrap_or_else(|e| panic!("{name}: {}", e.message));
         if let Err(e) = t.validate(&up, &a) {
             assert!(
                 !e.message.contains("there is no host function"),
