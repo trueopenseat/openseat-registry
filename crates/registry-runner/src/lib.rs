@@ -129,6 +129,12 @@ impl Refusal {
                 .to_owned(),
         }
     }
+
+    /// Whether `job` ended under its own lease (the registry's `ended`,
+    /// with the fencing number `job` was leased with).
+    fn ended(&self, job: &LeasedJob) -> bool {
+        self.reason == "ended" && self.current_fencing == job.fencing.to_string()
+    }
 }
 
 /// Whether `e` is a registry refusing a failure's `rule` (a release before
@@ -520,6 +526,15 @@ impl Runner {
                             if h.cancel {
                                 break Err(Left::CalledOff);
                             }
+                        }
+                        // The registry recorded this job's result and its
+                        // answer is still on the way: a heartbeat sent
+                        // meanwhile finds the job over. Only a result under
+                        // this lease ends a job without the lease running
+                        // out, so the post says how it ended; leaving now
+                        // would report a recorded build as a lost lease.
+                        Err(e) if Refusal::of(&e).ended(&job) => {
+                            tracing::debug!(job = %job.id, rtt_ms = rtt, event = "runner.heartbeat_after_result", "the job ended; its result's answer is awaited");
                         }
                         Err(e) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
                             let r = Refusal::of(&e);
@@ -1544,6 +1559,9 @@ mod tests {
         /// The heartbeat after `after` answers after 200 ms (two intervals of
         /// a 300 ms lease, within the lease); the others at once.
         Late,
+        /// Once a result is in, heartbeats are refused (`ended`), and the
+        /// result's answer takes 350 ms: more than three intervals.
+        Ended,
     }
 
     /// A registry with one job: it records results and outputs, answers
@@ -1689,6 +1707,14 @@ mod tests {
                 _ => Beat::Fine,
             };
             let late = self.late_answered.clone();
+            if beat == Beat::Ended && !self.results.lock().unwrap().is_empty() {
+                late.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(Error::new(RegistryCode::JobsLeaseLost, "over").with_detail(
+                        serde_json::json!({ "reason": "ended", "current_fencing": 1 }),
+                    ))
+                });
+            }
             Box::pin(async move {
                 if beat == Beat::Hang {
                     std::future::pending::<()>().await;
@@ -1724,7 +1750,13 @@ mod tests {
                     })))
                 });
             }
-            Box::pin(async { Ok(ResultStatus::Recorded) })
+            let slow = self.beat == Beat::Ended;
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                Ok(ResultStatus::Recorded)
+            })
         }
         fn read_blob(&self, _: &str, _: BlobLimits) -> BoxFuture<'_, Result<std::fs::File, Error>> {
             let bytes = self.source.clone();
@@ -1796,6 +1828,25 @@ mod tests {
             "the job's directory is removed"
         );
         end
+    }
+
+    /// Story 6.5: a heartbeat refused because the job's own result was just
+    /// recorded is no lost lease: the result's answer is what counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_behind_the_result_is_no_lost_lease() {
+        let stub = Stub::new("pkg", &format!("r@{DIGEST}"), &[], 60_000).with(|s| {
+            s.beat = Beat::Ended;
+        });
+        let end = one(&stub, &fake::FakeEngine::new()).await;
+        assert_eq!(
+            end,
+            JobEnd::Posted(BuildStatusOrRetry::Built, ResultStatus::Recorded)
+        );
+        assert!(
+            stub.late_answered.load(Ordering::SeqCst) > 0,
+            "a heartbeat was refused while the result was on its way"
+        );
+        assert_eq!(stub.outcomes(), [JobOutcome::Done], "posted once");
     }
 
     #[tokio::test(flavor = "multi_thread")]
