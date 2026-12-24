@@ -642,8 +642,9 @@ pub trait BuildRepo: Send + Sync {
     ///
     /// - every `build` job waiting for a lease (queued, parked or waiting
     ///   for a retry) with another capability goes dead with
-    ///   `build.out_of_scope`, no key recorded, its waits dropped; leased
-    ///   ones are left to finish;
+    ///   `build.out_of_scope`, no key recorded, its waits dropped and its
+    ///   priority set to `BUILD_CANCELLED`, so the plan that queues it again
+    ///   sets its band; leased ones are left to finish;
     /// - the scope is recorded as the `build.scope` job's state
     ///   ([`crate::BuildScope`]). One that only shrank stays complete; one
     ///   that grew starts at the first source, and the job is queued.
