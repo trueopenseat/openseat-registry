@@ -1362,6 +1362,10 @@ pub struct BinaryImport {
     pub version: String,
     pub target: String,
     pub r_minor: String,
+    /// The source file of `package` `version` in the repository
+    /// (`<package>_<version>.tar.gz`): the import is listed and served only
+    /// while its current decision is published or yanked (ruling F452).
+    pub source_filename: String,
     /// The file's URL at the source.
     pub url: String,
     /// The imported bytes (`imported` only).

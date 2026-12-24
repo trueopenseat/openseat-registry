@@ -28,6 +28,7 @@ fn row(repo: registry_types::id::RepoId, filename: &str, src: &str, outcome: &st
         version: "1.0".to_owned(),
         target: "t".to_owned(),
         r_minor: "4.5".to_owned(),
+        source_filename: "pkg_1.0.tar.gz".to_owned(),
         url: format!("https://{src}/pkg_1.0.tar.gz"),
         digest: (outcome == "imported").then(|| digest(7)),
         outcome: outcome.to_owned(),
@@ -230,9 +231,32 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
     assert_eq!(s.binary_imports(Some(other.id)).await.unwrap().len(), 1);
 
     // A published imported file is a binary of its target, with its source
-    // (a non-derived file with no import record is not).
+    // (a non-derived file with no import record is not), and (ruling
+    // F452) only while the source of its package and version is published
+    // or yanked: no source decision reads as rejected.
     publish_file(s, &r, "pkg", "1.0", Some(file), digest(7)).await;
     publish_file(s, &r, "pkg", "1.0", Some("t/4.5/pkg_1.0.tar.gz"), digest(8)).await;
+    assert_eq!(
+        s.import_source_state(r.id, "pkg", "1.0", file)
+            .await
+            .unwrap(),
+        Some(registry_types::DecisionState::Rejected)
+    );
+    assert_eq!(
+        s.import_source_state(r.id, "pkg", "1.0", "t/4.5/pkg_1.0.tar.gz")
+            .await
+            .unwrap(),
+        None,
+        "no import"
+    );
+    assert!(s.published_binaries("t").await.unwrap().is_empty());
+    let src = publish_file(s, &r, "pkg", "1.0", Some("pkg_1.0.tar.gz"), digest(9)).await;
+    assert_eq!(
+        s.import_source_state(r.id, "pkg", "1.0", file)
+            .await
+            .unwrap(),
+        Some(registry_types::DecisionState::Published)
+    );
     let bins = s.published_binaries("t").await.unwrap();
     assert_eq!(
         bins,
@@ -244,5 +268,30 @@ pub async fn import_sources_and_binary_imports<S: Store>(s: &S) {
             imported_from: Some("ppm".to_owned()),
         }],
         "{bins:#?}"
+    );
+    let mut ob = Outbox::new();
+    ob.event(event("decision.quarantined", src.id));
+    let e = ob.event(event("membership.removed", src.id));
+    s.transition(
+        &[super::step(
+            &src,
+            registry_types::DecisionState::Published,
+            registry_types::DecisionState::Quarantined,
+            MembershipOp::Close { event: e },
+        )],
+        ob,
+        T0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.import_source_state(r.id, "pkg", "1.0", file)
+            .await
+            .unwrap(),
+        Some(registry_types::DecisionState::Quarantined)
+    );
+    assert!(
+        s.published_binaries("t").await.unwrap().is_empty(),
+        "a quarantined source unlists its import"
     );
 }

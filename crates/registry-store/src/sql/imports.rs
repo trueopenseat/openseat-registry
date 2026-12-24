@@ -3,7 +3,8 @@
 
 use super::{SqlStore, get, map_error, parsed, parsed_opt, write_outbox};
 use crate::model::{BinaryImport, ImportSource, Outbox, TermsCheck};
-use crate::repo::{ImportRepo, StoreError, StoreResult};
+use crate::repo::{ImportRepo, LifecycleRepo, StoreError, StoreResult};
+use registry_types::DecisionState;
 use registry_types::id::RepoId;
 use registry_types::{Millis, Principal, PrincipalKind};
 use sqlx::any::AnyRow;
@@ -11,8 +12,8 @@ use sqlx::any::AnyRow;
 const SOURCE_COLUMNS: &str = "name, kind, url, enabled, priority, terms_outcome, terms_reference,
     terms_by_kind, terms_by_id, terms_at, terms_kind, terms_url, revision, created_at, updated_at";
 
-const IMPORT_COLUMNS: &str = "repo_id, filename, source, package, version, target, r_minor, url,
-    digest, outcome, error, asked_md5, created_at";
+const IMPORT_COLUMNS: &str = "repo_id, filename, source, package, version, target, r_minor,
+    source_filename, url, digest, outcome, error, asked_md5, created_at";
 
 fn source_row(r: &AnyRow) -> StoreResult<ImportSource> {
     let outcome: Option<String> = get(r, "terms_outcome")?;
@@ -57,6 +58,7 @@ fn import_row(r: &AnyRow) -> StoreResult<BinaryImport> {
         version: get(r, "version")?,
         target: get(r, "target")?,
         r_minor: get(r, "r_minor")?,
+        source_filename: get(r, "source_filename")?,
         url: get(r, "url")?,
         digest: parsed_opt(r, "digest")?,
         outcome: get(r, "outcome")?,
@@ -153,8 +155,9 @@ impl ImportRepo for SqlStore {
         // (two runs racing, the second refused for the first's bytes).
         let n = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO binary_imports ({IMPORT_COLUMNS})
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (repo_id, filename, source) DO UPDATE SET url = excluded.url,
+                source_filename = excluded.source_filename,
                 digest = excluded.digest, outcome = excluded.outcome, error = excluded.error,
                 asked_md5 = excluded.asked_md5, created_at = excluded.created_at
              WHERE binary_imports.outcome <> 'imported' OR excluded.outcome = 'imported'"
@@ -166,6 +169,7 @@ impl ImportRepo for SqlStore {
         .bind(row.version.clone())
         .bind(row.target.clone())
         .bind(row.r_minor.clone())
+        .bind(row.source_filename.clone())
         .bind(row.url.clone())
         .bind(row.digest.map(|d| d.to_string()))
         .bind(row.outcome.clone())
@@ -240,5 +244,36 @@ impl ImportRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(import_row).collect()
+    }
+
+    async fn import_source_state(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> StoreResult<Option<DecisionState>> {
+        let source: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(source_filename) FROM binary_imports
+             WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4
+               AND outcome = 'imported'",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .bind(version.to_owned())
+        .bind(filename.to_owned())
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        // The source file's current decision (as the gate reads a file's):
+        // the claim holder, else the latest rejected one; none: rejected.
+        Ok(Some(
+            self.current_decision_for_file(repo, package, version, &source)
+                .await?
+                .map_or(DecisionState::Rejected, |d| d.state),
+        ))
     }
 }

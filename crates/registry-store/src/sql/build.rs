@@ -9,7 +9,7 @@ use crate::model::{
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::id::{DecisionId, JobId, RepoId};
-use registry_types::{Digest, JobState, Millis, Principal, PrincipalKind};
+use registry_types::{DecisionState, Digest, JobState, Millis, Principal, PrincipalKind};
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
@@ -1098,15 +1098,20 @@ impl BuildRepo for SqlStore {
     }
 
     async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {
+        // Every member binary (derived or imported) of an active
+        // repository, published or yanked, with when it became a member.
         let rows = sqlx::query(
-            "SELECT DISTINCT d.package AS package, d.version AS version, d.filename AS filename,
+            "SELECT d.id AS decision_id, d.repo_id AS repo_id, d.package AS package,
+                d.version AS version, d.filename AS filename, d.state AS state,
+                d.derived_from_decision_id AS derived_from, m.added_seq AS added_seq,
                 o.name AS org, r.name AS repo,
                 (SELECT MIN(bi.source) FROM binary_imports bi
                   WHERE bi.repo_id = d.repo_id AND bi.filename = d.filename
                     AND bi.outcome = 'imported') AS imported_from
              FROM decisions d JOIN repositories r ON r.id = d.repo_id
              JOIN organisations o ON o.id = r.org_id
-             WHERE d.current = 1 AND d.state = 'published' AND r.state = 'active'
+             JOIN membership m ON m.decision_id = d.id AND m.removed_seq IS NULL
+             WHERE d.current = 1 AND d.state IN ('published', 'yanked') AND r.state = 'active'
                 AND (d.derived_from_decision_id IS NOT NULL
                     OR EXISTS (SELECT 1 FROM binary_imports bi
                         WHERE bi.repo_id = d.repo_id AND bi.filename = d.filename
@@ -1117,7 +1122,23 @@ impl BuildRepo for SqlStore {
         .await
         .map_err(map_error)?;
         let prefix = format!("{target}/");
-        let mut out = Vec::new();
+        // Ruling F451: per repository and key (package, version, R minor),
+        // the member that became one first is the key's only binary. It
+        // counts only while it is published and the gate serves it (its
+        // source published or yanked, no dependency held; ruling F452 for
+        // an import): a hold leaves the key uncovered, the other binary
+        // does not step in.
+        struct Row {
+            decision: DecisionId,
+            repo_id: RepoId,
+            published: bool,
+            derived: bool,
+            filename: String,
+            added_seq: i64,
+            binary: PublishedBinary,
+        }
+        let mut first: std::collections::BTreeMap<(String, String, String, String), Row> =
+            std::collections::BTreeMap::new();
         for r in &rows {
             let filename: String = get(r, "filename")?;
             let Some(rest) = filename.strip_prefix(&prefix) else {
@@ -1127,15 +1148,72 @@ impl BuildRepo for SqlStore {
                 continue;
             };
             let (org, repo): (String, String) = (get(r, "org")?, get(r, "repo")?);
-            out.push(PublishedBinary {
-                package: get(r, "package")?,
-                version: get(r, "version")?,
-                r_minor: minor.to_owned(),
-                repository: format!("{org}/{repo}"),
-                imported_from: get(r, "imported_from")?,
-            });
+            let row = Row {
+                decision: parsed(r, "decision_id")?,
+                repo_id: parsed(r, "repo_id")?,
+                published: get::<String>(r, "state")? == "published",
+                derived: get::<Option<String>>(r, "derived_from")?.is_some(),
+                filename: filename.clone(),
+                added_seq: get(r, "added_seq")?,
+                binary: PublishedBinary {
+                    package: get(r, "package")?,
+                    version: get(r, "version")?,
+                    r_minor: minor.to_owned(),
+                    repository: format!("{org}/{repo}"),
+                    imported_from: get(r, "imported_from")?,
+                },
+            };
+            let key = (
+                row.binary.repository.clone(),
+                row.binary.package.clone(),
+                row.binary.version.clone(),
+                row.binary.r_minor.clone(),
+            );
+            match first.get(&key) {
+                Some(f) if f.added_seq <= row.added_seq => {}
+                _ => {
+                    first.insert(key, row);
+                }
+            }
         }
-        out.dedup();
+        let mut out = Vec::new();
+        for (_, row) in first {
+            if !row.published {
+                continue;
+            }
+            let serves = if row.derived {
+                matches!(
+                    crate::repo::LifecycleRepo::derived_source_state(self, row.decision).await?,
+                    Some(DecisionState::Published | DecisionState::Yanked)
+                ) && self
+                    .derived_dependency_quarantined(row.decision)
+                    .await?
+                    .is_none()
+            } else {
+                matches!(
+                    crate::repo::ImportRepo::import_source_state(
+                        self,
+                        row.repo_id,
+                        &row.binary.package,
+                        &row.binary.version,
+                        &row.filename,
+                    )
+                    .await?,
+                    Some(DecisionState::Published | DecisionState::Yanked)
+                )
+            };
+            if serves {
+                out.push(row.binary);
+            }
+        }
+        out.sort_by(|a, b| {
+            (&a.package, &a.version, &a.r_minor, &a.repository).cmp(&(
+                &b.package,
+                &b.version,
+                &b.r_minor,
+                &b.repository,
+            ))
+        });
         Ok(out)
     }
 

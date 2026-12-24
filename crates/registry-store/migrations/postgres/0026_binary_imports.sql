@@ -14,6 +14,10 @@
 -- refused them; `asked_md5` the MD5sum the source's index gave: not asked
 -- of that source again while its index gives the same, and an admin can
 -- clear a refusal). An `imported` record is never replaced by a refusal.
+-- `source_filename` names the source file of its package and version in
+-- the repository (`<package>_<version>.tar.gz`): an import is listed and
+-- served only while that file's current decision is published or yanked
+-- (ruling F452).
 -- Additive: new tables a binary of an older schema ignores. Forward-only:
 -- never edit after a release contains it. The other backend's file of the
 -- same number holds the same logical schema (AD-27).
@@ -42,6 +46,7 @@ CREATE TABLE binary_imports (
     version TEXT NOT NULL,
     target TEXT NOT NULL,
     r_minor TEXT NOT NULL,
+    source_filename TEXT NOT NULL,
     url TEXT NOT NULL,
     digest TEXT,
     outcome TEXT NOT NULL,

@@ -627,9 +627,13 @@ pub trait BuildRepo: Send + Sync {
         finished_at: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// The current published derived binaries of `target` in active
-    /// repositories, each once per repository, and (story 6.4) the
-    /// current published imported binaries, each with its source.
+    /// The binaries of `target` that active repositories serve, once per
+    /// repository and key (package, version, R minor): derived ones and
+    /// (story 6.4) imported ones, each with its source. Ruling F451: of a
+    /// key's member binaries, only the one with the lowest membership
+    /// `added_seq`, and only while it is published and the gate serves it
+    /// (a derived one: its source published or yanked and no dependency
+    /// held; an import: its source published or yanked, ruling F452).
     fn published_binaries(
         &self,
         target: &str,
@@ -733,6 +737,20 @@ pub trait ImportRepo: Send + Sync {
         repo: RepoId,
         filename: &str,
     ) -> impl Future<Output = StoreResult<Vec<BinaryImport>>> + Send;
+    /// Ruling F452: for the stored file `filename` of `package` `version`
+    /// in `repo` that was imported (an `imported` record), the state of
+    /// the current decision of its source file (`source_filename`) in
+    /// `repo`; a source with no decision reads as `rejected`. `None` when
+    /// the file is no import. An import is listed and served only while
+    /// this is published or yanked. Not `derived_from_decision_id`: an
+    /// import's basis is never `derived`.
+    fn import_source_state(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> impl Future<Output = StoreResult<Option<DecisionState>>> + Send;
 }
 
 /// Background seeds of proxy repositories (api-v1 `seedRepo`, `getSeed`).
