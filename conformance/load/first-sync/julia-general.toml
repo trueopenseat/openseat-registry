@@ -2,27 +2,29 @@
 # release gate): how long the first `/registries` of a never-synced proxy
 # of a Julia registry of General's size takes, on each store profile, and
 # where the time and memory go. `load_julia_general.rs` runs it, on
-# request only (the `load-julia-general` job of ci.yml).
+# request only (the workflow `load-julia-general.yml`).
 #
 # It is in a directory of its own because the other load suites read every
 # `conformance/load/*.toml` as a file of package first fetches.
 
 repo_type = "julia"
 
-# The generated upstream registry (`registry_eco_julia::fixture::general`).
-# The sizes are General's as story 9.2 recorded them on 2026-12-22. How
-# often each range-key form, yank or weak dependency occurs is the
-# generator's choice, not General's.
+# The generated upstream registry (`registry_eco_julia::fixture::general`):
+# as many packages as General had on 2026-12-22, with General's spread of
+# versions (176 539), dependencies, compat entries and range keys, as counted
+# in `crates/registry-eco-julia/src/fixture/general-figures.json`.
 [fixture]
 packages = 15083
-versions = 176539
 seed = 9
 
 # The gate: the first read is served within the type's default first-fetch
-# hold, on the named runner, in a release build, for every profile and both
-# reads. `enforced = false`: a miss is reported (the report, the job's
-# summary and a warning on the run) and does not fail the run. The change
-# that brings every row within the hold sets it to true.
+# hold, counted from just before the proxy's creation (which queues the
+# sync), on the named runner, in a release build, for every profile and both
+# reads. `enforced = false`: a read that is only slow is reported as `missed`
+# (the report, the job's summary and a warning on the run) and does not fail
+# the run. A dead server, a wrong registry, another answer or a row that
+# cannot be judged fails it either way. The change that brings every row
+# within the hold sets it to true.
 [gate]
 hold = "30s"
 runner = "ubuntu-24.04"
@@ -31,8 +33,8 @@ enforced = false
 [limits]
 # A read not served by then is reported as not served; it is no time.
 give_up_after = "10m"
-# How long to wait, once the read is served, for the root render that the
-# sync's own package render jobs ask for.
+# How long to wait, once the read is served, for a root render to begin and
+# end, as the sync's own package render jobs ask for.
 second_render_within = "2m"
 
 # One install per profile and read, so that every read is a cold one.

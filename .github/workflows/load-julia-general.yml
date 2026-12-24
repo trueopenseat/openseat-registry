@@ -1,0 +1,107 @@
+name: load-julia-general
+
+# E09 story 3 (owner decision F343, a 1.0 release gate): the first
+# `/registries` of a never-synced proxy of a generated registry of General's
+# size, on SQLite + FS, Postgres + FS and Postgres + S3, in a release build.
+#
+# `conformance/load/first-sync/julia-general.toml` says whether a miss of the
+# 30 s hold fails the run. Until it does, a read that is only slow is a
+# warning on the run and `missed` in its summary, and the run is green; a
+# server that dies, a wrong registry or a row that cannot be judged is red.
+#
+# A workflow of its own because it takes long and only these paths can change
+# its result. release.yml does not run it while the gate is not enforced: the
+# change that enforces it adds `workflow_call` here and makes release need it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/load-julia-general.yml
+      - conformance/load/first-sync/**
+      - crates/openseat-telemetry/**
+      - crates/registry-blob/**
+      - crates/registry-eco-julia/**
+      - crates/registry-jobs/**
+      - crates/registry-repo/**
+      - crates/registry-server/src/**
+      - crates/registry-server/tests/load_julia_general.rs
+      - crates/registry-server/tests/common/**
+      - crates/registry-store/**
+      - Cargo.lock
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+# A newer push to a pull request replaces its run; every main commit keeps its
+# own.
+concurrency:
+  group: load-julia-general-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # One job, so that one machine measures every profile. Its worst case is
+  # six reads given up after 10 min each, or served late and followed by
+  # 2 min of waiting for a render.
+  first-sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      REGISTRY_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+      REGISTRY_TEST_S3_BUCKET: registry-test
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      REGISTRY_TEST_REQUIRE_HA: "1"
+      # The gate is judged on this runner only.
+      REGISTRY_LOAD_RUNNER: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: S3-compatible service (SeaweedFS)
+        run: |
+          docker run -d --name s3 -p 8333:8333 chrislusf/seaweedfs:3.97 \
+            server -s3 -dir=/data -master.volumeSizeLimitMB=64 -volume.max=16
+          for i in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:8333/ && break
+            sleep 1
+          done
+          curl -fsS -X PUT http://127.0.0.1:8333/registry-test
+      # The harness on a registry of 40 packages, here with all three store
+      # profiles (elsewhere it runs without the S3 one).
+      - name: The harness
+        run: cargo test --release -p registry-server --features test-fixtures --test load_julia_general --locked
+      - name: General-scale first sync
+        run: cargo test --release -p registry-server --features test-fixtures --test load_julia_general --locked -- --ignored --exact --nocapture general_scale_first_sync
+      - name: Summary
+        if: always()
+        run: cat target/tmp/conformance/load-julia-general-report.md >>"$GITHUB_STEP_SUMMARY"
+      - name: General-scale first-sync report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-julia-general-report
+          path: |
+            target/tmp/conformance/load-julia-general-report.json
+            target/tmp/conformance/load-julia-general-report.md
+          if-no-files-found: error
