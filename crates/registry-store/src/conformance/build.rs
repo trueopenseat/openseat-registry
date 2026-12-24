@@ -1636,7 +1636,7 @@ pub async fn a_scope_recorded_during_a_run_is_not_written_over<S: Store>(s: &S) 
         }
         let recorded = job().await.1;
         page.complete = last;
-        page.after = Some(cursor).filter(|_| !last);
+        page.after = (!last).then_some(cursor);
         let second = format!("build:second{round}");
         complete(&j, &page, &second, now()).await;
         assert_eq!(
