@@ -9,7 +9,8 @@
 //! - docker (`REGISTRY_TEST_CONTAINER_ENGINE=docker`, rootless waived: a
 //!   developer host without podman).
 //!
-//! The images are Posit's R builds for Ubuntu 24.04, pinned by digest.
+//! The images are Posit's R builds, pinned by digest: Ubuntu 24.04 x86_64
+//! ([`IMAGES`]) and the other targets of the matrix ([`MATRIX_IMAGES`]).
 
 use super::{Reg, Resp};
 use registry_runner::Runner;
@@ -44,6 +45,73 @@ pub const IMAGES: &[(&str, &str)] = &[
         "docker.io/rstudio/r-base@sha256:1cf551bf5e2ac4995e57355a4899191d9e958d481630a9ef5927fef922b2142e",
     ),
 ];
+
+/// R 4.5's image of each other target (E06 story 6.5): the object of
+/// Posit's per-architecture tag, never the multi-arch index, so a digest
+/// is of one architecture. Each was read from registry-1.docker.io at the
+/// time beside it: the digest header equals the SHA-256 of the manifest,
+/// the manifest fetched again by the digest is the same bytes, and the
+/// platform, `/etc/os-release` and `/opt/R` were read from the config and
+/// the layers without running them (each layer's own digest checked). The
+/// `rhel-*` images are Rocky Linux. A target whose image was never run on
+/// its own architecture is only as good as those checks: the CI jobs
+/// `matrix-x86_64` and `matrix-arm64` are what builds in them.
+pub const MATRIX_IMAGES: &[(&str, &str)] = &[
+    // posit/r-base:4.5-jammy-amd64, resolved 2026-12-24T19:19:43+00:00:
+    // linux/amd64, ubuntu 22.04, R 4.5.3.
+    (
+        "ubuntu-22.04-x86_64",
+        "docker.io/posit/r-base@sha256:7f5aeccf0aa9318416200cc66c0fb77f90e0a83b8c8f7a22c8aa8e09f0d7a9cc",
+    ),
+    // posit/r-base:4.5-rockylinux9-amd64, resolved 2026-12-24T19:19:57+00:00:
+    // linux/amd64, rocky 9.9, R 4.5.3.
+    (
+        "rhel-9-x86_64",
+        "docker.io/posit/r-base@sha256:a9dc88962c5247d5e21309620dd6e747d427ceadcf799b1e24df67f09db024f8",
+    ),
+    // posit/r-base:4.5-rockylinux8-amd64, resolved 2026-12-24T19:20:10+00:00:
+    // linux/amd64, rocky 8.10, R 4.5.3.
+    (
+        "rhel-8-x86_64",
+        "docker.io/posit/r-base@sha256:b9698591cfaa2c4fee8117847b1c313a0984761f60f1a0681540105bc1051fcd",
+    ),
+    // posit/r-base:4.5-noble-arm64, resolved 2026-12-24T19:20:25+00:00:
+    // linux/arm64, ubuntu 24.04, R 4.5.3.
+    (
+        "ubuntu-24.04-arm64",
+        "docker.io/posit/r-base@sha256:69e623bddb1bf2f372aeb4a276359d5fe1b9d90d15f47101ae2cd96104c2f4ac",
+    ),
+    // posit/r-base:4.5-jammy-arm64, resolved 2026-12-24T19:20:36+00:00:
+    // linux/arm64, ubuntu 22.04, R 4.5.3.
+    (
+        "ubuntu-22.04-arm64",
+        "docker.io/posit/r-base@sha256:c2076e79fafdacd6acd1b33888efe43186053355f016df04d5a99ad99bb51b61",
+    ),
+    // posit/r-base:4.5-rockylinux9-arm64, resolved 2026-12-24T19:20:47+00:00:
+    // linux/arm64, rocky 9.9, R 4.5.3.
+    (
+        "rhel-9-arm64",
+        "docker.io/posit/r-base@sha256:4e619416fdb0d0ac1e1ef0ea5129b8db7f5d87feff7c934e6a4aa14ebefe97e4",
+    ),
+    // posit/r-base:4.5-rockylinux8-arm64, resolved 2026-12-24T19:21:01+00:00:
+    // linux/arm64, rocky 8.10, R 4.5.3.
+    (
+        "rhel-8-arm64",
+        "docker.io/posit/r-base@sha256:07c1354818d614bf68c7303875a0363c5bff9dc3783f4591b90ee1e770167531",
+    ),
+];
+
+/// The image of `target` for R 4.5.
+pub fn matrix_image(target: &str) -> &'static str {
+    if target == TARGET {
+        return image("4.5");
+    }
+    MATRIX_IMAGES
+        .iter()
+        .find(|(t, _)| *t == target)
+        .map(|(_, i)| *i)
+        .unwrap_or_else(|| panic!("no test image for {target}"))
+}
 
 pub fn image(minor: &str) -> &'static str {
     IMAGES

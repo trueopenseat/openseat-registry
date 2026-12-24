@@ -15,6 +15,9 @@
 #       The build runner (E06; story 6.1 review F70), static: the binary,
 #       runner.toml.example, a systemd user unit, LICENSE and NOTICE. It
 #       runs beside rootless podman on a build host, never in the server.
+#   openseat-registry-runner-<v>-aarch64-unknown-linux-musl.tar.gz
+#       The same for arm64 hosts, only with --runner-arm64: it is built and
+#       run on an arm64 host (CI job matrix-arm64), never cross-built here.
 #   openseat-registry-<v>-oci.tar
 #       The OCI image (an OCI archive: `docker load`, `skopeo copy
 #       oci-archive:…`), run as user 65532; its manifest digest is in
@@ -26,7 +29,8 @@
 # --sign the directory holds NOT-SIGNED.txt instead. The OCI image is
 # signed through the signed digest list (arch-epic OQ-29, assumed).
 #
-# Usage: scripts/build-release.sh [--sign] [--skip-build] [--no-oci] [--out <dir>]
+# Usage: scripts/build-release.sh [--sign] [--skip-build] [--no-oci]
+#                                 [--runner-arm64 <archive>] [--out <dir>]
 #
 #   --sign        Sign with the GnuPG key named by OPENSEAT_SIGNING_KEY (a
 #                 key id or fingerprint in the default keyring). A key with
@@ -34,6 +38,9 @@
 #                 Fails at once if the key is not there.
 #   --skip-build  Use the binary already in target/x86_64-unknown-linux-musl/release.
 #   --no-oci      Leave out the OCI image (no docker buildx here).
+#   --runner-arm64 <archive>
+#                 Add this archive, made by scripts/build-runner-archive.sh
+#                 on an arm64 host, to the sums and signatures.
 #   --out <dir>   Where the artefacts go. Default: target/dist.
 #
 # Release builds never enable the `test-fixtures` feature (AD-23, AD-36):
@@ -56,18 +63,24 @@ sign=0
 skip_build=0
 oci=1
 out=""
+runner_arm64=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --sign) sign=1 ;;
     --skip-build) skip_build=1 ;;
     --no-oci) oci=0 ;;
+    --runner-arm64)
+        [ $# -ge 2 ] || die "--runner-arm64 needs a file"
+        runner_arm64="$2"
+        shift
+        ;;
     --out)
         [ $# -ge 2 ] || die "--out needs a directory"
         out="$2"
         shift
         ;;
     -h | --help)
-        sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
@@ -95,6 +108,10 @@ if [ "$sign" -eq 1 ]; then
 fi
 # ---------------------------------------------------------------------------
 
+if [ -n "$runner_arm64" ]; then
+    [ -r "$runner_arm64" ] || die "cannot read $runner_arm64"
+    runner_arm64="$(realpath "$runner_arm64")"
+fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 for tool in cargo dpkg-deb rpmbuild sha256sum tar gzip strip file; do
@@ -128,8 +145,6 @@ if [ "$skip_build" -eq 0 ]; then
     command -v musl-gcc >/dev/null || die "the static build needs musl-gcc (Ubuntu: musl-tools)"
     CC_x86_64_unknown_linux_musl=musl-gcc \
         cargo build --release --locked --target "$TARGET" -p registry-server --bin openseat-registry
-    CC_x86_64_unknown_linux_musl=musl-gcc \
-        cargo build --release --locked --target "$TARGET" -p registry-runner --bin openseat-registry-runner
 fi
 bin="$root/target/$TARGET/release/openseat-registry"
 [ -x "$bin" ] || die "$bin is missing; build without --skip-build"
@@ -161,23 +176,28 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
 artefacts+=("$name.tar.gz")
 
 # --- 2b. the build runner's static archive -----------------------------------
-runner_bin="$root/target/$TARGET/release/openseat-registry-runner"
-[ -x "$runner_bin" ] || die "$runner_bin is missing; build without --skip-build"
-reported="$("$runner_bin" --version | awk '{print $NF}')"
-[ "$reported" = "$version" ] || die "$runner_bin reports version $reported, not $version; it is stale"
-desc="$(file -b "$runner_bin")" || die "file could not read $runner_bin"
-case "$desc" in
-*"dynamically linked"*) die "$runner_bin is not statically linked: $desc" ;;
-esac
 runner_name="openseat-registry-runner-${version}-${TARGET}"
-mkdir -p "$work/$runner_name"
-install -m 0755 "$runner_bin" "$work/$runner_name/openseat-registry-runner"
-strip --strip-unneeded "$work/$runner_name/openseat-registry-runner"
-install -m 0644 packaging/runner.toml.example packaging/openseat-registry-runner.service \
-    LICENSE NOTICE "$work/$runner_name/"
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
-    -C "$work" -cf - "$runner_name" | gzip -9 -n >"$out/$runner_name.tar.gz"
+runner_args=(--out "$out")
+[ "$skip_build" -eq 0 ] || runner_args+=(--skip-build)
+scripts/build-runner-archive.sh "${runner_args[@]}"
 artefacts+=("$runner_name.tar.gz")
+if [ -n "$runner_arm64" ]; then
+    # Built and run on an arm64 host: here only its name, its contents and
+    # the binary's architecture are read.
+    arm_name="openseat-registry-runner-${version}-aarch64-unknown-linux-musl"
+    [ "$(basename "$runner_arm64")" = "$arm_name.tar.gz" ] ||
+        die "$runner_arm64 is not $arm_name.tar.gz"
+    mkdir -p "$work/runner-arm64"
+    tar -xzf "$runner_arm64" -C "$work/runner-arm64" "$arm_name/openseat-registry-runner"
+    desc="$(file -b "$work/runner-arm64/$arm_name/openseat-registry-runner")" || die "file could not read the arm64 runner"
+    case "$desc" in
+    *"dynamically linked"*) die "the arm64 runner is not statically linked: $desc" ;;
+    *aarch64*) ;;
+    *) die "the arm64 runner is not an aarch64 binary: $desc" ;;
+    esac
+    install -m 0644 "$runner_arm64" "$out/$arm_name.tar.gz"
+    artefacts+=("$arm_name.tar.gz")
+fi
 
 # --- 3. the Debian package ---------------------------------------------------
 pkg="$work/deb"

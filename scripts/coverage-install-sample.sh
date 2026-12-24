@@ -17,17 +17,29 @@
 #     --registry https://registry.example [--repo <org>/<repo>] \
 #     --target ubuntu-24.04-x86_64 --minor 4.5 \
 #     [--sample 50] [--engine podman|docker|host] [--image <ref>] \
-#     [--out install-sample.tsv]
+#     [--sysreqs] [--out install-sample.tsv]
 #
 # --engine host installs into an empty library of this host's R instead of
 # a container (for the tests, and hosts without an engine); it does not
-# prove a clean system. --image defaults to the target's Ubuntu 24.04 R
-# image (rstudio/r-base:<minor>-noble). Each sampled binary is installed
+# prove a clean system. --image defaults to Posit's R image of the target's
+# distribution (rstudio/r-base:<minor>-noble for ubuntu-24.04-x86_64,
+# posit/r-base:<minor>-<distribution> for the others); a container is only
+# run on a host of the target's own architecture. Each sampled binary is installed
 # from the repository the report names for it (the coverage report counts
 # binaries of every active repository); --repo installs every one from that
 # repository instead. The repository must be readable by the container
 # without the admin token: a public repository, or a read token in the URL
 # given as --registry (https://<user>:<read token>@registry.example).
+#
+# --sysreqs first installs, in each container, the system packages the
+# binary's own build recorded (`provenance.sysreqs.packages`), with the
+# target's package manager (apt-get; dnf with EPEL and CRB or PowerTools on
+# Rocky Linux), as a user following the system requirements API would. The
+# container then is not a clean one: the report's header says so, and `ok`
+# means "installs and loads with its recorded system requirements". A
+# binary with no record (an imported one, or one that needs nothing) is
+# installed as without the flag. Not with --engine host, which it would
+# change.
 #
 # Writes a TSV (package, version, ok|needs_system_library|failed, Built
 # line or reason) to --out and stdout, ending with a `# summary:` line of
@@ -37,7 +49,7 @@
 set -euo pipefail
 
 registry="" repo="" target="ubuntu-24.04-x86_64" minor="" sample=50
-engine="podman" image="" out="install-sample.tsv"
+engine="podman" image="" out="install-sample.tsv" sysreqs=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --registry) registry="${2%/}"; shift 2 ;;
@@ -48,6 +60,7 @@ while [ $# -gt 0 ]; do
     --engine) engine="$2"; shift 2 ;;
     --image) image="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
+    --sysreqs) sysreqs=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -57,7 +70,34 @@ if [ -z "$registry" ] || [ -z "$minor" ] || [ -z "${OSR_TOKEN:-}" ]; then
 fi
 case "$engine" in podman|docker|host) ;; *) echo "--engine: podman, docker or host" >&2; exit 2 ;; esac
 command -v jq >/dev/null || { echo "jq is needed to read the report" >&2; exit 2; }
-[ -n "$image" ] || image="docker.io/rstudio/r-base:${minor}-noble"
+if [ "$sysreqs" = 1 ] && [ "$engine" = host ]; then
+  echo "--sysreqs installs system packages: not with --engine host" >&2
+  exit 2
+fi
+# The target's image and how its distribution installs packages ("$@").
+dnf_install='{ rpm -q epel-release || dnf install -y epel-release; } && dnf --enablerepo=BUILDER --setopt=install_weak_deps=False install -y "$@"'
+case "$target" in
+  ubuntu-*) install='apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"' ;;
+  rhel-9-*) install="${dnf_install/BUILDER/crb}" ;;
+  rhel-8-*) install="${dnf_install/BUILDER/powertools}" ;;
+  *) echo "unknown target: $target" >&2; exit 2 ;;
+esac
+if [ -z "$image" ]; then
+  case "$target" in
+    ubuntu-24.04-x86_64) image="docker.io/rstudio/r-base:${minor}-noble" ;;
+    ubuntu-24.04-*) image="docker.io/posit/r-base:${minor}-noble" ;;
+    ubuntu-22.04-*) image="docker.io/posit/r-base:${minor}-jammy" ;;
+    rhel-*) distro="${target#rhel-}"; image="docker.io/posit/r-base:${minor}-rockylinux${distro%%-*}" ;;
+  esac
+fi
+if [ "$engine" != host ]; then
+  arch="$(uname -m)"
+  [ "$arch" != aarch64 ] || arch=arm64
+  if [ "${target##*-}" != "$arch" ]; then
+    echo "$target needs a host of its own architecture; this one is $arch (nothing is emulated)" >&2
+    exit 2
+  fi
+fi
 
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
@@ -69,6 +109,28 @@ mapfile -t picks < <(jq -r --arg t "$target" --arg m "$minor" \
   '.targets[] | select(.target == $t) | .r_minors[] | select(.r_minor == $m)
    | .install_sample[] | "\(.package) \(.version) \(.repository)"' "$report" | head -n "$sample")
 repos_of() { echo "$registry/${repo:-$1}/bin/linux/$target/$minor"; }
+
+# The system packages recorded with the build of one sampled binary, one per
+# line: the published file `<target>/<minor>/<package>_<version>.tar.gz` of
+# the repository, read page by page.
+packages_of() { # packages_of <org/repo> <package> <version>
+  local cursor="" page url
+  while :; do
+    url="$registry/api/v1/orgs/${1%%/*}/repos/${1#*/}/files?package=$2&state=published&limit=500"
+    page="$(curl -fsS -H "Authorization: Bearer $OSR_TOKEN" "$url${cursor:+&cursor=$cursor}")" || return 1
+    jq -r --arg f "$target/$minor/$2_$3.tar.gz" \
+      '.items[] | select(.artifact.filename == $f) | .provenance.sysreqs.packages // [] | .[]' <<<"$page" || return 1
+    cursor="$(jq -r '.next_cursor // ""' <<<"$page")"
+    [ -n "$cursor" ] || return 0
+  done
+}
+# Run in the container: the system packages named after the first four
+# arguments, then the check.
+with_sysreqs='check=$1 repos=$2 pkg=$3 ver=$4; shift 4
+if [ $# -gt 0 ] && ! { '"$install"'; } >/dev/null 2>&1; then
+  printf "failed\tits system requirements did not install: %s\n" "$*"; exit
+fi
+exec Rscript -e "$check" "$repos" "$pkg" "$ver"'
 
 # One package: installed from `repos` into an empty library, compared with
 # the binary served, loaded. Prints `ok<TAB><Built>` or `failed<TAB><why>`.
@@ -102,6 +164,9 @@ else
 fi
 {
   echo "# install sample: $registry/${repo:-<the repository of each binary>}/bin/linux/$target/$minor ($where)"
+  if [ "$sysreqs" = 1 ]; then
+    echo "# --sysreqs: each container first got the system packages recorded with the binary's build; ok means it installs and loads with them, not on a clean system"
+  fi
   echo "# coverage ranking: $source, $date ($scale scale); sampled: ${#picks[@]}; at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$out"
 failed=0 needs=0
@@ -110,6 +175,16 @@ for p in "${picks[@]}"; do
   repos="$(repos_of "$from")"
   if [ "$engine" = host ]; then
     line="$(Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
+  elif [ "$sysreqs" = 1 ]; then
+    if ! names="$(packages_of "${repo:-$from}" "$pkg" "$ver")"; then
+      line="failed	its recorded system requirements could not be read"
+    elif grep -qvE '^[A-Za-z0-9][A-Za-z0-9.+_:-]*$' <<<"${names:-none}"; then
+      line="failed	a recorded system requirement is not a package name"
+    else
+      mapfile -t wanted <<<"$names"
+      [ -n "$names" ] || wanted=()
+      line="$("$engine" run --rm --network=host "$image" sh -c "$with_sysreqs" sh "$check" "$repos" "$pkg" "$ver" "${wanted[@]}" 2>/dev/null | tail -n 1 || true)"
+    fi
   else
     line="$("$engine" run --rm --network=host "$image" Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
   fi

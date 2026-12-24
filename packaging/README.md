@@ -1,13 +1,17 @@
 # Packaging and releases
 
-`scripts/build-release.sh` builds every release artefact from one static
-binary (`x86_64-unknown-linux-musl`, server and admin CLI in one):
+`scripts/build-release.sh` builds every release artefact of the registry
+from one static binary (`x86_64-unknown-linux-musl`, server and admin CLI in
+one), and the build runner's archives beside it
+(`scripts/build-runner-archive.sh`, on a host of each architecture):
 
 | Artefact | For | Runs as |
 |---|---|---|
 | `openseat-registry-<v>-x86_64-unknown-linux-musl.tar.gz` | any x86_64 Linux | whoever starts it (`openseat-registry serve --data <dir>`) |
 | `openseat-registry_<v>_amd64.deb` | Ubuntu 22.04, 24.04 | a systemd dynamic user (`DynamicUser=yes`), started on install |
 | `openseat-registry-<v>-1.x86_64.rpm` | RHEL / Rocky Linux 8, 9 | a systemd dynamic user; enable and start it yourself |
+| `openseat-registry-runner-<v>-x86_64-unknown-linux-musl.tar.gz` | an x86_64 build host | an unprivileged user with rootless podman (`openseat-registry-runner run`) |
+| `openseat-registry-runner-<v>-aarch64-unknown-linux-musl.tar.gz` | an arm64 build host | the same; built and first run on an arm64 host by CI (job `matrix-arm64`), which `release.yml` takes it from |
 | `openseat-registry-<v>-oci.tar` | any OCI runtime | uid 65532, data in the volume `/var/lib/openseat-registry` |
 
 Each artefact has a `.sha256` file, `SHA256SUMS` lists them all, and a
@@ -605,6 +609,14 @@ container (or an `--image` with the target's runtime libraries) and load
 it again, and keep the result with the evidence; state any row left
 unresolved as unverified.
 
+`--sysreqs` does the common case for you: each container first gets the
+system packages recorded with that binary's build
+(`provenance.sysreqs.packages`), as a user following the system
+requirements API would install them. The TSV's header then says so, and
+`ok` means "installs and loads with its recorded system requirements", not
+"on a clean system". Run the sample on a host of the target's own
+architecture.
+
 The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
 sample before the reference run.
@@ -618,12 +630,18 @@ knows eight: `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and `rhel-8`, each
 `config.invalid`.
 
 **What this version builds.** The registry plans, leases, checks and serves
-all eight targets. The runner of this version installs system requirements
-with `apt-get` only and does not report its host's architecture. So an
-arm64 result, built or failed, is refused (it names no platform), and a `rhel-*` package with
-system requirements fails. Real builds have run for `ubuntu-24.04-x86_64`
-only. Leave the other entries out, or `enabled = false`,
-until your runner's release notes say it builds them.
+all eight targets, and the runner builds them: system requirements are
+installed with `apt-get` on Ubuntu and `dnf` on Rocky Linux, and every
+result names the platform it ran on. What has been built is a fixture
+closure of ten small packages on GitHub's hosted runners (CI jobs
+`matrix-x86_64` and `matrix-arm64`, SQLite); it is no reference build, and it
+says nothing about your own hosts. Build a few of your packages on a new
+target before you enable it for users.
+
+A package whose dependency needs a system library does not build yet when
+it does not name that library itself: dependencies are installed from
+source, but only the package's own `SystemRequirements` are installed. It
+fails (`system_requirement`), on every target.
 
 ```toml
 [build]
@@ -645,7 +663,12 @@ enabled = false
 **Images.** Pin the image of the target's own architecture, never a
 multi-arch index: one digest belongs to one target and one R minor, and a
 configuration that uses a digest twice is refused, disabled entries
-included. Do not change the digest of a target and R minor that already has
+included. Posit publishes both: `docker.io/posit/r-base:<minor>-<distro>` is
+the index, and the same tag with `-amd64` or `-arm64` is the one to pin
+(`noble`, `jammy`, `rockylinux9`, `rockylinux8`). The product ships no
+digest: read yours from the registry you pull from, for example with
+`skopeo inspect --format '{{.Digest}}'
+docker://docker.io/posit/r-base:4.5-rockylinux9-arm64`. Do not change the digest of a target and R minor that already has
 binaries. A new digest makes new cache keys, and a binary built under one
 is not published over the file already there (until story 6.7).
 
@@ -657,9 +680,18 @@ on a target whose queue would otherwise hold every slot.
 that wait already stay in the old pool; switching the target off and on
 again moves them.
 
-**Architectures.** A runner only ever leases the targets it is configured
-for, so give an arm64 host's token the arm64 pools only and configure its
-arm64 targets only. The registry does not rely on that. A result, built
+**System requirements on Rocky Linux.** The runner enables EPEL
+(`epel-release`, installed when the image lacks it) and CRB (Rocky 9) or
+PowerTools (Rocky 8) for the install, since the packages the rules name come
+from them. The host must reach the Rocky and EPEL mirrors. The installed
+versions are recorded with each binary (`provenance.sysreqs`, from `rpm
+-qa`); the layer is recorded, not pinned, on every target.
+
+**Architectures.** A runner starts only when its kernel, its podman and
+every target in its configuration are of one architecture; there is no
+switch for that. After each pull it also checks the image's, and a wrong
+one ends the build as an infrastructure failure. Give an arm64 host's token
+the arm64 pools only. The registry does not rely on any of it. A result, built
 or failed, names the platform it ran on (`provenance.engine`, for example
 `podman 5.0.3, rootless, linux/arm64`), and a binary names its own. When
 either is not the target's, the result is refused (`400

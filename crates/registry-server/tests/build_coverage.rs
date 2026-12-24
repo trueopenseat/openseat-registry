@@ -1103,6 +1103,184 @@ fn the_install_sample_names_a_missing_system_library_apart() {
     );
 }
 
+/// Story 6.5 (deferred install-sample-sysreqs, ruling F429): with
+/// `--sysreqs` each sampled binary's container first gets the system
+/// packages its build recorded, by the target's package manager; one with
+/// none gets nothing, one whose packages do not install fails, and the
+/// report says it is not a clean system. The registry, the engine and
+/// what runs in the container are stubs; the engine's runs the command it
+/// is given here.
+#[test]
+fn the_install_sample_installs_recorded_system_requirements_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display().to_string();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        a => a,
+    };
+    let other = if arch == "arm64" { "x86_64" } else { "arm64" };
+    let (ubuntu, rhel) = (format!("ubuntu-22.04-{arch}"), format!("rhel-8-{arch}"));
+    let sample = |p: &str| json!({ "package": p, "version": "1.0", "repository": "default/r" });
+    let targets: Vec<Value> = [&ubuntu, &rhel]
+        .iter()
+        .map(|t| {
+            json!({ "target": t, "r_minors": [{ "r_minor": "4.5",
+                "install_sample": [sample("xmlish"), sample("plain"), sample("broken")] }] })
+        })
+        .collect();
+    std::fs::write(
+        dir.path().join("coverage"),
+        json!({ "ranking": { "date": "2026-12-01", "source": "stub" }, "targets": targets })
+            .to_string(),
+    )
+    .unwrap();
+    // The files of each package, on two pages: another target's build of
+    // the same version first, with other packages.
+    let file = |t: &str, p: &str, packages: Value| {
+        json!({ "artifact": { "filename": format!("{t}/4.5/{p}_1.0.tar.gz") },
+                "provenance": { "sysreqs": { "packages": packages } } })
+    };
+    for (p, on_ubuntu, on_rhel) in [
+        (
+            "xmlish",
+            json!(["libxml2-dev", "zlib1g-dev"]),
+            json!(["libxml2-devel"]),
+        ),
+        ("plain", json!([]), json!([])),
+        ("broken", json!(["nosuch"]), json!(["$(touch /tmp/x)"])),
+    ] {
+        let source = json!({ "artifact": { "filename": format!("{p}_1.0.tar.gz") } });
+        let pages = [
+            json!({ "items": [source, file("ubuntu-24.04-x86_64", p, json!(["wrong"]))], "next_cursor": "2" }),
+            json!({ "items": [file(&ubuntu, p, on_ubuntu), file(&rhel, p, on_rhel)], "next_cursor": null }),
+        ];
+        for (i, page) in pages.iter().enumerate() {
+            std::fs::write(dir.path().join(format!("{p}-{}", i + 1)), page.to_string()).unwrap();
+        }
+    }
+    let stub = |name: &str, body: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stub(
+        "curl",
+        &format!(
+            "for a in \"$@\"; do case \"$a\" in http*) url=\"$a\" ;; esac; done\n\
+             case \"$url\" in\n\
+             */builds/coverage) while [ \"$1\" != -o ]; do shift; done; cp '{d}/coverage' \"$2\" ;;\n\
+             */orgs/default/repos/r/files?package=*) p=\"${{url#*package=}}\"; p=\"${{p%%&*}}\"\n\
+             case \"$url\" in *cursor=2) cat \"{d}/$p-2\" ;; *) cat \"{d}/$p-1\" ;; esac ;;\n\
+             *) exit 22 ;;\n\
+             esac\n"
+        ),
+    );
+    stub(
+        "podman",
+        &format!(
+            "echo \"podman $4\" >> '{d}/calls'\n[ \"$1 $2 $3\" = 'run --rm --network=host' ] || exit 125\nshift 4\nexec \"$@\"\n"
+        ),
+    );
+    for pm in ["apt-get", "dnf"] {
+        stub(
+            pm,
+            &format!(
+                "echo \"{pm} $*\" >> '{d}/calls'\ncase \"$*\" in *nosuch*) exit 100 ;; esac\n"
+            ),
+        );
+    }
+    stub("rpm", "exit 1\n");
+    stub(
+        "Rscript",
+        &format!("echo \"R $4\" >> '{d}/calls'\nprintf 'ok\\tR 4.5.3\\n'\n"),
+    );
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/coverage-install-sample.sh");
+    let run = |target: &str, engine: &str| {
+        let _ = std::fs::remove_file(dir.path().join("calls"));
+        let out = dir.path().join("sample.tsv");
+        let o = std::process::Command::new("bash")
+            .arg(&script)
+            .args(["--registry", "http://reg", "--target", target])
+            .args(["--minor", "4.5", "--engine", engine, "--sysreqs", "--out"])
+            .arg(&out)
+            .env("OSR_TOKEN", "t")
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        (
+            o.status.code().unwrap(),
+            std::fs::read_to_string(&out).unwrap_or_default(),
+            std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (code, tsv, calls, err) = run(&ubuntu, "podman");
+    let image = "podman docker.io/posit/r-base:4.5-jammy";
+    let apt = "apt-get install -y --no-install-recommends";
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            image,
+            "apt-get update",
+            &format!("{apt} libxml2-dev zlib1g-dev"),
+            "R xmlish",
+            image,
+            "R plain",
+            image,
+            "apt-get update",
+            &format!("{apt} nosuch"),
+        ],
+        "{tsv}\n{err}"
+    );
+    assert_eq!(code, 1, "one row failed: {tsv}");
+    assert!(
+        tsv.contains("# --sysreqs: each container first got"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("xmlish\t1.0\tok\t") && tsv.contains("plain\t1.0\tok\t"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("broken\t1.0\tfailed\tits system requirements did not install: nosuch"),
+        "{tsv}"
+    );
+    let (_, tsv, calls, err) = run(&rhel, "podman");
+    let image = "podman docker.io/posit/r-base:4.5-rockylinux8";
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            image,
+            "dnf install -y epel-release",
+            "dnf --enablerepo=powertools --setopt=install_weak_deps=False install -y libxml2-devel",
+            "R xmlish",
+            image,
+            "R plain",
+        ],
+        "{tsv}\n{err}"
+    );
+    assert!(
+        tsv.contains("broken\t1.0\tfailed\ta recorded system requirement is not a package name"),
+        "{tsv}"
+    );
+    // Never on the host itself, and never a target of another architecture.
+    for (target, engine, why) in [
+        (ubuntu.as_str(), "host", "not with --engine host"),
+        (&format!("rhel-9-{other}"), "podman", "nothing is emulated"),
+    ] {
+        let (code, _, calls, err) = run(target, engine);
+        assert_eq!((code, calls.as_str()), (2, ""), "{err}");
+        assert!(err.contains(why), "{err}");
+    }
+}
+
 /// The milliseconds of a `YYYY-MM-DDTHH:MM:SS.mmmZ` time.
 fn ms_of(t: &str) -> i64 {
     let day = registry_types::time::parse_utc_date(&t[..10]).unwrap();

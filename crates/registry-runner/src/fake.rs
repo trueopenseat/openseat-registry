@@ -21,7 +21,7 @@ use std::time::Duration;
 struct Image {
     id: String,
     /// For a committed system-requirements image: when (epoch seconds)
-    /// and what (`dpkg-query -W` lines) it installed.
+    /// and what (name, tab, version lines) it installed.
     created: Option<i64>,
     manifest: String,
     labels: BTreeMap<String, String>,
@@ -75,9 +75,13 @@ pub struct FakeEngine {
     logs: Arc<BTreeMap<String, String>>,
     /// Packages whose build passes its limit (the run ends `timed_out`).
     timeouts: Arc<BTreeSet<String>>,
-    /// The container platform the engine says it runs (`None`: it says
-    /// none, as a runner before story 6.5).
+    /// The container platform the engine says it runs, whatever this host
+    /// is (`None`: `linux/amd64`).
     platform: Option<String>,
+    /// The host's platform, when it is not the engine's.
+    host: Option<String>,
+    /// The platform every image is for, when it is not the engine's.
+    images_for: Option<String>,
     /// The platform a build writes into `Built` (`None`: x86_64 Linux's).
     built_for: Option<String>,
 }
@@ -154,6 +158,24 @@ impl FakeEngine {
             .ends_with("/arm64")
             .then(|| "aarch64-unknown-linux-gnu".to_owned());
         self
+    }
+
+    /// The engine is a client of another machine: the host is `platform`.
+    #[must_use]
+    pub fn on_host(mut self, platform: &str) -> Self {
+        self.host = Some(platform.to_owned());
+        self
+    }
+
+    /// Every image is for `platform`.
+    #[must_use]
+    pub fn images_for(mut self, platform: &str) -> Self {
+        self.images_for = Some(platform.to_owned());
+        self
+    }
+
+    fn platform(&self) -> &str {
+        self.platform.as_deref().unwrap_or(crate::target::AMD64)
     }
 
     /// Builds write `platform` into `Built` whatever the engine says it is
@@ -575,8 +597,25 @@ impl Engine for FakeEngine {
             rootless: true,
             cgroup_limits: false,
             cpu_limit: false,
-            platform: self.platform.clone(),
+            platform: Some(self.platform().to_owned()),
         })
+    }
+
+    fn host_platform(&self) -> Result<String, String> {
+        Ok(self
+            .host
+            .clone()
+            .unwrap_or_else(|| self.platform().to_owned()))
+    }
+
+    fn image_platform(&self, image: &str) -> Result<String, String> {
+        if !self.image_exists(image)? {
+            return Err(format!("no image {image}"));
+        }
+        Ok(self
+            .images_for
+            .clone()
+            .unwrap_or_else(|| self.platform().to_owned()))
     }
 
     fn ensure_image(&self, image: &str) -> Result<(), String> {
@@ -714,19 +753,16 @@ fn fake_id(image: &str, generation: usize) -> String {
     )
 }
 
-/// The packages a system-requirements script installs (its last
-/// `--no-install-recommends` list).
+/// The packages a system-requirements script installs: the list of its last
+/// `install -y`, whichever the package manager.
 fn installed_by(script: &str) -> Vec<String> {
     script
-        .rsplit("--no-install-recommends ")
+        .rsplit(" install -y ")
         .next()
-        .map(|rest| {
-            rest.split(" ||")
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+        .and_then(|rest| rest.split(" ||").next())
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|w| !w.starts_with('-'))
+        .map(str::to_owned)
+        .collect()
 }

@@ -186,9 +186,9 @@ pub struct EngineInfo {
     /// Whether the cgroup cpu controller is (`--cpus` works; story 6.2).
     pub cpu_limit: bool,
     /// The container platform it runs natively (`linux/amd64`,
-    /// `linux/arm64`), when it says so (E06 story 6.5): the registry
-    /// refuses a binary built on another platform than its target's, and
-    /// for an arm64 target one that names none.
+    /// `linux/arm64`; E06 story 6.5): the runner starts only on the
+    /// platform of its targets, and the registry refuses a result from
+    /// another one, or, for an arm64 target, from one that names none.
     pub platform: Option<String>,
 }
 
@@ -226,6 +226,13 @@ pub trait Engine: Send + Sync {
     fn commit(&self, name: &str, image: &str, labels: &[(&str, &str)]) -> Result<(), String>;
     /// The ID (`sha256:<hex>`) of a local image, if it exists.
     fn image_id(&self, image: &str) -> Result<Option<String>, String>;
+    /// The platform (`linux/arm64`) a local image is for (E06 story 6.5).
+    fn image_platform(&self, image: &str) -> Result<String, String>;
+    /// The host's platform as its kernel says it, beside what the engine
+    /// says of itself: the engine may be a client of another machine's.
+    fn host_platform(&self) -> Result<String, String> {
+        crate::target::system_platform()
+    }
     /// The local images labelled `label`, with that label's value.
     fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
         let _ = label;
@@ -372,7 +379,7 @@ impl Engine for CliEngine {
                 c.args([
                     "info",
                     "--format",
-                    "{{.Host.Security.Rootless}} {{.Version.Version}} {{.Host.CgroupControllers}}",
+                    "{{.Host.Security.Rootless}} {{.Version.Version}} {{.Host.CgroupControllers}} {{.Host.OS}}/{{.Host.Arch}}",
                 ]);
                 Ok(podman_info(&output(c)?))
             }
@@ -380,10 +387,13 @@ impl Engine for CliEngine {
                 c.args([
                     "info",
                     "--format",
-                    "{{.ServerVersion}} {{.SecurityOptions}}",
+                    "{{.ServerVersion}} {{.OSType}}/{{.Architecture}} {{.SecurityOptions}}",
                 ]);
                 let text = output(c)?;
-                let (version, options) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+                let mut parts = text.splitn(3, ' ');
+                let version = parts.next().unwrap_or("");
+                let platform = parts.next().and_then(platform_word);
+                let options = parts.next().unwrap_or("");
                 let rootless = options.contains("rootless");
                 Ok(EngineInfo {
                     name: "docker".into(),
@@ -392,7 +402,7 @@ impl Engine for CliEngine {
                     // A rootful daemon owns the cgroup tree.
                     cgroup_limits: !rootless,
                     cpu_limit: !rootless,
-                    platform: None,
+                    platform,
                 })
             }
         }
@@ -548,6 +558,19 @@ impl Engine for CliEngine {
         Ok(Some(format!("sha256:{hex}")))
     }
 
+    fn image_platform(&self, image: &str) -> Result<String, String> {
+        let mut c = self.cmd();
+        c.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Os}}/{{.Architecture}}",
+            image,
+        ]);
+        let text = output(c)?;
+        platform_word(&text).ok_or_else(|| format!("{image} names no platform: {text:?}"))
+    }
+
     fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
         let mut c = self.cmd();
         c.args([
@@ -602,12 +625,20 @@ impl Engine for CliEngine {
     }
 }
 
+/// `<os>/<architecture>` in the one spelling of
+/// [`crate::target::platform_of`]; `None` when either is missing.
+fn platform_word(text: &str) -> Option<String> {
+    let (os, arch) = text.trim().split_once('/')?;
+    (!os.is_empty() && !arch.is_empty()).then(|| crate::target::platform_of(os, arch))
+}
+
 /// `podman info` as formatted by [`CliEngine::info`]:
-/// `<rootless> <version> [<controller> …]`.
+/// `<rootless> <version> [<controller> …] <os>/<arch>`.
 fn podman_info(text: &str) -> EngineInfo {
     let mut words = text.split_whitespace();
     let rootless = words.next() == Some("true");
     let version = words.next().unwrap_or("").to_owned();
+    let platform = text.split_whitespace().last().and_then(platform_word);
     let controllers: Vec<&str> = words
         .flat_map(|w| w.trim_matches(|c| c == '[' || c == ']').split(','))
         .collect();
@@ -617,7 +648,7 @@ fn podman_info(text: &str) -> EngineInfo {
         rootless,
         cgroup_limits: controllers.contains(&"memory") && controllers.contains(&"pids"),
         cpu_limit: controllers.contains(&"cpu"),
-        platform: None,
+        platform,
     }
 }
 
@@ -801,10 +832,36 @@ mod tests {
             ..i
         };
         assert_eq!(on.describe(), "podman 5.0.3, rootless, linux/arm64");
+        let i = podman_info("true 5.0.3 [cpu io memory pids] linux/arm64");
+        assert!(i.cgroup_limits && i.cpu_limit);
+        assert_eq!(i.describe(), "podman 5.0.3, rootless, linux/arm64");
+        let i = podman_info("true 4.9.3 [] linux/amd64");
+        assert_eq!(i.describe(), "podman 4.9.3, rootless, linux/amd64");
         let i = podman_info("true 4.9.3 [memory]");
         assert!(!i.cgroup_limits && !i.cpu_limit);
         let i = podman_info("true 4.9.3 []");
         assert!(!i.cgroup_limits);
+    }
+
+    /// What `podman image inspect` says is asked for and read in one
+    /// spelling; an image that names none is an error, never a guess.
+    #[test]
+    fn an_images_platform_is_what_the_engine_inspects() {
+        for (says, want) in [
+            ("linux/arm64", Some("linux/arm64")),
+            ("linux/x86_64", Some("linux/amd64")),
+            ("/", None),
+            ("", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = fake_cli(
+                dir.path(),
+                &format!(
+                    "exit 9\nelif [ \"$*\" = \"image inspect --format {{{{.Os}}}}/{{{{.Architecture}}}} r@d\" ]; then\necho '{says}'\nelse\nexit 9"
+                ),
+            );
+            assert_eq!(e.image_platform("r@d").ok().as_deref(), want, "{says}");
+        }
     }
 
     /// A stand-in for podman: `run` does what `$FAKE_RUN` says, every

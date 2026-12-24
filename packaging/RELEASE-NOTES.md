@@ -42,8 +42,7 @@
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target. This is the registry side only, tested
-  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  `max_concurrent` per target.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -55,7 +54,27 @@
   failed, from a runner of another architecture than its target's is
   refused and records nothing. See README.md, "Build targets".
 
+- **The build runner builds Rocky Linux and arm64 targets.** On `rhel-*`
+  targets it installs system requirements with `dnf` (EPEL, and CRB or
+  PowerTools, enabled for the install). It reports the platform it runs on,
+  and refuses to start when the host, podman and the configured targets are
+  not of one architecture; an image of another architecture is never run.
+  **A runner configured for another architecture's target, which started
+  before, no longer does.** There is a static runner archive for arm64
+  hosts. CI builds a fixture closure of ten packages on each target on
+  hosted runners; no reference build has run on any of the seven new
+  targets.
+
+- **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
+  recorded system requirements in its container first.
+
 ### Known limitations
+
+- **A package whose dependency needs a system library fails to build**
+  unless its own `SystemRequirements` name that library too: a build
+  installs its dependencies from source, but the system requirements of the
+  package alone. The failure is `system_requirement` and stays in the
+  negative cache. This holds for every target and earlier versions.
 
 - **R binary builds that went dead for infrastructure are retried on a
   schedule** (`[build] retry_after`, default 1 h, doubling per retry up to
