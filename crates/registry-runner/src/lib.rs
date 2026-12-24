@@ -709,6 +709,36 @@ impl Runner {
             Ok(o) => o,
             Err(end) => return end,
         };
+        // What the build ran in, as this runner saw it (F71). A failure
+        // states it too (story 6.5: the registry checks the platform of
+        // either), with no R version: none was read from a binary.
+        let provenance = |r_version: String, sysreqs| Provenance {
+            cache_key: p.cache_key.clone(),
+            target: p.target.clone(),
+            r_minor: p.r_minor.clone(),
+            image: p.image.clone(),
+            image_digest: p.image_digest.clone(),
+            r_version,
+            source_digest: p.source.digest.clone(),
+            deps: p
+                .deps
+                .iter()
+                .map(|d| InstalledDep {
+                    package: d.package.clone(),
+                    version: d.version.clone(),
+                    digest: d.digest.clone(),
+                })
+                .collect(),
+            linking_to: p.linking_to.clone(),
+            sysreqs,
+            log: log_out.clone(),
+            runner: format!(
+                "{} (openseat-registry-runner {})",
+                self.worker,
+                env!("CARGO_PKG_VERSION")
+            ),
+            engine: self.info.describe(),
+        };
         let (status, binary, provenance, failure, posted) = match executed {
             Executed::Built {
                 binary,
@@ -719,7 +749,6 @@ impl Runner {
                     Ok(o) => o,
                     Err(end) => return end,
                 };
-                // What the build ran in, as this runner saw it (F71).
                 let mut sys = p.sysreqs.clone();
                 if let Some(info) = sysreqs {
                     sys.manifest = match self.upload(job, &info.manifest).await {
@@ -734,37 +763,10 @@ impl Runner {
                     ));
                     sys.installed = info.installed;
                 }
-                let prov = Provenance {
-                    cache_key: p.cache_key.clone(),
-                    target: p.target.clone(),
-                    r_minor: p.r_minor.clone(),
-                    image: p.image.clone(),
-                    image_digest: p.image_digest.clone(),
-                    r_version,
-                    source_digest: p.source.digest.clone(),
-                    deps: p
-                        .deps
-                        .iter()
-                        .map(|d| InstalledDep {
-                            package: d.package.clone(),
-                            version: d.version.clone(),
-                            digest: d.digest.clone(),
-                        })
-                        .collect(),
-                    linking_to: p.linking_to.clone(),
-                    sysreqs: sys,
-                    log: log_out.clone(),
-                    runner: format!(
-                        "{} (openseat-registry-runner {})",
-                        self.worker,
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    engine: self.info.describe(),
-                };
                 (
                     BuildStatus::Built,
                     Some(out),
-                    Some(prov),
+                    Some(provenance(r_version, sys)),
                     None,
                     BuildStatusOrRetry::Built,
                 )
@@ -774,7 +776,7 @@ impl Runner {
                 (
                     BuildStatus::Failed,
                     None,
-                    None,
+                    Some(provenance(String::new(), p.sysreqs.clone())),
                     Some(f),
                     BuildStatusOrRetry::Failed(class),
                 )

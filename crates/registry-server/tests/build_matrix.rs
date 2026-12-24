@@ -209,6 +209,23 @@ async fn built(reg: &Reg, token: &str, job: &LeasedJob, engine: &str, platform: 
     }
 }
 
+/// The `failed` result of `job` from a runner with `engine` (`None`: a
+/// runner before 6.5, whose failures say nothing of where they ran).
+async fn failed(reg: &Reg, token: &str, job: &LeasedJob, engine: Option<&str>) -> JobResult {
+    let mut r = built(reg, token, job, engine.unwrap_or_default(), "").await;
+    let result = r.result.as_mut().unwrap().as_object_mut().unwrap();
+    result["status"] = "failed".into();
+    result.remove("binary");
+    result.insert(
+        "failure".into(),
+        json!({ "class": "timeout", "message": "fixture" }),
+    );
+    if engine.is_none() {
+        result.remove("provenance");
+    }
+    r
+}
+
 const X86_BUILT: &str = "x86_64-pc-linux-gnu";
 const ARM_BUILT: &str = "aarch64-unknown-linux-gnu";
 
@@ -373,6 +390,73 @@ async fn results_of_another_platform_are_refused_and_record_nothing() {
             );
             listed(&reg, "internal-r", target, &["acmeutils"]).await;
         }
+        reg.stop().await;
+    }
+}
+
+/// Code review 6.5 E3: a failure from another platform is refused by the
+/// same rule as a built result, so it never enters the negative cache: an
+/// emulated build that fails says nothing about the package. A runner
+/// before 6.5 states no platform with a failure: its failures count for
+/// x86_64 only.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_of_another_platform_never_enter_the_negative_cache() {
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, ""), (ARM, "")]), None).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
+        wait_builds(&reg, 30, |j| j.len() == 2).await;
+        let token = token(&reg, "by-hand").await;
+        let client = HttpLeaseClient::new(&reg.base, &token);
+        let digest = one_digest(&reg, "acmeutils").await;
+        let (amd, arm) = (
+            format!("podman 5.0.3, rootless, {AMD}"),
+            format!("podman 5.0.3, rootless, {ARM64}"),
+        );
+        let unnamed = "podman 5.0.3, rootless";
+        for (target, bad, good) in [
+            (
+                ARM,
+                vec![Some(&amd[..]), Some(unnamed), None],
+                Some(&arm[..]),
+            ),
+            (X86, vec![Some(&arm[..])], None),
+        ] {
+            let job = lease(&client, target).await;
+            for engine in bad {
+                let r = failed(&reg, &token, &job, engine).await;
+                let e = client.result(&job.id, r).await.unwrap_err();
+                assert_eq!(e.code.as_str(), "jobs.result_invalid", "{engine:?}");
+                assert_eq!(e.detail.as_ref().unwrap()["field"], "provenance.engine");
+                let keys = reg.state().builds.keys_of_source(digest).await.unwrap();
+                assert!(!keys.iter().any(|k| k.target == target), "{engine:?}");
+                assert_eq!(
+                    state(&reg.jobs("build").await, target, "acmeutils"),
+                    "leased"
+                );
+            }
+            let r = failed(&reg, &token, &job, good).await;
+            assert_eq!(
+                client.result(&job.id, r).await.unwrap(),
+                ResultStatus::Recorded
+            );
+            let keys = reg.state().builds.keys_of_source(digest).await.unwrap();
+            let k = keys.iter().find(|k| k.target == target).unwrap();
+            assert_eq!(k.state, registry_store::BuildState::Failed, "{target}");
+        }
+        // This version's runner states where a failure ran: from an amd64
+        // host it is refused for arm64, from an arm64 host it is recorded.
+        publish(&reg, "internal-r", "badpkg", "1.0", "").await;
+        wait_builds(&reg, 30, |j| on(j, ARM, "badpkg").len() == 1).await;
+        let digest = one_digest(&reg, "badpkg").await;
+        let (wrong, _w, _) = runner(&reg, "emulating", AMD, &[ARM]).await;
+        let end = wrong.run_once("5s").await.unwrap().unwrap();
+        assert!(
+            matches!(&end, registry_runner::JobEnd::Unposted(e) if e.contains("jobs.result_invalid")),
+            "{end:?}"
+        );
+        let keys = reg.state().builds.keys_of_source(digest).await.unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
         reg.stop().await;
     }
 }

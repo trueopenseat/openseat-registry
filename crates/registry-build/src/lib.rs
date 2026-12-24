@@ -318,20 +318,29 @@ fn result_invalid(field: &str, problem: &str) -> Error {
     .with_detail(json!({ "field": field, "problem": problem }))
 }
 
+/// A result of another platform than its target's (story 6.5), logged: the
+/// job's own `last_error` will only say that its lease expired.
+fn wrong_platform(job: &Job, field: &str, problem: &str) -> Error {
+    tracing::warn!(job = %job.id, key = %job.idempotency_key, holder = job.lease_holder.as_deref().unwrap_or(""), field, problem, event = "build.platform_refused", "a build result of another platform than its target's was refused; check which targets this runner is configured for");
+    result_invalid(field, problem)
+}
+
 fn lease_lost(job: &Job) -> Error {
     Error::new(RegistryCode::JobsLeaseLost, "the lease was lost")
         .with_detail(json!({ "current_fencing": job.fencing }))
 }
 
 /// Whether a runner's `engine` string (`podman 5.0.3, rootless,
-/// linux/arm64`; story 6.5) names the container platform of `arch`. The
-/// third part is absent from runners before 6.5, which built x86_64 only:
-/// accepted there, refused for any other arch.
-fn engine_fits(engine: &str, arch: &str) -> std::result::Result<(), String> {
+/// linux/arm64`; story 6.5) names the container platform of `arch`: one
+/// rule for a built and a failed result. The third part is absent from
+/// runners before 6.5, which built x86_64 only, and so is the whole string
+/// (`None`) from their failed results: accepted there, refused for any
+/// other arch.
+fn engine_fits(engine: Option<&str>, arch: &str) -> std::result::Result<(), String> {
     let wanted = target::container_platform(arch);
-    match engine.split(',').nth(2).map(str::trim) {
+    match engine.and_then(|e| e.split(',').nth(2)).map(str::trim) {
         Some(p) if p == wanted => Ok(()),
-        Some(p) => Err(format!("built on `{p}`, the target is {wanted}")),
+        Some(p) => Err(format!("the engine runs `{p}`, the target is {wanted}")),
         None if arch == "x86_64" => Ok(()),
         None => Err(format!(
             "the engine names no platform, the target is {wanted}"
@@ -1432,6 +1441,16 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
     }
 
+    /// Story 6.5: the platform the runner's engine ran, for a built and a
+    /// failed result alike, must be the target's. A disagreement is the
+    /// runner's fault, never the package's: refused before the key is
+    /// recorded, so it is no failed key (code review 6.5 E3).
+    fn fits_target(&self, job: &Job, p: &BuildPayload, engine: Option<&str>) -> Result<()> {
+        let arch = p.target.rsplit('-').next().unwrap_or("");
+        engine_fits(engine, arch)
+            .map_err(|problem| wrong_platform(job, "provenance.engine", &problem))
+    }
+
     /// A `build` job's `outcome: done` result (build-job.yaml
     /// `BuildResult`), checked against its job: the cache key, outputs
     /// this job uploaded, and a provenance naming the job's image and
@@ -1486,7 +1505,6 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .as_ref()
                     .ok_or_else(|| result_invalid("binary", "required"))?;
                 let digest = self.uploaded(job, bin, "binary").await?;
-                let arch = p.target.rsplit('-').next().unwrap_or("");
                 let prov = r
                     .provenance
                     .as_ref()
@@ -1534,13 +1552,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 if let Some((field, _)) = checks.iter().find(|(_, ok)| !ok) {
                     return Err(result_invalid(field, "does not match the job"));
                 }
-                // Story 6.5: the runner's platform and the binary's own
-                // must be the target's. A disagreement is the runner's
-                // fault, never the package's: refused before the key is
-                // recorded, so it is no failed key.
-                if let Err(problem) = engine_fits(&prov.engine, arch) {
-                    return Err(result_invalid("provenance.engine", &problem));
-                }
+                self.fits_target(job, &p, Some(&prov.engine))?;
+                // Nor may the binary's own platform disagree.
                 let platform = self
                     .repos
                     .read_output(digest, |a| {
@@ -1551,7 +1564,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 if let Some(platform) = platform
                     && !registry_eco_r::platform_fits(&p.target, &platform)
                 {
-                    return Err(result_invalid(
+                    return Err(wrong_platform(
+                        job,
                         "binary",
                         &format!("built for `{platform}`, the target is {}", p.target),
                     ));
@@ -1565,6 +1579,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .failure
                     .as_ref()
                     .ok_or_else(|| result_invalid("failure", "required"))?;
+                // Of a failure's provenance only the engine is read.
+                self.fits_target(job, &p, r.provenance.as_ref().map(|x| x.engine.as_str()))?;
                 key.failure = Some(json!({
                     "class": f.class.as_str(),
                     "message": f.message,
@@ -2146,15 +2162,18 @@ mod tests {
     #[test]
     fn an_engine_must_name_the_targets_platform() {
         for (engine, arch, ok) in [
-            ("podman 5.0.3, rootless, linux/arm64", "arm64", true),
-            ("podman 5.0.3, rootless, linux/amd64", "arm64", false),
-            ("podman 5.0.3, rootless", "arm64", false),
-            ("podman 5.0.3, rootless, ", "arm64", false),
-            ("podman 5.0.3, rootless, linux/amd64", "x86_64", true),
-            ("podman 5.0.3, rootless", "x86_64", true),
-            ("podman 5.0.3, rootless, linux/arm64", "x86_64", false),
+            (Some("podman 5.0.3, rootless, linux/arm64"), "arm64", true),
+            (Some("podman 5.0.3, rootless, linux/amd64"), "arm64", false),
+            (Some("podman 5.0.3, rootless"), "arm64", false),
+            (Some("podman 5.0.3, rootless, "), "arm64", false),
+            (Some("podman 5.0.3, rootless, linux/amd64"), "x86_64", true),
+            (Some("podman 5.0.3, rootless"), "x86_64", true),
+            (Some("podman 5.0.3, rootless, linux/arm64"), "x86_64", false),
+            // A failed result of a runner before 6.5.
+            (None, "arm64", false),
+            (None, "x86_64", true),
         ] {
-            assert_eq!(engine_fits(engine, arch).is_ok(), ok, "{engine} {arch}");
+            assert_eq!(engine_fits(engine, arch).is_ok(), ok, "{engine:?} {arch}");
         }
     }
 
