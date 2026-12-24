@@ -160,6 +160,15 @@ mod tests {
                     "linux/amd64"
                 }
             );
+            // Rocky's rules for RHEL, never `redhat`'s (a subscription).
+            assert_eq!(
+                t.platform.0,
+                if name.starts_with("rhel-") {
+                    "rockylinux"
+                } else {
+                    "ubuntu"
+                }
+            );
             let rules = registry_repo::sysreqs::rules();
             let platform = rules
                 .platform(&t.platform.0, &t.platform.1)
