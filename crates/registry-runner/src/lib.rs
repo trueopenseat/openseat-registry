@@ -1439,6 +1439,7 @@ mod tests {
                 rootless: false,
                 cgroup_limits: true,
                 cpu_limit: true,
+                platform: None,
             })
         }
         fn ensure_image(&self, _: &str) -> Result<(), String> {
