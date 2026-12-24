@@ -1571,32 +1571,23 @@ impl<S: Store + Send + Sync> Repos<S> {
                 "no such file in this repository",
             )
         })?;
-        // E06 story 6.4 (code review 6.4 F2, F3): a name with alternates
-        // (a built binary's) is never an upstream file, so it is resolved
-        // here only, with no first fetch: the first of it and its
-        // alternates the repository holds as a member is served (the
-        // rule the type's render lists by); when none is, the name's own
-        // answer (a quarantine of the built binary names its reason; a
-        // refused alternate stays unnamed: the source fallback applies).
+        // E06 story 6.4 (code review 6.4 F2; ruling F451): a name with
+        // alternates (a built binary's) is never an upstream file, so it is
+        // resolved here only, with no first fetch: the key's binary (of it
+        // and its alternates, the member with the lowest `added_seq`, the
+        // rule the listing uses) is served, or refused with its own answer
+        // (a hold on it is the key's answer: the other never steps in);
+        // when none is a member, the name's own answer (a quarantine of
+        // the built binary names its reason; a refused alternate stays
+        // unnamed: the source fallback applies).
         let alternates = t.alternates(filename);
         if !alternates.is_empty() {
-            for name in std::iter::once(filename.to_owned()).chain(alternates) {
-                if self
-                    .store
-                    .open_member_file(repo.id, &package, version, &name)
-                    .await?
-                    .is_some()
-                {
-                    return self
-                        .lifecycle
-                        .resolve_download(repo, &package, version, &name, range)
-                        .await
-                        .map(|d| Served::Blob(Box::new(d)));
-                }
-            }
+            let name = self
+                .key_file(repo, (&package, version, filename), alternates, None)
+                .await?;
             return self
                 .lifecycle
-                .resolve_download(repo, &package, version, filename, range)
+                .resolve_download(repo, &package, version, &name, range)
                 .await
                 .map(|d| Served::Blob(Box::new(d)));
         }
@@ -1612,9 +1603,10 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// A download from a dated view of `repo` at `seq` (AD-17, AD-30),
-    /// with the type's alternates (E06 story 6.4): the first of the name
-    /// and its alternates that was a member at `seq` is served, so a
-    /// snapshot keeps the bytes it listed; else the name's own answer.
+    /// with the type's alternates (E06 story 6.4, ruling F451): the key's
+    /// binary as of `seq` (of the name and its alternates that were members
+    /// then, the one with the lowest `added_seq`) is served, so a snapshot
+    /// keeps the bytes it listed; else the name's own answer.
     pub(crate) async fn download_at(
         &self,
         repo: &Repository,
@@ -1623,26 +1615,53 @@ impl<S: Store + Send + Sync> Repos<S> {
         range: Option<ByteRange>,
     ) -> Result<Served> {
         let alternates = self.repo_type(repo)?.alternates(filename);
-        if !alternates.is_empty() {
-            for name in std::iter::once(filename.to_owned()).chain(alternates) {
-                if self
-                    .store
-                    .member_file_at(repo.id, package, version, &name, seq)
-                    .await?
-                    .is_some()
-                {
-                    return self
-                        .lifecycle
-                        .resolve_download_at(repo, (package, version, &name), seq, range)
-                        .await
-                        .map(|dl| Served::Blob(Box::new(dl)));
-                }
-            }
-        }
+        let name = if alternates.is_empty() {
+            filename.to_owned()
+        } else {
+            self.key_file(repo, (package, version, filename), alternates, Some(seq))
+                .await?
+        };
         self.lifecycle
-            .resolve_download_at(repo, (package, version, filename), seq, range)
+            .resolve_download_at(repo, (package, version, &name), seq, range)
             .await
             .map(|dl| Served::Blob(Box::new(dl)))
+    }
+
+    /// E06 story 6.4 (ruling F451): the stored name a download of
+    /// `filename` (a name with `alternates`) serves: of it and its
+    /// alternates, the member (open now, or at `seq`) with the lowest
+    /// membership `added_seq` (the name itself on a tie); `filename` when
+    /// none is a member. The listing keeps the same one ([`key_members`]).
+    async fn key_file(
+        &self,
+        repo: &Repository,
+        (package, version, filename): (&str, &str, &str),
+        alternates: Vec<String>,
+        seq: Option<i64>,
+    ) -> Result<String> {
+        let mut first: Option<(i64, String)> = None;
+        for name in std::iter::once(filename.to_owned()).chain(alternates) {
+            let member = match seq {
+                None => {
+                    self.store
+                        .open_member_file(repo.id, package, version, &name)
+                        .await?
+                }
+                Some(seq) => {
+                    self.store
+                        .member_file_at(repo.id, package, version, &name, seq)
+                        .await?
+                }
+            };
+            if let Some(m) = member
+                && first
+                    .as_ref()
+                    .is_none_or(|(added, _)| m.membership.added_seq < *added)
+            {
+                first = Some((m.membership.added_seq, name));
+            }
+        }
+        Ok(first.map_or_else(|| filename.to_owned(), |(_, name)| name))
     }
 
     /// Records that a download of `package` `version` wanted `wanted` (a
@@ -2495,7 +2514,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         pkg: &str,
     ) -> Result<Vec<MemberFileView>> {
         let mut files = Vec::new();
-        for f in self.store.open_member_files(repo.id, pkg).await? {
+        // Ruling F451: the key's binary only, chosen before the gate
+        // filter, so a held first binary leaves its key with nothing.
+        let t = self.repo_type(repo)?;
+        let open = key_members(
+            t.as_ref(),
+            self.store.open_member_files(repo.id, pkg).await?,
+        );
+        for f in open {
+            // Ruling F452: an imported binary is listed only while the
+            // source of its package and version is published or yanked.
+            if !self.import_listed(repo, &f).await? {
+                continue;
+            }
             // A derived file (an E06 binary) is listed only while its
             // source would serve: the gate refuses it otherwise (OQ-21),
             // and while no dependency it was built with is quarantined
@@ -2521,6 +2552,51 @@ impl<S: Store + Send + Sync> Repos<S> {
             files.push(f);
         }
         self.file_views(files, None).await
+    }
+
+    /// Ruling F452: whether the gate lets `f`, a member file of `repo`,
+    /// through as far as an import's source goes: a file that is no
+    /// import (no proxy's, or derived), or one whose source of its package
+    /// and version in `repo` is published or yanked. The gate
+    /// (`registry-lifecycle`), the listings, coverage and the planner read
+    /// the same [`registry_store::ImportRepo::import_source_state`].
+    pub(crate) async fn import_listed(
+        &self,
+        repo: &Repository,
+        f: &registry_store::MemberFile,
+    ) -> Result<bool> {
+        if repo.kind != RepoKind::Proxy {
+            return Ok(true);
+        }
+        let m = &f.membership;
+        Ok(matches!(
+            self.store
+                .import_source_state(repo.id, &m.package, &m.version, &m.filename)
+                .await?,
+            None | Some(DecisionState::Published | DecisionState::Yanked)
+        ))
+    }
+
+    /// The member files of `package` in `repo` open at `seq` as a dated
+    /// listing gives them: the key's binary only (ruling F451), and an
+    /// import only while its source serves (ruling F452).
+    pub(crate) async fn dated_rows(
+        &self,
+        repo: &Repository,
+        package: &str,
+        seq: i64,
+    ) -> Result<Vec<registry_store::MemberFile>> {
+        let t = self.repo_type(repo)?;
+        let mut out = Vec::new();
+        for f in key_members(
+            t.as_ref(),
+            self.store.member_files_at(repo.id, package, seq).await?,
+        ) {
+            if self.import_listed(repo, &f).await? {
+                out.push(f);
+            }
+        }
+        Ok(out)
     }
 
     /// What a render sees of member files: their upload time and, for a
@@ -3361,6 +3437,59 @@ where
             return Ok(out);
         }
     }
+}
+
+/// E06 story 6.4 (ruling F451): a name with alternates and its alternates
+/// are one key. Of each key's files among `files`, only the one with the
+/// lowest membership `added_seq` (the name itself on a tie) is kept: it is
+/// the key's only listed and served binary; the others stay stored and
+/// published, unlisted, until it leaves membership. Run before any gate
+/// filter: a refusal of the first leaves the key with nothing.
+pub(crate) fn key_members(
+    t: &dyn RepoType,
+    files: Vec<registry_store::MemberFile>,
+) -> Vec<registry_store::MemberFile> {
+    let at: BTreeMap<(String, String), usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            (
+                (
+                    f.membership.repo_id.to_string(),
+                    f.membership.filename.clone(),
+                ),
+                i,
+            )
+        })
+        .collect();
+    let mut dropped = vec![false; files.len()];
+    for (i, f) in files.iter().enumerate() {
+        let mut key = vec![i];
+        for a in t.alternates(&f.membership.filename) {
+            if let Some(&j) = at.get(&(f.membership.repo_id.to_string(), a)) {
+                key.push(j);
+            }
+        }
+        if key.len() < 2 {
+            continue;
+        }
+        let first = key
+            .iter()
+            .copied()
+            .min_by_key(|&j| (files[j].membership.added_seq, j != i))
+            .unwrap_or(i);
+        for j in key {
+            if j != first {
+                dropped[j] = true;
+            }
+        }
+    }
+    files
+        .into_iter()
+        .zip(dropped)
+        .filter(|(_, d)| !d)
+        .map(|(f, _)| f)
+        .collect()
 }
 
 #[cfg(test)]

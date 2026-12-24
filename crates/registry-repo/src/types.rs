@@ -1815,12 +1815,15 @@ pub trait RepoType: Send + Sync + 'static {
         false
     }
     /// Native only (E06 story 6.4): the stored file names a download of
-    /// `filename` may serve instead, in order. A name with alternates is
-    /// resolved locally only (never fetched from an upstream): the first
-    /// of the name and its alternates that is a member (of the view) is
-    /// served; when none is, the name's own answer. A type's render must
-    /// list by the same rule. The `cran` type serves an imported binary
-    /// behind the canonical name of a built one. None by default.
+    /// `filename` may serve instead. A name with alternates is resolved
+    /// locally only (never fetched from an upstream). Ruling F451: the
+    /// member with the lowest `added_seq` among the name and its
+    /// alternates (of the view) is the only one listed and served; a
+    /// refusal of that member is the answer. When none is a member, the
+    /// name's own answer. The host drops the others before a render, so
+    /// a render sees at most one file of a key. The `cran` type serves an
+    /// imported binary behind the canonical name of a built one. None by
+    /// default.
     fn alternates(&self, _filename: &str) -> Vec<String> {
         Vec::new()
     }
