@@ -1397,6 +1397,11 @@ pub async fn the_build_scope_follows_the_configuration<S: Store>(s: &S) {
         "the re-armed job keeps its cursor"
     );
     enter(&one, 4).await;
+    assert_eq!(
+        pass().await,
+        (JobState::Queued, is(&one, None, false)),
+        "the pass was cut short: the smaller scope is not planned either"
+    );
     enter(&both, 5).await;
     assert_eq!(
         pass().await,
