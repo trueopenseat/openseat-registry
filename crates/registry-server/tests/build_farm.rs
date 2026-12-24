@@ -487,7 +487,8 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
 async fn crit3_the_cache_key_prevents_rebuilds() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new().failing(&["brokenpkg"]);
-        let (reg, _, text) = start(b, &["4.5"], None, "").await;
+        // Nothing here is about a lease running out.
+        let (reg, _, text) = start_leasing(b, &["4.5"], None, "", "15s").await;
         for r in ["one", "two", "three"] {
             hosted(&reg, r).await;
         }
@@ -977,7 +978,8 @@ async fn crit6_runner_leases_stay_safe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn outputs_belong_to_their_job() {
     for b in backends() {
-        let (reg, _, _) = start(b, &["4.5"], None, "max_output = \"1KiB\"").await;
+        // The job is leased by hand and never renewed.
+        let (reg, _, _) = start_leasing(b, &["4.5"], None, "max_output = \"1KiB\"", "60s").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
