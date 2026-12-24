@@ -17,7 +17,13 @@
 //! - a target's own `max_concurrent`;
 //! - an image replaced under a target: its queued builds are cancelled and
 //!   planned on the new one; a scheduler that lost its lease cancels
-//!   nothing.
+//!   nothing;
+//! - what a pass skipped (yanked, or in a repository not active) is planned
+//!   once it is available again, whichever node takes the unyank or the
+//!   publication (rulings F481, F484);
+//! - a pass's builds are a backlog: after new work and within the budget
+//!   (F482), and a run of the pass is bounded by the builds it queues
+//!   (F483).
 //!
 //! The image digests are made up (`registry.invalid`).
 
@@ -33,6 +39,10 @@ use registry_eco_r::fixture::binary_package_for;
 use registry_runner::Runner;
 use registry_runner::config::RunnerConfig;
 use registry_runner::fake::FakeEngine;
+use registry_store::{
+    BuildRequest, BuildScope, BuildWrite, JobRepo, LeaseRepo, LifecycleRepo, Outbox,
+};
+use registry_types::event::priority;
 use registry_types::time::parse_utc_date;
 use registry_worker_kit::{
     HttpLeaseClient, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob, ResultStatus,
@@ -560,6 +570,8 @@ async fn a_target_switched_off_stops_and_switched_on_goes_on() {
         })
         .await;
         for p in ["retry", "basepkg", "app"] {
+            let j = on(&jobs, ARM, p)[0];
+            assert_eq!(j["priority"], priority::BUILD_CANCELLED, "{j}");
             assert_eq!(state(&jobs, X86, p), "queued", "{p} stays wanted on x86_64");
             let digest = one_digest(&reg, p).await;
             assert!(
@@ -629,6 +641,13 @@ async fn a_target_switched_off_stops_and_switched_on_goes_on() {
         quiet(&reg).await;
         let jobs = reg.jobs("build").await;
         assert!(parked(on(&jobs, ARM, "app")[0]), "on its dependency again");
+        // Ruling F482: queued by publications (60) before; what the pass
+        // queues again is its backlog, what stayed queued is as it was.
+        for p in ["retry", "basepkg", "app", "later"] {
+            for (t, band) in [(ARM, priority::BUILD_BACKLOG), (X86, priority::BUILD)] {
+                assert_eq!(on(&jobs, t, p)[0]["priority"], band, "{p} on {t}");
+            }
+        }
         for (t, p) in [(ARM, "kept"), (ARM, "slow"), (ARM, "badpkg"), (X86, "kept")] {
             assert_eq!(on(&before, t, p), on(&jobs, t, p), "{p} on {t} untouched");
         }
@@ -683,6 +702,23 @@ async fn a_switched_off_targets_requests_are_kept_and_planned_again() {
             out
         };
         assert_eq!(requests(&reg, ARM).await, ["rankone", "ranktwo"]);
+        // A client asks for one of them there.
+        let state_now = reg.state();
+        let repo = {
+            let r = reg.admin_get("/api/v1/orgs/default/repos/cran-proxy").await;
+            r.json()["id"].as_str().unwrap().parse().unwrap()
+        };
+        let mut ob = Outbox::new();
+        ob.build(BuildWrite::Request(BuildRequest {
+            repo,
+            package: "ranktwo".into(),
+            version: "1.0".into(),
+            target: ARM.into(),
+            r_minor: "4.5".into(),
+            tier: "on_demand".into(),
+        }));
+        state_now.store.write_outbox(ob, yesterday).await.unwrap();
+        drop(state_now);
 
         // Off, and ranktwo leaves the ranking.
         std::fs::write(top.path(), "rankone\n").unwrap();
@@ -702,12 +738,20 @@ async fn a_switched_off_targets_requests_are_kept_and_planned_again() {
         .await;
 
         let reg = reg.restart(&text).await;
-        wait_builds(&reg, 30, |j| {
+        let jobs = wait_builds(&reg, 30, |j| {
             ["rankone", "ranktwo"]
                 .iter()
                 .all(|p| state(j, ARM, p) == "queued")
         })
         .await;
+        // Ruling F482: no build of a pass is asked for at a better band
+        // than the backlog's; a ranked one stays below it.
+        for (p, band) in [
+            ("rankone", priority::BUILD_RANKED),
+            ("ranktwo", priority::BUILD_BACKLOG),
+        ] {
+            assert_eq!(on(&jobs, ARM, p)[0]["priority"], band, "{p}");
+        }
         assert_eq!(reg.jobs("build.rank").await.len(), 2, "no new ranking");
         reg.stop().await;
         up.stop();
@@ -846,40 +890,51 @@ async fn a_replaced_image_moves_its_queued_builds() {
     }
 }
 
+/// Takes the scheduler's lease for another process, which holds it for an
+/// hour, and waits until this one's internal workers are stopped.
+async fn stand_down(reg: &Reg) -> registry_store::Lease {
+    use registry_types::time::now_ms;
+    let state = reg.state();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let newer = loop {
+        let store = &state.store;
+        store
+            .release_lease("scheduler", &state.instance, now_ms())
+            .await
+            .unwrap();
+        let got = store
+            .acquire_lease("scheduler", "newer", 3_600_000, now_ms())
+            .await
+            .unwrap();
+        if let Some(l) = got {
+            break l;
+        }
+        assert!(std::time::Instant::now() < until, "the lease never came");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    while state
+        .scheduler_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(std::time::Instant::now() < until, "never stood down");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    newer
+}
+
 /// Code review 6.5 V4: the scheduler applies its scope under its fence. One
 /// that lost the lease cancels nothing a newer one, with another
 /// configuration, planned.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scheduler_that_lost_its_lease_cancels_nothing() {
     use registry_server::scheduler::apply_build_scope;
-    use registry_store::{JobRepo, LeaseRepo, LifecycleRepo};
     use registry_types::time::now_ms;
     use std::sync::atomic::Ordering;
     for b in backends() {
         let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
         let state = reg.state();
-        let until = std::time::Instant::now() + Duration::from_secs(30);
         // Another process takes the lease and holds it for an hour.
-        let newer = loop {
-            let store = &state.store;
-            store
-                .release_lease("scheduler", &state.instance, now_ms())
-                .await
-                .unwrap();
-            let got = store
-                .acquire_lease("scheduler", "newer", 3_600_000, now_ms())
-                .await
-                .unwrap();
-            if let Some(l) = got {
-                break l;
-            }
-            assert!(std::time::Instant::now() < until, "the lease never came");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        while state.scheduler_active.load(Ordering::SeqCst) {
-            assert!(std::time::Instant::now() < until, "never stood down");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let newer = stand_down(&reg).await;
         assert!(state.scheduler_fencing.load(Ordering::SeqCst) < newer.fencing);
         // It wants more, and planned it.
         let cap = registry_worker_kit::build::capability(ARM, "4.5", "sha256:newer");
@@ -917,7 +972,6 @@ async fn a_scheduler_that_lost_its_lease_cancels_nothing() {
 /// of its own instead of being skipped or stopping the pass.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
-    use registry_store::{BuildScope, JobRepo};
     use sqlx::Connection;
     for b in backends() {
         let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
@@ -966,6 +1020,453 @@ async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
         let ob = state.builds.scope_pass(&job).await.unwrap();
         assert!(ob.jobs.is_empty(), "{:?}", ob.jobs);
         assert_eq!(ob.result, job.result, "left as it is");
+        drop(state);
+        reg.stop().await;
+    }
+}
+
+/// The recorded scope, once its pass is over and nothing more is planned.
+async fn pass_done(reg: &Reg, targets: usize) -> BuildScope {
+    let done = |j: &Value| {
+        j["state"] == "done"
+            && j["result"]["complete"] == true
+            && j["result"]["scope"].as_array().map(Vec::len) == Some(targets)
+    };
+    let jobs = reg
+        .wait_jobs("build.scope", |j| j.len() == 1 && done(&j[0]))
+        .await;
+    quiet(reg).await;
+    BuildScope::of(Some(&jobs[0]["result"])).unwrap()
+}
+
+/// Sets `patch` on `repo`.
+async fn patch(reg: &Reg, repo: &str, mut patch: Value) {
+    let path = format!("/api/v1/orgs/default/repos/{repo}");
+    patch["revision"] = reg.admin_get(&path).await.json()["revision"].clone();
+    let r = reg.send_patch(&path, patch).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+}
+
+async fn transition(reg: &Reg, id: &str, t: &str) {
+    let r = reg.transition(id, t).await;
+    assert_eq!(r.status, StatusCode::OK, "{t}: {}", r.json());
+}
+
+/// Ruling F481: what a pass could not plan, because it was yanked or its
+/// repository was read-only or archived, is planned once it is unyanked or
+/// the repository is active again. An unyank in a repository that is not
+/// active is allowed, and waits for the repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_pass_skipped_is_planned_when_it_is_back() {
+    for b in backends() {
+        let one = matrix("", &[(X86, "")]);
+        let two = matrix("", &[(X86, ""), (ARM, "")]);
+        let (reg, _, text) = sched::start_config(b, &one, None).await;
+        for repo in ["internal-r", "frozen", "stored"] {
+            hosted(&reg, repo).await;
+        }
+        publish(&reg, "internal-r", "kept", "1.0", "").await;
+        let yanked = publish(&reg, "internal-r", "yanked", "1.0", "").await;
+        publish(&reg, "frozen", "still", "1.0", "").await;
+        let both = publish(&reg, "frozen", "both", "1.0", "").await;
+        publish(&reg, "stored", "old", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 5).await;
+        transition(&reg, &yanked, "yank").await;
+        transition(&reg, &both, "yank").await;
+        patch(&reg, "frozen", json!({ "state": "read_only" })).await;
+        patch(&reg, "stored", json!({ "state": "archived" })).await;
+
+        let reg = reg.restart(&text.replace(&one, &two)).await;
+        let first = pass_done(&reg, 2).await;
+        let arm = async |reg: &Reg| {
+            quiet(reg).await;
+            let jobs = reg.jobs("build").await;
+            let mut out: Vec<(String, i64)> = jobs
+                .iter()
+                .filter(|j| j["payload"]["target"] == ARM)
+                .map(|j| {
+                    let p = j["payload"]["source"]["package"].as_str().unwrap();
+                    (p.to_owned(), j["priority"].as_i64().unwrap())
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let backlog = |p: &str| (p.to_owned(), priority::BUILD_BACKLOG);
+        let mut want = vec![backlog("kept")];
+        assert_eq!(arm(&reg).await, want, "the rest was not plannable");
+
+        transition(&reg, &yanked, "unyank").await;
+        wait_builds(&reg, 30, |j| on(j, ARM, "yanked").len() == 1).await;
+        want.push(("yanked".to_owned(), priority::BUILD));
+        assert_eq!(arm(&reg).await, want, "planned as a publication is");
+
+        transition(&reg, &both, "unyank").await;
+        assert_eq!(arm(&reg).await, want, "its repository is read-only");
+        // An update that sets no repository active starts no pass.
+        patch(&reg, "internal-r", json!({ "visibility": "private" })).await;
+        patch(&reg, "frozen", json!({ "state": "archived" })).await;
+        patch(&reg, "frozen", json!({ "state": "read_only" })).await;
+        assert_eq!(pass_done(&reg, 2).await, first);
+
+        for (repo, packages) in [("frozen", vec!["both", "still"]), ("stored", vec!["old"])] {
+            let before = pass_done(&reg, 2).await.generation;
+            patch(&reg, repo, json!({ "state": "active" })).await;
+            wait_builds(&reg, 30, |j| {
+                packages.iter().all(|p| on(j, ARM, p).len() == 1)
+            })
+            .await;
+            assert_eq!(pass_done(&reg, 2).await.generation, before + 1, "one pass");
+            want.extend(packages.iter().map(|p| backlog(p)));
+            want.sort();
+            assert_eq!(arm(&reg).await, want, "{repo}");
+        }
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), 10, "nothing is built twice");
+        assert!(
+            on(&jobs, X86, "old")[0]["priority"] == priority::BUILD,
+            "one queued already keeps its band"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Ruling F481, with no pass involved: a source yanked before its plan ran
+/// is planned by its unyank, and so is a package published while a
+/// dependency was yanked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unyank_plans_the_source_and_what_waits_for_it() {
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
+        hosted(&reg, "internal-r").await;
+        let dep = publish(&reg, "internal-r", "basepkg", "1.0", "").await;
+        wait_builds(&reg, 30, |j| j.len() == 1).await;
+        transition(&reg, &dep, "yank").await;
+        publish(&reg, "internal-r", "app", "1.0", "Imports: basepkg\n").await;
+        quiet(&reg).await;
+        assert!(
+            of(&reg.jobs("build").await, "app").is_empty(),
+            "its dependency is yanked"
+        );
+        transition(&reg, &dep, "unyank").await;
+        wait_builds(&reg, 30, |j| of(j, "app").len() == 1).await;
+        quiet(&reg).await;
+
+        // No scheduler: a publication's plan waits until one is back.
+        let newer = stand_down(&reg).await;
+        let quick = publish(&reg, "internal-r", "quick", "1.0", "").await;
+        transition(&reg, &quick, "yank").await;
+        let state = reg.state();
+        let now = registry_types::time::now_ms();
+        state
+            .store
+            .release_lease("scheduler", &newer.holder, now)
+            .await
+            .unwrap();
+        drop(state);
+        reg.wait_jobs("build.plan", |j| {
+            j.iter()
+                .any(|j| j["payload"]["decision_id"] == quick.as_str() && j["state"] == "done")
+        })
+        .await;
+        quiet(&reg).await;
+        assert!(of(&reg.jobs("build").await, "quick").is_empty(), "yanked");
+        transition(&reg, &quick, "unyank").await;
+        wait_builds(&reg, 30, |j| of(j, "quick").len() == 1).await;
+        reg.stop().await;
+    }
+}
+
+/// Ruling F484: a node that has no target yet takes publications and
+/// unyanks after the scheduler's pass for its first target is over. The
+/// recorded scope, not that node's configuration, says whether they are
+/// planned; the scheduler plans them with its own. Ruling F481: so does a
+/// node that read the repository as not active yet. Nothing is queued
+/// where nothing was ever built.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_targets_leaves_no_publication_unplanned() {
+    use registry_types::{RepoState, Transition};
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        let on_text = matrix("", &[(X86, "")]);
+        let (reg, _, text) = sched::start_config(b, none, None).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "early", "1.0", "").await;
+        let mut ids = Vec::new();
+        for (p, off) in [
+            ("late", "quarantine"),
+            ("yanked", "yank"),
+            ("stale", "yank"),
+        ] {
+            ids.push(publish(&reg, "internal-r", p, "1.0", "").await);
+            assert!(
+                reg.jobs("build.plan").await.is_empty(),
+                "a publication queues nothing where nothing is built"
+            );
+            if off == "yank" {
+                transition(&reg, ids.last().unwrap(), off).await;
+            }
+        }
+        transition(&reg, &ids[0], "quarantine").await;
+        quiet(&reg).await;
+        assert!(reg.jobs("build.scope").await.is_empty());
+
+        let reg = reg.restart(&text.replace(none, &on_text)).await;
+        pass_done(&reg, 1).await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), 1, "{jobs:#?}");
+        assert_eq!(of(&jobs, "early").len(), 1);
+
+        // The other node's lifecycle, over the same store.
+        let state = reg.state();
+        let off = registry_build::BuildConfig::default();
+        let other = state
+            .lifecycle()
+            .clone()
+            .publish_jobs(Arc::new(move |repo, d| {
+                registry_build::plan_on_publish(&off, repo, d)
+            }));
+        // This node, with the repository as it was read a moment before it
+        // was set active again.
+        let on = state.builds.config().clone();
+        let stale = state
+            .lifecycle()
+            .clone()
+            .publish_jobs(Arc::new(move |repo, d| {
+                let mut repo = repo.clone();
+                repo.state = RepoState::ReadOnly;
+                registry_build::plan_on_publish(&on, &repo, d)
+            }));
+        let p = registry_types::Principal::bootstrap_admin();
+        for (i, (node, package, t)) in [
+            (&other, "late", Transition::Clear),
+            (&other, "yanked", Transition::Unyank),
+            (&stale, "stale", Transition::Unyank),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = ids[i].parse().unwrap();
+            let d = state.store.decision(id).await.unwrap().unwrap();
+            node.transition(&p, id, t, d.revision, None).await.unwrap();
+            let jobs = wait_builds(&reg, 30, |j| of(j, package).len() == 1).await;
+            assert_eq!(of(&jobs, package)[0]["priority"], priority::BUILD);
+        }
+        drop((other, stale, state));
+        reg.stop().await;
+    }
+}
+
+/// Ruling F482: what only a pass asks for waits behind new publications,
+/// and past the day's budget it is not leased while a publication's build
+/// is. A publication that needs a package of the backlog raises it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passes_backlog_waits_for_new_work_and_the_budget() {
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        // 36 CPU-seconds a day, two CPUs a build.
+        let on_text = matrix("daily_cpu_hours = 0.01\ncpus = 2", &[(X86, "")]);
+        let t0 = parse_utc_date("2030-03-01").unwrap() + 10 * 3_600_000;
+        let (reg, clock, text) = sched::start_config(b, none, Some(t0)).await;
+        hosted(&reg, "internal-r").await;
+        let old = ["old1", "old2", "old3", "old4", "basepkg"];
+        for p in old {
+            publish(&reg, "internal-r", p, "1.0", "").await;
+        }
+        let reg = reg
+            .restart_clocked(&text.replace(none, &on_text), clock.clone())
+            .await;
+        pass_done(&reg, 1).await;
+        let band = |jobs: &[Value], p: &str| on(jobs, X86, p)[0]["priority"].clone();
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), 5);
+        for p in old {
+            assert_eq!(band(&jobs, p), priority::BUILD_BACKLOG, "{p}");
+        }
+        publish(&reg, "internal-r", "app", "1.0", "Imports: basepkg\n").await;
+        publish(&reg, "internal-r", "new", "1.0", "").await;
+        wait_builds(&reg, 30, |j| j.len() == 7).await;
+        quiet(&reg).await;
+        let jobs = reg.jobs("build").await;
+        for p in ["app", "new", "basepkg"] {
+            assert_eq!(band(&jobs, p), priority::BUILD, "{p}");
+        }
+        assert_eq!(band(&jobs, "old1"), priority::BUILD_BACKLOG);
+
+        let token = token(&reg, "by-hand").await;
+        let client = HttpLeaseClient::new(&reg.base, &token);
+        let digest = image(X86).rsplit_once('@').unwrap().1.to_owned();
+        let lease = async |max: u32| {
+            let got = client
+                .lease(LeaseRequest {
+                    kinds: vec!["build".into()],
+                    capabilities: vec![registry_worker_kit::build::capability(X86, "4.5", &digest)],
+                    max,
+                    wait: "1s".into(),
+                    worker: "by-hand".into(),
+                })
+                .await
+                .unwrap();
+            let name = |j: &LeasedJob| {
+                let p = j.payload["source"]["package"].as_str().unwrap();
+                p.to_owned()
+            };
+            let mut names: Vec<String> = got.iter().map(name).collect();
+            names.sort();
+            (got, names)
+        };
+        // Within the budget: new work first, then the backlog.
+        let (first, names) = lease(2).await;
+        assert_eq!(names, ["basepkg", "new"]);
+        let (old, names) = lease(1).await;
+        assert_eq!(names, ["old1"], "nothing new waits: the backlog runs");
+        // Three builds of ten seconds or more on two CPUs each: past the
+        // 36 CPU-seconds.
+        clock.set(registry_types::time::Clock::now(&*clock) + 10_000);
+        for j in first.iter().chain(&old) {
+            client
+                .result(
+                    &j.id,
+                    JobResult {
+                        fencing: j.fencing,
+                        idempotency_key: j.idempotency_key.clone(),
+                        outcome: JobOutcome::Cancelled,
+                        result: None,
+                        error: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(lease(4).await.0.is_empty(), "spent: the backlog waits");
+        publish(&reg, "internal-r", "fresh", "1.0", "").await;
+        wait_builds(&reg, 30, |j| of(j, "fresh").len() == 1).await;
+        assert_eq!(lease(4).await.1, ["fresh"], "a publication's build runs");
+        let jobs = reg.jobs("build").await;
+        for p in ["old2", "old3", "old4"] {
+            assert_eq!(state(&jobs, X86, p), "queued", "{p}");
+        }
+        reg.stop().await;
+    }
+}
+
+/// Ruling F483: a run of the pass plans no further source once it has
+/// queued 200 builds, and always one, however many builds it takes; the
+/// next run goes on after the last source handled, so none is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
+    use registry_build::SCOPE_RUN_BUILDS;
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        let all: Vec<(&str, &str)> = SUPPORTED.iter().map(|t| (*t, "")).collect();
+        let (reg, _, text) = sched::start_config(b, none, None).await;
+        hosted(&reg, "internal-r").await;
+        // Each source with how many packages its plan queues per target:
+        // one over the bound alone, its 25 dependencies, and a chain.
+        let leaves: Vec<String> = (0..25).map(|i| format!("leaf{i:02}")).collect();
+        let wide = format!("Imports: {}\n", leaves.join(", "));
+        let mut sources = vec![(publish(&reg, "internal-r", "wide", "1.0", &wide).await, 26)];
+        for l in &leaves {
+            sources.push((publish(&reg, "internal-r", l, "1.0", "").await, 1));
+        }
+        for i in 0..10 {
+            let imports = match i {
+                0 => String::new(),
+                _ => format!("Imports: chain{}\n", i - 1),
+            };
+            let id = publish(&reg, "internal-r", &format!("chain{i}"), "1.0", &imports).await;
+            sources.push((id, i + 1));
+        }
+        sources.sort();
+        let builds = |(_, closure): &(String, usize)| closure * SUPPORTED.len();
+
+        let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
+        pass_done(&reg, 8).await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), 36 * 8, "every source on every target");
+
+        // The same pass again, run by run.
+        let state = reg.state();
+        let mut job = state
+            .store
+            .job_by_key("build.scope", "build.scope")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pass = BuildScope::of(job.result.as_ref()).unwrap();
+        pass.complete = false;
+        let (mut at, mut alone, mut inside) = (0, false, false);
+        while !pass.complete {
+            assert!(at < sources.len(), "a pass that never ends");
+            job.result = Some(pass.to_json());
+            let ob = state.builds.scope_pass(&job).await.unwrap();
+            pass = BuildScope::of(ob.result.as_ref()).unwrap();
+            let count = |kind: &str| ob.jobs.iter().filter(|j| j.kind == kind).count();
+            assert_eq!(count("build.scope"), usize::from(!pass.complete));
+            let end = match pass.after {
+                Some(id) => {
+                    let id = id.to_string();
+                    1 + sources.iter().position(|(d, _)| *d == id).unwrap()
+                }
+                None => sources.len(),
+            };
+            assert!(end > at, "a run handles one source at least");
+            let run = &sources[at..end];
+            let queued = count("build");
+            assert_eq!(
+                queued,
+                run.iter().map(builds).sum::<usize>(),
+                "none skipped"
+            );
+            let last = builds(run.last().unwrap());
+            assert!(
+                queued - last < SCOPE_RUN_BUILDS,
+                "{queued} builds, {last} of the last source"
+            );
+            assert!(run.len() <= 10);
+            alone |= run.len() == 1 && last >= SCOPE_RUN_BUILDS;
+            inside |= run.len() > 1 && run.len() < 10 && !pass.complete;
+            at = end;
+        }
+        assert_eq!(at, sources.len());
+        assert!(alone, "the source over the bound was a run of its own");
+        assert!(inside, "a run stopped inside its page");
+        drop(state);
+        reg.stop().await;
+    }
+}
+
+/// Ruling F483: sources with nothing to build cost a run only its reads: a
+/// page of them is one run, and the cursor is at its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_with_nothing_to_build_is_one_run() {
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
+        hosted(&reg, "internal-r").await;
+        let mut ids = Vec::new();
+        for i in 0..11 {
+            ids.push(publish(&reg, "internal-r", &format!("pkg{i:02}"), "1.0", "").await);
+        }
+        ids.sort();
+        wait_builds(&reg, 60, |j| j.len() == 11).await;
+        let (x86, _w, _) = runner(&reg, "x86", AMD, &[X86]).await;
+        for _ in 0..11 {
+            x86.run_once("5s").await.unwrap().unwrap();
+        }
+        quiet(&reg).await;
+        let state = reg.state();
+        let row = state.store.job_by_key("build.scope", "build.scope").await;
+        let mut job = row.unwrap().unwrap();
+        let mut pass = BuildScope::of(job.result.as_ref()).unwrap();
+        pass.complete = false;
+        for (after, jobs) in [(Some(ids[9].clone()), 1), (None, 0)] {
+            job.result = Some(pass.to_json());
+            let ob = state.builds.scope_pass(&job).await.unwrap();
+            assert_eq!(ob.jobs.len(), jobs, "only the next run: {:?}", ob.jobs);
+            pass = BuildScope::of(ob.result.as_ref()).unwrap();
+            assert_eq!(pass.after.map(|a| a.to_string()), after);
+            assert_eq!(pass.complete, after.is_none());
+        }
         drop(state);
         reg.stop().await;
     }
