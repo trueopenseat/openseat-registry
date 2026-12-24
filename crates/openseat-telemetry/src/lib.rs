@@ -10,7 +10,12 @@ use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, MeterProvider as 
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Metric names (spine AD-21; E01 owns the first four, E02 the auth
 /// instruments of arch-epic-e02 AD-58).
@@ -570,6 +575,51 @@ pub struct TelemetryConfig {
     pub service_name: String,
     /// JSON lines (default) or human text.
     pub json_logs: bool,
+    /// Count the store's statements and transactions for
+    /// [`store_counts`] (measurement runs only).
+    pub count_store: bool,
+}
+
+/// What the store asked of its database so far in this process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreCounts {
+    /// Statements run, inside transactions and outside. Not counted:
+    /// `BEGIN`, `COMMIT`, and the pool's liveness ping before a connection
+    /// is used again.
+    pub statements: u64,
+    /// Transactions begun.
+    pub transactions: u64,
+}
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static STATEMENTS: AtomicU64 = AtomicU64::new(0);
+static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The store's counts, when this process counts them
+/// ([`TelemetryConfig::count_store`]); never a zero that was not counted.
+pub fn store_counts() -> Option<StoreCounts> {
+    COUNTING.load(Relaxed).then(|| StoreCounts {
+        statements: STATEMENTS.load(Relaxed),
+        transactions: TRANSACTIONS.load(Relaxed),
+    })
+}
+
+/// The store began a transaction (sqlx emits no event for `BEGIN`).
+pub fn store_transaction() {
+    if COUNTING.load(Relaxed) {
+        TRANSACTIONS.fetch_add(1, Relaxed);
+    }
+}
+
+/// Counts the event sqlx emits per statement, whatever the logs show.
+struct CountStore;
+
+impl<S: tracing::Subscriber> Layer<S> for CountStore {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            STATEMENTS.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// Why set-up failed.
@@ -604,15 +654,32 @@ impl Telemetry {
 pub fn init(config: &TelemetryConfig) -> Result<Telemetry, SetupError> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("OPENSEAT_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
-    let _ = if config.json_logs {
-        builder.json().try_init()
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let _ = if config.count_store {
+        // Each layer has a filter of its own: what is counted does not
+        // depend on what is logged, and is not logged for being counted.
+        let logs = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+        let logs = if config.json_logs {
+            logs.json().with_filter(filter).boxed()
+        } else {
+            logs.with_ansi(ansi).with_filter(filter).boxed()
+        };
+        let counted = Targets::new().with_target("sqlx::query", LevelFilter::TRACE);
+        let done = tracing_subscriber::registry()
+            .with(logs)
+            .with(CountStore.with_filter(counted))
+            .try_init();
+        COUNTING.store(done.is_ok(), Relaxed);
+        done.is_ok()
     } else {
-        builder
-            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-            .try_init()
+        let builder = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr);
+        if config.json_logs {
+            builder.json().try_init().is_ok()
+        } else {
+            builder.with_ansi(ansi).try_init().is_ok()
+        }
     };
     let provider = match &config.otlp_endpoint {
         None => None,

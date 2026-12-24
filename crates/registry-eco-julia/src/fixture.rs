@@ -4,6 +4,8 @@
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+pub mod general;
+
 /// One tar member.
 #[derive(Clone, Debug)]
 pub enum Member {
@@ -394,13 +396,17 @@ impl UpstreamRegistry {
 
     /// The registry tarball and its tree hash (`/registry/<uuid>/<hash>`).
     pub fn tarball(&self) -> (String, Vec<u8>) {
-        let files = self.files();
-        let hash = crate::tree::tree_of_files(
-            files
-                .iter()
-                .map(|(p, b)| (p.as_str(), crate::tree::MODE_FILE, b.as_slice())),
-        )
-        .unwrap();
-        (hash, crate::render::tarball(&files).unwrap())
+        packed(&self.files())
     }
+}
+
+/// A registry tarball of `files`, and its tree hash.
+fn packed(files: &std::collections::BTreeMap<String, Vec<u8>>) -> (String, Vec<u8>) {
+    let hash = crate::tree::tree_of_files(
+        files
+            .iter()
+            .map(|(p, b)| (p.as_str(), crate::tree::MODE_FILE, b.as_slice())),
+    )
+    .unwrap();
+    (hash, crate::render::tarball(files).unwrap())
 }
