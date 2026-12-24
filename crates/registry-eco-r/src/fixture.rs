@@ -68,8 +68,15 @@ pub fn raw_package(entries: &[(&str, &[u8])]) -> Vec<u8> {
 /// A binary package as `R CMD INSTALL --build` writes it, built with R
 /// `r_version` (`4.5.0`).
 pub fn binary_package(name: &str, version: &str, r_version: &str) -> Vec<u8> {
+    binary_package_for(name, version, r_version, "")
+}
+
+/// As [`binary_package`], built for `platform` (the second field of
+/// `Built`: `x86_64-pc-linux-gnu`; empty for a package with no compiled
+/// code).
+pub fn binary_package_for(name: &str, version: &str, r_version: &str, platform: &str) -> Vec<u8> {
     let desc = format!(
-        "{}Built: R {r_version}; ; 2026-12-01 00:00:00 UTC; unix\n",
+        "{}Built: R {r_version}; {platform}; 2026-12-01 00:00:00 UTC; unix\n",
         description(name, version, "")
     );
     tar_gz(&[
