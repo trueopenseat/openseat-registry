@@ -13,9 +13,14 @@
 //!   is never listed or served; a required-adapter outage quarantines it
 //!   `scanner_unavailable`; a private proxy is never imported for and no
 //!   request to a source carries a body (INV-10).
-//! - crit 3 and 4: a built binary is served over an imported one for the
-//!   same key, the imported one kept; the coverage report counts both by
+//! - crit 3 and 4 (ruling F451): of a built and an imported binary of one
+//!   key, the first member is listed and served, the other kept unlisted
+//!   until the first leaves membership; a hold on the first leaves the
+//!   key with no binary; the coverage report counts what is served, by
 //!   origin; the planner builds nothing where an import serves.
+//! - Ruling F452: an import is listed and served only while its source is
+//!   published or yanked. Ruling F453: imports are marked in the index,
+//!   and an `openseat` source's marked entries are not imported.
 //! - crit 5: the release notes list each source kind's legal status, and
 //!   no source ships enabled.
 //! - The high-risk check: 100 fixture r-universe binaries with one
@@ -867,14 +872,17 @@ async fn crit2_a_required_adapter_outage_quarantines_an_import_scanner_unavailab
     }
 }
 
-/// Crit 3 and 4 (R9): `appr`'s on-demand build is queued, then its binary
-/// is imported and served; when the build lands, the built binary is listed
-/// and served at the canonical and PPM paths (built over imported), and the
-/// imported one stays published, unlisted. `apps`, imported first, gets no
+/// Crit 3 and 4 (R9; ruling F451): `appr`'s on-demand build is queued,
+/// then its binary is imported and served; when the build lands, the
+/// import, the key's first member, stays listed and served at the
+/// canonical and PPM paths with the same MD5sum, and the built one is
+/// published and kept, unlisted. Once the import leaves membership (a
+/// quarantine), the built one serves. `apps`, imported first, gets no
 /// build when a client's demand plans it (the import saved it). The
-/// coverage report counts both and breaks the share down by origin.
+/// coverage report counts what is served and breaks the share down by
+/// origin.
 #[tokio::test(flavor = "multi_thread")]
-async fn crit3_crit4_built_over_imported_and_coverage_by_origin() {
+async fn crit3_crit4_the_first_member_is_served_and_coverage_by_origin() {
     for b in backends() {
         let up = CranUpstream::start().await;
         for p in ["appr", "apps", "appq"] {
@@ -953,11 +961,21 @@ async fn crit3_crit4_built_over_imported_and_coverage_by_origin() {
             apps
         );
 
-        // The build lands: built over imported.
+        // The build lands (queued before the import): ruling F451, the
+        // first member is the key's only binary. The built one is
+        // published and kept, unlisted; the import stays listed and
+        // served, with the same MD5sum before and after.
+        let index_before =
+            String::from_utf8_lossy(&reg.get(&bin_index("cran")).await.body).into_owned();
+        assert!(
+            index_before.contains(&format!("MD5sum: {}\n", md5_hex(&imported))),
+            "{index_before}"
+        );
         let fake = FakeEngine::new();
         let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
         assert_eq!(sched::run_one(&reg, &runner).await.as_deref(), Some("appr"));
         reg.settle().await;
+        settle(&reg).await;
         let built = reg
             .files("cran", "appr")
             .await
@@ -966,31 +984,27 @@ async fn crit3_crit4_built_over_imported_and_coverage_by_origin() {
             .expect("the built binary");
         assert_eq!(built["state"], "published");
         assert_eq!(built["publish_basis"], "derived");
-        let kept = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
-            .await
-            .unwrap();
-        assert_eq!(kept["state"], "published", "kept: {kept}");
+        let built_digest = {
+            let kept = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+                .await
+                .unwrap();
+            assert_eq!(kept["state"], "published", "kept: {kept}");
+            built["artifact"]["digest"].as_str().unwrap().to_owned()
+        };
         let got = reg.get(&canonical).await;
         assert_eq!(got.status, StatusCode::OK);
-        assert_ne!(got.body, imported, "the built binary is served");
-        assert_eq!(
-            format!("sha256:{}", common::sha256_hex(&got.body)),
-            built["artifact"]["digest"].as_str().unwrap()
-        );
+        assert_eq!(got.body, imported, "the first member is served");
         let ppm = reg
             .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
             .await;
         assert_eq!(ppm.header("x-package-type"), Some("binary"));
-        assert_eq!(ppm.body, got.body);
+        assert_eq!(ppm.body, imported);
         let index = String::from_utf8_lossy(&reg.get(&bin_index("cran")).await.body).into_owned();
         assert_eq!(index.matches("Package: appr\n").count(), 1, "{index}");
-        assert!(
-            index.contains(&format!("MD5sum: {}\n", md5_hex(&got.body))),
-            "{index}"
-        );
-        assert!(!index.contains(&md5_hex(&imported)), "{index}");
+        assert_eq!(index, index_before, "the same listing, MD5sum included");
 
-        // Crit 4: both count, by origin.
+        // Crit 4: what is served counts, by origin (the built binary is
+        // not served, so it does not count).
         let report = reg.admin_get("/api/v1/builds/coverage").await.json();
         let m = &report["targets"][0]["r_minors"][0];
         assert_eq!(m["r_minor"], "4.5", "{report}");
@@ -998,43 +1012,50 @@ async fn crit3_crit4_built_over_imported_and_coverage_by_origin() {
             (m["covered"].as_i64(), m["packages"].as_i64()),
             (Some(2), Some(3))
         );
-        assert_eq!(m["by_origin"]["built"]["covered"], 1, "{m}");
-        assert_eq!(m["by_origin"]["import:ru"]["covered"], 1, "{m}");
+        assert_eq!(m["by_origin"]["built"]["covered"], 0, "{m}");
+        assert_eq!(m["by_origin"]["import:ru"]["covered"], 2, "{m}");
         let share = m["by_origin"]["import:ru"]["share"].as_f64().unwrap();
-        assert!((share - 1.0 / 3.0).abs() < 1e-9, "{m}");
+        assert!((share - 2.0 / 3.0).abs() < 1e-9, "{m}");
         let md = reg
             .admin_get("/api/v1/builds/coverage?format=markdown")
             .await;
         let md = String::from_utf8_lossy(&md.body).into_owned();
         assert!(
-            md.contains("R 4.5 covered by origin: built 1 (33.33 %), import:ru 1 (33.33 %)"),
+            md.contains("R 4.5 covered by origin: built 0 (0.00 %), import:ru 2 (66.67 %)"),
             "{md}"
         );
 
-        // Code review 6.4 (B2, E9, I3, V5a): the built binary is
-        // quarantined next to the published import. The listing and the
-        // path agree: the import is listed and served (it has its own
-        // verdicts), so the key heals with no hand work.
+        // The served one leaves membership (an audited quarantine): the
+        // other takes over, listed and served, on both paths.
+        let first = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+            .await
+            .unwrap();
         let r = reg
-            .transition(built["id"].as_str().unwrap(), "quarantine")
+            .transition(first["id"].as_str().unwrap(), "quarantine")
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        reg.wait_state(built["id"].as_str().unwrap(), "quarantined")
+        reg.wait_state(first["id"].as_str().unwrap(), "quarantined")
             .await;
         reg.settle().await;
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK, "the built binary serves");
+        assert_ne!(got.body, imported);
+        assert_eq!(
+            format!("sha256:{}", common::sha256_hex(&got.body)),
+            built_digest
+        );
         let index = reg
-            .wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&imported)))
+            .wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&got.body)))
             .await;
         assert_eq!(index.matches("Package: appr\n").count(), 1, "{index}");
-        let got = reg.get(&canonical).await;
-        assert_eq!(got.status, StatusCode::OK, "listed, so served");
-        assert_eq!(got.body, imported);
+        assert!(!index.contains(&md5_hex(&imported)), "{index}");
         let ppm = reg
             .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
             .await;
         assert_eq!(ppm.header("x-package-type"), Some("binary"));
-        assert_eq!(ppm.body, imported);
-        // Code review 6.4 (V11): a quarantined import covers nothing.
+        assert_eq!(ppm.body, got.body);
+        // Code review 6.4 (V11): a quarantined import covers nothing; the
+        // built one that now serves counts.
         let apps_import = decision_of(&reg, "cran", "apps", &imported_name("apps", "1.0"))
             .await
             .unwrap();
@@ -1047,8 +1068,295 @@ async fn crit3_crit4_built_over_imported_and_coverage_by_origin() {
         let report = reg.admin_get("/api/v1/builds/coverage").await.json();
         let m = &report["targets"][0]["r_minors"][0];
         assert_eq!(m["covered"], 1, "{m}");
-        assert_eq!(m["by_origin"]["built"]["covered"], 0, "{m}");
-        assert_eq!(m["by_origin"]["import:ru"]["covered"], 1, "{m}");
+        assert_eq!(m["by_origin"]["built"]["covered"], 1, "{m}");
+        assert_eq!(
+            m["by_origin"]["import:ru"]["covered"].as_i64().unwrap_or(0),
+            0,
+            "{m}"
+        );
+        reg.stop().await;
+    }
+}
+
+/// Ruling F451 (and the defect it found): a built binary held for a
+/// dependency next to a published import. While the import is the
+/// key's first member, it is listed and served (the listing and the path
+/// agree). Once the built binary is the first (the import left
+/// membership and came back), a hold on it leaves the key with no binary:
+/// nothing listed, the path refused with the hold, and the import, still
+/// published, does not step in. Clearing the hold serves the built one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_first_binary_leaves_its_key_without_one() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appd", "1.0", "");
+        up.add_package("appr", "1.0", "Imports: appd\n");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appd".into(), "appr".into()]).await;
+        let got = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_eq!(got.header("x-package-type"), Some("source"));
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let canonical = binary_path("cran", "4.5", "appr", "1.0");
+        assert_eq!(reg.get(&canonical).await.body, imported);
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        let mut built = None;
+        for _ in 0..4 {
+            match sched::run_one(&reg, &runner).await.as_deref() {
+                Some("appr") => {
+                    built = Some(());
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(built.is_some(), "{:#?}", reg.jobs("build").await);
+        reg.settle().await;
+        settle(&reg).await;
+        let built = decision_of(
+            &reg,
+            "cran",
+            "appr",
+            &format!("{TARGET}/4.5/appr_1.0.tar.gz"),
+        )
+        .await
+        .expect("the built binary");
+        assert_eq!(built["state"], "published");
+        let appd = decision_of(&reg, "cran", "appd", "appd_1.0.tar.gz")
+            .await
+            .unwrap();
+        let appd = appd["id"].as_str().unwrap().to_owned();
+
+        // The import is first: a hold on the built binary changes nothing
+        // (the defect: the listing gave the import, the path the built
+        // binary's 403).
+        let r = reg.transition(&appd, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&appd, "quarantined").await;
+        reg.settle().await;
+        let index = reg
+            .wait_text(&bin_index("cran"), |t| t.contains("Package: appr\n"))
+            .await;
+        assert!(index.contains(&md5_hex(&imported)), "{index}");
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK, "listed, so served");
+        assert_eq!(got.body, imported);
+        let r = reg.transition(&appd, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&appd, "published").await;
+
+        // The import leaves membership and comes back: the built binary is
+        // the first member now.
+        let first = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+            .await
+            .unwrap();
+        let first = first["id"].as_str().unwrap().to_owned();
+        let r = reg.transition(&first, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&first, "quarantined").await;
+        let r = reg.transition(&first, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&first, "published").await;
+        reg.settle().await;
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_ne!(got.body, imported, "the built binary, first now");
+        let built_body = got.body.clone();
+        let index = reg
+            .wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&built_body)))
+            .await;
+        assert!(!index.contains(&md5_hex(&imported)), "{index}");
+
+        // A hold on the first: the key has no binary.
+        let r = reg.transition(&appd, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&appd, "quarantined").await;
+        reg.settle().await;
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::FORBIDDEN, "the hold is the answer");
+        assert_eq!(got.header("x-openseat-error"), Some("artifact.quarantined"));
+        let ppm = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_ne!(ppm.body, imported, "the import does not step in");
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let r = reg.get(&bin_index("cran")).await;
+            let text = String::from_utf8_lossy(&r.body).into_owned();
+            if !text.contains("Package: appr\n") {
+                break;
+            }
+            assert!(Instant::now() < end, "still listed: {text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let kept = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+            .await
+            .unwrap();
+        assert_eq!(kept["state"], "published", "kept: {kept}");
+        let r = reg.transition(&appd, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&appd, "published").await;
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, built_body);
+        reg.wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&built_body)))
+            .await;
+        reg.stop().await;
+    }
+}
+
+/// Ruling F452: an import is listed and served only while the source of
+/// its package and version is published or yanked. With the source
+/// quarantined, it leaves the binary `PACKAGES`, the canonical path
+/// answers 403 `artifact.quarantined` (reason `source_quarantined`), the
+/// PPM path does not serve it, coverage drops it and the planner may
+/// build the key again; released, it returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_is_held_while_its_source_is_quarantined() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let dir = tempfile::tempdir().unwrap();
+        let (ranking, packages) = (dir.path().join("ranking.csv"), dir.path().join("PACKAGES"));
+        std::fs::write(&ranking, "# source: test\n# date: 2026-12-01\nappr\n").unwrap();
+        std::fs::write(&packages, "Package: appr\nVersion: 1.0\n").unwrap();
+        let build = format!(
+            "{POLICY}\ncoverage = {{ ranking = \"{}\", packages = \"{}\", top = 1 }}",
+            ranking.display(),
+            packages.display()
+        );
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        hour_job_done(&reg).await;
+        let canonical = binary_path("cran", "4.5", "appr", "1.0");
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, imported);
+        let covered = |r: Value| r["targets"][0]["r_minors"][0]["covered"].as_i64();
+        assert_eq!(
+            covered(reg.admin_get("/api/v1/builds/coverage").await.json()),
+            Some(1)
+        );
+        let source = decision_of(&reg, "cran", "appr", "appr_1.0.tar.gz")
+            .await
+            .unwrap();
+        let source = source["id"].as_str().unwrap().to_owned();
+        let r = reg.transition(&source, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&source, "quarantined").await;
+        reg.settle().await;
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::FORBIDDEN);
+        assert_eq!(got.header("x-openseat-error"), Some("artifact.quarantined"));
+        let st = reg.state();
+        let repo =
+            registry_store::RepositoryRepo::repository(&st.store, repo_id(&reg, "cran").await)
+                .await
+                .unwrap()
+                .unwrap();
+        let held = st
+            .lifecycle()
+            .resolve_download(&repo, "appr", "1.0", &imported_name("appr", "1.0"), None)
+            .await
+            .err()
+            .unwrap()
+            .detail
+            .unwrap();
+        assert_eq!(held["reason"], "source_quarantined", "{held}");
+        let ppm = reg
+            .get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        assert_ne!(ppm.body, imported, "the PPM path does not serve it");
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let r = reg.get(&bin_index("cran")).await;
+            let text = String::from_utf8_lossy(&r.body).into_owned();
+            if !text.contains("Package: appr\n") {
+                break;
+            }
+            assert!(Instant::now() < end, "still listed: {text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            covered(reg.admin_get("/api/v1/builds/coverage").await.json()),
+            Some(0)
+        );
+        let kept = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+            .await
+            .unwrap();
+        assert_eq!(kept["state"], "published", "its own decision: {kept}");
+        let r = reg.transition(&source, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&source, "published").await;
+        reg.settle().await;
+        let got = reg.get(&canonical).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, imported);
+        reg.wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(&imported)))
+            .await;
+        assert_eq!(
+            covered(reg.admin_get("/api/v1/builds/coverage").await.json()),
+            Some(1)
+        );
+        reg.stop().await;
+    }
+}
+
+/// Ruling F453: this registry marks the binaries it imported
+/// (`OpenSeat-Origin: import`, built ones unmarked), and an `openseat`
+/// source's marked entries are not imported: of another registry
+/// listing one built and one marked binary, only the built one is asked
+/// for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_openseat_source_gives_only_the_binaries_built_there() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        for p in ["appb", "appm"] {
+            up.add_package(p, "1.0", "");
+        }
+        let src = ImportUpstream::start().await;
+        let dir = common::import_upstream::openseat_dir("4.5");
+        let built = src.add_binary(&dir, "appb", "1.0", "4.5.1");
+        src.add_binary(&dir, "appm", "1.0", "4.5.1");
+        src.mark(&dir, "appm", "1.0", "OpenSeat-Origin: import");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appb".into(), "appm".into()]).await;
+        enable(&reg, "os", "openseat", &src.url, 10).await;
+        hour_job_done(&reg).await;
+        import_now(&reg).await;
+        assert_eq!(src.hits("appb_1.0.tar.gz"), 1, "{:#?}", src.requests());
+        assert_eq!(src.hits("appm_1.0.tar.gz"), 0, "{:#?}", src.requests());
+        assert!(
+            imports(&reg, "")
+                .await
+                .iter()
+                .all(|i| i["filename"].as_str().is_some_and(|f| !f.contains("appm"))),
+            "no record for a skipped entry"
+        );
+        // This registry's index marks the import it now serves.
+        let got = reg.get(&binary_path("cran", "4.5", "appb", "1.0")).await;
+        assert_eq!(got.body, built);
+        let index = reg
+            .wait_text(&bin_index("cran"), |t| t.contains("Package: appb\n"))
+            .await;
+        assert!(
+            index.contains(&format!("MD5sum: {}\n", md5_hex(&built))),
+            "{index}"
+        );
+        assert!(index.contains("\nOpenSeat-Origin: import\n"), "{index}");
         reg.stop().await;
     }
 }
@@ -1573,8 +1881,9 @@ async fn only_the_current_version_of_a_package_is_imported_for() {
 
 /// Code review 6.4 (V5b, INV-3): a dated view keeps the bytes it listed.
 /// The import serves `appr` on a day that then closes; the build lands the
-/// next day. The live path serves the built binary, the day's view still
-/// the imported one, with the imported MD5sum in its `PACKAGES`.
+/// next day. The live path keeps the import (the first member, ruling
+/// F451), and the day's view serves the imported one too, with the
+/// imported MD5sum in its `PACKAGES`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dated_view_keeps_the_imported_binary_it_listed() {
     const DAY: &str = "2030-04-14";
@@ -1605,7 +1914,7 @@ async fn a_dated_view_keeps_the_imported_binary_it_listed() {
         reg.settle().await;
         let got = reg.get(&live).await;
         assert_eq!(got.status, StatusCode::OK);
-        assert_ne!(got.body, imported, "live: the built binary");
+        assert_eq!(got.body, imported, "live: the first member (ruling F451)");
         let dated = live.replace("/default/cran/", &format!("/default/cran@{DAY}/"));
         let got = reg.get(&dated).await;
         assert_eq!(got.status, StatusCode::OK, "{dated}");
@@ -1615,6 +1924,37 @@ async fn a_dated_view_keeps_the_imported_binary_it_listed() {
             .await;
         let index = String::from_utf8_lossy(&index.body).into_owned();
         assert!(index.contains(&md5_hex(&imported)), "{index}");
+
+        // Ruling F451: the next day closes with both binaries members;
+        // its view lists and serves the first one only.
+        const DAY2: &str = "2030-04-15";
+        clock.set(midnight + 48 * HOUR + HOUR / 2);
+        reg.wait_closed(DAY2).await;
+        let at = |p: &str, day: &str| p.replace("/default/cran/", &format!("/default/cran@{day}/"));
+        let got = reg.get(&at(&live, DAY2)).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, imported, "{DAY2}: the first member");
+        let index = reg.get(&at(&bin_index("cran"), DAY2)).await;
+        let index = String::from_utf8_lossy(&index.body).into_owned();
+        assert_eq!(index.matches("Package: appr\n").count(), 1, "{index}");
+        assert!(index.contains(&md5_hex(&imported)), "{index}");
+
+        // Ruling F452: a day that closes with the source quarantined lists
+        // no import of it.
+        let source = decision_of(&reg, "cran", "appr", "appr_1.0.tar.gz")
+            .await
+            .unwrap();
+        let source = source["id"].as_str().unwrap().to_owned();
+        let r = reg.transition(&source, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_state(&source, "quarantined").await;
+        reg.settle().await;
+        const DAY3: &str = "2030-04-16";
+        clock.set(midnight + 72 * HOUR + HOUR / 2);
+        reg.wait_closed(DAY3).await;
+        let index = reg.get(&at(&bin_index("cran"), DAY3)).await;
+        let index = String::from_utf8_lossy(&index.body).into_owned();
+        assert!(!index.contains("Package: appr\n"), "{index}");
         reg.stop().await;
     }
 }

@@ -24,6 +24,8 @@ struct File {
     bytes: Vec<u8>,
     /// What `PACKAGES` says (`None`: no `MD5sum` line).
     md5: Option<String>,
+    /// More stanza lines (`OpenSeat-Origin: import`).
+    extra: Vec<String>,
 }
 
 /// A directory's files by (package, version).
@@ -93,7 +95,16 @@ impl ImportUpstream {
     /// own MD5sum.
     pub fn add(&self, dir: &str, package: &str, version: &str, bytes: Vec<u8>) {
         let md5 = Some(super::cran_upstream::md5_hex(&bytes));
-        self.put(dir, package, version, File { bytes, md5 });
+        self.put(
+            dir,
+            package,
+            version,
+            File {
+                bytes,
+                md5,
+                extra: Vec::new(),
+            },
+        );
     }
 
     /// Lists a binary of R `r_version` (`4.5.1`) for `package` `version`
@@ -112,6 +123,32 @@ impl ImportUpstream {
             .and_then(|d| d.get_mut(&(package.to_owned(), version.to_owned())))
             .expect("a listed file");
         f.bytes = bytes;
+    }
+
+    /// Lists a binary of R `r_version` built for `platform` (the second
+    /// field of `Built`); returns its bytes.
+    pub fn add_binary_for(
+        &self,
+        dir: &str,
+        package: &str,
+        version: &str,
+        r_version: &str,
+        platform: &str,
+    ) -> Vec<u8> {
+        let bytes =
+            registry_eco_r::fixture::binary_package_for(package, version, r_version, platform);
+        self.add(dir, package, version, bytes.clone());
+        bytes
+    }
+
+    /// Adds `line` (`OpenSeat-Origin: import`) to the file's index stanza.
+    pub fn mark(&self, dir: &str, package: &str, version: &str, line: &str) {
+        let mut dirs = self.inner.dirs.lock().unwrap();
+        dirs.get_mut(dir)
+            .and_then(|d| d.get_mut(&(package.to_owned(), version.to_owned())))
+            .expect("a listed file")
+            .extra
+            .push(line.to_owned());
     }
 
     /// Drops the file's `MD5sum` line from the index.
@@ -239,6 +276,9 @@ async fn answer(s: &Inner, method: &str, path: &str, headers: &[(String, String)
             out.push_str(&format!("Package: {p}\nVersion: {v}\n"));
             if let Some(m) = &f.md5 {
                 out.push_str(&format!("MD5sum: {m}\n"));
+            }
+            for l in &f.extra {
+                out.push_str(&format!("{l}\n"));
             }
             out.push('\n');
         }
