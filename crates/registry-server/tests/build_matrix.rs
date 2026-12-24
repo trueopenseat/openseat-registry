@@ -97,6 +97,17 @@ async fn runner(
     platform: &str,
     targets: &[&str],
 ) -> (Runner, tempfile::TempDir, FakeEngine) {
+    let (r, work, fake) = try_runner(reg, name, platform, targets).await;
+    (r.expect("a runner"), work, fake)
+}
+
+/// As [`runner`], or why it does not start.
+async fn try_runner(
+    reg: &Reg,
+    name: &str,
+    platform: &str,
+    targets: &[&str],
+) -> (Result<Runner, String>, tempfile::TempDir, FakeEngine) {
     let fake = FakeEngine::new().on_platform(platform).failing(&["badpkg"]);
     let work = tempfile::tempdir().unwrap();
     let mut text = format!(
@@ -115,8 +126,7 @@ async fn runner(
         client,
         Arc::new(fake.clone()),
         RunnerConfig::parse(&text).unwrap(),
-    )
-    .expect("a runner");
+    );
     (r, work, fake)
 }
 
@@ -457,19 +467,29 @@ async fn failures_of_another_platform_never_enter_the_negative_cache() {
             let k = keys.iter().find(|k| k.target == target).unwrap();
             assert_eq!(k.state, registry_store::BuildState::Failed, "{target}");
         }
-        // This version's runner states where a failure ran: from an amd64
-        // host it is refused for arm64, from an arm64 host it is recorded.
+        // This version's runner does not start on an amd64 host for an
+        // arm64 target, and states where a failure ran: from an arm64 host
+        // it is recorded.
         publish(&reg, "internal-r", "badpkg", "1.0", "").await;
         wait_builds(&reg, 30, |j| on(j, ARM, "badpkg").len() == 1).await;
         let digest = one_digest(&reg, "badpkg").await;
-        let (wrong, _w, _) = runner(&reg, "emulating", AMD, &[ARM]).await;
-        let end = wrong.run_once("5s").await.unwrap().unwrap();
+        let (wrong, _w, _) = try_runner(&reg, "emulating", AMD, &[ARM]).await;
+        let e = wrong.err().expect("refused");
+        assert!(e.contains("never emulated"), "{e}");
+        let keys = reg.state().builds.keys_of_source(digest).await.unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        let (right, _w, _) = runner(&reg, "native", ARM64, &[ARM]).await;
+        let end = right.run_once("5s").await.unwrap().unwrap();
         assert!(
-            matches!(&end, registry_runner::JobEnd::Unposted(e) if e.contains("jobs.result_invalid")),
+            matches!(
+                &end,
+                registry_runner::JobEnd::Posted(_, ResultStatus::Recorded)
+            ),
             "{end:?}"
         );
         let keys = reg.state().builds.keys_of_source(digest).await.unwrap();
-        assert!(keys.is_empty(), "{keys:?}");
+        let k = keys.iter().find(|k| k.target == ARM).unwrap();
+        assert_eq!(k.state, registry_store::BuildState::Failed);
         reg.stop().await;
     }
 }
