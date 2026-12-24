@@ -181,8 +181,8 @@ pub struct MinorReport {
     /// sample.
     pub sample: Vec<(String, String, String)>,
     /// Story 6.4 crit 4: the covered packages by where their served binary
-    /// came from: `built`, or `import:<source>` (the built binary of a
-    /// version is served over an imported one).
+    /// came from: `built`, or `import:<source>` (ruling F451: the store
+    /// gives each key's served binary only, the first member).
     pub by_origin: BTreeMap<String, usize>,
 }
 
@@ -424,12 +424,12 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
         // repository holding it: what the install sample installs.
         let mut covered: BTreeMap<&str, &PublishedBinary> = BTreeMap::new();
         for b in t.binaries.iter().filter(|b| &b.r_minor == minor) {
-            // Story 6.4: of one version, the built binary is the one served.
-            let newer = covered.get(b.package.as_str()).is_none_or(|c| {
-                let order = compare_r_versions(&b.version, &c.version);
-                order.is_gt()
-                    || (order.is_eq() && b.imported_from.is_none() && c.imported_from.is_some())
-            });
+            // Story 6.4 (ruling F451): the binary counted is the one served;
+            // the store gives one per repository and key, so a version
+            // held by two repositories counts the first one's.
+            let newer = covered
+                .get(b.package.as_str())
+                .is_none_or(|c| compare_r_versions(&b.version, &c.version).is_gt());
             if newer {
                 covered.insert(b.package.as_str(), b);
             }
@@ -1095,9 +1095,11 @@ mod tests {
         );
     }
 
-    /// Story 6.4 crit 4: built and imported binaries both cover; a
-    /// version with both counts as built; the report and the evidence give
-    /// the covered share by built and by each import source.
+    /// Story 6.4 crit 4: built and imported binaries both cover; the
+    /// binary counted for a version is the served one the store gives
+    /// (ruling F451: the first member; the first repository's when two
+    /// hold it); the report and the evidence give the covered share by
+    /// built and by each import source.
     #[test]
     fn built_and_imported_binaries_cover_and_are_broken_down_by_origin() {
         let c = coverage_of(
@@ -1113,8 +1115,12 @@ mod tests {
             binary("appa", "1.0", "4.5", "default/cran"),
             imported("appb", "ru"),
             imported("appc", "ppm"),
-            // Both: the built one is served.
-            imported("appa", "ru"),
+            // A second repository's import of a version: the first
+            // repository's binary counts.
+            PublishedBinary {
+                repository: "default/cran-b".to_owned(),
+                ..imported("appa", "ru")
+            },
         ];
         let r = report(&c, &["4.5"], &[], &binaries);
         let m = &r.targets[0].minors[0];

@@ -23,8 +23,14 @@
 //!   staged as a proxied artifact (required scans, policy; never basis
 //!   `derived`: OQ-21) under its own stored name
 //!   (`<target>/<minor>/imported/<pkg>_<ver>.tar.gz`). The canonical and
-//!   PPM-compatible paths serve a built binary first, then the imported
-//!   one (the `cran` type's alternates), whichever is a member.
+//!   PPM-compatible paths serve, of a built and an imported binary of one
+//!   key (the `cran` type's alternates), the one that became a member
+//!   first; the other is kept, unlisted, until the first leaves
+//!   membership, and a hold on the first leaves the key with no binary
+//!   (ruling F451). An import is listed and served only while the source
+//!   of its package and version is published or yanked (ruling F452). An
+//!   `openseat` source's entries marked `OpenSeat-Origin: import` (that
+//!   registry's own imports) are skipped (ruling F453).
 //! - A refusal (bytes that differ from the index's `MD5sum`, or that the
 //!   type refuses) is recorded with the `MD5sum` asked: that source is
 //!   not asked for the file again while its index gives the same one; an
@@ -228,8 +234,9 @@ pub fn check_url(url: &str) -> Result<()> {
 }
 
 /// Whether binaries are imported into `repo`: an active, public `cran`
-/// proxy. A private repository never is (INV-10: no request about its
-/// content leaves for a source).
+/// proxy. A private repository never is: a product choice of story 6.4
+/// (ruling F454). INV-10 itself forbids sending a private repository's
+/// artifacts, and an import sends none.
 pub fn hosts_imports(repo: &Repository) -> bool {
     repo.kind == RepoKind::Proxy
         && repo.repo_type == CRAN
@@ -362,12 +369,30 @@ pub struct SourceInput {
 /// [`Listed::Ambiguous`] when two differ. `None` when the text is not a
 /// DCF document.
 pub fn parse_index(text: &str) -> Option<Index> {
+    parse_index_of(text, false).map(|(index, _)| index)
+}
+
+/// [`parse_index`]; with `built_only` (an `openseat` source, ruling F453)
+/// an entry whose `OpenSeat-Origin` starts with `import` (that registry
+/// imported it) is skipped. Also how many were skipped.
+pub fn parse_index_of(text: &str, built_only: bool) -> Option<(Index, usize)> {
     let paras = dcf::parse(text).ok()?;
     let mut out = Index::new();
+    let mut skipped = 0usize;
     for p in paras {
         let (Some(name), Some(version)) = (p.get("Package"), p.get("Version")) else {
             continue;
         };
+        if built_only
+            && p.get(registry_eco_r::ORIGIN_FIELD).is_some_and(|o| {
+                dcf::one_line(o)
+                    .trim()
+                    .starts_with(registry_eco_r::ORIGIN_IMPORT)
+            })
+        {
+            skipped += 1;
+            continue;
+        }
         let listed = match p.get("MD5sum").map(|m| dcf::one_line(m).trim().to_owned()) {
             Some(m) if !m.is_empty() => Listed::Md5(m),
             _ => Listed::NoChecksum,
@@ -385,7 +410,7 @@ pub fn parse_index(text: &str) -> Option<Index> {
         };
         out.insert(key, merged);
     }
-    Some(out)
+    Some((out, skipped))
 }
 
 /// A repository's claim on the in-process import slot, released on drop.
@@ -782,10 +807,16 @@ impl<S: Store + Send + Sync> Builds<S> {
                 None
             }
             Ok(CondDoc::Doc { body, validators }) => {
-                let Some(index) = parse_index(&String::from_utf8_lossy(&body)) else {
+                let built_only = Kind::parse(&src.kind) == Some(Kind::OpenSeat);
+                let Some((index, skipped)) =
+                    parse_index_of(&String::from_utf8_lossy(&body), built_only)
+                else {
                     tracing::warn!(source = %src.name, %dir, event = "build.import_index_failed", "an import source's binary index is not a PACKAGES document");
                     return None;
                 };
+                if skipped > 0 {
+                    tracing::debug!(source = %src.name, %dir, skipped, event = "build.import_index_skipped", "an OpenSeat source's own imports are not imported");
+                }
                 let index = std::sync::Arc::new(index);
                 if validators.etag.is_some() || validators.last_modified.is_some() {
                     self.indexes
@@ -897,6 +928,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                         version: w.version.clone(),
                         target: target.name.clone(),
                         r_minor: minor.clone(),
+                        source_filename: source_filename(&w.package, &w.version),
                         url: url.clone(),
                         digest: None,
                         outcome: "imported".to_owned(),
@@ -1105,18 +1137,29 @@ impl<S: Store + Send + Sync> Builds<S> {
 
     /// Whether `repo` serves a published imported binary of `package`
     /// `version` for `target` and `minor` (the planner builds none there:
-    /// story 6.4).
+    /// story 6.4): a member whose source of that package and version is
+    /// published or yanked (ruling F452: while it is not, the planner
+    /// builds again).
     pub(crate) async fn serves_imported(
         &self,
         repo: &Repository,
         (package, version, target, minor): (&str, &str, &str, &str),
     ) -> Result<bool> {
         let file = imported_filename(package, version, target, minor);
-        Ok(self
+        if self
             .store
             .open_member_file(repo.id, package, version, &file)
             .await?
-            .is_some())
+            .is_none()
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.store
+                .import_source_state(repo.id, package, version, &file)
+                .await?,
+            Some(registry_types::DecisionState::Published | registry_types::DecisionState::Yanked)
+        ))
     }
 }
 
@@ -1339,5 +1382,25 @@ mod tests {
         assert_eq!(idx[&("b".into(), "1.0".into())], Listed::Md5("bb".into()));
         assert_eq!(idx[&("c".into(), "1.0".into())], Listed::Ambiguous);
         assert_eq!(idx[&("d".into(), "1.0".into())], Listed::Md5("DD".into()));
+    }
+
+    /// Ruling F453: an `openseat` source's entries marked as that
+    /// registry's own imports are skipped; other kinds read every entry.
+    #[test]
+    fn an_openseat_index_gives_only_the_binaries_built_there() {
+        let text = concat!(
+            "Package: a\nVersion: 1.0\nMD5sum: aa\n\n",
+            "Package: b\nVersion: 1.0\nMD5sum: bb\nOpenSeat-Origin: import\n\n",
+            "Package: c\nVersion: 1.0\nMD5sum: cc\nOpenSeat-Origin: import:r-universe\n\n",
+            "Package: d\nVersion: 1.0\nMD5sum: dd\nOpenSeat-Origin: built\n",
+        );
+        let (idx, skipped) = parse_index_of(text, true).unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            idx.keys().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["a", "d"]
+        );
+        let (all, skipped) = parse_index_of(text, false).unwrap();
+        assert_eq!((all.len(), skipped), (4, 0));
     }
 }
