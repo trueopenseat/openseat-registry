@@ -646,10 +646,11 @@ that the upstream still lists) that have none, on each `[[build.targets]]`
 target and R minor. One run of a repository goes at a time across
 replicas (a named lease); before each index read and each file the run
 checks again that the source is still usable and the repository still
-public. A private repository is never imported for, and a request to a
-source is a GET naming a public package version, never an artifact
-(INV-10). Where a source keeps them (the layouts are the documented or
-emulated ones, not yet checked against the live services):
+public. No request to a source carries an artifact (INV-10): each is a GET
+naming a public package version. A private repository is not imported for
+at all in this release; this is a product choice, stricter than INV-10.
+Where a source keeps them (the layouts are the documented or emulated
+ones, not yet checked against the live services):
 
 | kind | binary directory (under the source URL) |
 |---|---|
@@ -659,7 +660,15 @@ emulated ones, not yet checked against the live services):
 
 `<codename>` is PPM's distribution name (`noble` for Ubuntu 24.04). An
 index is read again with a conditional GET (`If-None-Match`,
-`If-Modified-Since`). Each file must match its index's `MD5sum`: a
+`If-Modified-Since`). A registry marks the binaries it imported
+(`OpenSeat-Origin: import` in its binary `PACKAGES`); another OpenSeat
+registry imports only binaries built there, skipping marked entries. An
+older or dishonest registry does not mark its entries: the installation's
+own terms check of that registry covers this. An imported binary whose
+`Built` platform names another arch than its target's is refused
+`cran.binary_mismatch` (an empty platform, a package with no compiled
+code, is accepted). The distribution cannot be read from the file: a
+binary for another distribution in the right directory is not detected. Each file must match its index's `MD5sum`: a
 mismatch (or bytes the type refuses) is refused and recorded with the
 `MD5sum` asked (`GET /api/v1/builds/imports?outcome=refused`), and that
 source is not asked for the file again while its index gives the same
@@ -675,21 +684,31 @@ the run and asked again by the next. At most `[build] import_max` files
 **Built and imported.** An imported binary is stored as
 `<target>/<minor>/imported/<pkg>_<ver>.tar.gz` and served at the
 binary's usual paths (`bin/linux/<target>/<minor>/src/contrib/…` and the
-PPM-compatible ones) while the repository holds no built binary of that
-package version as a member. The listing and the paths follow one rule:
-the built binary if it is a member, else the imported one if it is, else
-nothing (a built binary quarantined next to a published import leaves the
-import listed and served; an import that is not published leaves the PPM
-path to serve the source). These names are never fetched from the CRAN
+PPM-compatible ones). A built and an imported binary of one key (package,
+version, target, R minor) are two stored names, and one rule decides which
+the key serves (ruling F451): the one that became a member first is the
+key's only binary, listed and served. The other is kept, published and
+unlisted, and serves only after the first leaves membership through an
+audited quarantine, rejection or purge. A hold on the first (a dependency
+quarantined, its source quarantined) leaves the key with no binary:
+nothing is listed for it, the binary path answers the hold, and clients
+install the source; the other does not step in. So the bytes at a served
+path change only with an audited decision. An admin who quarantines one
+binary of a key for its content should quarantine the other too, or the
+source. An imported binary is listed and served only while the source of
+its package and version in the repository is published or yanked (ruling
+F452): with the source quarantined it answers `403 artifact.quarantined`
+(`detail.reason: "source_quarantined"`), as a built binary does; it is
+matched to the source by package and version only, and its bytes are gated
+by their own verdicts. An import that is not published leaves the PPM path
+to serve the source. These names are never fetched from the CRAN
 upstream: an imported binary is served with the upstream down. A dated
-view serves what it listed that day. A built binary of the same key takes
-over the listing and the paths; the imported one stays published,
-unlisted. Removing a target or an R minor from `[[build.targets]]` stops
-its imports, and leaves the binaries already imported listed and served,
-as it does for built ones. A build is not
-planned where the repository already serves an imported binary
-(`build.import_skipped` in the log). The coverage report counts both,
-with `by_origin` per R minor (`built`, `import:<source>`).
+view lists and serves the key's binary of its day. Removing a target or an
+R minor from `[[build.targets]]` stops its imports, and leaves the binaries
+already imported listed and served, as it does for built ones. A build is
+not planned where the repository already serves an imported binary
+(`build.import_skipped` in the log). The coverage report counts the binary
+each key serves, with `by_origin` per R minor (`built`, `import:<source>`).
 
 ## CI
 

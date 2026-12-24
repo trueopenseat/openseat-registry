@@ -148,11 +148,21 @@
   checksum: `binary.import_refused`; an entry with no checksum is skipped;
   an admin clears refusals with `DELETE /api/v1/builds/imports`, audited
   `binary.import_reset`) and stages it through the full gate: required
-  scans, policy, never basis `derived`. A built binary is
-  served over an imported one of the same package, version, target and R
-  minor; the imported one is kept, unlisted. Private repositories are never
-  imported for. The coverage report breaks its share down by origin
-  (`by_origin`). New keys `[build] import_max` (default 1000 files a run)
+  scans, policy, never basis `derived`. Of a built and an imported binary
+  of the same package, version, target and R minor, the one that became a
+  member first is the only one listed and served; the other is kept,
+  unlisted, and serves only after the first leaves membership through an
+  audited quarantine, rejection or purge. A hold on the first leaves the
+  key with no binary (clients install the source); the other does not
+  step in. An import is listed and served only while the source of its
+  package and version is published or yanked (a quarantined source:
+  `403 artifact.quarantined`, reason `source_quarantined`). Imported
+  binaries carry `OpenSeat-Origin: import` in the binary `PACKAGES`, and
+  an `openseat` source's marked entries are not imported. An imported
+  binary built for another arch is refused `cran.binary_mismatch`.
+  Private repositories are not imported for (a product choice, stricter
+  than INV-10). The coverage report counts the binary each key serves and
+  breaks its share down by origin (`by_origin`). New keys `[build] import_max` (default 1000 files a run)
   and `[build] import_stall` (default 60 s: a file that sends no byte for
   that long is given up for the run).
   See README.md, "Binary import".
