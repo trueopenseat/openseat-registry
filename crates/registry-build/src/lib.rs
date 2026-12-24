@@ -25,8 +25,8 @@
 //!   as a derived artifact ([`Builds::publish_key`]).
 //! - One predicate ([`scope`]) says whether a build is wanted by the
 //!   configuration now. Queued builds that left it are cancelled
-//!   ([`Builds::cancel_out_of_scope`]), and when it grows the published
-//!   sources are planned again ([`Builds::scope_pass`]).
+//!   ([`Builds::enter_scope`]), and when it grows the published sources are
+//!   planned again ([`Builds::scope_pass`]).
 
 pub mod coverage;
 pub mod deps;
@@ -41,8 +41,8 @@ use registry_eco_r::{compare_r_versions, source_filename};
 use registry_repo::{Repos, sysreqs};
 use registry_store::kinds::{build_job, build_plan_job, build_replan_job, build_requested_job};
 use registry_store::{
-    Blob, BuildDep, BuildKey, BuildRequest, BuildState, BuildWrite, Decision, Job, NewJob, Outbox,
-    Repository, Store,
+    Blob, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildWrite, Decision, Job,
+    NewJob, Outbox, Repository, Store,
 };
 use registry_types::event::priority;
 use registry_types::id::{DecisionId, RepoId};
@@ -341,47 +341,6 @@ fn engine_fits(engine: &str, arch: &str) -> std::result::Result<(), String> {
 
 /// Sources one `build.scope` run plans.
 const SCOPE_PAGE: i64 = 10;
-
-/// The state of the `build.scope` pass, kept as its job's result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ScopePass {
-    /// The scope it plans for (each target, R minor and image digest).
-    scope: Vec<String>,
-    /// The last source planned, while unfinished.
-    after: Option<DecisionId>,
-    complete: bool,
-}
-
-impl ScopePass {
-    fn done(scope: Vec<String>) -> Self {
-        Self {
-            scope,
-            after: None,
-            complete: true,
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "scope": self.scope,
-            "after": self.after.map(|a| a.to_string()),
-            "complete": self.complete,
-        })
-    }
-
-    fn of(result: Option<&Value>) -> Option<Self> {
-        let r = result?;
-        Some(Self {
-            scope: r["scope"]
-                .as_array()?
-                .iter()
-                .filter_map(|s| s.as_str().map(str::to_owned))
-                .collect(),
-            after: r["after"].as_str().and_then(|a| a.parse().ok()),
-            complete: r["complete"].as_bool()?,
-        })
-    }
-}
 
 /// What to do with a build job after its result was accepted.
 #[derive(Clone, Debug, PartialEq)]
@@ -2014,74 +1973,49 @@ impl<S: Store + Send + Sync> Builds<S> {
         }))
     }
 
-    /// Story 6.5 (R11): every build waiting for a lease whose target, R
-    /// minor or image is not in scope now is cancelled: dead with
-    /// `build.out_of_scope`, no key recorded, never a failure. A leased one
-    /// finishes. Under the scheduler's `fence`, so a scheduler that lost
-    /// its lease cancels nothing a newer one planned.
-    pub async fn cancel_out_of_scope(
+    /// Story 6.5 (R11): the configuration's scope is the one in force. Every
+    /// build waiting for a lease outside it is cancelled (dead with
+    /// `build.out_of_scope`, no key recorded, never a failure; a leased one
+    /// finishes), and when it grew the `build.scope` pass is queued: one
+    /// transaction, under the scheduler's `fence`, so a scheduler that lost
+    /// its lease changes nothing a newer one planned. How many were
+    /// cancelled, and whether the pass was queued.
+    pub async fn enter_scope(
         &self,
         fence: Option<registry_store::Fence<'_>>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         Ok(self
             .store
-            .cancel_queued_builds(&self.cfg.scope_text(), fence, self.clock.now())
+            .enter_build_scope(&self.cfg.scope_text(), fence, self.clock.now())
             .await?)
     }
 
-    /// The `build.scope` job, when the last finished pass did not plan for
-    /// the scope as it is now and none is waiting or running; `None` too
-    /// where nothing was ever built and nothing is configured.
-    pub async fn scope_job(&self) -> Result<Option<NewJob>> {
-        let due = match self
-            .store
-            .job_by_key(
-                registry_types::event::kind::BUILD_SCOPE,
-                registry_store::kinds::BUILD_SCOPE_KEY,
-            )
-            .await?
-        {
-            None => self.cfg.builds(),
-            Some(j) => {
-                matches!(j.state, JobState::Done | JobState::Dead)
-                    && !ScopePass::of(j.result.as_ref())
-                        .is_some_and(|p| p.complete && p.scope == self.cfg.scope_text())
-            }
-        };
-        Ok(due.then(registry_store::kinds::build_scope_job))
-    }
-
-    /// `build.scope` (story 6.5): plans the published sources again for a
-    /// scope that grew since the last finished pass: a page of them, in id
-    /// order, then the job again for the next page. Planning is idempotent
-    /// (a built or failed key is left as it is; a cancelled build is queued
-    /// again), and a source published meanwhile is planned by its own
-    /// publication. A scope that only shrank is recorded and plans
-    /// nothing. The pass (its scope, its cursor, whether it finished) is
-    /// the job's result, written in the commit that queues the page's
-    /// builds, so one cut short goes on where it was.
+    /// `build.scope` (story 6.5): plans a page of the published sources, in
+    /// id order, for a scope that grew ([`Self::enter_scope`]), then queues
+    /// itself for the next. Planning is idempotent (a built or failed key
+    /// is left as it is; a cancelled build is queued again), and a source
+    /// published meanwhile is planned by its own publication. The cursor is
+    /// written in the commit that queues the page's builds, so a pass cut
+    /// short goes on where it was. A state of another configuration's scope
+    /// is left alone: the acting scheduler's next sweep records its own.
     pub async fn scope_pass(&self, job: &Job) -> Result<Outbox> {
-        let scope = self.cfg.scope_text();
-        let last = ScopePass::of(job.result.as_ref());
         let mut ob = Outbox::new();
-        let after = match last {
-            Some(p) if p.scope == scope && !p.complete => p.after,
-            Some(p) if p.complete && scope.iter().all(|s| p.scope.contains(s)) => {
-                ob.result = Some(ScopePass::done(scope).to_json());
-                return Ok(ob);
-            }
-            _ => None,
+        let state = BuildScope::of(job.result.as_ref());
+        let Some(mut pass) = state.filter(|p| !p.complete && p.scope == self.cfg.scope_text())
+        else {
+            ob.result = job.result.clone();
+            return Ok(ob);
         };
-        if after.is_none() {
+        if pass.after.is_none() {
             tracing::info!(
-                builds = scope.len(),
+                builds = pass.scope.len(),
                 event = "build.scope_grew",
                 "more is built now; the published sources are planned again"
             );
         }
         let page = self
             .store
-            .plannable_sources(CRAN, after, SCOPE_PAGE)
+            .plannable_sources(CRAN, pass.after, SCOPE_PAGE)
             .await?;
         for id in &page {
             let Some((d, repo, a)) = self.published_source(*id).await? else {
@@ -2099,20 +2033,12 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         let full = i64::try_from(page.len()).unwrap_or(i64::MAX) >= SCOPE_PAGE;
-        ob.result = Some(
-            match page.last().filter(|_| full) {
-                Some(id) => {
-                    ob.job(registry_store::kinds::build_scope_job());
-                    ScopePass {
-                        scope,
-                        after: Some(*id),
-                        complete: false,
-                    }
-                }
-                None => ScopePass::done(scope),
-            }
-            .to_json(),
-        );
+        pass.after = page.last().copied().filter(|_| full);
+        pass.complete = pass.after.is_none();
+        if !pass.complete {
+            ob.job(registry_store::kinds::build_scope_job());
+        }
+        ob.result = Some(pass.to_json());
         Ok(ob)
     }
 

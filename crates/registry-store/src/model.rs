@@ -401,6 +401,44 @@ pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
 /// again when it is planned again.
 pub const BUILD_OUT_OF_SCOPE: &str = "build.out_of_scope";
 
+/// The state of the installation's `build.scope` pass (E06 story 6.5),
+/// kept as its job's result: which builds the configuration of the acting
+/// scheduler wants, and how far the published sources were planned for
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildScope {
+    /// The capability of each build in scope (target, R minor, image),
+    /// sorted.
+    pub scope: Vec<String>,
+    /// The last source decision planned, while unfinished.
+    pub after: Option<DecisionId>,
+    /// Every published source was planned for `scope` or a wider one.
+    pub complete: bool,
+}
+
+impl BuildScope {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "scope": self.scope,
+            "after": self.after.map(|a| a.to_string()),
+            "complete": self.complete,
+        })
+    }
+
+    pub fn of(result: Option<&Value>) -> Option<Self> {
+        let r = result?;
+        Some(Self {
+            scope: r["scope"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
+            after: r["after"].as_str().and_then(|a| a.parse().ok()),
+            complete: r["complete"].as_bool()?,
+        })
+    }
+}
+
 /// A build scheduler write of an outbox (E06 story 6.2; migration 0021).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildWrite {

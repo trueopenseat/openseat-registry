@@ -636,17 +636,27 @@ pub trait BuildRepo: Send + Sync {
         finished_at: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// E06 story 6.5: every `build` job waiting for a lease (queued, parked
-    /// or waiting for a retry) whose capability is not one of `in_scope`
-    /// goes dead now with `build.out_of_scope`, no key recorded, and its
-    /// waits are dropped; leased ones are left to finish. One transaction,
-    /// under the scheduler's `fence` when given. How many were cancelled.
-    fn cancel_queued_builds(
+    /// E06 story 6.5: the acting scheduler's configuration wants the builds
+    /// of these capabilities (sorted) and no others. In one transaction,
+    /// under the scheduler's `fence` when given:
+    ///
+    /// - every `build` job waiting for a lease (queued, parked or waiting
+    ///   for a retry) with another capability goes dead with
+    ///   `build.out_of_scope`, no key recorded, its waits dropped; leased
+    ///   ones are left to finish;
+    /// - the scope is recorded as the `build.scope` job's state
+    ///   ([`crate::BuildScope`]). One that only shrank stays complete; one
+    ///   that grew starts at the first source, and the job is queued.
+    ///
+    /// Both at once, so whatever is cancelled is planned again when its
+    /// target comes back, however short the time between. Returns how many
+    /// were cancelled and whether the job was queued.
+    fn enter_build_scope(
         &self,
         in_scope: &[String],
         fence: Option<crate::model::Fence<'_>>,
         now: Millis,
-    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    ) -> impl Future<Output = StoreResult<(u64, bool)>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
     /// be planned for, in id order after `after`, at most `limit`: every one
     /// of an active hosted `repo_type` repository, and in an active proxy

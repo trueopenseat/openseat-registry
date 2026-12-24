@@ -5,10 +5,11 @@
 use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
 use crate::model::{
     BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, Blob, BuildAttemptCount, BuildDep, BuildKey,
-    BuildRequest, BuildState, BuildSubject, BuildTriage, BuildWrite, Fence, Outbox, PARKED,
-    PublishedBinary,
+    BuildRequest, BuildScope, BuildState, BuildSubject, BuildTriage, BuildWrite, Fence, Outbox,
+    PARKED, PublishedBinary,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
+use registry_types::event::kind;
 use registry_types::id::{DecisionId, JobId, RepoId};
 use registry_types::{DecisionState, Digest, JobState, Millis, Principal, PrincipalKind};
 use serde_json::{Value, json};
@@ -166,6 +167,63 @@ async fn subject(
     .await
     .map_err(map_error)?;
     Ok(())
+}
+
+/// Records `scope` as the `build.scope` job's state and queues the job when
+/// sources are to be planned for it (whether it was).
+async fn record_scope(
+    tx: &mut Transaction<'static, Any>,
+    scope: &[String],
+    now: Millis,
+) -> StoreResult<bool> {
+    let row =
+        sqlx::query("SELECT state, result FROM jobs WHERE kind = $1 AND idempotency_key = $2")
+            .bind(kind::BUILD_SCOPE)
+            .bind(crate::kinds::BUILD_SCOPE_KEY)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_error)?;
+    if row.is_none() && scope.is_empty() {
+        // Nothing was ever built here.
+        return Ok(false);
+    }
+    let state: Option<String> = row.as_ref().map(|r| get(r, "state")).transpose()?;
+    let result = match &row {
+        Some(r) => json_opt(r, "result")?,
+        None => None,
+    };
+    let last = BuildScope::of(result.as_ref());
+    if let Some(l) = last.as_ref().filter(|l| l.scope == scope) {
+        // Planned, or being planned; a job that went dead goes on.
+        let stopped = matches!(state.as_deref(), Some("done" | "dead"));
+        if l.complete || !stopped {
+            return Ok(false);
+        }
+        super::jobs::enqueue(tx, &crate::kinds::build_scope_job(), now).await?;
+        return Ok(true);
+    }
+    let shrank = last.is_some_and(|l| l.complete && scope.iter().all(|s| l.scope.contains(s)));
+    if !shrank {
+        super::jobs::enqueue(tx, &crate::kinds::build_scope_job(), now).await?;
+    }
+    // Over a run still going under another configuration, whose completion
+    // may write its own state again: the next sweep comes back here.
+    sqlx::query("UPDATE jobs SET result = $1 WHERE kind = $2 AND idempotency_key = $3")
+        .bind(
+            BuildScope {
+                scope: scope.to_vec(),
+                after: None,
+                complete: shrank,
+            }
+            .to_json()
+            .to_string(),
+        )
+        .bind(kind::BUILD_SCOPE)
+        .bind(crate::kinds::BUILD_SCOPE_KEY)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    Ok(!shrank)
 }
 
 /// Whether `repo` holds an open, non-yanked source file of `package`.
@@ -1149,12 +1207,12 @@ impl BuildRepo for SqlStore {
         Ok(true)
     }
 
-    async fn cancel_queued_builds(
+    async fn enter_build_scope(
         &self,
         in_scope: &[String],
         fence: Option<Fence<'_>>,
         now: Millis,
-    ) -> StoreResult<u64> {
+    ) -> StoreResult<(u64, bool)> {
         // A lease of one of these running now commits first (its row is
         // locked, and the state is read again: not cancelled) or finds it
         // dead. A build's one capability names its target, R minor and
@@ -1204,8 +1262,9 @@ impl BuildRepo for SqlStore {
             .await
             .map_err(map_error)?;
         }
+        let queued = record_scope(&mut tx, in_scope, now).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(n)
+        Ok((n, queued))
     }
 
     async fn plannable_sources(

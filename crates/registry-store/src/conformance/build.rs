@@ -1154,7 +1154,7 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
         fencing: 7,
     };
     assert_eq!(
-        s.cancel_queued_builds(&scope, Some(stale), T0 + 1).await,
+        s.enter_build_scope(&scope, Some(stale), T0 + 1).await,
         Err(StoreError::FencedOut)
     );
     let lease = s
@@ -1167,10 +1167,10 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
         fencing: lease.fencing,
     };
     assert_eq!(
-        s.cancel_queued_builds(&scope, Some(fence), T0 + 1)
+        s.enter_build_scope(&scope, Some(fence), T0 + 1)
             .await
             .unwrap(),
-        3
+        (3, true)
     );
     let state = async |key: &str| {
         let j = s.job_by_key("build", key).await.unwrap().unwrap();
@@ -1186,8 +1186,8 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
     assert_eq!(state("build:kept").await.0, JobState::Queued);
     assert_eq!(state("build:leased").await.0, JobState::Leased);
     assert_eq!(
-        s.cancel_queued_builds(&scope, None, T0 + 2).await.unwrap(),
-        0,
+        s.enter_build_scope(&scope, None, T0 + 2).await.unwrap(),
+        (0, false),
         "once"
     );
     // Planned again: queued with fresh attempts, parked again on the other.
@@ -1204,7 +1204,7 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
         .unwrap();
     assert_eq!((p.state, p.not_before), (JobState::Queued, PARKED));
     // Everything out of scope (every target switched off).
-    assert_eq!(s.cancel_queued_builds(&[], None, T0 + 4).await.unwrap(), 3);
+    assert_eq!(s.enter_build_scope(&[], None, T0 + 4).await.unwrap().0, 3);
 }
 
 /// Story 6.5: the sources a `build.scope` pass plans, page by page: every
@@ -1310,7 +1310,7 @@ pub async fn cancelling_and_leasing_race_apart<S: Store + Send + Sync>(s: &S) {
             }));
         }
         barrier.wait().await;
-        let cancelled = s.cancel_queued_builds(&[], None, now).await.unwrap();
+        let (cancelled, _) = s.enter_build_scope(&[], None, now).await.unwrap();
         let mut leased = std::collections::BTreeSet::new();
         for l in leasers {
             for k in l.await.unwrap() {
@@ -1330,4 +1330,83 @@ pub async fn cancelling_and_leasing_race_apart<S: Store + Send + Sync>(s: &S) {
         }
         assert_eq!(dead, cancelled, "round {round}");
     }
+}
+
+/// Story 6.5: the scope in force is recorded in the commit that cancels
+/// what left it, so a target switched off and on again before the
+/// `build.scope` job ever ran (or in the middle of its pass) has its
+/// sources planned from the first one again; a scope that only shrank
+/// plans nothing.
+pub async fn the_build_scope_follows_the_configuration<S: Store>(s: &S) {
+    use crate::kinds::BUILD_SCOPE_KEY;
+    use crate::model::{BuildScope, Outbox};
+    use registry_types::JobState;
+    let (a, b) = (
+        capability_of("rhel-8-arm64"),
+        capability_of("ubuntu-24.04-x86_64"),
+    );
+    let (both, one) = (vec![a.clone(), b.clone()], vec![b.clone()]);
+    let enter = async |scope: &[String], at: i64| {
+        s.enter_build_scope(scope, None, T0 + at).await.unwrap().1
+    };
+    let job = async || s.job_by_key("build.scope", BUILD_SCOPE_KEY).await.unwrap();
+    let pass = async || {
+        let j = job().await.unwrap();
+        (j.state, BuildScope::of(j.result.as_ref()).unwrap())
+    };
+    let is = |scope: &[String], after, complete| BuildScope {
+        scope: scope.to_vec(),
+        after,
+        complete,
+    };
+    // Runs the queued job once, leaving `state` as its handler would, and
+    // queued again while unfinished.
+    let run = async |state: BuildScope, at: i64| {
+        let j = s
+            .lease_jobs(&lease_query(&["build.scope"], &[], 1), T0 + at)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut ob = Outbox::new();
+        if !state.complete {
+            ob.job(crate::kinds::build_scope_job());
+        }
+        s.complete_job(
+            j.id,
+            j.fencing,
+            &j.idempotency_key,
+            Some(state.to_json()),
+            ob,
+            T0 + at,
+        )
+        .await
+        .unwrap();
+    };
+    assert!(!enter(&[], 0).await);
+    assert!(job().await.is_none(), "nothing was ever built");
+    assert!(enter(&both, 1).await);
+    assert_eq!(pass().await, (JobState::Queued, is(&both, None, false)));
+    assert!(!enter(&both, 2).await, "waiting already");
+    // A page done, the next queued; then off and on with no run between.
+    let cursor = registry_types::id::DecisionId::new();
+    run(is(&both, Some(cursor), false), 3).await;
+    assert_eq!(
+        pass().await,
+        (JobState::Queued, is(&both, Some(cursor), false)),
+        "the re-armed job keeps its cursor"
+    );
+    enter(&one, 4).await;
+    enter(&both, 5).await;
+    assert_eq!(
+        pass().await,
+        (JobState::Queued, is(&both, None, false)),
+        "from the first source again"
+    );
+    run(is(&both, None, true), 6).await;
+    assert!(!enter(&both, 7).await, "planned");
+    assert!(!enter(&one, 8).await, "shrunk: nothing to plan");
+    assert_eq!(pass().await, (JobState::Done, is(&one, None, true)));
+    assert!(enter(&both, 9).await, "grown again");
+    assert_eq!(pass().await, (JobState::Queued, is(&both, None, false)));
 }

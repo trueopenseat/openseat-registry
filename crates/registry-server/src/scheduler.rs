@@ -408,11 +408,12 @@ where
     true
 }
 
-/// The build sweeps (story 6.3): dead builds retried and the build
-/// metrics computed; before them (story 6.5), what left the configured
-/// scope is cancelled and, when the scope grew, a `build.scope` pass
-/// queued. The first runs right after this process becomes the scheduler. A pass that outlives this process's lease retries
-/// nothing twice: each retry is conditional on the dead instance it read
+/// The build sweeps: first (story 6.5) the configured scope is applied
+/// (what left it is cancelled, and a `build.scope` pass queued when it
+/// grew), then dead builds are retried and the build metrics computed
+/// (story 6.3). The first pass runs right after this process becomes the
+/// scheduler. A pass that outlives this process's lease retries nothing
+/// twice: each retry is conditional on the dead instance it read
 /// (`retry_dead_build` matches `finished_at`; conformance
 /// `build_subjects_triage_and_retry`).
 async fn build_sweeps(state: &AppState) {
@@ -490,33 +491,23 @@ async fn apply_build_scope(state: &AppState) {
         lease: LEASE,
         fencing: state.scheduler_fencing.load(Ordering::SeqCst),
     };
-    match state.builds.cancel_out_of_scope(Some(fence)).await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(
-            cancelled = n,
-            event = "build.cancelled",
-            "queued builds of a target, R minor or image no longer configured were cancelled"
-        ),
-        // Another scheduler took over: its sweep does this.
-        Err(e) if fenced(&e) => return,
-        Err(e) => {
-            tracing::warn!(code = %e.code, error = %e.message, "cancelling builds out of scope failed")
-        }
-    }
-    match state.builds.scope_job().await {
-        Ok(None) => {}
-        Ok(Some(job)) => {
-            let mut ob = Outbox::new();
-            ob.job(job);
-            match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
-                .await
-            {
-                Ok(_) => state.jobs.notify_enqueued(),
-                Err(e) => tracing::warn!(error = %e, "queueing the build scope pass failed"),
+    match state.builds.enter_scope(Some(fence)).await {
+        Ok((cancelled, planning)) => {
+            if cancelled > 0 {
+                tracing::info!(
+                    cancelled,
+                    event = "build.cancelled",
+                    "queued builds of a target, R minor or image no longer configured were cancelled"
+                );
+            }
+            if planning {
+                state.jobs.notify_enqueued();
             }
         }
+        // Another scheduler took over: its sweep does this.
+        Err(e) if fenced(&e) => {}
         Err(e) => {
-            tracing::warn!(code = %e.code, error = %e.message, "reading the build scope pass failed")
+            tracing::warn!(code = %e.code, error = %e.message, "applying the configured build scope failed")
         }
     }
 }
