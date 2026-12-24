@@ -1102,6 +1102,11 @@ pub async fn build_target_caps_hold<S: Store + Send + Sync>(s: &S) {
         total += t.await.unwrap();
     }
     assert_eq!(total, 2, "two of the target leased between them");
+    // With no installation cap the targets' own still hold.
+    let mut q = capped(10, &[(flood, 2), (other, 1)]);
+    q.cap.as_mut().unwrap().max_leased = None;
+    let got = s.lease_jobs(&q, later).await.unwrap();
+    assert_eq!((count(&got, flood), count(&got, other)), (0, 1));
 }
 
 /// Story 6.5 (R11): queued, parked and retry-waiting builds out of scope go
@@ -1109,7 +1114,9 @@ pub async fn build_target_caps_hold<S: Store + Send + Sync>(s: &S) {
 /// are left; planning one again queues it afresh; a fence no longer held
 /// cancels nothing.
 pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
-    use crate::model::{BUILD_OUT_OF_SCOPE, BuildDep, BuildWrite, Fence, Outbox, PARKED};
+    use crate::model::{
+        BUILD_OUT_OF_SCOPE, BuildDep, BuildWrite, Fence, Outbox, PARKED, ScopeEntered,
+    };
     use crate::repo::StoreError;
     use registry_types::JobState;
     let (gone, kept) = ("rhel-8-arm64", "ubuntu-24.04-x86_64");
@@ -1170,7 +1177,10 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
         s.enter_build_scope(&scope, Some(fence), T0 + 1)
             .await
             .unwrap(),
-        (3, true)
+        ScopeEntered {
+            cancelled: [(capability_of(gone), 3)].into(),
+            queued: true,
+        }
     );
     let state = async |key: &str| {
         let j = s.job_by_key("build", key).await.unwrap().unwrap();
@@ -1187,7 +1197,7 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
     assert_eq!(state("build:leased").await.0, JobState::Leased);
     assert_eq!(
         s.enter_build_scope(&scope, None, T0 + 2).await.unwrap(),
-        (0, false),
+        ScopeEntered::default(),
         "once"
     );
     // Planned again: queued with fresh attempts, parked again on the other.
@@ -1204,7 +1214,72 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
         .unwrap();
     assert_eq!((p.state, p.not_before), (JobState::Queued, PARKED));
     // Everything out of scope (every target switched off).
-    assert_eq!(s.enter_build_scope(&[], None, T0 + 4).await.unwrap().0, 3);
+    let all = s.enter_build_scope(&[], None, T0 + 4).await.unwrap();
+    assert_eq!(
+        all.cancelled,
+        [(capability_of(gone), 2), (capability_of(kept), 1)].into(),
+        "counted by what they required"
+    );
+}
+
+/// Story 6.5 (code review V2): an image replaced under a target and R minor
+/// that stay configured leaves the scope: builds waiting for the old digest
+/// are cancelled, those of the new one kept, and the pass is queued.
+pub async fn builds_of_a_replaced_image_are_cancelled<S: Store>(s: &S) {
+    use registry_types::JobState;
+    let of = |c: char| format!("build:rhel-8-arm64:4.5:sha256:{}", c.to_string().repeat(64));
+    let (old, new) = (of('a'), of('b'));
+    let build = |key: &str, cap: &str| {
+        let mut j = target_build(key, "rhel-8-arm64", 60);
+        j.capabilities_required = vec![cap.to_owned()];
+        j
+    };
+    enqueue(
+        s,
+        vec![build("build:old", &old), build("build:new", &new)],
+        T0,
+    )
+    .await;
+    let before = s
+        .enter_build_scope(&[new.clone(), old.clone()], None, T0)
+        .await
+        .unwrap();
+    assert!(before.cancelled.is_empty() && before.queued);
+    let entered = s.enter_build_scope(&[new], None, T0 + 1).await.unwrap();
+    assert_eq!(entered.cancelled, [(old, 1)].into());
+    for (key, state) in [
+        ("build:old", JobState::Dead),
+        ("build:new", JobState::Queued),
+    ] {
+        let j = s.job_by_key("build", key).await.unwrap().unwrap();
+        assert_eq!(j.state, state, "{key}");
+    }
+}
+
+/// Story 6.5 (code review E4): a dead build queued again is the job asked
+/// for now: a runner of its target's new pool gets it, with the limit
+/// configured now.
+pub async fn a_rearmed_build_takes_its_new_pool<S: Store>(s: &S) {
+    let target = "rhel-8-arm64";
+    let build = |pool: &str, timeout: i64| {
+        let mut j = target_build("build:moved", target, 60);
+        j.pool = Some(pool.into());
+        j.timeout_ms = timeout;
+        j
+    };
+    enqueue(s, vec![build("old-pool", 1_000)], T0).await;
+    s.enter_build_scope(&[], None, T0 + 1).await.unwrap();
+    enqueue(s, vec![build("new-pool", 2_000)], T0 + 2).await;
+    let lease = async |pool: &str| {
+        let mut q = lease_query(&["build"], &[], 1);
+        q.capabilities = vec![capability_of(target)];
+        q.pools = Some(vec![pool.into()]);
+        s.lease_jobs(&q, T0 + 3).await.unwrap()
+    };
+    assert!(lease("old-pool").await.is_empty(), "not the old pool's");
+    let got = lease("new-pool").await;
+    assert_eq!(got.len(), 1, "the new pool's");
+    assert_eq!(got[0].timeout_ms, 2_000);
 }
 
 /// Story 6.5: the sources a `build.scope` pass plans, page by page: every
@@ -1285,7 +1360,9 @@ pub async fn plannable_sources_are_paged<S: Store>(s: &S) {
 
 /// Story 6.5: a lease and the cancelling sweep racing for the same builds:
 /// each build goes to one of them, so what a runner was given is never
-/// cancelled under it.
+/// cancelled under it. The sweep starts once one build is leased, with up
+/// to eleven more of the sixteen being asked for one at a time, so both
+/// sides take some in every round (code review 6.5 B5).
 pub async fn cancelling_and_leasing_race_apart<S: Store + Send + Sync>(s: &S) {
     use registry_types::JobState;
     let target = "rhel-8-arm64";
@@ -1294,29 +1371,42 @@ pub async fn cancelling_and_leasing_race_apart<S: Store + Send + Sync>(s: &S) {
         let key = |i: usize| format!("build:race{round}:{i}");
         let jobs = (0..16).map(|i| target_build(&key(i), target, 60)).collect();
         enqueue(s, jobs, now).await;
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(5));
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+        let (first, mut leased_one) = tokio::sync::mpsc::unbounded_channel();
         let mut leasers = Vec::new();
         for w in 0..4 {
-            let (s, barrier) = (s.clone(), barrier.clone());
-            let mut q = lease_query(&["build"], &[], 3);
+            let (s, barrier, first) = (s.clone(), barrier.clone(), first.clone());
+            let mut q = lease_query(&["build"], &[], 1);
             q.capabilities = vec![capability_of(target)];
             q.holder = format!("runner-{w}");
             leasers.push(tokio::spawn(async move {
                 barrier.wait().await;
-                let got = s.lease_jobs(&q, now).await.unwrap();
-                got.into_iter()
-                    .map(|j| j.idempotency_key)
-                    .collect::<Vec<_>>()
+                let mut keys = Vec::new();
+                for _ in 0..3 {
+                    for j in s.lease_jobs(&q, now).await.unwrap() {
+                        keys.push(j.idempotency_key);
+                        let _ = first.send(());
+                    }
+                }
+                keys
             }));
         }
-        barrier.wait().await;
-        let (cancelled, _) = s.enter_build_scope(&[], None, now).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), leased_one.recv())
+            .await
+            .expect("a first build leased");
+        let entered = s.enter_build_scope(&[], None, now).await.unwrap();
+        let cancelled: u64 = entered.cancelled.values().sum();
         let mut leased = std::collections::BTreeSet::new();
         for l in leasers {
             for k in l.await.unwrap() {
                 assert!(leased.insert(k), "leased twice");
             }
         }
+        assert!(
+            !leased.is_empty() && cancelled >= 4,
+            "round {round}: both sides took builds ({} leased, {cancelled} cancelled)",
+            leased.len()
+        );
         let mut dead = 0;
         for i in 0..16 {
             let j = s.job_by_key("build", &key(i)).await.unwrap().unwrap();
@@ -1347,14 +1437,18 @@ pub async fn the_build_scope_follows_the_configuration<S: Store>(s: &S) {
     );
     let (both, one) = (vec![a.clone(), b.clone()], vec![b.clone()]);
     let enter = async |scope: &[String], at: i64| {
-        s.enter_build_scope(scope, None, T0 + at).await.unwrap().1
+        s.enter_build_scope(scope, None, T0 + at)
+            .await
+            .unwrap()
+            .queued
     };
     let job = async || s.job_by_key("build.scope", BUILD_SCOPE_KEY).await.unwrap();
     let pass = async || {
         let j = job().await.unwrap();
         (j.state, BuildScope::of(j.result.as_ref()).unwrap())
     };
-    let is = |scope: &[String], after, complete| BuildScope {
+    let is = |generation, scope: &[String], after, complete| BuildScope {
+        generation,
         scope: scope.to_vec(),
         after,
         complete,
@@ -1386,32 +1480,201 @@ pub async fn the_build_scope_follows_the_configuration<S: Store>(s: &S) {
     assert!(!enter(&[], 0).await);
     assert!(job().await.is_none(), "nothing was ever built");
     assert!(enter(&both, 1).await);
-    assert_eq!(pass().await, (JobState::Queued, is(&both, None, false)));
+    assert_eq!(pass().await, (JobState::Queued, is(1, &both, None, false)));
     assert!(!enter(&both, 2).await, "waiting already");
     // A page done, the next queued; then off and on with no run between.
     let cursor = registry_types::id::DecisionId::new();
-    run(is(&both, Some(cursor), false), 3).await;
+    run(is(1, &both, Some(cursor), false), 3).await;
     assert_eq!(
         pass().await,
-        (JobState::Queued, is(&both, Some(cursor), false)),
+        (JobState::Queued, is(1, &both, Some(cursor), false)),
         "the re-armed job keeps its cursor"
     );
     enter(&one, 4).await;
     assert_eq!(
         pass().await,
-        (JobState::Queued, is(&one, None, false)),
+        (JobState::Queued, is(2, &one, None, false)),
         "the pass was cut short: the smaller scope is not planned either"
     );
     enter(&both, 5).await;
     assert_eq!(
         pass().await,
-        (JobState::Queued, is(&both, None, false)),
+        (JobState::Queued, is(3, &both, None, false)),
         "from the first source again"
     );
-    run(is(&both, None, true), 6).await;
+    run(is(3, &both, None, true), 6).await;
     assert!(!enter(&both, 7).await, "planned");
     assert!(!enter(&one, 8).await, "shrunk: nothing to plan");
-    assert_eq!(pass().await, (JobState::Done, is(&one, None, true)));
+    assert_eq!(pass().await, (JobState::Done, is(4, &one, None, true)));
     assert!(enter(&both, 9).await, "grown again");
-    assert_eq!(pass().await, (JobState::Queued, is(&both, None, false)));
+    assert_eq!(pass().await, (JobState::Queued, is(5, &both, None, false)));
+}
+
+/// Story 6.5 (code review V3): a `build.scope` pass that went dead (its
+/// attempts ran out) is queued again by the next sweep, and goes on from
+/// its cursor.
+pub async fn a_dead_scope_pass_goes_on_from_its_cursor<S: Store>(s: &S) {
+    use crate::kinds::{BUILD_SCOPE_KEY, build_scope_job};
+    use crate::model::{BuildScope, Outbox};
+    use registry_types::JobState;
+    let scope = vec![capability_of("rhel-8-arm64")];
+    let enter = async |at: i64| {
+        s.enter_build_scope(&scope, None, T0 + at)
+            .await
+            .unwrap()
+            .queued
+    };
+    let lease = async |at: i64| {
+        s.lease_jobs(&lease_query(&["build.scope"], &[], 1), T0 + at)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    assert!(enter(0).await);
+    let j = lease(1).await;
+    let mut page = BuildScope::of(j.result.as_ref()).unwrap();
+    page.after = Some(registry_types::id::DecisionId::new());
+    let mut ob = Outbox::new();
+    ob.job(build_scope_job());
+    let key = j.idempotency_key.clone();
+    s.complete_job(j.id, j.fencing, &key, Some(page.to_json()), ob, T0 + 1)
+        .await
+        .unwrap();
+    // The next page fails until its attempts run out.
+    let mut at = 2;
+    loop {
+        let j = lease(at).await;
+        let j = s
+            .fail_job(j.id, j.fencing, "fixture", 0, T0 + at)
+            .await
+            .unwrap();
+        if j.state == JobState::Dead {
+            break;
+        }
+        assert!(at < 20, "never dead: {j:?}");
+        at += 1;
+    }
+    assert!(enter(30).await, "queued again");
+    assert!(!enter(31).await, "once");
+    let j = s
+        .job_by_key("build.scope", BUILD_SCOPE_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((j.state, j.attempts), (JobState::Queued, 0));
+    assert_eq!(BuildScope::of(j.result.as_ref()), Some(page));
+}
+
+/// Story 6.5 (code review E1, V7): a scope recorded while a run of the pass
+/// is in flight stays: that run's page (its state and what it queues) is
+/// dropped, whichever page it was and whatever the scope is by then, and
+/// what was cancelled is planned from the first source again.
+pub async fn a_scope_recorded_during_a_run_is_not_written_over<S: Store>(s: &S) {
+    use crate::kinds::{BUILD_SCOPE_KEY, build_scope_job};
+    use crate::model::{BuildScope, Outbox};
+    use registry_types::JobState;
+    let (gone, kept) = ("rhel-8-arm64", "ubuntu-24.04-x86_64");
+    let both = vec![capability_of(gone), capability_of(kept)];
+    let one = vec![capability_of(kept)];
+    let cursor = registry_types::id::DecisionId::new();
+    let mut at = 0;
+    // (the page in flight is the last, the target is back before it ends)
+    for (round, (last, back)) in [(false, true), (true, true), (true, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut now = || {
+            at += 1;
+            T0 + at
+        };
+        let job = async || {
+            let j = s.job_by_key("build.scope", BUILD_SCOPE_KEY).await;
+            let j = j.unwrap().unwrap();
+            let scope = BuildScope::of(j.result.as_ref()).unwrap();
+            (j.state, scope)
+        };
+        let lease = async |now: i64| {
+            s.lease_jobs(&lease_query(&["build.scope"], &[], 1), now)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let complete = async |j: &crate::model::Job, state: &BuildScope, build: &str, now: i64| {
+            let mut ob = Outbox::new();
+            ob.job(target_build(build, gone, 60));
+            if !state.complete {
+                ob.job(build_scope_job());
+            }
+            let key = &j.idempotency_key;
+            s.complete_job(j.id, j.fencing, key, Some(state.to_json()), ob, now)
+                .await
+                .unwrap();
+        };
+        // The first page queues a build of the target and leaves a cursor.
+        s.enter_build_scope(&both, None, now()).await.unwrap();
+        let first = format!("build:first{round}");
+        let j = lease(now()).await;
+        let mut page = BuildScope::of(j.result.as_ref()).unwrap();
+        assert_eq!((&page.scope, page.after), (&both, None), "round {round}");
+        page.after = Some(cursor);
+        complete(&j, &page, &first, now()).await;
+        // The second is leased; meanwhile the target goes (its build is
+        // cancelled) and, in some rounds, comes back.
+        let j = lease(now()).await;
+        assert_eq!(BuildScope::of(j.result.as_ref()), Some(page.clone()));
+        let off = s.enter_build_scope(&one, None, now()).await.unwrap();
+        assert_eq!(off.cancelled, [(capability_of(gone), 1)].into());
+        if back {
+            assert!(
+                s.enter_build_scope(&both, None, now())
+                    .await
+                    .unwrap()
+                    .queued
+            );
+        }
+        let recorded = job().await.1;
+        page.complete = last;
+        page.after = Some(cursor).filter(|_| !last);
+        let second = format!("build:second{round}");
+        complete(&j, &page, &second, now()).await;
+        assert_eq!(
+            job().await,
+            (JobState::Queued, recorded),
+            "round {round}: the newer scope stays, and its pass is due"
+        );
+        assert!(
+            s.job_by_key("build", &second).await.unwrap().is_none(),
+            "round {round}: the older scope's page queues nothing"
+        );
+        if !back {
+            assert!(
+                s.enter_build_scope(&both, None, now())
+                    .await
+                    .unwrap()
+                    .queued
+            );
+        }
+        let (state, scope) = job().await;
+        assert_eq!(state, JobState::Queued, "round {round}");
+        assert_eq!(
+            (&scope.scope, scope.after, scope.complete),
+            (&both, None, false),
+            "round {round}: planned from the first source again"
+        );
+        let j = s.job_by_key("build", &first).await.unwrap().unwrap();
+        assert_eq!(j.state, JobState::Dead, "cancelled until then");
+        // Settled for the next round.
+        let j = lease(now()).await;
+        let mut done = scope;
+        done.complete = true;
+        complete(&j, &done, &first, now()).await;
+        assert_eq!(
+            s.job_by_key("build", &first).await.unwrap().unwrap().state,
+            JobState::Queued,
+            "round {round}: planned again"
+        );
+        s.enter_build_scope(&[], None, now()).await.unwrap();
+    }
 }

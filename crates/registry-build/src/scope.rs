@@ -1,16 +1,22 @@
 //! Which builds the configuration wants now (E06 story 6.5, R11): the one
 //! predicate behind the descoping ladder. The planner, the demand job, the
 //! ranking, the import wants, the retry sweep, the cancellation of queued
-//! builds, the coverage report and the metrics all ask it, so a rung
-//! switched off is off for every one of them.
+//! builds, the coverage report and the metrics all ask it, so a target, R
+//! minor or image switched off is off for every one of them.
 //!
 //! It knows targets (enabled, with an image for the R minor) and the
-//! tiers of `build.policy`. The R-minor window as a switch and the
-//! repository types are later parts of the story and belong here too.
+//! tiers of `build.policy`. A tier is asked for only where a build is
+//! wanted (the planner, the demand job, the ranking): a tier taken out of
+//! the policy plans nothing more, but what it queued already is not
+//! cancelled (a queued build does not say which tier wants it), and one
+//! added plans nothing published before by itself. The R-minor window as a
+//! switch and the repository types are later parts of the story and belong
+//! here too.
 
 use crate::target::{Image, Target};
 use crate::{BuildConfig, Tier};
 use registry_worker_kit::build::capability;
+use std::collections::BTreeMap;
 
 /// A (target, R minor) in scope, with the image it builds on.
 #[derive(Clone, Copy, Debug)]
@@ -73,9 +79,33 @@ impl BuildConfig {
     }
 }
 
+/// Builds counted by the capability they require, as counts by target.
+pub(crate) fn by_target(by_capability: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for (cap, n) in by_capability {
+        let target = cap.split(':').nth(1).unwrap_or("unknown");
+        *out.entry(target.to_owned()).or_insert(0) += n;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_builds_are_counted_by_target() {
+        let count = [
+            (capability("rhel-8-arm64", "4.4", "sha256:a"), 2),
+            (capability("rhel-8-arm64", "4.5", "sha256:b"), 3),
+            (capability("rhel-9-arm64", "4.5", "sha256:c"), 1),
+        ]
+        .into();
+        assert_eq!(
+            by_target(&count),
+            [("rhel-8-arm64".into(), 5), ("rhel-9-arm64".into(), 1)].into()
+        );
+    }
 
     #[test]
     fn a_build_is_in_scope_by_target_minor_image_and_tier() {

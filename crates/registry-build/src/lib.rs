@@ -1979,15 +1979,16 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// finishes), and when it grew the `build.scope` pass is queued: one
     /// transaction, under the scheduler's `fence`, so a scheduler that lost
     /// its lease changes nothing a newer one planned. How many were
-    /// cancelled, and whether the pass was queued.
+    /// cancelled of each target, and whether the pass was queued.
     pub async fn enter_scope(
         &self,
         fence: Option<registry_store::Fence<'_>>,
-    ) -> Result<(u64, bool)> {
-        Ok(self
+    ) -> Result<(BTreeMap<String, u64>, bool)> {
+        let entered = self
             .store
             .enter_build_scope(&self.cfg.scope_text(), fence, self.clock.now())
-            .await?)
+            .await?;
+        Ok((scope::by_target(&entered.cancelled), entered.queued))
     }
 
     /// `build.scope` (story 6.5): plans a page of the published sources, in
@@ -1997,7 +1998,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// published meanwhile is planned by its own publication. The cursor is
     /// written in the commit that queues the page's builds, so a pass cut
     /// short goes on where it was. A state of another configuration's scope
-    /// is left alone: the acting scheduler's next sweep records its own.
+    /// is left alone: the acting scheduler's next sweep records its own. A
+    /// scope recorded while this runs is not written over: the store drops
+    /// the page (`BuildScope::generation`).
     pub async fn scope_pass(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         let state = BuildScope::of(job.result.as_ref());
@@ -2018,14 +2021,16 @@ impl<S: Store + Send + Sync> Builds<S> {
             .plannable_sources(CRAN, pass.after, SCOPE_PAGE)
             .await?;
         for id in &page {
+            // A store that does not answer here fails the run: it is
+            // retried, from the same cursor.
             let Some((d, repo, a)) = self.published_source(*id).await? else {
                 continue;
             };
             let wants = self.wants(&repo, &a).await?;
             match self.plan_wants(&repo, &d, &a, &wants).await {
                 Ok(o) => ob.extend(o),
-                // One source's trouble stops neither the pass nor its own
-                // plan, which gets its own job and retries.
+                // A source that cannot be planned does not stop the pass,
+                // and gets a plan, with retries, of its own.
                 Err(e) => {
                     tracing::warn!(decision = %d.id, code = %e.code, error = %e.message, "planning a source again failed; it gets its own plan");
                     ob.job(build_replan_job(repo.id, d.id));

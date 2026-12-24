@@ -97,6 +97,10 @@ where
     build::plannable_sources_are_paged(&open().await).await;
     build::cancelling_and_leasing_race_apart(&open().await).await;
     build::the_build_scope_follows_the_configuration(&open().await).await;
+    build::builds_of_a_replaced_image_are_cancelled(&open().await).await;
+    build::a_rearmed_build_takes_its_new_pool(&open().await).await;
+    build::a_dead_scope_pass_goes_on_from_its_cursor(&open().await).await;
+    build::a_scope_recorded_during_a_run_is_not_written_over(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

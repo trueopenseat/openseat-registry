@@ -5,7 +5,7 @@ use super::{
     Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
     write_outbox,
 };
-use crate::model::{Completion, Dedupe, Job, LeaseCap, LeaseQuery, NewJob, Outbox};
+use crate::model::{BuildScope, Completion, Dedupe, Job, LeaseCap, LeaseQuery, NewJob, Outbox};
 use crate::repo::{JobRepo, StoreError, StoreResult};
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis};
@@ -187,6 +187,16 @@ pub(crate) async fn enqueue(
         .map_err(map_error)?;
     }
     Ok(())
+}
+
+/// Whether `result` is of a `build.scope` run that read an older scope than
+/// the one `job` holds now (E06 story 6.5, code review E1). Written, it
+/// would put the older scope and its cursor over the newer one, and what
+/// the newer one cancelled would count as planned for good.
+fn outlived_scope(job: &Job, result: Option<&Value>) -> bool {
+    let generation = |r: Option<&Value>| BuildScope::of(r).map(|s| s.generation);
+    job.kind == registry_types::event::kind::BUILD_SCOPE
+        && generation(job.result.as_ref()) != generation(result)
 }
 
 /// Which of `cap`'s capability prefixes a job requiring `caps` counts in.
@@ -551,6 +561,12 @@ impl JobRepo for SqlStore {
             return Ok(Completion::AlreadyDone);
         }
         let job = Self::leased_job(&mut tx, id, fencing, now).await?;
+        let (result, outbox) = if outlived_scope(&job, result.as_ref()) {
+            // The new scope's pass plans what this page would have.
+            (job.result.clone(), Outbox::new())
+        } else {
+            (result, outbox)
+        };
         let (state, finished) = if job.rearm {
             (JobState::Queued, None)
         } else {

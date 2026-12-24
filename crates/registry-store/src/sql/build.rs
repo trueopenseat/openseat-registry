@@ -6,7 +6,7 @@ use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_
 use crate::model::{
     BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, Blob, BuildAttemptCount, BuildDep, BuildKey,
     BuildRequest, BuildScope, BuildState, BuildSubject, BuildTriage, BuildWrite, Fence, Outbox,
-    PARKED, PublishedBinary,
+    PARKED, PublishedBinary, ScopeEntered,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::event::kind;
@@ -193,6 +193,10 @@ async fn record_scope(
         None => None,
     };
     let last = BuildScope::of(result.as_ref());
+    // Always a new one, also for a scope recorded before: a run still going
+    // read an older generation, and its page is dropped when it completes
+    // (`complete_job`; code review 6.5 E1).
+    let generation = last.as_ref().map_or(0, |l| l.generation) + 1;
     if let Some(l) = last.as_ref().filter(|l| l.scope == scope) {
         // Planned, or being planned; a job that went dead goes on.
         let stopped = matches!(state.as_deref(), Some("done" | "dead"));
@@ -206,11 +210,10 @@ async fn record_scope(
     if !shrank {
         super::jobs::enqueue(tx, &crate::kinds::build_scope_job(), now).await?;
     }
-    // Over a run still going under another configuration, whose completion
-    // may write its own state again: the next sweep comes back here.
     sqlx::query("UPDATE jobs SET result = $1 WHERE kind = $2 AND idempotency_key = $3")
         .bind(
             BuildScope {
+                generation,
                 scope: scope.to_vec(),
                 after: None,
                 complete: shrank,
@@ -1212,7 +1215,7 @@ impl BuildRepo for SqlStore {
         in_scope: &[String],
         fence: Option<Fence<'_>>,
         now: Millis,
-    ) -> StoreResult<(u64, bool)> {
+    ) -> StoreResult<ScopeEntered> {
         // A lease of one of these running now commits first (its row is
         // locked, and the state is read again: not cancelled) or finds it
         // dead. A build's one capability names its target, R minor and
@@ -1230,7 +1233,8 @@ impl BuildRepo for SqlStore {
         let sql = format!(
             "UPDATE jobs SET state = 'dead', last_error = $1, result = $2, finished_at = $3,
                 not_before = $3, updated_at = $3, revision = revision + 1
-             WHERE kind = 'build' AND state IN ('queued', 'failed'){filter}"
+             WHERE kind = 'build' AND state IN ('queued', 'failed'){filter}
+             RETURNING capabilities_required"
         );
         let mut tx = self.begin_write().await?;
         if let Some(f) = fence {
@@ -1245,12 +1249,13 @@ impl BuildRepo for SqlStore {
         for k in kept {
             q = q.bind(k);
         }
-        let n = q
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?
-            .rows_affected();
-        if n > 0 {
+        let mut cancelled = std::collections::BTreeMap::new();
+        for r in &q.fetch_all(&mut *tx).await.map_err(map_error)? {
+            let caps = super::json(r, "capabilities_required")?;
+            let cap = caps.get(0).and_then(Value::as_str).unwrap_or_default();
+            *cancelled.entry(cap.to_owned()).or_insert(0) += 1;
+        }
+        if !cancelled.is_empty() {
             // What waited on them has the same target, minor and image, so
             // it was cancelled with them.
             sqlx::query(
@@ -1264,7 +1269,7 @@ impl BuildRepo for SqlStore {
         }
         let queued = record_scope(&mut tx, in_scope, now).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok((n, queued))
+        Ok(ScopeEntered { cancelled, queued })
     }
 
     async fn plannable_sources(

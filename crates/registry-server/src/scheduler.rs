@@ -486,15 +486,17 @@ async fn housekeeping_on_loop(
 /// are cancelled, and the published sources planned again when it wants
 /// more than the last pass planned for. Cancelling needs no configured
 /// target: with every one switched off, everything queued is out of scope.
-async fn apply_build_scope(state: &AppState) {
+/// Public for the tests.
+pub async fn apply_build_scope(state: &AppState) {
     let fence = registry_store::Fence {
         lease: LEASE,
         fencing: state.scheduler_fencing.load(Ordering::SeqCst),
     };
     match state.builds.enter_scope(Some(fence)).await {
         Ok((cancelled, planning)) => {
-            if cancelled > 0 {
+            for (target, cancelled) in cancelled {
                 tracing::info!(
+                    %target,
                     cancelled,
                     event = "build.cancelled",
                     "queued builds of a target, R minor or image no longer configured were cancelled"

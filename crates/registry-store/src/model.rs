@@ -407,6 +407,10 @@ pub const BUILD_OUT_OF_SCOPE: &str = "build.out_of_scope";
 /// them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildScope {
+    /// Counts the scopes recorded. A run of the pass writes its page only
+    /// over the generation it read: recorded in between, the newer scope
+    /// (and the pass it starts) stays ([`crate::JobRepo::complete_job`]).
+    pub generation: i64,
     /// The capability of each build in scope (target, R minor, image),
     /// sorted.
     pub scope: Vec<String>,
@@ -419,6 +423,7 @@ pub struct BuildScope {
 impl BuildScope {
     pub fn to_json(&self) -> Value {
         serde_json::json!({
+            "generation": self.generation,
             "scope": self.scope,
             "after": self.after.map(|a| a.to_string()),
             "complete": self.complete,
@@ -428,6 +433,7 @@ impl BuildScope {
     pub fn of(result: Option<&Value>) -> Option<Self> {
         let r = result?;
         Some(Self {
+            generation: r["generation"].as_i64().unwrap_or(0),
             scope: r["scope"]
                 .as_array()?
                 .iter()
@@ -437,6 +443,16 @@ impl BuildScope {
             complete: r["complete"].as_bool()?,
         })
     }
+}
+
+/// What entering a build scope did ([`crate::BuildRepo::enter_build_scope`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeEntered {
+    /// How many waiting builds were cancelled, by the capability they
+    /// required (`build:<target>:<r_minor>:<image digest>`).
+    pub cancelled: std::collections::BTreeMap<String, u64>,
+    /// Whether the `build.scope` job was queued.
+    pub queued: bool,
 }
 
 /// A build scheduler write of an outbox (E06 story 6.2; migration 0021).

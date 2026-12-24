@@ -649,14 +649,15 @@ pub trait BuildRepo: Send + Sync {
     ///   that grew starts at the first source, and the job is queued.
     ///
     /// Both at once, so whatever is cancelled is planned again when its
-    /// target comes back, however short the time between. Returns how many
-    /// were cancelled and whether the job was queued.
+    /// target comes back, however short the time between, also when a run
+    /// of the pass was in flight (its page is dropped:
+    /// [`JobRepo::complete_job`]).
     fn enter_build_scope(
         &self,
         in_scope: &[String],
         fence: Option<crate::model::Fence<'_>>,
         now: Millis,
-    ) -> impl Future<Output = StoreResult<(u64, bool)>> + Send;
+    ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
     /// be planned for, in id order after `after`, at most `limit`: every one
     /// of an active hosted `repo_type` repository, and in an active proxy
@@ -1117,6 +1118,9 @@ pub trait JobRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Job>> + Send;
     /// Marks a leased job done (or queued again when re-armed). A result for
     /// a done job with its own idempotency key is [`Completion::AlreadyDone`].
+    /// A `build.scope` run whose scope was recorded anew since its lease
+    /// ([`crate::BuildScope::generation`]) ends with neither its result nor
+    /// its outbox written: they belong to the scope it read.
     fn complete_job(
         &self,
         id: JobId,
