@@ -443,7 +443,8 @@ async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
             assert_eq!(r.json()["code"], "conflict.revision");
             assert_eq!(
                 r.json()["detail"],
-                json!({ "source": "os", "reason": "kind_or_url_changed", "kind": "openseat",
+                json!({ "current_revision": reg.admin_get(&os).await.json()["revision"],
+                        "source": "os", "reason": "kind_or_url_changed", "kind": "openseat",
                         "url": "https://another.example/acme/cran" })
             );
         }

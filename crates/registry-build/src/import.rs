@@ -811,6 +811,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     "the import source is not the one reviewed: its kind or URL differs",
                 )
                 .with_detail(json!({
+                    "current_revision": old.revision,
                     "source": name,
                     "reason": "kind_or_url_changed",
                     "kind": old.kind,
