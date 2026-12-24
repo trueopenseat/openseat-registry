@@ -51,7 +51,12 @@
   packages published before are planned again once: those published before
   builds were enabled get binaries then. In a proxy that covers only
   packages already requested for the target and R minor; a new target's
-  ranked packages follow with the next day's ranking. A result, built or
+  ranked packages follow with the next day's ranking. The builds this
+  queues run after new publications and on-demand requests and before ranked
+  builds, count against `[build] daily_cpu_hours`, and do not move while
+  hosted and on-demand builds use the whole budget or hold every slot. An
+  unyanked package, and the packages of a repository set active again, are
+  planned too. A result, built or
   failed, from a runner of another architecture than its target's is
   refused and records nothing. See README.md, "Build targets".
 
