@@ -1110,3 +1110,116 @@ async fn a_cran_shaped_closure_is_built_in_topological_order() {
         reg.stop().await;
     }
 }
+
+/// Commits `ob` as completing its job does.
+async fn commit(reg: &common::Reg, ob: registry_store::Outbox) {
+    let st = reg.state();
+    registry_store::LifecycleRepo::write_outbox(&st.store, ob, st.clock.now())
+        .await
+        .unwrap();
+    st.jobs.notify_enqueued();
+}
+
+/// A ranking and a demand read whether the source is published, then
+/// commit their request: a source published in between was planned by its
+/// publication, which saw no request, and is planned all the same once the
+/// request is committed (CI, `crit2_demand_ranking_builds_the_top_n_plus_closure`:
+/// the first day's ranking ran while the package was first fetched). So is
+/// a ranked source that is held but was being decided again when the
+/// ranking read it. The interleaving is forced: the handler runs here, the
+/// publication settles, then its outbox is committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_published_while_its_request_is_written_is_planned() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        for p in ["ranked", "asked", "again"] {
+            up.add_package(p, "1.0", "");
+        }
+        let list = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(list.path(), "package,count\nabsent,1\n").unwrap();
+        let extra = format!("\n[cran.proxy]\ntop_list = \"{}\"\n", list.path().display());
+        let build = "ranked_source = \"top_list\"";
+        let t0 = parse_utc_date("2030-03-01").unwrap() + 10 * 3_600_000;
+        let (reg, _clock) = sched::start(b, &["4.5"], build, &extra, Some(t0)).await;
+        sched::proxy(&reg, "cran-proxy", &up.url).await;
+        // The day's own ranking (of `absent`) is over: only this test's.
+        let own = ranked_on(&reg, "2030-03-01", "done").await;
+        quiet(&reg).await;
+        let st = reg.state();
+        let mut job = st
+            .store
+            .job(own["id"].as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let repo = job.repo_id.unwrap();
+        let publish = async |p: &str| {
+            let path = format!("/default/cran-proxy/src/contrib/{p}_1.0.tar.gz");
+            reg.wait_text(&path, |_| true).await;
+            quiet(&reg).await;
+            assert!(
+                of(&reg.jobs("build").await, p).is_empty(),
+                "{p}: its publication saw no request"
+            );
+        };
+
+        // The ranking.
+        std::fs::write(list.path(), "package,count\nranked,1\n").unwrap();
+        let ob = st.builds.rank(&job).await.unwrap();
+        assert_eq!(ob.result.as_ref().unwrap()["missing"], 1, "not held yet");
+        publish("ranked").await;
+        commit(&reg, ob).await;
+        wait_builds(&reg, 30, |j| of(j, "ranked").len() == 1).await;
+
+        // The ranking, of a source held but being decided again.
+        publish("again").await;
+        let state = async |to: &str| {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            let n = sqlx::query(
+                "UPDATE decisions SET state = $1
+                 WHERE repo_id = $2 AND filename = 'again_1.0.tar.gz' AND current = 1",
+            )
+            .bind(to.to_owned())
+            .bind(repo.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(n, 1);
+            db.close().await.unwrap();
+        };
+        state("scanning").await;
+        std::fs::write(list.path(), "package,count\nranked,2\nagain,1\n").unwrap();
+        let ob = st.builds.rank(&job).await.unwrap();
+        assert_eq!(ob.result.as_ref().unwrap()["missing"], 0, "both held");
+        state("published").await;
+        commit(&reg, ob).await;
+        wait_builds(&reg, 30, |j| of(j, "again").len() == 1).await;
+
+        // A client's demand.
+        job.payload = json!({ "repo_id": repo.to_string(), "package": "asked", "version": "1.0",
+                              "target": common::build::TARGET, "r_minor": "4.5" });
+        let ob = st.builds.demand(&job).await.unwrap();
+        publish("asked").await;
+        commit(&reg, ob).await;
+        let jobs = wait_builds(&reg, 30, |j| of(j, "asked").len() == 1).await;
+        assert_eq!(one(&jobs, "asked")["priority"], priority::BUILD_ON_DEMAND);
+
+        // Idempotent: the same again plans no other build.
+        quiet(&reg).await;
+        let before = reg.jobs("build").await.len();
+        assert_eq!(before, 3);
+        commit(&reg, st.builds.demand(&job).await.unwrap()).await;
+        let mut ob = registry_store::Outbox::new();
+        ob.job(registry_store::kinds::build_requested_job(repo, None));
+        ob.job(registry_store::kinds::build_requested_job(
+            repo,
+            Some("asked"),
+        ));
+        commit(&reg, ob).await;
+        quiet(&reg).await;
+        assert_eq!(reg.jobs("build").await.len(), before);
+        reg.stop().await;
+    }
+}

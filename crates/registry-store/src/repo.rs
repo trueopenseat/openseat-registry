@@ -547,6 +547,14 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<BuildRequest>>> + Send;
+    /// The published sources of `repo` a request names, as (version
+    /// requested, package, version, decision): of `package`'s requests, or
+    /// of every request of any version (`*`) when `None`. One statement.
+    fn requested_sources(
+        &self,
+        repo: RepoId,
+        package: Option<&str>,
+    ) -> impl Future<Output = StoreResult<Vec<(String, String, String, DecisionId)>>> + Send;
     /// The decisions to plan again when a source of `package` is published
     /// in `repo`.
     fn build_watches(

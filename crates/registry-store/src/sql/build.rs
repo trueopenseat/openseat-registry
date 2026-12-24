@@ -799,6 +799,47 @@ impl BuildRepo for SqlStore {
             .collect()
     }
 
+    async fn requested_sources(
+        &self,
+        repo: RepoId,
+        package: Option<&str>,
+    ) -> StoreResult<Vec<(String, String, String, DecisionId)>> {
+        let which = match package {
+            Some(_) => "q.package = $2",
+            None => "q.version = '*'",
+        };
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT q.version AS requested, d.package AS package,
+                d.version AS version, d.id AS decision_id
+             FROM build_requests q
+             JOIN membership m ON m.repo_id = q.repo_id AND m.package = q.package
+                AND m.removed_seq IS NULL AND m.yanked = 0
+                AND m.filename = m.package || '_' || m.version || '.tar.gz'
+             JOIN decisions d ON d.repo_id = m.repo_id AND d.package = m.package
+                AND d.version = m.version AND d.filename = m.filename
+                AND d.current = 1 AND d.state = 'published'
+                AND d.derived_from_decision_id IS NULL
+             WHERE q.repo_id = $1 AND {which}
+                AND (q.version = '*' OR q.version = m.version)
+             ORDER BY q.version, d.package, d.version"
+        )))
+        .bind(repo.to_string());
+        if let Some(p) = package {
+            q = q.bind(p.to_owned());
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    get(r, "requested")?,
+                    get(r, "package")?,
+                    get(r, "version")?,
+                    parsed(r, "decision_id")?,
+                ))
+            })
+            .collect()
+    }
+
     async fn build_watches(&self, repo: RepoId, package: &str) -> StoreResult<Vec<DecisionId>> {
         let rows = sqlx::query(
             "SELECT decision_id FROM build_watches WHERE repo_id = $1 AND package = $2

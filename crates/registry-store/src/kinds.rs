@@ -466,6 +466,36 @@ pub fn build_replan_job(repo: RepoId, decision: registry_types::id::DecisionId) 
     j
 }
 
+/// Plans what a repository's recorded requests want and its published
+/// sources already offer (key `build.plan:<repo_id>:requested`, with
+/// `:<package>` for one package's; else the ranking's requests of any
+/// version). `build.demand` and `build.rank` queue it with a request of a
+/// source they read as not published: one published before the request was
+/// committed was planned without it, and nothing else would plan it again.
+/// Leased only once the request is committed, so of the two, whichever
+/// commits second is followed by a plan that sees both.
+pub fn build_requested_job(repo: RepoId, package: Option<&str>) -> NewJob {
+    let of = package.map_or_else(String::new, |p| format!(":{}", key_part(p)));
+    NewJob {
+        kind: kind::BUILD_PLAN.to_owned(),
+        idempotency_key: format!("build.plan:{repo}:requested{of}"),
+        priority: priority::BUILD,
+        max_attempts: spec(kind::BUILD_PLAN).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({
+            "repo_id": repo.to_string(),
+            "requested": true,
+            "package": package,
+        }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
 /// A build of one cache key (E06 build-job.yaml): keyed by the cache key
 /// itself, so a key is built once installation-wide; leased from `pool`
 /// by a runner offering `capability` (its target, R minor and image), at

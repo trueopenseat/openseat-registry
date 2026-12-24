@@ -34,7 +34,7 @@ pub mod target;
 
 use registry_eco_r::{compare_r_versions, source_filename};
 use registry_repo::{Repos, sysreqs};
-use registry_store::kinds::{build_job, build_plan_job, build_replan_job};
+use registry_store::kinds::{build_job, build_plan_job, build_replan_job, build_requested_job};
 use registry_store::{
     Blob, BuildDep, BuildKey, BuildRequest, BuildState, BuildWrite, Decision, Job, NewJob, Outbox,
     Repository, Store,
@@ -378,8 +378,13 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// on-demand and ranked requests of this version (or of the newest).
     /// A re-plan (payload `replan`: a watch, the ranking, F69) plans the
     /// wants only (story 6.2 review F203, F205): nothing was published, so
-    /// no watch fires and no listing changes.
+    /// no watch fires and no listing changes. A payload `requested` plans
+    /// again the published sources the repository's requests name
+    /// ([`Self::plan_requested`]).
     pub async fn plan(&self, job: &Job) -> Result<Outbox> {
+        if job.payload["requested"].as_bool().unwrap_or(false) {
+            return self.plan_requested(job).await;
+        }
         let mut ob = Outbox::new();
         let Some(id) = job.payload["decision_id"]
             .as_str()
@@ -412,6 +417,43 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let wants = self.wants(&repo, &a).await?;
         ob.extend(self.plan_wants(&repo, &d, &a, &wants).await?);
+        Ok(ob)
+    }
+
+    /// The re-plans of the published sources that a repository's requests
+    /// name ([`build_requested_job`]): of one package's, or of the
+    /// ranking's requests of any version (the newest published one). The
+    /// request was committed with this job, so a publication that read no
+    /// request is seen here. Each re-plan is idempotent.
+    async fn plan_requested(&self, job: &Job) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        let Some(repo) = job.payload["repo_id"]
+            .as_str()
+            .and_then(|s| s.parse::<RepoId>().ok())
+        else {
+            tracing::warn!(job = %job.id, "build.plan of requests without a repository");
+            return Ok(ob);
+        };
+        let mut found: BTreeSet<DecisionId> = BTreeSet::new();
+        let mut newest: HashMap<String, (String, DecisionId)> = HashMap::new();
+        for (requested, package, version, decision) in self
+            .store
+            .requested_sources(repo, job.payload["package"].as_str())
+            .await?
+        {
+            if requested != ANY_VERSION {
+                found.insert(decision);
+            } else if newest
+                .get(&package)
+                .is_none_or(|(v, _)| compare_r_versions(&version, v).is_gt())
+            {
+                newest.insert(package, (version, decision));
+            }
+        }
+        found.extend(newest.into_values().map(|(_, d)| d));
+        for d in found {
+            ob.job(build_replan_job(repo, d));
+        }
         Ok(ob)
     }
 
@@ -824,7 +866,8 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// of `package` `version` in a repository that gets binaries where it
     /// wanted the binary of (target, R minor). Records the on-demand
     /// request and plans the source when it is published (else its
-    /// publication does).
+    /// publication does, or, published before the request is committed, the
+    /// job queued with it).
     pub async fn demand(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         let text = |k: &str| job.payload[k].as_str().unwrap_or_default().to_owned();
@@ -876,6 +919,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         {
             let wants = BTreeMap::from([((target, minor), Tier::OnDemand)]);
             ob.extend(self.plan_wants(&repo, &d, &a, &wants).await?);
+        } else {
+            ob.job(build_requested_job(repo.id, Some(&package)));
         }
         Ok(ob)
     }
@@ -887,7 +932,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// for its OQ-3 window on every target and is planned (with its
     /// closure, at the ranked band); one the proxy does not hold yet is
     /// fetched (at most `ranked_prefetch` a run) and planned when it is
-    /// published. With `ranked_source = "top_list"` the top list always
+    /// published: by its publication, or, when it is published while this
+    /// ranking runs (its publication saw no request yet), by the one job
+    /// queued with the requests. With `ranked_source = "top_list"` the top list always
     /// ranks, and one that cannot be read fails the job before any prune
     /// (story 6.3 review F421).
     pub async fn rank(&self, job: &Job) -> Result<Outbox> {
@@ -913,6 +960,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         let ranked = names.len();
         tracing::info!(repo = %repo.id, source, ranked, "build ranking");
         let mut missing = Vec::new();
+        // Whether a request is of a source not read as published.
+        let mut unplanned = false;
         for name in names {
             let held = self.newest_source(&repo, &name).await?;
             let (version, minors) = match &held {
@@ -921,19 +970,32 @@ impl<S: Store + Send + Sync> Builds<S> {
                         .store
                         .current_decision_for_file(repo.id, &name, &input.version, &input.filename)
                         .await?;
-                    let Some((d, _, a)) = (match d {
+                    match d {
                         Some(d) => self.published_source(d.id).await?,
                         None => None,
-                    }) else {
-                        continue;
-                    };
-                    ob.job(build_replan_job(repo.id, d.id));
-                    (
-                        input.version.clone(),
-                        self.cfg.releases.window(a.created_at),
+                    }
+                    .map_or_else(
+                        // Held, but not published now (being decided again,
+                        // or quarantined since the read): wanted all the
+                        // same, and planned when it is published.
+                        || {
+                            unplanned = true;
+                            (
+                                ANY_VERSION.to_owned(),
+                                self.cfg.releases.window(self.clock.now()),
+                            )
+                        },
+                        |(d, _, a)| {
+                            ob.job(build_replan_job(repo.id, d.id));
+                            (
+                                input.version.clone(),
+                                self.cfg.releases.window(a.created_at),
+                            )
+                        },
                     )
                 }
                 None => {
+                    unplanned = true;
                     missing.push(name.clone());
                     (
                         ANY_VERSION.to_owned(),
@@ -953,6 +1015,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                     }));
                 }
             }
+        }
+        if unplanned {
+            ob.job(build_requested_job(repo.id, None));
         }
         // Story 6.2 review F232: a package no longer ranked is no longer
         // wanted at the ranked band.
