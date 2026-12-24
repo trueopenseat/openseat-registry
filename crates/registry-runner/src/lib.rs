@@ -29,10 +29,11 @@ use registry_worker_kit::{
     BlobLimits, JobError, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob, ResultStatus,
 };
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use target::Target;
 use tokio::sync::{mpsc, watch};
@@ -63,6 +64,10 @@ R CMD INSTALL --build --library=/build/lib /build/in/source.tar.gz
 /// such package (the only exit of that phase that is the package's:
 /// every other failure is the archive's or the engine's).
 const SYSREQS_UNRESOLVED: i32 = 91;
+
+/// Its exit when the distribution has the packages but the set does not
+/// install: retried as infrastructure, but this host is not at fault.
+const SYSREQS_BROKEN: i32 = 93;
 
 /// Infrastructure failures in a row after which the runner pauses leasing,
 /// and how long (F65).
@@ -95,6 +100,10 @@ pub enum BuildStatusOrRetry {
     Failed(FailureClass),
     /// `outcome: failed`: retried by the registry.
     Retry(String),
+    /// The same for the registry, but the fault lies with the job or with
+    /// its target's image, not with this host: it does not count towards
+    /// the pause ([`PAUSE_AFTER`]), which would stop the other targets too.
+    RetryElsewhere(String),
     /// `outcome: cancelled`: the registry called the build off.
     Cancelled,
 }
@@ -107,6 +116,39 @@ pub struct Runner {
     info: EngineInfo,
     worker: String,
     limits: Limits,
+    /// Digests of images found to be of another architecture: no more
+    /// jobs are leased for them until the runner is started again.
+    foreign: Mutex<BTreeSet<String>>,
+}
+
+/// Why a build could not run (nothing is recorded against its key).
+#[derive(Debug, PartialEq)]
+enum Infra {
+    /// This host, its engine or what it reaches.
+    Host(String),
+    /// The job itself: its system requirements do not install together.
+    Job(String),
+    /// The target's image is of another architecture.
+    Image(String),
+}
+
+impl From<String> for Infra {
+    fn from(m: String) -> Self {
+        Infra::Host(m)
+    }
+}
+
+impl From<&str> for Infra {
+    fn from(m: &str) -> Self {
+        Infra::Host(m.to_owned())
+    }
+}
+
+impl std::fmt::Display for Infra {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Infra::Host(m) | Infra::Job(m) | Infra::Image(m)) = self;
+        f.write_str(m)
+    }
 }
 
 /// Why the registry refused a heartbeat, from its 409's detail (E06 story
@@ -364,6 +406,7 @@ impl Runner {
             info,
             worker,
             limits,
+            foreign: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -384,11 +427,16 @@ impl Runner {
         format!("osr-build-{}_", name_part(&self.worker))
     }
 
-    /// The lease request: one `build` job this host has an image for.
+    /// The lease request: one `build` job this host has an image for (one
+    /// found to be of another architecture is left out).
     pub fn lease_request(&self, wait: &str) -> LeaseRequest {
+        let mut capabilities = self.cfg.capabilities();
+        if let Ok(foreign) = self.foreign.lock() {
+            capabilities.retain(|c| !foreign.iter().any(|d| c.ends_with(d.as_str())));
+        }
         LeaseRequest {
             kinds: vec![registry_worker_kit::build::KIND.to_owned()],
-            capabilities: self.cfg.capabilities(),
+            capabilities,
             max: 1,
             wait: wait.to_owned(),
             worker: self.worker.clone(),
@@ -413,10 +461,12 @@ impl Runner {
                 engine.remove(&name);
             }
             // System-requirements images of an image no longer configured
-            // (F71).
+            // (F71), or made another way.
             for (tag, base) in engine.labelled_images(SYSREQS_LABEL) {
-                if tag.starts_with(SYSREQS_REPO) && !configured.contains(&base) {
-                    tracing::info!(image = %tag, %base, "removing a system-requirements image of an image no longer configured");
+                if tag.starts_with(SYSREQS_REPO)
+                    && (!configured.contains(&base) || other_recipe(&tag))
+                {
+                    tracing::info!(image = %tag, %base, "removing a system-requirements image no longer used");
                     engine.remove_image(&tag);
                 }
             }
@@ -450,8 +500,20 @@ impl Runner {
                 pause = (pause * 2).min(PAUSE_MAX);
                 failed_in_a_row = PAUSE_AFTER - 1;
             }
+            let request = self.lease_request(&wait);
+            if request.capabilities.is_empty() {
+                tracing::error!(
+                    event = "runner.no_image_left",
+                    "every configured image is of another architecture: nothing is leased; correct the configuration and start the runner again"
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(PAUSE_MAX) => {}
+                    _ = stop.changed() => break,
+                }
+                continue;
+            }
             let leased = tokio::select! {
-                r = self.client.lease(self.lease_request(&wait)) => r,
+                r = self.client.lease(request) => r,
                 _ = stop.changed() => break,
             };
             match leased {
@@ -460,11 +522,14 @@ impl Runner {
                         let id = job.id.clone();
                         let end = self.run_job_until(job, stop.clone()).await;
                         tracing::info!(job = %id, ?end, "build job ended");
-                        if matches!(end, JobEnd::Posted(BuildStatusOrRetry::Retry(_), _)) {
-                            failed_in_a_row += 1;
-                        } else {
-                            failed_in_a_row = 0;
-                            pause = PAUSE_FIRST;
+                        match end {
+                            JobEnd::Posted(BuildStatusOrRetry::Retry(_), _) => failed_in_a_row += 1,
+                            // Says nothing of this host, either way.
+                            JobEnd::Posted(BuildStatusOrRetry::RetryElsewhere(_), _) => {}
+                            _ => {
+                                failed_in_a_row = 0;
+                                pause = PAUSE_FIRST;
+                            }
                         }
                     }
                 }
@@ -653,7 +718,7 @@ impl Runner {
             Ok(p) => p,
             Err(e) => {
                 return self
-                    .retry(job, &format!("the payload is not a build payload: {e}"))
+                    .retry(job, format!("the payload is not a build payload: {e}"))
                     .await;
             }
         };
@@ -665,7 +730,7 @@ impl Runner {
             return self
                 .retry(
                     job,
-                    &format!(
+                    format!(
                         "no image {} configured for {} R {}",
                         p.image_digest, p.target, p.r_minor
                     ),
@@ -677,7 +742,7 @@ impl Runner {
         let deadline = Instant::now() + timeout;
         let log = dir.join("build.log");
         if let Err(e) = self.prepare(job, &p, dir, deadline, &busy).await {
-            return self.retry(job, &e).await;
+            return self.retry(job, e).await;
         }
         let executed = if p.unresolved.is_empty() {
             let engine = self.engine.clone();
@@ -716,10 +781,16 @@ impl Runner {
             .await
             {
                 Ok(Ok(x)) => x,
-                Ok(Err(e)) => return self.retry(job, &e).await,
+                Ok(Err(e)) => {
+                    if let (Infra::Image(m), Ok(mut foreign)) = (&e, self.foreign.lock()) {
+                        tracing::error!(target = %p.target, r_minor = %p.r_minor, digest = %p.image_digest, error = %m, event = "runner.image_refused", "no more jobs are leased for this image until the runner is started again");
+                        foreign.insert(p.image_digest.clone());
+                    }
+                    return self.retry(job, e).await;
+                }
                 Err(e) => {
                     return self
-                        .retry(job, &format!("the build thread failed: {e}"))
+                        .retry(job, format!("the build thread failed: {e}"))
                         .await;
                 }
             }
@@ -855,7 +926,9 @@ impl Runner {
     }
 
     /// Posts `outcome: failed` (an infrastructure failure: retried).
-    async fn retry(&self, job: &LeasedJob, message: &str) -> JobEnd {
+    async fn retry(&self, job: &LeasedJob, why: impl Into<Infra>) -> JobEnd {
+        let why = why.into();
+        let message = why.to_string();
         tracing::warn!(job = %job.id, error = %message, "the build could not run");
         let body = JobResult {
             fencing: job.fencing,
@@ -864,11 +937,14 @@ impl Runner {
             result: None,
             error: Some(JobError {
                 code: INFRASTRUCTURE.to_owned(),
-                message: message.to_owned(),
+                message: message.clone(),
             }),
         };
-        self.post(job, body, BuildStatusOrRetry::Retry(message.to_owned()))
-            .await
+        let what = match why {
+            Infra::Host(_) => BuildStatusOrRetry::Retry(message),
+            Infra::Job(_) | Infra::Image(_) => BuildStatusOrRetry::RetryElsewhere(message),
+        };
+        self.post(job, body, what).await
     }
 
     async fn upload(&self, job: &LeasedJob, path: &Path) -> Result<Output, JobEnd> {
@@ -1069,7 +1145,7 @@ impl Job<'_> {
 fn sysreqs_image(
     engine: &dyn Engine,
     j: &Job<'_>,
-) -> Result<Result<(String, Option<SysInfo>), Failure>, String> {
+) -> Result<Result<(String, Option<SysInfo>), Failure>, Infra> {
     let p = j.p;
     let packages = &p.sysreqs.packages;
     let manager = Target::parse(&p.target)?.packages;
@@ -1139,7 +1215,8 @@ fn sysreqs_image(
         keep: true,
         mounts: Vec::new(),
         workdir: "/".into(),
-        env: manager.env(),
+        // None: it would be committed with the layer (see `script`).
+        env: Vec::new(),
         argv: vec!["sh".into(), "-c".into(), manager.script(&list)],
         timeout: j.left(),
         log: log.clone(),
@@ -1154,23 +1231,31 @@ fn sysreqs_image(
             .and_then(|()| engine.commit(&container, &tag, &labels))
             .and_then(|()| read_sysreqs(engine, j, &tag))
             .and_then(|i| i.ok_or_else(|| format!("{tag} has no package record")))
-            .map(|i| Ok((tag.clone(), Some(i)))),
+            .map(|i| Ok((tag.clone(), Some(i))))
+            .map_err(Infra::from),
         Ok(o) if o.exit == Some(SYSREQS_UNRESOLVED) => Ok(Err(Failure {
             class: FailureClass::SystemRequirement,
             message: format!("the distribution has no package of {list}"),
             rule: Some(classify::rule("sysreqs_unavailable")),
         })),
         Ok(o) if o.cancelled => Err("the build was called off".into()),
-        Ok(o) => Err(format!(
-            "installing the system requirements {list} failed (exit {:?}{})",
+        // What the package manager said, for the registry's list of failed
+        // builds: this end uploads no log.
+        Ok(o) if o.exit == Some(SYSREQS_BROKEN) => Err(Infra::Job(format!(
+            "the system requirements {list} do not install together: {}",
+            manager_said(&log)
+        ))),
+        Ok(o) => Err(Infra::Host(format!(
+            "installing the system requirements {list} failed (exit {:?}{}): {}",
             o.exit,
             if o.timed_out {
                 ", the attempt's limit"
             } else {
                 ""
-            }
-        )),
-        Err(e) => Err(e),
+            },
+            manager_said(&log)
+        ))),
+        Err(e) => Err(e.into()),
     };
     engine.remove(&container);
     match (result, old) {
@@ -1188,6 +1273,30 @@ fn sysreqs_image(
     }
 }
 
+/// The end of what the package manager wrote: at most 20 lines and 2 KiB,
+/// without the credentials a mirror's URL may carry.
+fn manager_said(log: &Path) -> String {
+    let text = engine::tail(log, 2048);
+    let mut lines: Vec<&str> = text.lines().rev().take(20).collect();
+    lines.reverse();
+    let mut out = String::new();
+    let text = lines.join("\n");
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let host = tail
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        rest = match tail[..host].rfind('@') {
+            Some(at) => &tail[at + 1..],
+            None => tail,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Where a system-requirements image records when, and what, it installed.
 const SYSREQS_CREATED: &str = "/var/lib/openseat-sysreqs.created";
 const SYSREQS_MANIFEST: &str = "/var/lib/openseat-sysreqs.manifest";
@@ -1197,6 +1306,28 @@ pub const SYSREQS_LABEL: &str = "org.openseat.sysreqs.base";
 /// The repository of the committed system-requirements images.
 pub const SYSREQS_REPO: &str = "localhost/openseat-sysreqs";
 
+/// How the system-requirements layer is made. It is in the layer's tag, so
+/// a change of the phase that changes what it leaves behind never meets a
+/// layer made before (2: no environment of the phase in the image).
+const SYSREQS_RECIPE: u32 = 2;
+
+/// Whether a tag is of a layer made another way than this version does.
+fn other_recipe(tag: &str) -> bool {
+    let Some(name) = tag
+        .strip_prefix(SYSREQS_REPO)
+        .and_then(|t| t.strip_prefix(':'))
+    else {
+        return false;
+    };
+    let (recipe, hash) = match name.split_once('-') {
+        Some((r, h)) => (r.strip_prefix('r').and_then(|r| r.parse().ok()), h),
+        None => (Some(1), name),
+    };
+    hash.len() == 24
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && recipe.is_some_and(|r: u32| r != SYSREQS_RECIPE)
+}
+
 /// The committed image's tag of an image digest and package list.
 fn sysreqs_tag(image_digest: &str, packages: &[String]) -> String {
     let mut h = Sha256::new();
@@ -1205,7 +1336,10 @@ fn sysreqs_tag(image_digest: &str, packages: &[String]) -> String {
         h.update(b"\n");
         h.update(n.as_bytes());
     }
-    format!("{SYSREQS_REPO}:{}", &hex::encode(h.finalize())[..24])
+    format!(
+        "{SYSREQS_REPO}:r{SYSREQS_RECIPE}-{}",
+        &hex::encode(h.finalize())[..24]
+    )
 }
 
 /// A system-requirements image as the build ran in it (F71).
@@ -1305,7 +1439,7 @@ fn read_sysreqs(engine: &dyn Engine, j: &Job<'_>, tag: &str) -> Result<Option<Sy
 
 /// The container part of a job: the image, its system requirements, then
 /// the build itself, offline and read-only.
-fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
+fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, Infra> {
     j.cancelled()?;
     engine.ensure_image(j.image)?;
     j.cancelled()?;
@@ -1317,10 +1451,10 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
         engine.image_platform(j.image)?,
     );
     if has != want {
-        return Err(format!(
+        return Err(Infra::Image(format!(
             "the image {} is for {has}, but {} is built on {want}: pin the image of the target's own architecture",
             j.image, j.p.target
-        ));
+        )));
     }
     let (image, sysreqs) = match sysreqs_image(engine, j)? {
         Ok(i) => i,
@@ -1369,7 +1503,8 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
             "the attempt's {} s limit ran out with {} s left for the build",
             j.timeout.as_secs(),
             left.as_secs()
-        ));
+        )
+        .into());
     }
     if o.dir_full {
         return Ok(Executed::Failed(Failure {
@@ -1397,11 +1532,7 @@ fn execute(engine: &dyn Engine, j: &Job<'_>) -> Result<Executed, String> {
         lines.into_iter().rev().collect::<Vec<_>>().join("\n")
     };
     if o.engine_failed() {
-        return Err(format!(
-            "the engine ended the build (exit {:?}): {}",
-            o.exit,
-            tail()
-        ));
+        return Err(format!("the engine ended the build (exit {:?}): {}", o.exit, tail()).into());
     }
     if !o.success() {
         // E06 story 6.3: the class from the log, by the versioned rules.
@@ -1579,7 +1710,7 @@ mod tests {
         let stub = Stub::new("a", &format!("r@{DIGEST}"), &["libxml2-dev"], 60_000);
         let engine = fake::FakeEngine::new().images_for(target::ARM64);
         let end = one(&stub, &engine).await;
-        let JobEnd::Posted(BuildStatusOrRetry::Retry(m), _) = end else {
+        let JobEnd::Posted(BuildStatusOrRetry::RetryElsewhere(m), _) = end else {
             panic!("{end:?}");
         };
         assert!(m.contains("is for linux/arm64"), "{m}");
@@ -1607,6 +1738,10 @@ mod tests {
             let r = Runner::new(stub.clone(), Arc::new(engine.clone()), c).unwrap();
             r.run_once("1s").await.unwrap().unwrap();
             let install = &engine.runs()[0];
+            // Review E1: an environment given to this container would be
+            // committed with the layer and reach the offline build.
+            assert_eq!(install.env, [], "{install:#?}");
+            assert_eq!(failed, engine.commits() == 0);
             assert!(install.network && install.mounts.is_empty());
             let script = install.argv.join(" ");
             assert!(script.contains("--enablerepo=powertools"), "{script}");
@@ -1621,6 +1756,155 @@ mod tests {
                 assert_eq!(p["sysreqs"]["installed"][0]["package"], "libxml2-devel");
                 assert!(p["sysreqs"]["manifest"].is_object(), "{p}");
             }
+        }
+    }
+
+    /// A result the registry refuses is posted once and said to be
+    /// unposted, with the registry's code; the runner goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_result_ends_unposted() {
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000).with(|s| s.refuses = true);
+        let end = one(&stub, &fake::FakeEngine::new().failing(&["a"])).await;
+        assert!(
+            matches!(&end, JobEnd::Unposted(e) if e.contains("jobs.result_invalid")),
+            "{end:?}"
+        );
+        assert_eq!(stub.outcomes(), [JobOutcome::Done]);
+    }
+
+    /// Runs `n` copies of a job under [`Runner::run`] until `done` results
+    /// are posted; the results' messages and the runner.
+    async fn run_all(
+        engine: &fake::FakeEngine,
+        packages: &[&str],
+        n: usize,
+        done: usize,
+    ) -> (Arc<Stub>, Vec<String>) {
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), packages, 60_000);
+        {
+            let base = stub.job.lock().unwrap().take().unwrap();
+            let mut q = stub.queue.lock().unwrap();
+            for i in 0..n {
+                let mut j = base.clone();
+                j.id = format!("0193b1c2-0000-7000-8000-00000000002{i}");
+                q.push(j);
+            }
+        }
+        let work = tempfile::tempdir().unwrap();
+        let r = Arc::new(runner(&stub, engine, work.path()));
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { r.run(rx).await });
+        for _ in 0..500 {
+            if stub.results.lock().unwrap().len() >= done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Time for one more, were it leased.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the runner stops")
+            .unwrap();
+        let said = stub
+            .results
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.error.as_ref().map(|e| e.message.clone()))
+            .collect();
+        (stub, said)
+    }
+
+    /// Review I2: system requirements that do not install together are the
+    /// job's, retried, and never pause this host's other targets; the
+    /// registry is told what the package manager said.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_that_does_not_install_pauses_no_host() {
+        let engine = fake::FakeEngine::new().sysreqs(SYSREQS_BROKEN, Duration::ZERO);
+        let n = PAUSE_AFTER as usize + 2;
+        let (stub, said) = run_all(&engine, &["libxml2-dev"], n, n).await;
+        assert_eq!(said.len(), n, "every job was tried: {said:#?}");
+        assert!(stub.outcomes().iter().all(|o| *o == JobOutcome::Failed));
+        assert!(
+            said[0].contains("do not install together: ") && said[0].contains("(fake)"),
+            "{said:#?}"
+        );
+        // An archive that cannot be reached still pauses it.
+        let engine = fake::FakeEngine::new().sysreqs(90, Duration::ZERO);
+        let paused = PAUSE_AFTER as usize;
+        let (_, said) = run_all(&engine, &["libxml2-dev"], n, paused).await;
+        assert_eq!(said.len(), paused, "{said:#?}");
+        assert!(said[0].contains("(exit Some(90)): "), "{said:#?}");
+    }
+
+    /// Review E5: an image of another architecture stops its own target
+    /// only: its capability is offered no more, and nothing is paused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_image_is_not_leased_for_again() {
+        let stub = Stub::new("a", &format!("r@{DIGEST}"), &[], 60_000);
+        let work = tempfile::tempdir().unwrap();
+        let mut c = cfg(work.path());
+        let other = format!("sha256:{}", "b".repeat(64));
+        c.targets[0].images = [
+            ("4.5".to_owned(), format!("r@{DIGEST}")),
+            ("4.4".to_owned(), format!("r@{other}")),
+        ]
+        .into();
+        let engine = fake::FakeEngine::new().images_for(target::ARM64);
+        let r = Runner::new(stub.clone(), Arc::new(engine), c).unwrap();
+        assert_eq!(r.lease_request("1s").capabilities.len(), 2);
+        let end = r.run_once("1s").await.unwrap().unwrap();
+        assert!(
+            matches!(
+                end,
+                JobEnd::Posted(BuildStatusOrRetry::RetryElsewhere(_), _)
+            ),
+            "{end:?}"
+        );
+        assert_eq!(
+            r.lease_request("1s").capabilities,
+            [format!("build:ubuntu-24.04-x86_64:4.4:{other}")]
+        );
+        // The last image refused: nothing is leased.
+        let engine = fake::FakeEngine::new().images_for(target::ARM64);
+        let (stub, said) = run_all(&engine, &[], 3, 1).await;
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert_eq!(stub.leases.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn what_the_package_manager_said_is_bounded_and_holds_no_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let mut text = "noise\n".repeat(5000);
+        text.push_str("Error: https://user:pw@mirror.example/a/x@y failed, ftp://h/b\n");
+        std::fs::write(&log, text).unwrap();
+        let said = manager_said(&log);
+        assert!(
+            said.ends_with("Error: https://mirror.example/a/x@y failed, ftp://h/b"),
+            "{said}"
+        );
+        assert!(said.len() <= 2048 && said.lines().count() == 20);
+    }
+
+    /// Review E1: a layer made before the recipe changed is never used
+    /// again and is removed at start.
+    #[test]
+    fn a_layers_tag_names_how_it_was_made() {
+        let tag = sysreqs_tag(DIGEST, &["libxml2-devel".to_owned()]);
+        assert!(tag.starts_with("localhost/openseat-sysreqs:r2-"), "{tag}");
+        assert!(!other_recipe(&tag));
+        let hash = "0123456789abcdef01234567";
+        for (tag, other) in [
+            (format!("localhost/openseat-sysreqs:{hash}"), true),
+            (format!("localhost/openseat-sysreqs:r1-{hash}"), true),
+            (format!("localhost/openseat-sysreqs:r2-{hash}"), false),
+            (format!("docker.io/someone/else:{hash}"), false),
+            ("localhost/openseat-sysreqs:kept".to_owned(), false),
+        ] {
+            assert_eq!(other_recipe(&tag), other, "{tag}");
         }
     }
 
@@ -1687,7 +1971,6 @@ mod tests {
 
     use registry_worker_kit::build::{BuildInput, Sysreqs};
     use registry_worker_kit::{Announced, BoxFuture, Heartbeat};
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1730,6 +2013,9 @@ mod tests {
         /// Refuses a failure naming a `rule`, as a registry before story
         /// 6.3 does (`Failure` takes no unknown field).
         before_rules: bool,
+        /// Refuses every result (`jobs.result_invalid`), as a registry does
+        /// one that names another platform than the target's.
+        refuses: bool,
     }
 
     fn source(package: &str) -> Vec<u8> {
@@ -1806,6 +2092,7 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 late_answered: Arc::new(AtomicUsize::new(0)),
                 before_rules: false,
+                refuses: false,
             })
         }
 
@@ -1871,6 +2158,12 @@ mod tests {
                 .as_ref()
                 .is_some_and(|v| v["failure"].get("rule").is_some());
             self.results.lock().unwrap().push(r);
+            if self.refuses {
+                return Box::pin(async {
+                    Err(Error::new(RegistryCode::JobsResultInvalid, "refused")
+                        .with_detail(serde_json::json!({ "field": "provenance.engine" })))
+                });
+            }
             if self.before_rules && ruled {
                 return Box::pin(async {
                     Err(Error::new(
@@ -2383,6 +2676,9 @@ mod tests {
         engine.labelled("localhost/openseat-sysreqs:kept", SYSREQS_LABEL, DIGEST);
         engine.labelled("localhost/openseat-sysreqs:gone", SYSREQS_LABEL, &other);
         engine.labelled("docker.io/someone/else:1", SYSREQS_LABEL, &other);
+        // Of the configured image, but made as an earlier version did.
+        let old = "localhost/openseat-sysreqs:0123456789abcdef01234567";
+        engine.labelled(old, SYSREQS_LABEL, DIGEST);
         let work = tempfile::tempdir().unwrap();
         runner(&stub, &engine, work.path()).sweep().await;
         assert_eq!(

@@ -711,6 +711,7 @@ jobs:
       # arm64 target here and refuses an x86_64 one.
       - name: The arm64 runner archive runs here
         run: |
+          set -o pipefail
           scripts/build-runner-archive.sh --out "$RUNNER_TEMP/runner-dist"
           tar -xzf "$RUNNER_TEMP"/runner-dist/openseat-registry-runner-*-aarch64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
           bin="$(ls -d "$RUNNER_TEMP"/openseat-registry-runner-*/)openseat-registry-runner"

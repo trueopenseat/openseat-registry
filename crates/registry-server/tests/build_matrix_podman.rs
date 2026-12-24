@@ -43,17 +43,31 @@ fn plain(name: &str, extra: &str) -> Vec<u8> {
 /// A package whose `answer()` is `src/code.cpp`'s C function, called when
 /// the package loads (`R CMD INSTALL` loads what it built).
 fn compiled(name: &str, extra: &str, makevars: &str, headers: &str, body: &str) -> Vec<u8> {
+    // Its DESCRIPTION says UTF-8. `nchar` is taken while the package is
+    // installed: 5, not 4, if the build ran in a C locale (review E1), on a
+    // system-requirements layer above all.
     let desc = description(name, "1.0", &format!("NeedsCompilation: yes\n{extra}"));
     let code = format!(
         "{headers}\n#include <R.h>\n#include <Rinternals.h>\nextern \"C\" SEXP answer_() {{ {body} }}\n"
     );
     let mut files = vec![
-        (format!("{name}/DESCRIPTION"), format!("{desc}Packaged: 2026-12-01 00:00:00 UTC; test\n")),
-        (format!("{name}/NAMESPACE"), format!("useDynLib({name}, answer_)\nexport(answer)\n")),
-        (format!("{name}/LICENSE"), "YEAR: 2026\nCOPYRIGHT HOLDER: Test\n".into()),
+        (
+            format!("{name}/DESCRIPTION"),
+            format!("{desc}Packaged: 2026-12-01 00:00:00 UTC; test\n"),
+        ),
+        (
+            format!("{name}/NAMESPACE"),
+            format!("useDynLib({name}, answer_)\nexport(answer)\n"),
+        ),
+        (
+            format!("{name}/LICENSE"),
+            "YEAR: 2026\nCOPYRIGHT HOLDER: Test\n".into(),
+        ),
         (
             format!("{name}/R/answer.R"),
-            "answer <- function() .Call(answer_)\n.onLoad <- function(lib, pkg) stopifnot(nchar(answer()) > 0)\n".into(),
+            "answer <- function() .Call(answer_)\ncaf\u{e9} <- nchar(\"caf\u{e9}\")\n\
+             .onLoad <- function(lib, pkg) stopifnot(nchar(answer()) > 0, caf\u{e9} == 4L)\n"
+                .into(),
         ),
         (format!("{name}/src/code.cpp"), code),
     ];
@@ -156,6 +170,32 @@ async fn key(reg: &Reg, jobs: &[Value], target: &str, package: &str) -> Option<B
     keys.into_iter().find(|k| k.target == target)
 }
 
+/// The version of `package` in the package list recorded with a build.
+fn listed_version(reg: &Reg, sysreqs: &Value, package: &str) -> Option<String> {
+    let digest = sysreqs["manifest"]["digest"].as_str().unwrap();
+    let hex = digest.strip_prefix("sha256:").unwrap();
+    let file = common::files_under(reg.dir.path())
+        .into_iter()
+        .find(|f| f.ends_with(hex))
+        .expect("the manifest is stored");
+    std::fs::read_to_string(reg.dir.path().join(file))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{package}\t")).map(str::to_owned))
+}
+
+/// The package that carries a distribution's release, and how its version
+/// starts there: two images swapped in the pins fail (review V1).
+fn release_of(target: &str) -> (&'static str, &'static str) {
+    match target.rsplit_once('-').unwrap().0 {
+        "ubuntu-24.04" => ("base-files", "13ubuntu"),
+        "ubuntu-22.04" => ("base-files", "12ubuntu"),
+        "rhel-9" => ("rocky-release", "9."),
+        "rhel-8" => ("rocky-release", "8."),
+        t => panic!("{t}"),
+    }
+}
+
 /// The ELF machine of `cpp.so` in a binary of `cpp`.
 fn elf_machine(binary: &[u8]) -> u16 {
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(binary));
@@ -244,8 +284,8 @@ async fn the_closure_builds_on(platform: &str, built_for: &str, machine: u16) {
         assert!(says.ends_with(&format!(", {platform}")), "{says}");
         let started = Instant::now();
         let (stop, h) = build::spawn(runner);
-        // A build that failed ends the wait: what it blocks goes dead.
-        let jobs = wait_builds(&reg, 50 * 60, |j| {
+        // Ends early when a failure blocks another build (that one goes dead).
+        let jobs = wait_builds(&reg, 35 * 60, |j| {
             j.iter().all(|j| j["state"] == "done") || j.iter().any(|j| j["state"] == "dead")
         })
         .await;
@@ -316,6 +356,9 @@ async fn the_closure_builds_on(platform: &str, built_for: &str, machine: u16) {
                         el.is_none_or(|el| v.contains(&el)) && !v.is_empty(),
                         "{p} on {t}: {v}"
                     );
+                    let (carrier, starts) = release_of(t);
+                    let v = listed_version(&reg, sys, carrier).unwrap_or_default();
+                    assert!(v.starts_with(starts), "{p} on {t}: {carrier} {v:?}");
                 }
             }
             if engine.is_real() {
@@ -323,7 +366,11 @@ async fn the_closure_builds_on(platform: &str, built_for: &str, machine: u16) {
                 assert_eq!(r.status, StatusCode::OK);
                 assert_eq!(elf_machine(&r.body), machine, "{t}");
             }
-            eprintln!("matrix: {t}: 10 packages built by {says}");
+            if engine.is_real() {
+                eprintln!("matrix: {t}: 10 packages built by {says}");
+            } else {
+                eprintln!("matrix: {t}: planned and listed only, by the fake engine");
+            }
         }
         eprintln!("matrix: {builds} builds in {:?}", started.elapsed());
         let _ = stop.send(true);

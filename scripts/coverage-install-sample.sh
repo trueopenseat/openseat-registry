@@ -36,10 +36,13 @@
 # target's package manager (apt-get; dnf with EPEL and CRB or PowerTools on
 # Rocky Linux), as a user following the system requirements API would. The
 # container then is not a clean one: the report's header says so, and `ok`
-# means "installs and loads with its recorded system requirements". A
-# binary with no record (an imported one, or one that needs nothing) is
-# installed as without the flag. Not with --engine host, which it would
-# change.
+# means "installs and loads with its recorded system requirements". What
+# was recorded is read from the repository's file list, so --repo must name
+# the hosted or proxy repository that holds the binaries: a virtual one
+# lists no files, and a binary its list does not hold is a failed row. An
+# imported binary has no record of a build: it is installed as without the
+# flag and counted apart, as `no_sysreqs_record`, not as `ok`. Not with
+# --engine host, which it would change.
 #
 # Writes a TSV (package, version, ok|needs_system_library|failed, Built
 # line or reason) to --out and stdout, ending with a `# summary:` line of
@@ -75,7 +78,7 @@ if [ "$sysreqs" = 1 ] && [ "$engine" = host ]; then
   exit 2
 fi
 # The target's image and how its distribution installs packages ("$@").
-dnf_install='{ rpm -q epel-release || dnf install -y epel-release; } && dnf --enablerepo=BUILDER --setopt=install_weak_deps=False install -y "$@"'
+dnf_install='{ rpm -q epel-release || dnf install -y epel-release; } && LC_ALL=C dnf --enablerepo=epel --enablerepo=BUILDER --setopt=install_weak_deps=False install -y "$@"'
 case "$target" in
   ubuntu-*) install='apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"' ;;
   rhel-9-*) install="${dnf_install/BUILDER/crb}" ;;
@@ -101,6 +104,17 @@ fi
 
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
+if [ "$engine" != host ]; then
+  # The image's own architecture, before anything runs in it.
+  "$engine" image inspect "$image" >/dev/null 2>&1 || "$engine" pull --quiet "$image" >/dev/null ||
+    { echo "cannot pull $image" >&2; exit 2; }
+  has="$("$engine" image inspect --format '{{.Architecture}}' "$image")"
+  [ "$has" != amd64 ] || has=x86_64
+  if [ "$has" != "$arch" ]; then
+    echo "$image is for $has, not $arch (nothing is emulated)" >&2
+    exit 2
+  fi
+fi
 curl -fsS -H "Authorization: Bearer $OSR_TOKEN" "$registry/api/v1/builds/coverage" -o "$report"
 scale="$(jq -r '.ranking.scale // "fixture"' "$report")"
 date="$(jq -r '.ranking.date' "$report")"
@@ -110,16 +124,22 @@ mapfile -t picks < <(jq -r --arg t "$target" --arg m "$minor" \
    | .install_sample[] | "\(.package) \(.version) \(.repository)"' "$report" | head -n "$sample")
 repos_of() { echo "$registry/${repo:-$1}/bin/linux/$target/$minor"; }
 
-# The system packages recorded with the build of one sampled binary, one per
-# line: the published file `<target>/<minor>/<package>_<version>.tar.gz` of
-# the repository, read page by page.
+# What the repository says of one sampled binary, read page by page: a
+# first line `built` or `imported` (nothing when its published files do not
+# hold it), then the system packages recorded with its build, one per line.
+# A record of a build without its list of packages is an error.
 packages_of() { # packages_of <org/repo> <package> <version>
   local cursor="" page url
   while :; do
     url="$registry/api/v1/orgs/${1%%/*}/repos/${1#*/}/files?package=$2&state=published&limit=500"
     page="$(curl -fsS -H "Authorization: Bearer $OSR_TOKEN" "$url${cursor:+&cursor=$cursor}")" || return 1
-    jq -r --arg f "$target/$minor/$2_$3.tar.gz" \
-      '.items[] | select(.artifact.filename == $f) | .provenance.sysreqs.packages // [] | .[]' <<<"$page" || return 1
+    jq -r --arg b "$target/$minor/$2_$3.tar.gz" --arg i "$target/$minor/imported/$2_$3.tar.gz" '
+      .items[]
+      | if .artifact.filename == $b then
+          "built", (.provenance.sysreqs.packages
+            | if type == "array" then .[] else error("no list of system packages") end)
+        elif .artifact.filename == $i then "imported"
+        else empty end' <<<"$page" || return 1
     cursor="$(jq -r '.next_cursor // ""' <<<"$page")"
     [ -n "$cursor" ] || return 0
   done
@@ -169,15 +189,24 @@ fi
   fi
   echo "# coverage ranking: $source, $date ($scale scale); sampled: ${#picks[@]}; at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$out"
-failed=0 needs=0
+failed=0 needs=0 unknown=0
 for p in "${picks[@]}"; do
   read -r pkg ver from <<<"$p"
   repos="$(repos_of "$from")"
   if [ "$engine" = host ]; then
     line="$(Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
   elif [ "$sysreqs" = 1 ]; then
-    if ! names="$(packages_of "${repo:-$from}" "$pkg" "$ver")"; then
+    kind="" names=""
+    if said="$(packages_of "${repo:-$from}" "$pkg" "$ver")"; then
+      kind="${said%%$'\n'*}"
+      [ "$said" = "$kind" ] || names="${said#*$'\n'}"
+    else
+      kind=unreadable
+    fi
+    if [ "$kind" = unreadable ]; then
       line="failed	its recorded system requirements could not be read"
+    elif [ -z "$kind" ]; then
+      line="failed	${repo:-$from} lists no such binary (a virtual repository lists none: name the one that holds it)"
     elif grep -qvE '^[A-Za-z0-9][A-Za-z0-9.+_:-]*$' <<<"${names:-none}"; then
       line="failed	a recorded system requirement is not a package name"
     else
@@ -189,7 +218,10 @@ for p in "${picks[@]}"; do
     line="$("$engine" run --rm --network=host "$image" Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
   fi
   case "$line" in
-    ok*) ;;
+    ok*)
+      if [ "$sysreqs" = 1 ] && [ "$kind" = imported ]; then
+        unknown=$((unknown + 1)); line="no_sysreqs_record	${line#ok	}"
+      fi ;;
     # Installed as served; the clean system lacks a library it links.
     failed*"cannot open shared object file"*)
       needs=$((needs + 1)); line="needs_system_library	${line#failed	}" ;;
@@ -199,8 +231,11 @@ for p in "${picks[@]}"; do
 done
 # Story 6.3 review F429: three counts; a needs_system_library row is
 # installed but its load is unverified: neither a failure nor confirmed.
-ok=$(( ${#picks[@]} - needs - failed ))
+ok=$(( ${#picks[@]} - needs - failed - unknown ))
 echo "# summary: $ok ok, $needs needs_system_library (installed, load unverified), $failed failed of ${#picks[@]} sampled" >> "$out"
+if [ "$unknown" -gt 0 ]; then
+  echo "# $unknown rows no_sysreqs_record (imported: installed and loaded, but no record says what they need): not in the counts above" >> "$out"
+fi
 if [ "$needs" -gt 0 ]; then
   echo "# $needs rows installed but did not load for a missing system library: not confirmed (install the library in the container, load again, and keep the result with the evidence)" >> "$out"
 fi

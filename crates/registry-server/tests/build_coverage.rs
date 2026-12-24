@@ -1103,6 +1103,52 @@ fn the_install_sample_names_a_missing_system_library_apart() {
     );
 }
 
+/// An executable script, written by a child shell: a descriptor this
+/// process had open for writing could be inherited by another test
+/// thread's fork, and running the script would fail (ETXTBSY).
+fn program(path: &Path, body: &str) {
+    use std::io::Write as _;
+    let mut sh = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat >\"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let text = format!("#!/usr/bin/env bash\n{body}");
+    sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+}
+
+/// Stand-ins, in `dir/bin`, for the engine (which runs the command it is
+/// given here) and for what runs in the container; what they are asked goes
+/// to `dir/calls`. `dir/image-arch` is the architecture of every image.
+fn container_stubs(dir: &Path) {
+    let (d, bin) = (dir.display(), dir.join("bin"));
+    program(
+        &bin.join("podman"),
+        &format!(
+            "case \"$1 $2\" in\n\
+             'image inspect') [ \"$3\" != --format ] || cat '{d}/image-arch'; exit 0 ;;\n\
+             esac\n\
+             echo \"podman $4\" >> '{d}/calls'\n\
+             [ \"$1 $2 $3\" = 'run --rm --network=host' ] || exit 125\nshift 4\nexec \"$@\"\n"
+        ),
+    );
+    for pm in ["apt-get", "dnf"] {
+        program(
+            &bin.join(pm),
+            &format!(
+                "echo \"{pm} $*\" >> '{d}/calls'\ncase \"$*\" in *nosuch*) exit 100 ;; esac\n"
+            ),
+        );
+    }
+    program(&bin.join("rpm"), "exit 1\n");
+    program(
+        &bin.join("Rscript"),
+        &format!("echo \"R $4\" >> '{d}/calls'\nprintf 'ok\\tR 4.5.3\\n'\n"),
+    );
+}
+
 /// Story 6.5 (deferred install-sample-sysreqs, ruling F429): with
 /// `--sysreqs` each sampled binary's container first gets the system
 /// packages its build recorded, by the target's package manager; one with
@@ -1121,13 +1167,15 @@ fn the_install_sample_installs_recorded_system_requirements_when_asked() {
         a => a,
     };
     let other = if arch == "arm64" { "x86_64" } else { "arm64" };
+    let image_arch = |a: &str| std::fs::write(dir.path().join("image-arch"), a).unwrap();
+    image_arch(if arch == "arm64" { "arm64" } else { "amd64" });
     let (ubuntu, rhel) = (format!("ubuntu-22.04-{arch}"), format!("rhel-8-{arch}"));
     let sample = |p: &str| json!({ "package": p, "version": "1.0", "repository": "default/r" });
     let targets: Vec<Value> = [&ubuntu, &rhel]
         .iter()
         .map(|t| {
             json!({ "target": t, "r_minors": [{ "r_minor": "4.5",
-                "install_sample": [sample("xmlish"), sample("plain"), sample("broken")] }] })
+                "install_sample": [sample("xmlish"), sample("plain"), sample("broken"), sample("bought"), sample("absent")] }] })
         })
         .collect();
     std::fs::write(
@@ -1150,22 +1198,31 @@ fn the_install_sample_installs_recorded_system_requirements_when_asked() {
         ),
         ("plain", json!([]), json!([])),
         ("broken", json!(["nosuch"]), json!(["$(touch /tmp/x)"])),
+        ("bought", Value::Null, Value::Null),
+        ("absent", Value::Null, Value::Null),
     ] {
         let source = json!({ "artifact": { "filename": format!("{p}_1.0.tar.gz") } });
         let pages = [
             json!({ "items": [source, file("ubuntu-24.04-x86_64", p, json!(["wrong"]))], "next_cursor": "2" }),
             json!({ "items": [file(&ubuntu, p, on_ubuntu), file(&rhel, p, on_rhel)], "next_cursor": null }),
         ];
+        // An imported binary (no build, so no record), and one no page holds.
+        let none = json!({ "items": [], "next_cursor": null });
+        let pages = match p {
+            "bought" => {
+                let imported = |t: &str| json!({ "artifact": { "filename": format!("{t}/4.5/imported/{p}_1.0.tar.gz") } });
+                let items = json!([imported(&ubuntu), imported(&rhel)]);
+                [json!({ "items": items, "next_cursor": null }), none]
+            }
+            "absent" => [none.clone(), none],
+            _ => pages,
+        };
         for (i, page) in pages.iter().enumerate() {
             std::fs::write(dir.path().join(format!("{p}-{}", i + 1)), page.to_string()).unwrap();
         }
     }
-    let stub = |name: &str, body: &str| {
-        use std::os::unix::fs::PermissionsExt;
-        let p = bin.join(name);
-        std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
+    container_stubs(dir.path());
+    let stub = |name: &str, body: &str| program(&bin.join(name), body);
     stub(
         "curl",
         &format!(
@@ -1177,25 +1234,6 @@ fn the_install_sample_installs_recorded_system_requirements_when_asked() {
              *) exit 22 ;;\n\
              esac\n"
         ),
-    );
-    stub(
-        "podman",
-        &format!(
-            "echo \"podman $4\" >> '{d}/calls'\n[ \"$1 $2 $3\" = 'run --rm --network=host' ] || exit 125\nshift 4\nexec \"$@\"\n"
-        ),
-    );
-    for pm in ["apt-get", "dnf"] {
-        stub(
-            pm,
-            &format!(
-                "echo \"{pm} $*\" >> '{d}/calls'\ncase \"$*\" in *nosuch*) exit 100 ;; esac\n"
-            ),
-        );
-    }
-    stub("rpm", "exit 1\n");
-    stub(
-        "Rscript",
-        &format!("echo \"R $4\" >> '{d}/calls'\nprintf 'ok\\tR 4.5.3\\n'\n"),
     );
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/coverage-install-sample.sh");
@@ -1236,10 +1274,26 @@ fn the_install_sample_installs_recorded_system_requirements_when_asked() {
             image,
             "apt-get update",
             &format!("{apt} nosuch"),
+            image,
+            "R bought",
         ],
         "{tsv}\n{err}"
     );
-    assert_eq!(code, 1, "one row failed: {tsv}");
+    assert_eq!(code, 1, "rows failed: {tsv}");
+    // Review E3: no record is never "needs nothing".
+    assert!(
+        tsv.contains("bought\t1.0\tno_sysreqs_record\tR 4.5.3"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("absent\t1.0\tfailed\tdefault/r lists no such binary"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("# summary: 2 ok, 0 needs_system_library (installed, load unverified), 2 failed of 5 sampled"),
+        "{tsv}"
+    );
+    assert!(tsv.contains("# 1 rows no_sysreqs_record"), "{tsv}");
     assert!(
         tsv.contains("# --sysreqs: each container first got"),
         "{tsv}"
@@ -1259,10 +1313,12 @@ fn the_install_sample_installs_recorded_system_requirements_when_asked() {
         [
             image,
             "dnf install -y epel-release",
-            "dnf --enablerepo=powertools --setopt=install_weak_deps=False install -y libxml2-devel",
+            "dnf --enablerepo=epel --enablerepo=powertools --setopt=install_weak_deps=False install -y libxml2-devel",
             "R xmlish",
             image,
             "R plain",
+            image,
+            "R bought",
         ],
         "{tsv}\n{err}"
     );
@@ -1278,6 +1334,123 @@ fn the_install_sample_installs_recorded_system_requirements_when_asked() {
         let (code, _, calls, err) = run(target, engine);
         assert_eq!((code, calls.as_str()), (2, ""), "{err}");
         assert!(err.contains(why), "{err}");
+    }
+    // Nor an image of another architecture, whatever the target says.
+    image_arch(if other == "arm64" { "arm64" } else { "amd64" });
+    let (code, _, calls, err) = run(&ubuntu, "podman");
+    assert_eq!((code, calls.as_str()), (2, ""), "{err}");
+    assert!(err.contains("nothing is emulated"), "{err}");
+}
+
+/// Review V2: `--sysreqs` reads what this registry answers for a binary the
+/// (fake) runner built: its recorded packages, or none, from the hosted
+/// repository. A virtual repository over it lists no files: its rows fail,
+/// rather than pass under a header that says the packages were installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_install_sample_reads_the_records_this_registry_serves() {
+    let _serial = SERIAL.lock().await;
+    for b in backends() {
+        let reg = start_minors(b, &["4.5"], "", "15s").await;
+        hosted(&reg, "internal-r").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "all", "kind": "virtual", "repo_type": "cran",
+                    "visibility": "public", "config": { "members": ["internal-r"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        publish(
+            &reg,
+            "internal-r",
+            "xmlish",
+            "1.0",
+            "SystemRequirements: libxml2\n",
+        )
+        .await;
+        publish(&reg, "internal-r", "plain", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 2).await;
+        quiet(&reg).await;
+        let (runner, _work) = sched::runner(&reg, &FakeEngine::new(), &["4.5"]).await;
+        run_all(&reg, &runner).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (d, bin) = (dir.path().display().to_string(), dir.path().join("bin"));
+        std::fs::create_dir(&bin).unwrap();
+        container_stubs(dir.path());
+        std::fs::write(dir.path().join("image-arch"), "amd64").unwrap();
+        // The sampled target is x86_64; the engine is a stand-in.
+        program(&bin.join("uname"), "echo x86_64\n");
+        // The report alone is made up (a ranking is not this test's); every
+        // other request goes to the registry.
+        let sample =
+            |p: &str| json!({ "package": p, "version": "1.0", "repository": "default/internal-r" });
+        std::fs::write(
+            dir.path().join("coverage"),
+            json!({ "ranking": { "date": "2026-12-01", "source": "stub" },
+                "targets": [{ "target": TARGET, "r_minors": [{ "r_minor": "4.5",
+                    "install_sample": [sample("xmlish"), sample("plain")] }] }] })
+            .to_string(),
+        )
+        .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        program(
+            &bin.join("curl"),
+            &format!(
+                "case \"$*\" in *builds/coverage*)\n\
+                 while [ \"$1\" != -o ]; do shift; done; cp '{d}/coverage' \"$2\"; exit ;;\n\
+                 esac\nexport PATH='{path}'\nexec curl \"$@\"\n"
+            ),
+        );
+        let run = async |repo: Option<&str>| {
+            let _ = std::fs::remove_file(dir.path().join("calls"));
+            let out = dir.path().join("sample.tsv");
+            let mut c = std::process::Command::new("bash");
+            c.arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/coverage-install-sample.sh"),
+            )
+            .args(["--registry", &reg.base, "--target", TARGET])
+            .args(["--minor", "4.5", "--sysreqs", "--out"])
+            .arg(&out)
+            .env("OSR_TOKEN", &reg.token)
+            .env("PATH", format!("{}:{path}", bin.display()));
+            if let Some(r) = repo {
+                c.args(["--repo", r]);
+            }
+            let o = tokio::task::spawn_blocking(move || c.output().unwrap())
+                .await
+                .unwrap();
+            let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+            (
+                o.status.code().unwrap(),
+                format!("{}{}", read(&out), String::from_utf8_lossy(&o.stderr)),
+                read(&dir.path().join("calls")),
+            )
+        };
+        let (code, said, calls) = run(None).await;
+        assert_eq!(code, 0, "{said}");
+        let image = "podman docker.io/rstudio/r-base:4.5-noble";
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                image,
+                "apt-get update",
+                "apt-get install -y --no-install-recommends libxml2-dev",
+                "R xmlish",
+                image,
+                "R plain",
+            ],
+            "{said}"
+        );
+        assert!(said.contains("# summary: 2 ok, 0 needs"), "{said}");
+        let (code, said, calls) = run(Some("default/all")).await;
+        assert_eq!((code, calls.as_str()), (1, ""), "{said}");
+        assert_eq!(
+            said.matches("default/all lists no such binary").count(),
+            2,
+            "{said}"
+        );
+        reg.stop().await;
     }
 }
 

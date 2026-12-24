@@ -66,9 +66,10 @@
   not of one architecture; an image of another architecture is never run.
   **A runner configured for another architecture's target, which started
   before, no longer does.** There is a static runner archive for arm64
-  hosts. CI builds a fixture closure of ten packages on each target on
-  hosted runners; no reference build has run on any of the seven new
-  targets.
+  hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
+  the eight targets, on GitHub's hosted runners (run 51678078206,
+  2026-12-24); no reference build, and no build on another arm64 host, has
+  run.
 
 - **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
   recorded system requirements in its container first.
@@ -78,8 +79,8 @@
 - **A package whose dependency needs a system library fails to build**
   unless its own `SystemRequirements` name that library too: a build
   installs its dependencies from source, but the system requirements of the
-  package alone. The failure is `system_requirement` and stays in the
-  negative cache. This holds for every target and earlier versions.
+  package alone. The failure (`system_requirement` or `compile`) stays
+  in the negative cache. This holds for every target and earlier versions.
 
 - **R binary builds that went dead for infrastructure are retried on a
   schedule** (`[build] retry_after`, default 1 h, doubling per retry up to

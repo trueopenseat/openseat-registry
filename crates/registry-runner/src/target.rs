@@ -6,7 +6,7 @@
 //! the image's (checked after each pull). There is no way to turn that
 //! off: an emulated build is never what a target's name promises.
 
-use crate::{SYSREQS_CREATED, SYSREQS_MANIFEST, SYSREQS_UNRESOLVED};
+use crate::{SYSREQS_BROKEN, SYSREQS_CREATED, SYSREQS_MANIFEST, SYSREQS_UNRESOLVED};
 
 /// The container platform of x86_64 targets, as podman and image
 /// manifests spell it.
@@ -79,44 +79,44 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
-    /// The environment of the system-requirements phase.
-    pub fn env(self) -> Vec<(String, String)> {
-        let (k, v) = match self {
-            PackageManager::Apt => ("DEBIAN_FRONTEND", "noninteractive"),
-            // The dry run is told apart by dnf's English messages.
-            PackageManager::Dnf { .. } => ("LC_ALL", "C"),
-        };
-        vec![(k.into(), v.into())]
-    }
-
     /// The system-requirements script: refresh, dry run, install, record.
     /// Exits 90 when the archive could not be read, [`SYSREQS_UNRESOLVED`]
-    /// when the distribution has no such package, 92 when the install or
-    /// the record failed. `list` holds plain package names only (the
-    /// caller refuses others).
+    /// when the distribution has no such package, [`SYSREQS_BROKEN`] when
+    /// it has them but the set does not install (dnf only: apt's dry run
+    /// does not tell the two apart), 92 when the install or the record
+    /// failed. `list` holds plain package names only (the caller refuses
+    /// others).
+    ///
+    /// The package manager's environment is set in here, never as the
+    /// container's: `podman commit` writes a container's environment into
+    /// the image, and the build that runs in it would get it too (a C
+    /// locale: R reads a package's UTF-8 sources wrongly).
     pub fn script(self, list: &str) -> String {
         match self {
             PackageManager::Apt => format!(
-                "apt-get update -qq || exit 90\n\
+                "export DEBIAN_FRONTEND=noninteractive\n\
+                 apt-get update -qq || exit 90\n\
                  apt-get install -s --no-install-recommends {list} >/dev/null || exit {SYSREQS_UNRESOLVED}\n\
                  apt-get install -y --no-install-recommends {list} || exit 92\n\
                  date +%s > {SYSREQS_CREATED} && dpkg-query -W > {SYSREQS_MANIFEST} || exit 92\n"
             ),
             // `--assumeno` exits 1 whether the packages resolve or not, so
-            // the answer is in its output. It reads the cached metadata
+            // the answer is in its output, in English (`LC_ALL=C`). It reads the cached metadata
             // only (`-C`), so no archive can fail it; and a set that does
             // not resolve for another reason than a missing name (EPEL and
-            // Rocky out of step after a minor release) is the archive's
-            // fault, retried, never the package's.
+            // Rocky out of step after a minor release) is retried, never
+            // recorded as the package's failure. EPEL is named, so an image
+            // that has it installed but switched off is no different.
             PackageManager::Dnf { builder } => format!(
-                "pm=\"dnf --enablerepo={builder} --setopt=install_weak_deps=False\"\n\
+                "export LC_ALL=C\n\
+                 pm=\"dnf --enablerepo=epel --enablerepo={builder} --setopt=install_weak_deps=False\"\n\
                  rpm -q epel-release >/dev/null || dnf install -y -q epel-release || exit 90\n\
                  $pm makecache -q || exit 90\n\
                  if ! plan=$($pm -C install --assumeno {list} 2>&1); then\n\
                  case \"$plan\" in\n\
                  *\"Operation aborted\"*) ;;\n\
                  *\"Unable to find a match\"*) echo \"$plan\"; exit {SYSREQS_UNRESOLVED} ;;\n\
-                 *) echo \"$plan\"; exit 90 ;;\n\
+                 *) echo \"$plan\"; exit {SYSREQS_BROKEN} ;;\n\
                  esac\n\
                  fi\n\
                  $pm install -y {list} || exit 92\n\
@@ -188,6 +188,7 @@ mod tests {
             "dnf",
             &format!(
                 "echo \"dnf $*\" >> {0}/calls\n\
+                 [ \"$LC_ALL\" = C ] || exit 9\n\
                  case \"$*\" in\n\
                  {failing}\n\
                  *--assumeno*{missing}*) echo 'Error: Unable to find a match: x'; exit 1 ;;\n\
@@ -223,7 +224,7 @@ mod tests {
     fn the_dnf_phase_enables_epel_and_the_builder_repository() {
         let (code, calls, manifest) = dnf_run(false, "NONE", "");
         assert_eq!(code, 0, "{calls}");
-        let on = "dnf --enablerepo=crb --setopt=install_weak_deps=False";
+        let on = "dnf --enablerepo=epel --enablerepo=crb --setopt=install_weak_deps=False";
         let list = "libxml2-devel udunits2-devel";
         assert_eq!(
             calls.lines().collect::<Vec<_>>(),
@@ -254,7 +255,7 @@ mod tests {
                 true,
                 "NONE",
                 "*--assumeno*) echo 'Error: nothing provides libudunits2.so.0'; exit 1 ;;",
-                90,
+                SYSREQS_BROKEN,
             ),
             (
                 true,

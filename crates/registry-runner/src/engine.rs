@@ -389,21 +389,7 @@ impl Engine for CliEngine {
                     "--format",
                     "{{.ServerVersion}} {{.OSType}}/{{.Architecture}} {{.SecurityOptions}}",
                 ]);
-                let text = output(c)?;
-                let mut parts = text.splitn(3, ' ');
-                let version = parts.next().unwrap_or("");
-                let platform = parts.next().and_then(platform_word);
-                let options = parts.next().unwrap_or("");
-                let rootless = options.contains("rootless");
-                Ok(EngineInfo {
-                    name: "docker".into(),
-                    version: version.to_owned(),
-                    rootless,
-                    // A rootful daemon owns the cgroup tree.
-                    cgroup_limits: !rootless,
-                    cpu_limit: !rootless,
-                    platform,
-                })
+                Ok(docker_info(&output(c)?))
             }
         }
     }
@@ -632,6 +618,24 @@ fn platform_word(text: &str) -> Option<String> {
     (!os.is_empty() && !arch.is_empty()).then(|| crate::target::platform_of(os, arch))
 }
 
+/// `docker info` as formatted by [`CliEngine::info`]:
+/// `<version> <os>/<arch> [<security option> …]`.
+fn docker_info(text: &str) -> EngineInfo {
+    let mut parts = text.splitn(3, ' ');
+    let version = parts.next().unwrap_or("").to_owned();
+    let platform = parts.next().and_then(platform_word);
+    let rootless = parts.next().unwrap_or("").contains("rootless");
+    EngineInfo {
+        name: "docker".into(),
+        version,
+        rootless,
+        // A rootful daemon owns the cgroup tree.
+        cgroup_limits: !rootless,
+        cpu_limit: !rootless,
+        platform,
+    }
+}
+
 /// `podman info` as formatted by [`CliEngine::info`]:
 /// `<rootless> <version> [<controller> …] <os>/<arch>`.
 fn podman_info(text: &str) -> EngineInfo {
@@ -837,6 +841,10 @@ mod tests {
         assert_eq!(i.describe(), "podman 5.0.3, rootless, linux/arm64");
         let i = podman_info("true 4.9.3 [] linux/amd64");
         assert_eq!(i.describe(), "podman 4.9.3, rootless, linux/amd64");
+        let i = docker_info("29.9.3 linux/x86_64 [name=seccomp,profile=builtin]");
+        assert_eq!(i.describe(), "docker 29.9.3, rootful, linux/amd64");
+        let i = docker_info("29.9.3 linux/aarch64 [name=rootless]");
+        assert_eq!(i.describe(), "docker 29.9.3, rootless, linux/arm64");
         let i = podman_info("true 4.9.3 [memory]");
         assert!(!i.cgroup_limits && !i.cpu_limit);
         let i = podman_info("true 4.9.3 []");
