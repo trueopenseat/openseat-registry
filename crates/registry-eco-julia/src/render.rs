@@ -576,6 +576,7 @@ mod review_tests {
             filename: "X-1.0.0.tar.gz",
             tree: "0123456789abcdef0123456789abcdef01234567",
             yanked: false,
+            fetched: false,
             extra: &extra,
             uploaded: 0,
         }];
@@ -610,13 +611,15 @@ mod review_tests {
         };
         let a = "7876af07-990d-54b4-ab0e-111111111111";
         let b = "7876af07-990d-54b4-ab0e-222222222222";
-        let docs = package("X", &[view("1.0.0+0", b), view("0.9.0", a)]);
-        let aliases: Vec<&str> = docs
-            .iter()
-            .filter(|d| d.key.starts_with("package/"))
-            .map(|d| d.key.as_str())
-            .collect();
-        assert!(!aliases.is_empty());
-        assert!(aliases.iter().all(|k| k.contains(a)), "{aliases:?}");
+        let files = [view("1.0.0+0", b), view("0.9.0", a)];
+        let tree = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            under_alias(&alias_key(a, tree), &files),
+            [("0.9.0".to_owned(), "X-0.9.0.tar.gz".to_owned())]
+        );
+        assert_eq!(under_alias(&alias_key(b, tree), &files), []);
+        let docs = package("X", &files);
+        assert_eq!(docs.len(), 1, "the part alone");
+        assert!(String::from_utf8_lossy(&docs[0].bytes).contains(a));
     }
 }
