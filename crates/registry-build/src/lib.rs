@@ -652,6 +652,12 @@ impl<S: Store + Send + Sync> Builds<S> {
         if !g.cut.is_empty() || !g.unresolved.is_empty() {
             return Ok(ob);
         }
+        // The packages of the closure with system requirements (few).
+        let needing: Vec<(&str, &str)> = g
+            .nodes
+            .iter()
+            .filter_map(|(p, n)| Some((p.as_str(), requirements::text_of(&n.facts)?)))
+            .collect();
         // Dependencies of a key left failed, each watched once.
         let mut watched: BTreeSet<&str> = BTreeSet::new();
         let mut order: Vec<&str> = g.order.iter().map(String::as_str).collect();
@@ -710,15 +716,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                 );
                 // F511: the package's requirements and those of everything
                 // sent with it, whose sources the runner installs first.
-                let with: &[&str] = if self.own_requirements_only() {
-                    &[]
-                } else {
-                    &reached
-                };
+                let installed =
+                    |p: &str| p == *name || (reach.contains(p) && !self.own_requirements_only());
                 let sys = unions
                     .entry(target)
                     .or_insert_with(|| requirements::Union::on(&t.platform))
-                    .of([*name].iter().chain(with).map(|p| &g.nodes[*p].facts));
+                    .of(needing.iter().filter(|(p, _)| installed(p)).map(|x| x.1));
                 let mut stored = self.store.build_key(&key).await?;
                 let mut reopening: Option<(BuildKey, String)> = None;
                 if let Some(k) = stored.take_if(|k| k.state == BuildState::Failed) {

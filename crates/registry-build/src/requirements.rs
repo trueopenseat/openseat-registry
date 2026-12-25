@@ -54,6 +54,12 @@ pub(crate) fn fingerprint_of(sysreqs: &Value) -> Option<String> {
     Some(fingerprint(packages.iter().filter_map(Value::as_str)))
 }
 
+/// The `SystemRequirements` text of a source's facts, unless it is empty.
+pub(crate) fn text_of(facts: &Value) -> Option<&str> {
+    let text = facts["extra"][sysreqs::FACTS_KEY].as_str()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// Resolves requirement texts together on one platform, each set of texts
 /// once: a closure is planned for every R minor, and most of its packages
 /// have the same few texts below them.
@@ -75,13 +81,9 @@ impl Union {
         }
     }
 
-    /// What the packages with these `facts` need together.
-    pub(crate) fn of<'a>(&mut self, facts: impl IntoIterator<Item = &'a Value>) -> Sysreqs {
-        let texts: BTreeSet<&str> = facts
-            .into_iter()
-            .filter_map(|f| f["extra"][sysreqs::FACTS_KEY].as_str())
-            .filter(|t| !t.trim().is_empty())
-            .collect();
+    /// What packages with these requirement texts need together.
+    pub(crate) fn of<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) -> Sysreqs {
+        let texts: BTreeSet<&str> = texts.into_iter().collect();
         let texts: Vec<&str> = texts.into_iter().collect();
         let key: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
         self.seen
@@ -184,15 +186,18 @@ mod tests {
     #[test]
     fn requirements_are_resolved_together() {
         let facts = |t: &str| json!({ "extra": { (sysreqs::FACTS_KEY): t } });
-        let (xml, uv, none) = (facts("libxml2"), facts("libuv"), json!({ "extra": {} }));
+        assert_eq!(text_of(&facts("libxml2")), Some("libxml2"));
+        assert_eq!(text_of(&facts(" ")), None);
+        assert_eq!(text_of(&json!({ "extra": {} })), None);
+        let (xml, uv) = ("libxml2", "libuv");
         let mut noble = Union::on(&("ubuntu".into(), "24.04".into()));
-        let both = noble.of([&xml, &none, &uv]);
-        assert_eq!(both, noble.of([&uv, &xml]));
+        let both = noble.of([xml, uv]);
+        assert_eq!(both, noble.of([uv, xml, uv]));
         assert_eq!(both.packages.len(), 2, "{both:?}");
         assert_eq!(both.rules_version, sysreqs::rules().version());
-        assert_eq!(noble.of([&xml]).packages, ["libxml2-dev"]);
-        assert!(noble.of([&none]).packages.is_empty());
-        let unknown = Union::on(&("plan9".into(), "4".into())).of([&xml]);
+        assert_eq!(noble.of([xml]).packages, ["libxml2-dev"]);
+        assert!(noble.of([]).packages.is_empty());
+        let unknown = Union::on(&("plan9".into(), "4".into())).of([xml]);
         assert!(unknown.packages.is_empty() && !unknown.rules_version.is_empty());
     }
 }
