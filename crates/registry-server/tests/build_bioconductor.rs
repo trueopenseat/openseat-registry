@@ -1137,9 +1137,10 @@ async fn a_releases_binaries_are_replaced_in_that_release() {
         for t in [NOBLE, JAMMY] {
             let now = bytes("bioc-new", "3.22", t, "linkBio").await;
             assert!(now != first, "{b:?} {t}: replaced");
-            let list = reg.get(&format!("{}/PACKAGES", bin("bioc-new", "3.22", t)));
+            let list = format!("{}/PACKAGES", bin("bioc-new", "3.22", t));
+            let list = reg.get(&list).await;
             let md5 = common::cran_upstream::md5_hex(&now);
-            assert!(build::text(&list.await).contains(&md5), "{b:?} {t}");
+            assert!(build::text(&list).contains(&md5), "{b:?} {t}");
             assert!(bytes("bioc-old", "3.21", t, "linkBio").await == first);
             assert!(bytes("bioc-new", "3.22", t, "impBio").await == imports);
         }

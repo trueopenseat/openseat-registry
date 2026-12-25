@@ -87,7 +87,9 @@ pub(crate) fn built_with(k: &BuildKey) -> Vec<Digest> {
 }
 
 impl<S: Store + Send + Sync> Builds<S> {
-    pub(crate) async fn place(&self, repo: &Repository, at: At<'_>) -> Result<Place> {
+    /// What `repo` has under the name of the binary `at`, whose inputs now
+    /// give the key `base`.
+    pub(crate) async fn place(&self, repo: &Repository, at: At<'_>, base: &str) -> Result<Place> {
         let (package, version, target, minor) = at;
         let Some(home) = Home::of(repo) else {
             return Ok(Place::Taken);
@@ -111,10 +113,18 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Some(artifact) = self.store.artifact(decision.artifact_id).await? else {
             return Ok(Place::Taken);
         };
-        let Some(key) = self
-            .build_of_binary(repo.id, &file, artifact.digest)
-            .await?
-        else {
+        // Mostly it is that key's, and no other that gave the same bytes is
+        // looked at.
+        let wanted = self.store.build_key(base).await?;
+        let made = |k: &BuildKey| k.binary.is_some_and(|(d, _)| d == artifact.digest);
+        let key = match wanted.filter(made) {
+            Some(k) => Some(k),
+            None => {
+                self.build_of_binary(repo.id, &file, artifact.digest)
+                    .await?
+            }
+        };
+        let Some(key) = key else {
             return Ok(Place::Taken);
         };
         let held_by = self.store.build_holders(repo.id, &key.cache_key).await?;
@@ -226,7 +236,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 // It moved since it was read: another plan put the wanted one
                 // there, or it was evaluated under a new policy, yanked or
                 // quarantined. What is there now decides.
-                RegistryCode::ConflictRevision => match self.place(repo, at).await? {
+                RegistryCode::ConflictRevision => match self.place(repo, at, base).await? {
                     Place::Held(now) if now.is_wanted(base) => return Ok(Replaced::Done),
                     Place::Held(now) if now.digest == old.digest => decision = now.decision,
                     Place::Taken => return Ok(Replaced::Left),

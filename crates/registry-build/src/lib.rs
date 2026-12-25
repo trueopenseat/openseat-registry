@@ -1045,7 +1045,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     t.name.as_str(),
                     minor.as_str(),
                 );
-                let mut place = self.place(repo, at).await?;
+                let mut place = self.place(repo, at, &base).await?;
                 if let rebuild::Place::Held(old) = &place {
                     if old.is_wanted(&base) {
                         keys.insert(name, (base, Some(BuildState::Built)));
