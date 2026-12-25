@@ -940,6 +940,27 @@ impl<S: Store + Send + Sync> Repos<S> {
             known.entry(f.package.clone()).or_default().push(entry(f));
         }
         phases.end("load_known", &self.blobs);
+        let first = self
+            .store
+            .upstream_checked_at(repo.id, SYNC_KEY)
+            .await?
+            .is_none();
+        if first {
+            // The sync record first, without counting the sync as done: the
+            // root's render reads the identity it keeps. Before any package:
+            // from the first observation on, a day that closes has a view of
+            // this repository, and a view's documents are stored for good,
+            // so none may be rendered without the identity.
+            self.store
+                .observe_upstream_listed(
+                    repo.id,
+                    SYNC_KEY,
+                    &record,
+                    Outbox::new(),
+                    self.clock.now(),
+                )
+                .await?;
+        }
         let mut names: std::collections::BTreeSet<String> = index.keys().cloned().collect();
         names.extend(known.keys().cloned());
         let sort_key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
@@ -1057,24 +1078,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         // later sync leaves its root to the render job it queues, as it
         // did before story 9.2, so one changed sync renders the root once
         // (code review 9.2 F347).
-        let first = self
-            .store
-            .upstream_checked_at(repo.id, SYNC_KEY)
-            .await?
-            .is_none();
         let mut ob = Outbox::new();
         if first {
-            // The sync record first, without counting the sync as done: the
-            // root's render reads the identity it keeps.
-            self.store
-                .observe_upstream_listed(
-                    repo.id,
-                    SYNC_KEY,
-                    &record,
-                    Outbox::new(),
-                    self.clock.now(),
-                )
-                .await?;
             self.render_docs_in(repo, None, &mut phases).await?;
             // What the root's render job would do after it: the virtuals
             // over this proxy follow its root.

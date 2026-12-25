@@ -420,6 +420,16 @@ impl SqlStore {
         Ok(())
     }
 
+    /// Written after a text operand: compares by its bytes. SQLite does
+    /// (its columns' `BINARY`); Postgres goes by the database's collation,
+    /// and some order hex digits differently (Danish has `aa` after `z`).
+    pub(crate) fn bytewise(&self) -> &'static str {
+        match self.backend {
+            Backend::Sqlite => "",
+            Backend::Postgres => " COLLATE \"C\"",
+        }
+    }
+
     /// `max(a, b)` of two integers in this dialect.
     pub(crate) fn greatest(&self) -> &'static str {
         match self.backend {

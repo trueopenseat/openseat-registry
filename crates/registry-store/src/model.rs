@@ -141,8 +141,34 @@ pub struct MemberFile {
     pub facts: Value,
 }
 
+/// A render's place among all renders of index documents, by every node:
+/// taken from the store as it begins, before it reads anything.
+///
+/// Of two renders of one document the one that began later is kept,
+/// whichever ends first. `seq` alone does not say which that is: much of
+/// what a render reads changes without an event (what a proxy observed
+/// upstream, what its last sync recorded, the parts and documents other
+/// renders stored). A change to any of it is followed by a render that
+/// begins after it, so the last one to begin has seen every change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Render {
+    /// The highest event `seq` when it began.
+    pub seq: i64,
+    /// Higher than that of every render that began before it.
+    pub order: i64,
+}
+
+impl Render {
+    /// The id of a document this render stores: it carries the order.
+    pub fn doc_id(&self) -> RowId {
+        RowId::in_order(self.order)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexDoc {
+    /// [`Render::doc_id`]; an unordered id in a row last inserted by a
+    /// build from before renders were ordered.
     pub id: RowId,
     pub repo_id: RepoId,
     pub doc_key: String,
@@ -152,6 +178,17 @@ pub struct IndexDoc {
     pub rendered_seq: i64,
     pub script_digest: Option<String>,
     pub updated_at: Millis,
+}
+
+impl IndexDoc {
+    /// The place of the render that stored it. One without an order comes
+    /// first among those of its seq.
+    pub fn place(&self) -> Render {
+        Render {
+            seq: self.rendered_seq,
+            order: self.id.order().unwrap_or(0),
+        }
+    }
 }
 
 /// An event as stored.

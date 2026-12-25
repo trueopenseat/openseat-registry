@@ -635,6 +635,30 @@ async fn open_postgres(url: String) -> SqlStore {
     .unwrap()
 }
 
+/// Postgres: documents follow the order of renders whatever the database's
+/// collation. In Danish `aa` is a letter after `z`.
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_orders_renders_bytewise_under_any_collation() {
+    use sqlx::Connection;
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql("ALTER TABLE index_docs ALTER COLUMN id TYPE TEXT COLLATE \"da-x-icu\"")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let danish: bool = sqlx::query_scalar("SELECT 'aa' COLLATE \"da-x-icu\" > 'ab'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert!(danish, "the collation orders `aa` as Danish does");
+    registry_store::conformance::render_order(&s).await;
+}
+
 /// Postgres: a change that enqueues an `index.render` already queued holds
 /// that job until it commits. Leased in between, the render would run on
 /// the state before the change while the change's enqueue saw the job
