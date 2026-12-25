@@ -360,3 +360,67 @@ fn registry_names_are_words_that_do_not_collide() {
         assert_eq!(&n[n.len() - 8..], &render::registry_uuid(ctx)[..8]);
     }
 }
+
+/// E09 story 4: what an artifact file names is in the facts and the links;
+/// a package without one keeps the facts it had. An upload whose file
+/// cannot be read is refused, a proxied package is not.
+#[test]
+fn a_package_names_its_artifacts() {
+    let t = JuliaType::new();
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let named = |text: &str| acme("0.3.0").with(file("Artifacts.toml", text));
+    let of = |p: &Pkg, source| {
+        let (mut u, a) = up(p);
+        u.source = source;
+        let v = t.validate(&u, &a)?;
+        t.facts(&v, &a)
+    };
+    assert!(t.has_links());
+
+    let plain = of(&acme("0.3.0"), UploadSource::Client).unwrap();
+    assert!(plain["extra"].get("artifacts").is_none());
+    assert_eq!(t.links(&plain), FileLinks::default());
+
+    let p = named(&format!(
+        "[[lib]]\ngit-tree-sha1 = \"{hash}\"\nos = \"linux\"\narch = \"x86_64\"\nlazy = true\n"
+    ))
+    .with(file(".pkg/select_artifacts.jl", "exit(1)\n"));
+    for source in [UploadSource::Client, UploadSource::Upstream] {
+        let f = of(&p, source).unwrap();
+        let entries = json!([{ "name": "lib", "os": "linux", "arch": "x86_64", "lazy": true }]);
+        assert_eq!(
+            f["extra"]["artifacts"],
+            json!({ "links": [{ "hash": hash, "entries": entries }], "dynamic_selector": true })
+        );
+        assert_eq!(
+            t.links(&f),
+            FileLinks {
+                links: vec![FileLink {
+                    kind: "julia_artifact".into(),
+                    target: hash.into(),
+                    meta: entries,
+                }],
+                problem: None,
+                meta: json!({ "dynamic_selector": true }),
+            }
+        );
+    }
+
+    let bad = named("[lib");
+    assert_eq!(
+        of(&bad, UploadSource::Client).unwrap_err().code,
+        "julia.bad_artifacts"
+    );
+    let links = t.links(&of(&bad, UploadSource::Upstream).unwrap());
+    assert!(links.links.is_empty() && links.problem.is_some());
+
+    // An artifact's own files name nothing.
+    let (h, bytes) = artifact(&[file("Artifacts.toml", "[lib")]);
+    let name = format!("artifact-{h}");
+    assert!(!t.names_links(&name) && t.names_links("AcmeUtils"));
+    let (mut u, a) = up_as(&name, &h, bytes);
+    u.source = UploadSource::Upstream;
+    u.filename = format!("{h}.tar.gz");
+    let v = t.validate(&u, &a).unwrap();
+    assert!(t.facts(&v, &a).unwrap()["extra"].get("artifacts").is_none());
+}

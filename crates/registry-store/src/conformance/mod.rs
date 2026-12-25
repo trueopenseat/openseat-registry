@@ -363,6 +363,7 @@ pub(crate) async fn enqueue<S: Store>(s: &S, jobs: Vec<NewJob>, now: i64) {
             trust: vec![],
             builds: vec![],
             result: None,
+            links: None,
         },
         now,
     )

@@ -7,7 +7,7 @@
 //! pinned Julia on these member kinds too.
 
 use registry_eco_julia::fixture::*;
-use registry_eco_julia::tree::walk;
+use registry_eco_julia::tree::{ArtifactFiles, Kept, MAX_ARTIFACTS, walk};
 
 fn exec(path: &str, mode: u32, text: &str) -> Member {
     Member::File {
@@ -230,4 +230,79 @@ fn julia_project_wins_over_project() {
     assert_eq!(w.project.unwrap().0, "JuliaProject.toml");
     let w = walk(tgz(&[file("sub/Project.toml", "p\n")]).as_slice()).unwrap();
     assert!(w.project.is_none(), "only the root's counts");
+}
+
+/// E09 story 4: a walk keeps the root artifact files and finds the
+/// selector, however a file system that ignores case could spell them, and
+/// never follows a link. The tree's hash is what it was without that.
+#[test]
+fn the_walk_keeps_the_artifact_files() {
+    let kept = |members: &[Member]| walk(tgz(members).as_slice()).unwrap().artifacts;
+    let text = |name: &str, t: &str| Some((name.to_owned(), Kept::Text(t.into())));
+    let link = |path: &str| Member::Symlink {
+        path: path.into(),
+        target: "src/x".into(),
+    };
+    let src = file("src/A.jl", "x\n");
+
+    assert_eq!(
+        kept(&[
+            src.clone(),
+            file("Artifacts.toml", "a"),
+            file("JuliaArtifacts.toml", "b"),
+            file("src/Artifacts.toml", "c"),
+        ]),
+        ArtifactFiles {
+            julia: text("JuliaArtifacts.toml", "b"),
+            plain: text("Artifacts.toml", "a"),
+            selector: false,
+        }
+    );
+    assert_eq!(kept(&[src.clone()]), ArtifactFiles::default());
+    assert_eq!(
+        kept(&[file("artifacts.TOML", "a")]).plain,
+        text("artifacts.TOML", "a")
+    );
+
+    let limit = usize::try_from(MAX_ARTIFACTS).unwrap();
+    let whole = "#".repeat(limit);
+    assert_eq!(
+        kept(&[file("Artifacts.toml", &whole)]).plain,
+        text("Artifacts.toml", &whole)
+    );
+    assert_eq!(
+        kept(&[file("Artifacts.toml", &format!("{whole}#"))]).plain,
+        Some((
+            "Artifacts.toml".to_owned(),
+            Kept::TooLarge(MAX_ARTIFACTS + 1)
+        ))
+    );
+
+    let hard = Member::HardLink {
+        path: "Artifacts.toml".into(),
+        target: "src/A.jl".into(),
+        mode: 0o644,
+    };
+    for m in [link("Artifacts.toml"), hard] {
+        assert_eq!(
+            kept(&[src.clone(), m]).plain,
+            Some(("Artifacts.toml".to_owned(), Kept::Link))
+        );
+    }
+
+    for (m, selector) in [
+        (file(".pkg/select_artifacts.jl", ""), true),
+        (file(".pkg/Select_Artifacts.jl", ""), true),
+        (link(".pkg/select_artifacts.jl"), true),
+        (link(".pkg"), true),
+        (file(".pkg/other.jl", ""), false),
+        (file("src/.pkg/select_artifacts.jl", ""), false),
+    ] {
+        assert_eq!(kept(&[src.clone(), m.clone()]).selector, selector, "{m:?}");
+    }
+
+    // Spellings by the thousand: refused as before, and only one was kept.
+    assert!(
+        walk(tgz(&[file("Artifacts.toml", "a"), file("ARTIFACTS.toml", "b")]).as_slice()).is_err()
+    );
 }

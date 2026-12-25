@@ -16,8 +16,6 @@ use std::collections::BTreeMap;
 
 /// Most distinct hashes read from one package.
 pub const MAX_LINKS: usize = 4096;
-/// Deepest nesting of keys and values read: a real file has four levels.
-const MAX_DEPTH: usize = 32;
 
 /// One entry naming a hash: its name and the platform it is for, as
 /// written (absent: any).
@@ -101,28 +99,15 @@ pub fn read(files: &ArtifactFiles) -> Option<Artifacts> {
     Some(out)
 }
 
-/// Refuses keys (`a.b.c`) and values nested deeper than [`MAX_DEPTH`],
-/// before anything is built from them: the parser bounds nested values, and
-/// a key's parts only by the file's size.
-fn shallow(text: &str) -> Result<(), String> {
-    for line in text.lines() {
-        // Dots outside a key only make this stricter: no URL or version
-        // has so many.
-        let key = line.split('=').next().unwrap_or_default();
-        if key.matches('.').count() > MAX_DEPTH {
-            return Err(format!("a key has more than {MAX_DEPTH} parts"));
-        }
-    }
-    Ok(())
-}
-
+/// Adds what the text names to `links`. The parser bounds the depth of
+/// values and of dotted keys itself, so its time grows with the file's size
+/// alone.
 fn parse(
     bytes: &[u8],
     links: &mut BTreeMap<String, Vec<Entry>>,
     invalid: &mut usize,
 ) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned())?;
-    shallow(text)?;
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
         let why: String = e.message().chars().take(200).collect();
         format!("it is not TOML: {why}")
@@ -279,8 +264,8 @@ os = "macos"
         assert_eq!((a.problem, a.invalid), (None, 5));
     }
 
-    /// What cannot be read is said so, and quickly, whatever the file holds
-    /// within its size.
+    /// What cannot be read is said so, whatever the file holds within its
+    /// size: no nesting exhausts the stack.
     #[test]
     fn hostile_files_are_unread_not_empty() {
         let full = usize::try_from(crate::tree::MAX_ARTIFACTS).unwrap();
@@ -301,16 +286,12 @@ os = "macos"
                 format!("a = {{ {}a = 1 }}", fill("a.")),
             ),
         ] {
-            let from = std::time::Instant::now();
             let a = read(&plain(text)).unwrap();
             assert!(a.problem.is_some(), "{what}");
-            eprintln!("{what}: {:?}, {:?}", from.elapsed(), a.problem);
         }
         // Read whole, however odd.
         for unit in ["[[a]]\n", "#\n", "\n"] {
-            let from = std::time::Instant::now();
             assert_eq!(read(&plain(fill(unit))).unwrap().problem, None, "{unit:?}");
-            eprintln!("{unit:?}: {:?}", from.elapsed());
         }
         let utf16 = read(&plain([0xff, 0xfe, 0x5b, 0x00])).unwrap();
         assert!(utf16.problem.unwrap().contains("UTF-8"));
