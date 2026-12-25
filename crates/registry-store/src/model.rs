@@ -94,9 +94,10 @@ pub struct Decision {
     /// it; the gate audit reads it).
     pub derived_from: Option<DecisionId>,
     /// E06 story 6.7 (INV-3 as amended): the decision of the rebuild that
-    /// replaced this built binary under its file name. It is not `current`
-    /// then, and goes on deciding for its own bytes: a view dated before the
-    /// change serves them, by this decision and no other.
+    /// replaced this built binary under its file name; that one may have been
+    /// superseded since, so this is not always the name's present holder. It
+    /// is not `current` then, and goes on deciding for its own bytes: a view
+    /// dated before the change serves them, by this decision and no other.
     pub superseded_by: Option<DecisionId>,
 }
 
@@ -723,19 +724,29 @@ pub enum Superseding {
     /// A binary this repository has no decision for: its blob, its artifact
     /// (as [`StageWrite::artifact`]) and its decision, which is written in
     /// the state it comes with (`published`, or `yanked` where the old one
-    /// was).
+    /// is).
     New {
         blob: Blob,
         artifact: Box<Artifact>,
         decision: Box<Decision>,
     },
     /// A binary superseded here before comes back: its own decision, at the
-    /// `revision` read, becomes current again in `state`.
+    /// `revision` read, becomes current again in `state`: `yanked` when it
+    /// or the old one is, else `published`.
     Returning {
         id: DecisionId,
         revision: i64,
         state: DecisionState,
     },
+}
+
+/// The stored verdicts and active exemptions a caller judged bytes by before
+/// publishing them unscanned (a built binary), compared again in the commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    pub verdicts: std::collections::BTreeSet<VerdictId>,
+    /// Of these bytes in the repository they are published in.
+    pub exemptions: std::collections::BTreeSet<RowId>,
 }
 
 /// A rebuild replacing the built binary of decision `old` under its file
@@ -746,6 +757,8 @@ pub struct SupersedeWrite {
     /// The revision `old` was read at.
     pub old_revision: i64,
     pub by: Superseding,
+    /// What the new bytes were judged by.
+    pub judged: Judged,
     /// The id of the new membership row.
     pub membership: MembershipId,
     /// The outbox events whose seqs close the old row and open the new one.
@@ -765,6 +778,9 @@ pub enum SupersedeOutcome {
     NotDerived,
     /// The source is not `published` now: nothing new is served from it.
     SourceNotPublished,
+    /// A verdict of the new bytes, or an exemption, came or went since they
+    /// were judged: judge again.
+    JudgedAgain,
 }
 
 /// A membership change made with a decision transition (AD-29).

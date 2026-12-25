@@ -101,6 +101,8 @@ where
     supersede::only_built_binaries_are_superseded(&open().await).await;
     supersede::a_superseded_binary_comes_back(&open().await).await;
     supersede::a_hold_follows_the_bytes(&open().await).await;
+    supersede::a_verdict_in_between_is_seen(&open().await).await;
+    supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
     supersede::one_name_two_rebuilds(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

@@ -794,4 +794,39 @@ mod tests {
             assert_eq!((n, min_compatible(s)), (m, min_compatible(p)));
         }
     }
+
+    /// AD-28 (E06 story 6.7): a superseded decision has `current = 2`, and a
+    /// dated view still serves its bytes. A query that says `current = 1`
+    /// passes it by: right for what holds a file name now, wrong for
+    /// whatever holds, judges or scans bytes that can still be downloaded
+    /// (`current IN (1, 2)`). So each new one is a choice: make it, then
+    /// change the number here.
+    #[test]
+    fn a_query_of_current_decisions_is_a_choice() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sql");
+        let mut found = std::collections::BTreeMap::new();
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap();
+            let name = f.file_name().into_string().unwrap();
+            let text = std::fs::read_to_string(f.path()).unwrap();
+            // This file's own words are not queries.
+            let n = text.matches("current = 1").count();
+            if n > 0 && name != "mod.rs" {
+                found.insert(name, n);
+            }
+        }
+        let chosen = [
+            ("build.rs", 7),
+            ("imports.rs", 1),
+            ("jobs.rs", 1),
+            ("lifecycle.rs", 13),
+            ("policies.rs", 1),
+            ("views.rs", 2),
+        ];
+        assert_eq!(
+            found,
+            chosen.map(|(f, n)| (f.to_owned(), n)).into(),
+            "a query with `current = 1` came or went: see this test's comment"
+        );
+    }
 }

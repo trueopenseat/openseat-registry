@@ -404,7 +404,10 @@ async fn superseded_bytes_are_still_judged() {
         // An admin: the old bytes only, and without a trace in the listings.
         let r = reg.transition(&id, "yank").await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
-        assert_eq!(r.json()["detail"]["superseded_by"], new.id.to_string());
+        assert_eq!(
+            r.json()["detail"]["current_decision_id"],
+            new.id.to_string()
+        );
         let after = reg.last_seq().await;
         moved(&reg, &id, "quarantine", "quarantined").await;
         let events = reg.events(after).await;
@@ -465,8 +468,8 @@ async fn superseded_bytes_are_still_judged() {
 
 /// A person's yank outlives the rebuild: the binary that takes the name of a
 /// yanked one is yanked, listed nowhere and served to pins; the superseded
-/// one, held for a verdict and cleared, is as it was; and one that comes
-/// back is as available as the one it replaces.
+/// one, quarantined by a verdict or by an admin and cleared, is as it was;
+/// and it comes back yanked, also when its successor was unyanked since.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_yank_passes_to_the_rebuild() {
     for b in backends() {
@@ -482,6 +485,7 @@ async fn a_yank_passes_to_the_rebuild() {
         let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
         let src = digest_of(&reg, &src).await;
         let id = read.id.to_string();
+        let then = reg.last_seq().await;
         moved(&reg, &id, "yank", "yanked").await;
         let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
         // Read before the yank, the rebuild is decided again.
@@ -508,7 +512,44 @@ async fn a_yank_passes_to_the_rebuild() {
         clean(&reg, &first).await;
         assert_eq!(reg.decision(&id).await["state"], "yanked", "as it was");
 
-        // The new one is unyanked; the first comes back published.
+        // An admin's quarantine reaches withdrawn bytes, superseded or not:
+        // a dated path or a pin still serves them. Both moves are one commit.
+        let repo = repository(&reg, "cran").await;
+        let name = file("appr");
+        let dated = async || {
+            let st = reg.state();
+            st.lifecycle()
+                .resolve_download_at(&repo, ("appr", "1.0", &name), then, None)
+                .await
+                .map(|d| d.file.digest)
+        };
+        assert_eq!(dated().await.unwrap(), digest(&first));
+        for (path, of) in [(None, &id), (Some(&live), &new.id.to_string())] {
+            let after = reg.last_seq().await;
+            moved(&reg, of, "quarantine", "quarantined").await;
+            match path {
+                None => assert_eq!(
+                    dated().await.unwrap_err().code,
+                    RegistryCode::ArtifactQuarantined
+                ),
+                Some(p) => assert_eq!(reg.get(p).await.status, StatusCode::FORBIDDEN),
+            }
+            let events = reg.events(after).await;
+            let e = |ty: &str| events.iter().find(|e| e["type"] == ty).unwrap();
+            assert_eq!(
+                e("decision.quarantined")["reason"],
+                "lifecycle.admin_quarantine"
+            );
+            assert_eq!(
+                e("decision.unyanked")["at"],
+                e("decision.quarantined")["at"]
+            );
+            clean(&reg, if path.is_none() { &first } else { &second }).await;
+            moved(&reg, of, "clear", "yanked").await;
+        }
+        assert_eq!(dated().await.unwrap(), digest(&first));
+
+        // The new one is unyanked; the first comes back as it was, yanked.
         moved(&reg, &new.id.to_string(), "unyank", "published").await;
         lists(&reg, &index(), &second).await;
         let now = holder(&reg, "cran", "appr", &file("appr")).await;
@@ -516,12 +557,132 @@ async fn a_yank_passes_to_the_rebuild() {
         let back = supersede(&reg, "cran", &now, &first, SupersedeCause::Image)
             .await
             .unwrap();
-        assert_eq!(back.state, registry_types::DecisionState::Published);
+        assert_eq!(back.state, registry_types::DecisionState::Yanked);
         reg.settle().await;
         serves(&reg, &live, &first).await;
-        lists(&reg, &index(), &first).await;
+        let md5 = md5_hex(&second);
+        reg.wait_text(&index(), |t| !t.contains(&md5)).await;
+        let text = String::from_utf8_lossy(&reg.get(&index()).await.body).into_owned();
+        assert!(!text.contains("Package: appr\n"), "withdrawn: {text}");
         let events = reg.events(after).await;
-        assert!(events.iter().any(|e| e["type"] == "decision.unyanked"));
+        assert!(!events.iter().any(|e| e["type"] == "decision.unyanked"));
+        reg.stop().await;
+    }
+}
+
+/// Bytes known to be malicious are never published as a rebuild, not even
+/// until the next evaluation; and a verdict that a node of the previous
+/// build recorded without looking at a superseded decision holds its bytes
+/// at each read, and keeps them from coming back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_verdict_keeps_bytes_from_the_name() {
+    for b in backends() {
+        let (reg, clock) =
+            sched::start(b, &["4.5"], POLICY, "", Some(midnight() + 20 * HOUR)).await;
+        sched::hosted(&reg, "cran").await;
+        sched::publish(&reg, "cran", "appr", "1.0", "").await;
+        sched::quiet(&reg).await;
+        build_all(&reg).await;
+        let live = binary_path("cran", "4.5", "appr", "1.0");
+        let first = reg.get(&live).await.body;
+        clock.set(midnight() + 24 * HOUR + HOUR / 2);
+        reg.wait_closed(DAY1).await;
+        let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+
+        let bad = rebuilt(&reg, "appr", "4.5.9", src, &[]).await;
+        malicious(&reg, &bad).await;
+        let before = reg.last_seq().await;
+        let e = supersede(&reg, "cran", &old, &bad, SupersedeCause::Image)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::PolicyMalicious);
+        assert_eq!(reg.last_seq().await, before, "nothing is written");
+        serves(&reg, &live, &first).await;
+        assert_eq!(holder(&reg, "cran", "appr", &file("appr")).await, old);
+
+        let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
+        clean(&reg, &second).await;
+        let new = supersede(&reg, "cran", &old, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        reg.settle().await;
+        let day1 = at(&live, DAY1);
+        serves(&reg, &day1, &first).await;
+        // The previous build's `record_verdict`: the row, and no decision.
+        let v = registry_store::Verdict {
+            id: registry_types::id::VerdictId::new(),
+            created_at: 1,
+            digest: digest(&first),
+            adapter: "osv".into(),
+            adapter_version: "old node".into(),
+            db_epoch: "x".into(),
+            status: "completed".into(),
+            verdict: "malicious".into(),
+            job_id: None,
+            envelope: json!({ "findings": [{ "id": "MAL-2", "kind": "malware",
+                "severity": "critical" }] }),
+        };
+        let st = reg.state();
+        st.store
+            .record_verdict(&v, &[], registry_store::Outbox::new(), 1)
+            .await
+            .unwrap();
+        let id = old.id.to_string();
+        assert_eq!(reg.decision(&id).await["state"], "published", "missed");
+        let r = reg.get(&day1).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.header("x-openseat-error"), Some("artifact.quarantined"));
+        let e = supersede(&reg, "cran", &new, &first, SupersedeCause::Image)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::PolicyMalicious);
+        serves(&reg, &live, &second).await;
+        let d = reg.decision(&id).await;
+        assert_eq!(d["reason"], "policy.malicious", "recorded now: {d}");
+        reg.stop().await;
+    }
+}
+
+/// A feed entry quarantines every copy of a package that still downloads:
+/// the yanked binary a yanked rebuild superseded, and the rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_entry_reaches_withdrawn_and_superseded_binaries() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::hosted(&reg, "cran").await;
+        sched::publish(&reg, "cran", "appr", "1.0", "").await;
+        sched::quiet(&reg).await;
+        build_all(&reg).await;
+        let read = holder(&reg, "cran", "appr", &file("appr")).await;
+        let id = read.id.to_string();
+        moved(&reg, &id, "yank", "yanked").await;
+        let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+        let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
+        let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let new = supersede(&reg, "cran", &old, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        let entry = json!({ "id": "MAL-2030-0002", "affected": [{
+            "package": { "ecosystem": "CRAN", "name": "appr" },
+            "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }] }] }] });
+        std::fs::write(
+            reg.dir.path().join("osv-db").join("MAL-2030-0002.json"),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        let adapters = reg.state().embedded_osv.lock().unwrap().clone();
+        assert!(!adapters.is_empty());
+        for a in adapters {
+            let done = tokio::task::spawn_blocking(move || a.refresh()).await;
+            done.unwrap().unwrap();
+        }
+        for id in [&id, &new.id.to_string()] {
+            let d = reg.wait_state(id, "quarantined").await;
+            assert_eq!(d["reason"], "policy.malicious", "{d}");
+        }
         reg.stop().await;
     }
 }

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::model::*;
 use crate::repo::{Store, StoreError};
-use registry_types::id::{DecisionId, MembershipId};
+use registry_types::id::{DecisionId, MembershipId, RowId, VerdictId};
 use registry_types::{DecisionState, Digest, RepoKind};
 use serde_json::json;
 
@@ -95,6 +95,7 @@ fn write_of(old: &Decision, by: Superseding) -> SupersedeWrite {
         old: old.id,
         old_revision: old.revision,
         by,
+        judged: Judged::default(),
         membership: MembershipId::new(),
         close_event: 0,
         open_event: 1,
@@ -126,6 +127,12 @@ fn events_of(w: &SupersedeWrite) -> Outbox {
         .map(|t| event(t, w.old))
         .to_vec(),
     )
+}
+
+async fn superseded<S: Store>(s: &S, r: &Repository) -> Vec<Decision> {
+    let mut all = s.judged_decisions(r.id, None, 100).await.unwrap();
+    all.retain(|d| d.superseded_by.is_some());
+    all
 }
 
 async fn reread<S: Store>(s: &S, d: &Decision) -> Decision {
@@ -214,16 +221,7 @@ pub async fn a_rebuild_takes_the_name_over<S: Store>(s: &S) {
     let found = s.current_for_digest(digest(2)).await.unwrap();
     assert_eq!(found.iter().map(|(d, _)| d.id).collect::<Vec<_>>(), [b1.id]);
     let ids = |v: Vec<Decision>| v.into_iter().map(|d| d.id).collect::<Vec<_>>();
-    assert_eq!(
-        ids(s.superseded_decisions(r.id, None, 10).await.unwrap()),
-        [b1.id]
-    );
-    assert!(
-        s.superseded_decisions(r.id, Some(b1.id), 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(ids(superseded(s, &r).await), [b1.id]);
     let listed = ids(s
         .list_decisions(r.id, Some("appr"), None, None, 10)
         .await
@@ -248,10 +246,7 @@ async fn all_of<S: Store>(s: &S, r: &Repository, seen: &[&Decision]) -> Vec<Stri
                 .await
                 .unwrap()
         ),
-        format!(
-            "{:?}",
-            s.superseded_decisions(r.id, None, 100).await.unwrap()
-        ),
+        format!("{:?}", superseded(s, r).await),
     ];
     for d in seen {
         out.push(format!("{:?}", s.decision(d.id).await.unwrap()));
@@ -311,6 +306,29 @@ pub async fn a_lost_race_writes_nothing<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert!(open.membership.yanked);
+
+    // Unyanked, the new one still does not bring withdrawn bytes back as
+    // available: whoever withdrew them said nothing of the new ones.
+    let reopen = MembershipOp::Reopen {
+        close_event: 0,
+        id: MembershipId::new(),
+        open_event: 1,
+        yanked: false,
+    };
+    let unyank = step(&b2, DecisionState::Yanked, DecisionState::Published, reopen);
+    let b2 = s
+        .transition(&[unyank], events(&b2), T0 + 3)
+        .await
+        .unwrap()
+        .remove(0);
+    let a = reread(s, &b1).await;
+    conflict(&by_returning(&b2, &a), "it would undo the yank").await;
+    let mut back = by_returning(&b2, &a);
+    if let Superseding::Returning { state, .. } = &mut back.by {
+        *state = DecisionState::Yanked;
+    }
+    let a = supersede(s, &back, T0 + 4).await;
+    assert_eq!((a.id, a.state), (b1.id, DecisionState::Yanked));
 
     // Another rebuild took the name since.
     conflict(&by_new(&r, &yanked, digest(13)), "superseded since").await;
@@ -603,6 +621,108 @@ pub async fn a_hold_follows_the_bytes<S: Store>(s: &S) {
     assert_eq!((held(&b1).await, held(&b2).await), (Some(digest(64)), None));
 }
 
+/// The verdicts and exemptions the caller judged the bytes by are compared in
+/// the commit: one recorded in between is never published over. A verdict
+/// recorded after the commit finds the new decision.
+pub async fn a_verdict_in_between_is_seen<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "judged").await;
+    let (_, b1) = source_and_binary(s, &r, 71).await;
+    let new = digest(73);
+    let verdict = |epoch: &str| Verdict {
+        id: VerdictId::new(),
+        created_at: T0,
+        digest: new,
+        adapter: "osv".into(),
+        adapter_version: "1".into(),
+        db_epoch: epoch.into(),
+        status: "completed".into(),
+        verdict: "malicious".into(),
+        job_id: None,
+        envelope: json!({}),
+    };
+    let refused = async |w: &SupersedeWrite, why: &str| {
+        let was = all_of(s, &r, &[&b1]).await;
+        let got = s.supersede_derived(w, events_of(w), T0 + 5).await;
+        assert_eq!(got, Ok(SupersedeOutcome::JudgedAgain), "{why}");
+        assert_eq!(all_of(s, &r, &[&b1]).await, was, "{why}");
+    };
+    let mut w = by_new(&r, &b1, new);
+    let v = verdict("e1");
+    s.record_verdict(&v, &[], Outbox::new(), T0 + 1)
+        .await
+        .unwrap();
+    refused(&w, "a verdict came").await;
+    w.judged.verdicts.insert(v.id);
+
+    let x = Exemption {
+        id: RowId::new(),
+        created_at: T0,
+        repo_id: r.id,
+        digest: new,
+        finding_id: "MAL-1".into(),
+        adapter: None,
+        finding_kind: Some("malware".into()),
+        reason: "false positive".into(),
+        expires_at: T0 + 1000,
+        approver_kind: "user".into(),
+        approver_id: None,
+        state: "active".into(),
+        ended_at: None,
+        ended_by_kind: None,
+        ended_by_id: None,
+    };
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Exemption(x.clone()));
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    w.judged.exemptions.insert(x.id);
+    let judged = w.clone();
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::EndExemption {
+        id: x.id,
+        state: "revoked".into(),
+        by_kind: "user".into(),
+        by_id: None,
+        at: T0 + 3,
+    });
+    s.write_outbox(ob, T0 + 3).await.unwrap();
+    refused(&judged, "an exemption went").await;
+    w.judged.exemptions.clear();
+    let b2 = supersede(s, &w, T0 + 6).await;
+    s.record_verdict(&verdict("e2"), &[], Outbox::new(), T0 + 7)
+        .await
+        .unwrap();
+    let found = s.current_for_digest(new).await.unwrap();
+    assert_eq!(found[0].0.id, b2.id);
+}
+
+/// A listing of what a policy must judge misses no decision that is
+/// superseded, or comes back, between two of its pages.
+pub async fn a_move_between_two_pages_is_not_missed<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "pages").await;
+    let (source, b1) = source_and_binary(s, &r, 81).await;
+    let b2 = supersede(s, &by_new(&r, &b1, digest(83)), T0 + 1).await;
+    // The pages before and after each move, one decision at a time.
+    let mut seen = Vec::new();
+    let mut after = None;
+    for move_ in 0..4 {
+        let page = s.judged_decisions(r.id, after, 1).await.unwrap();
+        let Some(d) = page.first() else { break };
+        seen.push(d.id);
+        after = Some(d.id);
+        let (old, back) = (reread(s, &b2).await, reread(s, &b1).await);
+        let (old, back) = if old.current {
+            (old, back)
+        } else {
+            (back, old)
+        };
+        supersede(s, &by_returning(&old, &back), T0 + 2 + move_).await;
+    }
+    seen.sort();
+    let mut all = vec![source.id, b1.id, b2.id];
+    all.sort();
+    assert_eq!(seen, all);
+}
+
 /// Two nodes rebuild one name at once, while its yank, its source's
 /// quarantine and an import's publication run: one rebuild at most wins, and
 /// whatever the order, the name ends with exactly one current decision, one
@@ -690,7 +810,7 @@ pub async fn one_name_two_rebuilds<S: Store + Send + Sync>(s: &S) {
             .collect();
         assert_eq!(members.len(), 1, "round {round}");
         assert_eq!(members[0].membership.decision_id, holder.id);
-        let superseded = s.superseded_decisions(r.id, None, 10).await.unwrap();
+        let superseded = superseded(s, &r).await;
         assert_eq!(superseded.len(), won, "round {round}");
         assert_eq!(holder.id == b1.id, won == 0, "round {round}");
         // F451: the import never overtakes the built binary.

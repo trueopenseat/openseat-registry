@@ -568,12 +568,8 @@ where
     let d = s.decision(decision).await.unwrap().unwrap();
     assert!(d.current);
     assert_eq!((d.revision, d.superseded_by), (3, None));
-    assert!(
-        s.superseded_decisions(repo, None, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let all = s.judged_decisions(repo, None, 10).await.unwrap();
+    assert_eq!(all.len(), 1);
     let applied = s.applied_migrations().await.unwrap();
     assert!(applied.iter().any(|m| m.number == 27));
 }

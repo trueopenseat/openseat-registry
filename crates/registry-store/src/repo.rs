@@ -288,10 +288,11 @@ pub trait LifecycleRepo: Send + Sync {
         &self,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
-    /// Superseded decisions of a repository (E06 story 6.7), ordered by id,
-    /// ids after `after`: what a policy change must judge beside
-    /// [`Self::list_decisions`].
-    fn superseded_decisions(
+    /// The decisions of a repository whose bytes it may still serve: current
+    /// ones, in any state, and superseded ones (E06 story 6.7), ordered by
+    /// id, ids after `after`. One listing, so a decision that is superseded
+    /// or comes back between two pages keeps its place in it.
+    fn judged_decisions(
         &self,
         repo: RepoId,
         after: Option<DecisionId>,

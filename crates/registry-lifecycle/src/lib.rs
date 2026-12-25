@@ -17,10 +17,10 @@ use registry_store::kinds::{
     reevaluate_decision_job, render_job, rescan_fanout_job, scan_job, scan_key,
 };
 use registry_store::{
-    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, MemberFile,
-    MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState, StageOutcome,
-    StageWrite, Store, StoreError, SupersedeOutcome, SupersedeWrite, Superseding, TransitionWrite,
-    TrustWrite, Verdict,
+    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, Judged,
+    MemberFile, MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState,
+    StageOutcome, StageWrite, Store, StoreError, SupersedeOutcome, SupersedeWrite, Superseding,
+    TransitionWrite, TrustWrite, Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -1778,10 +1778,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     Outcome::Deny { rule, findings, .. } => {
                         let ws = self
                             .quarantine_published(
+                                &Principal::system(),
                                 repo,
                                 d,
                                 RegistryCode::PolicyDeniedFinding,
                                 json!({ "rule": rule, "findings": ids(&findings) }),
+                                (None, None),
                                 ob,
                             )
                             .await?;
@@ -1790,6 +1792,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     Outcome::Quarantine { adapters, findings } => {
                         let ws = self
                             .quarantine_published(
+                                &Principal::system(),
                                 repo,
                                 d,
                                 RegistryCode::PolicyMalicious,
@@ -1797,6 +1800,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                                     "adapters": adapters,
                                     "findings": findings.iter().map(FindingRef::to_json).collect::<Vec<_>>(),
                                 }),
+                                (None, None),
                                 ob,
                             )
                             .await?;
@@ -1963,13 +1967,14 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// (AD-65; review F6).
     async fn quarantine_published(
         &self,
+        p: &Principal,
         repo: &Repository,
         d: &Decision,
         reason: RegistryCode,
         mut detail: Value,
+        (expected_revision, note): (Option<i64>, Option<&str>),
         ob: &mut Outbox,
     ) -> Result<Vec<TransitionWrite>> {
-        let p = Principal::system();
         let mut open = self
             .store
             .memberships_of_decision(d.id)
@@ -1978,16 +1983,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .find(|m| m.removed_seq.is_none())
             .map(|m| m.id);
         let mut out = Vec::new();
+        let mut expected = expected_revision;
         let mut d = d.clone();
         if d.state == DecisionState::Yanked {
             let w = self.plan(
-                &p,
+                p,
                 repo,
                 &d,
                 Transition::Unyank,
+                expected,
                 None,
-                None,
-                None,
+                note,
                 None,
                 open,
                 ob,
@@ -1998,18 +2004,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             out.push(w);
             d.state = DecisionState::Published;
             d.revision += 1;
+            expected = expected.map(|r| r + 1);
             if let Some(obj) = detail.as_object_mut() {
                 obj.insert("was_yanked".to_owned(), Value::Bool(true));
             }
         }
         out.push(self.plan(
-            &p,
+            p,
             repo,
             &d,
             Transition::Quarantine,
-            None,
+            expected,
             Some(reason.as_str()),
-            None,
+            note,
             Some(detail),
             open,
             ob,
@@ -2254,22 +2261,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// job is retried for what is left (review R18).
     pub async fn reevaluate_repo(&self, repo: RepoId) -> Result<usize> {
         let mut after = None;
-        let mut superseded = false;
         let mut seen = std::collections::HashSet::new();
         let mut failed: Option<Error> = None;
         loop {
-            let page = if superseded {
-                self.store.superseded_decisions(repo, after, 200).await?
-            } else {
-                self.store
-                    .list_decisions(repo, None, None, after, 200)
-                    .await?
-            };
+            let page = self.store.judged_decisions(repo, after, 200).await?;
             let Some(last) = page.last() else {
-                if !superseded {
-                    (superseded, after) = (true, None);
-                    continue;
-                }
                 return match failed {
                     Some(e) => Err(e),
                     None => Ok(seen.len()),
@@ -2710,10 +2706,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             let mut ob = Outbox::new();
             let ws = self
                 .quarantine_published(
+                    &Principal::system(),
                     &repo,
                     &d,
                     RegistryCode::LifecycleScannerUnavailable,
                     unavailable_detail(Some(adapter), cause::STALE_EPOCH),
+                    (None, None),
                     &mut ob,
                 )
                 .await?;
@@ -2900,15 +2898,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// `binary.superseded` says so, all in one commit
     /// ([`LifecycleRepo::supersede_derived`]). Bytes superseded here before
     /// come back with their own decision (cause `returned`), unless they
-    /// were quarantined meanwhile. A yank of `old` passes to its successor:
-    /// a rebuild never offers again what a person withdrew.
+    /// were quarantined meanwhile. A yank of either stays: a rebuild never
+    /// offers again what a person withdrew.
     ///
     /// `old` is the decision as the caller read it. When it moved since
     /// (a quarantine, a yank, another rebuild), this is
     /// `conflict.revision` and nothing is written: the caller decides again
     /// from what is there now. An upload, a proxied or an imported file is
     /// `artifact.version_exists`; a source not `published` is
-    /// `lifecycle.invalid_transition`.
+    /// `lifecycle.invalid_transition`; bytes whose stored verdicts the
+    /// policy denies are `policy.malicious` or `policy.denied_finding`, and
+    /// `old` stays.
     ///
     /// [`LifecycleRepo::supersede_derived`]: registry_store::LifecycleRepo::supersede_derived
     pub async fn supersede_derived(
@@ -2925,17 +2925,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .artifact(old.artifact_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let taken = || {
-            Error::new(
-                RegistryCode::ArtifactVersionExists,
-                "only a built binary gives its file name to another build of the same source",
-            )
-            .with_detail(json!({ "digest": old_artifact.digest.to_string() }))
-        };
         let same_file = old.repo_id == repo.id
             && (&a.package, &a.version, &a.filename) == (&old.package, &old.version, &old.filename);
         if old.derived_from.is_none() || !same_file {
-            return Err(taken());
+            return Err(not_derived(old_artifact.digest));
         }
         if old_artifact.digest == blob.digest() {
             // The same bytes are there already, while `old` has the name.
@@ -2944,6 +2937,91 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 _ => Err(StoreError::Conflict.into()),
             };
         }
+        for _ in 0..RETRIES {
+            if let Some(d) = self
+                .supersede_judged(repo, old, &old_artifact, &a, blob, &facts, why)
+                .await?
+            {
+                return Ok(d);
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// What the stored verdicts of `a`'s bytes say of serving them in `repo`
+    /// now, by the policy as an evaluation applies it to a published file:
+    /// the refusal when it denies them, and what they were judged by, for
+    /// the commit to compare. A built binary is published on its source's
+    /// decision with no scan of its own; these are findings its bytes have
+    /// already, from another repository or an earlier stay.
+    async fn stored_denial(
+        &self,
+        repo: &Repository,
+        a: &Artifact,
+    ) -> Result<(Judged, Option<Error>)> {
+        let exemptions = self
+            .store
+            .exemptions(Some(repo.id), Some(a.digest), Some("active"))
+            .await?;
+        let mut verdicts = self.store.verdicts_for_digest(a.digest).await?;
+        let judged = Judged {
+            verdicts: verdicts.iter().map(|v| v.id).collect(),
+            exemptions: exemptions.iter().map(|x| x.id).collect(),
+        };
+        if verdicts.is_empty() {
+            return Ok((judged, None));
+        }
+        let set = self
+            .effective_or_failed(repo)
+            .await?
+            .unwrap_or_else(|_| PolicySet::builtin());
+        let now = self.clock.now();
+        let exemptions: Vec<Exemption> = exemptions
+            .into_iter()
+            .filter(|x| x.active_at(now))
+            .collect();
+        current_epoch_first(&mut verdicts, &self.epochs().await?);
+        let required: Vec<String> = self
+            .required_in(&set, &a.media_type)
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let glob = |g: &str| self.glob_for(&a.repo_type, g);
+        let input = PolicyInput {
+            required: &required,
+            verdicts: &verdicts,
+            package: &a.package,
+            glob: &glob,
+            born: born(a),
+            now,
+            exemptions: &exemptions,
+        };
+        let (code, findings) = match self.decide(&set, &input, true, a).await {
+            Outcome::Quarantine { findings, .. } => (RegistryCode::PolicyMalicious, findings),
+            Outcome::Deny { findings, .. } => (RegistryCode::PolicyDeniedFinding, findings),
+            _ => return Ok((judged, None)),
+        };
+        let e = Error::new(code, "the policy denies the stored verdicts of these bytes")
+            .with_detail(json!({
+                "digest": a.digest.to_string(),
+                "findings": ids(&findings),
+            }));
+        Ok((judged, Some(e)))
+    }
+
+    /// One try of [`Self::supersede_derived`]; `None` when a verdict or an
+    /// exemption of the new bytes came or went before the commit.
+    #[allow(clippy::too_many_arguments)]
+    async fn supersede_judged(
+        &self,
+        repo: &Repository,
+        old: &Decision,
+        old_artifact: &Artifact,
+        a: &NewArtifact,
+        blob: &PromotedBlob,
+        facts: &Value,
+        why: &Supersession,
+    ) -> Result<Option<Decision>> {
         let p = Principal::system();
         let now = self.clock.now();
         let known = self
@@ -2955,14 +3033,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 d.repo_id == repo.id
                     && (&d.package, &d.version, &d.filename)
                         == (&a.package, &a.version, &a.filename)
-            })
-            .map(|(d, _)| d);
+            });
         let mut ob = Outbox::new();
         // Its decision as the write leaves it, the one it is written from,
         // and what is said of its publication.
-        let (new, by, cause) = match known {
-            Some(d) if d.superseded_by.is_none() => return Err(StoreError::Conflict.into()),
-            Some(d) => {
+        let (new, by, cause, judged) = match known {
+            Some((d, _)) if d.superseded_by.is_none() => return Err(StoreError::Conflict.into()),
+            Some((d, artifact)) => {
                 if !matches!(d.state, DecisionState::Published | DecisionState::Yanked) {
                     return Err(Error::new(
                         RegistryCode::LifecycleInvalidTransition,
@@ -2973,18 +3050,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         "decision_id": d.id.to_string(),
                     })));
                 }
-                let new = Decision {
-                    state: old.state,
-                    ..d.clone()
+                let (judged, denied) = self.stored_denial(repo, &artifact).await?;
+                if let Some(e) = denied {
+                    // A node of the build before 6.7 recorded what denies
+                    // it: its decision says so from now on.
+                    self.evaluate_digest(artifact.digest, None).await?;
+                    return Err(e);
+                }
+                let state = if [d.state, old.state].contains(&DecisionState::Yanked) {
+                    DecisionState::Yanked
+                } else {
+                    DecisionState::Published
                 };
-                if d.state != old.state {
-                    let ty = if old.state == DecisionState::Yanked {
-                        ev::DECISION_YANKED
-                    } else {
-                        ev::DECISION_UNYANKED
-                    };
+                let new = Decision { state, ..d.clone() };
+                if d.state != state {
                     ob.event(ev_for(
-                        ty,
+                        ev::DECISION_YANKED,
                         &p,
                         repo,
                         &new,
@@ -2997,9 +3078,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 let by = Superseding::Returning {
                     id: d.id,
                     revision: d.revision,
-                    state: old.state,
+                    state,
                 };
-                (new, by, "returned")
+                (new, by, "returned", judged)
             }
             None => {
                 let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
@@ -3019,17 +3100,21 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         id: ArtifactId::new(),
                         created_at: now,
                         digest: blob.digest(),
-                        repo_type: a.repo_type,
-                        package: a.package,
-                        version: a.version,
-                        filename: a.filename,
-                        media_type: a.media_type,
+                        repo_type: a.repo_type.clone(),
+                        package: a.package.clone(),
+                        version: a.version.clone(),
+                        filename: a.filename.clone(),
+                        media_type: a.media_type.clone(),
                         size,
-                        purl: a.purl,
-                        facts,
-                        script_digest: a.script_digest,
+                        purl: a.purl.clone(),
+                        facts: facts.clone(),
+                        script_digest: a.script_digest.clone(),
                     },
                 };
+                let (judged, denied) = self.stored_denial(repo, &artifact).await?;
+                if let Some(e) = denied {
+                    return Err(e);
+                }
                 let new = Decision {
                     id: DecisionId::new(),
                     created_at: now,
@@ -3119,7 +3204,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     artifact: Box::new(artifact),
                     decision: Box::new(new.clone()),
                 };
-                (new, by, why.cause.as_str())
+                (new, by, why.cause.as_str(), judged)
             }
         };
         let open = self
@@ -3186,6 +3271,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             old: old.id,
             old_revision: old.revision,
             by,
+            judged,
             membership,
             close_event,
             open_event,
@@ -3193,9 +3279,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         match self.store.supersede_derived(&write, ob, now).await? {
             SupersedeOutcome::Superseded(d) => {
                 self.changed(true);
-                Ok(*d)
+                if write.judged.verdicts.is_empty() {
+                    return Ok(Some(*d));
+                }
+                // Findings that only flag it are recorded as for any
+                // published file. The rebuild is committed: a failure here
+                // waits for the next evaluation.
+                if let Err(e) = self.evaluate_digest(blob.digest(), None).await {
+                    tracing::warn!(decision = %d.id, error = %e, "evaluating a rebuild failed");
+                }
+                Ok(self.store.decision(d.id).await?)
             }
-            SupersedeOutcome::NotDerived => Err(taken()),
+            SupersedeOutcome::JudgedAgain => Ok(None),
+            SupersedeOutcome::NotDerived => Err(not_derived(old_artifact.digest)),
             SupersedeOutcome::SourceNotPublished => Err(Error::new(
                 RegistryCode::LifecycleInvalidTransition,
                 "the source of a derived file is not published",
@@ -3505,7 +3601,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             Error::new(RegistryCode::RequestNotFound, "no such decision")
                 .with_detail(json!({ "kind": "decision" }))
         })?;
-        if edges::target(d.state, t).is_none() {
+        // A yanked file still downloads (pins, dated views), so a quarantine
+        // reaches it as a policy's does: unyanked and quarantined in one
+        // commit (AD-65; story 6.7 review). A clear yanks it again.
+        let yanked = t == Transition::Quarantine && d.state == DecisionState::Yanked;
+        if edges::target(d.state, t).is_none() && !yanked {
             return Err(invalid_transition(
                 d.state,
                 t,
@@ -3528,10 +3628,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             let mut e = invalid_transition(
                 d.state,
                 t,
-                "the binary was superseded: yank the one that replaced it",
+                "the binary was superseded: yank the one that has its file name now",
             );
+            // The one that replaced it may have been replaced since.
+            let holder = self
+                .store
+                .current_decision_for_file(d.repo_id, &d.package, &d.version, &d.filename)
+                .await?
+                .map_or(by, |h| h.id);
             if let Some(detail) = e.detail.as_mut() {
-                detail["superseded_by"] = json!(by.to_string());
+                detail["current_decision_id"] = json!(holder.to_string());
             }
             return Err(e);
         }
@@ -3580,6 +3686,17 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 w.extra.publish_basis = basis;
             }
             ws
+        } else if yanked {
+            self.quarantine_published(
+                p,
+                &repo,
+                &d,
+                RegistryCode::LifecycleAdminQuarantine,
+                json!({}),
+                (Some(revision), note),
+                &mut ob,
+            )
+            .await?
         } else {
             vec![self.plan(
                 p,
@@ -4041,6 +4158,18 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             DecisionState::Published | DecisionState::Yanked => {}
             DecisionState::Quarantined => return Err(quarantined(file.digest, &d)),
             _ => return Err(not_found()),
+        }
+        // Superseded bytes are judged at each read too (E06 story 6.7): a
+        // node of the build before 6.7 records a verdict, or applies a
+        // policy, without looking at their decision.
+        if d.superseded_by.is_some()
+            && let Some(a) = self.store.artifact(d.artifact_id).await?
+            && let (_, Some(denied)) = self.stored_denial(repo, &a).await?
+        {
+            return Err(quarantined(file.digest, &d).with_detail(json!({
+                "digest": file.digest.to_string(),
+                "reason": denied.code.as_str(),
+            })));
         }
         // A derived file (an E06 binary) inherits its source's decision
         // (OQ-21): it serves only while the source would, and a source
@@ -5159,6 +5288,15 @@ fn quarantined(digest: Digest, d: &Decision) -> Error {
         "digest": digest.to_string(),
         "reason": d.reason.clone().unwrap_or_default(),
     }))
+}
+
+/// INV-3: the file name keeps the bytes `digest`.
+fn not_derived(digest: Digest) -> Error {
+    Error::new(
+        RegistryCode::ArtifactVersionExists,
+        "only a built binary gives its file name to another build of the same source",
+    )
+    .with_detail(json!({ "digest": digest.to_string() }))
 }
 
 fn invalid_transition(from: DecisionState, t: Transition, message: &str) -> Error {

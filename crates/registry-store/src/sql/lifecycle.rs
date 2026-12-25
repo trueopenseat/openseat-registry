@@ -10,6 +10,7 @@ use crate::repo::{LifecycleRepo, StoreError, StoreResult};
 use registry_types::id::{ArtifactId, DecisionId, RepoId, VerdictId};
 use registry_types::{DecisionState, Digest, Millis};
 use sqlx::{Any, Transaction};
+use std::collections::BTreeSet;
 
 impl SqlStore {
     async fn decision_in(
@@ -177,6 +178,43 @@ impl SqlStore {
         .map_err(map_error)?;
         Ok(())
     }
+}
+
+/// Whether the stored verdicts of `artifact`'s bytes, and their active
+/// exemptions in `repo`, are the ones the caller judged them by. In a
+/// transaction of [`SqlStore::begin_write`] this holds until the commit; a
+/// verdict recorded after it finds the decision the commit wrote.
+async fn still_judged(
+    tx: &mut Transaction<'static, Any>,
+    repo: RepoId,
+    artifact: ArtifactId,
+    judged: &Judged,
+) -> StoreResult<bool> {
+    let verdicts: Vec<String> = sqlx::query_scalar(
+        "SELECT v.id FROM verdicts v JOIN artifacts a ON a.digest = v.digest WHERE a.id = $1",
+    )
+    .bind(artifact.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let exemptions: Vec<String> = sqlx::query_scalar(
+        "SELECT x.id FROM exemptions x JOIN artifacts a ON a.digest = x.digest
+         WHERE a.id = $1 AND x.repo_id = $2 AND x.state = 'active'",
+    )
+    .bind(artifact.to_string())
+    .bind(repo.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let now = (
+        verdicts.into_iter().collect::<BTreeSet<_>>(),
+        exemptions.into_iter().collect::<BTreeSet<_>>(),
+    );
+    let then = (
+        judged.verdicts.iter().map(ToString::to_string).collect(),
+        judged.exemptions.iter().map(ToString::to_string).collect(),
+    );
+    Ok(now == then)
 }
 
 /// The place in its key of the decision's open membership, if it has one.
@@ -698,7 +736,7 @@ impl LifecycleRepo for SqlStore {
             .collect()
     }
 
-    async fn superseded_decisions(
+    async fn judged_decisions(
         &self,
         repo: RepoId,
         after: Option<DecisionId>,
@@ -706,7 +744,7 @@ impl LifecycleRepo for SqlStore {
     ) -> StoreResult<Vec<Decision>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {DECISION_COLS} FROM decisions
-             WHERE repo_id = $1 AND current = 2 AND id > $2
+             WHERE repo_id = $1 AND current IN (1, 2) AND id > $2
              ORDER BY id LIMIT $3"
         )))
         .bind(repo.to_string())
@@ -731,6 +769,7 @@ impl LifecycleRepo for SqlStore {
         let old = Self::decision_in(&mut tx, w.old)
             .await?
             .ok_or(StoreError::NotFound)?;
+        let mut came_yanked = false;
         let new = match &w.by {
             Superseding::New {
                 blob,
@@ -762,6 +801,7 @@ impl LifecycleRepo for SqlStore {
                 {
                     return Err(StoreError::Conflict);
                 }
+                came_yanked = d.state == DecisionState::Yanked;
                 d.state = *state;
                 d
             }
@@ -782,12 +822,20 @@ impl LifecycleRepo for SqlStore {
         {
             return Ok(SupersedeOutcome::NotDerived);
         }
-        // The new binary is as available as the old one: a yank stays.
+        // What a person withdrew stays withdrawn, on either side.
+        let state = if came_yanked || old.state == DecisionState::Yanked {
+            DecisionState::Yanked
+        } else {
+            DecisionState::Published
+        };
         if !old.current
-            || old.state != new.state
+            || new.state != state
             || !matches!(old.state, DecisionState::Published | DecisionState::Yanked)
         {
             return Err(StoreError::Conflict);
+        }
+        if !still_judged(&mut tx, new.repo_id, new.artifact_id, &w.judged).await? {
+            return Ok(SupersedeOutcome::JudgedAgain);
         }
         let source: Option<String> = sqlx::query_scalar(
             "SELECT c.state FROM decisions s
