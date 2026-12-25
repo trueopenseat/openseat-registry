@@ -185,17 +185,28 @@ pub struct EngineInfo {
     pub cgroup_limits: bool,
     /// Whether the cgroup cpu controller is (`--cpus` works; story 6.2).
     pub cpu_limit: bool,
+    /// The container platform it runs natively (`linux/amd64`,
+    /// `linux/arm64`), when it says so (E06 story 6.5): the registry
+    /// refuses a binary built on another platform than its target's, and
+    /// for an arm64 target one that names none.
+    pub platform: Option<String>,
 }
 
 impl EngineInfo {
-    /// `podman 5.0.3, rootless`.
+    /// `podman 5.0.3, rootless`, with the platform when known: `podman
+    /// 5.0.3, rootless, linux/arm64`.
     pub fn describe(&self) -> String {
-        format!(
+        let mut out = format!(
             "{} {}, {}",
             self.name,
             self.version,
             if self.rootless { "rootless" } else { "rootful" }
-        )
+        );
+        if let Some(p) = &self.platform {
+            out.push_str(", ");
+            out.push_str(p);
+        }
+        out
     }
 }
 
@@ -381,6 +392,7 @@ impl Engine for CliEngine {
                     // A rootful daemon owns the cgroup tree.
                     cgroup_limits: !rootless,
                     cpu_limit: !rootless,
+                    platform: None,
                 })
             }
         }
@@ -605,6 +617,7 @@ fn podman_info(text: &str) -> EngineInfo {
         rootless,
         cgroup_limits: controllers.contains(&"memory") && controllers.contains(&"pids"),
         cpu_limit: controllers.contains(&"cpu"),
+        platform: None,
     }
 }
 
@@ -782,6 +795,12 @@ mod tests {
     fn podman_reports_its_cgroup_controllers() {
         let i = podman_info("true 5.0.3 [cpu io memory pids]");
         assert!(i.rootless && i.cgroup_limits && i.cpu_limit && i.version == "5.0.3");
+        assert_eq!(i.describe(), "podman 5.0.3, rootless");
+        let on = EngineInfo {
+            platform: Some("linux/arm64".into()),
+            ..i
+        };
+        assert_eq!(on.describe(), "podman 5.0.3, rootless, linux/arm64");
         let i = podman_info("true 4.9.3 [memory]");
         assert!(!i.cgroup_limits && !i.cpu_limit);
         let i = podman_info("true 4.9.3 []");

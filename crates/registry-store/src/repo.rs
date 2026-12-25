@@ -671,6 +671,39 @@ pub trait BuildRepo: Send + Sync {
         finished_at: Millis,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// E06 story 6.5: the acting scheduler's configuration wants the builds
+    /// of these capabilities (sorted) and no others. In one transaction,
+    /// under the scheduler's `fence` when given:
+    ///
+    /// - every `build` job waiting for a lease (queued, parked or waiting
+    ///   for a retry) with another capability goes dead with
+    ///   `build.out_of_scope`, no key recorded, its waits dropped and its
+    ///   priority set to `BUILD_CANCELLED`, so the plan that queues it again
+    ///   sets its band; leased ones are left to finish;
+    /// - the scope is recorded as the `build.scope` job's state
+    ///   ([`crate::BuildScope`]). One that only shrank stays complete; one
+    ///   that grew starts at the first source, and the job is queued.
+    ///
+    /// Both at once, so whatever is cancelled is planned again when its
+    /// target comes back, however short the time between, also when a run
+    /// of the pass was in flight (its page is dropped:
+    /// [`JobRepo::complete_job`]).
+    fn enter_build_scope(
+        &self,
+        in_scope: &[String],
+        fence: Option<crate::model::Fence<'_>>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
+    /// E06 story 6.5: the current published source decisions that builds may
+    /// be planned for, in id order after `after`, at most `limit`: every one
+    /// of an active hosted `repo_type` repository, and in an active proxy
+    /// those a build request names.
+    fn plannable_sources(
+        &self,
+        repo_type: &str,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
     /// The binaries of `target` that active repositories serve, once per
     /// repository and key (package, version, R minor): derived ones and
     /// (story 6.4) imported ones, each with its source. Ruling F451: of a
@@ -1129,6 +1162,9 @@ pub trait JobRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Job>> + Send;
     /// Marks a leased job done (or queued again when re-armed). A result for
     /// a done job with its own idempotency key is [`Completion::AlreadyDone`].
+    /// A `build.scope` run whose scope was recorded anew since its lease
+    /// ([`crate::BuildScope::generation`]) ends with neither its result nor
+    /// its outbox written: they belong to the scope it read.
     fn complete_job(
         &self,
         id: JobId,

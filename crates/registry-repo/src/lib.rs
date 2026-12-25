@@ -681,6 +681,30 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.blobs.promote(staged, None).await
     }
 
+    /// What `read` finds in the stored archive `digest` (a job output not
+    /// yet published); `None` for one larger than any repository takes. A
+    /// store that fails a read is an error, never an answer.
+    pub async fn read_output<T>(
+        &self,
+        digest: Digest,
+        read: impl FnOnce(&ArchiveReader) -> T,
+    ) -> Result<Option<T>> {
+        let blob = self.blobs.promoted(digest).await?.ok_or_else(|| {
+            Error::new(
+                RegistryCode::BlobUnavailable,
+                "the output's blob is not stored",
+            )
+            .with_detail(serde_json::json!({ "digest": digest.to_string() }))
+        })?;
+        if blob.size() > self.max_upload {
+            return Ok(None);
+        }
+        let archive = ArchiveReader::new(Arc::new(
+            self.blobs.read_promoted(&blob, self.max_upload).await?,
+        ));
+        Ok(Some(read(&archive)))
+    }
+
     /// Publishes the stored blob `digest` as `names` (package, version,
     /// file name) in the hosted or proxy (story 6.2) `repo`, derived from the published decision
     /// `source` (an E06 binary; OQ-21): the repository type validates it

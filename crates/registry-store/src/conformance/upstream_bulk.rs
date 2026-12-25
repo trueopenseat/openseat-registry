@@ -26,7 +26,8 @@ async fn proxy<S: Store>(s: &S, org: &Organisation, name: &str) -> Repository {
     r
 }
 
-/// A render of `package`, asked for with `payload`.
+/// A render of `package`, asked for with `payload`: another one is asked
+/// for with another pool, other capabilities and another timeout too.
 fn render(repo: &Repository, package: &str, priority: i64, payload: i64) -> NewJob {
     let mut j = new_job(
         "index.render",
@@ -36,6 +37,9 @@ fn render(repo: &Repository, package: &str, priority: i64, payload: i64) -> NewJ
     );
     j.repo_id = Some(repo.id);
     j.payload = serde_json::json!({ "n": payload, "package": package });
+    j.pool = Some(format!("pool-{payload}"));
+    j.capabilities_required = (1..payload).map(|n| format!("cap-{n}")).collect();
+    j.timeout_ms = 1_000 * payload;
     j
 }
 
@@ -334,6 +338,7 @@ pub async fn bulk_observations_queue_jobs_as_any_change<S: Store>(s: &S) {
             .iter()
             .map(|p| {
                 let mut jobs = vec![render(r, p, 40, 2)];
+                jobs[0].max_attempts = 9;
                 match *p {
                     "later" | "raised-done" => jobs[0].not_before = Some(T1 + 500),
                     "twice" => jobs.push(render(r, p, 30, 3)),
@@ -385,6 +390,14 @@ pub async fn bulk_observations_queue_jobs_as_any_change<S: Store>(s: &S) {
     assert_eq!(waited.payload["n"], 2);
     let done = job_of(s, &bulk, "raised-done").await;
     assert_eq!((done.priority, done.not_before), (40, T1 + 500));
+    // Queued again it is the job asked for now; a job not over keeps who
+    // may lease it and for how long.
+    let who = |j: &Job| (j.pool.clone(), j.capabilities_required.len(), j.timeout_ms);
+    assert_eq!(who(&done), (Some("pool-2".to_owned()), 1, 2_000));
+    for p in ["leased", "waits", "due", "queued", "forever"] {
+        let kept = who(&job_of(s, &bulk, p).await);
+        assert_eq!(kept, (Some("pool-1".to_owned()), 0, 1_000), "{p}");
+    }
 }
 
 /// Two replicas writing one index at once: every package is written by one
