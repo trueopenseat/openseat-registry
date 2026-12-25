@@ -110,6 +110,11 @@ roles = ["serve", "scheduler"]
 # # How long a source may send no byte of a file before the file is given
 # # up for the run (1s-1h; default 60s): the next run asks again.
 # import_stall = "60s"
+# # true: build the packages of Bioconductor release repositories (default
+# # false). Switch it on only once every node runs this version (README,
+# # "Bioconductor releases"). Switched off again, what is built stays
+# # served.
+# bioconductor = true
 # # One entry per target, each with one image per R minor, pinned by its
 # # own digest (never a multi-arch index: a digest used twice is refused).
 # # Names: ubuntu-24.04, ubuntu-22.04, rhel-9, rhel-8, each -x86_64 or
@@ -128,3 +133,11 @@ roles = ["serve", "scheduler"]
 # ranking = "/etc/openseat-registry/coverage/top-2026-12-01.csv"
 # packages = "/etc/openseat-registry/coverage/PACKAGES-2026-12-01"
 # top = 5000
+
+# Whether a replica may itself shut older versions out of the store, at the
+# first use of a feature they would misread and once none runs ("auto"), or
+# only `openseat-registry fleet finalize` does ("manual"). The same on every
+# replica. A version from before this section refuses a file that has it: take
+# it out before a rollback. See README.md, "The fleet floor".
+# [fleet]
+# finalize = "auto"

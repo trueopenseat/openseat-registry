@@ -71,6 +71,7 @@ pub struct Decision {
     pub repo_id: RepoId,
     pub artifact_id: ArtifactId,
     pub policy_revision: String,
+    /// It holds its file name in the repository.
     pub current: bool,
     pub state: DecisionState,
     pub reason: Option<String>,
@@ -92,6 +93,12 @@ pub struct Decision {
     /// E03 (OQ-21): the source decision of a derived artifact (E06 writes
     /// it; the gate audit reads it).
     pub derived_from: Option<DecisionId>,
+    /// E06 story 6.7 (INV-3 as amended): the decision of the rebuild that
+    /// replaced this built binary under its file name; that one may have been
+    /// superseded since, so this is not always the name's present holder. It
+    /// is not `current` then, and goes on deciding for its own bytes: a view
+    /// dated before the change serves them, by this decision and no other.
+    pub superseded_by: Option<DecisionId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,7 +327,7 @@ pub struct Job {
 }
 
 /// A job to enqueue.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewJob {
     pub kind: String,
     pub idempotency_key: String,
@@ -547,11 +554,64 @@ pub struct BuildScope {
     pub complete: bool,
 }
 
+/// The entry of a recorded scope that says that the software trees of the
+/// Bioconductor release repositories are built too (`[build]
+/// bioconductor`; story 6.5 crit 2). Never alone: with no target nothing
+/// is built.
+pub const BIOCONDUCTOR_SCOPE: &str = "bioconductor";
+
+/// What the key of a Bioconductor release's build holds after its inputs,
+/// before the release (registry-build `Home::key`).
+pub const BIOCONDUCTOR_KEY: &str = ":bioc-";
+
+/// The directories an R source package is stored under: none in a `cran`
+/// repository, its tree in a Bioconductor release (registry-build asserts
+/// that these are the type's trees).
+pub const SOURCE_DIRS: &[&str] = &[
+    "",
+    "bioc/",
+    "data/annotation/",
+    "data/experiment/",
+    "workflows/",
+    "books/",
+];
+
+/// A published source that waits for a package its repository holds no
+/// source of (story 6.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingSource {
+    pub package: String,
+    pub version: String,
+    /// The missing package.
+    pub missing: String,
+}
+
+/// Which sources a `build.scope` pass plans
+/// ([`crate::BuildRepo::plannable_sources`]): of the active repositories
+/// of a type, the files under `dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedSources {
+    pub repo_type: String,
+    /// One of [`SOURCE_DIRS`].
+    pub dir: String,
+    /// Every published source of a proxy, not only those a build request
+    /// names.
+    pub all_of_proxies: bool,
+}
+
 impl BuildScope {
+    /// `scope` with its [`BIOCONDUCTOR_SCOPE`] entry apart: a node that
+    /// does not know the switch reads and compares targets only.
     pub fn to_json(&self) -> Value {
+        let builds: Vec<&String> = self
+            .scope
+            .iter()
+            .filter(|s| *s != BIOCONDUCTOR_SCOPE)
+            .collect();
         serde_json::json!({
             "generation": self.generation,
-            "scope": self.scope,
+            "scope": builds,
+            "bioconductor": builds.len() != self.scope.len(),
             "after": self.after.map(|a| a.to_string()),
             "complete": self.complete,
         })
@@ -561,10 +621,16 @@ impl BuildScope {
         let r = result?;
         Some(Self {
             generation: r["generation"].as_i64().unwrap_or(0),
-            scope: r["scope"]
-                .as_array()?
-                .iter()
-                .filter_map(|s| s.as_str().map(str::to_owned))
+            // As the configuration writes it: sorted, this entry first.
+            scope: (r["bioconductor"] == true)
+                .then(|| BIOCONDUCTOR_SCOPE.to_owned())
+                .into_iter()
+                .chain(
+                    r["scope"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|s| s.as_str().map(str::to_owned)),
+                )
                 .collect(),
             after: r["after"].as_str().and_then(|a| a.parse().ok()),
             complete: r["complete"].as_bool()?,
@@ -631,14 +697,88 @@ pub enum BuildWrite {
     /// scope ([`BuildScope`]) is not empty, read in this transaction: a
     /// node that builds nothing itself published it, and the node that
     /// schedules may (E06 story 6.5, ruling F484). Nothing is written
-    /// where nothing is built.
-    PlanIfScoped { repo: RepoId, decision: DecisionId },
+    /// where nothing is built, nor where the scope lacks what it `needs`
+    /// ([`BIOCONDUCTOR_SCOPE`]).
+    PlanIfScoped {
+        repo: RepoId,
+        decision: DecisionId,
+        needs: Option<String>,
+    },
     /// The `build.scope` pass starts again from the first source, for the
     /// scope recorded, as a new generation (a run in flight is dropped
     /// when it completes). Nothing where no scope, or an empty one, is
     /// recorded. A repository set active again (story 6.5, ruling F481):
-    /// a pass skipped its sources while it was not.
-    RestartScope,
+    /// a pass skipped its sources while it was not. `needs` as above.
+    RestartScope { needs: Option<String> },
+    /// Plan `decision` again when a source of `package` newer than `seen`
+    /// is published in `repo` (ruling F516: a dependency of a build left
+    /// failed). `seen` is the repository's `head_seq` from before the plan
+    /// read its sources: one published since, and before this is written,
+    /// found no watch to fire, so the re-plan is queued at once instead.
+    WatchSince {
+        repo: RepoId,
+        package: String,
+        decision: DecisionId,
+        seen: i64,
+    },
+    /// The failed key `cache_key` is built again, with another system
+    /// requirement list than any it failed with (ruling F514). Only the
+    /// failure read (`failed_at`, the key's `updated_at`) and only a key
+    /// that has no binary and whose build job is not leased: its row is
+    /// deleted, with `fingerprint` (the list it failed with) and the
+    /// failure kept in `build_reopens`; its build job is queued as `job`
+    /// says; one retry is counted, so the retry sweep plans what it blocked
+    /// again.
+    Reopen {
+        cache_key: String,
+        failed_at: Millis,
+        fingerprint: String,
+        job: Box<NewJob>,
+    },
+    /// The failed key `cache_key` (its failure of `failed_at`) was compared
+    /// with what it would be built with now, in every repository that wants
+    /// it, and stays failed; `stamp` names the rules compared with (rulings
+    /// F515, F519). Written by the comparison itself, never by who asks for
+    /// it. The failure stays the same one.
+    Examined {
+        cache_key: String,
+        failed_at: Millis,
+        stamp: String,
+    },
+    /// The retry sweep queued a re-plan of the build of `cache_key`, blocked
+    /// (dead since `finished_at`) by one that goes on: counted in its
+    /// job's result (`replans`, `replanned_at`), so that a build nothing
+    /// wants any more is not planned again for ever.
+    Replanned {
+        cache_key: String,
+        finished_at: Millis,
+    },
+}
+
+/// The last `build.examine` job of a failed key (ruling F519).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildExamination {
+    pub cache_key: String,
+    pub state: JobState,
+    pub finished_at: Option<Millis>,
+    /// The rules of the node that asked for it.
+    pub stamp: String,
+}
+
+/// The member of a failed key's `failure` naming the rules it was last
+/// examined with ([`BuildWrite::Examined`]).
+pub const SYSREQS_EXAMINED: &str = "sysreqs_examined";
+
+/// A list a build key failed with before it was reopened
+/// ([`BuildWrite::Reopen`]; `build_reopens`, migration 0027).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildReopen {
+    pub cache_key: String,
+    pub fingerprint: String,
+    /// The failed key's failure as it was.
+    pub failure: Value,
+    pub failed_at: Millis,
+    pub reopened_at: Millis,
 }
 
 /// A dependency key a parked build waits on.
@@ -737,6 +877,10 @@ impl Outbox {
                 }
                 // It may delete one: a watch after it is a new one.
                 BuildWrite::Unwatch { .. } => watches.clear(),
+                // It queues the key's job anew: a wait after it counts.
+                BuildWrite::Reopen { cache_key, .. } => {
+                    waits.remove(cache_key);
+                }
                 _ => {}
             }
             builds.push(w);
@@ -939,6 +1083,62 @@ pub struct StageWrite {
     pub hold: Option<PublishHold>,
 }
 
+/// What takes a built binary's file name over (E06 story 6.7).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Superseding {
+    /// A binary this repository has no decision for: its blob, its artifact
+    /// (as [`StageWrite::artifact`]) and its decision, which is written in
+    /// the state it comes with (`published`, or `yanked` where the old one
+    /// is).
+    New {
+        blob: Blob,
+        artifact: Box<Artifact>,
+        decision: Box<Decision>,
+    },
+    /// A binary superseded here before comes back: its own decision, at the
+    /// `revision` read, becomes current again in `state`: `yanked` when it
+    /// or the old one is, else `published`.
+    Returning {
+        id: DecisionId,
+        revision: i64,
+        state: DecisionState,
+    },
+}
+
+/// A rebuild replacing the built binary of decision `old` under its file
+/// name ([`crate::LifecycleRepo::supersede_derived`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupersedeWrite {
+    pub old: DecisionId,
+    /// The revision `old` was read at.
+    pub old_revision: i64,
+    pub by: Superseding,
+    /// What the new bytes were judged by.
+    pub judged: Judged,
+    /// The id of the new membership row.
+    pub membership: MembershipId,
+    /// The outbox events whose seqs close the old row and open the new one.
+    pub close_event: usize,
+    pub open_event: usize,
+}
+
+/// What [`crate::LifecycleRepo::supersede_derived`] did; only `Superseded`
+/// wrote anything.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SupersedeOutcome {
+    /// The new holder of the name.
+    Superseded(Box<Decision>),
+    /// The old file or the new one is no built binary (an upload, a proxied
+    /// or an imported file), or they are not built from one source: INV-3
+    /// keeps the name.
+    NotDerived,
+    /// The source is not `published` now: nothing new is served from it.
+    SourceNotPublished,
+    /// A verdict of the new bytes, or an exemption, came or went since they
+    /// were judged: judge again.
+    JudgedAgain,
+}
+
 /// A membership change made with a decision transition (AD-29).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipOp {
@@ -977,6 +1177,23 @@ pub struct TransitionWrite {
     pub extra: DecisionExtra,
 }
 
+/// What a caller judged bytes by before publishing them unscanned (a built
+/// binary), compared again in the commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// Every stored verdict of the bytes, of any status.
+    pub verdicts: std::collections::BTreeSet<VerdictId>,
+    /// The `active` exemptions of the bytes in the repository they are
+    /// published in.
+    pub exemptions: std::collections::BTreeSet<RowId>,
+    /// The policy sets of that repository and of its organisation, each at
+    /// its revision.
+    pub policy: std::collections::BTreeSet<(RowId, i64)>,
+    /// Each announced adapter's (name, version, data epoch): which of its
+    /// verdicts is its latest follows it.
+    pub epochs: std::collections::BTreeSet<(String, String, String)>,
+}
+
 /// What a transition sets beside the state (E03 story 3.2). A write may
 /// keep the state (`from == to`): a policy-revision move, a flag change, a
 /// min_age timer or an approval that does not complete a review.
@@ -999,6 +1216,11 @@ pub struct DecisionExtra {
     /// E03 (story 3.3 review F9): the required adapters in force, written
     /// with the basis (whenever the basis is).
     pub published_required: Option<Vec<String>>,
+    /// The write is made only while what the bytes were judged by is
+    /// unchanged; otherwise it is a conflict, and the caller judges again.
+    /// For a decision that leaves `staged`, which no evaluation of the
+    /// digest looks at.
+    pub judged: Option<Judged>,
 }
 
 /// A finding behind the `flagged` annotation (AD-68).
@@ -1105,6 +1327,15 @@ pub struct ObservedFile {
     pub meta: serde_json::Value,
     /// See [`UpstreamFile::announced`].
     pub announced: UpstreamMeta,
+}
+
+/// A package seen in an upstream index and not observed before (E09 story
+/// 3): its files, and the jobs that commit with them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewUpstream {
+    pub package: String,
+    pub files: Vec<ObservedFile>,
+    pub jobs: Vec<NewJob>,
 }
 
 /// One column of the live schema, for the parity check (AD-27).
@@ -1771,5 +2002,174 @@ mod tests {
                 watch(false),
             ]
         );
+    }
+}
+
+/// Who opens the store, as `nodes` records it (E06 story 6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub instance: String,
+    /// The process's roles, comma separated.
+    pub roles: String,
+    /// Whether this process may raise the fleet floor itself, at the first
+    /// use of a feature that needs it (`fleet.finalize = "auto"`).
+    pub auto_finalize: bool,
+    /// Tests: the process is of a build whose newest migration is this one.
+    #[doc(hidden)]
+    pub test_level: Option<i64>,
+    /// Tests: a lower migration that this build does not have.
+    #[doc(hidden)]
+    pub test_lacks: Option<i64>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            instance: "unnamed".to_owned(),
+            roles: String::new(),
+            auto_finalize: true,
+            test_level: None,
+            test_lacks: None,
+        }
+    }
+}
+
+/// A process that has the store open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetNode {
+    pub id: RowId,
+    pub instance: String,
+    pub roles: String,
+    /// `SqlStore::node_level` when it was last seen.
+    pub level: i64,
+    pub started_at: Millis,
+    pub seen_at: Millis,
+    /// The start of its unbroken run of records.
+    pub steady_since: Millis,
+    /// Seen within [`NODE_LIVE_MS`].
+    pub live: bool,
+    /// May raise the floor past others ([`node_settled`]).
+    pub settled: bool,
+}
+
+/// Whether a process last seen at `seen_at` may still answer at `at`, both
+/// by the database's clock. A row from the future (that clock went back) is
+/// of a process that lives.
+pub const fn node_live(seen_at: Millis, at: Millis) -> bool {
+    seen_at > at.saturating_sub(NODE_LIVE_MS)
+}
+
+/// Whether a process has recorded itself without a gap for [`NODE_LIVE_MS`]
+/// up to `at`. Then the database took writes all that time, its clock made no
+/// jump, and it lost no rows: every other process that could record itself
+/// has, and a silent one is gone or knows that it is not counted.
+pub const fn node_settled(steady_since: Millis, seen_at: Millis, at: Millis) -> bool {
+    at.saturating_sub(steady_since) >= NODE_LIVE_MS && unbroken(seen_at, at)
+}
+
+/// Whether a record at `at` continues the run of the one at `seen_at`.
+pub const fn unbroken(seen_at: Millis, at: Millis) -> bool {
+    let gap = at.saturating_sub(seen_at);
+    -NODE_GAP_MS < gap && gap < NODE_GAP_MS
+}
+
+/// A process unseen for this long serves nothing any more: it stops
+/// answering [`NODE_FRESH_MS`] after its last look at the floor.
+pub const NODE_LIVE_MS: i64 = 90_000;
+
+/// How long a process may answer on one look at the floor.
+pub const NODE_FRESH_MS: i64 = 30_000;
+
+/// The longest gap in an unbroken run of records.
+pub const NODE_GAP_MS: i64 = 30_000;
+
+/// What a process that can read but not record itself goes by: nothing may
+/// raise the floor for [`NODE_FRESH_MS`] and 15 seconds more, in which the
+/// requests it has let in end.
+pub const NODE_SAFE_MS: i64 = NODE_LIVE_MS - NODE_FRESH_MS - 15_000;
+
+/// The floor as a process reads it that cannot record itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorRead {
+    pub floor: i64,
+    /// No process can raise the floor past this one within
+    /// [`NODE_FRESH_MS`]: the others still count this one, or no newer one
+    /// is near to [`node_settled`].
+    pub holds: bool,
+}
+
+/// The fleet as this process reads it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fleet {
+    /// The lowest level that may have the store open.
+    pub floor: i64,
+    /// This process.
+    pub id: RowId,
+    pub level: i64,
+    /// Every process that can start records itself.
+    pub tracked: bool,
+    /// Live ones first, then by instance and start.
+    pub nodes: Vec<FleetNode>,
+}
+
+/// Why the floor does not rise to `needs` by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetWait {
+    /// `fleet.finalize = "manual"`.
+    Manual,
+    /// The store is older than the record of its processes: nobody but the
+    /// operator knows whether an unrecorded one still runs.
+    Untracked,
+    /// Recorded processes below the level are live.
+    OlderNodes,
+    /// This process has not recorded itself for [`NODE_LIVE_MS`] without a
+    /// gap: another may live that had no time to.
+    Settling,
+}
+
+impl FleetWait {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Untracked => "untracked",
+            Self::OlderNodes => "older_nodes",
+            Self::Settling => "settling",
+        }
+    }
+}
+
+/// A feature's level is above the floor, and the floor does not rise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotFinalized {
+    pub needs: i64,
+    pub floor: i64,
+    pub why: FleetWait,
+    /// The live processes below `needs`, by instance.
+    pub blocked_by: Vec<String>,
+}
+
+#[cfg(test)]
+mod fleet_tests {
+    use super::*;
+
+    /// The times of the fleet floor, without a clock.
+    #[test]
+    fn who_lives_and_who_may_raise() {
+        let at = 1_000_000_000;
+        assert!(node_live(at - NODE_LIVE_MS + 1, at));
+        assert!(!node_live(at - NODE_LIVE_MS, at));
+        assert!(node_live(at + 86_400_000, at), "the clock went back");
+
+        let long = at - NODE_LIVE_MS;
+        assert!(node_settled(long, at, at));
+        assert!(!node_settled(long + 1, at, at));
+        // Its own record is old: the database took no write, lost the last
+        // ones, or its clock jumped forward.
+        assert!(node_settled(long, at - NODE_GAP_MS + 1, at));
+        assert!(!node_settled(long, at - NODE_GAP_MS, at));
+        assert!(!node_settled(long, at + NODE_GAP_MS, at), "or back");
+
+        // Nobody raises while one who read "it holds" may answer.
+        const { assert!(NODE_SAFE_MS + NODE_FRESH_MS < NODE_LIVE_MS) }
     }
 }

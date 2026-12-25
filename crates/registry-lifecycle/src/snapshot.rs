@@ -7,17 +7,18 @@ use registry_types::time::{DAY_MS, Millis, parse_utc_date, utc_date, utc_midnigh
 use registry_types::{Error, RegistryCode, Result};
 use serde_json::json;
 
-/// Closes every UTC day not closed yet, from the day after the last closed
-/// one (or the day of the first event) up to yesterday, each with its exact
-/// `last_seq`; a scheduler stopped across midnight catches up on its next
-/// tick. Writes only under the scheduler lease's fencing number
-/// (`store.fenced_out` otherwise). Returns the days it closed.
-pub async fn close_due_days<S: Store>(
+/// Closes the oldest UTC day not closed yet, with its exact `last_seq`: the
+/// day after the last closed one, or the day of the first event. `None`
+/// when every day up to yesterday is closed. A scheduler stopped across
+/// midnights closes one after another, each in a transaction of its own,
+/// only under the scheduler lease's fencing number (`store.fenced_out`
+/// otherwise).
+pub async fn close_next_day<S: Store>(
     store: &S,
     now: Millis,
     lease: &str,
     fencing: i64,
-) -> Result<Vec<SnapshotDay>> {
+) -> Result<Option<SnapshotDay>> {
     let today = utc_midnight(now);
     let mut day = match store.last_snapshot_day().await? {
         Some(last) => match parse_utc_date(&last.date) {
@@ -30,21 +31,20 @@ pub async fn close_due_days<S: Store>(
         },
         None => match store.first_event_at().await? {
             Some(at) => utc_midnight(at),
-            None => return Ok(Vec::new()),
+            None => return Ok(None),
         },
     };
-    let mut closed = Vec::new();
     while day < today {
-        let date = utc_date(day);
         if let Some(d) = store
-            .close_snapshot_day(&date, day + DAY_MS, lease, fencing, now)
+            .close_snapshot_day(&utc_date(day), day + DAY_MS, lease, fencing, now)
             .await?
         {
-            closed.push(d);
+            return Ok(Some(d));
         }
+        // Closed meanwhile.
         day += DAY_MS;
     }
-    Ok(closed)
+    Ok(None)
 }
 
 /// The closed day a dated request for `repo` reads (AD-39), checked in this

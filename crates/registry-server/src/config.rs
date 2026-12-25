@@ -115,6 +115,15 @@ pub enum Role {
     Scheduler,
 }
 
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Serve => "serve",
+            Role::Scheduler => "scheduler",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerCfg {
@@ -309,6 +318,26 @@ impl Default for RescanCfg {
             page_size: 1000,
         }
     }
+}
+
+/// Whether a node raises the fleet floor itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finalize {
+    /// At the first use of a feature that older nodes would misread, once no
+    /// older node can have the store open.
+    #[default]
+    Auto,
+    /// Only `openseat-registry fleet finalize` does.
+    Manual,
+}
+
+/// `[fleet]` (E06 story 6.7, ruling F537). Every node needs the same value:
+/// any node on `auto` may raise the floor.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FleetCfg {
+    pub finalize: Finalize,
 }
 
 /// `[gate_audit]` (config-schema.json E03; story 3.3 review F14): what
@@ -570,6 +599,10 @@ pub struct BuildCfg {
     /// send no byte of a file before the file is given up for the run
     /// (1 s to 1 h; default 60 s).
     pub import_stall: Dur,
+    /// E06 story 6.5 (R10, R11): whether the software trees of
+    /// Bioconductor release repositories are built (default off). Off,
+    /// nothing is planned for them; what is built stays listed and served.
+    pub bioconductor: bool,
     /// At most this many builds run at once, installation-wide.
     pub max_concurrent: u32,
     /// CPU-hours a UTC day may spend on builds (each attempt's wall time
@@ -621,6 +654,7 @@ impl Default for BuildCfg {
             ranked_source: "auto".into(),
             import_max: registry_build::import::IMPORT_MAX,
             import_stall: Dur::secs(60),
+            bioconductor: false,
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
@@ -819,6 +853,8 @@ impl BuildCfg {
             cpus: self.cpus,
             import_max: self.import_max,
             import_stall: self.import_stall.0,
+            bioconductor: self.bioconductor,
+            proxy_requests_per_day: registry_repo::MAX_DEMAND_KEYS_PER_DAY,
         })
     }
 }
@@ -1065,6 +1101,8 @@ pub struct Config {
     pub rescan: RescanCfg,
     /// `[gate_audit]` (E03 AD-69; story 3.3 review F14).
     pub gate_audit: GateAuditCfg,
+    /// `[fleet]` (E06 story 6.7).
+    pub fleet: FleetCfg,
     /// `[download_log]` (E02 AD-53).
     pub download_log: DownloadLogCfg,
     /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).
@@ -2586,6 +2624,14 @@ mod tests {
             read(&entry("debian-12-x86_64", "", &[("4.5", 1)])).unwrap_err(),
             "build.targets[0]"
         );
+
+        // Story 6.5 crit 2: Bioconductor releases are built when switched
+        // on, which leaves the rest as it is.
+        assert!(!cfg.bioconductor);
+        let mut bioc = read(&format!("[build]\nbioconductor = true\n{all}")).unwrap();
+        assert!(bioc.bioconductor);
+        bioc.bioconductor = false;
+        assert_eq!(bioc, cfg);
 
         // Switched off: as absent, but still checked.
         let (a, b) = ("ubuntu-24.04-x86_64", "rhel-8-arm64");

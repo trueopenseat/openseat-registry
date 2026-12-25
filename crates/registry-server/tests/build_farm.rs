@@ -15,6 +15,8 @@ use common::build::{
 };
 use common::{Backend, Reg, backends, config_text_timed, start_text_clocked};
 use registry_eco_r::fixture::source_package;
+use registry_runner::fake::FakeEngine;
+use registry_store::{BuildRepo, JobRepo};
 use registry_types::time::{OffsetClock, parse_utc_date};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -25,12 +27,16 @@ use std::time::Duration;
 const SRC: &str = "application/vnd.openseat.cran.source";
 const HOUR: i64 = 3_600_000;
 
+/// A lease no run of a test outlives, whatever the host does: a job is lost
+/// only where a test moves the registry's clock past it ([`run_out`]). A
+/// runner that lost its lease posts nothing, and no other runner is there
+/// to build again.
 const FAST: &str = r#"
 [jobs]
 poll_interval = "50ms"
 backoff_base = "50ms"
 backoff_max = "200ms"
-lease_ttl = "2s"
+lease_ttl = "24h"
 [scheduler]
 renew_every = "200ms"
 tick = "300ms"
@@ -64,6 +70,11 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
+/// Every lease held now runs out: the registry's clock passes them.
+fn run_out(clock: &OffsetClock) {
+    clock.set(registry_types::time::Clock::now(clock) + 25 * HOUR);
+}
+
 /// A registry building `minors`, its clock at `at` (`None`: the system's).
 async fn start(
     b: Backend,
@@ -71,28 +82,8 @@ async fn start(
     at: Option<i64>,
     extra: &str,
 ) -> (Reg, Arc<OffsetClock>, String) {
-    // A real engine builds on a loaded host (every test at once in the
-    // runner-podman job): 2 s between heartbeats is too tight there.
-    let ttl = if std::env::var_os("REGISTRY_TEST_CONTAINER_ENGINE").is_some() {
-        "15s"
-    } else {
-        "2s"
-    };
-    start_leasing(b, minors, at, extra, ttl).await
-}
-
-/// [`start`] with leases of `ttl` (a test that holds a build while the
-/// host is loaded needs more than 2 s between heartbeats).
-async fn start_leasing(
-    b: Backend,
-    minors: &[&str],
-    at: Option<i64>,
-    extra: &str,
-    ttl: &str,
-) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
-    let timed = FAST.replace("lease_ttl = \"2s\"", &format!("lease_ttl = \"{ttl}\""));
-    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), &timed).await;
+    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
     text.push_str(&build_section(minors, extra));
     let now = registry_types::time::now_ms();
     let clock = Arc::new(OffsetClock::at(at.unwrap_or(now)));
@@ -297,16 +288,11 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
     let engine = TestEngine::from_env();
     let m = build::single_minor();
     for b in backends() {
-        // Each lease is taken here and run at once: the time from its
-        // grant (with story 6.2's attempt row) to the first heartbeat is
-        // the host's, so it gets the real engine's margin on a loaded host
-        // too (story 6.2 review F225).
-        let (reg, _, _) = start_leasing(
+        let (reg, _, _) = start(
             b,
             &[m],
             Some(parse_utc_date("2025-06-01").unwrap() + 10 * HOUR),
             "",
-            "15s",
         )
         .await;
         hosted(&reg, "internal-r").await;
@@ -488,7 +474,7 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new().failing(&["brokenpkg"]);
         // Nothing here is about a lease running out.
-        let (reg, _, text) = start_leasing(b, &["4.5"], None, "", "15s").await;
+        let (reg, _, text) = start(b, &["4.5"], None, "").await;
         for r in ["one", "two", "three"] {
             hosted(&reg, r).await;
         }
@@ -705,7 +691,7 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "15s").await;
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
         for p in ["xmltool", "xmltool2"] {
             let src = build::source_with(p, "1.0.0", "SystemRequirements: libxml2\n", code);
@@ -811,6 +797,129 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
     }
 }
 
+/// A package whose `answer()` is the C function `body`, called when the
+/// package is loaded.
+fn compiled(name: &str, extra: &str, makevars: &str, include: &str, body: &str) -> Vec<u8> {
+    let desc = format!(
+        "{}NeedsCompilation: yes\nPackaged: 2026-12-01 00:00:00 UTC; test\n",
+        registry_eco_r::fixture::description(name, "1.0.0", extra)
+    );
+    let namespace = format!("useDynLib({name}, answer_)\nexport(answer)\n");
+    let r = "answer <- function() .Call(answer_)\n\
+             .onLoad <- function(lib, pkg) stopifnot(nchar(answer()) > 0)\n";
+    let c = format!(
+        "{include}\n#include <R.h>\n#include <Rinternals.h>\n\
+         SEXP answer_(void) {{ {body} }}\n"
+    );
+    registry_eco_r::fixture::raw_package(&[
+        (&format!("{name}/DESCRIPTION"), desc.as_bytes()),
+        (&format!("{name}/NAMESPACE"), namespace.as_bytes()),
+        (
+            &format!("{name}/LICENSE"),
+            b"YEAR: 2026\nCOPYRIGHT HOLDER: Test\n",
+        ),
+        (&format!("{name}/R/answer.R"), r.as_bytes()),
+        (&format!("{name}/src/code.c"), c.as_bytes()),
+        (&format!("{name}/src/Makevars"), makevars.as_bytes()),
+    ])
+}
+
+/// Rulings F511 to F520 (test T12): `xmlbase` compiles against libxml2 and
+/// declares it; `xmlmid` calls it when it is loaded and `xmltop` imports
+/// that, and neither names libxml2. A runner installs dependencies from
+/// source, so all three build only when each is sent libxml2's package.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit5_a_dependant_of_a_system_library_package_builds() {
+    let engine = TestEngine::from_env();
+    let m = build::single_minor();
+    let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
+    for b in backends() {
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
+        hosted(&reg, "internal-r").await;
+        let base = compiled(
+            "xmlbase",
+            "SystemRequirements: libxml2\n",
+            "PKG_CPPFLAGS=`xml2-config --cflags`\nPKG_LIBS=`xml2-config --libs`\n",
+            "#include <libxml/parser.h>",
+            "xmlCheckVersion(LIBXML_VERSION); return mkString(LIBXML_DOTTED_VERSION);",
+        );
+        let mid = build::source_with(
+            "xmlmid",
+            "1.0.0",
+            "Imports: xmlbase\n",
+            ".onLoad <- function(lib, pkg) stopifnot(nchar(xmlbase::answer()) > 0)\n",
+        );
+        let top = compiled(
+            "xmltop",
+            "Imports: xmlmid\n",
+            "",
+            "",
+            "return mkString(\"top\");",
+        );
+        for (p, src) in [("xmlbase", base), ("xmlmid", mid), ("xmltop", top)] {
+            publish_bytes(&reg, "internal-r", p, "1.0.0", src).await;
+        }
+        wait_builds(&reg, 30, |j| j.len() == 3).await;
+        let token = worker_token(&reg, "runner-1").await;
+        let work = tempfile::tempdir().unwrap();
+        let e: Arc<dyn registry_runner::engine::Engine> = if engine.is_real() {
+            engine.engine()
+        } else {
+            Arc::new(FakeEngine::new().needs("xmlbase", &["libxml2-dev"]))
+        };
+        let runner = build::runner(&reg, &token, e, &[m], "runner-1", work.path());
+        for want in ["xmlbase", "xmlmid", "xmltop"] {
+            // Each waits for the one before it; a failure ends the test.
+            let mut end = None;
+            for _ in 0..12 {
+                end = runner.run_once("5s").await.unwrap();
+                if end.is_some() {
+                    break;
+                }
+            }
+            let jobs = reg.jobs("build").await;
+            let j = jobs
+                .iter()
+                .find(|j| j["payload"]["source"]["package"] == want)
+                .unwrap();
+            let id = j["idempotency_key"].as_str().unwrap();
+            let key = reg.state().store.build_key(id).await.unwrap();
+            let Some(key) = key else {
+                panic!("{want} was not attempted ({end:?}): {j:#}");
+            };
+            assert_eq!(
+                key.state,
+                registry_store::BuildState::Built,
+                "{want}: {:#}",
+                key.failure.unwrap_or_default()
+            );
+            let p = key.provenance.unwrap();
+            let sys = &p["sysreqs"];
+            assert_eq!(sys["packages"], json!(["libxml2-dev"]), "{want}: {sys}");
+            assert_eq!(sys["installed"][0]["package"], "libxml2-dev", "{sys}");
+            assert!(
+                sys["installed"][0]["version"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty()),
+                "{sys}"
+            );
+            if want == "xmltop" {
+                let hex = p["log"]["digest"].as_str().unwrap();
+                let hex = hex.trim_start_matches("sha256:");
+                let path = reg.blob_dir().join("sha256");
+                let path = path.join(&hex[0..2]).join(&hex[2..4]).join(hex);
+                let log = std::fs::read_to_string(path).unwrap();
+                assert!(
+                    log.lines()
+                        .any(|l| l.contains("installing") && l.contains("xmlbase")),
+                    "{log}"
+                );
+            }
+        }
+        reg.stop().await;
+    }
+}
+
 /// Crit 6 (R1): runner A is killed mid-build; once its lease expires the
 /// job is re-leased by runner B with a higher fencing number, A's late
 /// output and result (its real ones: the job's idempotency key, A's
@@ -823,11 +932,7 @@ async fn crit6_runner_leases_stay_safe() {
     let m = build::single_minor();
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        // Leases must run out here, yet runner B's real build (a real
-        // engine) must keep its own on a loaded CI host: 6 s then, 2 s
-        // with the fake.
-        let ttl = if engine.is_real() { "6s" } else { "2s" };
-        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", ttl).await;
+        let (reg, clock, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -866,8 +971,9 @@ async fn crit6_runner_leases_stay_safe() {
         let fencing_a = job["fencing"].as_i64().unwrap();
         killed.abort();
         let _ = killed.await;
-        // Runner B waits for the lease to run out and builds (the fake
-        // engine holds its build until A's late result is answered).
+        // Runner B builds once A's lease has run out (the fake engine
+        // holds its build until A's late result is answered).
+        run_out(&clock);
         let held_b = registry_runner::fake::FakeEngine::new();
         let _release_b = ReleaseOnDrop(held_b.clone());
         let b_engine = if engine.is_real() {
@@ -978,8 +1084,7 @@ async fn crit6_runner_leases_stay_safe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn outputs_belong_to_their_job() {
     for b in backends() {
-        // The job is leased by hand and never renewed.
-        let (reg, _, _) = start_leasing(b, &["4.5"], None, "max_output = \"1KiB\"", "60s").await;
+        let (reg, _, _) = start(b, &["4.5"], None, "max_output = \"1KiB\"").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -1271,6 +1376,43 @@ async fn a_binary_no_repository_takes_fails_its_key() {
             1,
             "the failed key is not rebuilt"
         );
+        // Nor by the comparison of its system requirements: it built, so
+        // another list would not help it (ruling F519).
+        let key = reg.jobs("build").await[0]["idempotency_key"].clone();
+        let store = reg.state().store.clone();
+        let mut examined = None;
+        for _ in 0..600 {
+            let k = store.build_key(key.as_str().unwrap()).await.unwrap();
+            examined = k.filter(|k| k.failure.as_ref().unwrap()["sysreqs_examined"].is_string());
+            if examined.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let k = examined.expect("examined");
+        assert!(k.binary.is_some());
+        assert_eq!(reg.jobs("build").await[0]["state"], "done");
+        // Nor when its list is another one than it was built with.
+        {
+            use sqlx::Connection;
+            let mut job = store.job(k.job_id.unwrap()).await.unwrap().unwrap();
+            job.payload["sysreqs"]["packages"] = json!(["libother-dev"]);
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("UPDATE jobs SET payload = $1 WHERE id = $2")
+                .bind(job.payload.to_string())
+                .bind(job.id.to_string())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let id = registry_store::kinds::build_examine_job(&k.cache_key, "").idempotency_key;
+        let job = store.job_by_key("build.examine", &id).await.unwrap();
+        let ob = reg.state().builds.examine(&job.unwrap()).await.unwrap();
+        assert!(
+            matches!(ob.builds[..], [registry_store::BuildWrite::Examined { .. }]),
+            "{ob:?}"
+        );
         assert!(binaries(&reg, "two", "bigpkg").await.is_empty());
         reg.stop().await;
     }
@@ -1286,7 +1428,7 @@ async fn a_binary_no_repository_takes_fails_its_key() {
 async fn binaries_need_their_dependencies_published() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start_leasing(b, &["4.5"], None, "", "15s").await;
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
         for r in ["one", "two"] {
             hosted(&reg, r).await;
         }
@@ -1383,6 +1525,10 @@ async fn binaries_need_their_dependencies_published() {
     }
 }
 
+/// When a wait for what must come is taken for a hang. A refused lease stays
+/// refused: a renewal lost to a slow host is followed by the next.
+const HUNG: Duration = Duration::from_secs(300);
+
 /// The HTTP lease client of a runner whose connection a test cuts. Every
 /// answer it passes on is the registry's own.
 struct Cut {
@@ -1415,7 +1561,16 @@ impl registry_worker_kit::LeaseClient for Cut {
         &self,
         req: registry_worker_kit::LeaseRequest,
     ) -> Answer<'_, Vec<registry_worker_kit::LeasedJob>> {
-        self.inner.lease(req)
+        // The runner renews at a third of what it is told, whatever the
+        // registry's lease, and gives a renewal up after the whole.
+        let leased = self.inner.lease(req);
+        Box::pin(async move {
+            let mut jobs = leased.await?;
+            for j in &mut jobs {
+                j.lease_ttl_ms = 6_000;
+            }
+            Ok(jobs)
+        })
     }
     fn heartbeat(&self, id: &str, fencing: i64) -> Answer<'_, registry_worker_kit::Heartbeat> {
         if self.cut.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1448,7 +1603,7 @@ impl registry_worker_kit::LeaseClient for Cut {
             if self.late_answer {
                 let mut refused = self.refused.subscribe();
                 let wait = refused.wait_for(Option::is_some);
-                let _ = tokio::time::timeout(Duration::from_secs(30), wait)
+                let _ = tokio::time::timeout(HUNG, wait)
                     .await
                     .expect("a heartbeat was refused");
                 // The runner reads that refusal before this answer.
@@ -1499,10 +1654,10 @@ fn ended(cut: &Cut) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
     use registry_store::{BuildRepo, JobRepo, LifecycleRepo, Outbox};
-    use registry_types::{JobState, time::now_ms};
+    use registry_types::JobState;
     for b in backends() {
         for again in [false, true] {
-            let (reg, _, _) = start(b, &["4.5"], None, "").await;
+            let (reg, clock, _) = start(b, &["4.5"], None, "").await;
             hosted(&reg, "internal-r").await;
             publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
             wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -1528,6 +1683,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
             }
             // The connection goes, and the lease runs out.
             cut.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            run_out(&clock);
             let jobs = wait_builds(&reg, 60, |j| {
                 j[0]["state"] == "failed" && j[0]["last_error"] == "lease expired"
             })
@@ -1539,7 +1695,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
                 j.unwrap().unwrap()
             };
             // What a sweep with the target switched off does.
-            let now = now_ms();
+            let now = registry_types::time::Clock::now(&*clock);
             state.store.enter_build_scope(&[], None, now).await.unwrap();
             if again {
                 // And a plan of the source once it is on again.
@@ -1564,7 +1720,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
             assert_eq!(engine.waiting(), 1, "the runner still builds");
             // Connected again.
             cut.cut.store(false, std::sync::atomic::Ordering::SeqCst);
-            let end = tokio::time::timeout(Duration::from_secs(30), task)
+            let end = tokio::time::timeout(HUNG, task)
                 .await
                 .expect("the build was stopped")
                 .unwrap()
@@ -1593,7 +1749,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_heartbeat_refused_behind_the_result_is_no_lost_lease() {
     for b in backends() {
-        let (reg, _, _) = start_leasing(b, &["4.5"], None, "", "6s").await;
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;

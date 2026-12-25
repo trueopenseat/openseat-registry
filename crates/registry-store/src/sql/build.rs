@@ -4,9 +4,10 @@
 
 use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
 use crate::model::{
-    BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, Blob, BuildAttemptCount, BuildDep, BuildKey,
-    BuildRequest, BuildScope, BuildState, BuildSubject, BuildTriage, BuildWrite, Fence, Outbox,
-    PARKED, PublishedBinary, ScopeEntered,
+    BIOCONDUCTOR_KEY, BIOCONDUCTOR_SCOPE, BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, Blob,
+    BuildAttemptCount, BuildDep, BuildExamination, BuildKey, BuildReopen, BuildRequest, BuildScope,
+    BuildState, BuildSubject, BuildTriage, BuildWrite, Fence, MissingSource, NewJob, Outbox,
+    PARKED, PlannedSources, PublishedBinary, SOURCE_DIRS, SYSREQS_EXAMINED, ScopeEntered,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::event::{kind, priority};
@@ -55,17 +56,7 @@ pub(crate) async fn apply(
                     .await?;
                     continue;
                 }
-                sqlx::query(
-                    "INSERT INTO build_watches (repo_id, package, decision_id, created_at)
-                     VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                )
-                .bind(repo.to_string())
-                .bind(package.clone())
-                .bind(decision.to_string())
-                .bind(now)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_error)?;
+                watch(tx, *repo, package, *decision, now).await?;
             }
             BuildWrite::Unwatch {
                 repo,
@@ -130,19 +121,52 @@ pub(crate) async fn apply(
                 .await
                 .map_err(map_error)?;
             }
-            BuildWrite::PlanIfScoped { repo, decision } => {
+            BuildWrite::WatchSince {
+                repo,
+                package,
+                decision,
+                seen,
+            } => {
+                let newer = source_since(tx, *repo, package, *seen).await?;
+                if newer {
+                    let job = crate::kinds::build_replan_job(*repo, *decision);
+                    super::jobs::enqueue(tx, &job, now).await?;
+                } else {
+                    watch(tx, *repo, package, *decision, now).await?;
+                }
+            }
+            BuildWrite::Reopen {
+                cache_key,
+                failed_at,
+                fingerprint,
+                job,
+            } => reopen(tx, cache_key, *failed_at, fingerprint, job, now).await?,
+            BuildWrite::Examined {
+                cache_key,
+                failed_at,
+                stamp: examined,
+            } => stamp(tx, cache_key, *failed_at, Some(examined)).await?,
+            BuildWrite::Replanned {
+                cache_key,
+                finished_at,
+            } => replanned(tx, cache_key, *finished_at, now).await?,
+            BuildWrite::PlanIfScoped {
+                repo,
+                decision,
+                needs,
+            } => {
                 // Scopes are recorded in a `begin_write` transaction too:
                 // one recorded after this one commits starts a pass that
                 // finds the source published (ruling F484).
                 let (_, scope) = recorded_scope(tx).await?;
-                if scope.is_some_and(|s| !s.scope.is_empty()) {
+                if scope.is_some_and(|s| wants(&s, needs.as_deref())) {
                     let job = crate::kinds::build_plan_job(*repo, *decision);
                     super::jobs::enqueue(tx, &job, now).await?;
                 }
             }
-            BuildWrite::RestartScope => {
+            BuildWrite::RestartScope { needs } => {
                 let (_, scope) = recorded_scope(tx).await?;
-                if let Some(s) = scope.filter(|s| !s.scope.is_empty()) {
+                if let Some(s) = scope.filter(|s| wants(s, needs.as_deref())) {
                     super::jobs::enqueue(tx, &crate::kinds::build_scope_job(), now).await?;
                     write_scope(tx, s.generation + 1, s.scope, false).await?;
                 }
@@ -150,6 +174,12 @@ pub(crate) async fn apply(
         }
     }
     Ok(())
+}
+
+/// Whether anything is built in `scope`, of what `needs` says (`None`: the
+/// `cran` repositories').
+fn wants(scope: &BuildScope, needs: Option<&str>) -> bool {
+    !scope.scope.is_empty() && needs.is_none_or(|n| scope.scope.iter().any(|s| s == n))
 }
 
 /// Records what the build of `key` builds (E06 story 6.3, migration 0025):
@@ -179,6 +209,225 @@ async fn subject(
     .bind(version)
     .bind(target)
     .bind(minor)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+async fn watch(
+    tx: &mut Transaction<'static, Any>,
+    repo: RepoId,
+    package: &str,
+    decision: DecisionId,
+    now: Millis,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO build_watches (repo_id, package, decision_id, created_at)
+         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(repo.to_string())
+    .bind(package.to_owned())
+    .bind(decision.to_string())
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+/// Whether a source file of `package` (in a Bioconductor release, in any
+/// tree) became an open, non-yanked member of `repo` after the event `seen`.
+async fn source_since(
+    tx: &mut Transaction<'static, Any>,
+    repo: RepoId,
+    package: &str,
+    seen: i64,
+) -> StoreResult<bool> {
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM membership
+         WHERE repo_id = $1 AND package = $2 AND added_seq > $3 AND removed_seq IS NULL
+            AND yanked = 0 AND filename IN ({})",
+        source_names()
+    )))
+    .bind(repo.to_string())
+    .bind(package.to_owned())
+    .bind(seen)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(n > 0)
+}
+
+/// The failed key of a [`BuildWrite::Reopen`] or [`BuildWrite::Examined`]:
+/// the failure its writer read.
+const FAILED_THEN: &str = "cache_key = $1 AND state = 'failed' AND updated_at = $2";
+
+/// [`BuildWrite::Reopen`]. A key with a binary is left alone: it built, and
+/// was refused where it was published, so no other list helps it, and its
+/// row holds the binary's dependencies for the gate (`build_deps`). So is
+/// one whose job is leased still: its result is recorded and its completion
+/// is on its way, or lost (then the job runs again), and with the row gone
+/// the job would end `done` with no key, which nothing queues again. Its
+/// stamp goes instead, so the sweep examines it once more.
+async fn reopen(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    failed_at: Millis,
+    fingerprint: &str,
+    job: &NewJob,
+    now: Millis,
+) -> StoreResult<()> {
+    let failure: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT failure FROM build_keys WHERE {FAILED_THEN} AND binary_digest IS NULL"
+    )))
+    .bind(key.to_owned())
+    .bind(failed_at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let Some(failure) = failure else {
+        // Another plan reopened it, or it is another failure by now.
+        return Ok(());
+    };
+    let queued = sqlx::query(
+        "UPDATE jobs SET state = 'queued', attempts = 0, priority = $1, payload = $2, pool = $3,
+            capabilities_required = $4, timeout_ms = $5, not_before = $6, lease_holder = NULL,
+            lease_expires_at = NULL, finished_at = NULL, last_error = NULL, result = NULL,
+            rearm = 0, updated_at = $7, revision = revision + 1
+         WHERE kind = 'build' AND idempotency_key = $8 AND state <> 'leased'",
+    )
+    .bind(job.priority)
+    .bind(job.payload.to_string())
+    .bind(job.pool.clone())
+    .bind(Value::from(job.capabilities_required.clone()).to_string())
+    .bind(job.timeout_ms)
+    .bind(job.not_before.map_or(now, |t| t.max(now)))
+    .bind(now)
+    .bind(key.to_owned())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?
+    .rows_affected();
+    if queued == 0 {
+        if job_state(tx, key).await?.is_some() {
+            return stamp(tx, key, failed_at, None).await;
+        }
+        super::jobs::enqueue(tx, job, now).await?;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM build_keys WHERE {FAILED_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(failed_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    sqlx::query(
+        "INSERT INTO build_reopens (cache_key, fingerprint, failure, failed_at, reopened_at)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+    )
+    .bind(key.to_owned())
+    .bind(fingerprint.to_owned())
+    .bind(failure.unwrap_or_else(|| "null".to_owned()))
+    .bind(failed_at)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    count_retry(tx, key, now).await
+}
+
+/// Writes (or, `None`, clears) what a failed key was last examined with.
+/// `updated_at` stays, so it is the same failure, and its triage note stays.
+async fn stamp(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    failed_at: Millis,
+    examined: Option<&str>,
+) -> StoreResult<()> {
+    let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT failure FROM build_keys WHERE {FAILED_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(failed_at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let Some(text) = row else {
+        return Ok(());
+    };
+    let mut failure = match text.and_then(|t| serde_json::from_str(&t).ok()) {
+        Some(Value::Object(o)) => o,
+        _ => serde_json::Map::new(),
+    };
+    match examined {
+        Some(e) => failure.insert(SYSREQS_EXAMINED.to_owned(), json!(e)),
+        None => failure.remove(SYSREQS_EXAMINED),
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE build_keys SET failure = $3 WHERE {FAILED_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(failed_at)
+    .bind(Value::Object(failure).to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+/// [`BuildWrite::Replanned`]: only the dead instance read. Its revision and
+/// `finished_at` stay: it is the same failure.
+async fn replanned(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    finished_at: Millis,
+    now: Millis,
+) -> StoreResult<()> {
+    const DEAD_THEN: &str =
+        "kind = 'build' AND idempotency_key = $1 AND state = 'dead' AND finished_at = $2";
+    let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT result FROM jobs WHERE {DEAD_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(finished_at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let Some(Some(Value::Object(mut result))) =
+        row.map(|t| t.and_then(|t| serde_json::from_str(&t).ok()))
+    else {
+        return Ok(());
+    };
+    let n = result.get("replans").and_then(Value::as_i64).unwrap_or(0);
+    result.insert("replans".to_owned(), json!(n + 1));
+    result.insert("replanned_at".to_owned(), json!(now));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE jobs SET result = $3 WHERE {DEAD_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(finished_at)
+    .bind(Value::Object(result).to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+/// One more round of the build of `key` queued again by the scheduler.
+async fn count_retry(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    now: Millis,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO build_retries (cache_key, rounds, last_at) VALUES ($1, 1, $2)
+         ON CONFLICT (cache_key) DO UPDATE SET rounds = build_retries.rounds + 1,
+            last_at = excluded.last_at",
+    )
+    .bind(key.to_owned())
     .bind(now)
     .execute(&mut **tx)
     .await
@@ -262,23 +511,44 @@ async fn record_scope(
     Ok(!shrank)
 }
 
-/// Whether `repo` holds an open, non-yanked source file of `package`.
+/// SQL: the names a source of a `membership` row's package and version may
+/// have, in any tree.
+fn source_names() -> String {
+    let names: Vec<String> = SOURCE_DIRS
+        .iter()
+        .map(|d| format!("'{d}' || package || '_' || version || '.tar.gz'"))
+        .collect();
+    names.join(", ")
+}
+
+/// Whether `repo` holds an open, non-yanked source file of `package` (in
+/// a Bioconductor release, in any tree).
 async fn holds_source(
     tx: &mut Transaction<'static, Any>,
     repo: RepoId,
     package: &str,
 ) -> StoreResult<bool> {
-    let n: i64 = sqlx::query_scalar(
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM membership
          WHERE repo_id = $1 AND package = $2 AND removed_seq IS NULL AND yanked = 0
-            AND filename = package || '_' || version || '.tar.gz'",
-    )
+            AND filename IN ({})",
+        source_names()
+    )))
     .bind(repo.to_string())
     .bind(package.to_owned())
     .fetch_one(&mut **tx)
     .await
     .map_err(map_error)?;
     Ok(n > 0)
+}
+
+/// The state of the build job of `key`, `None` when there is none.
+async fn job_state(tx: &mut Transaction<'static, Any>, key: &str) -> StoreResult<Option<String>> {
+    sqlx::query_scalar("SELECT state FROM jobs WHERE kind = 'build' AND idempotency_key = $1")
+        .bind(key.to_owned())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)
 }
 
 /// Whether the build job of `key` is queued and parked.
@@ -844,12 +1114,56 @@ impl BuildRepo for SqlStore {
         Ok(n == 1)
     }
 
-    async fn build_by_binary(&self, digest: Digest) -> StoreResult<Option<BuildKey>> {
-        Ok(self
-            .keys_where("binary_digest = $1 AND state = 'built'", digest.to_string())
-            .await?
-            .into_iter()
-            .next())
+    async fn build_reopens(&self, cache_key: &str) -> StoreResult<Vec<BuildReopen>> {
+        let rows = sqlx::query(
+            "SELECT cache_key, fingerprint, failure, failed_at, reopened_at FROM build_reopens
+             WHERE cache_key = $1 ORDER BY reopened_at, fingerprint",
+        )
+        .bind(cache_key.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                Ok(BuildReopen {
+                    cache_key: get(r, "cache_key")?,
+                    fingerprint: get(r, "fingerprint")?,
+                    failure: super::json(r, "failure")?,
+                    failed_at: get(r, "failed_at")?,
+                    reopened_at: get(r, "reopened_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn build_examinations(&self) -> StoreResult<Vec<BuildExamination>> {
+        let rows = sqlx::query(
+            "SELECT k.cache_key AS cache_key, j.state AS state, j.finished_at AS finished_at,
+                j.payload AS payload
+             FROM build_keys k JOIN jobs j ON j.kind = $1 AND j.idempotency_key = $2 || k.cache_key
+             WHERE k.state = 'failed'",
+        )
+        .bind(registry_types::event::kind::BUILD_EXAMINE)
+        .bind(crate::kinds::BUILD_EXAMINE_PREFIX)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                let payload = super::json(r, "payload")?;
+                Ok(BuildExamination {
+                    cache_key: get(r, "cache_key")?,
+                    state: word(r, "state", JobState::parse)?,
+                    finished_at: get(r, "finished_at")?,
+                    stamp: payload["stamp"].as_str().unwrap_or("").to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    async fn builds_by_binary(&self, digest: Digest) -> StoreResult<Vec<BuildKey>> {
+        self.keys_where("binary_digest = $1 AND state = 'built'", digest.to_string())
+            .await
     }
 
     async fn builds_of_source(&self, source: Digest) -> StoreResult<Vec<BuildKey>> {
@@ -925,6 +1239,18 @@ impl BuildRepo for SqlStore {
             .collect()
     }
 
+    async fn build_requests_since(&self, repo: RepoId, since: Millis) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM build_requests
+             WHERE repo_id = $1 AND tier = 'on_demand' AND created_at >= $2",
+        )
+        .bind(repo.to_string())
+        .bind(since)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)
+    }
+
     async fn requested_sources(
         &self,
         repo: RepoId,
@@ -977,6 +1303,54 @@ impl BuildRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(|r| parsed(r, "decision_id")).collect()
+    }
+
+    async fn missing_sources(
+        &self,
+        repo: RepoId,
+        decision: Option<DecisionId>,
+        binaries: &[String],
+    ) -> StoreResult<Vec<MissingSource>> {
+        if binaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = (0..binaries.len())
+            .map(|i| format!("${} || d.package || '_' || d.version || '.tar.gz'", i + 3))
+            .collect();
+        let sql = format!(
+            "SELECT d.package, d.version, w.package AS missing
+             FROM build_watches w JOIN decisions d ON d.id = w.decision_id
+             WHERE w.repo_id = $1 AND ($2 = '' OR w.decision_id = $2)
+                AND d.current = 1 AND d.state = 'published'
+                AND w.package NOT IN (
+                    SELECT package FROM membership
+                    WHERE repo_id = $1 AND removed_seq IS NULL AND yanked = 0
+                        AND filename IN ({}))
+                AND (SELECT COUNT(*) FROM decisions b
+                     WHERE b.repo_id = d.repo_id AND b.package = d.package
+                        AND b.version = d.version AND b.current = 1
+                        AND b.filename IN ({})) < {}
+             ORDER BY d.package, d.version, w.package",
+            source_names(),
+            names.join(", "),
+            binaries.len()
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(repo.to_string())
+            .bind(decision.map(|d| d.to_string()).unwrap_or_default());
+        for b in binaries {
+            q = q.bind(b.clone());
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                Ok(MissingSource {
+                    package: get(r, "package")?,
+                    version: get(r, "version")?,
+                    missing: get(r, "missing")?,
+                })
+            })
+            .collect()
     }
 
     async fn start_build_attempt(
@@ -1250,16 +1624,7 @@ impl BuildRepo for SqlStore {
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
-        sqlx::query(
-            "INSERT INTO build_retries (cache_key, rounds, last_at) VALUES ($1, 1, $2)
-             ON CONFLICT (cache_key) DO UPDATE SET rounds = build_retries.rounds + 1,
-                last_at = excluded.last_at",
-        )
-        .bind(key)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        count_retry(&mut tx, &key, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(true)
     }
@@ -1282,7 +1647,15 @@ impl BuildRepo for SqlStore {
             String::new()
         } else {
             let at: Vec<String> = (0..kept.len()).map(|i| format!("${}", i + 5)).collect();
-            format!(" AND capabilities_required NOT IN ({})", at.join(", "))
+            let mut out = format!("capabilities_required NOT IN ({})", at.join(", "));
+            // Story 6.5 crit 2: with `[build] bioconductor` off, the builds
+            // of every release (their keys name it).
+            if !in_scope.iter().any(|s| s == BIOCONDUCTOR_SCOPE) {
+                out.push_str(&format!(
+                    " OR idempotency_key LIKE 'build:%{BIOCONDUCTOR_KEY}%'"
+                ));
+            }
+            format!(" AND ({out})")
         };
         // Its band goes too: an enqueue only raises, so the plan that
         // queues it again would otherwise leave it at the old one (ruling
@@ -1299,7 +1672,7 @@ impl BuildRepo for SqlStore {
         }
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(format!(
-                "{BUILD_OUT_OF_SCOPE}: its target, R minor or image is not configured now"
+                "{BUILD_OUT_OF_SCOPE}: its target, R minor, image or repository type is not configured now"
             ))
             .bind(json!({ "cancelled": { "reason": "out_of_scope" } }).to_string())
             .bind(now)
@@ -1314,8 +1687,8 @@ impl BuildRepo for SqlStore {
             *cancelled.entry(cap.to_owned()).or_insert(0) += 1;
         }
         if !cancelled.is_empty() {
-            // What waited on them has the same target, minor and image, so
-            // it was cancelled with them.
+            // What waited on them has the same target, minor, image and
+            // home, so it was cancelled with them.
             sqlx::query(
                 "DELETE FROM build_waits WHERE cache_key IN (SELECT idempotency_key FROM jobs
                     WHERE kind = 'build' AND state = 'dead' AND last_error LIKE $1)",
@@ -1332,27 +1705,47 @@ impl BuildRepo for SqlStore {
 
     async fn plannable_sources(
         &self,
-        repo_type: &str,
+        of: &[PlannedSources],
         after: Option<DecisionId>,
         limit: i64,
     ) -> StoreResult<Vec<DecisionId>> {
-        let rows = sqlx::query(
+        if of.is_empty() {
+            return Ok(Vec::new());
+        }
+        let kinds: Vec<String> = of
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (ty, dir) = (3 + 2 * i, 4 + 2 * i);
+                let proxies = if p.all_of_proxies {
+                    "r.kind = 'proxy'"
+                } else {
+                    "(r.kind = 'proxy' AND EXISTS (
+                        SELECT 1 FROM build_requests q WHERE q.repo_id = d.repo_id
+                            AND q.package = d.package AND q.version IN (d.version, '*')))"
+                };
+                format!(
+                    "(r.repo_type = ${ty}
+                        AND d.filename = ${dir} || d.package || '_' || d.version || '.tar.gz'
+                        AND (r.kind = 'hosted' OR {proxies}))"
+                )
+            })
+            .collect();
+        let sql = format!(
             "SELECT d.id AS id FROM decisions d JOIN repositories r ON r.id = d.repo_id
              WHERE d.id > $1 AND d.current = 1 AND d.state = 'published'
-                AND d.derived_from_decision_id IS NULL
-                AND d.filename = d.package || '_' || d.version || '.tar.gz'
-                AND r.repo_type = $2 AND r.state = 'active'
-                AND (r.kind = 'hosted' OR (r.kind = 'proxy' AND EXISTS (
-                    SELECT 1 FROM build_requests q WHERE q.repo_id = d.repo_id
-                        AND q.package = d.package AND q.version IN (d.version, '*'))))
-             ORDER BY d.id LIMIT $3",
-        )
-        .bind(after.map(|a| a.to_string()).unwrap_or_default())
-        .bind(repo_type.to_owned())
-        .bind(limit)
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+                AND d.derived_from_decision_id IS NULL AND r.state = 'active'
+                AND ({})
+             ORDER BY d.id LIMIT $2",
+            kinds.join(" OR ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(after.map(|a| a.to_string()).unwrap_or_default())
+            .bind(limit);
+        for p in of {
+            q = q.bind(p.repo_type.clone()).bind(p.dir.clone());
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
         rows.iter().map(|r| parsed(r, "id")).collect()
     }
 

@@ -41,6 +41,11 @@ pub enum StoreError {
     NoSpace,
     /// The database holds a migration this binary cannot run on (AD-27).
     SchemaTooNew { db: i64, binary: i64 },
+    /// The write needs a fleet floor that cannot rise now (E06 story 6.7).
+    FleetNotFinalized(NotFinalized),
+    /// This process cannot tell whether the floor was raised past it (E06
+    /// story 6.7), so it writes nothing.
+    NodeStale,
     /// The database cannot be used: unreachable, damaged or locked by
     /// another process.
     Unavailable(String),
@@ -69,6 +74,32 @@ impl fmt::Display for StoreError {
             StoreError::SchemaTooNew { db, binary } => write!(
                 f,
                 "the database needs schema {db}, and this binary knows schema {binary}: it was written by a newer release"
+            ),
+            StoreError::FleetNotFinalized(w) => match w.why {
+                FleetWait::Manual => write!(
+                    f,
+                    "this needs every node at level {}, and fleet.finalize is manual: run `openseat-registry fleet finalize` once they are",
+                    w.needs
+                ),
+                FleetWait::Untracked => write!(
+                    f,
+                    "this needs every node at level {}, and nodes of older builds are not recorded: stop them, then run `openseat-registry fleet finalize --all-nodes-upgraded`",
+                    w.needs
+                ),
+                FleetWait::OlderNodes => write!(
+                    f,
+                    "this needs every node at level {}, and older ones still run: {}",
+                    w.needs,
+                    w.blocked_by.join(", ")
+                ),
+                FleetWait::Settling => write!(
+                    f,
+                    "this needs every node at level {}, and this node has not watched the fleet for 90 seconds without a gap: retry then",
+                    w.needs
+                ),
+            },
+            StoreError::NodeStale => f.write_str(
+                "this node cannot tell whether a newer release has replaced it; retry shortly",
             ),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
             StoreError::PrivateMemberInPublicVirtual { .. } => {
@@ -100,6 +131,17 @@ impl From<StoreError> for Error {
                 Error::new(RegistryCode::StoreSchemaTooNew, message)
                     .with_detail(serde_json::json!({ "db": db, "binary": binary }))
             }
+            StoreError::FleetNotFinalized(w) => {
+                Error::new(RegistryCode::FleetNotFinalized, message).with_detail(
+                    serde_json::json!({
+                        "needs": w.needs,
+                        "floor": w.floor,
+                        "why": w.why.as_str(),
+                        "blocked_by": w.blocked_by,
+                    }),
+                )
+            }
+            StoreError::NodeStale => Error::new(RegistryCode::FleetNodeStale, message),
             StoreError::Unavailable(_) => Error::new(RegistryCode::StoreUnavailable, message),
             StoreError::PrivateMemberInPublicVirtual {
                 member,
@@ -266,6 +308,26 @@ pub trait LifecycleRepo: Send + Sync {
         now: Millis,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The digests after `after`, in order, of the published or yanked
+    /// derived files that have a completed verdict and were published with
+    /// none taken into account (`published_required` names no adapter), or a
+    /// malicious one of an adapter it does not name: a binary published
+    /// before its known verdicts were judged, or whose later one an earlier
+    /// release recorded.
+    fn unjudged_derived(
+        &self,
+        after: Option<Digest>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The derived files (current decision and digest) still `staged` and
+    /// last written before `before`, by id, after `after`: a publication
+    /// that was cut off, or whose verdicts kept changing.
+    fn staged_derived(
+        &self,
+        before: Millis,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(Decision, Digest)>>> + Send;
     /// Current decisions in `state` in every repository, ordered by id,
     /// ids after `after` (the review queue, AD-66).
     fn decisions_in_state(
@@ -281,11 +343,38 @@ pub trait LifecycleRepo: Send + Sync {
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
     /// Current decisions, in any state, whose artifact has `digest`, in
-    /// any repository (E03 AD-60: egress eligibility at lease time).
+    /// any repository (E03 AD-60: egress eligibility at lease time), and
+    /// superseded ones (E06 story 6.7): a dated view still serves their
+    /// bytes, so whatever judges the digest judges them too.
     fn current_for_digest(
         &self,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
+    /// The decisions of a repository whose bytes it may still serve: current
+    /// ones, in any state, and superseded ones (E06 story 6.7), ordered by
+    /// id, ids after `after`. One listing, so a decision that is superseded
+    /// or comes back between two pages keeps its place in it.
+    fn judged_decisions(
+        &self,
+        repo: RepoId,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// A rebuild takes a built binary's file name over (E06 story 6.7,
+    /// owner decision F244; INV-3 as amended for derived binaries only), in
+    /// one transaction with `outbox`: the old decision, `published` or
+    /// `yanked` at the revision read, stops being current and names its
+    /// successor, its state kept; its open membership closes and the new
+    /// binary's opens, at one event time and in the old one's place in its
+    /// key (`key_seq`, ruling F451). [`StoreError::Conflict`], and nothing
+    /// written, when the old decision moved, is not the name's member any
+    /// more, or the returning one changed.
+    fn supersede_derived(
+        &self,
+        write: &SupersedeWrite,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<SupersedeOutcome>> + Send;
     /// Records blob rows (idempotent by digest) for bytes already written
     /// to the blob store that no membership holds: scan reports (E03
     /// AD-61).
@@ -443,6 +532,41 @@ pub trait UpstreamRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::observe_upstream`], but `files` are not all the package
+    /// has: the files known besides them stay as they are, whoever wrote
+    /// them and when (E09 story 3: an index sync may be writing the package
+    /// at the same time). Whether any file is known then.
+    fn observe_upstream_added(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// As [`Self::observe_upstream_listed`] for each of `packages`, in one
+    /// transaction and a few statements however many they are (E09 story
+    /// 3). Only for packages the repository has observed no file of: one
+    /// that has some by now (another replica's sync, a refresh of the
+    /// package) is left as it is, its jobs not queued, and is returned with
+    /// the files it has, for its caller to merge with. A package is written
+    /// whole, its jobs with it, or not at all.
+    ///
+    /// The transaction keeps every other writer waiting: the caller gives
+    /// a part of a large index at a time.
+    fn observe_new_upstream(
+        &self,
+        repo: RepoId,
+        packages: &[NewUpstream],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
+    /// The one observed file of the repository at the upstream URL `url`;
+    /// `None` when no file or more than one is there (E09 story 3).
+    fn upstream_file_by_url(
+        &self,
+        repo: RepoId,
+        url: &str,
+    ) -> impl Future<Output = StoreResult<Option<UpstreamFile>>> + Send;
     fn upstream_file(
         &self,
         repo: RepoId,
@@ -514,11 +638,21 @@ pub trait BuildRepo: Send + Sync {
         failure: &Value,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// The built key whose binary is `digest`, if any.
-    fn build_by_binary(
+    /// The system requirement lists `cache_key` failed with before it was
+    /// reopened ([`crate::BuildWrite::Reopen`]), oldest first.
+    fn build_reopens(
+        &self,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildReopen>>> + Send;
+    /// The last `build.examine` job of each failed key that had one.
+    fn build_examinations(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildExamination>>> + Send;
+    /// The built keys whose binary is `digest`, by cache key.
+    fn builds_by_binary(
         &self,
         digest: Digest,
-    ) -> impl Future<Output = StoreResult<Option<BuildKey>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<BuildKey>>> + Send;
     /// Every key of a source, by cache key.
     fn builds_of_source(
         &self,
@@ -547,6 +681,13 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<BuildRequest>>> + Send;
+    /// How many on-demand build requests of `repo` were first recorded at
+    /// `since` or later (story 6.5: a Bioconductor proxy's daily bound).
+    fn build_requests_since(
+        &self,
+        repo: RepoId,
+        since: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
     /// The published sources of `repo` a request names, as (version
     /// requested, package, version, decision): of `package`'s requests, or
     /// of every request of any version (`*`) when `None`. One statement.
@@ -562,6 +703,18 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
+    /// The current published sources of `repo` (only `decision` when given)
+    /// that wait for a package `repo` holds no source of, one row per
+    /// missing package, by name (story 6.5). `binaries` has what the name
+    /// of each wanted binary begins with, before
+    /// `<package>_<version>.tar.gz`: a source with all of them waits for
+    /// nothing, although a dependency it was built with may be gone since.
+    fn missing_sources(
+        &self,
+        repo: RepoId,
+        decision: Option<DecisionId>,
+        binaries: &[String],
+    ) -> impl Future<Output = StoreResult<Vec<MissingSource>>> + Send;
     /// A lease of build job `job` under `fencing` began at `now` (the
     /// job's earlier attempts end now): the daily CPU-hour budget.
     fn start_build_attempt(
@@ -660,12 +813,13 @@ pub trait BuildRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
-    /// be planned for, in id order after `after`, at most `limit`: every one
-    /// of an active hosted `repo_type` repository, and in an active proxy
-    /// those a build request names.
+    /// be planned for, in id order after `after`, at most `limit`: of the
+    /// repositories and files `of` names, every one of an active hosted
+    /// repository, and in an active proxy those a build request names (or
+    /// every one, where `of` says so).
     fn plannable_sources(
         &self,
-        repo_type: &str,
+        of: &[crate::model::PlannedSources],
         after: Option<DecisionId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
@@ -710,7 +864,9 @@ pub trait BuildRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
     /// A dependency digest the derived binary of `decision` was built with
     /// that has a current `quarantined` decision in the binary's repository
-    /// (owner decision F92), if any.
+    /// (owner decision F92), if any. The bytes are the decision's own, also
+    /// when it is superseded (story 6.7). Of two build keys with one binary
+    /// digest, a dependency of either counts.
     fn derived_dependency_quarantined(
         &self,
         decision: DecisionId,
@@ -922,6 +1078,12 @@ pub trait IndexDocRepo: Send + Sync {
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::put_index_doc`] for each of `docs`, in one transaction: a
+    /// reader never finds some of them without the others.
+    fn put_index_docs(
+        &self,
+        docs: &[(IndexDoc, Blob)],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes the doc, unless it is of a render that began later than
     /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(
@@ -952,6 +1114,13 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
         package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// The doc under `doc_key` and `variant` of each repository that has
+    /// one: two reads a repository, whatever its other docs.
+    fn index_doc_everywhere(
+        &self,
+        doc_key: &str,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// Every doc of one variant (story 9.1: a package's alias docs,
     /// `alias:<package>`), by key.
@@ -1070,8 +1239,8 @@ pub trait SnapshotRepo: Send + Sync {
     /// The time of the first event; `None` when there is none.
     fn first_event_at(&self) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
     /// Closes `date` with `last_seq` = the highest `seq` whose event time
-    /// is before `before` (its next midnight), and appends `snapshot.closed`,
-    /// in one transaction that holds the event counter, so no event before
+    /// is before `before` (its next midnight), appends `snapshot.closed` and
+    /// queues the renders of the day's views, in one transaction that holds the event counter, so no event before
     /// `before` can commit after it. Only while the lease `lease` is held
     /// with `fencing` and unexpired, else [`StoreError::FencedOut`] (AD-40).
     /// `None`, writing nothing, when the day is closed already.
@@ -1683,6 +1852,47 @@ pub trait StoreMeta: Send + Sync {
     fn describe_schema(&self) -> impl Future<Output = StoreResult<Vec<ColumnInfo>>> + Send;
 }
 
+/// The fleet floor (E06 story 6.7, rulings F535 to F539; [`crate::level`]).
+pub trait FleetRepo: Send + Sync {
+    fn fleet(&self) -> impl Future<Output = StoreResult<Fleet>> + Send;
+    /// Says that this process lives and reads the floor, in one commit no
+    /// raise can overlap: a process this has not recorded is not counted on,
+    /// and one it has is waited for. Returns the floor.
+    fn heartbeat(&self, now: Millis) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// The floor for a process that cannot record itself now: a full or
+    /// read-only database, or one that lets only this process write nothing.
+    /// Reads only.
+    fn read_floor(&self) -> impl Future<Output = StoreResult<FloorRead>> + Send;
+    /// Forgets this process: it has stopped serving.
+    fn leave(&self) -> impl Future<Output = StoreResult<()>> + Send;
+    /// What a feature of `level` waits for; `None` when it is at or below the
+    /// floor, or the floor would rise to it. Reads only: the write asks again.
+    fn level_waits(
+        &self,
+        level: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<NotFinalized>>> + Send;
+    /// The floor is at least `level`, or rises to it, in a commit of its own;
+    /// else [`StoreError::FleetNotFinalized`]. A write that needs the level
+    /// asks inside its own transaction, as the last thing before its commit.
+    fn require_level(
+        &self,
+        level: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// An operator raises the floor to `to` (this process's level at most,
+    /// else [`StoreError::NotFound`]). Refused while a recorded process below
+    /// it is live, and on a store that is not tracked unless the operator
+    /// vouches for the ones that are not recorded. Returns the floor.
+    fn finalize_fleet(
+        &self,
+        to: i64,
+        all_nodes_upgraded: bool,
+        by: &registry_types::Principal,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+}
+
 /// Everything a registry store provides.
 pub trait Store:
     ScannerRepo
@@ -1705,6 +1915,7 @@ pub trait Store:
     + DownloadRepo
     + BuildRepo
     + ImportRepo
+    + FleetRepo
     + LinkRepo
     + StoreMeta
     + Clone
@@ -1733,6 +1944,7 @@ impl<T> Store for T where
         + DownloadRepo
         + BuildRepo
         + ImportRepo
+        + FleetRepo
         + LinkRepo
         + StoreMeta
         + Clone

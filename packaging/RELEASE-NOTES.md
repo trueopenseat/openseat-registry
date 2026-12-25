@@ -39,11 +39,73 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The fleet floor: some features wait until older replicas are gone.**
+  `openseat-registry fleet status` shows the replicas and what waits. SQLite
+  and stores created by this version need no step. A Postgres store created
+  by an earlier build needs one, once: stop every replica of that build (do
+  not pause it) and run `openseat-registry fleet finalize
+  --all-nodes-upgraded`. After the floor has risen the previous version no
+  longer starts on the store. A Postgres replica that cannot read its
+  database for 30 seconds now answers `503 fleet.node_stale` on every route.
+  So does one that is left on a standby server, after up to 75 seconds: a
+  fail-over must move the replicas to the new primary. A primary that is full
+  or read-only is not such a case: the replicas go on serving what they can
+  read.
+  Before a rollback, take a `[fleet]` section out of the configuration: the
+  previous version refuses it. See README.md, "The fleet floor".
+- **An admin can quarantine a yanked file directly.** A yanked file still
+  downloads by an exact version or a dated URL, but `quarantine` was
+  refused for it (`409 lifecycle.invalid_transition`) until it was
+  unyanked. It is now unyanked and quarantined in one step, which the
+  audit log shows as two events, and a later `clear` yanks it again. This
+  holds for every repository type.
+- **The upgrade adds an index on `upstream_files`, and writes can wait
+  while it is built.** It holds one entry per file a proxy has observed
+  upstream. On Postgres, writes to that table wait until the migration has
+  committed. If a replica of the previous build records an observation
+  meanwhile, it waits holding a lock that every write with an audit event
+  needs, so those writes wait too, on every replica. Reads go on. As a
+  guide: the build took 3.7 s for 1 million rows (600 MB) on one
+  development machine with Postgres 16; it depends on the disk and on how
+  many rows there are. On SQLite the registry starts once it is built.
+  With a large installation on Postgres, build it before the upgrade, while
+  the previous build runs; the migration then finds it and builds nothing:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY upstream_files_by_url
+      ON upstream_files (repo_id, substr(url, 1, 512));
+  ```
+
+  Check that it is valid before you upgrade: `\d upstream_files` must not
+  mark it `INVALID`. If it does, drop it and build it again. Otherwise
+  upgrade at a quiet time.
+- **A built R binary is judged by what is known of its bytes.** It is still
+  published on its source's decision, with no scan of its own. But when the
+  installation already has a verdict on the same bytes, from another
+  repository for example, the policy of the repository it is published in
+  judges them first. A malicious or denied binary is quarantined (an
+  exemption, a clear or another policy releases it), and one that needs a
+  review, or that the policy cannot judge, waits. Before, such a binary was published and served until its digest
+  was evaluated again. The verdict of one required scanner is enough: the
+  others, which are never asked to scan a built binary, are not waited for.
+  Binaries published before the upgrade are checked by the scheduler, 200 a
+  sweep, from its start; those the policy denies are quarantined (log event
+  `decision.derived_judged`, audit event `decision.quarantined`). With one
+  sweep a minute a pass over 60,000 such binaries takes about 5 hours, and
+  they stay served until their turn. A node of the earlier release still
+  publishes without asking; the next pass, an hour after the last one ended,
+  finds what it published. While a binary is quarantined, clients of that
+  repository install the source, its build is not repeated, and the coverage
+  report counts the package as without a binary.
+- **A built binary left unpublished is taken up again.** One whose
+  publication was cut off is published by the scheduler within about 15
+  minutes. One that cannot be (its source is not published, say) is named in
+  the log at every pass, every 10 minutes (`build.binary_unpublished`).
+
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target. This is the registry side only, tested
-  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  `max_concurrent` per target.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -58,10 +120,81 @@
   unyanked package, and the packages of a repository set active again, are
   planned too. A result, built or
   failed, that names another architecture than its target's is refused and
-  records nothing. This version's runner does not name its platform yet: its
-  results are refused for `arm64` targets, and a failure of an `x86_64`
-  target's build on an arm64 host is still recorded. See README.md, "Build
-  targets".
+  records nothing. This version's runner names its platform with every
+  result; one that names none (an older runner) is refused for `arm64`
+  targets only. See README.md, "Build targets".
+
+- **The build runner builds Rocky Linux and arm64 targets.** On `rhel-*`
+  targets it installs system requirements with `dnf` (EPEL, and CRB or
+  PowerTools, enabled for the install). It reports the platform it runs on,
+  and refuses to start when the host, podman and the configured targets are
+  not of one architecture; an image of another architecture is never run.
+  **A runner configured for another architecture's target, which started
+  before, no longer does.** There is a static runner archive for arm64
+  hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
+  the eight targets, on GitHub's hosted runners (run 51827355598,
+  2026-12-25), one of them with system libraries that only its dependencies
+  need; no reference build, and no build on another arm64 host, has run.
+
+- **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
+  recorded system requirements in its container first.
+
+- **Binaries for Bioconductor release repositories.** A package published in
+  a Bioconductor release repository gets binaries on each enabled target,
+  listed in that repository only, when its dependencies are in that
+  repository. They are built for the release's one R minor. The limit: only
+  the software tree is built, and a package builds only when every package
+  it depends on, directly or not, is published in its own release
+  repository. One that needs a CRAN package is not built. Story 6.6 lifts
+  this limit; the decision view and the coverage report say which packages
+  wait for it. Off by default: switch it on with `[build] bioconductor =
+  true` once every node runs this version. A node of an older version writes
+  a release's listing without its binaries, and a dated view it wrote stays
+  that way. In a rare case it also publishes a release's binary into a CRAN
+  repository that holds the same source and dependencies; README.md says how
+  to find and remove one. Switching it on also builds the packages published before. In a
+  proxy, fetching a software package builds it. These builds run in the
+  backlog: set `daily_cpu_hours` to limit them, since without it only
+  `max_concurrent` does. See README.md, "Bioconductor releases".
+
+### Fixed
+
+- **R packages over a system library now build.** A runner installs a
+  package's dependencies from source, but was told only the package's own
+  `SystemRequirements`. So a package failed when one of its dependencies
+  needs a system library that it does not declare itself (one that imports
+  `xml2`, say), on every target whose image lacks the library, and the
+  failure was kept as if it were the package's own. A build is now sent the
+  system requirements of the package and of everything it installs.
+  Affected builds were recorded as failed and are retried without action:
+  the scheduler has each failed build compared once with the requirements it
+  would be sent now (at most 100 a minute) and builds those whose list is
+  new, whatever their recorded class, and then the packages they blocked.
+  Each list is tried once, at the build's usual priority. Expect more builds
+  after the upgrade: they stay within `[build] max_concurrent`, but
+  `daily_cpu_hours` holds back ranked builds only. Reopened hosted and
+  on-demand builds run past it, as such builds always do, and count in it.
+  During a rolling upgrade nodes of the earlier release compare nothing and
+  cannot take the comparisons of this one; what they still plan the old way
+  fails and is compared afterwards. So the repair ends some time after the
+  last of them is gone, once the failed builds left were compared and built.
+  A comparison whose job went dead is asked for again after `retry_after`;
+  every failed build is compared again once a day, also one that could not
+  be compared before (its repository was read-only, or a dependency yanked).
+  A comparison changes no build but the ones it reopens. So what a node of the earlier release handles after a rollback
+  is repaired within a day of the next upgrade.
+  Binaries already built are sound and
+  are not built again; the provenance of one built before this release lists
+  the package's own system requirements only, which is what was installed.
+  Runners need no upgrade.
+- **A Starlark script whose text nests more than 1000 deep is refused.** Such
+  a script could end the server. It is refused like any script that does not
+  parse, for a repository type and for a policy. What counts, and what to
+  write instead of a very long `or`, `+` or `elif`, is in the extension
+  guide (`openseat-registry ext guide`, "Rules that keep a type safe"). A
+  stored type script that is refused at the start is replaced by the bundled
+  one: this is logged and recorded, and the stored script is not tried
+  again. See README.md, before "Workspace".
 
 - **Julia: the artifacts a package names are recorded.** Nothing served
   changes. A hosted upload whose `Artifacts.toml` cannot be read is now
@@ -70,6 +203,21 @@
 
 ### Known limitations
 
+- **Enable one R build target. More than one is not supported yet.**
+  Planning the builds has been measured with 20,000
+  packages on eight targets and three R minors, about 480,000 builds, and
+  did not end within the test's 5 hours: 124,200 builds were planned on
+  Postgres and 270,360 on SQLite, more slowly the more there were. The
+  longest commit took 4.7 s on Postgres and 1.6 s on SQLite, and a
+  publication waits for it. The test ran the scheduler's sweeps more often
+  than the default settings do, so an installation may do better; how much
+  has not been measured. Serving packages does not depend on it.
+- **A Starlark script can still end the server by the values it makes.** Two
+  ways are known: a value nested tens of thousands deep that the script
+  keeps or prints, and one very large allocation (`[0] * 2147483647`).
+  Neither is stopped by the limits of an evaluation. Only an installation
+  admin, or whoever writes the script files that the configuration names,
+  can supply a script.
 - **R binary builds that went dead for infrastructure are retried on a
   schedule** (`[build] retry_after`, default 1 h, doubling per retry up to
   `retry_max`, default 24 h). Such a build is never negative-cached; the
@@ -81,7 +229,10 @@
   `daily_cpu_hours` is spent, retries of ranked builds and of a pass's
   backlog wait; those of hosted and on-demand builds do not.
   Package failures (system requirement, compile, timeout, dependency) stay
-  in the negative cache until an input changes.
+  in the negative cache until an input changes: the source, the image, a
+  `LinkingTo` package, or the list of system requirements of the package and
+  its dependencies. A dependency fixed in its code alone, with the same
+  requirements, does not retry its failed dependants.
 
 - **A rebuilt R binary does not replace a published one.** A binary's file
   name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a

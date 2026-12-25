@@ -29,12 +29,14 @@
 mod common;
 
 use common::build::{TARGET, image, worker_token};
+use common::sample::{Sampler, container_stubs, program};
 use common::sched::{self, hosted, of, one, publish, quiet, wait_builds};
 use common::{Backend, Reg, backends, config_text_timed, start_text_clocked};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use registry_runner::Runner;
 use registry_runner::fake::FakeEngine;
+use registry_server::scheduler::Hold;
 use registry_types::time::OffsetClock;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -976,7 +978,7 @@ async fn a_refused_result_leaves_its_attempt_to_the_lease() {
 }
 
 /// Story 6.3 review (V6): a heartbeat after its lease ran out, before the
-/// reaper took the job (no scheduler tick comes here), is refused as
+/// reaper took the job (it is held here), is refused as
 /// `expired`, the case the deferred ci-podman-crit5-leaselost needs told
 /// apart from `ended`.
 #[tokio::test(flavor = "multi_thread")]
@@ -984,12 +986,16 @@ async fn a_heartbeat_past_its_lease_before_the_reaper_names_expired() {
     let _serial = SERIAL.lock().await;
     meters();
     for b in backends() {
-        let slow = timings("2s").replace("tick = \"300ms\"", "tick = \"1h\"");
-        let (reg, _) = start_timed(b, &["4.5"], "", &slow).await;
+        let reg = start(b, "", "2s").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "expiring", "1.0", "").await;
         wait_builds(&reg, 60, |j| j.len() == 1).await;
         quiet(&reg).await;
+        // The reaper ran until here: with leases of 2 s it is what gives a
+        // plan that lost its own (a store that stood still) another try.
+        let state = reg.state();
+        let reaper = state.test_scheduler.lane("reap");
+        reaper.hold_all().await;
         let until = Instant::now() + Duration::from_secs(30);
         let held = loop {
             if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
@@ -1008,6 +1014,8 @@ async fn a_heartbeat_past_its_lease_before_the_reaper_names_expired() {
         );
         let jobs = reg.jobs("build").await;
         assert_eq!(one(&jobs, "expiring")["state"], "leased", "not reaped yet");
+        reaper.hold(Hold::None);
+        drop(state);
         reg.stop().await;
     }
 }
@@ -1101,6 +1109,259 @@ fn the_install_sample_names_a_missing_system_library_apart() {
         ),
         "{log}"
     );
+}
+
+/// Story 6.5 (deferred install-sample-sysreqs, ruling F429): with
+/// `--sysreqs` each sampled binary's container first gets the system
+/// packages its build recorded, by the target's package manager; one with
+/// none gets nothing, one whose packages do not install fails, and the
+/// report says it is not a clean system. The registry, the engine and
+/// what runs in the container are stubs; the engine's runs the command it
+/// is given here.
+#[test]
+fn the_install_sample_installs_recorded_system_requirements_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display().to_string();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        a => a,
+    };
+    let other = if arch == "arm64" { "x86_64" } else { "arm64" };
+    let image_arch = |a: &str| std::fs::write(dir.path().join("image-arch"), a).unwrap();
+    image_arch(if arch == "arm64" { "arm64" } else { "amd64" });
+    let (ubuntu, rhel) = (format!("ubuntu-22.04-{arch}"), format!("rhel-8-{arch}"));
+    let sample = |p: &str| json!({ "package": p, "version": "1.0", "repository": "default/r" });
+    let targets: Vec<Value> = [&ubuntu, &rhel]
+        .iter()
+        .map(|t| {
+            json!({ "target": t, "r_minors": [{ "r_minor": "4.5",
+                "install_sample": [sample("xmlish"), sample("plain"), sample("broken"), sample("bought"), sample("absent")] }] })
+        })
+        .collect();
+    std::fs::write(
+        dir.path().join("coverage"),
+        json!({ "ranking": { "date": "2026-12-01", "source": "stub" }, "targets": targets })
+            .to_string(),
+    )
+    .unwrap();
+    // The files of each package, on two pages: another target's build of
+    // the same version first, with other packages.
+    let file = |t: &str, p: &str, packages: Value| {
+        json!({ "artifact": { "filename": format!("{t}/4.5/{p}_1.0.tar.gz") },
+                "provenance": { "sysreqs": { "packages": packages } } })
+    };
+    for (p, on_ubuntu, on_rhel) in [
+        (
+            "xmlish",
+            json!(["libxml2-dev", "zlib1g-dev"]),
+            json!(["libxml2-devel"]),
+        ),
+        ("plain", json!([]), json!([])),
+        ("broken", json!(["nosuch"]), json!(["$(touch /tmp/x)"])),
+        ("bought", Value::Null, Value::Null),
+        ("absent", Value::Null, Value::Null),
+    ] {
+        let source = json!({ "artifact": { "filename": format!("{p}_1.0.tar.gz") } });
+        let pages = [
+            json!({ "items": [source, file("ubuntu-24.04-x86_64", p, json!(["wrong"]))], "next_cursor": "2" }),
+            json!({ "items": [file(&ubuntu, p, on_ubuntu), file(&rhel, p, on_rhel)], "next_cursor": null }),
+        ];
+        // An imported binary (no build, so no record), and one no page holds.
+        let none = json!({ "items": [], "next_cursor": null });
+        let pages = match p {
+            "bought" => {
+                let imported = |t: &str| json!({ "artifact": { "filename": format!("{t}/4.5/imported/{p}_1.0.tar.gz") } });
+                let items = json!([imported(&ubuntu), imported(&rhel)]);
+                [json!({ "items": items, "next_cursor": null }), none]
+            }
+            "absent" => [none.clone(), none],
+            _ => pages,
+        };
+        for (i, page) in pages.iter().enumerate() {
+            std::fs::write(dir.path().join(format!("{p}-{}", i + 1)), page.to_string()).unwrap();
+        }
+    }
+    container_stubs(dir.path());
+    let stub = |name: &str, body: &str| program(&bin.join(name), body);
+    stub(
+        "curl",
+        &format!(
+            "for a in \"$@\"; do case \"$a\" in http*) url=\"$a\" ;; esac; done\n\
+             case \"$url\" in\n\
+             */builds/coverage) while [ \"$1\" != -o ]; do shift; done; cp '{d}/coverage' \"$2\" ;;\n\
+             */orgs/default/repos/r/files?package=*) p=\"${{url#*package=}}\"; p=\"${{p%%&*}}\"\n\
+             case \"$url\" in *cursor=2) cat \"{d}/$p-2\" ;; *) cat \"{d}/$p-1\" ;; esac ;;\n\
+             *) exit 22 ;;\n\
+             esac\n"
+        ),
+    );
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/coverage-install-sample.sh");
+    let run = |target: &str, engine: &str| {
+        let _ = std::fs::remove_file(dir.path().join("calls"));
+        let out = dir.path().join("sample.tsv");
+        let o = std::process::Command::new("bash")
+            .arg(&script)
+            .args(["--registry", "http://reg", "--target", target])
+            .args(["--minor", "4.5", "--engine", engine, "--sysreqs", "--out"])
+            .arg(&out)
+            .env("OSR_TOKEN", "t")
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        (
+            o.status.code().unwrap(),
+            std::fs::read_to_string(&out).unwrap_or_default(),
+            std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (code, tsv, calls, err) = run(&ubuntu, "podman");
+    let image = "podman docker.io/posit/r-base:4.5-jammy";
+    let apt = "apt-get install -y --no-install-recommends";
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            image,
+            "apt-get update",
+            &format!("{apt} libxml2-dev zlib1g-dev"),
+            "R xmlish",
+            image,
+            "R plain",
+            image,
+            "apt-get update",
+            &format!("{apt} nosuch"),
+            image,
+            "R bought",
+        ],
+        "{tsv}\n{err}"
+    );
+    assert_eq!(code, 1, "rows failed: {tsv}");
+    // Review E3: no record is never "needs nothing".
+    assert!(
+        tsv.contains("bought\t1.0\tno_sysreqs_record\tR 4.5.3"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("absent\t1.0\tfailed\tdefault/r lists no such binary"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("# summary: 2 ok, 0 needs_system_library (installed, load unverified), 2 failed of 5 sampled"),
+        "{tsv}"
+    );
+    assert!(tsv.contains("# 1 rows no_sysreqs_record"), "{tsv}");
+    assert!(
+        tsv.contains("# --sysreqs: each container first got"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("xmlish\t1.0\tok\t") && tsv.contains("plain\t1.0\tok\t"),
+        "{tsv}"
+    );
+    assert!(
+        tsv.contains("broken\t1.0\tfailed\tits system requirements did not install: nosuch"),
+        "{tsv}"
+    );
+    let (_, tsv, calls, err) = run(&rhel, "podman");
+    let image = "podman docker.io/posit/r-base:4.5-rockylinux8";
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            image,
+            "dnf install -y epel-release",
+            "dnf --enablerepo=epel --enablerepo=powertools --setopt=install_weak_deps=False install -y libxml2-devel",
+            "R xmlish",
+            image,
+            "R plain",
+            image,
+            "R bought",
+        ],
+        "{tsv}\n{err}"
+    );
+    assert!(
+        tsv.contains("broken\t1.0\tfailed\ta recorded system requirement is not a package name"),
+        "{tsv}"
+    );
+    // Never on the host itself, and never a target of another architecture.
+    for (target, engine, why) in [
+        (ubuntu.as_str(), "host", "not with --engine host"),
+        (&format!("rhel-9-{other}"), "podman", "nothing is emulated"),
+    ] {
+        let (code, _, calls, err) = run(target, engine);
+        assert_eq!((code, calls.as_str()), (2, ""), "{err}");
+        assert!(err.contains(why), "{err}");
+    }
+    // Nor an image of another architecture, whatever the target says.
+    image_arch(if other == "arm64" { "arm64" } else { "amd64" });
+    let (code, _, calls, err) = run(&ubuntu, "podman");
+    assert_eq!((code, calls.as_str()), (2, ""), "{err}");
+    assert!(err.contains("nothing is emulated"), "{err}");
+}
+
+/// Review V2: `--sysreqs` reads what this registry answers for a binary the
+/// (fake) runner built: its recorded packages, or none, from the hosted
+/// repository. A virtual repository over it lists no files: its rows fail,
+/// rather than pass under a header that says the packages were installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_install_sample_reads_the_records_this_registry_serves() {
+    let _serial = SERIAL.lock().await;
+    for b in backends() {
+        let reg = start_minors(b, &["4.5"], "", "15s").await;
+        hosted(&reg, "internal-r").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "all", "kind": "virtual", "repo_type": "cran",
+                    "visibility": "public", "config": { "members": ["internal-r"] } }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        publish(
+            &reg,
+            "internal-r",
+            "xmlish",
+            "1.0",
+            "SystemRequirements: libxml2\n",
+        )
+        .await;
+        publish(&reg, "internal-r", "plain", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 2).await;
+        quiet(&reg).await;
+        let (runner, _work) = sched::runner(&reg, &FakeEngine::new(), &["4.5"]).await;
+        run_all(&reg, &runner).await;
+        let sampler = Sampler::new(&reg, "default/internal-r", &["xmlish", "plain"]);
+        let run = async |repo: Option<&str>| sampler.run(&reg, repo).await;
+        let (code, said, calls) = run(None).await;
+        assert_eq!(code, 0, "{said}");
+        let image = "podman docker.io/rstudio/r-base:4.5-noble";
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                image,
+                "apt-get update",
+                "apt-get install -y --no-install-recommends libxml2-dev",
+                "R xmlish",
+                image,
+                "R plain",
+            ],
+            "{said}"
+        );
+        assert!(said.contains("# summary: 2 ok, 0 needs"), "{said}");
+        let (code, said, calls) = run(Some("default/all")).await;
+        assert_eq!((code, calls.as_str()), (1, ""), "{said}");
+        assert_eq!(
+            said.matches("default/all lists no such binary").count(),
+            2,
+            "{said}"
+        );
+        reg.stop().await;
+    }
 }
 
 /// The milliseconds of a `YYYY-MM-DDTHH:MM:SS.mmmZ` time.

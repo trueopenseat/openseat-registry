@@ -91,6 +91,11 @@ revision = "int"
 repo_id = "text"
 artifact_id = "text"
 policy_revision = "text"
+# 1: holds its file name. 0: replaced by another decision of the same file.
+# 2: a superseded built binary (0029, E06 story 6.7): its name is another
+# binary's, but a dated view still serves its bytes by this decision. A query
+# with `current = 1` passes it by; one that holds, judges or scans bytes that
+# can still be downloaded says `current IN (1, 2)` (AD-28).
 current = "int"
 state = "text"
 reason = "text?"
@@ -102,6 +107,7 @@ not_before = "int?"
 derived_from_decision_id = "text?"
 publish_basis = "text?"
 published_required = "text?"
+superseded_by_decision_id = "text?"
 
 [tables.verdicts]
 id = "text"
@@ -594,6 +600,14 @@ cache_key = "text"
 rounds = "int"
 last_at = "int"
 
+# 0027 (rulings F511 to F520): the lists a reopened build key failed with.
+[tables.build_reopens]
+cache_key = "text"
+fingerprint = "text"
+failure = "text"
+failed_at = "int"
+reopened_at = "int"
+
 # 0026 (E06 story 6.4): binary import sources and the files imported.
 [tables.import_sources]
 name = "text"
@@ -628,7 +642,17 @@ error = "text?"
 asked_md5 = "text?"
 created_at = "int"
 
-# 0027 (E09 story 4): what a stored file names.
+# E06 story 6.7 (migration 0030): the processes that have the store open.
+[tables.nodes]
+id = "text"
+instance = "text"
+roles = "text"
+level = "int"
+started_at = "int"
+seen_at = "int"
+steady_since = "int"
+
+# E09 story 4 (migration 0031): what a stored file names.
 [tables.file_link_scans]
 artifact_id = "text"
 scanned_at = "int"

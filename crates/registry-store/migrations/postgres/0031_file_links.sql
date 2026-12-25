@@ -1,5 +1,5 @@
 -- min_compatible: 1
--- 0027_file_links (E09 story 4): what a stored file names. Both tables
+-- 0031_file_links (E09 story 4): what a stored file names. Both tables
 -- belong to the file (`artifacts`: its bytes under its names), not to a
 -- repository: which repositories hold it, and in what state, is in
 -- `decisions`.

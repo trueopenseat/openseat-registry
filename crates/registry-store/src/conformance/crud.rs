@@ -541,6 +541,29 @@ pub async fn index_docs<S: Store>(s: &S) {
     assert_eq!(stored.digest, digest(11), "an older render never wins");
     assert_eq!(stored.rendered_seq, 7);
     assert_eq!(s.list_index_docs(r.id).await.unwrap().len(), 1);
+    // Several in one transaction: each by the same rule, and all or none.
+    let mut other = doc(8, digest(13));
+    other.doc_key = "simple/other/".to_owned();
+    s.put_index_docs(&[
+        (doc(6, digest(12)), blob(digest(12))),
+        (other.clone(), blob(digest(13))),
+    ])
+    .await
+    .unwrap();
+    let of = async |key: &str| s.index_doc(r.id, key, "json").await.unwrap();
+    assert_eq!(of("simple/pkg/").await.unwrap().digest, digest(11));
+    assert_eq!(of("simple/other/").await.unwrap().digest, digest(13));
+    let mut nowhere = doc(9, digest(11));
+    nowhere.repo_id = registry_types::id::RepoId::new();
+    other.rendered_seq = 9;
+    other.digest = digest(11);
+    let refused = [(other, blob(digest(11))), (nowhere, blob(digest(11)))];
+    s.put_index_docs(&refused).await.unwrap_err();
+    let left = of("simple/other/").await.unwrap();
+    assert_eq!(left.digest, digest(13), "none without the other");
+    s.delete_index_doc(r.id, "simple/other/", "json", Render { seq: 8, order: 9 })
+        .await
+        .unwrap();
     // A delete from a render older than the stored doc leaves it alone
     // (a stale render run never removes a newer one's doc).
     s.delete_index_doc(r.id, "simple/pkg/", "json", Render { seq: 6, order: 9 })

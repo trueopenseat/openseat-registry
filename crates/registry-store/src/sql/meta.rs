@@ -20,6 +20,7 @@ use registry_types::id::{RepoId, RowId};
 /// gives way at an equal seq, as it does to that build.
 impl IndexDocRepo for SqlStore {
     async fn begin_render(&self, now: Millis) -> StoreResult<Render> {
+        self.may_write().await?;
         // `last_at` rises by at least 1 per render, so no two renders of
         // the fleet share an order; `value` stays, so `seq` has no gap
         // (AD-26: later events take a time no earlier, as from each other).
@@ -39,19 +40,35 @@ impl IndexDocRepo for SqlStore {
     }
 
     async fn put_index_doc(&self, doc: &IndexDoc, blob: &Blob) -> StoreResult<()> {
+        self.put_index_docs(&[(doc.clone(), blob.clone())]).await
+    }
+
+    async fn put_index_docs(&self, docs: &[(IndexDoc, Blob)]) -> StoreResult<()> {
+        // Every such transaction locks rows in one order, so that two of
+        // them cannot deadlock.
+        let mut blobs: Vec<&Blob> = docs.iter().map(|(_, b)| b).collect();
+        blobs.sort_by_key(|b| b.digest.to_string());
+        let mut docs: Vec<&IndexDoc> = docs.iter().map(|(d, _)| d).collect();
+        docs.sort_by(|a, b| {
+            let key = |d: &IndexDoc| (d.repo_id, d.doc_key.clone(), d.variant.clone());
+            key(a).cmp(&key(b))
+        });
         let mut tx = self.begin().await?;
-        sqlx::query(
-            "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
+        for blob in blobs {
+            sqlx::query(
+                "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
              ON CONFLICT (digest) DO NOTHING",
-        )
-        .bind(blob.digest.to_string())
-        .bind(blob.size)
-        .bind(blob.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
+            )
+            .bind(blob.digest.to_string())
+            .bind(blob.size)
+            .bind(blob.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        for doc in docs {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
                 rendered_seq, script_digest, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
@@ -63,20 +80,21 @@ impl IndexDocRepo for SqlStore {
                     AND (substr(index_docs.id, 15, 1) <> '8'
                          OR substr(excluded.id, 15, 1) <> '8'
                          OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
-            bytewise = self.bytewise()
-        )))
-        .bind(doc.id.to_string())
-        .bind(doc.repo_id.to_string())
-        .bind(doc.doc_key.clone())
-        .bind(doc.variant.clone())
-        .bind(doc.digest.to_string())
-        .bind(doc.media_type.clone())
-        .bind(doc.rendered_seq)
-        .bind(doc.script_digest.clone())
-        .bind(doc.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+                bytewise = self.bytewise()
+            )))
+            .bind(doc.id.to_string())
+            .bind(doc.repo_id.to_string())
+            .bind(doc.doc_key.clone())
+            .bind(doc.variant.clone())
+            .bind(doc.digest.to_string())
+            .bind(doc.media_type.clone())
+            .bind(doc.rendered_seq)
+            .bind(doc.script_digest.clone())
+            .bind(doc.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
         tx.commit().await.map_err(map_error)?;
         Ok(())
     }
@@ -159,6 +177,30 @@ impl IndexDocRepo for SqlStore {
         )))
         .bind(repo.to_string())
         .bind(format!("part:{package}"))
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(index_doc_from).collect()
+    }
+
+    async fn index_doc_everywhere(
+        &self,
+        doc_key: &str,
+        variant: &str,
+    ) -> StoreResult<Vec<IndexDoc>> {
+        // `CROSS JOIN` has SQLite go through the repositories first.
+        let cols: Vec<String> = INDEX_DOC_COLS
+            .split(',')
+            .map(|c| format!("d.{}", c.trim()))
+            .collect();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM repositories r CROSS JOIN index_docs d
+             WHERE d.repo_id = r.id AND d.doc_key = $1 AND d.variant = $2
+             ORDER BY r.id",
+            cols.join(", ")
+        )))
+        .bind(doc_key.to_owned())
+        .bind(variant.to_owned())
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
@@ -303,6 +345,7 @@ impl LeaseRepo for SqlStore {
         ttl: Millis,
         now: Millis,
     ) -> StoreResult<Option<Lease>> {
+        self.may_write().await?;
         let expires_at = now.saturating_add(ttl);
         // One statement decides (Hub `leases.rs`): it inserts a free lease,
         // renews the holder's own, takes over an expired one, and changes
@@ -369,6 +412,9 @@ impl LeaseRepo for SqlStore {
     }
 
     async fn fence_holds(&self, fence: crate::model::Fence<'_>, now: Millis) -> StoreResult<bool> {
+        // A step of the scheduler asks this first: nor may it take one below
+        // the fleet floor.
+        self.may_write().await?;
         // On the writer pool, so a takeover just committed is seen.
         let held = sqlx::query(
             "SELECT fencing FROM leases WHERE name = $1 AND fencing = $2 AND expires_at > $3",

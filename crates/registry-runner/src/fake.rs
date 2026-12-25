@@ -21,7 +21,7 @@ use std::time::Duration;
 struct Image {
     id: String,
     /// For a committed system-requirements image: when (epoch seconds)
-    /// and what (`dpkg-query -W` lines) it installed.
+    /// and what (name, tab, version lines) it installed.
     created: Option<i64>,
     manifest: String,
     labels: BTreeMap<String, String>,
@@ -73,11 +73,18 @@ pub struct FakeEngine {
     /// Packages whose build exits 1 after writing this to the log (E06
     /// story 6.3: a failure as a real build's log shows it).
     logs: Arc<BTreeMap<String, String>>,
+    /// The distribution packages each package compiles against: a build
+    /// that installs one from source fails without them (ruling F519).
+    needs: Arc<BTreeMap<String, Vec<String>>>,
     /// Packages whose build passes its limit (the run ends `timed_out`).
     timeouts: Arc<BTreeSet<String>>,
-    /// The container platform the engine says it runs (`None`: it says
-    /// none, as a runner before story 6.5).
+    /// The container platform the engine says it runs, whatever this host
+    /// is (`None`: `linux/amd64`).
     platform: Option<String>,
+    /// The host's platform, when it is not the engine's.
+    host: Option<String>,
+    /// The platform every image is for, when it is not the engine's.
+    images_for: Option<String>,
     /// The platform a build writes into `Built` (`None`: x86_64 Linux's).
     built_for: Option<String>,
 }
@@ -154,6 +161,24 @@ impl FakeEngine {
             .ends_with("/arm64")
             .then(|| "aarch64-unknown-linux-gnu".to_owned());
         self
+    }
+
+    /// The engine is a client of another machine: the host is `platform`.
+    #[must_use]
+    pub fn on_host(mut self, platform: &str) -> Self {
+        self.host = Some(platform.to_owned());
+        self
+    }
+
+    /// Every image is for `platform`.
+    #[must_use]
+    pub fn images_for(mut self, platform: &str) -> Self {
+        self.images_for = Some(platform.to_owned());
+        self
+    }
+
+    fn platform(&self) -> &str {
+        self.platform.as_deref().unwrap_or(crate::target::AMD64)
     }
 
     /// Builds write `platform` into `Built` whatever the engine says it is
@@ -246,6 +271,20 @@ impl FakeEngine {
         let mut l = (*self.logs).clone();
         l.insert(package.to_owned(), log.to_owned());
         self.logs = Arc::new(l);
+        self
+    }
+
+    /// Compiling `package`, as the source or as a dependency installed for
+    /// another, needs these distribution packages in the image: without one
+    /// the build fails as a missing header does.
+    #[must_use]
+    pub fn needs(mut self, package: &str, system: &[&str]) -> Self {
+        let mut n = (*self.needs).clone();
+        n.insert(
+            package.to_owned(),
+            system.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self.needs = Arc::new(n);
         self
     }
 
@@ -363,6 +402,32 @@ impl FakeEngine {
                 if let Some((n, _)) = description(&e.path()) {
                     let _ = writeln!(log, "== installing dependency {n} (fake)");
                     have.insert(n);
+                }
+            }
+        }
+        // Every source here is compiled: the dependencies, then the package.
+        let system: BTreeSet<String> = self
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .images
+            .get(&spec.image)
+            .map(|i| i.manifest.lines())
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.split('\t').next())
+            .map(str::to_owned)
+            .collect();
+        for p in have.iter().chain([&name]) {
+            for s in self.needs.get(p).into_iter().flatten() {
+                if !system.contains(s) {
+                    return fail(
+                        &mut log,
+                        &format!(
+                            "{p}.c:1:10: fatal error: {s}.h: No such file or directory\nERROR: compilation failed for package '{p}'"
+                        ),
+                    );
                 }
             }
         }
@@ -575,8 +640,25 @@ impl Engine for FakeEngine {
             rootless: true,
             cgroup_limits: false,
             cpu_limit: false,
-            platform: self.platform.clone(),
+            platform: Some(self.platform().to_owned()),
         })
+    }
+
+    fn host_platform(&self) -> Result<String, String> {
+        Ok(self
+            .host
+            .clone()
+            .unwrap_or_else(|| self.platform().to_owned()))
+    }
+
+    fn image_platform(&self, image: &str) -> Result<String, String> {
+        if !self.image_exists(image)? {
+            return Err(format!("no image {image}"));
+        }
+        Ok(self
+            .images_for
+            .clone()
+            .unwrap_or_else(|| self.platform().to_owned()))
     }
 
     fn ensure_image(&self, image: &str) -> Result<(), String> {
@@ -714,19 +796,16 @@ fn fake_id(image: &str, generation: usize) -> String {
     )
 }
 
-/// The packages a system-requirements script installs (its last
-/// `--no-install-recommends` list).
+/// The packages a system-requirements script installs: the list of its last
+/// `install -y`, whichever the package manager.
 fn installed_by(script: &str) -> Vec<String> {
     script
-        .rsplit("--no-install-recommends ")
+        .rsplit(" install -y ")
         .next()
-        .map(|rest| {
-            rest.split(" ||")
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+        .and_then(|rest| rest.split(" ||").next())
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|w| !w.starts_with('-'))
+        .map(str::to_owned)
+        .collect()
 }

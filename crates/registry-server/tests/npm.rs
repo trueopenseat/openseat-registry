@@ -761,7 +761,16 @@ async fn crit5_search_finds_published_packages() {
             json!({"final": 0, "detail": {"quality": 0, "popularity": 0, "maintenance": 0}})
         );
         assert_eq!(names(&search("keywords:util").await), ["@acme/utils"]);
-        // F49: an unchanged corpus is parsed once, not per request.
+        // F49: an unchanged corpus is parsed once, not per request. It is
+        // unchanged once the renders of everything published above are
+        // done (`yanky`'s may still be waiting when `acme` is found), and
+        // the search after them has parsed it.
+        reg.settle().await;
+        let settled = search("yanky").await;
+        assert_eq!(
+            settled["objects"][0]["package"]["version"], "1.1.0",
+            "{settled}"
+        );
         let parses = reg.state().repos.search_parses();
         for _ in 0..3 {
             search("acme").await;

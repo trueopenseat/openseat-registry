@@ -1,6 +1,11 @@
 //! The scheduler role (spine AD-1, AD-20): every eligible process competes
 //! for the `scheduler` lease; the holder runs the reaper tick and the
 //! in-process internal workers. A single process trivially wins.
+//!
+//! Three things run apart, so that none waits for another: the election
+//! ([`elect`]) asks for the lease and nothing else; the loop ([`run`]) only
+//! decides and never waits for the store; and each lane of a tick's work
+//! ([`Lane`]) is a task of its own, one pass at a time.
 
 use crate::app::AppState;
 use registry_jobs::InternalHandler;
@@ -11,9 +16,13 @@ use registry_types::event::kind;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(feature = "test-fixtures")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 pub const LEASE: &str = "scheduler";
 
@@ -29,6 +38,8 @@ impl InternalHandler for RenderHandler {
             // another process (whose re-render this may be) is applied
             // here first, or the job fails and retries (E04 R4).
             let s = &self.0;
+            #[cfg(feature = "test-fixtures")]
+            s.test_scheduler.render.wait().await;
             s.extensions.follow(&s.repos, &s.store).await?;
             s.repos.render(job).await
         })
@@ -93,6 +104,19 @@ impl InternalHandler for BuildPlanHandler {
         job: &'a Job,
     ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
         Box::pin(self.0.plan(job))
+    }
+}
+
+/// `build.examine` (ruling F519): one failed build compared with the system
+/// requirements it would be sent now.
+struct BuildExamineHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildExamineHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.examine(job))
     }
 }
 
@@ -222,86 +246,838 @@ const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
 
-/// Stops the scheduler's work on this process (lease lost or fenced out).
-async fn stand_down(
-    state: &AppState,
-    workers: &mut Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)>,
-    why: &str,
-) {
-    if let Some((tx, handles)) = workers.take() {
-        if why == SHUTTING_DOWN {
-            tracing::info!(instance = %state.instance, why, "scheduler stopping its work");
-        } else {
-            tracing::warn!(instance = %state.instance, why, "scheduler stopping its work");
-        }
-        let _ = tx.send(true);
-        for h in handles {
-            let _ = h.await;
+/// Test fixture: how parts of the scheduler are held up, and how much time
+/// passes for them meanwhile. A test says so instead of waiting for it, so
+/// that it does not depend on the machine's speed.
+#[cfg(feature = "test-fixtures")]
+#[derive(Default)]
+pub struct TestDelays {
+    /// Each request for the lease, after its time was taken.
+    pub renew: TestDelay,
+    /// Each snapshot day closed.
+    pub close_day: TestDelay,
+    /// Each render job.
+    pub render: TestDelay,
+    /// Each pass of a lane, by its place in [`LANES`].
+    lanes: [TestLane; LANES.len()],
+    /// How far the time by which the scheduler gives the lease up and takes
+    /// it back runs ahead, in ms.
+    ahead: AtomicU64,
+    /// How often the loop has looked for stuck passes.
+    looked: watch::Sender<u64>,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl TestDelays {
+    /// The names of the lanes, for [`TestDelays::lane`].
+    pub fn lane_names() -> Vec<&'static str> {
+        LANES.iter().map(|(l, _)| l.name()).collect()
+    }
+
+    pub fn lane(&self, name: &str) -> &TestLane {
+        let i = LANES.iter().position(|(l, _)| l.name() == name);
+        &self.lanes[i.expect("a lane")]
+    }
+
+    /// Moves the time of [`Scheduler::now`] forward.
+    pub fn skip(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.ahead.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+/// How long to wait, in ms.
+#[cfg(feature = "test-fixtures")]
+#[derive(Default)]
+pub struct TestDelay(AtomicU64);
+
+#[cfg(feature = "test-fixtures")]
+impl TestDelay {
+    /// Lowering it lets go what waits already.
+    pub fn set(&self, ms: u64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+
+    async fn wait(&self) {
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_millis(self.0.load(Ordering::SeqCst)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    state.scheduler_active.store(false, Ordering::SeqCst);
+}
+
+/// How the passes of a lane begin.
+#[cfg(feature = "test-fixtures")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+    #[default]
+    None,
+    /// With an operation that does not end, for longer than a pass may get
+    /// nowhere.
+    Hang,
+    /// With one that takes longer than that and ends once it was noticed.
+    Slow,
+    /// With many, each a third of it.
+    Busy,
+}
+
+#[cfg(feature = "test-fixtures")]
+#[derive(Default)]
+pub struct TestLane {
+    hold: watch::Sender<Hold>,
+    /// How far the lane's time runs ahead, in ms.
+    ahead: Arc<AtomicU64>,
+    /// Passes that got past what held them.
+    pub passed: AtomicU64,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl TestLane {
+    /// `Hold::None` lets go what is held.
+    pub fn hold(&self, h: Hold) {
+        self.hold.send_replace(h);
+    }
+
+    /// Holds the lane without its getting stuck (`Hold::Busy`): when this
+    /// returns the pass before has ended, and no other gets past the hold
+    /// until `Hold::None`. For a lane that a tick starts by itself.
+    pub async fn hold_all(&self) {
+        self.hold(Hold::Busy);
+        // Only a pass that is held moves the lane's time, and a lane has
+        // one pass at a time.
+        let was = self.ahead.load(Ordering::SeqCst);
+        while self.ahead.load(Ordering::SeqCst) == was {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Time passes for the lane alone: for a pass that something real holds.
+    pub fn skip(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.ahead.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    async fn wait(&self, limit: Duration, looked: &watch::Sender<u64>) {
+        let mut hold = self.hold.subscribe();
+        let first = *hold.borrow_and_update();
+        match first {
+            Hold::None => {}
+            Hold::Hang => {
+                self.skip(limit * 2);
+                let _ = hold.changed().await;
+            }
+            Hold::Slow => {
+                self.skip(limit * 2);
+                // The look under way may have missed it, the next does not.
+                // Waited for by another task: this one, woken in between,
+                // would be getting somewhere.
+                let mut looked = looked.subscribe();
+                let seen = *looked.borrow() + 2;
+                let _ = tokio::spawn(async move {
+                    let _ = looked.wait_for(|n| *n >= seen).await;
+                })
+                .await;
+            }
+            Hold::Busy => {
+                while *hold.borrow() == Hold::Busy {
+                    self.skip(limit / 3);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        self.passed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The store's answer to one request for the lease.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    /// The fencing number, when this process holds the lease.
+    fencing: Option<i64>,
+    /// When the lease runs out here: its TTL from *before* the request, so
+    /// never later than in the store.
+    until: Instant,
+}
+
+/// Asks for the scheduler lease every `renew_every`, for as long as this
+/// process competes. One request at a time; after one that took longer
+/// than the interval the next follows at once, and no more are made up for.
+/// Nothing else runs here, so only the store can make a renewal late. A
+/// request is given up once the lease it asked for would have run out: its
+/// answer is worth nothing by then (and it asked with a time that is past,
+/// so should the store still carry it out, that lease is over too).
+async fn elect(
+    state: Arc<AppState>,
+    mut stop: watch::Receiver<bool>,
+    compete: watch::Receiver<bool>,
+    answers: watch::Sender<Option<Answer>>,
+) {
+    let ttl = state.config.scheduler.lease_ttl.0;
+    let every = state.config.scheduler.renew_every.0;
+    let mut next = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return,
+            () = tokio::time::sleep_until(next) => {}
+        }
+        let asked = Instant::now();
+        next = asked + every;
+        if !*compete.borrow() {
+            continue;
+        }
+        let now = state.clock.now();
+        let request = async {
+            #[cfg(feature = "test-fixtures")]
+            state.test_scheduler.renew.wait().await;
+            state
+                .store
+                .acquire_lease(LEASE, &state.instance, ms(ttl), now)
+                .await
+        };
+        let Ok(answer) = tokio::time::timeout_at(asked + ttl, request).await else {
+            tracing::warn!(
+                instance = %state.instance,
+                lease_ttl_ms = ttl.as_millis(),
+                event = "scheduler.renew_unanswered",
+                "the store did not answer a request for the scheduler lease within scheduler.lease_ttl; asking again"
+            );
+            continue;
+        };
+        match answer {
+            Ok(lease) => {
+                answers.send_replace(Some(Answer {
+                    fencing: lease.map(|l| l.fencing),
+                    until: asked + ttl,
+                }));
+            }
+            // A lease held stays held until it runs out; the next request
+            // may renew it in time.
+            Err(e) => {
+                tracing::warn!(instance = %state.instance, error = %e, "asking for the scheduler lease failed")
+            }
+        }
+        let took = asked.elapsed();
+        if took > every {
+            tracing::warn!(
+                instance = %state.instance,
+                duration_ms = took.as_millis(),
+                renew_every_ms = every.as_millis(),
+                lease_ttl_ms = ttl.as_millis(),
+                event = "scheduler.renew_slow",
+                "asking for the scheduler lease took longer than scheduler.renew_every: the store is slow"
+            );
+        }
+    }
+}
+
+/// The time this process holds the lease under one fencing number.
+struct Term {
+    fencing: i64,
+    until: Instant,
+    /// Ticks begun in this term.
+    ticks: u64,
+    /// Dropped with the term, which ends the lanes' passes at their next
+    /// step.
+    over: watch::Sender<()>,
+}
+
+/// The internal workers of this process, in the order they were started.
+#[derive(Default)]
+struct Workers {
+    /// Set while they lease work; dropping it stops them.
+    stop: Option<watch::Sender<bool>>,
+    /// The workers, those still ending the job they had when they were
+    /// stopped included.
+    handles: Vec<JoinHandle<()>>,
+}
+
+/// What the scheduler's loop holds.
+struct Scheduler {
+    state: Arc<AppState>,
+    term: Option<Term>,
+    workers: Workers,
+    lanes: Vec<Running>,
+    /// Story 6.3 review F426: the build sweeps' pass in flight.
+    build_sweep: Option<JoinHandle<bool>>,
+    build_watch: Watch,
+    /// When each lane, and last the build sweeps, made this process give
+    /// the lease up.
+    gave_up: [Option<Instant>; LANES.len() + 1],
+    /// Turned off while this process stays out of the election: the lease
+    /// then runs out and another can take over.
+    compete: watch::Sender<bool>,
+    /// Until when it stays out.
+    out_until: Option<Instant>,
+    /// The fencing numbers lanes found refused.
+    fenced: mpsc::UnboundedSender<i64>,
 }
 
 /// Runs the election and, while this process holds the lease, the
 /// scheduler's work. Returns when `stop` turns true.
+///
+/// The loop never waits for the store, a worker or a pass: it stays able to
+/// see that the lease was lost, and a tick is never late for them.
 pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let cfg = state.config.scheduler.clone();
-    let mut renew = tokio::time::interval(cfg.renew_every.0);
+    let (answers_tx, mut answers) = watch::channel(None);
+    let (compete, competes) = watch::channel(true);
+    let (fenced, mut refused) = mpsc::unbounded_channel();
+    let (leave, left) = watch::channel(false);
+    let election = tokio::spawn(elect(state.clone(), left, competes, answers_tx));
+    let mut s = Scheduler {
+        lanes: LANES.iter().map(|_| Running::default()).collect(),
+        state,
+        term: None,
+        workers: Workers::default(),
+        build_sweep: None,
+        build_watch: Watch::default(),
+        gave_up: [None; LANES.len() + 1],
+        compete,
+        out_until: None,
+        fenced,
+    };
     let mut tick = tokio::time::interval(cfg.tick.0);
-    let mut ticks: u64 = 0;
-    let mut workers: Option<(watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>)> = None;
-    // Story 6.3 review F426: the build sweeps' pass in flight, off this
-    // loop (which renews the lease).
-    let mut build_sweep: Option<tokio::task::JoinHandle<bool>> = None;
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // Biased: the stop first, then the election, then the tick. Both
-        // intervals' first ticks are ready at once; the election must come
-        // first so that a starting scheduler ticks (reap, housekeeping)
-        // right after it wins, instead of at random half the time and a
-        // whole tick later the other half.
+        let until = s.term.as_ref().map_or_else(Instant::now, |t| t.until);
+        // Biased towards what ends the work. No branch waits, and each but
+        // the tick is rare, so the tick always gets its turn.
         tokio::select! {
             biased;
             _ = stop.changed() => break,
-            _ = renew.tick() => {
-                let held = state
-                    .store
-                    .acquire_lease(LEASE, &state.instance, ms(cfg.lease_ttl.0), state.clock.now())
-                    .await;
-                match held {
-                    Ok(Some(lease)) => {
-                        state.scheduler_fencing.store(lease.fencing, Ordering::SeqCst);
-                        if workers.is_none() {
-                            tracing::info!(instance = %state.instance, fencing = lease.fencing, "scheduler active");
-                            workers = Some(start_workers(&state, cfg.workers));
-                        }
-                        state.scheduler_active.store(true, Ordering::SeqCst);
-                    }
-                    Ok(None) | Err(_) => stand_down(&state, &mut workers, "scheduler lease lost").await,
+            Some(fencing) = refused.recv() => {
+                // AD-40: a newer holder exists; stop until this process
+                // acquires the lease again.
+                if s.term.as_ref().is_some_and(|t| t.fencing == fencing) {
+                    s.stand_down("fenced out by a newer scheduler");
                 }
             }
-            _ = tick.tick() => {
-                if state.scheduler_active.load(Ordering::SeqCst) {
-                    ticks += 1;
-                    if let Err(FencedOut) = scheduler_tick(&state, ticks, &mut build_sweep).await {
-                        // AD-40: a newer holder exists; stop until this
-                        // process acquires the lease again.
-                        stand_down(&state, &mut workers, "fenced out by a newer scheduler").await;
-                    }
-                    state.scheduler_ticks.fetch_add(1, Ordering::SeqCst);
+            () = tokio::time::sleep_until(until), if s.term.is_some() => {
+                s.stand_down("scheduler lease ran out before it was renewed");
+            }
+            changed = answers.changed() => {
+                if changed.is_err() {
+                    tracing::error!("the scheduler election ended");
+                    break;
                 }
+                let answer = *answers.borrow_and_update();
+                if let Some(a) = answer && s.answered(a) {
+                    // A term begins with a tick (reap, housekeeping).
+                    tick.reset_immediately();
+                }
+            }
+            _ = tick.tick() => s.tick(),
+        }
+    }
+    s.shut_down(leave, election).await;
+}
+
+impl Scheduler {
+    /// Takes the store's answer. Returns whether a term began: this process
+    /// got the lease, or got it anew after it had run out.
+    fn answered(&mut self, a: Answer) -> bool {
+        let Some(fencing) = a.fencing else {
+            self.stand_down("scheduler lease lost");
+            return false;
+        };
+        if a.until <= Instant::now() {
+            self.stand_down("the scheduler lease was granted after it had run out");
+            return false;
+        }
+        if !*self.compete.borrow() {
+            return false;
+        }
+        if let Some(t) = &mut self.term
+            && t.fencing == fencing
+        {
+            t.until = a.until;
+            return false;
+        }
+        let state = &self.state;
+        state.scheduler_fencing.store(fencing, Ordering::SeqCst);
+        if self.workers.stop.is_none() {
+            tracing::info!(instance = %state.instance, fencing, "scheduler active");
+            let leaving = std::mem::take(&mut self.workers.handles);
+            let (tx, handles) = start_workers(state, state.config.scheduler.workers, leaving);
+            self.workers = Workers {
+                stop: Some(tx),
+                handles,
+            };
+        }
+        let stuck = self.stuck();
+        if !stuck.is_empty() {
+            tracing::error!(
+                instance = %state.instance,
+                lanes = ?stuck,
+                event = "scheduler.stuck",
+                "this process has the scheduler lease again with work that still gets nowhere; the other work goes on"
+            );
+        }
+        // Replacing a term ends it: its passes write under the old number.
+        self.term = Some(Term {
+            fencing,
+            until: a.until,
+            ticks: 0,
+            over: watch::channel(()).0,
+        });
+        state.scheduler_active.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Stops the scheduler's work on this process (lease lost or fenced
+    /// out), and waits for none of it: the workers end the job they have
+    /// (each job has a lease of its own), a lane's pass ends at its next
+    /// step, and its scheduler-only writes are refused by their fence.
+    fn stand_down(&mut self, why: &str) {
+        if let Some(tx) = self.workers.stop.take() {
+            let instance = &self.state.instance;
+            if why == SHUTTING_DOWN {
+                tracing::info!(%instance, why, "scheduler stopping its work");
+            } else {
+                tracing::warn!(%instance, why, "scheduler stopping its work");
+            }
+            let _ = tx.send(true);
+        }
+        self.term = None;
+        self.state.scheduler_active.store(false, Ordering::SeqCst);
+    }
+
+    /// The time by which this process gives the lease up and comes back.
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(feature = "test-fixtures")]
+        let now =
+            now + Duration::from_millis(self.state.test_scheduler.ahead.load(Ordering::SeqCst));
+        now
+    }
+
+    /// The name and the watch of each lane's pass in flight, by place in
+    /// `gave_up`.
+    fn passes(&self) -> impl Iterator<Item = (usize, &'static str, &Watch)> {
+        let lanes = LANES.iter().zip(&self.lanes).enumerate();
+        let lanes = lanes.filter_map(|(i, ((lane, _), r))| {
+            let p = r.pass.as_ref().filter(|p| !p.handle.is_finished())?;
+            Some((i, lane.name(), &p.watch))
+        });
+        let build = self.build_sweep.as_ref().filter(|h| !h.is_finished());
+        lanes.chain(build.map(|_| (LANES.len(), "build", &self.build_watch)))
+    }
+
+    /// The lanes whose pass gets nowhere now.
+    fn stuck(&self) -> Vec<&'static str> {
+        let limit = stuck_after(&self.state.config.scheduler);
+        let stuck = self.passes().filter(|(_, _, w)| w.idle() > limit);
+        stuck.map(|(_, name, _)| name).collect()
+    }
+
+    /// One tick: starts a pass of every lane that is due and not running.
+    fn tick(&mut self) {
+        self.yield_when_stuck();
+        #[cfg(feature = "test-fixtures")]
+        self.state.test_scheduler.looked.send_modify(|n| *n += 1);
+        let Some(term) = &mut self.term else { return };
+        term.ticks += 1;
+        let sweeps = term.ticks % HOUSEKEEPING_EVERY == 1;
+        let done = Arc::new(TickDone(self.state.clone()));
+        for ((lane, sweep_only), running) in LANES.iter().zip(&mut self.lanes) {
+            if *sweep_only && !sweeps {
+                continue;
+            }
+            if let Some(pass) = running.pass.as_ref().filter(|p| !p.handle.is_finished()) {
+                tracing::warn!(
+                    instance = %self.state.instance,
+                    lane = lane.name(),
+                    running_ms = pass.started.elapsed().as_millis(),
+                    event = "scheduler.tick_behind",
+                    "the scheduler's previous pass of this work still runs; it is skipped this tick"
+                );
+                continue;
+            }
+            let watch = Watch::of(&self.state, *lane);
+            let pass = Pass {
+                fencing: term.fencing,
+                term: Some(term.over.subscribe()),
+            };
+            let (state, lane) = (self.state.clone(), *lane);
+            let (fenced, done) = (self.fenced.clone(), done.clone());
+            running.pass = Some(RunningPass {
+                started: Instant::now(),
+                handle: tokio::spawn(watch.over(async move {
+                    if let Err(Stop::FencedOut) = lane.run(&state, &pass).await {
+                        let _ = fenced.send(pass.fencing);
+                    }
+                    drop(done);
+                })),
+                watch,
+            });
+        }
+        if sweeps {
+            let interval = self
+                .state
+                .config
+                .scheduler
+                .tick
+                .0
+                .saturating_mul(u32::try_from(HOUSEKEEPING_EVERY).unwrap_or(u32::MAX));
+            let (s, fencing) = (self.state.clone(), term.fencing);
+            let fenced = self.fenced.clone();
+            let watch = Watch::default();
+            let sweep = watch.over(async move {
+                if build_sweeps_held(&s, fencing).await == Err(FencedOut) {
+                    let _ = fenced.send(fencing);
+                }
+            });
+            if start_sweep(&mut self.build_sweep, interval, sweep) {
+                self.build_watch = watch;
             }
         }
     }
-    stand_down(&state, &mut workers, SHUTTING_DOWN).await;
-    // A pass cut short loses nothing: each retry is its own commit, and
-    // the next scheduler's sweep derives the re-plans again.
-    if let Some(h) = build_sweep.take() {
-        h.abort();
+
+    /// The election renews the lease whatever the passes do, so one that
+    /// never ends would keep its work undone for ever: only the holder does
+    /// any of it. When a pass gets nowhere for [`stuck_after`], this process
+    /// stands down and stays out of the election for twice the lease's TTL,
+    /// in which the lease runs out and another process can take it.
+    ///
+    /// One lane makes it do so once in [`GIVE_UP_AGAIN`] at most. In
+    /// between it keeps the lease whatever that lane does: work that is
+    /// slow but ends gets through all its steps, and a cause that stops
+    /// every process passes the lease round no more often than that. The
+    /// pass itself is never cut short.
+    fn yield_when_stuck(&mut self) {
+        let now = self.now();
+        if self.out_until.is_some_and(|t| now >= t) {
+            self.out_until = None;
+            self.compete.send_replace(true);
+        }
+        if self.term.is_none() {
+            return;
+        }
+        let limit = stuck_after(&self.state.config.scheduler);
+        let again = limit.saturating_mul(GIVE_UP_AGAIN);
+        let due: Vec<(usize, &str)> = self
+            .passes()
+            .filter(|(i, _, w)| {
+                w.idle() > limit && self.gave_up[*i].is_none_or(|at| now >= at + again)
+            })
+            .map(|(i, name, _)| (i, name))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        for (i, _) in &due {
+            self.gave_up[*i] = Some(now);
+        }
+        let out = self.state.config.scheduler.lease_ttl.0.saturating_mul(2);
+        tracing::error!(
+            instance = %self.state.instance,
+            lanes = ?due.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            stuck_after_ms = limit.as_millis(),
+            out_ms = out.as_millis(),
+            event = "scheduler.stuck",
+            "the scheduler's work got nowhere; giving the lease up so that another process can take over"
+        );
+        self.out_until = Some(now + out);
+        self.compete.send_replace(false);
+        self.stand_down("its work is stuck");
     }
-    let _ = state
-        .store
-        .release_lease(LEASE, &state.instance, state.clock.now())
-        .await;
+
+    /// Ends everything, the workers' jobs in progress first, and gives the
+    /// lease back.
+    async fn shut_down(mut self, leave: watch::Sender<bool>, mut election: JoinHandle<()>) {
+        // The election first: a renewal after the release would hold the
+        // lease for a process that is gone.
+        leave.send_replace(true);
+        let ttl = self.state.config.scheduler.lease_ttl.0;
+        if tokio::time::timeout(ttl, &mut election).await.is_err() {
+            election.abort();
+        }
+        self.stand_down(SHUTTING_DOWN);
+        for h in self.workers.handles {
+            let _ = h.await;
+        }
+        // The passes end at their next step. One that does not is cut
+        // short, which loses nothing: each write is its own commit, and the
+        // next scheduler derives the rest again.
+        let by = Instant::now() + ttl;
+        for pass in self.lanes.into_iter().filter_map(|r| r.pass) {
+            let mut handle = pass.handle;
+            if tokio::time::timeout_at(by, &mut handle).await.is_err() {
+                handle.abort();
+            }
+        }
+        if let Some(h) = self.build_sweep {
+            h.abort();
+        }
+        let _ = self
+            .state
+            .store
+            .release_lease(LEASE, &self.state.instance, self.state.clock.now())
+            .await;
+    }
+}
+
+/// How long a pass may get nowhere before this process gives the lease up:
+/// 60 s with the defaults, for every lane. It is not how long a pass may
+/// take, but one operation of it (a statement, a request to the blob
+/// store): each that ends starts the time anew ([`Watch`]). So a staging
+/// sweep of any size or a long list of proxies goes on, and only a single
+/// statement that takes a minute, or one that is never answered, counts.
+///
+/// [`GIVE_UP_AGAIN`] times it, an hour by default, is how long one lane
+/// makes this process give the lease up only once.
+fn stuck_after(cfg: &crate::config::SchedulerCfg) -> Duration {
+    (cfg.tick.0.saturating_mul(6)).max(cfg.lease_ttl.0.saturating_mul(2))
+}
+
+const GIVE_UP_AGAIN: u32 = 60;
+
+/// Counts a tick once every pass it started has ended.
+struct TickDone(Arc<AppState>);
+
+impl Drop for TickDone {
+    fn drop(&mut self) {
+        self.0.scheduler_ticks.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// One lane's pass in flight, or the last one.
+#[derive(Default)]
+struct Running {
+    pass: Option<RunningPass>,
+}
+
+struct RunningPass {
+    handle: JoinHandle<()>,
+    started: Instant,
+    watch: Watch,
+}
+
+/// Sees whether a pass gets anywhere, whatever it does: its future is
+/// polled when something it waited for has happened, and only then. A pass
+/// waiting for an answer that does not come is not polled at all.
+struct Watch {
+    last: Arc<std::sync::Mutex<Instant>>,
+    /// Test fixture: how far the pass's time runs ahead, in ms.
+    #[cfg(feature = "test-fixtures")]
+    ahead: Arc<AtomicU64>,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            last: Arc::new(std::sync::Mutex::new(Instant::now())),
+            #[cfg(feature = "test-fixtures")]
+            ahead: Default::default(),
+        }
+    }
+}
+
+impl Watch {
+    /// The watch of a pass of `lane` about to begin.
+    fn of(state: &AppState, lane: Lane) -> Self {
+        let watch = Self::default();
+        #[cfg(feature = "test-fixtures")]
+        let watch = Self {
+            ahead: state.test_scheduler.lane(lane.name()).ahead.clone(),
+            ..watch
+        };
+        #[cfg(not(feature = "test-fixtures"))]
+        let _ = (state, lane);
+        watch.moved();
+        watch
+    }
+
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(feature = "test-fixtures")]
+        let now = now + Duration::from_millis(self.ahead.load(Ordering::SeqCst));
+        now
+    }
+
+    fn moved(&self) {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = self.now();
+    }
+
+    /// `pass`, watched.
+    fn over<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        pass: F,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let watch = Self {
+            last: self.last.clone(),
+            #[cfg(feature = "test-fixtures")]
+            ahead: self.ahead.clone(),
+        };
+        let mut pass = Box::pin(pass);
+        std::future::poll_fn(move |cx| {
+            watch.moved();
+            pass.as_mut().poll(cx)
+        })
+    }
+
+    /// How long nothing has happened.
+    fn idle(&self) -> Duration {
+        let last = *self.last.lock().unwrap_or_else(|p| p.into_inner());
+        self.now().saturating_duration_since(last)
+    }
+}
+
+/// Why a pass ends early.
+enum Stop {
+    /// A scheduler-only write, or the fence check, was refused.
+    FencedOut,
+    /// The term is over, or the store did not answer the fence check: the
+    /// rest waits for the next pass.
+    Skipped,
+}
+
+/// What a lane's pass runs under: the fencing number of the term it began
+/// in, whatever number this process has got since.
+struct Pass {
+    fencing: i64,
+    /// Its sender is dropped with the term.
+    term: Option<watch::Receiver<()>>,
+}
+
+impl Pass {
+    fn fence(&self) -> registry_store::Fence<'static> {
+        registry_store::Fence {
+            lease: LEASE,
+            fencing: self.fencing,
+        }
+    }
+
+    /// Before each step: whether the term still lasts here.
+    fn goes_on(&self) -> std::result::Result<(), Stop> {
+        match &self.term {
+            Some(t) if t.has_changed().is_err() => Err(Stop::Skipped),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before each step whose writes carry no fence: the store says the
+    /// lease is still held (AD-40 as amended 2026-12-02).
+    async fn held(&self, state: &AppState) -> std::result::Result<(), Stop> {
+        self.goes_on()?;
+        match state
+            .store
+            .fence_holds(self.fence(), state.clock.now())
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Stop::FencedOut),
+            Err(e) => {
+                tracing::warn!(error = %e, "checking the scheduler fence failed; housekeeping skipped");
+                Err(Stop::Skipped)
+            }
+        }
+    }
+}
+
+/// The work of a tick in parts that do not wait for each other. A lane's
+/// steps run one after another, each under a fence of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// Expired job leases.
+    Reap,
+    /// Snapshot days to close, as many as there are.
+    Days,
+    /// Queue depths, and the view cache.
+    Upkeep,
+    /// Dead scans, due holds, exemptions, rescan runs, the false-quarantine
+    /// rate, the packages left out of their indexes.
+    Decisions,
+    /// Proxy syncs, build rankings and binary imports due.
+    Queues,
+    /// Expired sign-ins, `jti`s and tokens.
+    Expired,
+    /// The blob store's staging objects: slow on a large bucket.
+    Staging,
+}
+
+/// Every lane, and whether it runs only on a sweep
+/// ([`HOUSEKEEPING_EVERY`]).
+const LANES: [(Lane, bool); 7] = [
+    (Lane::Reap, false),
+    (Lane::Days, false),
+    (Lane::Upkeep, false),
+    (Lane::Decisions, true),
+    (Lane::Queues, true),
+    (Lane::Expired, true),
+    (Lane::Staging, true),
+];
+
+impl Lane {
+    fn name(self) -> &'static str {
+        match self {
+            Lane::Reap => "reap",
+            Lane::Days => "days",
+            Lane::Upkeep => "upkeep",
+            Lane::Decisions => "decisions",
+            Lane::Queues => "queues",
+            Lane::Expired => "expired",
+            Lane::Staging => "staging",
+        }
+    }
+
+    async fn run(self, state: &AppState, pass: &Pass) -> std::result::Result<(), Stop> {
+        #[cfg(feature = "test-fixtures")]
+        {
+            let limit = stuck_after(&state.config.scheduler);
+            let t = &state.test_scheduler;
+            t.lane(self.name()).wait(limit, &t.looked).await;
+        }
+        match self {
+            Lane::Reap => return reap(state, pass).await,
+            Lane::Days => return close_days(state, pass).await,
+            Lane::Upkeep => {
+                pass.goes_on()?;
+                state.jobs.record_queue_depths().await;
+                pass.held(state).await?;
+                evict_view_cache(state, state.config.scheduler.view_cache_idle.0).await;
+            }
+            Lane::Decisions => {
+                pass.held(state).await?;
+                sweep_dead_scans(state).await;
+                pass.held(state).await?;
+                release_due_holds(state).await;
+                pass.held(state).await?;
+                judge_derived(state).await;
+                pass.held(state).await?;
+                expire_exemptions(state).await;
+                pass.held(state).await?;
+                rearm_rescan_runs(state).await;
+                pass.goes_on()?;
+                report_false_quarantine_rate(state).await;
+                report_not_rendered(state).await;
+            }
+            Lane::Queues => {
+                pass.held(state).await?;
+                queue_proxy_syncs(state).await;
+                pass.held(state).await?;
+                queue_build_ranks(state).await;
+                pass.held(state).await?;
+                queue_build_imports(state).await;
+                pass.held(state).await?;
+                queue_link_scans(state).await;
+            }
+            Lane::Expired => {
+                pass.held(state).await?;
+                sweep_sign_ins(state).await;
+                pass.held(state).await?;
+                sweep_federation_jti(state).await;
+                pass.held(state).await?;
+                sweep_expired_tokens(state).await;
+            }
+            Lane::Staging => {
+                pass.held(state).await?;
+                sweep_staging(state).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A scheduler-only write, or the fence check before housekeeping, found
@@ -313,20 +1089,16 @@ fn fenced(e: &registry_types::Error) -> bool {
     e.code == registry_types::RegistryCode::StoreFencedOut
 }
 
-/// One tick of the active scheduler. Its writes carry this process's
-/// fencing number (AD-40).
-async fn scheduler_tick(
-    state: &Arc<AppState>,
-    ticks: u64,
-    build_sweep: &mut Option<tokio::task::JoinHandle<bool>>,
-) -> std::result::Result<(), FencedOut> {
-    let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
-    let fence = registry_store::Fence {
-        lease: LEASE,
-        fencing,
-    };
-    match state.jobs.reap_fenced(Some(fence)).await {
+/// Reaps expired job leases, under the fence. On Postgres the transaction
+/// share-locks the lease's row until it commits, so this process's own
+/// renewal waits for it: up to 500 leases (0.6 s in a review's run on a
+/// development machine), a small part of the lease's TTL.
+async fn reap(state: &AppState, pass: &Pass) -> std::result::Result<(), Stop> {
+    pass.goes_on()?;
+    match state.jobs.reap_fenced(Some(pass.fence())).await {
         Ok(reaped) => {
+            // Reaped by this process, so what follows is its to do, the
+            // term over or not.
             for j in &reaped {
                 crate::lease::after_dead(state.lifecycle(), j).await;
                 if j.kind == kind::BUILD {
@@ -351,29 +1123,8 @@ async fn scheduler_tick(
                 }
             }
         }
-        Err(e) if fenced(&e) => return Err(FencedOut),
+        Err(e) if fenced(&e) => return Err(Stop::FencedOut),
         Err(e) => tracing::warn!(error = %e, "reaping expired leases failed"),
-    }
-    state.jobs.record_queue_depths().await;
-    if close_days(state).await {
-        return Err(FencedOut);
-    }
-    let sweeps = ticks % HOUSEKEEPING_EVERY == 1;
-    housekeeping_on_loop(state, sweeps).await?;
-    if sweeps {
-        // Story 6.3 review F426: after the fence check, as the others,
-        // but on their own task: at the reference scale a pass can take
-        // longer than the lease's margin, and this loop renews the lease.
-        let interval = state
-            .config
-            .scheduler
-            .tick
-            .0
-            .saturating_mul(u32::try_from(HOUSEKEEPING_EVERY).unwrap_or(u32::MAX));
-        let s = state.clone();
-        start_sweep(build_sweep, interval, async move {
-            build_sweeps(&s).await;
-        });
     }
     Ok(())
 }
@@ -439,59 +1190,53 @@ async fn build_sweeps(state: &AppState) {
     }
     apply_build_scope(state).await;
     retry_dead_builds(state).await;
+    resume_staged_binaries(state).await;
     report_build_metrics(state).await;
     state.build_sweeps.fetch_add(1, Ordering::SeqCst);
 }
 
-/// The tick's housekeeping: view-cache eviction every tick and, when
-/// `sweeps`, the dead-scan, min_age release, staging and sign-in sweeps. Each is idempotent (a CAS
-/// on the decision revision, TTL and idle cutoffs), so its writes carry no
-/// fence (AD-40 as amended 2026-12-02); instead the fence is checked once
-/// before any of it, and a scheduler that no longer holds it does none of
-/// it and stands down (story 1.4 review F5). Public for the tests: here
-/// the build sweeps run inline, so a test asserts straight after; the
-/// scheduler's loop runs them on their own task (story 6.3 review F426).
+/// The tick's housekeeping, for the tests: view-cache eviction and, when
+/// `sweeps`, every sweep, here one after another and the build sweeps with
+/// them, so that a test asserts straight after. The scheduler runs the same
+/// lanes side by side. Each step is idempotent (a CAS on the decision
+/// revision, TTL and idle cutoffs, a job's key), so its writes carry no
+/// fence (AD-40 as amended 2026-12-02); instead the fence is checked before
+/// each, and a scheduler that no longer holds it does none of the rest and
+/// stands down (story 1.4 review F5).
 pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result<(), FencedOut> {
-    housekeeping_on_loop(state, sweeps).await?;
+    let pass = Pass {
+        fencing: state.scheduler_fencing.load(Ordering::SeqCst),
+        term: None,
+    };
+    for (lane, sweep_only) in LANES {
+        if matches!(lane, Lane::Reap | Lane::Days) || (sweep_only && !sweeps) {
+            continue;
+        }
+        if let Err(Stop::FencedOut) = lane.run(state, &pass).await {
+            return Err(FencedOut);
+        }
+    }
     if sweeps {
-        build_sweeps(state).await;
+        build_sweeps_held(state, pass.fencing).await?;
     }
     Ok(())
 }
 
-/// The housekeeping the scheduler's loop runs inline: all of it but the
-/// build sweeps.
-async fn housekeeping_on_loop(
+/// The build sweeps, once the store says that the lease is held under
+/// `fencing`: a process that lost it does not begin them. Public for the
+/// tests.
+pub async fn build_sweeps_held(
     state: &AppState,
-    sweeps: bool,
+    fencing: i64,
 ) -> std::result::Result<(), FencedOut> {
-    let fence = registry_store::Fence {
-        lease: LEASE,
-        fencing: state.scheduler_fencing.load(Ordering::SeqCst),
+    let pass = Pass {
+        fencing,
+        term: None,
     };
-    match state.store.fence_holds(fence, state.clock.now()).await {
-        Ok(true) => {}
-        Ok(false) => return Err(FencedOut),
-        Err(e) => {
-            tracing::warn!(error = %e, "checking the scheduler fence failed; housekeeping skipped");
-            return Ok(());
-        }
-    }
-    evict_view_cache(state, state.config.scheduler.view_cache_idle.0).await;
-    if sweeps {
-        sweep_dead_scans(state).await;
-        release_due_holds(state).await;
-        expire_exemptions(state).await;
-        rearm_rescan_runs(state).await;
-        report_false_quarantine_rate(state).await;
-        sweep_staging(state).await;
-        sweep_sign_ins(state).await;
-        sweep_federation_jti(state).await;
-        sweep_expired_tokens(state).await;
-        queue_proxy_syncs(state).await;
-        queue_build_ranks(state).await;
-        queue_build_imports(state).await;
-        queue_link_scans(state).await;
+    match pass.held(state).await {
+        Ok(()) => build_sweeps(state).await,
+        Err(Stop::FencedOut) => return Err(FencedOut),
+        Err(Stop::Skipped) => {}
     }
     Ok(())
 }
@@ -529,7 +1274,9 @@ pub async fn apply_build_scope(state: &AppState) {
 }
 
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
-/// over are queued again, and what they blocked is planned again.
+/// over are queued again, and what they blocked is planned again. Ruling
+/// F519: failed builds not yet compared with the system requirements they
+/// would be sent now are queued to be compared, a bounded number at once.
 async fn retry_dead_builds(state: &AppState) {
     if !state.builds.config().builds() {
         return;
@@ -538,8 +1285,10 @@ async fn retry_dead_builds(state: &AppState) {
         Ok((n, ob)) => {
             // The re-plans of what a retried build blocked: one lost here
             // is planned again by the next sweep (story 6.3 review).
+            // So are the comparisons of failed builds (ruling F519), asked
+            // for again until one was made.
             let replans = ob.jobs.len();
-            if replans > 0
+            if (replans > 0 || !ob.builds.is_empty())
                 && let Err(e) =
                     registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
                         .await
@@ -837,6 +1586,87 @@ async fn release_due_holds(state: &AppState) {
     }
 }
 
+/// How long after a full pass [`judge_derived`] starts the next one.
+pub const JUDGE_DERIVED_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Evaluates the binaries published before their known verdicts were judged,
+/// a page a sweep, from this scheduler's start until all were looked at.
+/// Then once an hour again: a node of an earlier release may publish more
+/// until the last one is upgraded.
+async fn judge_derived(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .judged_derived
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.lifecycle().judge_derived(after, 200).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(JUDGE_DERIVED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .judged_derived
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::warn!(
+                    quarantined = n,
+                    event = "decision.derived_judged",
+                    "published binaries whose known verdicts the policy denies were quarantined"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "judging published binaries by their known verdicts failed")
+        }
+    }
+}
+
+/// How long after a full pass [`resume_staged_binaries`] starts the next.
+pub const RESUME_STAGED_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Publishes the built binaries a cut-off publication left `staged`, a page
+/// a sweep; what cannot be published is logged at every pass.
+async fn resume_staged_binaries(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .staged_binaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.builds.resume_staged(after, 100).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(RESUME_STAGED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .staged_binaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::info!(
+                    resumed = n,
+                    "built binaries left staged were taken up again"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "taking up staged binaries failed");
+        }
+    }
+}
+
 /// Ends the exemptions whose expiry passed even when their timer job went
 /// dead or fired early (AD-67).
 async fn expire_exemptions(state: &AppState) {
@@ -851,6 +1681,21 @@ async fn expire_exemptions(state: &AppState) {
 async fn rearm_rescan_runs(state: &AppState) {
     if let Err(e) = state.lifecycle().rearm_rescan_runs().await {
         tracing::warn!(error = %e, "the rescan run sweep failed");
+    }
+}
+
+/// `registry.index.packages_not_rendered{repo_type}` of every type (E09
+/// story 3): 0 again once all render.
+async fn report_not_rendered(state: &AppState) {
+    match state.repos.not_rendered_by_type().await {
+        Ok(counts) => {
+            for (t, n) in counts {
+                state.lease.metrics.packages_not_rendered(&t, n);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "counting the packages that do not render failed");
+        }
     }
 }
 
@@ -888,46 +1733,36 @@ async fn sweep_staging(state: &AppState) {
 
 /// Closes the UTC days that ended since the last close (AD-17, AD-39):
 /// on the first tick after midnight, or after a stop across several, each
-/// day once, under this process's fencing number (AD-40).
-async fn close_days(state: &AppState) -> bool {
-    let fencing = state.scheduler_fencing.load(Ordering::SeqCst);
-    match registry_lifecycle::snapshot::close_due_days(
-        &state.store,
-        state.clock.now(),
-        LEASE,
-        fencing,
-    )
-    .await
-    {
-        Ok(days) => {
-            let mut ob = registry_store::Outbox::new();
-            for d in &days {
+/// day once. A day is one transaction under this term's fencing number
+/// (AD-40), checked there against the time of that day's turn: however many
+/// days are due, the first one after the lease is lost is refused, and the
+/// next scheduler goes on with it.
+async fn close_days(state: &AppState, pass: &Pass) -> std::result::Result<(), Stop> {
+    loop {
+        pass.goes_on()?;
+        #[cfg(feature = "test-fixtures")]
+        state.test_scheduler.close_day.wait().await;
+        match registry_lifecycle::snapshot::close_next_day(
+            &state.store,
+            state.clock.now(),
+            LEASE,
+            pass.fencing,
+        )
+        .await
+        {
+            Ok(Some(d)) => {
                 tracing::info!(date = %d.date, last_seq = d.last_seq, "snapshot day closed");
-                // The day's views are rendered once, now, by jobs: a dated
-                // read never renders (story 4.2 review decision 4). One
-                // lost here is queued by its first read.
-                ob.job(registry_store::kinds::snapshot_render_job(&d.date));
+                // The day's views are rendered once, now, by the job queued
+                // with the close: a dated read never renders (story 4.2
+                // review decision 4).
+                state.jobs.notify_enqueued();
             }
-            if !days.is_empty() {
-                match registry_store::LifecycleRepo::write_outbox(
-                    &state.store,
-                    ob,
-                    state.clock.now(),
-                )
-                .await
-                {
-                    Ok(_) => state.jobs.notify_enqueued(),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "queueing the closed days' view renders failed")
-                    }
-                }
+            Ok(None) => return Ok(()),
+            Err(e) if fenced(&e) => return Err(Stop::FencedOut),
+            Err(e) => {
+                tracing::warn!(code = %e.code, error = %e.message, "closing snapshot days failed");
+                return Ok(());
             }
-            false
-        }
-        Err(e) if fenced(&e) => true,
-        Err(e) => {
-            tracing::warn!(code = %e.code, error = %e.message, "closing snapshot days failed");
-            false
         }
     }
 }
@@ -947,10 +1782,49 @@ async fn evict_view_cache(state: &AppState, idle: Duration) {
     }
 }
 
+/// Test fixture: a `build.examine` worker that is not there while the node
+/// plays the previous release, which has none: what is queued stays so.
+#[cfg(feature = "test-fixtures")]
+async fn examine_unless_old(
+    jobs: registry_jobs::Jobs<SqlStore>,
+    holder: String,
+    handler: Arc<dyn InternalHandler>,
+    rx: watch::Receiver<bool>,
+    builds: registry_build::Builds<SqlStore>,
+) {
+    let stopping = || *rx.borrow() || rx.has_changed().is_err();
+    let pause = Duration::from_millis(50);
+    while !stopping() {
+        if builds.own_requirements_only() {
+            tokio::time::sleep(pause).await;
+            continue;
+        }
+        let (stop, stopped) = watch::channel(false);
+        let run =
+            jobs.run_internal_up_to(kind::BUILD_EXAMINE, &holder, handler.clone(), stopped, None);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                () = &mut run => break,
+                () = tokio::time::sleep(pause) => {
+                    if stopping() || builds.own_requirements_only() {
+                        let _ = stop.send(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Starts the internal workers. Each waits for its own predecessor in
+/// `leaving` (the workers of an earlier term, in the same order), which may
+/// still be ending a job: there are never more than `n` of a kind at work,
+/// and one long job holds up its own worker only.
 fn start_workers(
     state: &Arc<AppState>,
     n: u32,
-) -> (watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>) {
+    leaving: Vec<JoinHandle<()>>,
+) -> (watch::Sender<bool>, Vec<JoinHandle<()>>) {
     let (tx, rx) = watch::channel(false);
     let render: Arc<dyn InternalHandler> = Arc::new(RenderHandler(state.clone()));
     let fetch: Arc<dyn InternalHandler> = Arc::new(FetchHandler(state.repos.clone()));
@@ -962,11 +1836,14 @@ fn start_workers(
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
+    let build_examine: Arc<dyn InternalHandler> =
+        Arc::new(BuildExamineHandler(state.builds.clone()));
     let build_scope: Arc<dyn InternalHandler> = Arc::new(BuildScopeHandler(state.builds.clone()));
     let link_scan: Arc<dyn InternalHandler> = Arc::new(LinkScanHandler(state.repos.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
+    let mut leaving = leaving.into_iter();
     for (k, name, handler) in [
         (kind::INDEX_RENDER, "render", render),
         (kind::PROXY_FETCH, "fetch", fetch),
@@ -978,6 +1855,7 @@ fn start_workers(
         (kind::BUILD_PLAN, "build-plan", build_plan),
         (kind::BUILD_DEMAND, "build-demand", build_demand),
         (kind::BUILD_RANK, "build-rank", build_rank),
+        (kind::BUILD_EXAMINE, "build-examine", build_examine),
         (kind::BUILD_IMPORT, "build-import", build_import),
         (kind::LINKS_SCAN, "link-scan", link_scan),
         (kind::BUILD_SCOPE, "build-scope", build_scope),
@@ -996,7 +1874,17 @@ fn start_workers(
             // never take every fetch worker.
             let up_to = (k == kind::PROXY_FETCH && n >= 2 && i == 0)
                 .then_some(registry_types::event::priority::PRESCAN - 1);
+            let predecessor = leaving.next();
+            #[cfg(feature = "test-fixtures")]
+            let builds = state.builds.clone();
             handles.push(tokio::spawn(async move {
+                if let Some(p) = predecessor {
+                    let _ = p.await;
+                }
+                #[cfg(feature = "test-fixtures")]
+                if k == kind::BUILD_EXAMINE {
+                    return examine_unless_old(jobs, holder, handler, rx, builds).await;
+                }
                 jobs.run_internal_up_to(k, &holder, handler, rx, up_to)
                     .await;
             }));

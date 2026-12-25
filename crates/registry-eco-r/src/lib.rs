@@ -190,6 +190,30 @@ pub fn binary_platform(package: &str, version: &str, archive: &ArchiveReader) ->
     Some(built_platform(&built).to_owned())
 }
 
+/// A binary package's `Built` line, checked against the R minor its path
+/// names (`Built: R 4.5.1; x86_64-pc-linux-gnu; …`).
+fn built_for<'a>(built: Option<&'a str>, r_minor: &str) -> Result<&'a str, TypeError> {
+    let Some(built) = built.filter(|b| b.starts_with("R ")) else {
+        return Err(refuse(
+            "cran.field_missing",
+            "field `Built`: a binary package's DESCRIPTION must give it (`R <version>; …`)",
+        ));
+    };
+    let r = Some(built)
+        .and_then(|b| b.strip_prefix("R "))
+        .and_then(|b| b.split(';').next())
+        .map(str::trim)
+        .unwrap_or("");
+    let minor: String = r.split('.').take(2).collect::<Vec<_>>().join(".");
+    if minor != r_minor {
+        return Err(refuse(
+            "cran.binary_mismatch",
+            format!("field `Built`: built with R `{r}`, the path names R {r_minor}"),
+        ));
+    }
+    Ok(built)
+}
+
 /// Whether `s` is an R minor version (`4.5`).
 fn is_r_minor(s: &str) -> bool {
     matches!(s.split_once('.'), Some((a, b)) if !a.is_empty() && !b.is_empty()
@@ -678,25 +702,7 @@ impl RepoType for CranType {
             FileKind::Binary {
                 target, r_minor, ..
             } => {
-                // `Built: R 4.5.1; x86_64-pc-linux-gnu; …`
-                let Some(built) = built.as_deref().filter(|b| b.starts_with("R ")) else {
-                    return Err(refuse(
-                        "cran.field_missing",
-                        "field `Built`: a binary package's DESCRIPTION must give it (`R <version>; …`)",
-                    ));
-                };
-                let r = Some(built)
-                    .and_then(|b| b.strip_prefix("R "))
-                    .and_then(|b| b.split(';').next())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let minor: String = r.split('.').take(2).collect::<Vec<_>>().join(".");
-                if minor != *r_minor {
-                    return Err(refuse(
-                        "cran.binary_mismatch",
-                        format!("field `Built`: built with R `{r}`, the path names R {r_minor}"),
-                    ));
-                }
+                let built = built_for(built.as_deref(), r_minor)?;
                 // Ruling F455: an imported binary's platform (the second
                 // field) must name the target's arch, and Linux (follow-up
                 // review R12: every target is Linux). An empty one (no

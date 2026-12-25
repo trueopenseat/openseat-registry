@@ -83,6 +83,7 @@ pub fn router() -> Router<State> {
         .merge(super::policy::router())
         .merge(super::trust::router())
         .merge(super::builds::router())
+        .merge(super::fleet::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }
@@ -248,12 +249,28 @@ pub(super) async fn decision_json(
         // derived file's source decision.
         "publish_basis": d.publish_basis,
         "derived_from": d.derived_from.map(|s| s.to_string()),
+        // E06 story 6.7: the rebuild that replaced the binary under its file
+        // name (it may have been replaced since).
+        "superseded_by": d.superseded_by.map(|s| s.to_string()),
     });
     // A built binary's provenance (build-job.yaml `Provenance`).
     if d.derived_from.is_some()
-        && let Some(p) = state.builds.provenance(a.digest).await?
+        && let Some(p) = state
+            .builds
+            .provenance(d.repo_id, &a.filename, a.digest)
+            .await?
     {
         v["provenance"] = p;
+    }
+    // Story 6.5: why a source of a Bioconductor release is not built.
+    if d.derived_from.is_none() && d.state == registry_types::DecisionState::Published {
+        let missing = state.builds.missing_dependencies(d.repo_id, d.id).await?;
+        if !missing.is_empty() {
+            v["not_built"] = json!({
+                "reason": registry_build::coverage::NOT_IN_REPOSITORY,
+                "missing": missing,
+            });
+        }
     }
     // E06 story 6.4: an imported binary names the source it came from.
     if a.filename.contains("/imported/") {
@@ -1000,7 +1017,22 @@ async fn get_repo(
 ) -> ApiResult {
     let c = caller(&state, &headers).await?;
     let (o, r) = find_repo(&state, &c, &org, &repo).await?;
-    Ok(json_response(StatusCode::OK, repo_json(&state, &o, &r)))
+    let mut v = repo_json(&state, &o, &r);
+    // E09 story 3: what readers of its index are not told is missing.
+    if c.require(Action::Admin, &repo_target(&o, &r)).is_ok() {
+        let missing = state.repos.not_rendered(&r).await?;
+        if missing.count > 0 {
+            v["not_rendered"] = json!({
+                "count": missing.count,
+                "packages": missing.packages.iter().map(|(name, p)| json!({
+                    "package": name,
+                    "error": p.error,
+                    "since": rfc3339(p.since),
+                })).collect::<Vec<_>>(),
+            });
+        }
+    }
+    Ok(json_response(StatusCode::OK, v))
 }
 
 #[derive(Deserialize)]

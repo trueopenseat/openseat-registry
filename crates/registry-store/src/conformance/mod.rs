@@ -13,9 +13,12 @@ pub mod identity;
 pub mod imports;
 pub mod jobs;
 pub mod links;
+pub mod reopen;
 pub mod signin_logs;
+pub mod supersede;
 pub mod trust;
 pub mod upstream;
+pub mod upstream_bulk;
 pub mod views;
 
 use crate::model::*;
@@ -63,6 +66,7 @@ where
     trust::announcements_runs_and_exemptions(&open().await).await;
     trust::announced_runs_keep_their_history(&open().await).await;
     trust::attestations_and_sboms_are_keyed_by_file(&open().await).await;
+    trust::a_write_holds_only_while_it_is_judged_the_same(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     identity::expired_tokens_are_swept_by_kind(&open().await).await;
@@ -77,6 +81,12 @@ where
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
+    upstream_bulk::an_added_observation_removes_nothing(&open().await).await;
+    upstream_bulk::bulk_observations_equal_single_ones(&open().await).await;
+    upstream_bulk::bulk_observations_leave_known_packages_alone(&open().await).await;
+    upstream_bulk::bulk_observations_queue_jobs_as_any_change(&open().await).await;
+    upstream_bulk::concurrent_bulk_observations_write_each_package_once(&open().await).await;
+    upstream_bulk::an_observed_file_is_found_by_its_url(&open().await).await;
     views::virtual_members(&open().await).await;
     views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::virtual_config_history(&open().await).await;
@@ -94,6 +104,11 @@ where
     build::build_ranked_requests_are_pruned(&open().await).await;
     build::build_lease_caps_hold_concurrently(&open().await).await;
     build::build_subjects_triage_and_retry(&open().await).await;
+    reopen::failed_keys_are_reopened_once(&open().await).await;
+    reopen::running_and_built_keys_are_not_reopened(&open().await).await;
+    reopen::an_examined_failure_stays_the_same(&open().await).await;
+    reopen::a_source_published_meanwhile_is_not_missed(&open().await).await;
+    reopen::replans_and_examinations_are_kept(&open().await).await;
     build::builds_never_cross_architectures(&open().await).await;
     build::build_target_caps_hold(&open().await).await;
     build::builds_out_of_scope_are_cancelled(&open().await).await;
@@ -108,7 +123,18 @@ where
     build::plans_follow_the_recorded_scope(&open().await).await;
     build::a_cancelled_build_loses_its_band(&open().await).await;
     build::a_scope_and_a_publication_never_miss_each_other(&open().await).await;
+    build::the_bioconductor_switch_is_part_of_the_scope(&open().await).await;
+    build::release_sources_are_planned_and_found(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
+    supersede::a_rebuild_takes_the_name_over(&open().await).await;
+    supersede::a_lost_race_writes_nothing(&open().await).await;
+    supersede::an_unpublished_source_gets_no_rebuild(&open().await).await;
+    supersede::only_built_binaries_are_superseded(&open().await).await;
+    supersede::a_superseded_binary_comes_back(&open().await).await;
+    supersede::a_hold_follows_the_bytes(&open().await).await;
+    supersede::a_verdict_in_between_is_seen(&open().await).await;
+    supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
+    supersede::one_name_two_rebuilds(&open().await).await;
     links::links_are_written_with_the_staging(&open().await).await;
     links::unread_files_are_found_until_read(&open().await).await;
     links::a_better_reader_reads_again(&open().await).await;
@@ -241,6 +267,7 @@ pub(crate) fn stage_write(
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         },
         artifact,
         hold: None,
