@@ -348,7 +348,8 @@ async fn a_transaction_is_bounded_by_files_too() {
 /// A package observed after the sync read what is known and before it
 /// wrote: a refresh recorded an archived version of `p0001`. The sync keeps
 /// it, merged as it would have been had the sync known it, and writes the
-/// rest as ever.
+/// rest as ever. `p0002`, which another replica's sync of the same index
+/// recorded meanwhile, it leaves as it is: that write queued the render.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_observed_during_a_sync_is_merged_with() {
     let _turn = turn().await;
@@ -356,6 +357,8 @@ async fn a_package_observed_during_a_sync_is_merged_with() {
         let up = CranUpstream::start().await;
         publish(&up, 3);
         let (reg, _) = serving(b).await;
+        let other = proxy(&reg, "other", "cran", &up.url).await;
+        reg.state().repos.sync_index(&other).await.unwrap();
         let repo = proxy(&reg, "cran", "cran", &up.url).await;
         // The one writer, or its lock: the sync waits before its write.
         let mut held = reg.state().store.writer_pool().begin().await.unwrap();
@@ -384,6 +387,18 @@ async fn a_package_observed_during_a_sync_is_merged_with() {
         .execute(&mut *held)
         .await
         .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO upstream_files (id, repo_id, package, version, filename, url, meta,
+                observed_at, refreshed_at, yanked, prerelease)
+             SELECT '{}', '{}', package, version, filename, url, meta, 1, 1, yanked, prerelease
+             FROM upstream_files WHERE repo_id = '{}' AND package = 'p0002'",
+            registry_types::id::RowId::new(),
+            repo.id,
+            other.id
+        )))
+        .execute(&mut *held)
+        .await
+        .unwrap();
         held.commit().await.unwrap();
         assert!(sync.await.unwrap().unwrap(), "changed");
         let store = reg.state().store.clone();
@@ -393,7 +408,10 @@ async fn a_package_observed_during_a_sync_is_merged_with() {
         assert_eq!(rows[0].url, archived);
         assert_eq!(rows[0].meta["archived"], true, "{b:?}: {:?}", rows[0]);
         assert_eq!(observed(&reg, &repo).await.len(), 3);
-        assert_eq!(renders(&reg, &repo).await, ["p0000", "p0001", "p0002"]);
+        assert_eq!(observed(&reg, &repo).await["p0002"].len(), 1);
+        let same = store.upstream_files(repo.id, "p0002").await.unwrap();
+        assert_eq!(same[0].refreshed_at, 1, "{b:?}: not written again");
+        assert_eq!(renders(&reg, &repo).await, ["p0000", "p0001"], "{b:?}");
         reg.stop().await;
         up.stop();
     }

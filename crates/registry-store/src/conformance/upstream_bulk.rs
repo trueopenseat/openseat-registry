@@ -229,6 +229,7 @@ pub async fn bulk_observations_queue_jobs_as_any_change<S: Store>(s: &S) {
         "due",
         "done",
         "raised-done",
+        "forever",
         "dead",
     ];
     let queued = ["queued", "raised-queued"];
@@ -275,9 +276,9 @@ pub async fn bulk_observations_queue_jobs_as_any_change<S: Store>(s: &S) {
     enqueue(s, first(&queued), T0).await;
 
     let mut names: Vec<&str> = leased.iter().chain(&queued).copied().collect();
-    // One with no job yet, one asked for later than now, one asked for
-    // twice, and one of a kind that is not re-armed by a change.
-    names.extend(["none", "later", "twice", "forever"]);
+    // One with no job yet, one asked for later than now, and one asked for
+    // twice. `forever` is not re-armed by a change.
+    names.extend(["none", "later", "twice"]);
     let new = |r: &Repository| -> Vec<NewUpstream> {
         names
             .iter()
@@ -321,6 +322,7 @@ pub async fn bulk_observations_queue_jobs_as_any_change<S: Store>(s: &S) {
             let want = match *p {
                 "leased" | "raised-leased" => JobState::Leased,
                 "waits" | "raised-waits" | "due" => JobState::Failed,
+                "forever" => JobState::Done,
                 _ => JobState::Queued,
             };
             assert_eq!(state, want, "{p}");

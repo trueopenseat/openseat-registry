@@ -1044,7 +1044,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await?;
             }
         }
-        // Read no more: at General's size it is most of the process.
+        // Not read again: its memory is the root render's to use.
         drop(index);
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
