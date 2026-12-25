@@ -155,11 +155,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Some(repo) = self.store.repository(import.repo_id).await? else {
             return Ok(ob);
         };
-        let seq = self.store.last_seq().await?;
+        let render = self.store.begin_render(self.clock.now()).await?;
         let t = self.repo_type(&repo)?;
         let view = View::Imported(import.clone());
         let ctx = self.view_ctx(&repo, &view).await?;
-        let key = format!("i:{}:{seq}:{}", import.id, ctx_tag(&ctx));
+        // A key per render: which versions an import picks changes without
+        // an event, and a view document stored under a key is kept.
+        let key = format!(
+            "i:{}:{}.{}:{}",
+            import.id,
+            render.seq,
+            render.order,
+            ctx_tag(&ctx)
+        );
         let mut names = Vec::new();
         let mut parts = crate::Parts::new();
         for package in self.import_packages(&import).await? {
@@ -189,7 +197,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.render_view(&repo, &t, &ctx, &key, Input::Root(names, parts, None))
             .await?;
         self.store
-            .set_import_view_key(import.id, &key, seq, self.clock.now())
+            .set_import_view_key(import.id, &key, render, self.clock.now())
             .await?;
         Ok(ob)
     }
@@ -1378,8 +1386,20 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .into_iter()
                 .filter(|(n, _)| allows(n))
                 .collect();
+            let mut ctx = self.view_ctx(&m.repo, &View::Live).await?;
+            if ctx.upstream_index.is_some()
+                && self
+                    .store
+                    .upstream_checked_at(m.repo.id, "")
+                    .await?
+                    .is_none()
+            {
+                // Its first sync has recorded which registry it is and may
+                // not have listed it all yet: as one that never synced.
+                ctx.upstream_index = Some(serde_json::Value::Null);
+            }
             out.push(MemberRoot {
-                ctx: self.view_ctx(&m.repo, &View::Live).await?,
+                ctx,
                 assembled: member_assembled(&t.manifest().aggregates, &parts),
                 claimed,
                 proxy: m.repo.kind == RepoKind::Proxy,

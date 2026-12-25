@@ -26,7 +26,9 @@ pub use registry_blob::ByteStream;
 use registry_blob::signed::Signer;
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
-use registry_store::{Blob, Decision, IndexDoc, Job, Outbox, Repository, Store, StoreError};
+use registry_store::{
+    Blob, Decision, IndexDoc, Job, Outbox, Render, Repository, Store, StoreError,
+};
 use registry_types::event::priority;
 use registry_types::id::{RepoId, RowId};
 use registry_types::time::SharedClock;
@@ -1730,7 +1732,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// answers as soon as its creation is acknowledged, without waiting
     /// for the scheduler's workers (whose latency is unbounded: leadership,
     /// backoff, a busy queue). Idempotent with the job, which still runs:
-    /// a doc only ever replaces one rendered at an older `seq`.
+    /// a doc only ever replaces one of a render that began before it.
     pub async fn render_root(&self, repo: &Repository) -> Result<()> {
         self.render_docs(repo, None).await
     }
@@ -1878,8 +1880,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .ok_or(StoreError::NotFound)?;
         let t = self.repo_type(repo)?;
-        // Read the seq first: everything read after it is at least as new.
-        let seq = self.store.last_seq().await?;
+        // Its place first: everything read after it is at least as new.
+        let render = self.store.begin_render(self.clock.now()).await?;
         let ctx = RenderCtx {
             base_path: format!("/{}/{}", org.name, repo.name),
             public_url: self.public_url.clone(),
@@ -1888,7 +1890,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             upstream_index: self.upstream_index(repo).await?,
         };
         let (docs, derived) = match package {
-            Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, seq).await,
+            Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, render).await,
             None => {
                 let names = self.package_names(repo).await?;
                 let call_names = names.clone();
@@ -1897,7 +1899,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .with_type(&t, move |t| t.render_root(&call_ctx, &call_names))
                     .await
                     .map_err(types::TypeError::into_render_error)?;
-                let assembled = self.assemble_live(repo, &t, &ctx, &names, seq).await?;
+                let assembled = self.assemble_live(repo, &t, &ctx, &names, render).await?;
                 // Story 9.1: documents a native type derives from its
                 // assembled aggregates (Julia's registry tarball).
                 // A virtual's come from its members' own, each listed,
@@ -1926,8 +1928,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, &t, docs, seq).await?;
-        self.drop_superseded(repo, &t, &derived, seq).await
+        self.store_docs(repo, &t, docs, render).await?;
+        self.drop_superseded(repo, &t, &derived, render).await
     }
 
     /// Deletes the stored documents a type derives (story 9.1) that root
@@ -1942,18 +1944,18 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         t: &Arc<dyn RepoType>,
         derived: &[String],
-        seq: i64,
+        render: Render,
     ) -> Result<()> {
         let patterns = t.derived_doc_keys();
         if patterns.is_empty() {
             return Ok(());
         }
         let stored = self.store.list_index_docs(repo.id).await?;
-        for step in plan_superseded(&stored, derived, &patterns, self.clock.now(), seq) {
+        for step in plan_superseded(&stored, derived, &patterns, self.clock.now(), render) {
             match step {
                 Superseded::Unmark(key) => {
                     self.store
-                        .delete_index_doc(repo.id, &key, SUPERSEDED_VARIANT, seq)
+                        .delete_index_doc(repo.id, &key, SUPERSEDED_VARIANT, render)
                         .await?;
                 }
                 Superseded::Mark(key) => {
@@ -1966,13 +1968,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                             media_type: "text/plain".to_owned(),
                             bytes: Vec::new(),
                         }],
-                        seq,
+                        render,
                     )
                     .await?;
                 }
                 Superseded::Delete(key) => {
                     for v in [DEFAULT_VARIANT, SUPERSEDED_VARIANT] {
-                        self.store.delete_index_doc(repo.id, &key, v, seq).await?;
+                        self.store
+                            .delete_index_doc(repo.id, &key, v, render)
+                            .await?;
                     }
                 }
             }
@@ -2109,7 +2113,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         t: &Arc<dyn RepoType>,
         ctx: &RenderCtx,
         pkg: &str,
-        seq: i64,
+        render: Render,
     ) -> Result<()> {
         let files = self.package_files(repo, pkg).await?;
         let part_variant = format!("part:{pkg}");
@@ -2139,18 +2143,18 @@ impl<S: Store + Send + Sync> Repos<S> {
             for (key, _) in t.package_doc_keys(pkg) {
                 for variant in self.store.index_doc_variants(repo.id, &key).await? {
                     self.store
-                        .delete_index_doc(repo.id, &key, &variant, seq)
+                        .delete_index_doc(repo.id, &key, &variant, render)
                         .await?;
                 }
             }
             for key in old_parts {
                 self.store
-                    .delete_index_doc(repo.id, &key, &part_variant, seq)
+                    .delete_index_doc(repo.id, &key, &part_variant, render)
                     .await?;
             }
             for key in self.aliases_that_go(repo, pkg, old_aliases).await? {
                 self.store
-                    .delete_index_doc(repo.id, &key, &alias_variant, seq)
+                    .delete_index_doc(repo.id, &key, &alias_variant, render)
                     .await?;
             }
             return Ok(());
@@ -2167,7 +2171,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .any(|d| d.key == key && d.variant == part_variant)
             {
                 self.store
-                    .delete_index_doc(repo.id, &key, &part_variant, seq)
+                    .delete_index_doc(repo.id, &key, &part_variant, render)
                     .await?;
             }
         }
@@ -2181,14 +2185,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect();
         for key in self.aliases_that_go(repo, pkg, dropped).await? {
             self.store
-                .delete_index_doc(repo.id, &key, &alias_variant, seq)
+                .delete_index_doc(repo.id, &key, &alias_variant, render)
                 .await?;
         }
         if repo.kind == RepoKind::Virtual {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, t, docs, seq).await
+        self.store_docs(repo, t, docs, render).await
     }
 
     async fn store_docs(
@@ -2196,7 +2200,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         t: &Arc<dyn RepoType>,
         docs: Vec<types::Doc>,
-        seq: i64,
+        render: Render,
     ) -> Result<()> {
         let script_digest = t.script_digest().map(str::to_owned);
         for doc in docs {
@@ -2205,13 +2209,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.store
                 .put_index_doc(
                     &IndexDoc {
-                        id: RowId::new(),
+                        id: render.doc_id(),
                         repo_id: repo.id,
                         doc_key: doc.key,
                         variant: doc.variant,
                         digest: blob.digest(),
                         media_type: doc.media_type,
-                        rendered_seq: seq,
+                        rendered_seq: render.seq,
                         script_digest: script_digest.clone(),
                         updated_at: now,
                     },
@@ -2337,7 +2341,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         t: &Arc<dyn RepoType>,
         ctx: &RenderCtx,
         names: &[String],
-        seq: i64,
+        render: Render,
     ) -> Result<Vec<types::Doc>> {
         let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
@@ -2370,7 +2374,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect();
         if !missing.is_empty() {
             for pkg in missing {
-                self.render_package_docs(repo, t, ctx, pkg, seq).await?;
+                self.render_package_docs(repo, t, ctx, pkg, render).await?;
             }
             stored = self.store.index_doc_parts(repo.id).await?;
         }
@@ -2500,7 +2504,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             if placeholder_doc_gone(aggregates, &docs, &skip, &d.doc_key) {
                 for variant in [DEFAULT_VARIANT, LAYOUT_VARIANT] {
                     self.store
-                        .delete_index_doc(repo.id, &d.doc_key, variant, seq)
+                        .delete_index_doc(repo.id, &d.doc_key, variant, render)
                         .await?;
                 }
             }
@@ -3083,12 +3087,12 @@ pub(crate) enum Superseded {
     Delete(String),
 }
 
-/// What a root render at `seq` does with the derived documents (story
+/// What the root render `render` does with the derived documents (story
 /// 9.1) `stored` holds, given the keys it `derived`, at `now`.
 ///
 /// Code review 9.1 F131: renders run concurrently and an insert is not
 /// seq-guarded, so a render that is no longer the newest one (a derived
-/// document or `registries` was stored by a later seq) changes nothing:
+/// document or `registries` was stored by a later one) changes nothing:
 /// the later render judges with what it derived. And a marker stored by a
 /// render older than the one that last derived its document (a stale
 /// render's insert racing a newer render's) counts as no marker: the
@@ -3098,7 +3102,7 @@ pub(crate) fn plan_superseded(
     derived: &[String],
     patterns: &[types::DerivedKeys],
     now: registry_types::Millis,
-    seq: i64,
+    render: Render,
 ) -> Vec<Superseded> {
     let pattern_of = |key: &str| {
         patterns
@@ -3109,7 +3113,7 @@ pub(crate) fn plan_superseded(
         d.variant == DEFAULT_VARIANT
             && (derived.contains(&d.doc_key) || pattern_of(&d.doc_key).is_some())
     };
-    if stored.iter().any(|d| d.rendered_seq > seq && is_derived(d)) {
+    if stored.iter().any(|d| d.place() > render && is_derived(d)) {
         return Vec::new();
     }
     let marked: BTreeMap<&str, &IndexDoc> = stored
@@ -3131,7 +3135,7 @@ pub(crate) fn plan_superseded(
         };
         match marked.get(d.doc_key.as_str()) {
             None => out.push(Superseded::Mark(d.doc_key.clone())),
-            Some(m) if m.rendered_seq < d.rendered_seq => {
+            Some(m) if m.place() < d.place() => {
                 out.push(Superseded::Mark(d.doc_key.clone()));
             }
             Some(m) if now.saturating_sub(m.updated_at) >= p.grace_ms => {
@@ -3909,7 +3913,8 @@ mod tests {
                 grace_ms: GRACE,
             }];
             let derived: Vec<String> = derived.iter().map(|k| (*k).to_owned()).collect();
-            plan_superseded(stored, &derived, &patterns, now, seq)
+            let render = Render { seq, order: 0 };
+            plan_superseded(stored, &derived, &patterns, now, render)
         }
 
         #[test]

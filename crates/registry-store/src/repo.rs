@@ -850,15 +850,16 @@ pub trait SeedRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<RowId>>> + Send;
-    /// Points `import` at the docs stored under `view_key`, rendered at
-    /// event `seq`, unless a render of a newer seq already set it; the
+    /// Points `import` at the docs `render` stored under `view_key`
+    /// (`i:<import>:<seq>.<order>:<tag>`), unless a render that began
+    /// later already set it; the
     /// view docs of the key that lost are deleted in the same commit.
     /// Returns whether `view_key` was adopted.
     fn set_import_view_key(
         &self,
         import: RowId,
         view_key: &str,
-        seq: i64,
+        render: Render,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Records `demand` with `outbox` (its `binary.requested` event and,
@@ -877,21 +878,25 @@ pub trait SeedRepo: Send + Sync {
 
 /// Pre-rendered index documents (AD-13, AD-37).
 pub trait IndexDocRepo: Send + Sync {
+    /// A render begins: its place among all renders ([`Render`]). Asked
+    /// for before the render reads anything it renders from.
+    fn begin_render(&self, now: Millis) -> impl Future<Output = StoreResult<Render>> + Send;
     /// Records the doc's blob and points `(repo, doc_key, variant)` at it,
-    /// unless a doc rendered at a later seq is stored.
+    /// unless a doc of a render that began later is stored
+    /// ([`IndexDoc::place`]).
     fn put_index_doc(
         &self,
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Removes the doc, unless it was rendered at a seq later than
-    /// `rendered_seq` (a newer render wins over an older delete).
+    /// Removes the doc, unless it is of a render that began later than
+    /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(
         &self,
         repo: RepoId,
         doc_key: &str,
         variant: &str,
-        rendered_seq: i64,
+        render: Render,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn index_doc(
         &self,

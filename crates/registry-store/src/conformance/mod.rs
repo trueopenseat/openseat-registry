@@ -40,6 +40,8 @@ where
     crud::events_are_ordered_and_filtered(&open().await).await;
     crud::a_failed_change_writes_no_event_or_job(&open().await).await;
     crud::index_docs(&open().await).await;
+    crud::index_docs_follow_render_order(&open().await).await;
+    crud::render_orders_are_distinct_and_take_no_seq(&open().await).await;
     crud::bootstrap_admin(&open().await).await;
     crud::leases(&open().await).await;
     jobs::enqueue_dedupes_and_raises_priority(&open().await).await;
