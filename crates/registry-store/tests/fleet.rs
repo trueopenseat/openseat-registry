@@ -479,10 +479,14 @@ async fn postgres_a_start_never_slips_past_a_raise() {
 /// Every connection of `s` can only read, as a full or read-only database
 /// leaves them.
 async fn read_only(s: &SqlStore, on: bool) {
+    set_all(s, &format!("SET default_transaction_read_only = {on}")).await;
+}
+
+/// `q` on every connection of `s`.
+async fn set_all(s: &SqlStore, q: &str) {
     let mut all = Vec::new();
     for _ in 0..4 {
         let mut c = s.writer_pool().acquire().await.unwrap();
-        let q = format!("SET default_transaction_read_only = {on}");
         sqlx::query(sqlx::AssertSqlSafe(q))
             .execute(&mut *c)
             .await
@@ -863,4 +867,21 @@ fn every_feature_brings_its_gate() {
         level_faults(&[early], &[("supersession", || {})]),
         ["supersession: older nodes record nothing"]
     );
+}
+
+/// A database whose default is one snapshot per transaction: a look reads the
+/// floor after the lock all the same, and a raise is refused.
+#[tokio::test]
+async fn postgres_a_raise_never_counts_from_an_old_snapshot() {
+    let Some(db) = postgres().await else { return };
+    let s = open(&db, &newer("s")).await;
+    steady_for(&s, "s", HOUR).await;
+    s.record_fake_migration(NEXT, 1, T0).await.unwrap();
+    set_all(&s, "SET default_transaction_isolation = 'repeatable read'").await;
+    assert_eq!(s.heartbeat(T0).await, Ok(FLEET));
+    let e = s.require_level(NEXT, T0).await.unwrap_err();
+    assert!(e.to_string().contains("repeatable read"), "{e}");
+    set_all(&s, "SET default_transaction_isolation = 'read committed'").await;
+    s.require_level(NEXT, T0).await.unwrap();
+    s.close().await;
 }

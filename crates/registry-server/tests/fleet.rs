@@ -8,15 +8,18 @@ mod common;
 
 use common::{Backend, Reg, backends, config_text};
 use registry_cli::{Client, FleetCommand, run_fleet};
-use registry_store::level::{FLEET, SUPERSESSION};
-use registry_store::{FleetRepo, Opening, SqlStore, StoreTarget};
+use registry_store::level::FLEET;
+use registry_store::{
+    FleetRepo, IndexDocRepo, LeaseRepo, Opening, Outbox, SqlStore, StoreError, StoreTarget,
+};
 use registry_types::RegistryCode;
 use registry_types::time::{Clock, OffsetClock, now_ms};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::Connection;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_openseat-registry");
@@ -45,6 +48,39 @@ async fn raised_past(reg: &Reg) {
     sql(reg, &q).await;
 }
 
+/// The registry has recorded itself for an hour without a gap.
+async fn settled(reg: &Reg) {
+    let q = "UPDATE nodes SET steady_since = steady_since - 3600000";
+    sql(reg, q).await;
+}
+
+/// As [`start`], with a scanner in another process: its scans wait for it.
+async fn start_scans_elsewhere(b: Backend) -> (Reg, Arc<OffsetClock>) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = common::config_text_with(b, dir.path(), common::EXTERNAL_STUB_SCANNER).await;
+    let clock = Arc::new(OffsetClock::at(now_ms()));
+    let types = registry_server::app::type_registry();
+    let reg = common::start_text_clocked(b, dir, &text, types, clock.clone()).await;
+    (reg, clock)
+}
+
+/// Uploads a file whose scan then waits.
+async fn uploaded(reg: &Reg) {
+    reg.repo("scans").await;
+    let bytes = registry_testkit::stub_archive("a", "1.0", None, None);
+    let r = reg.upload("scans", "a", "1.0", bytes).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+}
+
+/// Until the registry answers again.
+async fn answers(reg: &Reg) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while reg.get("/api/v1/meta").await.status != StatusCode::OK {
+        assert!(Instant::now() < end, "it never answers again");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn code(r: &common::Resp) -> String {
     let code = r.header("x-openseat-error").unwrap().to_owned();
     assert_eq!(r.json()["code"], code.as_str());
@@ -58,8 +94,15 @@ fn code(r: &common::Resp) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_the_fleet_left_behind_answers_nothing() {
     for b in backends() {
-        let (reg, clock) = start(b).await;
+        let (reg, clock) = start_scans_elsewhere(b).await;
         assert_eq!(reg.get("/api/v1/meta").await.status, StatusCode::OK);
+        // A job it has begun.
+        uploaded(&reg).await;
+        let (kinds, caps) = (["scan".to_owned()], ["adapter:stub".to_owned()]);
+        let wait = Duration::from_secs(20);
+        let jobs = reg.state().jobs.clone();
+        let job = jobs.lease(&kinds, &caps, 1, "w", wait, None).await;
+        let job = job.unwrap().remove(0);
         raised_past(&reg).await;
         clock.set(clock.now() + 40_000);
         let r = reg.get("/api/v1/meta").await;
@@ -87,7 +130,21 @@ async fn a_node_the_fleet_left_behind_answers_nothing() {
         let r = reg.get("/readyz").await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(r.json()["fleet"], "fenced");
+        // Nor does it write any more: neither a new step of the scheduler or
+        // a job, nor the end of one it had begun.
         let st = reg.state();
+        let gone = |e: &StoreError| matches!(e, StoreError::SchemaTooNew { db: 999, .. });
+        let e = st.store.acquire_lease("x", "y", 1, 1).await.unwrap_err();
+        assert!(gone(&e), "{e:?}");
+        let e = st.store.begin_render(1).await.unwrap_err();
+        assert!(gone(&e), "{e:?}");
+        let e = st.jobs.reap().await.unwrap_err();
+        assert_eq!(e.code, RegistryCode::StoreSchemaTooNew);
+        let e = st
+            .jobs
+            .complete(&job, job.fencing, "k", None, Outbox::new());
+        let e = e.await.unwrap_err();
+        assert_eq!(e.code, RegistryCode::StoreSchemaTooNew);
         let e = tokio::time::timeout(Duration::from_secs(5), st.fleet.ended());
         let e = e.await.expect("it ends");
         assert_eq!(e.code, RegistryCode::StoreSchemaTooNew);
@@ -119,7 +176,8 @@ async fn a_node_that_cannot_see_the_floor_waits() {
             );
         }
         sql(&reg, "ALTER TABLE nodes_away RENAME TO nodes").await;
-        assert_eq!(reg.get("/api/v1/meta").await.status, StatusCode::OK);
+        // It looks by itself, and soon: nobody has to ask.
+        answers(&reg).await;
         assert_eq!(reg.get("/readyz").await.status, StatusCode::OK);
         reg.stop().await;
     }
@@ -166,12 +224,7 @@ async fn the_operator_sees_the_fleet_and_finalizes_it() {
         assert_eq!((&n["live"], &n["this_node"]), (&json!(true), &json!(true)));
         assert_eq!(n["roles"], json!(["serve", "scheduler"]));
         assert_eq!(n["instance"], reg.state().instance);
-        let f = &s["features"][0];
-        assert_eq!(
-            (&f["name"], &f["active"]),
-            (&json!("supersession"), &json!(true))
-        );
-        assert_eq!(f["waits_for"], Value::Null);
+        assert_eq!(s["features"], json!([]), "none in this build: {s}");
         assert!(s["next"].as_str().unwrap().starts_with("Nothing to do"));
 
         // Made by a build before.
@@ -182,14 +235,12 @@ async fn the_operator_sees_the_fleet_and_finalizes_it() {
             (&json!(1), &json!(false)),
             "{s}"
         );
-        assert_eq!(s["features"][0]["active"], false);
         let seq = reg.last_seq().await;
         for to in [0, 1, FLEET - 1, level + 1, 999] {
             let e = finalize(Some(to), true).await.unwrap_err();
             assert_eq!(e.code, RegistryCode::RequestInvalid, "{to}");
         }
         if b == Backend::Postgres {
-            assert_eq!(s["features"][0]["waits_for"]["why"], "untracked", "{s}");
             assert!(s["next"].as_str().unwrap().contains("--all-nodes-upgraded"));
             let e = finalize(None, false).await.unwrap_err();
             assert_eq!(e.code, RegistryCode::FleetNotFinalized);
@@ -197,8 +248,8 @@ async fn the_operator_sees_the_fleet_and_finalizes_it() {
             // A recorded older node that lives is never vouched for.
             sql(
                 &reg,
-                "INSERT INTO nodes (id, instance, roles, level, started_at, seen_at)
-                 SELECT 'x', 'last-week', 'serve', 5, seen_at, seen_at FROM nodes",
+                "INSERT INTO nodes (id, instance, roles, level, started_at, seen_at, steady_since)
+                 SELECT 'x', 'last-week', 'serve', 5, seen_at, seen_at, seen_at FROM nodes",
             )
             .await;
             // Its id is not one of ours: the listing must not hide it.
@@ -210,12 +261,16 @@ async fn the_operator_sees_the_fleet_and_finalizes_it() {
             let e = finalize(None, true).await.unwrap_err();
             assert_eq!(e.code, RegistryCode::FleetNotFinalized);
             assert_eq!(e.detail.unwrap()["blocked_by"], json!(["last-week"]));
-            assert_eq!(
-                status().await["features"][0]["waits_for"]["blocked_by"],
-                json!(["last-week"])
+            let s = status().await;
+            assert!(
+                s["next"].as_str().unwrap().contains("last-week"),
+                "it says whom: {s}"
             );
             assert_eq!(reg.last_seq().await, seq, "nothing is written");
             sql(&reg, "DELETE FROM nodes WHERE instance = 'last-week'").await;
+            let e = finalize(None, true).await.unwrap_err();
+            assert_eq!(e.detail.unwrap()["why"], "settling", "just started");
+            settled(&reg).await;
         }
         let s = finalize(None, true).await.unwrap();
         assert_eq!(
@@ -244,9 +299,10 @@ async fn a_stopped_node_leaves_and_manual_waits() {
         let reg = common::start_text(b, dir, &text).await;
         sql(&reg, "UPDATE schema_migrations SET min_compatible = 1").await;
         let r = reg.admin_get("/api/v1/fleet").await.json();
-        assert_eq!(r["features"][0]["waits_for"]["why"], "manual", "{r}");
+        let next = r["next"].as_str().unwrap();
+        assert!(next.contains("fleet finalize"), "{r}");
         let st = reg.state();
-        let e = st.store.require_level(SUPERSESSION, 1).await.unwrap_err();
+        let e = st.store.require_level(FLEET, 1).await.unwrap_err();
         assert!(matches!(
             e,
             registry_store::StoreError::FleetNotFinalized(_)
@@ -333,4 +389,195 @@ async fn a_binary_the_fleet_left_behind_exits() {
     assert_eq!(status.code(), Some(1), "{}", err());
     assert!(err().contains("error: store.schema_too_new"), "{}", err());
     reg.stop().await;
+}
+
+/// Every request that waits for a look shares it and its failure, and until
+/// the node can look again the next ones are answered at once. The same with
+/// a client that does not wait for the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_that_hangs_is_waited_for_once() {
+    if !backends().contains(&Backend::Postgres) {
+        return;
+    }
+    let (reg, clock) = start(Backend::Postgres).await;
+    let mut hold = common::writable_db(&reg).await;
+    let mut hold = hold.begin().await.unwrap();
+    sqlx::query("LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    clock.set(clock.now() + 40_000);
+    let url = format!("{}/api/v1/meta", reg.base);
+    let impatient = reg.http.get(&url).timeout(Duration::from_millis(300));
+    assert!(impatient.send().await.is_err());
+    let asked = Instant::now();
+    let all = futures_util::future::join_all((0..8).map(|_| reg.get("/api/v1/meta"))).await;
+    let took = asked.elapsed();
+    for r in &all {
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code(r), "fleet.node_stale");
+    }
+    // One look gives up after 8 seconds; eight in turn took 64.
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    let asked = Instant::now();
+    for _ in 0..8 {
+        let r = reg.get("/api/v1/meta").await;
+        assert_eq!(code(&r), "fleet.node_stale");
+    }
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    hold.rollback().await.unwrap();
+    answers(&reg).await;
+    reg.stop().await;
+}
+
+/// A Postgres database of its own, dropped at the end of the test.
+struct OwnDb {
+    base: String,
+    name: String,
+}
+
+impl OwnDb {
+    async fn new() -> OwnDb {
+        let base = common::postgres_url().unwrap();
+        let name = common::pg_schema::next_name();
+        let db = OwnDb { base, name };
+        db.admin(&format!("CREATE DATABASE {}", db.name)).await;
+        db
+    }
+
+    async fn admin(&self, q: &str) {
+        let mut c = sqlx::PgConnection::connect(&self.base).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(q))
+            .execute(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+    }
+
+    fn url(&self) -> String {
+        let (server, rest) = self.base.rsplit_once('/').unwrap();
+        let query = rest
+            .split_once('?')
+            .map_or(String::new(), |(_, q)| format!("?{q}"));
+        format!("{server}/{}{query}", self.name)
+    }
+
+    /// As an operator, or a service at its limit of storage, does it: every
+    /// session is ended, and new ones only read.
+    async fn read_only(&self, on: bool) {
+        let name = &self.name;
+        self.admin(&format!(
+            "ALTER DATABASE {name} SET default_transaction_read_only = {on};
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'"
+        ))
+        .await;
+    }
+
+    /// `q`, by a session that may write all the same.
+    async fn write(&self, q: &str) {
+        let mut c = sqlx::PgConnection::connect(&self.url()).await.unwrap();
+        for q in ["SET default_transaction_read_only = off", q] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(q))
+                .execute(&mut c)
+                .await
+                .unwrap();
+        }
+        c.close().await.unwrap();
+    }
+}
+
+/// A read-only database takes no node out: all that can be read is served,
+/// however long it lasts, because nothing can raise the floor. Only beside a
+/// newer node that does write, one that cannot does not go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_database_stops_no_reads() {
+    if !backends().contains(&Backend::Postgres) {
+        return;
+    }
+    let b = Backend::Postgres;
+    let db = OwnDb::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text(b, dir.path()).await;
+    std::fs::write(dir.path().join("db-url"), db.url()).unwrap();
+    let clock = Arc::new(OffsetClock::at(now_ms()));
+    let types = registry_server::app::type_registry();
+    let reg = common::start_text_clocked(b, dir, &text, types, clock.clone()).await;
+    reg.repo("stubs").await;
+    reg.publish("stubs", "demo", "1.0").await;
+    let page = "/default/stubs/simple/";
+    reg.wait_text(page, |t| t.contains("demo")).await;
+
+    db.read_only(true).await;
+    // The others do not count this node any more either.
+    db.write("UPDATE nodes SET seen_at = seen_at - 3600000")
+        .await;
+    for _ in 0..3 {
+        // The probe comes first: it looks again as a request does.
+        clock.set(clock.now() + 40_000);
+        let r = reg.get("/readyz").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        clock.set(clock.now() + 40_000);
+        let r = reg.get(page).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        assert_eq!(reg.get("/api/v1/meta").await.status, StatusCode::OK);
+    }
+
+    // A newer node beside it, which writes, and has for long enough.
+    db.write(
+        "INSERT INTO nodes (id, instance, roles, level, started_at, seen_at, steady_since)
+         SELECT '01a2b3c4-0000-7000-8000-000000000001', 'new', 'serve', 999, started_at,
+            seen_at + 3600000, seen_at - 3600000 FROM nodes",
+    )
+    .await;
+    clock.set(clock.now() + 40_000);
+    let r = reg.get(page).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code(&r), "fleet.node_stale");
+    let r = reg.get("/readyz").await;
+    assert_eq!(r.json()["fleet"], "stale", "{}", r.json());
+
+    db.read_only(false).await;
+    answers(&reg).await;
+    reg.stop().await;
+    db.admin(&format!("DROP DATABASE {} WITH (FORCE)", db.name))
+        .await;
+}
+
+/// A node that stops goes on looking while a request it has let in is still
+/// being answered, however long that takes: the others wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_looks_until_its_last_request_has_ended() {
+    if !backends().contains(&Backend::Postgres) {
+        return;
+    }
+    let (mut reg, _clock) = start_scans_elsewhere(Backend::Postgres).await;
+    uploaded(&reg).await;
+    let ask = json!({ "kinds": ["scan"], "capabilities": ["adapter:stub"],
+        "max": 1, "wait": "20s", "worker": "w" });
+    let r = reg.post("/api/v1/jobs/lease", ask).await.json();
+    let url = r["jobs"][0]["payload"]["blob_url"].as_str().unwrap();
+    let st = reg.state();
+    st.lease.test_blob_delay_ms.store(25_000, Ordering::SeqCst);
+    let slow = tokio::spawn(reg.http.get(url).send());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(st);
+    let mut db = common::writable_db(&reg).await;
+    let stop = tokio::spawn(reg.running.take().unwrap().shutdown());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut seen = async || -> Option<i64> {
+        sqlx::query_scalar("SELECT MAX(seen_at) FROM nodes")
+            .fetch_one(&mut db)
+            .await
+            .unwrap()
+    };
+    let at_stop = seen().await.expect("it is still recorded");
+    while !slow.is_finished() && seen().await == Some(at_stop) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!slow.is_finished(), "it looked no more once told to stop");
+    assert!(seen().await.unwrap() > at_stop);
+    assert_eq!(slow.await.unwrap().unwrap().status(), StatusCode::OK);
+    stop.await.unwrap();
+    assert_eq!(seen().await, None, "then it is gone");
 }
