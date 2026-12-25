@@ -96,6 +96,27 @@ impl InternalHandler for BuildPlanHandler {
     }
 }
 
+/// `build.examine` (ruling F519): one failed build compared with the system
+/// requirements it would be sent now.
+struct BuildExamineHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildExamineHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(async move {
+            // Test fixture: a node playing the previous release has no
+            // worker of this kind, so the job waits for a newer one.
+            #[cfg(feature = "test-fixtures")]
+            while self.0.own_requirements_only() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.0.examine(job).await
+        })
+    }
+}
+
 /// `build.demand` (E06 story 6.2): an on-demand build request.
 struct BuildDemandHandler(registry_build::Builds<SqlStore>);
 
@@ -467,8 +488,8 @@ async fn housekeeping_on_loop(
 
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
 /// over are queued again, and what they blocked is planned again. Ruling
-/// F515: failed builds not yet compared with the system requirements they
-/// would be sent now are planned again, a bounded number per sweep.
+/// F519: failed builds not yet compared with the system requirements they
+/// would be sent now are queued to be compared, a bounded number at once.
 async fn retry_dead_builds(state: &AppState) {
     if state.builds.config().targets.is_empty() {
         return;
@@ -477,8 +498,8 @@ async fn retry_dead_builds(state: &AppState) {
         Ok((n, ob)) => {
             // The re-plans of what a retried build blocked: one lost here
             // is planned again by the next sweep (story 6.3 review).
-            // So are the stamps of the failed keys it examined (ruling F515),
-            // written with their re-plans or not at all.
+            // So are the comparisons of failed builds (ruling F519), asked
+            // for again until one was made.
             let replans = ob.jobs.len();
             if (replans > 0 || !ob.builds.is_empty())
                 && let Err(e) =
@@ -829,6 +850,8 @@ fn start_workers(
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
+    let build_examine: Arc<dyn InternalHandler> =
+        Arc::new(BuildExamineHandler(state.builds.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
@@ -843,6 +866,7 @@ fn start_workers(
         (kind::BUILD_PLAN, "build-plan", build_plan),
         (kind::BUILD_DEMAND, "build-demand", build_demand),
         (kind::BUILD_RANK, "build-rank", build_rank),
+        (kind::BUILD_EXAMINE, "build-examine", build_examine),
         (kind::BUILD_IMPORT, "build-import", build_import),
     ] {
         for i in 0..n.max(1) {

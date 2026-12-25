@@ -98,6 +98,7 @@ where
     reopen::running_and_built_keys_are_not_reopened(&open().await).await;
     reopen::an_examined_failure_stays_the_same(&open().await).await;
     reopen::a_source_published_meanwhile_is_not_missed(&open().await).await;
+    reopen::replans_and_examinations_are_kept(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

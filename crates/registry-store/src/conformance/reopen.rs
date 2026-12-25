@@ -297,3 +297,54 @@ pub async fn a_source_published_meanwhile_is_not_missed<S: Store>(s: &S) {
     publish_file(s, &r, "depp", "2.0", Some(&file("2.0")), digest(43)).await;
     assert_eq!(watch(DecisionId::new()).await, (false, true));
 }
+
+/// Ruling F519: the sweep's count of a blocked build's re-plans is written
+/// to the dead instance it read, which stays the same one; the last
+/// comparison of each failed key is found by its key.
+pub async fn replans_and_examinations_are_kept<S: Store>(s: &S) {
+    let mut parked = build("k2", "x", 60);
+    parked.not_before = Some(PARKED);
+    enqueue(s, vec![build("k1", "x", 50), parked], T0).await;
+    let mut ob = Outbox::new();
+    ob.build(BuildWrite::Wait {
+        cache_key: "k2".into(),
+        deps: vec![crate::BuildDep {
+            cache_key: "k1".into(),
+            package: "p".into(),
+            version: "1.0".into(),
+        }],
+        payload: json!({}),
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    fail(s, "k1", T0 + 1).await;
+    let dead = job(s, "k2").await;
+    assert_eq!(dead.state, JobState::Dead);
+    let count = async |at: i64, now: i64| {
+        let mut ob = Outbox::new();
+        ob.build(BuildWrite::Replanned {
+            cache_key: "k2".into(),
+            finished_at: at,
+        });
+        s.write_outbox(ob, now).await.unwrap();
+        job(s, "k2").await
+    };
+    assert_eq!(count(T0, T0 + 5).await, dead, "another instance");
+    for n in 1..=2 {
+        let mut want = dead.clone();
+        let result = want.result.as_mut().unwrap();
+        result["replans"] = json!(n);
+        result["replanned_at"] = json!(T0 + 5 + n);
+        assert_eq!(count(T0 + 1, T0 + 5 + n).await, want);
+    }
+    assert!(s.build_examinations().await.unwrap().is_empty());
+    let examine = crate::kinds::build_examine_job;
+    enqueue(s, vec![examine("k1", "2:a"), examine("k2", "2:a")], T0 + 9).await;
+    let asked = s.build_examinations().await.unwrap();
+    let queued = crate::BuildExamination {
+        cache_key: "k1".into(),
+        state: JobState::Queued,
+        finished_at: None,
+        stamp: "2:a".into(),
+    };
+    assert_eq!(asked, [queued], "of failed keys");
+}

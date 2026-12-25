@@ -492,15 +492,34 @@ pub enum BuildWrite {
         fingerprint: String,
         job: Box<NewJob>,
     },
-    /// The retry sweep queued the re-plans that compare the failed key
-    /// `cache_key` (its failure of `failed_at`) with what it would be built
-    /// with now; `stamp` names the rules that will be compared with
-    /// (ruling F515). The failure stays the same one.
+    /// The failed key `cache_key` (its failure of `failed_at`) was compared
+    /// with what it would be built with now, in every repository that wants
+    /// it, and stays failed; `stamp` names the rules compared with (rulings
+    /// F515, F519). Written by the comparison itself, never by who asks for
+    /// it. The failure stays the same one.
     Examined {
         cache_key: String,
         failed_at: Millis,
         stamp: String,
     },
+    /// The retry sweep queued a re-plan of the build of `cache_key`, blocked
+    /// (dead since `finished_at`) by one that goes on: counted in its
+    /// job's result (`replans`, `replanned_at`), so that a build nothing
+    /// wants any more is not planned again for ever.
+    Replanned {
+        cache_key: String,
+        finished_at: Millis,
+    },
+}
+
+/// The last `build.examine` job of a failed key (ruling F519).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildExamination {
+    pub cache_key: String,
+    pub state: JobState,
+    pub finished_at: Option<Millis>,
+    /// The rules of the node that asked for it.
+    pub stamp: String,
 }
 
 /// The member of a failed key's `failure` naming the rules it was last

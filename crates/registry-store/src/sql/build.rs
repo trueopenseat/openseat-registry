@@ -4,9 +4,9 @@
 
 use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_outbox};
 use crate::model::{
-    BUILD_BLOCKED_BY, Blob, BuildAttemptCount, BuildDep, BuildKey, BuildReopen, BuildRequest,
-    BuildState, BuildSubject, BuildTriage, BuildWrite, NewJob, Outbox, PARKED, PublishedBinary,
-    SYSREQS_EXAMINED,
+    BUILD_BLOCKED_BY, Blob, BuildAttemptCount, BuildDep, BuildExamination, BuildKey, BuildReopen,
+    BuildRequest, BuildState, BuildSubject, BuildTriage, BuildWrite, NewJob, Outbox, PARKED,
+    PublishedBinary, SYSREQS_EXAMINED,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::id::{DecisionId, JobId, RepoId};
@@ -134,6 +134,10 @@ pub(crate) async fn apply(
                 failed_at,
                 stamp: examined,
             } => stamp(tx, cache_key, *failed_at, Some(examined)).await?,
+            BuildWrite::Replanned {
+                cache_key,
+                finished_at,
+            } => replanned(tx, cache_key, *finished_at, now).await?,
         }
     }
     Ok(())
@@ -328,6 +332,44 @@ async fn stamp(
     .bind(key.to_owned())
     .bind(failed_at)
     .bind(Value::Object(failure).to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
+/// [`BuildWrite::Replanned`]: only the dead instance read. Its revision and
+/// `finished_at` stay: it is the same failure.
+async fn replanned(
+    tx: &mut Transaction<'static, Any>,
+    key: &str,
+    finished_at: Millis,
+    now: Millis,
+) -> StoreResult<()> {
+    const DEAD_THEN: &str =
+        "kind = 'build' AND idempotency_key = $1 AND state = 'dead' AND finished_at = $2";
+    let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT result FROM jobs WHERE {DEAD_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(finished_at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let Some(Some(Value::Object(mut result))) =
+        row.map(|t| t.and_then(|t| serde_json::from_str(&t).ok()))
+    else {
+        return Ok(());
+    };
+    let n = result.get("replans").and_then(Value::as_i64).unwrap_or(0);
+    result.insert("replans".to_owned(), json!(n + 1));
+    result.insert("replanned_at".to_owned(), json!(now));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE jobs SET result = $3 WHERE {DEAD_THEN}"
+    )))
+    .bind(key.to_owned())
+    .bind(finished_at)
+    .bind(Value::Object(result).to_string())
     .execute(&mut **tx)
     .await
     .map_err(map_error)?;
@@ -931,6 +973,31 @@ impl BuildRepo for SqlStore {
                     failure: super::json(r, "failure")?,
                     failed_at: get(r, "failed_at")?,
                     reopened_at: get(r, "reopened_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn build_examinations(&self) -> StoreResult<Vec<BuildExamination>> {
+        let rows = sqlx::query(
+            "SELECT k.cache_key AS cache_key, j.state AS state, j.finished_at AS finished_at,
+                j.payload AS payload
+             FROM build_keys k JOIN jobs j ON j.kind = $1 AND j.idempotency_key = $2 || k.cache_key
+             WHERE k.state = 'failed'",
+        )
+        .bind(registry_types::event::kind::BUILD_EXAMINE)
+        .bind(crate::kinds::BUILD_EXAMINE_PREFIX)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                let payload = super::json(r, "payload")?;
+                Ok(BuildExamination {
+                    cache_key: get(r, "cache_key")?,
+                    state: word(r, "state", JobState::parse)?,
+                    finished_at: get(r, "finished_at")?,
+                    stamp: payload["stamp"].as_str().unwrap_or("").to_owned(),
                 })
             })
             .collect()
