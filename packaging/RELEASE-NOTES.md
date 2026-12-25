@@ -175,16 +175,21 @@
   its dependencies. A dependency fixed in its code alone, with the same
   requirements, does not retry its failed dependants.
 
-- **A rebuilt R binary does not replace a published one.** A binary's file
-  name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
-  new version, its dependants get new cache keys, which are built only for
-  repositories that do not hold a binary under that file name yet (a
-  repository that holds one is not rebuilt: `build.rebuild_skipped`). A binary
-  built with a dependency quarantined since is refused (`403
-  artifact.quarantined`) until that dependency is cleared: a rebuild of a
-  package that only `Depends` on or `Imports` the dependency has the same
-  cache key, so it does not end the hold. The hold applies in the binary's
-  own repository only.
+- **A built R binary is replaced when what it was built from changes.** A new
+  version of a `LinkingTo` dependency, another image digest for the target
+  and R minor, or the quarantine of a dependency it was built with has the
+  registry build it again and serve the new binary under the same file name,
+  with a new checksum in `PACKAGES` and an audited `binary.superseded` event.
+  A view dated before keeps the old one. Uploaded, proxied and imported files
+  never change under their name. A rebuild of a binary that is served runs
+  after every other build and inside `build.daily_cpu_hours`; one that a
+  quarantine starts runs in the backlog's band, inside it too, until a client
+  asks for the package. Until the rebuild is there, or where no other version
+  of the quarantined dependency exists, the held binary is refused (`403
+  artifact.quarantined`), in the repository of the quarantine only. A rebuild that the policy
+  refuses replaces nothing and is reported by one `binary.supersede_refused`
+  event: nobody can approve it, an exemption or a change of the policy lets it
+  in.
 
 - **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
