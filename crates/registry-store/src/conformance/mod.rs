@@ -62,6 +62,7 @@ where
     trust::announcements_runs_and_exemptions(&open().await).await;
     trust::announced_runs_keep_their_history(&open().await).await;
     trust::attestations_and_sboms_are_keyed_by_file(&open().await).await;
+    trust::a_write_holds_only_while_it_is_judged_the_same(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     identity::expired_tokens_are_swept_by_kind(&open().await).await;

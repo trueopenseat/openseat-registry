@@ -283,6 +283,10 @@ pub fn on_repository_update(before: &Repository, after: &Repository) -> Outbox {
     ob
 }
 
+/// How long a binary is `staged` before [`Builds::resume_staged`] takes it
+/// up: longer than any publication under way.
+const STAGED_FOR_MS: registry_types::Millis = 300_000;
+
 /// What a decision just published, unyanked or quarantined writes for the
 /// builds: its `build.plan` when it is a source in a repository that gets
 /// binaries and a target is enabled. A quarantine gets one whatever the
@@ -1299,7 +1303,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .ingest_derived(&repo, &d, binary, (&k.package, &k.version, &filename))
                 .await
             {
-                Ok(_) => held += 1,
+                Ok(d) if d.state == DecisionState::Published => held += 1,
+                // What is known of the bytes keeps them out of membership
+                // there (or did when they were published before).
+                Ok(d) => {
+                    tracing::warn!(key = %k.cache_key, repo = %repo.id, state = %d.state.as_str(), reason = d.reason.as_deref(), "a built binary is not served here: its decision is not published");
+                }
                 // Refused by the repository type, or larger than any
                 // repository takes (`limits.max_upload`; story 6.1 review
                 // F68): it never will be published, so the key is failed.
@@ -1335,6 +1344,37 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         Ok(held)
+    }
+
+    /// Publishes the built binaries left `staged` for [`STAGED_FOR_MS`] (a
+    /// publication cut off, or whose verdicts kept changing: the planner
+    /// takes the file as there), `limit` after `after`: their keys' binaries
+    /// are published as by [`Self::publish_key`]. One that cannot be (its
+    /// source or a dependency is not published, its key is gone) is said in
+    /// the log at every pass. Returns how many went on and where the next
+    /// page starts (`None`: from the beginning).
+    pub async fn resume_staged(
+        &self,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> Result<(usize, Option<DecisionId>)> {
+        let before = self.clock.now().saturating_sub(STAGED_FOR_MS);
+        let page = self.store.staged_derived(before, after, limit).await?;
+        let mut resumed = 0;
+        for (d, digest) in &page {
+            let done = match self.store.build_by_binary(*digest).await? {
+                Some(k) => self.publish_key(&k).await.map(drop),
+                None => Ok(()),
+            };
+            let now = self.store.decision(d.id).await?;
+            if now.is_some_and(|n| n.state != DecisionState::Staged) {
+                resumed += 1;
+            } else {
+                tracing::warn!(decision = %d.id, repo = %d.repo_id, package = %d.package, filename = %d.filename, error = done.err().map(|e| e.message.to_string()), event = "build.binary_unpublished", "a built binary is still staged: clients get the source");
+            }
+        }
+        let full = i64::try_from(page.len()).is_ok_and(|n| n >= limit);
+        Ok((resumed, page.last().map(|(d, _)| d.id).filter(|_| full)))
     }
 
     /// The active hosted `cran` repositories whose current decision of

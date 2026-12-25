@@ -15,7 +15,8 @@ pub const EDGES: &[(S, T, S)] = &[
     (S::Scanning, T::ScannerFailed, S::Quarantined),
     // The same diagram edge, named for its other trigger: a malicious
     // verdict on a first scan ends quarantined, not rejected (owner ruling
-    // OQ-31; arch-epic E03 AD-64).
+    // OQ-31; arch-epic E03 AD-64). A policy's denial of a built binary takes
+    // it too (ruling F741b-2).
     (S::Scanning, T::Malicious, S::Quarantined),
     (S::AwaitingReview, T::Approve, S::Published),
     (S::AwaitingReview, T::ReviewReject, S::Rejected),
