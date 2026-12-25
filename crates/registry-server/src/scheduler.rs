@@ -212,8 +212,8 @@ const SHUTTING_DOWN: &str = "shutting down";
 pub struct TestDelays {
     /// Each request for the lease, after its time was taken.
     pub renew: TestDelay,
-    /// Each reaping pass.
-    pub reap: TestDelay,
+    /// Each pass of a lane, by its place in [`LANES`].
+    lanes: [TestDelay; LANES.len()],
     /// Each snapshot day closed.
     pub close_day: TestDelay,
     /// Each render job.
@@ -221,20 +221,56 @@ pub struct TestDelays {
 }
 
 #[cfg(feature = "test-fixtures")]
-#[derive(Default)]
-pub struct TestDelay(std::sync::atomic::AtomicU64);
+impl TestDelays {
+    /// The names of the lanes, for [`TestDelays::lane`].
+    pub fn lane_names() -> Vec<&'static str> {
+        LANES.iter().map(|(l, _)| l.name()).collect()
+    }
+
+    /// The delay of the passes of the lane `name`.
+    pub fn lane(&self, name: &str) -> &TestDelay {
+        let i = LANES.iter().position(|(l, _)| l.name() == name);
+        &self.lanes[i.expect("a lane")]
+    }
+}
+
+/// How long to wait, in ms, and whether in many small steps.
+#[cfg(feature = "test-fixtures")]
+pub struct TestDelay(watch::Sender<(u64, bool)>);
+
+#[cfg(feature = "test-fixtures")]
+impl Default for TestDelay {
+    fn default() -> Self {
+        Self(watch::channel((0, false)).0)
+    }
+}
 
 #[cfg(feature = "test-fixtures")]
 impl TestDelay {
-    /// Lowering it lets go what waits already.
+    /// One operation that takes `ms`, as a statement the store does not
+    /// answer. Lowering it lets go what waits already.
     pub fn set(&self, ms: u64) {
-        self.0.store(ms, Ordering::SeqCst);
+        self.0.send_replace((ms, false));
+    }
+
+    /// As [`TestDelay::set`], in steps of 5 ms: much work, all of it going
+    /// on.
+    pub fn set_busy(&self, ms: u64) {
+        self.0.send_replace((ms, true));
     }
 
     async fn wait(&self) {
         let from = Instant::now();
-        while from.elapsed() < Duration::from_millis(self.0.load(Ordering::SeqCst)) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut set = self.0.subscribe();
+        loop {
+            let (ms, busy) = *set.borrow_and_update();
+            let until = from + Duration::from_millis(ms);
+            if Instant::now() >= until {
+                return;
+            }
+            let step = Instant::now() + Duration::from_millis(5);
+            let next = if busy { step.min(until) } else { until };
+            let _ = tokio::time::timeout_at(next, set.changed()).await;
         }
     }
 }
@@ -252,7 +288,10 @@ struct Answer {
 /// Asks for the scheduler lease every `renew_every`, for as long as this
 /// process competes. One request at a time; after one that took longer
 /// than the interval the next follows at once, and no more are made up for.
-/// Nothing else runs here, so only the store can make a renewal late.
+/// Nothing else runs here, so only the store can make a renewal late. A
+/// request is given up once the lease it asked for would have run out: its
+/// answer is worth nothing by then (and it asked with a time that is past,
+/// so should the store still carry it out, that lease is over too).
 async fn elect(
     state: Arc<AppState>,
     mut stop: watch::Receiver<bool>,
@@ -274,13 +313,24 @@ async fn elect(
             continue;
         }
         let now = state.clock.now();
-        #[cfg(feature = "test-fixtures")]
-        state.test_scheduler.renew.wait().await;
-        match state
-            .store
-            .acquire_lease(LEASE, &state.instance, ms(ttl), now)
-            .await
-        {
+        let request = async {
+            #[cfg(feature = "test-fixtures")]
+            state.test_scheduler.renew.wait().await;
+            state
+                .store
+                .acquire_lease(LEASE, &state.instance, ms(ttl), now)
+                .await
+        };
+        let Ok(answer) = tokio::time::timeout_at(asked + ttl, request).await else {
+            tracing::warn!(
+                instance = %state.instance,
+                lease_ttl_ms = ttl.as_millis(),
+                event = "scheduler.renew_unanswered",
+                "the store did not answer a request for the scheduler lease within scheduler.lease_ttl; asking again"
+            );
+            continue;
+        };
+        match answer {
             Ok(lease) => {
                 answers.send_replace(Some(Answer {
                     fencing: lease.map(|l| l.fencing),
@@ -289,11 +339,14 @@ async fn elect(
             }
             // A lease held stays held until it runs out; the next request
             // may renew it in time.
-            Err(e) => tracing::warn!(error = %e, "asking for the scheduler lease failed"),
+            Err(e) => {
+                tracing::warn!(instance = %state.instance, error = %e, "asking for the scheduler lease failed")
+            }
         }
         let took = asked.elapsed();
         if took > every {
             tracing::warn!(
+                instance = %state.instance,
                 duration_ms = took.as_millis(),
                 renew_every_ms = every.as_millis(),
                 lease_ttl_ms = ttl.as_millis(),
@@ -333,9 +386,12 @@ struct Scheduler {
     lanes: Vec<Running>,
     /// Story 6.3 review F426: the build sweeps' pass in flight.
     build_sweep: Option<JoinHandle<bool>>,
-    /// Turned off while a pass is stuck: the lease then runs out and
-    /// another process can take over.
+    build_watch: Watch,
+    /// Turned off while this process yields: the lease then runs out and
+    /// another can take over.
     compete: watch::Sender<bool>,
+    /// When it competes again after it yielded.
+    back_at: Option<Instant>,
     /// The fencing numbers lanes found refused.
     fenced: mpsc::UnboundedSender<i64>,
 }
@@ -358,7 +414,9 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         term: None,
         workers: Workers::default(),
         build_sweep: None,
+        build_watch: Watch::default(),
         compete,
+        back_at: None,
         fenced,
     };
     let mut tick = tokio::time::interval(cfg.tick.0);
@@ -429,6 +487,19 @@ impl Scheduler {
                 handles,
             };
         }
+        let still_stuck: Vec<&str> = self
+            .passes()
+            .filter(|(_, w)| w.yielded)
+            .map(|(n, _)| n)
+            .collect();
+        if !still_stuck.is_empty() {
+            tracing::error!(
+                instance = %state.instance,
+                lanes = ?still_stuck,
+                event = "scheduler.stuck",
+                "this process has the scheduler lease again with work that got nowhere before: no other took it, or the same stops them all; the other work goes on"
+            );
+        }
         // Replacing a term ends it: its passes write under the old number.
         self.term = Some(Term {
             fencing,
@@ -458,6 +529,20 @@ impl Scheduler {
         self.state.scheduler_active.store(false, Ordering::SeqCst);
     }
 
+    /// The passes in flight, by lane.
+    fn passes(&self) -> impl Iterator<Item = (&'static str, &Watch)> {
+        let lanes = LANES.iter().zip(&self.lanes).filter_map(|((lane, _), r)| {
+            let p = r.pass.as_ref().filter(|p| !p.handle.is_finished())?;
+            Some((lane.name(), &p.watch))
+        });
+        let build = self
+            .build_sweep
+            .as_ref()
+            .filter(|h| !h.is_finished())
+            .map(|_| ("build", &self.build_watch));
+        lanes.chain(build)
+    }
+
     /// One tick: starts a pass of every lane that is due and not running.
     fn tick(&mut self) {
         self.yield_when_stuck();
@@ -471,6 +556,7 @@ impl Scheduler {
             }
             if let Some(pass) = running.pass.as_ref().filter(|p| !p.handle.is_finished()) {
                 tracing::warn!(
+                    instance = %self.state.instance,
                     lane = lane.name(),
                     running_ms = pass.started.elapsed().as_millis(),
                     event = "scheduler.tick_behind",
@@ -478,23 +564,22 @@ impl Scheduler {
                 );
                 continue;
             }
-            let progress = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let watch = Watch::default();
             let pass = Pass {
                 fencing: term.fencing,
                 term: Some(term.over.subscribe()),
-                progress: Some(progress.clone()),
             };
             let (state, lane) = (self.state.clone(), *lane);
             let (fenced, done) = (self.fenced.clone(), done.clone());
             running.pass = Some(RunningPass {
                 started: Instant::now(),
-                progress,
-                handle: tokio::spawn(async move {
+                handle: tokio::spawn(watch.over(async move {
                     if let Err(Stop::FencedOut) = lane.run(&state, &pass).await {
                         let _ = fenced.send(pass.fencing);
                     }
                     drop(done);
-                }),
+                })),
+                watch,
             });
         }
         if sweeps {
@@ -505,41 +590,70 @@ impl Scheduler {
                 .tick
                 .0
                 .saturating_mul(u32::try_from(HOUSEKEEPING_EVERY).unwrap_or(u32::MAX));
-            let s = self.state.clone();
-            start_sweep(&mut self.build_sweep, interval, async move {
-                build_sweeps(&s).await;
+            let (s, fencing) = (self.state.clone(), term.fencing);
+            let fenced = self.fenced.clone();
+            let watch = Watch::default();
+            let sweep = watch.over(async move {
+                if build_sweeps_held(&s, fencing).await == Err(FencedOut) {
+                    let _ = fenced.send(fencing);
+                }
             });
+            if start_sweep(&mut self.build_sweep, interval, sweep) {
+                self.build_watch = watch;
+            }
         }
     }
 
-    /// The election renews the lease whatever the lanes do, so a pass that
-    /// never ends would hold it for ever with the work undone. A pass of
-    /// the work only the holder may do that got nowhere for
-    /// [`stuck_after`] makes this process stop competing until the pass has
-    /// ended; it is not cut short, so with one process (or a store slow for
-    /// all) it still gets done.
+    /// The election renews the lease whatever the passes do, so one that
+    /// never ends would keep its work undone for ever: only the holder does
+    /// any of it. When a pass gets nowhere for [`stuck_after`], this process
+    /// yields: it stops competing for twice the lease's TTL, in which the
+    /// lease runs out and another process can take it.
+    ///
+    /// It yields once for a pass. When it gets the lease back while that
+    /// pass is still stuck, no other process took it, or each that did got
+    /// stuck too: passing it on again would help nobody, so it keeps the
+    /// lease and the other lanes' work goes on. So a cause every process
+    /// meets passes the lease round once, not without end.
+    ///
+    /// The pass is not cut short: work that is only very slow still ends.
     fn yield_when_stuck(&mut self) {
-        let after = stuck_after(&self.state.config.scheduler);
-        let stuck = LANES.iter().zip(&self.lanes).find(|((lane, _), r)| {
-            matches!(lane, Lane::Reap | Lane::Days)
-                && r.pass.as_ref().is_some_and(|p| p.stuck(after))
-        });
-        let compete = stuck.is_none();
-        if *self.compete.borrow() == compete {
+        let now = Instant::now();
+        if let Some(at) = self.back_at {
+            if now >= at || self.passes().all(|(_, w)| !w.yielded) {
+                self.back_at = None;
+                self.compete.send_replace(true);
+                tracing::info!(instance = %self.state.instance, "competing for the scheduler lease again");
+            }
             return;
         }
-        self.compete.send_replace(compete);
-        if let Some(((lane, _), _)) = stuck {
-            tracing::error!(
-                lane = lane.name(),
-                stuck_after_ms = after.as_millis(),
-                event = "scheduler.stuck",
-                "the scheduler's work got nowhere; giving the lease up until it ends"
-            );
-            self.stand_down("its work is stuck");
-        } else {
-            tracing::info!("the scheduler's stuck work ended; competing for the lease again");
+        let after = stuck_after(&self.state.config.scheduler);
+        let stuck: Vec<&str> = self
+            .passes()
+            .filter(|(_, w)| !w.yielded && w.idle() > after)
+            .map(|(name, _)| name)
+            .collect();
+        if self.term.is_none() || stuck.is_empty() {
+            return;
         }
+        tracing::error!(
+            instance = %self.state.instance,
+            lanes = ?stuck,
+            stuck_after_ms = after.as_millis(),
+            event = "scheduler.stuck",
+            "the scheduler's work got nowhere; giving the lease up so that another process can take over"
+        );
+        for ((lane, _), r) in LANES.iter().zip(&mut self.lanes) {
+            if let Some(p) = r.pass.as_mut().filter(|_| stuck.contains(&lane.name())) {
+                p.watch.yielded = true;
+            }
+        }
+        if stuck.contains(&"build") {
+            self.build_watch.yielded = true;
+        }
+        self.back_at = Some(now + self.state.config.scheduler.lease_ttl.0.saturating_mul(2));
+        self.compete.send_replace(false);
+        self.stand_down("its work is stuck");
     }
 
     /// Ends everything, the workers' jobs in progress first, and gives the
@@ -577,9 +691,12 @@ impl Scheduler {
     }
 }
 
-/// How long the holder's own work may get nowhere before this process gives
-/// the lease up: 60 s with the defaults. Longer than the store's own
-/// timeouts, so a store that is only slow does not get there.
+/// How long a pass may get nowhere before this process gives the lease up:
+/// 60 s with the defaults, for every lane. It is not how long a pass may
+/// take, but one operation of it (a statement, a request to the blob
+/// store): each that ends starts the time anew ([`Watch`]). So a staging
+/// sweep of any size or a long list of proxies goes on, and only a single
+/// statement that takes a minute, or one that is never answered, counts.
 fn stuck_after(cfg: &crate::config::SchedulerCfg) -> Duration {
     (cfg.tick.0.saturating_mul(6)).max(cfg.lease_ttl.0.saturating_mul(2))
 }
@@ -602,14 +719,50 @@ struct Running {
 struct RunningPass {
     handle: JoinHandle<()>,
     started: Instant,
-    /// When the pass last got a step further.
-    progress: Arc<std::sync::Mutex<Instant>>,
+    watch: Watch,
 }
 
-impl RunningPass {
-    fn stuck(&self, after: Duration) -> bool {
-        let last = *self.progress.lock().unwrap_or_else(|p| p.into_inner());
-        !self.handle.is_finished() && last.elapsed() > after
+/// Sees whether a pass gets anywhere, whatever it does: its future is
+/// polled when something it waited for has happened, and only then. A pass
+/// waiting for an answer that does not come is not polled at all.
+struct Watch {
+    last: Arc<std::sync::Mutex<Instant>>,
+    /// This process gave the lease up for this pass already.
+    yielded: bool,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            last: Arc::new(std::sync::Mutex::new(Instant::now())),
+            yielded: false,
+        }
+    }
+}
+
+impl Watch {
+    /// `pass`, watched.
+    fn over<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        pass: F,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let last = self.last.clone();
+        let mut pass = Box::pin(pass);
+        std::future::poll_fn(move |cx| {
+            let moved = || *last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+            moved();
+            let polled = pass.as_mut().poll(cx);
+            moved();
+            polled
+        })
+    }
+
+    /// How long nothing has happened.
+    fn idle(&self) -> Duration {
+        self.last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .elapsed()
     }
 }
 
@@ -628,7 +781,6 @@ struct Pass {
     fencing: i64,
     /// Its sender is dropped with the term.
     term: Option<watch::Receiver<()>>,
-    progress: Option<Arc<std::sync::Mutex<Instant>>>,
 }
 
 impl Pass {
@@ -639,16 +791,8 @@ impl Pass {
         }
     }
 
-    /// The pass got a step further.
-    fn moved(&self) {
-        if let Some(p) = &self.progress {
-            *p.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-        }
-    }
-
     /// Before each step: whether the term still lasts here.
     fn goes_on(&self) -> std::result::Result<(), Stop> {
-        self.moved();
         match &self.term {
             Some(t) if t.has_changed().is_err() => Err(Stop::Skipped),
             _ => Ok(()),
@@ -721,6 +865,8 @@ impl Lane {
     }
 
     async fn run(self, state: &AppState, pass: &Pass) -> std::result::Result<(), Stop> {
+        #[cfg(feature = "test-fixtures")]
+        state.test_scheduler.lane(self.name()).wait().await;
         match self {
             Lane::Reap => return reap(state, pass).await,
             Lane::Days => return close_days(state, pass).await,
@@ -776,17 +922,17 @@ fn fenced(e: &registry_types::Error) -> bool {
     e.code == registry_types::RegistryCode::StoreFencedOut
 }
 
-/// Reaps expired job leases, under the fence.
+/// Reaps expired job leases, under the fence. On Postgres the transaction
+/// share-locks the lease's row until it commits, so this process's own
+/// renewal waits for it: up to 500 leases (0.6 s in a review's run on a
+/// development machine), a small part of the lease's TTL.
 async fn reap(state: &AppState, pass: &Pass) -> std::result::Result<(), Stop> {
     pass.goes_on()?;
-    #[cfg(feature = "test-fixtures")]
-    state.test_scheduler.reap.wait().await;
     match state.jobs.reap_fenced(Some(pass.fence())).await {
         Ok(reaped) => {
             // Reaped by this process, so what follows is its to do, the
             // term over or not.
             for j in &reaped {
-                pass.moved();
                 crate::lease::after_dead(state.lifecycle(), j).await;
                 if j.kind == kind::BUILD {
                     // E06 story 6.3: the attempt lost its lease (its runner
@@ -889,7 +1035,6 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
     let pass = Pass {
         fencing: state.scheduler_fencing.load(Ordering::SeqCst),
         term: None,
-        progress: None,
     };
     for (lane, sweep_only) in LANES {
         if matches!(lane, Lane::Reap | Lane::Days) || (sweep_only && !sweeps) {
@@ -900,7 +1045,26 @@ pub async fn housekeeping(state: &AppState, sweeps: bool) -> std::result::Result
         }
     }
     if sweeps {
-        build_sweeps(state).await;
+        build_sweeps_held(state, pass.fencing).await?;
+    }
+    Ok(())
+}
+
+/// The build sweeps, once the store says that the lease is held under
+/// `fencing`: a process that lost it does not begin them. Public for the
+/// tests.
+pub async fn build_sweeps_held(
+    state: &AppState,
+    fencing: i64,
+) -> std::result::Result<(), FencedOut> {
+    let pass = Pass {
+        fencing,
+        term: None,
+    };
+    match pass.held(state).await {
+        Ok(()) => build_sweeps(state).await,
+        Err(Stop::FencedOut) => return Err(FencedOut),
+        Err(Stop::Skipped) => {}
     }
     Ok(())
 }

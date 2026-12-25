@@ -557,9 +557,14 @@ async fn start_clocked(b: common::Backend, scheduler: &str) -> (Reg, Arc<OffsetC
     (reg, clock)
 }
 
-/// What the scheduler of any test here logged at `warn` and above.
-fn warnings() -> String {
-    String::from_utf8_lossy(&LOG.lock().unwrap()).into_owned()
+/// Whether the scheduler of `reg` logged `event` with `field`. The tests
+/// share one log; an instance's name is its server's own.
+fn logged(reg: &Reg, event: &str, field: &str) -> bool {
+    let instance = format!("instance={} ", reg.state().instance);
+    let event = format!("event=\"{event}\"");
+    String::from_utf8_lossy(&LOG.lock().unwrap())
+        .lines()
+        .any(|l| [&instance, &event, field].iter().all(|x| l.contains(*x)))
 }
 
 static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -655,7 +660,7 @@ async fn ticks_go_on_while_every_renewal_is_slower_than_its_interval() {
         assert_ne!(after.state, JobState::Leased, "reaped: {after:?}");
         assert!(state.scheduler_active.load(Ordering::SeqCst));
         assert_eq!(lease_row(&reg).await.1, 1, "one term throughout");
-        assert!(warnings().contains("event=\"scheduler.renew_slow\""));
+        assert!(logged(&reg, "scheduler.renew_slow", ""));
         reg.stop().await;
     }
 }
@@ -695,13 +700,7 @@ async fn closing_many_days_holds_up_neither_the_lease_nor_the_other_work() {
         .await;
         let days = closed().await;
         assert_eq!(days.len(), 30, "{days:?}");
-        let log = warnings();
-        assert!(
-            log.lines()
-                .any(|l| l.contains("event=\"scheduler.tick_behind\"")
-                    && l.contains("lane=\"days\"")),
-            "{log}"
-        );
+        assert!(logged(&reg, "scheduler.tick_behind", "lane=\"days\""));
         let (holder, fencing) = lease_row(&reg).await;
         assert_eq!(holder, state.instance);
         assert!(fencing <= term + 1, "the lease never ran out: {fencing}");
@@ -787,6 +786,11 @@ async fn a_scheduler_stops_when_its_lease_runs_out_unrenewed() {
         // tenth of a second it could still renew.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let term = lease_row(&reg).await.1;
+        // The request is given up, and another made.
+        eventually(Duration::from_secs(10), "a warning", async || {
+            logged(&reg, "scheduler.renew_unanswered", "")
+        })
+        .await;
         state.test_scheduler.renew.set(0);
         eventually(Duration::from_secs(10), "active again", async || {
             state.scheduler_active.load(Ordering::SeqCst)
@@ -797,41 +801,154 @@ async fn a_scheduler_stops_when_its_lease_runs_out_unrenewed() {
     }
 }
 
-/// The lease is renewed apart from the work, so work that never ends would
-/// keep it for ever: a reaping pass that gets nowhere gives the lease up,
-/// and another process can take it. Once the pass has ended, this one
-/// competes again.
+const STUCK: &str = "lease_ttl = \"500ms\"\nrenew_every = \"50ms\"\ntick = \"50ms\"";
+
+/// Waits until another process gets the lease of `reg`'s scheduler, for a
+/// time long enough to look around.
+async fn taken_over(reg: &Reg, clock: &OffsetClock, what: &str) -> i64 {
+    let mut taken = None;
+    eventually(Duration::from_secs(20), what, async || {
+        taken = reg
+            .state()
+            .store
+            .acquire_lease("scheduler", "other", 1_000, clock.now())
+            .await
+            .unwrap();
+        taken.is_some()
+    })
+    .await;
+    taken.unwrap().fencing
+}
+
+/// The lease is renewed apart from the work, and only its holder does any
+/// of it. So a pass that never ends, of whichever lane, gives the lease up
+/// and another process can take it; once the pass has ended, this one
+/// holds it again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stuck_scheduler_gives_the_lease_up() {
+async fn a_pass_stuck_in_any_lane_gives_the_lease_up() {
     for b in backends() {
-        let (reg, clock) = start_clocked(
-            b,
-            "lease_ttl = \"1s\"\nrenew_every = \"100ms\"\ntick = \"100ms\"",
+        let (reg, clock) = start_clocked(b, STUCK).await;
+        let state = reg.state();
+        for lane in registry_server::scheduler::TestDelays::lane_names() {
+            state.test_scheduler.lane(lane).set(3_600_000);
+            taken_over(&reg, &clock, &format!("{lane} stuck: the lease free")).await;
+            assert!(
+                logged(&reg, "scheduler.stuck", &format!("lanes=[\"{lane}\"]")),
+                "{b:?} {lane}"
+            );
+            state.test_scheduler.lane(lane).set(0);
+            eventually(Duration::from_secs(20), "active again", async || {
+                state.scheduler_active.load(Ordering::SeqCst)
+            })
+            .await;
+        }
+        reg.stop().await;
+    }
+}
+
+/// As above, for a statement the database really does not answer: another
+/// session holds the table (the probe of the review of PR #45). Postgres
+/// only: SQLite has one writer, whose lock ends a waiting statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_statement_gives_the_lease_up() {
+    if common::postgres_url().is_none() {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: Postgres run skipped");
+        return;
+    }
+    let (reg, clock) = start_clocked(common::Backend::Postgres, STUCK).await;
+    let mut db = common::writable_db(&reg).await;
+    for sql in ["BEGIN", "LOCK TABLE exemptions IN ACCESS EXCLUSIVE MODE"] {
+        sqlx::query(sql).execute(&mut db).await.unwrap();
+    }
+    taken_over(&reg, &clock, "the lease free").await;
+    assert!(logged(&reg, "scheduler.stuck", "lanes=[\"decisions\"]"));
+    sqlx::query("ROLLBACK").execute(&mut db).await.unwrap();
+    eventually(Duration::from_secs(20), "active again", async || {
+        reg.state().scheduler_active.load(Ordering::SeqCst)
+    })
+    .await;
+    reg.stop().await;
+}
+
+/// Nobody else takes the lease, or whoever does is stopped by the same: it
+/// is given up once for a stuck pass, not again and again. Then this
+/// process keeps it, says so, and does the other work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_pass_gives_the_lease_up_once() {
+    for b in backends() {
+        let (reg, clock) = start_clocked(b, STUCK).await;
+        let state = reg.state();
+        state.test_scheduler.lane("queues").set(3_600_000);
+        eventually(Duration::from_secs(20), "the lease given up", async || {
+            logged(&reg, "scheduler.stuck", "giving the lease up")
+        })
+        .await;
+        eventually(
+            Duration::from_secs(20),
+            "the lease taken back",
+            async || logged(&reg, "scheduler.stuck", "the other work goes on"),
         )
         .await;
+        let term = lease_row(&reg).await.1;
+        // Several times what makes a pass stuck.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(lease_row(&reg).await, (state.instance.clone(), term));
+        let job = abandoned_scan(&reg, clock.now() - 120_000).await;
+        eventually(Duration::from_secs(20), "the scan reaped", async || {
+            let j = state.store.job(job.id).await.unwrap().unwrap();
+            j.state != JobState::Leased
+        })
+        .await;
+        assert!(logged(&reg, "scheduler.tick_behind", "lane=\"queues\""));
+        state.test_scheduler.lane("queues").set(0);
+        reg.stop().await;
+    }
+}
+
+/// A pass that takes many times as long as a stuck one may, but goes on all
+/// the while, keeps the lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_pass_that_goes_on_keeps_the_lease() {
+    for b in backends() {
+        let (reg, _clock) = start_clocked(b, STUCK).await;
         let state = reg.state();
-        let store = &state.store;
-        state.test_scheduler.reap.set(3_600_000);
-        let mut taken = None;
-        eventually(Duration::from_secs(20), "the lease free", async || {
-            taken = store
-                .acquire_lease("scheduler", "other", 500, clock.now())
-                .await
-                .unwrap();
-            taken.is_some()
+        for lane in ["staging", "queues"] {
+            state.test_scheduler.lane(lane).set_busy(3_600_000);
+        }
+        eventually(Duration::from_secs(20), "both behind", async || {
+            ["staging", "queues"]
+                .iter()
+                .all(|l| logged(&reg, "scheduler.tick_behind", &format!("lane=\"{l}\"")))
         })
         .await;
-        assert!(!state.scheduler_active.load(Ordering::SeqCst));
-        assert!(warnings().contains("event=\"scheduler.stuck\""));
-        // Free again, it is left to others while the pass is stuck.
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(lease_row(&reg).await.0, "other");
-        state.test_scheduler.reap.set(0);
-        eventually(Duration::from_secs(20), "active again", async || {
-            state.scheduler_active.load(Ordering::SeqCst)
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!logged(&reg, "scheduler.stuck", ""), "{b:?}");
+        for lane in ["staging", "queues"] {
+            state.test_scheduler.lane(lane).set(0);
+        }
+        reg.stop().await;
+    }
+}
+
+/// The build sweeps write without a fence, so they begin only while the
+/// store says that the lease is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_build_sweeps_begin_only_under_the_lease() {
+    use registry_server::scheduler::{FencedOut, build_sweeps_held};
+    for b in backends() {
+        let (reg, _clock) =
+            start_clocked(b, "lease_ttl = \"2h\"\nrenew_every = \"1h\"\ntick = \"1h\"").await;
+        let state = reg.state();
+        let swept = || state.build_sweeps.load(Ordering::SeqCst);
+        eventually(Duration::from_secs(20), "the first sweep", async || {
+            swept() == 1
         })
         .await;
-        assert_eq!(lease_row(&reg).await.0, state.instance);
+        let term = lease_row(&reg).await.1;
+        assert_eq!(build_sweeps_held(&state, term - 1).await, Err(FencedOut));
+        assert_eq!(swept(), 1, "not begun under an old number");
+        assert_eq!(build_sweeps_held(&state, term).await, Ok(()));
+        assert_eq!(swept(), 2);
         reg.stop().await;
     }
 }
