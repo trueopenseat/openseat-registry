@@ -62,6 +62,8 @@ impl Phases {
             // Absent when this process does not count them.
             statements = store.map(|s| s.statements - was.statements),
             transactions = store.map(|s| s.transactions - was.transactions),
+            // Since the process began, not of this phase alone.
+            longest_bulk_write_ms = store.map(|s| s.longest_bulk_write_ms),
             blob_checks = docs.checks - had.checks,
             blob_writes = docs.writes - had.writes,
             blob_write_bytes = docs.bytes - had.bytes,

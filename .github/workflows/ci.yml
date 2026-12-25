@@ -368,6 +368,10 @@ jobs:
       # Pkg server, virtual registries with shadowing, dated views.
       - name: Julia proxy, virtuals and dated views (story 9.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test julia_proxy --locked
+      # E09 story 3: new packages are written in bulk, with a ceiling on the
+      # statements, and a first sync renders each package once.
+      - name: Bulk index syncs (E09 story 3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test bulk_sync --locked
       # A document rendered from older data never replaces a newer one, on
       # one node and across two.
       - name: Render order on Postgres ${{ matrix.postgres }}

@@ -340,6 +340,7 @@
    "minor": 7782,
    "major-major": 3994
   },
+  "unchanged_steps_per_mille": 553,
   "entry_bytes_per_version": {
    "mean_per_mille": 788592,
    "percentiles": [167, 305, 564, 1017, 1692, 3544]

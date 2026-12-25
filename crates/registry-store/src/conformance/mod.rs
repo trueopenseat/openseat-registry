@@ -16,6 +16,7 @@ pub mod reopen;
 pub mod signin_logs;
 pub mod trust;
 pub mod upstream;
+pub mod upstream_bulk;
 pub mod views;
 
 use crate::model::*;
@@ -78,6 +79,12 @@ where
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
+    upstream_bulk::an_added_observation_removes_nothing(&open().await).await;
+    upstream_bulk::bulk_observations_equal_single_ones(&open().await).await;
+    upstream_bulk::bulk_observations_leave_known_packages_alone(&open().await).await;
+    upstream_bulk::bulk_observations_queue_jobs_as_any_change(&open().await).await;
+    upstream_bulk::concurrent_bulk_observations_write_each_package_once(&open().await).await;
+    upstream_bulk::an_observed_file_is_found_by_its_url(&open().await).await;
     views::virtual_members(&open().await).await;
     views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::virtual_config_history(&open().await).await;
