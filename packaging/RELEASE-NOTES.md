@@ -39,6 +39,12 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **An admin can quarantine a yanked file directly.** A yanked file still
+  downloads by an exact version or a dated URL, but `quarantine` was
+  refused for it (`409 lifecycle.invalid_transition`) until it was
+  unyanked. It is now unyanked and quarantined in one step, which the
+  audit log shows as two events, and a later `clear` yanks it again. This
+  holds for every repository type.
 - **The upgrade adds an index on `upstream_files`, and writes can wait
   while it is built.** It holds one entry per file a proxy has observed
   upstream. On Postgres, writes to that table wait until the migration has

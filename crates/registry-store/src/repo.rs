@@ -301,11 +301,38 @@ pub trait LifecycleRepo: Send + Sync {
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
     /// Current decisions, in any state, whose artifact has `digest`, in
-    /// any repository (E03 AD-60: egress eligibility at lease time).
+    /// any repository (E03 AD-60: egress eligibility at lease time), and
+    /// superseded ones (E06 story 6.7): a dated view still serves their
+    /// bytes, so whatever judges the digest judges them too.
     fn current_for_digest(
         &self,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Vec<(Decision, Artifact)>>> + Send;
+    /// The decisions of a repository whose bytes it may still serve: current
+    /// ones, in any state, and superseded ones (E06 story 6.7), ordered by
+    /// id, ids after `after`. One listing, so a decision that is superseded
+    /// or comes back between two pages keeps its place in it.
+    fn judged_decisions(
+        &self,
+        repo: RepoId,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// A rebuild takes a built binary's file name over (E06 story 6.7,
+    /// owner decision F244; INV-3 as amended for derived binaries only), in
+    /// one transaction with `outbox`: the old decision, `published` or
+    /// `yanked` at the revision read, stops being current and names its
+    /// successor, its state kept; its open membership closes and the new
+    /// binary's opens, at one event time and in the old one's place in its
+    /// key (`key_seq`, ruling F451). [`StoreError::Conflict`], and nothing
+    /// written, when the old decision moved, is not the name's member any
+    /// more, or the returning one changed.
+    fn supersede_derived(
+        &self,
+        write: &SupersedeWrite,
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<SupersedeOutcome>> + Send;
     /// Records blob rows (idempotent by digest) for bytes already written
     /// to the blob store that no membership holds: scan reports (E03
     /// AD-61).
@@ -775,7 +802,9 @@ pub trait BuildRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<Millis>>> + Send;
     /// A dependency digest the derived binary of `decision` was built with
     /// that has a current `quarantined` decision in the binary's repository
-    /// (owner decision F92), if any.
+    /// (owner decision F92), if any. The bytes are the decision's own, also
+    /// when it is superseded (story 6.7). Of two build keys with one binary
+    /// digest, a dependency of either counts.
     fn derived_dependency_quarantined(
         &self,
         decision: DecisionId,

@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 29, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 28
+            binary: 29
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 28
+            binary: 29
         })
     );
 }
@@ -492,7 +492,7 @@ where
         .map(|m| m.number)
         .collect();
     assert!(applied.contains(&26), "{applied:?}");
-    assert_eq!(applied.last(), Some(&28));
+    assert_eq!(applied.last(), Some(&29));
 }
 
 #[tokio::test]
@@ -628,6 +628,86 @@ async fn postgres_upgrade_to_0028_indexes_observed_urls() {
         let s = open_postgres(url.clone()).await;
         observed_urls_are_indexed(s, prebuilt, || open_postgres(url)).await;
     }
+}
+
+/// E06 story 6.7: migration 0029 is additive: the decisions of a store at
+/// 0026 stay as they are, current and superseded by none. `s` is at the
+/// newest schema: 0029's column is dropped and its row removed, then
+/// `reopen` applies it again.
+async fn superseded_binaries_are_added<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    use registry_store::LifecycleRepo;
+    use registry_types::Digest;
+    use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
+    let (org, repo) = (OrgId::new().to_string(), RepoId::new());
+    let (artifact, decision) = (ArtifactId::new().to_string(), DecisionId::new());
+    let digest = Digest::from_bytes([7; 32]).to_string();
+    let pool = s.writer_pool();
+    for sql in [
+        "ALTER TABLE decisions DROP COLUMN superseded_by_decision_id".to_owned(),
+        "DELETE FROM schema_migrations WHERE number = 29".to_owned(),
+        format!(
+            "INSERT INTO organisations (id, created_at, updated_at, revision, name, state)
+             VALUES ('{org}', 1, 1, 1, 'o', 'active')"
+        ),
+        format!(
+            "INSERT INTO repositories (id, created_at, updated_at, revision, org_id, name, kind,
+                repo_type, visibility, state, config, head_seq)
+             VALUES ('{repo}', 1, 1, 1, '{org}', 'r', 'hosted', 'cran', 'public', 'active', '{{}}', 0)"
+        ),
+        format!("INSERT INTO blobs (digest, size, created_at) VALUES ('{digest}', 1, 1)"),
+        format!(
+            "INSERT INTO artifacts (id, created_at, digest, repo_type, package, version, filename,
+                media_type, size, purl, facts)
+             VALUES ('{artifact}', 1, '{digest}', 'cran', 'p', '1.0', 'f', 'm', 1, 'u', '{{}}')"
+        ),
+        format!(
+            "INSERT INTO decisions (id, created_at, updated_at, revision, repo_id, artifact_id,
+                policy_revision, current, state, flagged, package, version, filename)
+             VALUES ('{decision}', 1, 1, 3, '{repo}', '{artifact}', 'b', 1, 'published', 0,
+                'p', '1.0', 'f')"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    let d = s.decision(decision).await.unwrap().unwrap();
+    assert!(d.current);
+    assert_eq!((d.revision, d.superseded_by), (3, None));
+    let all = s.judged_decisions(repo, None, 10).await.unwrap();
+    assert_eq!(all.len(), 1);
+    let applied = s.applied_migrations().await.unwrap();
+    assert!(applied.iter().any(|m| m.number == 29));
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0029_keeps_the_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    superseded_binaries_are_added(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0029_keeps_the_decisions() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    superseded_binaries_are_added(s, || open_postgres(url)).await;
 }
 
 fn postgres_url() -> Option<String> {

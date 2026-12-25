@@ -18,6 +18,7 @@ pub mod osv;
 pub mod pypi;
 pub mod replica;
 pub mod sched;
+pub mod supersede;
 pub mod upstream;
 
 use registry_server::Running;
