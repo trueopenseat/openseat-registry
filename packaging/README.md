@@ -180,6 +180,26 @@ it once a minute.
 
 An automatic TUF refresh is deferred (it would never run at upload time).
 
+## The scheduler: the lease, slow stores and stuck work
+
+One process at a time is the scheduler: it holds a lease in the database
+(`scheduler.lease_ttl`, 15 s), asks for it again every
+`scheduler.renew_every` (5 s), and starts its housekeeping every
+`scheduler.tick` (10 s). The requests for the lease run apart from the
+work, and the work runs in parts that do not wait for each other. These
+events in the log say that it falls behind:
+
+| `event` | Level | Means | Look at |
+|---|---|---|---|
+| `scheduler.renew_slow` | warn | a request for the lease took longer than `renew_every` | the database: its latency, locks, free connections. Past `lease_ttl` the process stops its scheduler work until it gets the lease again |
+| `scheduler.tick_behind` | warn | the part named in `lane` still runs from an earlier tick and is skipped this time (`running_ms` says for how long) | nothing after a long stop, when `lane` is `days` and `snapshot day closed` lines go on; otherwise the database, or for `staging` the blob store |
+| `scheduler.stuck` | error | expired leases (`reap`) or a snapshot day (`days`) got no step further for 60 s (the longer of six ticks and two `lease_ttl`): the process gives the lease up, so that another can take over, and competes again once that work has ended | the database, then this process: restart it when it does not recover |
+
+`lane` is one of `reap` (expired job leases), `days` (snapshot days),
+`upkeep` (queue depths, the view cache), `decisions` (dead scans, holds,
+exemptions, rescans), `queues` (proxy syncs, build rankings, imports),
+`expired` (sign-ins and tokens) and `staging`.
+
 ## Limits: package documents
 
 `[limits] max_package_doc` (default `64MiB`; `0B` is refused at load)
