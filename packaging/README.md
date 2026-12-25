@@ -541,8 +541,10 @@ left out; `GET /api/v1/builds/failures?superseded=true` lists them.
 Builds dead for `infrastructure` are queued again after `[build]
 retry_after` (1 h), doubling per round up to `retry_max` (24 h). Rounds
 are not capped (decision F427): a build that fails for infrastructure
-every time is retried at most once a day, its cost bounded by `[build]
-daily_cpu_hours`, and each failure shows its `retries`. A build of a
+every time is retried at most once a day, and each failure shows its
+`retries`. A retry keeps its priority: `[build] daily_cpu_hours` holds back
+the retries of ranked builds and of a pass's backlog once it is spent, never
+those of hosted or on-demand builds. A build of a
 target, R minor or image no longer configured is not retried (see "Build
 targets"). The builds such a build blocked are planned again by every sweep until their plan has re-armed them.
 
@@ -667,9 +669,12 @@ or failed, names the platform it ran on (`provenance.engine`, for example
 either is not the target's, the result is refused (`400
 jobs.result_invalid`), nothing is recorded or published (a failure does not
 enter the negative cache), and the build is retried as an infrastructure
-failure. A runner from before this version names no platform: its results,
-built or failed, are accepted for `-x86_64` targets and refused for
-`-arm64` ones. Emulated builds are not supported.
+failure. This version's runner, and older ones, name no platform. Their
+results are refused for `-arm64` targets and accepted for `-x86_64` ones,
+where only the binary's own platform is checked. So a build that fails on an
+arm64 host configured for an `-x86_64` target still enters the negative
+cache; a later release's runner names its platform. Emulated builds are not
+supported.
 
 A build refused this way fails with `last_error` `lease expired`, and it is
 retried for as long as the runner is misconfigured. The cause is in the
@@ -720,7 +725,10 @@ requests and before ranked builds (priority 63). They count against
 use the whole budget every day, or always hold every slot, the backlog does
 not move: raise the budget or the cap until it has run. It is visible as
 queued `build` jobs with priority 63. Every published version is planned,
-not only the newest.
+not only the newest. A later plan of the package (the day's ranking, a
+dependency published, the retry of a build that blocked it) can raise a
+backlog build to its tier's priority, 60 or 62; the budget does not stop it
+then.
 
 A request names one target and one R minor. So a target or R minor that is
 new to the installation has none yet, and the pass plans nothing for it in
@@ -738,7 +746,9 @@ node refuses the configuration, and one that takes a runner's result does
 not check its architecture. If an older node was the scheduler after a pass
 had finished, packages published in that time have no build for the new
 target. Nor has a package that an older node unyanked, or whose repository
-an older node set active again. Once every node is upgraded, switch the
+an older node set active again. The same can happen to a package published
+just as a paused scheduler with the old configuration comes back. Once every
+node is upgraded and runs the new configuration, switch the
 target off, restart, and on again to plan everything once more.
 
 ## Binary import (E06 story 6.4)
