@@ -861,12 +861,9 @@ impl BuildRepo for SqlStore {
         Ok(n == 1)
     }
 
-    async fn build_by_binary(&self, digest: Digest) -> StoreResult<Option<BuildKey>> {
-        Ok(self
-            .keys_where("binary_digest = $1 AND state = 'built'", digest.to_string())
-            .await?
-            .into_iter()
-            .next())
+    async fn builds_by_binary(&self, digest: Digest) -> StoreResult<Vec<BuildKey>> {
+        self.keys_where("binary_digest = $1 AND state = 'built'", digest.to_string())
+            .await
     }
 
     async fn builds_of_source(&self, source: Digest) -> StoreResult<Vec<BuildKey>> {

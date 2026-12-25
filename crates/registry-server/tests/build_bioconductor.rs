@@ -267,6 +267,35 @@ async fn a_releases_binaries_are_its_own() {
         .await;
         let app = source_package("appBio", "1.0", "Imports: depBio\n");
         let (new, old) = (("3.22", "bioc"), ("3.21", "bioc"));
+        // One package with no dependencies, in all three before a build.
+        let plain = source_package("plainBio", "1.0", "");
+        put(&reg, "bioc-new", new, "plainBio", "1.0", plain.clone()).await;
+        put(&reg, "bioc-old", old, "plainBio", "1.0", plain.clone()).await;
+        publish_bytes(&reg, "internal-r", "plainBio", "1.0", plain).await;
+        wait_builds(&reg, 60, |j| j.len() == 6).await;
+        let fake = FakeEngine::new();
+        let (r, _work) = runner(&reg, &fake).await;
+        run(&r, 6).await;
+        for (repo, dir, end) in [
+            ("bioc-new", bin("bioc-new", "3.22", NOBLE), ":bioc-3.22"),
+            ("bioc-old", bin("bioc-old", "3.21", NOBLE), ":bioc-3.21"),
+            ("internal-r", cran_bin("internal-r", NOBLE), ":-"),
+        ] {
+            listed(&reg, &dir, "plainBio", "1.0").await;
+            let files = reg.files(repo, "plainBio").await;
+            let mut binaries = 0;
+            for f in &files {
+                let name = f["artifact"]["filename"].as_str().unwrap();
+                if name.contains(NOBLE) || name.contains(JAMMY) {
+                    let d = reg.decision(f["id"].as_str().unwrap()).await;
+                    let key = d["provenance"]["cache_key"].as_str().unwrap();
+                    assert!(key.ends_with(end), "{repo}: {key}");
+                    binaries += 1;
+                }
+            }
+            assert_eq!(binaries, 2, "{repo}: its own on each target");
+        }
+
         // The releases hold other versions of its dependency.
         let dep = soft(&reg, "bioc-new", "3.22", "depBio", "2.0", "").await;
         put(&reg, "bioc-new", new, "appBio", "1.0", app.clone()).await;
@@ -278,8 +307,6 @@ async fn a_releases_binaries_are_its_own() {
             assert_eq!(j["payload"]["source"]["filename"], "appBio_1.0.tar.gz");
             assert!(parked(j), "on its dependency's build");
         }
-        let fake = FakeEngine::new();
-        let (r, _work) = runner(&reg, &fake).await;
         run(&r, 4).await;
         for t in [NOBLE, JAMMY] {
             let text = listed(&reg, &bin("bioc-new", "3.22", t), "appBio", "1.0").await;
@@ -509,8 +536,9 @@ async fn a_proxied_release_is_built_on_demand_and_bounded() {
 }
 
 const RANKING: &str = "# source: fixture (story 6.5 test)\n# date: 2026-12-01\npackage,count\n\
-shared,9\nmissing,8\n";
-const PACKAGES: &str = "Package: shared\nVersion: 1.0\n\nPackage: missing\nVersion: 1.0\n";
+shared,9\nmissing,8\nbadBio,7\n";
+const PACKAGES: &str = "Package: shared\nVersion: 1.0\n\nPackage: missing\nVersion: 1.0\n\n\
+Package: badBio\nVersion: 1.0\n";
 
 /// Crit 4, rung 2, with scope sections 6.2 and 6.3: switched off, a
 /// release's waiting builds are cancelled and nothing new is planned; what
@@ -520,12 +548,14 @@ const PACKAGES: &str = "Package: shared\nVersion: 1.0\n\nPackage: missing\nVersi
 #[tokio::test(flavor = "multi_thread")]
 async fn releases_switched_off_and_on_leave_cran_alone() {
     for b in backends() {
+        let up = BiocUpstream::start().await;
+        up.add_package("3.22", "bioc", "proxiedBio", "1.0", "");
         let files = tempfile::tempdir().unwrap();
         let (ranking, packages) = (files.path().join("r.csv"), files.path().join("PACKAGES"));
         std::fs::write(&ranking, RANKING).unwrap();
         std::fs::write(&packages, PACKAGES).unwrap();
         let coverage = format!(
-            "coverage = {{ ranking = \"{}\", packages = \"{}\", top = 2 }}",
+            "coverage = {{ ranking = \"{}\", packages = \"{}\", top = 3 }}",
             ranking.display(),
             packages.display()
         );
@@ -536,6 +566,9 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         assert_ne!(text, text_off);
         hosted(&reg, "bioc", "3.22", "4.5").await;
         hosted(&reg, "frozen", "3.21", "4.5").await;
+        let config = json!({ "params": params("3.22", "4.5"),
+            "upstream": { "url": up.release_url("3.22") } });
+        create(&reg, "mirror", "proxy", "bioconductor", config).await;
         sched::hosted(&reg, "internal-r").await;
         let fake = FakeEngine::new().failing(&["badBio"]);
         let (r, _work) = runner(&reg, &fake).await;
@@ -596,6 +629,8 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         let plans = reg.jobs("build.plan").await.len();
         soft(&reg, "bioc", "3.22", "later", "1.0", "").await;
         soft(&reg, "frozen", "3.21", "frozenBio", "1.0", "").await;
+        let proxied = "/default/mirror/packages/3.22/bioc/src/contrib/proxiedBio_1.0.tar.gz";
+        reg.wait_text(proxied, |_| true).await;
         let path = "/api/v1/orgs/default/repos/frozen";
         for state in ["read_only", "active"] {
             let revision = reg.admin_get(path).await.json()["revision"].clone();
@@ -608,7 +643,11 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         wait_builds(&reg, 60, |j| of(j, "cranlater").len() == 2).await;
         quiet(&reg).await;
         let jobs = reg.jobs("build").await;
-        assert!(of(&jobs, "later").is_empty() && of(&jobs, "frozenBio").is_empty());
+        assert!(
+            ["later", "frozenBio", "proxiedBio"]
+                .iter()
+                .all(|p| of(&jobs, p).is_empty())
+        );
         assert_eq!(reg.jobs("build.plan").await.len(), plans + 1, "cran's only");
         assert!(
             has(&reg, &bin("bioc", "3.22", NOBLE), "missing").await,
@@ -628,9 +667,10 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
             of(j, "waiting").iter().all(|j| j["state"] == "queued")
                 && of(j, "later").len() == 2
                 && of(j, "frozenBio").len() == 2
+                && of(j, "proxiedBio").len() == 2
         })
         .await;
-        for p in ["waiting", "later", "frozenBio"] {
+        for p in ["waiting", "later", "frozenBio", "proxiedBio"] {
             for j in of(&jobs, p) {
                 assert_eq!(j["priority"], priority::BUILD_BACKLOG, "{p}");
             }
@@ -642,6 +682,7 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         assert!(reg.state().builds.config().builds_for(Family::Bioconductor));
         assert_eq!(failed(&row(&reg).await), 1);
         reg.stop().await;
+        up.stop();
     }
 }
 

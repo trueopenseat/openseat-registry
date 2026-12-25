@@ -251,7 +251,7 @@ pub(super) async fn decision_json(
     });
     // A built binary's provenance (build-job.yaml `Provenance`).
     if d.derived_from.is_some()
-        && let Some(p) = state.builds.provenance(a.digest).await?
+        && let Some(p) = state.builds.provenance(d.repo_id, a.digest).await?
     {
         v["provenance"] = p;
     }

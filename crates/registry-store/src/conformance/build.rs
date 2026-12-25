@@ -48,8 +48,8 @@ pub async fn build_keys_are_written_once<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(again, first);
     assert_eq!(s.build_key("build:k1").await.unwrap(), Some(first.clone()));
-    assert_eq!(s.build_by_binary(digest(2)).await.unwrap(), Some(first));
-    assert_eq!(s.build_by_binary(digest(3)).await.unwrap(), None);
+    assert_eq!(s.builds_by_binary(digest(2)).await.unwrap(), [first]);
+    assert!(s.builds_by_binary(digest(3)).await.unwrap().is_empty());
     let j2 = leased(s, "build:k2").await;
     let failed = s
         .record_build_key(
@@ -70,8 +70,8 @@ pub async fn build_keys_are_written_once<S: Store>(s: &S) {
     let k1 = s.build_key("build:k1").await.unwrap().unwrap();
     assert_eq!((k1.state, k1.failure), (BuildState::Failed, Some(why)));
     assert_eq!(
-        s.build_by_binary(digest(2)).await.unwrap(),
-        None,
+        s.builds_by_binary(digest(2)).await.unwrap(),
+        [],
         "built only"
     );
 

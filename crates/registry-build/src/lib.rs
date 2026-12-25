@@ -2302,13 +2302,22 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(out)
     }
 
-    /// The provenance record of a built binary, by its digest.
-    pub async fn provenance(&self, binary: Digest) -> Result<Option<Value>> {
-        Ok(self
-            .store
-            .build_by_binary(binary)
-            .await?
-            .and_then(|k| k.provenance))
+    /// The provenance record of a built binary in `repo`, by its digest. Of
+    /// two builds that gave the same bytes it is the one `repo` takes
+    /// (story 6.5: a release's build beside a `cran` repository's).
+    pub async fn provenance(&self, repo: RepoId, binary: Digest) -> Result<Option<Value>> {
+        let mut keys = self.store.builds_by_binary(binary).await?;
+        if keys.len() > 1
+            && let Some(home) = self
+                .store
+                .repository(repo)
+                .await?
+                .as_ref()
+                .and_then(Home::of)
+        {
+            keys.retain(|k| home.takes(&k.cache_key));
+        }
+        Ok(keys.into_iter().next().and_then(|k| k.provenance))
     }
 
     /// The keys of a source (admin views and tests).
@@ -2478,6 +2487,17 @@ mod tests {
         for (kind, ty) in [(RepoKind::Virtual, CRAN), (RepoKind::Hosted, "pypi")] {
             assert_eq!(update(kind, ty, ReadOnly, Active), Outbox::new());
         }
+        // A Bioconductor release (story 6.5): while those are built.
+        let mut before = repo(ReadOnly);
+        before.repo_type = BIOCONDUCTOR.into();
+        before.config = serde_json::json!({ "params": { "release": "3.22", "r_minor": "4.5" } });
+        let mut after = before.clone();
+        after.state = Active;
+        let mut restart = Outbox::new();
+        restart.build(BuildWrite::RestartScope {
+            needs: Some(registry_store::BIOCONDUCTOR_SCOPE.to_owned()),
+        });
+        assert_eq!(on_repository_update(&before, &after), restart);
     }
 
     /// Story 6.5: the platform an engine string names against the target's.

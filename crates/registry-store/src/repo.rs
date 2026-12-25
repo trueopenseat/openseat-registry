@@ -514,11 +514,11 @@ pub trait BuildRepo: Send + Sync {
         failure: &Value,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// The built key whose binary is `digest`, if any.
-    fn build_by_binary(
+    /// The built keys whose binary is `digest`, by cache key.
+    fn builds_by_binary(
         &self,
         digest: Digest,
-    ) -> impl Future<Output = StoreResult<Option<BuildKey>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<BuildKey>>> + Send;
     /// Every key of a source, by cache key.
     fn builds_of_source(
         &self,

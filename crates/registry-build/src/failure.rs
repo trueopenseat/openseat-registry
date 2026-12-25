@@ -493,6 +493,17 @@ mod tests {
         // Story 6.3 review F428: the failure left out is counted apart.
         assert_eq!(st.superseded, 1);
         assert_eq!(st.to_json()["superseded"], 1);
+
+        // Story 6.5: each Bioconductor release holds its own version.
+        let key = |release: &str| format!("build:aa:4.5:u:x:i:-{release}");
+        for (newer, superseded) in [("", false), (":bioc-3.22", false), (":bioc-3.21", true)] {
+            let mut old = failed_key(&key(":bioc-3.21"), "compile");
+            let mut new = subject(&key(newer));
+            (old.version, new.version) = ("1.0".into(), "1.1".into());
+            new.package.clone_from(&old.package);
+            let f = failures(&[old, new], &[]);
+            assert_eq!(f[0].superseded, superseded, "{newer}");
+        }
     }
 
     /// A triage counts for the failure it was made on only: the same job
