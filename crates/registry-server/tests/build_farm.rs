@@ -16,7 +16,7 @@ use common::build::{
 use common::{Backend, Reg, backends, config_text_timed, start_text_clocked};
 use registry_eco_r::fixture::source_package;
 use registry_runner::fake::FakeEngine;
-use registry_store::BuildRepo;
+use registry_store::{BuildRepo, JobRepo};
 use registry_types::time::{OffsetClock, parse_utc_date};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -55,11 +55,6 @@ fn osv(dir: &Path) -> String {
         "[scanners.osv]\nrequired = true\nmedia_types = [\"{SRC}\"]\negress = \"metadata\"\nembedded = true\n[scanners.osv.settings]\ndb_dir = \"{}\"\n",
         db.display()
     )
-}
-
-/// Whether a `build.plan` job is a re-plan, not a publication's plan.
-fn is_replan(job: &Value) -> bool {
-    job["payload"]["replan"] == true
 }
 
 /// Releases a held fake engine when dropped.
@@ -538,13 +533,9 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
             md5,
             "the same binary, reused"
         );
-        // Both plans ran, and so did the sweep's one re-plan of the failed
-        // key where it is held (ruling F515): nothing new was enqueued or
-        // built.
+        // Both plans ran: nothing new was enqueued or built.
         reg.wait_jobs("build.plan", |j| {
-            j.iter().any(is_replan)
-                && j.iter().filter(|j| !is_replan(j)).count() == 4
-                && j.iter().all(|j| j["state"] == "done")
+            j.len() == 4 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(reg.jobs("build").await.len(), 2, "no new build job");
@@ -1394,17 +1385,51 @@ async fn a_binary_no_repository_takes_fails_its_key() {
         assert_eq!(reg.jobs("build").await[0]["state"], "done");
         assert!(binaries(&reg, "one", "bigpkg").await.is_empty());
         publish_bytes(&reg, "two", "bigpkg", "1.0.0", src).await;
-        // The two publications' plans; the sweep re-plans a failed key once
-        // where it is held (ruling F515).
         reg.wait_jobs("build.plan", |j| {
-            j.iter().filter(|j| !is_replan(j)).count() == 2
-                && j.iter().all(|j| j["state"] == "done")
+            j.len() == 2 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(
             reg.jobs("build").await.len(),
             1,
             "the failed key is not rebuilt"
+        );
+        // Nor by the comparison of its system requirements: it built, so
+        // another list would not help it (ruling F519).
+        let key = reg.jobs("build").await[0]["idempotency_key"].clone();
+        let store = reg.state().store.clone();
+        let mut examined = None;
+        for _ in 0..600 {
+            let k = store.build_key(key.as_str().unwrap()).await.unwrap();
+            examined = k.filter(|k| k.failure.as_ref().unwrap()["sysreqs_examined"].is_string());
+            if examined.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let k = examined.expect("examined");
+        assert!(k.binary.is_some());
+        assert_eq!(reg.jobs("build").await[0]["state"], "done");
+        // Nor when its list is another one than it was built with.
+        {
+            use sqlx::Connection;
+            let mut job = store.job(k.job_id.unwrap()).await.unwrap().unwrap();
+            job.payload["sysreqs"]["packages"] = json!(["libother-dev"]);
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("UPDATE jobs SET payload = $1 WHERE id = $2")
+                .bind(job.payload.to_string())
+                .bind(job.id.to_string())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let id = registry_store::kinds::build_examine_job(&k.cache_key, "").idempotency_key;
+        let job = store.job_by_key("build.examine", &id).await.unwrap();
+        let ob = reg.state().builds.examine(&job.unwrap()).await.unwrap();
+        assert!(
+            matches!(ob.builds[..], [registry_store::BuildWrite::Examined { .. }]),
+            "{ob:?}"
         );
         assert!(binaries(&reg, "two", "bigpkg").await.is_empty());
         reg.stop().await;

@@ -21,6 +21,7 @@ use registry_store::{
     BuildKey, BuildRepo, BuildState, BuildWrite, JobRepo, Outbox, SYSREQS_EXAMINED, SqlStore,
 };
 use registry_types::event::priority;
+use registry_types::time::Clock;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -419,6 +420,20 @@ async fn a_true_failure_is_examined_once_and_left_alone() {
         assert_eq!(reg.jobs("build").await, builds, "nothing built");
         let (n, ob) = reg.state().builds.retry_dead().await.unwrap();
         assert_eq!((n, ob), (0, Outbox::new()));
+        // F519: a node that does not build the target compares nothing, so
+        // it stamps nothing; one that does, does.
+        let st = reg.state();
+        let cache_key = key(&reg, "broken").await.unwrap().cache_key;
+        let id = registry_store::kinds::build_examine_job(&cache_key, "").idempotency_key;
+        let job = st.store.job_by_key("build.examine", &id).await.unwrap();
+        let job = job.unwrap();
+        let mut cfg = st.builds.config().clone();
+        cfg.targets.clear();
+        let other = Builds::new(st.store.clone(), st.repos.clone(), cfg, st.clock.clone());
+        assert_eq!(other.examine(&job).await.unwrap(), Outbox::new());
+        let ob = node(&reg).examine(&job).await.unwrap();
+        let last = ob.builds.last().unwrap();
+        assert!(matches!(last, BuildWrite::Examined { .. }), "{ob:?}");
         let f = reg.admin_get(&path).await.json();
         assert_eq!(f["state"], "triaged", "{f:#}");
         assert_eq!(f["retries"], 0);
@@ -592,7 +607,17 @@ async fn a_change_of_the_rules_examines_every_failure_once_more() {
             let mut db = common::writable_db(&reg).await;
             let n = sqlx::query("UPDATE build_keys SET failure = $1 WHERE cache_key = $2")
                 .bind(f.to_string())
-                .bind(k.cache_key)
+                .bind(k.cache_key.clone())
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected();
+            assert_eq!(n, 1);
+            // The job that compared it, as that release asked for it.
+            let job = registry_store::kinds::build_examine_job(&k.cache_key, stamp);
+            let n = sqlx::query("UPDATE jobs SET payload = $1 WHERE idempotency_key = $2")
+                .bind(job.payload.to_string())
+                .bind(job.idempotency_key)
                 .execute(&mut db)
                 .await
                 .unwrap()
@@ -716,12 +741,153 @@ async fn a_failed_build_not_configured_now_waits_until_it_is() {
     }
 }
 
-/// F515: a sweep examines at most 100 failed keys, and never one twice.
+/// F519 (reviews E1, I1, V1): a new node schedules while the workers are an
+/// old one's, which really takes what it knows of. It compares nothing, so
+/// nothing counts as compared; once it is gone the failure repairs itself.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sweep_examines_a_bounded_number_of_failures() {
+async fn what_an_old_nodes_worker_takes_is_not_lost() {
     for b in backends() {
         let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
-        // Its own sweeps leave them to the node of this test.
+        reg.state().builds.set_own_requirements_only(true);
+        hosted(&reg, REPO).await;
+        chain(&reg).await;
+        wait_builds(&reg, 60, |j| j.len() == 3).await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new().needs("xml", &["libxml2-dev"]);
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        run_all(&reg, &runner).await;
+        assert_eq!(failures(&reg).await.len(), 2);
+        // The registry is the old node: its sweeps and workers. The new one
+        // sweeps beside it.
+        let new = node(&reg);
+        let mut asked = 0;
+        for _ in 0..5 {
+            let (_, ob) = new.retry_dead().await.unwrap();
+            asked += ob.jobs.len();
+            commit(&reg, ob).await;
+            quiet(&reg).await;
+        }
+        assert_eq!(key(&reg, "mid").await.unwrap().state, BuildState::Failed);
+        // The old node is gone.
+        reg.state().builds.set_own_requirements_only(false);
+        run_until_built(&reg, &runner, &["mid", "top"]).await;
+        assert_eq!(asked, 1, "asked for once, however long the old node runs");
+        assert_eq!(failures(&reg).await, Vec::<Value>::new());
+        reg.stop().await;
+    }
+}
+
+/// F519 (review E2): a dependant nothing wants any more, blocked by a build
+/// that was reopened and built, is planned again a bounded number of times;
+/// wanted again, it builds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_build_nothing_wants_is_not_planned_for_ever() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("xml", "1.0", "SystemRequirements: libxml2\n");
+        up.add_package("mid", "1.0", "Imports: xml\n");
+        up.add_package("top", "1.0", "Imports: mid\n");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        reg.state().builds.set_own_requirements_only(true);
+        sched::proxy(&reg, "cran-proxy", &up.url).await;
+        let ask = async |p: &str| {
+            let ppm = ppm_path("cran-proxy", p, "1.0");
+            reg.wait_text(&ppm, |_| true).await;
+            ua_get(&reg, &ppm).await;
+        };
+        ask("mid").await;
+        ask("top").await;
+        wait_builds(&reg, 60, |j| {
+            ["xml", "mid", "top"].iter().all(|p| of(j, p).len() == 1)
+        })
+        .await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new().needs("xml", &["libxml2-dev"]);
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        run_all(&reg, &runner).await;
+        assert_eq!(failures(&reg).await.len(), 2);
+        let forget = async || {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("DELETE FROM build_requests WHERE package = 'top'")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        };
+        forget().await;
+        reg.state().builds.set_own_requirements_only(false);
+        run_until_built(&reg, &runner, &["mid"]).await;
+        quiet(&reg).await;
+        let top = async || one(&reg.jobs("build").await, "top").clone();
+        let dead = top().await;
+        assert_eq!(dead["state"], "dead", "{dead}");
+        // Two days of sweeps, five minutes apart, beside the registry's own.
+        let st = reg.state();
+        let at = st.clock.now();
+        let clock = std::sync::Arc::new(registry_types::time::OffsetClock::at(at));
+        let cfg = st.builds.config().clone();
+        let later = Builds::new(st.store.clone(), st.repos.clone(), cfg, clock.clone());
+        let mut last = 0;
+        for i in 1..=576 {
+            clock.set(at + i * 300_000);
+            let (_, mut ob) = later.retry_dead().await.unwrap();
+            if !ob.jobs.is_empty() {
+                last = i;
+                let now = clock.now();
+                // Counted, not run: the registry's own clock is not there
+                // yet, and its re-plan showed that nothing wants it.
+                ob.jobs.clear();
+                registry_store::LifecycleRepo::write_outbox(&st.store, ob, now)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(last < 288, "still planned after a day: {last}");
+        quiet(&reg).await;
+        let now = top().await;
+        assert_eq!(now["result"]["replans"], 8, "{now}");
+        assert_eq!(now["finished_at"], dead["finished_at"], "the same failure");
+        // Wanted again (by its request; the day's demand was recorded).
+        let mut ob = Outbox::new();
+        let repo = replan_job(&reg, &top_decision(&reg).await).await.repo_id;
+        ob.build(BuildWrite::Request(registry_store::BuildRequest {
+            repo: repo.unwrap(),
+            package: "top".into(),
+            version: "1.0".into(),
+            target: TARGET.into(),
+            r_minor: "4.5".into(),
+            tier: "on_demand".into(),
+        }));
+        ob.job(registry_store::kinds::build_requested_job(
+            repo.unwrap(),
+            Some("top"),
+        ));
+        commit(&reg, ob).await;
+        run_until_built(&reg, &runner, &["top"]).await;
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// The decision of `top`'s source in the proxy.
+async fn top_decision(reg: &Reg) -> String {
+    let files = reg.files("cran-proxy", "top").await;
+    let source = files
+        .iter()
+        .find(|f| f["artifact"]["filename"] == "top_1.0.tar.gz")
+        .unwrap();
+    source["id"].as_str().unwrap().to_owned()
+}
+
+/// F515, F519 (reviews V2, E3, E8): at most 100 failed keys wait to be
+/// examined at once; those whose job went dead leave the page to the
+/// others, and come back after `retry_after`.
+#[tokio::test(flavor = "multi_thread")]
+async fn examinations_are_bounded_and_dead_ones_come_back() {
+    for b in backends() {
+        let (reg, reg_clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        // Its own sweeps and workers leave them to the nodes of this test.
         reg.state().builds.set_own_requirements_only(true);
         let store = reg.state().store.clone();
         let image = common::build::image("4.5").rsplit_once('@').unwrap().1;
@@ -789,30 +955,60 @@ async fn a_sweep_examines_a_bounded_number_of_failures() {
                 .await
                 .unwrap();
         }
-        let examined = async || {
-            let (retried, ob) = other.retry_dead().await.unwrap();
-            assert_eq!((retried, ob.jobs.len()), (0, 0));
-            let keys: std::collections::BTreeSet<String> = ob
-                .builds
-                .iter()
-                .map(|w| match w {
-                    BuildWrite::Examined { cache_key, .. } => cache_key.clone(),
-                    w => panic!("{w:?}"),
-                })
-                .collect();
+        let asked = async |node: &Builds<SqlStore>| {
+            let (retried, ob) = node.retry_dead().await.unwrap();
+            assert_eq!((retried, &ob.builds), (0, &vec![]));
+            let mut keys = std::collections::BTreeSet::new();
+            for j in &ob.jobs {
+                assert_eq!(j.kind, "build.examine", "no older node leases it");
+                keys.insert(j.payload["cache_key"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(keys.len(), ob.jobs.len(), "one job a key");
             (keys, ob)
         };
-        let (first, ob) = examined().await;
+        let (first, ob) = asked(&other).await;
         assert_eq!(first.len(), 100);
         commit(&reg, ob).await;
-        let (rest, _) = examined().await;
-        assert_eq!(rest.len(), 50);
-        assert!(first.is_disjoint(&rest), "examined twice");
-        // The scheduler's own sweep writes the stamps of failures that
-        // nothing published wants, which queue no re-plan.
+        assert!(asked(&other).await.0.is_empty(), "100 wait already");
+        // They all go dead.
+        {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            let n = sqlx::query(
+                "UPDATE jobs SET state = 'dead', finished_at = $1, lease_holder = NULL,
+                    lease_expires_at = NULL WHERE kind = 'build.examine'",
+            )
+            .bind(reg_clock.now())
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(n, 100);
+            db.close().await.unwrap();
+        }
+        let (rest, _) = asked(&other).await;
+        assert_eq!(rest.len(), 50, "the others go on");
+        assert!(first.is_disjoint(&rest));
+        // After the default `retry_after` (1 h) they are asked for again,
+        // and the registry, of the new release now, examines every one:
+        // nothing published wants them, so they stay failed.
         reg.state().builds.set_own_requirements_only(false);
-        sweeps(&reg, 1).await;
-        assert!(examined().await.0.is_empty(), "all examined");
+        reg_clock.set(reg_clock.now() + 2 * 3_600_000);
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            sweeps(&reg, 1).await;
+            let all = store.build_subjects(None).await.unwrap();
+            let left = all
+                .iter()
+                .filter(|s| s.key_failure.as_ref().unwrap()[SYSREQS_EXAMINED].is_null())
+                .count();
+            if left == 0 {
+                assert_eq!(all.len(), 150);
+                break;
+            }
+            assert!(Instant::now() < until, "{left} never examined");
+        }
+        assert!(asked(&other).await.0.is_empty(), "each once");
         reg.stop().await;
     }
 }
