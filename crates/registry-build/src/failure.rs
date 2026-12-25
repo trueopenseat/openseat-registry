@@ -5,13 +5,15 @@
 //! the runner's versioned rules), or a build job that went `dead` with no
 //! key (blocked by a dependency: `dependency_blocked`, never attempted; any
 //! other end: `infrastructure`). A job dead because its inputs left
-//! `published` is not a failure: it is planned again. Its id is the build
+//! `published` is not a failure: it is planned again; nor is one cancelled
+//! because its target, R minor or image left the configuration (story
+//! 6.5). Its id is the build
 //! job's id; its instance is when it failed (the key's `updated_at`, the
 //! job's `finished_at`), so a build that fails again after a retry is
 //! untriaged again. A triage (an admin's note) is stored per instance.
 
 use registry_eco_r::compare_r_versions;
-use registry_store::{BUILD_BLOCKED_BY, BuildState, BuildSubject, BuildTriage};
+use registry_store::{BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, BuildState, BuildSubject, BuildTriage};
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis, RegistryCode};
 use serde_json::{Value, json};
@@ -169,7 +171,7 @@ pub fn failure_of(s: &BuildSubject) -> Option<Failure> {
         }
         (None, Some(JobState::Dead)) => {
             let e = s.last_error.clone().unwrap_or_default();
-            if e.starts_with(INPUTS_UNPUBLISHED) {
+            if e.starts_with(INPUTS_UNPUBLISHED) || e.starts_with(BUILD_OUT_OF_SCOPE) {
                 return None;
             }
             let class = if e.starts_with(BUILD_BLOCKED_BY) {

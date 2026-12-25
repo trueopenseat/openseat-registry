@@ -164,6 +164,32 @@ fn target_arch(target: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a binary whose `Built` names `platform`
+/// (`x86_64-pc-linux-gnu`) fits `target`: its arch, on Linux (ruling F455,
+/// follow-up review R12). An empty platform (no compiled code) fits every
+/// target.
+pub fn platform_fits(target: &str, platform: &str) -> bool {
+    let Some(arch) = target_arch(target) else {
+        return true;
+    };
+    platform.is_empty()
+        || (platform.split('-').next() == Some(arch) && platform.split('-').any(|p| p == "linux"))
+}
+
+/// The platform of a `Built` line (`R 4.5.1; x86_64-pc-linux-gnu; …`).
+fn built_platform(built: &str) -> &str {
+    built.split(';').nth(1).map(str::trim).unwrap_or("")
+}
+
+/// The platform the `Built` field of the binary package in `archive`
+/// names (empty: no compiled code); `None` when it holds no DESCRIPTION of
+/// `package` `version` with one, which `validate` refuses in its own words.
+pub fn binary_platform(package: &str, version: &str, archive: &ArchiveReader) -> Option<String> {
+    let d = description(package, version, archive, false).ok()?;
+    let built = dcf::one_line(d.get("Built")?);
+    Some(built_platform(&built).to_owned())
+}
+
 /// Whether `s` is an R minor version (`4.5`).
 fn is_r_minor(s: &str) -> bool {
     matches!(s.split_once('.'), Some((a, b)) if !a.is_empty() && !b.is_empty()
@@ -677,11 +703,9 @@ impl RepoType for CranType {
                 // compiled code) is accepted; the distribution cannot be
                 // read from the file.
                 if matches!(kind, FileKind::Binary { imported: true, .. }) {
-                    let platform = built.split(';').nth(1).map(str::trim).unwrap_or("");
+                    let platform = built_platform(built);
                     if let Some(arch) = target_arch(target)
-                        && !platform.is_empty()
-                        && (platform.split('-').next() != Some(arch)
-                            || !platform.split('-').any(|p| p == "linux"))
+                        && !platform_fits(target, platform)
                     {
                         return Err(refuse(
                             "cran.binary_mismatch",

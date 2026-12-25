@@ -4,9 +4,19 @@
 use crate::releases::is_minor;
 use std::collections::BTreeMap;
 
-/// The targets this release builds (story 6.1: the first one; story 6.5
-/// adds the rest of the matrix).
-pub const SUPPORTED: &[&str] = &["ubuntu-24.04-x86_64"];
+/// The targets this release builds (R10; story 6.5): PPM's distributions
+/// times its architectures (`registry_eco_r::ppm`; a test holds the two
+/// equal, so the PPM paths and the build targets cannot drift).
+pub const SUPPORTED: &[&str] = &[
+    "ubuntu-24.04-x86_64",
+    "ubuntu-24.04-arm64",
+    "ubuntu-22.04-x86_64",
+    "ubuntu-22.04-arm64",
+    "rhel-9-x86_64",
+    "rhel-9-arm64",
+    "rhel-8-x86_64",
+    "rhel-8-arm64",
+];
 
 /// An image reference pinned by digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,12 +62,26 @@ pub struct Target {
     pub distro: String,
     /// `x86_64` or `arm64` (PPM's tag suffix; story 5.3 review F41).
     pub arch: String,
-    /// The r-hub rules' platform (`ubuntu`, `24.04`).
+    /// The r-hub rules' platform (`ubuntu`, `24.04`; `rockylinux`, `9`:
+    /// the `rhel-*` targets are built on Rocky Linux, whose packages need
+    /// no subscription).
     pub platform: (String, String),
     /// The worker pool its jobs are leased from.
     pub pool: String,
     /// One image per R minor.
     pub images: BTreeMap<String, Image>,
+    /// At most this many of its builds leased at once, under the
+    /// installation's `max_concurrent` (story 6.5); `None`: only that one.
+    pub max_concurrent: Option<u32>,
+}
+
+/// The container platform (`linux/amd64`, `linux/arm64`) of a target's
+/// `arch`, as podman and image manifests spell it.
+pub fn container_platform(arch: &str) -> &'static str {
+    match arch {
+        "arm64" => "linux/arm64",
+        _ => "linux/amd64",
+    }
 }
 
 /// The default pool of a target: `build-<name>`.
@@ -97,9 +121,13 @@ impl Target {
             name: name.to_owned(),
             distro: distro.to_owned(),
             arch: arch.to_owned(),
-            platform: (dist.to_owned(), release.to_owned()),
+            platform: (
+                if dist == "rhel" { "rockylinux" } else { dist }.to_owned(),
+                release.to_owned(),
+            ),
             pool: pool.map_or_else(|| default_pool(name), str::to_owned),
             images: parsed,
+            max_concurrent: None,
         })
     }
 }
@@ -107,6 +135,53 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 6.5 (tests 1 and 2): the eight names are PPM's table, each
+    /// parses, resolves system requirements on a distribution the vendored
+    /// rules know, and a ninth is refused.
+    #[test]
+    fn the_supported_targets_are_ppms_distributions_and_architectures() {
+        let mut ppm: Vec<String> = registry_eco_r::ppm::targets().collect();
+        ppm.sort();
+        let mut ours: Vec<&str> = SUPPORTED.to_vec();
+        ours.sort_unstable();
+        assert_eq!(ours, ppm);
+        let images: BTreeMap<String, String> =
+            [("4.5".to_owned(), format!("registry.example/r@{D}"))].into();
+        for name in SUPPORTED {
+            let t = Target::parse(name, None, &images).unwrap();
+            assert_eq!(format!("{}-{}", t.distro, t.arch), *name);
+            assert_eq!(t.pool, format!("build-{name}"));
+            assert_eq!(
+                container_platform(&t.arch),
+                if name.ends_with("-arm64") {
+                    "linux/arm64"
+                } else {
+                    "linux/amd64"
+                }
+            );
+            // Rocky's rules for RHEL, never `redhat`'s (a subscription).
+            assert_eq!(
+                t.platform.0,
+                if name.starts_with("rhel-") {
+                    "rockylinux"
+                } else {
+                    "ubuntu"
+                }
+            );
+            let rules = registry_repo::sysreqs::rules();
+            let platform = rules
+                .platform(&t.platform.0, &t.platform.1)
+                .unwrap_or_else(|| panic!("{name}: no rules for {:?}", t.platform));
+            assert_eq!(rules.resolve("libxml2", &platform).packages.len(), 1);
+        }
+        for ninth in ["debian-12-x86_64", "ubuntu-24.04-riscv64", "rhel-9"] {
+            assert!(
+                Target::parse(ninth, None, &images).is_err(),
+                "{ninth} is not built"
+            );
+        }
+    }
 
     const D: &str = "sha256:74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae";
 
