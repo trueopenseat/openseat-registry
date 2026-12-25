@@ -397,7 +397,7 @@ impl UpstreamRepo for SqlStore {
         repo: RepoId,
         url: &str,
     ) -> StoreResult<Option<UpstreamFile>> {
-        // The index holds the URL's start (migration 0027).
+        // The index holds the URL's start (migration 0028).
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {UPSTREAM_COLS} FROM upstream_files
              WHERE repo_id = $1 AND substr(url, 1, 512) = substr($2, 1, 512) AND url = $2

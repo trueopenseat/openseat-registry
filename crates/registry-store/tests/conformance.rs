@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 28, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 27
+            binary: 28
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 27
+            binary: 28
         })
     );
 }
@@ -492,7 +492,7 @@ where
         .map(|m| m.number)
         .collect();
     assert!(applied.contains(&26), "{applied:?}");
-    assert_eq!(applied.last(), Some(&27));
+    assert_eq!(applied.last(), Some(&28));
 }
 
 #[tokio::test]
@@ -517,7 +517,7 @@ async fn postgres_upgrade_to_0026_adds_the_import_tables() {
     binary_imports_are_added(s, || open_postgres(url)).await;
 }
 
-/// E09 story 3: migration 0027 is an index alone: a store at 0026 gains it
+/// E09 story 3: migration 0028 is an index alone: a store at 0026 gains it
 /// and keeps its observations, which are then found by URL through it. `s`
 /// is at the newest schema: the index is dropped and its row removed, then
 /// `reopen` applies it again. `prebuilt`: over an index an operator built
@@ -534,7 +534,7 @@ where
     let url = "http://upstream.invalid/package/u/t";
     for sql in [
         "DROP INDEX upstream_files_by_url".to_owned(),
-        "DELETE FROM schema_migrations WHERE number = 27".to_owned(),
+        "DELETE FROM schema_migrations WHERE number = 28".to_owned(),
         format!(
             "INSERT INTO organisations (id, created_at, updated_at, revision, name, state)
              VALUES ('{org}', 1, 1, 1, 'o', 'active')"
@@ -602,7 +602,7 @@ where
 }
 
 #[tokio::test]
-async fn sqlite_upgrade_to_0027_indexes_observed_urls() {
+async fn sqlite_upgrade_to_0028_indexes_observed_urls() {
     for prebuilt in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let target = StoreTarget::Sqlite {
@@ -618,7 +618,7 @@ async fn sqlite_upgrade_to_0027_indexes_observed_urls() {
 }
 
 #[tokio::test]
-async fn postgres_upgrade_to_0027_indexes_observed_urls() {
+async fn postgres_upgrade_to_0028_indexes_observed_urls() {
     let Some(base) = postgres_url() else {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
         return;

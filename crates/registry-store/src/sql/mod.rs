@@ -114,10 +114,10 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
-    // 0027 is E09 story 3's.
+    // 0028 is E09 story 3's.
     (
-        27,
-        include_str!("../../migrations/sqlite/0027_upstream_files_by_url.sql"),
+        28,
+        include_str!("../../migrations/sqlite/0028_upstream_files_by_url.sql"),
     ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
@@ -194,10 +194,10 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
     ),
-    // 0027 is E09 story 3's.
+    // 0028 is E09 story 3's.
     (
-        27,
-        include_str!("../../migrations/postgres/0027_upstream_files_by_url.sql"),
+        28,
+        include_str!("../../migrations/postgres/0028_upstream_files_by_url.sql"),
     ),
 ];
 

@@ -1,5 +1,5 @@
 -- min_compatible: 1
--- 0027_upstream_files_by_url (E09 story 3): finds the observed file of a
+-- 0028_upstream_files_by_url (E09 story 3): finds the observed file of a
 -- repository by its upstream URL (`upstream_file_by_url`), so a path that
 -- names an upstream file need not have a stored document of its own. The
 -- index holds the URL's first 512 characters: Postgres refuses an index
