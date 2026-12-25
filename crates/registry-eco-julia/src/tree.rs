@@ -25,8 +25,7 @@
 //! names and directories take in all, and what the tar reader reads into
 //! memory by itself (`bounds`).
 
-use crate::bounds::Meter;
-use flate2::read::MultiGzDecoder;
+use crate::bounds::{self, over};
 use std::collections::BTreeMap;
 use std::io::Read;
 use unicode_normalization::UnicodeNormalization as _;
@@ -166,7 +165,6 @@ impl Tree {
     }
 
     fn insert(&mut self, path: &str, node: Node) -> Result<(), String> {
-        self.paths += path.len();
         let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
         let dir = self
             .dir(dir)
@@ -180,13 +178,19 @@ impl Tree {
         Ok(())
     }
 
-    /// Refuses more names than a package tarball may have (one member adds
-    /// at most a path's).
-    fn within(&self) -> Result<(), String> {
-        if self.paths > MAX_PATHS || self.dirs > MAX_DIRS {
-            return Err(format!(
-                "the tarball has more than {MAX_DIRS} directories or {MAX_PATHS} bytes of paths"
-            ));
+    /// Counts one member's path, and refuses more names than a package
+    /// tarball may have (a member adds at most its path's).
+    fn count(&mut self, path: Option<&String>) -> Result<(), bounds::Refused> {
+        self.paths += path.map_or(0, String::len);
+        if self.paths > MAX_PATHS {
+            return Err(over(format!(
+                "the tarball has more than {MAX_PATHS} bytes of paths"
+            )));
+        }
+        if self.dirs > MAX_DIRS {
+            return Err(over(format!(
+                "the tarball has more than {MAX_DIRS} directories"
+            )));
         }
         Ok(())
     }
@@ -272,29 +276,29 @@ fn add_unpacked(unpacked: &mut u64, size: u64) -> Result<(), String> {
 /// Refuses two names in one directory that differ only by case or by
 /// Unicode normalisation form: a case-insensitive file system (macOS,
 /// Windows) unpacks them to one.
-fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
-    let join = |name: &str| {
-        if at.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{at}/{name}")
-        }
-    };
+fn case_twins<'a>(dir: &'a BTreeMap<String, Node>, at: &mut Vec<&'a str>) -> Result<(), String> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for (name, n) in dir {
-        let path = join(name);
         // As a case-insensitive file system that does not tell Unicode
         // normalisation forms apart (APFS, HFS+, NTFS's case folding)
         // compares them.
         let folded: String = name.nfc().collect::<String>().to_lowercase();
         if let Some(other) = seen.insert(folded, name) {
+            let path = |name: &str| {
+                let mut path = at.clone();
+                path.push(name);
+                path.join("/")
+            };
             return Err(format!(
-                "`{path}` and `{}` differ only by case or Unicode normalisation (one file on macOS and Windows)",
-                join(other)
+                "`{}` and `{}` differ only by case or Unicode normalisation (one file on macOS and Windows)",
+                path(name),
+                path(other)
             ));
         }
         if let Node::Dir(d) = n {
-            case_twins(d, &path)?;
+            at.push(name);
+            case_twins(d, at)?;
+            at.pop();
         }
     }
     Ok(())
@@ -302,30 +306,15 @@ fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
 
 /// Walks a `.tar.gz`: its tree hash and root project file.
 pub fn walk(reader: impl Read) -> Result<Walked, String> {
-    let (meter, reader) = Meter::new(MultiGzDecoder::new(reader), MAX_ENTRIES, MAX_UNPACKED);
-    let mut ar = tar::Archive::new(reader);
     let mut tree = Tree::default();
     // Every regular file's blob and size, for hard links to copy.
     let mut blobs: BTreeMap<String, (u32, [u8; 20], u64)> = BTreeMap::new();
     let (mut julia_project, mut project) = (None, None);
-    let (mut files, mut unpacked, mut entries) = (0usize, 0u64, 0usize);
-    let mut it = ar
-        .entries()
-        .map_err(|e| format!("not a gzipped tarball: {e}"))?;
-    let mut unread = 0;
-    while let Some(e) = meter.next(&mut it, unread) {
-        let mut e = e.map_err(|e| format!("not a gzipped tarball: {e}"))?;
-        entries += 1;
-        if entries > MAX_ENTRIES {
-            return Err(format!("the tarball has more than {MAX_ENTRIES} members"));
-        }
-        unread = e.size();
+    let (mut files, mut unpacked) = (0usize, 0u64);
+    bounds::members(reader, MAX_ENTRIES, MAX_UNPACKED, |e| {
         let kind = e.header().entry_type();
-        if matches!(kind, tar::EntryType::XGlobalHeader) {
-            // `git archive`'s pax global header (the commit id): no member.
-            continue;
-        }
         let path = member_path(&e.path_bytes())?;
+        tree.count(path.as_ref())?;
         let mode = e
             .header()
             .mode()
@@ -339,13 +328,12 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
-                let p = path.ok_or("a file without a name")?;
+                let p = path.ok_or_else(|| "a file without a name".to_owned())?;
                 exec_bits(&p, mode)?;
                 let size = e.size();
                 add_unpacked(&mut unpacked, size)?;
                 let wanted = matches!(p.as_str(), "Project.toml" | "JuliaProject.toml");
-                let (id, kept) = blob_of(&mut e, size, if wanted { MAX_PROJECT } else { 0 })?;
-                unread = 0;
+                let (id, kept) = blob_of(e, size, if wanted { MAX_PROJECT } else { 0 })?;
                 if wanted {
                     let text = kept
                         .and_then(|b| String::from_utf8(b).ok())
@@ -362,7 +350,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 files += 1;
             }
             tar::EntryType::Symlink => {
-                let p = path.ok_or("a link without a name")?;
+                let p = path.ok_or_else(|| "a link without a name".to_owned())?;
                 let target = e
                     .link_name_bytes()
                     .map(|t| t.into_owned())
@@ -372,7 +360,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 files += 1;
             }
             tar::EntryType::Link => {
-                let p = path.ok_or("a link without a name")?;
+                let p = path.ok_or_else(|| "a link without a name".to_owned())?;
                 let target = e
                     .link_name_bytes()
                     .ok_or_else(|| format!("`{p}` is a hard link without a target"))
@@ -385,9 +373,9 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 exec_bits(&p, mode)?;
                 let m = file_mode(mode);
                 if m != target_mode {
-                    return Err(format!(
+                    return Err(bounds::Refused::from(format!(
                         "`{p}` is a hard link whose owner execute bit is not that of `{target}`"
-                    ));
+                    )));
                 }
                 // Unpacked as a copy: its bytes count again.
                 add_unpacked(&mut unpacked, size)?;
@@ -396,15 +384,17 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 files += 1;
             }
             other => {
-                return Err(format!(
+                return Err(bounds::Refused::from(format!(
                     "a member of kind {other:?} is neither file, directory nor link"
-                ));
+                )));
             }
         }
-        tree.within()?;
-    }
+        // The directories this member made.
+        tree.count(None)
+    })
+    .map_err(|e| e.why)?;
 
-    case_twins(&tree.root, "")?;
+    case_twins(&tree.root, &mut Vec::new())?;
     let tree = tree_id(&tree.root).ok_or("the tarball holds no file")?;
     Ok(Walked {
         tree_hash: hex::encode(tree),

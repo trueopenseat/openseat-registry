@@ -1,51 +1,49 @@
 //! Bounds on what an untrusted file makes a reader do before it is
 //! refused: the bytes of a tarball, and what TOML text parses to.
 
+use flate2::read::MultiGzDecoder;
 use std::cell::Cell;
-use std::io::{Error, Read};
+use std::io::Read;
 use std::rc::Rc;
 
 /// Most bytes between two members of a tarball: the headers that give the
 /// second a long name, link or other attributes, which the tar reader
 /// takes into memory whole. A path is read to 4096 bytes.
 const MAX_BETWEEN: u64 = 256 << 10;
+/// Most bytes of headers in all: what a plain member with a long name
+/// needs for each member read, and this much more.
+const MAX_HEADERS: u64 = 8 << 20;
+const HEADERS_PER_MEMBER: u64 = 2048;
 
-/// What is still allowed of a tarball: in all, and before the next member.
-pub(crate) struct Meter {
-    all: Cell<u64>,
-    between: Cell<Option<u64>>,
-    over: Cell<Option<&'static str>>,
+/// Why a tarball is refused; `limit` when it passed one, else it is broken
+/// or its reader refused it.
+pub(crate) struct Refused {
+    pub limit: bool,
+    pub why: String,
 }
 
-impl Meter {
-    /// Meters `reader` for a tarball of at most `members` members that
-    /// unpack to at most `unpacked` bytes.
-    pub(crate) fn new<R: Read>(reader: R, members: usize, unpacked: u64) -> (Rc<Self>, Metered<R>) {
-        // Per member: two headers, a long name's block and the padding.
-        let headers = (members as u64).saturating_mul(2048) + (1 << 20);
-        let meter = Rc::new(Self {
-            all: Cell::new(unpacked.saturating_add(headers)),
-            between: Cell::new(None),
-            over: Cell::new(None),
-        });
-        (Rc::clone(&meter), Metered { reader, meter })
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self { limit: false, why }
     }
+}
 
-    /// The next member of `entries`, `unread` bytes of the one before it
-    /// still to pass. `Err` says what is wrong with the tarball.
-    pub(crate) fn next<'a, R: Read>(
-        &self,
-        entries: &mut tar::Entries<'a, R>,
-        unread: u64,
-    ) -> Option<Result<tar::Entry<'a, R>, String>> {
-        self.between.set(Some(unread.saturating_add(MAX_BETWEEN)));
-        let next = entries.next();
-        self.between.set(None);
-        Some(next?.map_err(|e| match self.over.get() {
-            Some(m) => m.to_owned(),
-            None => e.to_string(),
-        }))
+pub(crate) fn over(why: impl Into<String>) -> Refused {
+    Refused {
+        limit: true,
+        why: why.into(),
     }
+}
+
+/// What is still allowed of a tarball, counted as its bytes are read,
+/// whatever its headers claim.
+struct Meter {
+    /// Between members rather than in one.
+    between: Cell<bool>,
+    header: Cell<u64>,
+    headers: Cell<u64>,
+    data: Cell<u64>,
+    over: Cell<bool>,
 }
 
 /// A reader that fails past its [`Meter`]'s bounds.
@@ -56,44 +54,168 @@ pub(crate) struct Metered<R> {
 
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let (all, between) = (self.meter.all.get(), self.meter.between.get());
-        let most = all.min(between.unwrap_or(u64::MAX));
+        let m = &self.meter;
+        let most = if m.between.get() {
+            m.header.get().min(m.headers.get())
+        } else {
+            m.data.get()
+        };
         if most == 0 && !out.is_empty() {
-            let why = if all == 0 {
-                "the tarball unpacks too large"
-            } else {
-                "a member's headers are too large"
-            };
-            self.meter.over.set(Some(why));
-            return Err(Error::other(why));
+            m.over.set(true);
+            return Err(std::io::Error::other("a limit"));
         }
         let len = out.len().min(usize::try_from(most).unwrap_or(usize::MAX));
         let n = self.reader.read(&mut out[..len])?;
-        self.meter.all.set(all - n as u64);
-        self.meter.between.set(between.map(|b| b - n as u64));
+        let left = |c: &Cell<u64>| c.set(c.get() - n as u64);
+        if m.between.get() {
+            left(&m.header);
+            left(&m.headers);
+        } else {
+            left(&m.data);
+        }
         Ok(n)
     }
 }
 
-/// How many values, tables and lines TOML text can hold at most: each
-/// needs one of these signs. Those in strings and comments count too.
-pub(crate) fn marks(text: &str) -> usize {
-    let mark = |b: &u8| matches!(b, b'=' | b'.' | b',' | b'[' | b'{' | b'\n');
-    text.as_bytes().iter().filter(|b| mark(b)).count()
-}
-
-/// How many tables and arrays TOML text can hold at most.
-pub(crate) fn tables(text: &str) -> usize {
-    let mark = |b: &u8| matches!(b, b'.' | b'[' | b'{');
-    text.as_bytes().iter().filter(|b| mark(b)).count()
-}
-
-/// TOML text of at most `most` [`marks`] (a table takes hundreds of bytes
-/// of memory for the two of `.a`).
-pub(crate) fn toml(text: &str, most: usize) -> Result<toml::Table, String> {
-    if marks(text) > most {
-        return Err(format!("it holds more than {most} values and lines"));
+/// Gives `each` every member of a gzipped tarball of at most `members`
+/// members whose data unpacks to at most `unpacked` bytes; what `each`
+/// leaves of a member's data is read past. A sparse member is refused: its
+/// header claims bytes the tarball does not hold.
+pub(crate) fn members<R: Read>(
+    reader: R,
+    members: usize,
+    unpacked: u64,
+    mut each: impl FnMut(&mut tar::Entry<'_, Metered<MultiGzDecoder<R>>>) -> Result<(), Refused>,
+) -> Result<(), Refused> {
+    let meter = Rc::new(Meter {
+        between: Cell::new(true),
+        header: Cell::new(MAX_BETWEEN),
+        headers: Cell::new(MAX_HEADERS),
+        data: Cell::new(unpacked),
+        over: Cell::new(false),
+    });
+    let failed = |e: std::io::Error| match (meter.over.get(), meter.between.get()) {
+        (true, true) => {
+            Refused::from("the headers of the tarball's members are too large".to_owned())
+        }
+        (true, false) => over(format!("the tarball unpacks to more than {unpacked} bytes")),
+        _ => Refused::from(format!("not a gzipped tarball: {e}")),
+    };
+    let mut ar = tar::Archive::new(Metered {
+        reader: MultiGzDecoder::new(reader),
+        meter: Rc::clone(&meter),
+    });
+    let mut entries = ar.entries().map_err(failed)?;
+    let mut seen = 0usize;
+    loop {
+        meter.between.set(true);
+        meter.header.set(MAX_BETWEEN);
+        meter
+            .headers
+            .set(meter.headers.get().saturating_add(HEADERS_PER_MEMBER));
+        let Some(e) = entries.next() else {
+            return Ok(());
+        };
+        let mut e = e.map_err(failed)?;
+        meter.between.set(false);
+        seen += 1;
+        if seen > members {
+            return Err(over(format!("the tarball has more than {members} members")));
+        }
+        match e.header().entry_type() {
+            tar::EntryType::GNUSparse => {
+                return Err(Refused::from(
+                    "a member of kind GNUSparse is neither file, directory nor link".to_owned(),
+                ));
+            }
+            // `git archive`'s pax global header (the commit id): no member.
+            tar::EntryType::XGlobalHeader => {}
+            _ => each(&mut e).map_err(|r| {
+                if meter.over.get() {
+                    failed(std::io::Error::other(r.why))
+                } else {
+                    r
+                }
+            })?,
+        }
+        std::io::copy(&mut e, &mut std::io::sink()).map_err(failed)?;
     }
+}
+
+/// What parsing TOML text can take memory for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Toml {
+    /// The parts the parser cuts the text into before it reads any: each
+    /// sign, line end and run of blanks or of other characters is one
+    /// (those in strings and comments count too, though they are none).
+    pub tokens: usize,
+    /// How many tables and arrays there can be: each needs a `.`, `[` or
+    /// `{`, and takes hundreds of bytes.
+    pub tables: usize,
+}
+
+impl Toml {
+    pub(crate) fn of(text: &str) -> Self {
+        let (mut tokens, mut tables) = (0, 0);
+        // 0: a sign, never one with its neighbour; 1: blanks; 2: the rest.
+        let mut last = 0;
+        for b in text.bytes() {
+            let kind = match b {
+                b'.' | b'[' | b'{' => {
+                    tables += 1;
+                    0
+                }
+                b'=' | b',' | b']' | b'}' | b'"' | b'\'' | b'#' | b'\r' | b'\n' => 0,
+                b' ' | b'\t' => 1,
+                _ => 2,
+            };
+            tokens += usize::from(kind == 0 || kind != last);
+            last = kind;
+        }
+        Self { tokens, tables }
+    }
+
+    /// Refuses more than `most`.
+    pub(crate) fn within(self, most: Self) -> Result<(), String> {
+        if self.tokens > most.tokens {
+            return Err(format!("it has more than {} parts", most.tokens));
+        }
+        if self.tables > most.tables {
+            return Err(format!("it holds more than {} tables", most.tables));
+        }
+        Ok(())
+    }
+}
+
+/// TOML text of at most `most`.
+pub(crate) fn toml(text: &str, most: Toml) -> Result<toml::Table, String> {
+    Toml::of(text).within(most)?;
+    parse(text)
+}
+
+pub(crate) fn parse(text: &str) -> Result<toml::Table, String> {
     text.parse()
         .map_err(|e: toml::de::Error| e.message().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_needs_a_sign_and_a_value_two_tokens() {
+        let at = |t: &str| (Toml::of(t).tokens, Toml::of(t).tables);
+        assert_eq!(at("a = 1\n"), (6, 0));
+        assert_eq!(at("a.b.c={d=[1,2]}"), (15, 4));
+        assert_eq!(at("]}]}"), (4, 0));
+        assert_eq!(at("a a a "), (6, 0));
+        assert_eq!(at("\"\"\"\""), (4, 0));
+        let most = Toml {
+            tokens: 6,
+            tables: 0,
+        };
+        assert!(toml("a = 1\n", most).is_ok());
+        assert!(toml("a = 1\n\n", most).is_err());
+        assert!(toml("a.b=1", most).is_err());
+    }
 }

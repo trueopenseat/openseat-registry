@@ -216,12 +216,15 @@ pub trait UpstreamCodec: Send + Sync {
     /// ([`RenderCtx::upstream_index`]; Julia: the registry's UUID and
     /// name). `pinned` is what the proxy's sync record keeps already: a
     /// type refuses an index that is another's (Julia: a registry of
-    /// another UUID, `julia.bad_registry`). The default reports nothing.
+    /// another UUID, `julia.bad_registry`), and one whose entries would
+    /// take more than about `most` bytes of memory (`[proxy] max_index`).
+    /// The default reports nothing and bounds nothing.
     fn parse_index_meta(
         &self,
         url: &str,
         body: &[u8],
         _pinned: Option<&Value>,
+        _most: u64,
     ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
         Ok((self.parse_index_at(url, body)?, None))
     }

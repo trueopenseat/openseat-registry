@@ -417,12 +417,18 @@ pub struct JuliaCfg {
 }
 
 /// `[proxy]`: the shortest metadata refresh and sync cadence a proxy
-/// repository may set; a shorter one is refused (F22).
+/// repository may set; a shorter one is refused (F22), and how large an
+/// upstream's index may be.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProxyCfg {
     pub min_metadata_refresh: Dur,
     pub min_sync: Dur,
+    /// About the most memory the entries of one Julia registry may take
+    /// when a proxy reads it; the registry's other limits grow with it
+    /// past the default. A larger registry fails the sync
+    /// (`julia.bad_registry`) and the proxy keeps the one it has.
+    pub max_index: Size,
 }
 
 impl Default for ProxyCfg {
@@ -430,6 +436,7 @@ impl Default for ProxyCfg {
         Self {
             min_metadata_refresh: Dur::secs(60),
             min_sync: Dur::secs(3600),
+            max_index: Size(registry_repo::proxy::DEFAULT_MAX_INDEX),
         }
     }
 }
@@ -1551,6 +1558,9 @@ impl Config {
         if self.limits.max_upload.0 == 0 {
             return Err(invalid("limits.max_upload", "must be larger than 0B"));
         }
+        if self.proxy.max_index.0 == 0 {
+            return Err(invalid("proxy.max_index", "must be larger than 0B"));
+        }
         if self.limits.max_package_doc.0 == 0 {
             return Err(invalid("limits.max_package_doc", "must be larger than 0B"));
         }
@@ -1983,6 +1993,7 @@ mod tests {
         assert_eq!(c.server.listen, "127.0.0.1:8470");
         assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
         assert_eq!(c.limits.max_upload, Size(1 << 30));
+        assert_eq!(c.proxy.max_index, Size(2 << 30));
         assert_eq!(c.limits.max_package_doc, Size(64 << 20));
         assert_eq!(c.limits.max_concurrent_uploads, 4);
         // Story 8.3 code review F183: the audit limits as 8.3 shipped them.
@@ -2246,6 +2257,10 @@ mod tests {
                 format!("cran.proxy.{field}")
             );
         }
+        assert_eq!(
+            refused_key("[proxy]\nmax_index = \"0B\"\n"),
+            "proxy.max_index"
+        );
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
             "limits.max_upload",

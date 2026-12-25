@@ -45,6 +45,17 @@ impl Default for JobConfig {
     }
 }
 
+/// What a failed internal job says of itself: the error's code and, when a
+/// repository type refused what it was given (an upstream's index), its
+/// reason, which is what an operator can act on.
+fn reason(e: &Error) -> String {
+    let said = |k: &str| e.detail.as_ref()?.get(k)?.as_str();
+    match (said("type_code"), said("type_message")) {
+        (Some(code), Some(why)) => format!("{}: {code}: {why}", e.code),
+        _ => e.code.as_str().to_owned(),
+    }
+}
+
 fn ms(d: Duration) -> Millis {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -362,7 +373,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     }
                     Some(Err(e)) => {
                         tracing::warn!(kind, job = %job.id, error = %e, "internal job failed");
-                        let _ = self.fail(&job, job.fencing, e.code.as_str()).await;
+                        let _ = self.fail(&job, job.fencing, &reason(&e)).await;
                     }
                 }
             }

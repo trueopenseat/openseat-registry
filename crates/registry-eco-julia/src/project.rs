@@ -23,8 +23,12 @@ pub struct Project {
     pub compat_text: BTreeMap<String, String>,
 }
 
-/// Most values a project file holds (`bounds::toml`).
-const MAX_VALUES: usize = 16_384;
+/// Most a project file holds (the largest of 406 packages': 1 069 and
+/// 103).
+const MAX_VALUES: bounds::Toml = bounds::Toml {
+    tokens: 16_384,
+    tables: 2_048,
+};
 
 /// A project file's TOML.
 pub fn table(text: &str) -> Result<toml::Table, String> {

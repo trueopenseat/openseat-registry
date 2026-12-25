@@ -287,6 +287,16 @@ fails the sync (`julia.bad_registry` in the error's `detail.type_code`),
 and what the proxy fetched stays served. To mirror another registry, create
 another proxy. The name follows the upstream.
 
+**A registry too large to read.** Reading a registry is bounded, so that
+an upstream cannot take the machine's memory with a small file. The
+defaults leave General about twice its size of December 2026 (reading it
+takes over 1 GiB of memory). A registry past a limit fails the sync
+(`julia.bad_registry`, with the limit's name, in the `last_error` of the
+proxy's `proxy.sync` job and in the log), and the proxy goes on serving the
+last one it read, without new versions. `[proxy] max_index` (default
+`"2GiB"`: about the memory the registry's entries may take) raises this and
+every other limit of the registry with it.
+
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the
 UUID and tree hash a fetched version's stored bytes have (a warning is

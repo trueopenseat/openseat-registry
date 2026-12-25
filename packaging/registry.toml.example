@@ -82,6 +82,13 @@ roles = ["serve", "scheduler"]
 # max_concurrent_audits = 4
 # audit_timeout = "60s"
 
+# --- Proxies (packaging/README.md, "Julia proxies") -----------------------
+# [proxy]
+# # About the memory the entries of an upstream's Julia registry may take;
+# # its other limits grow with it. A larger registry fails the sync, and
+# # the proxy goes on with the last one it read.
+# max_index = "2GiB"
+
 # --- PEP 740 attestations and npm provenance (preview; packaging/README.md,
 # "Attestations") ---------------------------------------------------------
 # [attestations]

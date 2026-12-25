@@ -467,6 +467,29 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.ext_pool.run(move || f(t.as_ref())).await
     }
 
+    /// [`Self::with_type`] for work over an archive somebody else made: off
+    /// the async runtime for a native type too, whose walk of a large or
+    /// hostile one can take seconds.
+    pub(crate) async fn with_archive<T: Send + 'static>(
+        &self,
+        t: &Arc<dyn RepoType>,
+        f: impl FnOnce(&dyn RepoType) -> std::result::Result<T, TypeError> + Send + 'static,
+    ) -> std::result::Result<T, TypeError> {
+        if t.script_digest().is_some() {
+            return self.with_type(t, f).await;
+        }
+        let t = Arc::clone(t);
+        match tokio::task::spawn_blocking(move || f(t.as_ref())).await {
+            Ok(r) => r,
+            // As it would have been on this task.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(TypeError::fault(
+                RegistryCode::RequestBusy,
+                format!("the archive was not read: {e}"),
+            )),
+        }
+    }
+
     /// The signer of blob URLs for leased jobs (signed-blob-url.md).
     #[must_use]
     pub fn with_signer(mut self, signer: Signer) -> Self {
@@ -746,7 +769,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         ));
         let probe = archive.clone();
         let judged = self
-            .with_type(&t, move |t| {
+            .with_archive(&t, move |t| {
                 let v = t.validate(&input, &archive)?;
                 let facts = t.facts(&v, &archive)?;
                 Ok((v, facts))
@@ -1068,7 +1091,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let call_input = input.clone();
         let probe = archive.clone();
         let judged = self
-            .with_type(t, move |t| {
+            .with_archive(t, move |t| {
                 let v = t.validate(&call_input, &archive)?;
                 let facts = t.facts(&v, &archive)?;
                 let mut sidecars = v.sidecars.clone();

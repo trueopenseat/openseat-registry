@@ -12,7 +12,8 @@
 //! tree hash is checked against the one it was observed under before it
 //! is kept. Pure, as every codec is: the host does the HTTP.
 
-use crate::{bounds, name, tarball_name, tree};
+use crate::bounds::{self, over};
+use crate::{name, tarball_name, tree};
 use registry_repo::types::{
     FetchCheck, FetchRefusal, IndexRedirects, TypeError, UpstreamCodec, UpstreamEntry,
     UpstreamIndex,
@@ -21,41 +22,88 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
 
-/// The largest registry tarball read (General's is a few MiB gzipped).
+/// The largest registry tarball read (General's: 12 MB).
 pub const MAX_REGISTRY: u64 = 128 << 20;
-/// The most bytes and members a registry tarball unpacks to (General's:
-/// 30 MB and 80 000 in December 2026), and for a small one the most in
-/// proportion to its size (General's: 2.5 bytes per byte).
-pub const MAX_REGISTRY_UNPACKED: u64 = 128 << 20;
-const MIN_UNPACKED: u64 = 64 << 20;
-const UNPACKED_PER_BYTE: u64 = 16;
-pub const MAX_REGISTRY_MEMBERS: usize = 500_000;
-/// Most bytes of the paths read of it (General's: 1.4 MB).
-const MAX_REGISTRY_PATHS: usize = 16 << 20;
-/// Largest `Registry.toml`, and most values and tables in it (General's:
-/// 1.4 MB, 90 521 and 15 088).
-const MAX_REGISTRY_TOML: usize = 8 << 20;
-const MAX_REGISTRY_VALUES: usize = 500_000;
-const MAX_REGISTRY_TABLES: usize = 100_000;
-/// Largest file of a package, and most values in it (General's: 46 KB and
-/// 4 485).
-const MAX_FILE: usize = 512 << 10;
-const MAX_FILE_VALUES: usize = 32_768;
-/// Most bytes and values parsed of packages' files in all, a file counted
-/// as often as a package names it (General's: 27 MB and 3.2 million).
-const MAX_PARSED: usize = 256 << 20;
-const MAX_VALUES: usize = 16_000_000;
-/// Most comparisons of a version with a range, and entries written for one
-/// (General's: 12.2 million).
-const MAX_STEPS: usize = 100_000_000;
-/// The memory a parsed registry's entries may take, about: a dependency
-/// is written once for a range of versions and kept for each, so a few
-/// lines can stand for gigabytes. In all (General's: 0.9 GiB), and for a
-/// small registry in proportion to its tarball (General's: 78 bytes per
-/// byte).
-const MAX_KEPT: usize = 2 << 30;
-const MIN_KEPT: usize = 64 << 20;
-const KEPT_PER_BYTE: usize = 256;
+
+/// What reading a registry may take. The figures named are General's of
+/// December 2026. An operator raises them all with one setting
+/// ([`Limits::within`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The memory the entries of a parsed registry may take, about, in
+    /// bytes. A dependency is written once for a range of versions and
+    /// kept for each, so a few lines can stand for gigabytes. 0.9 GiB.
+    pub kept: usize,
+    /// Members of the tarball, and what their data unpacks to: 79 781 and
+    /// 30 MB.
+    pub members: usize,
+    pub unpacked: u64,
+    /// The paths of the files read of it, in bytes: 1.4 MB.
+    pub paths: usize,
+    /// `Registry.toml`, in bytes, parts and tables: 1.4 MB, 377 206 and
+    /// 15 088.
+    pub registry: usize,
+    pub registry_parts: usize,
+    pub registry_tables: usize,
+    /// One file of a package, the same: 46 KB, 13 948 and 2 376.
+    pub file: usize,
+    pub file_parts: usize,
+    pub file_tables: usize,
+    /// What is parsed of packages' files in all, in bytes and parts, a
+    /// file counted as often as a package names it: 27 MB and 9.5 million.
+    pub parsed: usize,
+    pub parsed_parts: usize,
+    /// Comparisons of a version with a range, and entries written for one:
+    /// 12.2 million.
+    pub steps: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            kept: 2 << 30,
+            members: 500_000,
+            unpacked: 128 << 20,
+            paths: 16 << 20,
+            registry: 8 << 20,
+            registry_parts: 2_000_000,
+            registry_tables: 100_000,
+            file: 512 << 10,
+            file_parts: 100_000,
+            file_tables: 16_384,
+            parsed: 256 << 20,
+            parsed_parts: 64_000_000,
+            steps: 100_000_000,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits for entries of about `kept` bytes: the others grow as it
+    /// does past the default, and never get smaller.
+    pub fn within(kept: u64) -> Self {
+        let d = Self::default();
+        let kept = usize::try_from(kept).unwrap_or(usize::MAX);
+        let times = kept.div_ceil(d.kept).max(1);
+        let more = |n: usize| n.saturating_mul(times);
+        Self {
+            kept,
+            members: more(d.members),
+            unpacked: d.unpacked.saturating_mul(times as u64),
+            paths: more(d.paths),
+            registry: more(d.registry),
+            registry_parts: more(d.registry_parts),
+            registry_tables: more(d.registry_tables),
+            file: more(d.file),
+            file_parts: more(d.file_parts),
+            file_tables: more(d.file_tables),
+            parsed: more(d.parsed),
+            parsed_parts: more(d.parsed_parts),
+            steps: more(d.steps),
+        }
+    }
+}
+
 /// What a version and one entry of it take besides their text, about.
 const VERSION_SIZE: usize = 2048;
 const ENTRY_SIZE: usize = 128;
@@ -74,40 +122,57 @@ fn bad(m: impl Into<String>) -> TypeError {
     )
 }
 
+/// A registry past one of its [`Limits`].
+fn too_large(what: impl std::fmt::Display) -> TypeError {
+    bad(format!(
+        "the registry is too large: {what} (`[proxy] max_index` raises the limits)"
+    ))
+}
+
 /// What is still allowed of one registry.
 struct Budget {
+    limits: Limits,
     parsed: usize,
-    values: usize,
+    parts: usize,
     steps: usize,
     kept: usize,
 }
 
 fn spend(left: &mut usize, n: usize, what: &str) -> Result<(), TypeError> {
-    *left = left
-        .checked_sub(n)
-        .ok_or_else(|| bad(format!("the registry is too large: {what}")))?;
+    *left = left.checked_sub(n).ok_or_else(|| too_large(what))?;
     Ok(())
 }
 
 impl Budget {
-    fn new(body: usize) -> Self {
+    fn new(limits: Limits) -> Self {
         Self {
-            parsed: MAX_PARSED,
-            values: MAX_VALUES,
-            steps: MAX_STEPS,
-            kept: MAX_KEPT.min(MIN_KEPT.saturating_add(body.saturating_mul(KEPT_PER_BYTE))),
+            limits,
+            parsed: limits.parsed,
+            parts: limits.parsed_parts,
+            steps: limits.steps,
+            kept: limits.kept,
         }
     }
 
     /// One file of a package, parsed.
     fn parse(&mut self, path: &str, text: &str) -> Result<toml::Table, TypeError> {
-        spend(&mut self.parsed, text.len(), "its packages' files")?;
+        let toml = bounds::Toml::of(text);
         spend(
-            &mut self.values,
-            bounds::marks(text),
-            "the values in its packages' files",
+            &mut self.parsed,
+            text.len(),
+            "the bytes of its packages' files",
         )?;
-        bounds::toml(text, MAX_FILE_VALUES).map_err(|e| bad(format!("{path}: {e}")))
+        spend(
+            &mut self.parts,
+            toml.tokens,
+            "the parts of its packages' files",
+        )?;
+        toml.within(bounds::Toml {
+            tokens: self.limits.file_parts,
+            tables: self.limits.file_tables,
+        })
+        .map_err(|e| too_large(format!("{path}: {e}")))?;
+        bounds::parse(text).map_err(|e| bad(format!("{path}: {e}")))
     }
 
     fn work(&mut self, n: usize) -> Result<(), TypeError> {
@@ -247,62 +312,51 @@ fn is_read(path: &str) -> bool {
 
 /// The text files of a gzipped registry tarball that are read, by path
 /// (`./` dropped).
-fn unpack(body: &[u8]) -> Result<BTreeMap<String, String>, TypeError> {
-    let most = MAX_REGISTRY_UNPACKED
-        .min(MIN_UNPACKED.saturating_add((body.len() as u64).saturating_mul(UNPACKED_PER_BYTE)));
-    let gz = flate2::read::MultiGzDecoder::new(body);
-    let (meter, reader) = bounds::Meter::new(gz, MAX_REGISTRY_MEMBERS, most);
-    let mut ar = tar::Archive::new(reader);
+fn unpack(body: &[u8], limits: &Limits) -> Result<BTreeMap<String, String>, TypeError> {
     let mut out = BTreeMap::new();
-    let (mut size, mut members, mut paths) = (0u64, 0usize, 0usize);
-    let mut unread = 0;
-    let mut entries = ar
-        .entries()
-        .map_err(|e| bad(format!("not a registry tarball: {e}")))?;
-    while let Some(e) = meter.next(&mut entries, unread) {
-        let mut e = e.map_err(|e| bad(format!("not a registry tarball: {e}")))?;
-        members += 1;
-        if members > MAX_REGISTRY_MEMBERS {
-            return Err(bad("the registry tarball has too many members"));
-        }
-        unread = e.size();
+    let mut paths = 0usize;
+    bounds::members(body, limits.members, limits.unpacked, |e| {
         if !matches!(
             e.header().entry_type(),
             tar::EntryType::Regular | tar::EntryType::Continuous
         ) {
-            continue;
-        }
-        size = size.saturating_add(e.size());
-        if size > most {
-            return Err(bad("the registry tarball unpacks too large"));
+            return Ok(());
         }
         let path = String::from_utf8_lossy(&e.path_bytes()).into_owned();
         let path = path.trim_start_matches("./");
         if !is_read(path) {
-            continue;
+            return Ok(());
         }
         paths += path.len();
-        if path.len() > tree::MAX_PATH || paths > MAX_REGISTRY_PATHS {
-            return Err(bad("the paths of the registry tarball are too long"));
+        if path.len() > tree::MAX_PATH || paths > limits.paths {
+            return Err(over("the paths of its files"));
         }
         let largest = if path == "Registry.toml" {
-            MAX_REGISTRY_TOML
+            limits.registry
         } else {
-            MAX_FILE
+            limits.file
         };
-        if e.size() > largest as u64 {
-            return Err(bad(format!(
-                "the registry is too large: {path} is of more than {largest} bytes"
-            )));
+        let mut text = Vec::new();
+        // One byte more than it may have, whatever its header says.
+        e.take(largest as u64 + 1)
+            .read_to_end(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() > largest {
+            return Err(over(format!("{path} is of more than {largest} bytes")));
         }
-        unread = 0;
-        let mut text = Vec::with_capacity(e.size() as usize);
-        e.read_to_end(&mut text)
-            .map_err(|e| bad(format!("not a registry tarball: {e}")))?;
+        text.shrink_to_fit();
         if let Ok(text) = String::from_utf8(text) {
             out.insert(path.to_owned(), text);
         }
-    }
+        Ok(())
+    })
+    .map_err(|e| {
+        if e.limit {
+            too_large(e.why)
+        } else {
+            bad(format!("the registry tarball: {}", e.why))
+        }
+    })?;
     Ok(out)
 }
 
@@ -334,7 +388,7 @@ fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
 
 /// Parses a registry tarball into the entries of every version it lists.
 pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
-    parse_registry_pinned(body, None).map(|(index, _)| index)
+    parse_registry_pinned(body, None, &Limits::default()).map(|(index, _)| index)
 }
 
 /// [`parse_registry`], and the registry's identity as a proxy's sync
@@ -342,23 +396,25 @@ pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
 /// F370). `pinned` is the record kept already: a registry of another UUID
 /// is refused (`julia.bad_registry`), since a proxy mirrors one registry
 /// for good (Pkg keeps a registry by its UUID; mirroring another takes a
-/// new proxy). Its name follows the upstream.
+/// new proxy). Its name follows the upstream. A registry past `limits` is
+/// refused the same way.
 pub fn parse_registry_pinned(
     body: &[u8],
     pinned: Option<&Value>,
+    limits: &Limits,
 ) -> Result<(UpstreamIndex, Value), TypeError> {
-    let files = unpack(body)?;
+    let files = unpack(body, limits)?;
     let reg = files
         .get("Registry.toml")
         .ok_or_else(|| bad("the registry tarball has no Registry.toml"))?;
-    if bounds::tables(reg) > MAX_REGISTRY_TABLES {
-        return Err(bad(format!(
-            "the registry is too large: Registry.toml holds more than {MAX_REGISTRY_TABLES} tables"
-        )));
-    }
-    let reg =
-        bounds::toml(reg, MAX_REGISTRY_VALUES).map_err(|e| bad(format!("Registry.toml: {e}")))?;
-    let mut budget = Budget::new(body.len());
+    bounds::Toml::of(reg)
+        .within(bounds::Toml {
+            tokens: limits.registry_parts,
+            tables: limits.registry_tables,
+        })
+        .map_err(|e| too_large(format!("Registry.toml: {e}")))?;
+    let reg = bounds::parse(reg).map_err(|e| bad(format!("Registry.toml: {e}")))?;
+    let mut budget = Budget::new(*limits);
     let id = identity(&reg)?;
     if let Some(was) = pinned.and_then(|p| p["registry"]["uuid"].as_str())
         && id["uuid"].as_str() != Some(was)
@@ -622,14 +678,16 @@ impl UpstreamCodec for PkgServer {
 
     /// The registry's identity goes with the sync record, and a registry
     /// of another UUID than the one recorded is refused (code review 9.2
-    /// F370).
+    /// F370), as is one past the [`Limits`] of `most`.
     fn parse_index_meta(
         &self,
         _url: &str,
         body: &[u8],
         pinned: Option<&Value>,
+        most: u64,
     ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
-        parse_registry_pinned(body, pinned).map(|(index, record)| (index, Some(record)))
+        parse_registry_pinned(body, pinned, &Limits::within(most))
+            .map(|(index, record)| (index, Some(record)))
     }
 
     fn max_doc(&self) -> Option<u64> {
@@ -778,7 +836,7 @@ mod tests {
             )])
         };
         let (_, record) = PkgServer
-            .parse_index_meta("u", &reg("General", general), None)
+            .parse_index_meta("u", &reg("General", general), None, 2 << 30)
             .unwrap();
         let record = record.unwrap();
         assert_eq!(
@@ -786,12 +844,12 @@ mod tests {
             json!({ "registry": { "uuid": general, "name": "General" } })
         );
         let e = PkgServer
-            .parse_index_meta("u", &reg("General", other), Some(&record))
+            .parse_index_meta("u", &reg("General", other), Some(&record), 2 << 30)
             .unwrap_err();
         assert_eq!(e.code, "julia.bad_registry");
         assert!(e.message.contains(other), "{}", e.message);
         let (_, renamed) = PkgServer
-            .parse_index_meta("u", &reg("General2", general), Some(&record))
+            .parse_index_meta("u", &reg("General2", general), Some(&record), 2 << 30)
             .unwrap();
         assert_eq!(renamed.unwrap()["registry"]["name"], "General2");
     }

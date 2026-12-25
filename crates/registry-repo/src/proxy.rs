@@ -65,6 +65,9 @@ pub struct ProxyConfig {
     pub metadata_ttl: Duration,
     /// The largest upstream document read.
     pub max_doc: u64,
+    /// About the most memory the entries of one upstream index may take,
+    /// for a type that bounds it (`[proxy] max_index`; Julia).
+    pub max_index: u64,
     /// The shortest metadata refresh and sync cadence a repository may
     /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
     pub min_metadata_refresh: Duration,
@@ -75,6 +78,9 @@ pub struct ProxyConfig {
     pub type_timings: std::collections::BTreeMap<String, TypeTimings>,
 }
 
+/// The default of `[proxy] max_index`.
+pub const DEFAULT_MAX_INDEX: u64 = 2 << 30;
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
@@ -84,6 +90,7 @@ impl Default for ProxyConfig {
             follow_interval: Duration::from_millis(250),
             metadata_ttl: Duration::from_secs(300),
             max_doc: 16 << 20,
+            max_index: DEFAULT_MAX_INDEX,
             min_metadata_refresh: Duration::from_secs(60),
             min_sync: Duration::from_secs(3600),
             type_timings: std::collections::BTreeMap::new(),
@@ -851,8 +858,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 // Off the async runtime (code review 9.2 F346): a whole
                 // registry parses for seconds.
                 let (pt, purl, pin) = (t.clone(), url.clone(), pinned.clone());
+                let most = self.proxy.max_index;
                 let (parsed, meta) = tokio::task::spawn_blocking(move || {
-                    crate::proxy::codec(&pt).map(|c| c.parse_index_meta(&purl, &body, pin.as_ref()))
+                    crate::proxy::codec(&pt)
+                        .map(|c| c.parse_index_meta(&purl, &body, pin.as_ref(), most))
                 })
                 .await
                 .map_err(|e| unreachable(&url, e))??

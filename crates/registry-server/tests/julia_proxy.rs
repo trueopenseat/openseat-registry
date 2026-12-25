@@ -1028,7 +1028,9 @@ async fn a_fetched_tree_of_a_deep_path_is_refused() {
 async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
     for b in backends() {
         let g = general().await;
-        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        // A small limit, which General's fixture is well within.
+        let scanners = format!("[proxy]\nmax_index = \"16MiB\"\n{}", julia::scanner());
+        let (reg, _clock) = start(b, &scanners, registry_types::time::now_ms()).await;
         let _scan = julia::scanner_for(&reg);
         julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
         let before = julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
@@ -1041,10 +1043,10 @@ async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
         ));
         files.insert("Registry.toml".into(), text.into_bytes());
         let tree = "0123456789abcdef0123456789abcdef01234567";
-        let versions: String = (0..1_500)
+        let versions: String = (0..500)
             .map(|i| format!("[\"1.0.{i}\"]\ngit-tree-sha1 = \"{tree}\"\n"))
             .collect();
-        let deps: String = (0..1_500).map(|i| format!("D{i} = \"{big}\"\n")).collect();
+        let deps: String = (0..500).map(|i| format!("D{i} = \"{big}\"\n")).collect();
         files.insert("B/Big/Versions.toml".into(), versions.into_bytes());
         files.insert(
             "B/Big/Deps.toml".into(),
@@ -1060,11 +1062,22 @@ async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
             assert!(
                 detail["type_message"]
                     .as_str()
-                    .is_some_and(|m| m.contains("too large")),
+                    .is_some_and(|m| m.contains("`[proxy] max_index` raises")),
                 "{b:?}: {detail}"
             );
         }
-        reg.settle().await;
+        // Where an operator sees a failing sync: the job's error.
+        // The new proxy's creation queued its first sync.
+        let mut said = serde_json::Value::Null;
+        for _ in 0..600 {
+            let jobs = reg.jobs("proxy.sync").await;
+            said = json!(jobs.iter().map(|j| &j["last_error"]).collect::<Vec<_>>());
+            if said.to_string().contains("max_index") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(said.to_string().contains("max_index"), "{b:?}: {said}");
         let after = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
             .await
             .unwrap();

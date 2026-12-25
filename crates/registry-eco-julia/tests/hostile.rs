@@ -8,9 +8,11 @@
 
 use flate2::write::GzEncoder;
 use registry_eco_julia::fixture::{self, Pkg};
+use registry_eco_julia::upstream::Limits;
 use registry_eco_julia::{JuliaType, tree, upstream};
 use registry_repo::types::*;
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::process::Command;
 use tar::EntryType;
 
@@ -47,6 +49,29 @@ impl Tar {
         let body = Repeat(whole.as_bytes(), 0);
         self.member(EntryType::new(extension), "././@LongLink", len, body);
         self.member(kind, "short", 0, std::io::empty());
+    }
+
+    fn link(&mut self, name: &str, target: &str) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(EntryType::Link);
+        h.set_mode(0o644);
+        h.set_size(0);
+        self.0.append_link(&mut h, name, target).unwrap();
+    }
+
+    /// A sparse member of 8 GiB, none of which is in the tarball.
+    fn sparse(&mut self) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(EntryType::GNUSparse);
+        h.set_mode(0o644);
+        h.set_size(0);
+        let gnu = h.as_gnu_mut().unwrap();
+        gnu.name[0] = b's';
+        gnu.sparse[0].offset.copy_from_slice(b"77777777777\0");
+        gnu.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+        gnu.realsize.copy_from_slice(b"77777777777\0");
+        h.set_cksum();
+        self.0.append(&h, std::io::empty()).unwrap();
     }
 
     fn file(&mut self, name: &str, text: &str) {
@@ -144,7 +169,7 @@ fn take_in(bytes: Vec<u8>) -> Result<(), String> {
     let t = JuliaType::new();
     let uploaded = t.validate(&client, &archive).map(drop);
     let proxied = t.validate(&fetched, &archive).map(drop);
-    uploaded.and(proxied).map_err(|e| e.code)
+    uploaded.and(proxied).map_err(|e| e.message)
 }
 
 /// The check of a file as a proxy streams it from its upstream.
@@ -165,46 +190,52 @@ fn stream(bytes: &[u8]) -> Result<(), String> {
 fn read_registry(bytes: &[u8]) -> Result<(), String> {
     upstream::parse_registry(bytes)
         .map(drop)
-        .map_err(|e| e.code)
+        .map_err(|e| e.message)
 }
 
-type Case = (&'static str, usize, fn() -> Result<(), String>);
+type Case = (
+    &'static str,
+    usize,
+    &'static str,
+    fn() -> Result<(), String>,
+);
 
-/// Every case: its name, the most MiB it may take, and what takes it in.
+/// Every case: its name, the most MiB it may take, what the refusal says,
+/// and what takes it in.
 /// All are refused, for what they are or (those read whole) for what they
 /// lack.
 const CASES: &[Case] = &[
     // Depth: a tree's nodes were hashed, compared and freed by recursion.
-    ("a deep file", 64, || {
+    ("a deep file", 64, "longer than", || {
         take_in(package(b'L', "a/", 100_001, EntryType::Regular))
     }),
-    ("a deep directory", 64, || {
+    ("a deep directory", 64, "longer than", || {
         take_in(package(b'L', "a/", 100_000, EntryType::Directory))
     }),
-    ("a deep file, fetched", 64, || {
+    ("a deep file, fetched", 64, "longer than", || {
         stream(&package(b'L', "a/", 100_001, EntryType::Regular))
     }),
-    ("a deep registry tree", 64, || {
+    ("a deep registry tree", 64, "longer than", || {
         let path = format!("{}a", "a/".repeat(50_000));
         tree::tree_of_files([(path.as_str(), tree::MODE_FILE, b"".as_slice())]).map(drop)
     }),
-    ("deep values", 64, || {
-        take_in(project(&format!("x = {}", "[".repeat(200_000))))
+    ("deep values", 64, "tables", || {
+        take_in(project(&format!("x = {}", "[".repeat(10_000))))
     }),
     // Memory: one long name, and many.
-    ("a long name", 64, || {
+    ("a long name", 64, "headers", || {
         take_in(package(b'L', "a", 256 * MIB, EntryType::Regular))
     }),
-    ("a long name, fetched", 64, || {
+    ("a long name, fetched", 64, "headers", || {
         stream(&package(b'L', "a", 256 * MIB, EntryType::Regular))
     }),
-    ("a long link", 64, || {
+    ("a long link", 64, "headers", || {
         take_in(package(b'K', "a", 256 * MIB, EntryType::Symlink))
     }),
-    ("a long pax header", 64, || {
+    ("a long pax header", 64, "headers", || {
         take_in(package(b'x', "a", 256 * MIB, EntryType::Regular))
     }),
-    ("many long names", 128, || {
+    ("many long names", 128, "directories", || {
         let mut t = Tar::new();
         for i in 0..50_000 {
             let unit = format!("{i:0>200}/");
@@ -212,7 +243,7 @@ const CASES: &[Case] = &[
         }
         take_in(t.done())
     }),
-    ("many directories", 96, || {
+    ("many directories", 96, "50000 directories", || {
         let mut t = Tar::new();
         for i in 0..20_000 {
             let path = format!("{i}{}", "/a".repeat(100));
@@ -220,67 +251,126 @@ const CASES: &[Case] = &[
         }
         take_in(t.done())
     }),
+    ("directories of long names", 96, "headers", || {
+        let mut t = Tar::new();
+        let rest = "\u{130}".repeat(2_000);
+        for i in 0..20_000 {
+            let name = format!("{i:05}{rest}");
+            t.long(b'L', &name, name.len(), EntryType::Directory);
+        }
+        take_in(t.done())
+    }),
+    ("many large headers", 64, "headers", || {
+        let mut t = Tar::new();
+        let record = format!("100 comment={}\n", "x".repeat(87)).repeat(2_000);
+        for i in 0..200 {
+            let bytes = record.as_bytes();
+            t.member(EntryType::XHeader, "pax", bytes.len(), bytes);
+            t.file(&format!("{i}"), "");
+        }
+        take_in(t.done())
+    }),
+    // Past one limit alone: 1,000 bytes of name need no large header.
+    ("many paths", 96, "bytes of paths", || {
+        let mut t = Tar::new();
+        for i in 0..20_000 {
+            t.long(b'L', &format!("{i:0>1000}"), 1_000, EntryType::Regular);
+        }
+        take_in(t.done())
+    }),
+    ("deep paths", 64, "deeper than", || {
+        take_in(package(b'L', "a/", 401, EntryType::Regular))
+    }),
+    ("many members", 96, "members", || {
+        let mut t = Tar::new();
+        for i in 0..100_001 {
+            t.file(&format!("{i}"), "");
+        }
+        take_in(t.done())
+    }),
+    ("many copies", 96, "unpacks to more", || {
+        let mut t = Tar::new();
+        t.member(EntryType::Regular, "a", 10 * MIB, std::io::repeat(b'a'));
+        for i in 0..110 {
+            t.link(&format!("b{i}"), "a");
+        }
+        take_in(t.done())
+    }),
+    ("a directory of much data", 64, "unpacks to more", || {
+        let mut t = Tar::new();
+        t.member(
+            EntryType::Directory,
+            "a",
+            1_100 * MIB,
+            std::io::repeat(b'a'),
+        );
+        take_in(t.done())
+    }),
     // A project file of tables in tables.
-    ("a project of deep keys", 64, || {
+    ("a project of deep keys", 64, "parts", || {
         take_in(project(&deep_keys(1_700)))
     }),
-    // A registry whose few lines stand for many entries.
-    ("every dependency in every version", 128, || {
-        let files = vec![
-            ("Versions.toml", versions(1_500)),
-            ("Deps.toml", deps(1_500)),
-        ];
-        read_registry(&one_package(files))
-    }),
-    ("one path for every package", 128, || {
-        let all: Vec<_> = (0..400).map(|i| (format!("P{i}"), "X".into())).collect();
-        let files = vec![
-            ("X/Versions.toml".to_owned(), versions(100)),
-            ("X/Deps.toml".to_owned(), deps(100)),
-        ];
-        read_registry(&registry(&all, files))
-    }),
-    ("a registry file of deep keys", 64, || {
-        read_registry(&one_package(vec![
-            ("Versions.toml", versions(1)),
-            ("Deps.toml", deep_keys(6_000)),
-        ]))
-    }),
-    ("a Registry.toml of deep keys", 64, || {
+    (
+        "a registry file of deep keys",
+        64,
+        "is of more than",
+        || {
+            read_registry(&one_package(vec![
+                ("Versions.toml", versions(1)),
+                ("Deps.toml", deep_keys(6_000)),
+            ]))
+        },
+    ),
+    ("a Registry.toml of deep keys", 64, "tables", || {
         let mut t = Tar::new();
         let head = format!("name = \"General\"\nuuid = \"{U}\"\n");
         t.file("Registry.toml", &(head + &deep_keys(9_000)));
         read_registry(&t.done())
     }),
     // As large as is read at all, or nearly.
-    ("a project of deep keys that is read", 64, || {
-        take_in(project(&(deep_keys(226) + "[compat]\njulia = \"no\"\n")))
+    ("a project of deep keys that is read", 64, "compat", || {
+        take_in(project(&(deep_keys(29) + "[compat]\njulia = \"no\"\n")))
     }),
-    ("a registry file of deep keys that is read", 128, || {
-        let keys = deep_keys(450) + &"[a]\n".repeat(2);
-        read_registry(&one_package(vec![
-            ("Versions.toml", versions(1)),
-            ("Deps.toml", keys),
-        ]))
-    }),
-    ("a Registry.toml of deep keys that is read", 192, || {
-        let mut t = Tar::new();
-        t.file("Registry.toml", &deep_keys(1_400));
-        read_registry(&t.done())
-    }),
-    ("a Registry.toml of values that is read", 192, || {
-        let mut t = Tar::new();
-        let values: String = (0..249_000).map(|i| format!("k{i}=1\n")).collect();
-        t.file("Registry.toml", &values);
-        read_registry(&t.done())
-    }),
-    ("a Registry.toml of lines", 64, || {
+    (
+        "a registry file of deep keys that is read",
+        128,
+        "Deps.toml: ",
+        || {
+            let keys = deep_keys(229) + &"[a]\n".repeat(2);
+            read_registry(&one_package(vec![
+                ("Versions.toml", versions(1)),
+                ("Deps.toml", keys),
+            ]))
+        },
+    ),
+    (
+        "a Registry.toml of deep keys that is read",
+        192,
+        "no uuid",
+        || {
+            let mut t = Tar::new();
+            t.file("Registry.toml", &deep_keys(1_400));
+            read_registry(&t.done())
+        },
+    ),
+    (
+        "a Registry.toml of values that is read",
+        192,
+        "no uuid",
+        || {
+            let mut t = Tar::new();
+            let values: String = (0..330_000).map(|i| format!("k{i}=1\n")).collect();
+            t.file("Registry.toml", &values);
+            read_registry(&t.done())
+        },
+    ),
+    ("a Registry.toml of lines", 64, "parts", || {
         let mut t = Tar::new();
         let lines = std::io::repeat(b'\n');
         t.member(EntryType::Regular, "Registry.toml", 8 * MIB, lines);
         read_registry(&t.done())
     }),
-    ("a registry of much text", 192, || {
+    ("a registry of much text", 224, "unpacks to more", || {
         let mut t = Tar::new();
         for i in 0..2_000 {
             let name = format!("X/{i}/Versions.toml");
@@ -288,10 +378,39 @@ const CASES: &[Case] = &[
         }
         read_registry(&t.done())
     }),
-    ("a registry's long name", 64, || {
+    // Signs that are no value, each a part to the parser.
+    ("a Registry.toml of brackets", 64, "parts", || {
+        let mut t = Tar::new();
+        t.file("Registry.toml", &"}".repeat(8 * MIB));
+        read_registry(&t.done())
+    }),
+    ("a Registry.toml of words", 64, "parts", || {
+        let mut t = Tar::new();
+        t.file("Registry.toml", &"a ".repeat(4 * MIB));
+        read_registry(&t.done())
+    }),
+    ("a Registry.toml of quotes", 64, "parts", || {
+        let mut t = Tar::new();
+        t.file("Registry.toml", &"\"\" ".repeat(2 * MIB));
+        read_registry(&t.done())
+    }),
+    // A header that claims 8 GiB of holes, and a long name behind it.
+    ("a registry's sparse member", 64, "Sparse", || {
+        let mut t = Tar::new();
+        t.sparse();
+        t.long(b'L', "a", 600 * MIB, EntryType::Regular);
+        read_registry(&t.done())
+    }),
+    ("a sparse member", 64, "Sparse", || {
+        let mut t = Tar::new();
+        t.sparse();
+        t.long(b'L', "a", 600 * MIB, EntryType::Regular);
+        take_in(t.done())
+    }),
+    ("a registry's long name", 64, "headers", || {
         read_registry(&package(b'L', "a", 256 * MIB, EntryType::Regular))
     }),
-    ("versions of one package", 64, || {
+    ("versions of one package", 64, "more than", || {
         read_registry(&one_package(vec![("Versions.toml", versions(60_000))]))
     }),
 ];
@@ -308,7 +427,7 @@ fn peak() -> usize {
 #[test]
 fn a_hostile_tarball_is_refused_within_its_bounds() {
     let mut broken = Vec::new();
-    for (case, most, _) in CASES {
+    for (case, most, ..) in CASES {
         // Within 2 GiB, whatever happens: a case that breaks its bound ends
         // its own process, not the machine.
         let out = Command::new("sh")
@@ -338,7 +457,7 @@ fn one_case() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
-    let (_, most, run) = CASES.iter().find(|(n, ..)| *n == case).unwrap();
+    let (_, most, why, run) = CASES.iter().find(|(n, ..)| *n == case).unwrap();
     let before = peak();
     let got = std::thread::Builder::new()
         .stack_size(2 * MIB)
@@ -349,7 +468,8 @@ fn one_case() {
     let took = peak() - before;
     println!("\n{case}: {took} KiB, {got:?}");
     assert!(took < most << 10, "{case}: {took} KiB, {got:?}");
-    assert!(got.is_err(), "{case} was taken");
+    let said = got.expect_err("refused");
+    assert!(said.contains(why), "{case}: {said}");
 }
 
 /// What the bounds must leave alone: deep and wide, but as packages are.
@@ -374,12 +494,190 @@ fn an_ordinary_tarball_is_within_the_bounds() {
     assert_eq!(upstream::parse_registry(&body).unwrap()["X"].len(), 2_000);
 }
 
+/// A company's registry: many versions, each with many dependencies.
+/// Versions only accumulate, so what is refused here stops a proxy for
+/// good.
+#[test]
+fn a_registry_of_many_versions_and_dependencies_is_read() {
+    let all: Vec<_> = (0..100)
+        .map(|i| (format!("P{i}"), format!("P/P{i}")))
+        .collect();
+    let files = all.iter().flat_map(|(_, path)| {
+        let compat: String = (0..35).map(|i| format!("D{i} = \"1\"\n")).collect();
+        [
+            (format!("{path}/Versions.toml"), versions(200)),
+            (format!("{path}/Deps.toml"), deps(35)),
+            (format!("{path}/Compat.toml"), format!("[\"*\"]\n{compat}")),
+        ]
+    });
+    let index = upstream::parse_registry(&registry(&all, files.collect())).unwrap();
+    assert_eq!(index.values().map(Vec::len).sum::<usize>(), 20_000);
+}
+
+/// What `limits` says to a registry of 3 packages, 40 versions of each and
+/// 10 dependencies in every version.
+fn small_registry(limits: &Limits) -> Result<(), String> {
+    let all: Vec<_> = (0..3)
+        .map(|i| (format!("P{i}"), format!("P/P{i}")))
+        .collect();
+    let files = all.iter().flat_map(|(_, path)| {
+        [
+            (format!("{path}/Versions.toml"), versions(40)),
+            (format!("{path}/Deps.toml"), deps(10)),
+        ]
+    });
+    let body = registry(&all, files.collect());
+    match upstream::parse_registry_pinned(&body, None, limits) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            assert_eq!(e.code, "julia.bad_registry");
+            Err(e.message)
+        }
+    }
+}
+
+type Limit = (&'static str, usize, fn(&mut Limits) -> &mut usize);
+
+/// Each limit, with what General takes of it (December 2026).
+const LIMITS: &[Limit] = &[
+    ("what it says of every version", 949_000_000, |l| {
+        &mut l.kept
+    }),
+    ("members", 79_781, |l| &mut l.members),
+    ("paths", 1_374_219, |l| &mut l.paths),
+    ("Registry.toml is of more than", 1_396_206, |l| {
+        &mut l.registry
+    }),
+    ("Registry.toml: it has more than", 377_206, |l| {
+        &mut l.registry_parts
+    }),
+    ("Registry.toml: it holds more than", 15_088, |l| {
+        &mut l.registry_tables
+    }),
+    ("Versions.toml is of more than", 45_607, |l| &mut l.file),
+    ("Versions.toml: it has more than", 13_948, |l| {
+        &mut l.file_parts
+    }),
+    ("Versions.toml: it holds more than", 2_376, |l| {
+        &mut l.file_tables
+    }),
+    ("the bytes of its packages' files", 26_794_261, |l| {
+        &mut l.parsed
+    }),
+    ("the parts of its packages' files", 9_499_374, |l| {
+        &mut l.parsed_parts
+    }),
+    ("the ranges of its packages' versions", 12_203_197, |l| {
+        &mut l.steps
+    }),
+];
+
+/// Every limit holds, at the figure it is set to: a registry that takes
+/// one more is refused with the limit's name and the setting that raises
+/// it. The defaults leave General at least twice its size, and at most 40
+/// times.
+#[test]
+fn every_limit_of_a_registry_holds() {
+    let open = Limits::default();
+    for (what, general, field) in LIMITS {
+        let mut limits = open;
+        let default = *field(&mut limits);
+        assert!(default >= general * 2, "{what}: {default} for {general}");
+        assert!(default <= general * 40, "{what}: {default} for {general}");
+        // The least that takes the registry.
+        let (mut refused, mut taken) = (0, default);
+        while taken - refused > 1 {
+            let mid = refused + (taken - refused) / 2;
+            *field(&mut limits) = mid;
+            match small_registry(&limits) {
+                Ok(()) => taken = mid,
+                Err(_) => refused = mid,
+            }
+        }
+        *field(&mut limits) = refused;
+        let e = small_registry(&limits).unwrap_err();
+        assert!(e.contains(what), "{what}: {e}");
+        assert!(e.contains("`[proxy] max_index`"), "{what}: {e}");
+        assert!(refused > 0, "{what}: nothing counted");
+        *field(&mut limits) = taken;
+        assert_eq!(small_registry(&limits), Ok(()), "{what}");
+    }
+    let mut limits = open;
+    assert!((60_906_166..=40 * 30_453_083).contains(&limits.unpacked));
+    limits.unpacked = 5_000;
+    let e = small_registry(&limits).unwrap_err();
+    assert!(e.contains("unpacks to more than 5000 bytes"), "{e}");
+}
+
+/// One setting raises them all, and none gets smaller with it.
+#[test]
+fn one_setting_raises_every_limit() {
+    let base = Limits::default();
+    assert_eq!(Limits::within(base.kept as u64), base);
+    let (mut four, mut small) = (Limits::within(8 << 30), Limits::within(1 << 20));
+    for (what, _, field) in LIMITS {
+        let default = *field(&mut Limits::default());
+        assert_eq!(*field(&mut four), default * 4, "{what}");
+        let want = if default == base.kept {
+            1 << 20
+        } else {
+            default
+        };
+        assert_eq!(*field(&mut small), want, "{what}");
+    }
+    assert_eq!(four.unpacked, base.unpacked * 4);
+    assert_eq!(small.unpacked, base.unpacked);
+}
+
 /// The registry a proxy mirrors most, when a copy is at hand:
 /// `JULIA_REGISTRY=/path/to/registry.tar.gz cargo test … -- --ignored`.
 #[test]
 #[ignore = "takes a real registry's tarball"]
 fn a_real_registry_is_within_the_bounds() {
     let body = std::fs::read(std::env::var("JULIA_REGISTRY").unwrap()).unwrap();
+    let before = peak();
+    let index = upstream::parse_registry(&body).unwrap();
+    let versions: usize = index.values().map(Vec::len).sum();
+    let took = (peak() - before) >> 10;
+    println!("{} packages, {versions} versions: {took} MiB", index.len());
+}
+
+/// The same, grown to twice its packages: every file is there again under
+/// another name and UUID.
+#[test]
+#[ignore = "takes a real registry's tarball"]
+fn a_real_registry_grown_twice_is_within_the_bounds() {
+    let body = std::fs::read(std::env::var("JULIA_REGISTRY").unwrap()).unwrap();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(&body[..]));
+    for e in ar.entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().to_string_lossy().into_owned();
+        let mut text = String::new();
+        e.read_to_string(&mut text).unwrap();
+        files.insert(path.trim_start_matches("./").to_owned(), text);
+    }
+    let mut reg = files.remove("Registry.toml").unwrap();
+    let again: String = reg
+        .lines()
+        .filter(|l| l.contains(" = { name = \""))
+        .map(|l| {
+            let l = l.replacen(", path = \"", ", path = \"Z/", 1);
+            let (id, rest) = l.split_once(" = { name = \"").unwrap();
+            // Another UUID, as its first digit is turned round.
+            let first = u8::from_str_radix(&id[..1], 16).unwrap() ^ 8;
+            format!("{first:x}{} = {{ name = \"Z{rest}\n", &id[1..])
+        })
+        .collect();
+    reg.push_str(&again);
+    let mut t = Tar::new();
+    t.file("Registry.toml", &reg);
+    for (path, text) in &files {
+        t.file(path, text);
+        t.file(&format!("Z/{path}"), text);
+    }
+    let body = t.done();
+    drop(files);
     let before = peak();
     let index = upstream::parse_registry(&body).unwrap();
     let versions: usize = index.values().map(Vec::len).sum();
