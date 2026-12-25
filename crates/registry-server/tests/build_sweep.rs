@@ -136,8 +136,7 @@ async fn without_sweep_nothing_is_swept() {
 /// Test 19: with `sweep`, day by day. The first walk asks for every listed
 /// package's current file, once each and nothing else of the upstream; the
 /// next wants each one's build in the last band. A package that is built,
-/// failed or served by an import is not queued again on any later day, and
-/// one the upstream no longer lists is not wanted.
+/// failed or served by an import is not queued again on any later day.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_listed_package_without_a_binary_is_wanted_once() {
     for b in backends() {
@@ -575,6 +574,96 @@ async fn a_walk_goes_on_where_it_was() {
         let s = walked(&reg, "2030-03-01").await;
         assert_eq!((s.looked, s.fetched), (120, 1), "each name once: {s:?}");
         assert_eq!(s.after.as_deref(), Some("many119"));
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Rule 9: a package the upstream no longer lists is not wanted, though the
+/// proxy still knows its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_the_upstream_delisted_is_not_wanted() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("gone", "1.0", "");
+        up.add_package("kept", "1.0", "");
+        let (reg, clock, off) = start(b, OFF, &up).await;
+        let repo = reg
+            .admin_get("/api/v1/orgs/default/repos/cran")
+            .await
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Known, then read again without it.
+        let known = async |reg: &Reg| {
+            let store = &reg.state().store;
+            let files = registry_store::UpstreamRepo::upstream_files(store, repo, "gone")
+                .await
+                .unwrap();
+            files
+                .iter()
+                .map(|f| f.announced.yanked.is_some() || f.meta["archived"] == true)
+                .collect::<Vec<bool>>()
+        };
+        let until = async |reg: &Reg, want: &[bool]| {
+            let end = Instant::now() + WAIT;
+            while known(reg).await != want {
+                assert!(Instant::now() < end, "{:?}", known(reg).await);
+                tick(reg).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        until(&reg, &[false]).await;
+        // That sync ended: it is stamped with the clock's time at its end.
+        let synced = async || {
+            let store = &reg.state().store;
+            registry_store::UpstreamRepo::upstream_checked_at(store, repo, "")
+                .await
+                .unwrap()
+                .is_some()
+        };
+        let end = Instant::now() + WAIT;
+        while !synced().await {
+            assert!(Instant::now() < end, "the first sync never ended");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        up.delist("gone");
+        clock.set(t0() + 2 * sched::DAY_MS);
+        until(&reg, &[true]).await;
+        let reg = reg
+            .restart_clocked(&off.replace(OFF, ON), clock.clone())
+            .await;
+        let s = walked(&reg, "2030-03-03").await;
+        assert_eq!((s.looked, s.fetched), (2, 1));
+        assert_eq!((up.file_hits("kept"), up.file_hits("gone")), (1, 0));
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// A file whose fetch is given up is not asked for again the next day, but
+/// a week later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_given_up_is_asked_for_a_week_later() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("broken", "1.0", "");
+        up.swap_file("broken", "1.0", b"not what the index says".to_vec());
+        let (reg, clock, _) = start(b, ON, &up).await;
+        assert_eq!(walked(&reg, "2030-03-01").await.fetched, 1);
+        let fetch = reg.jobs("proxy.fetch").await;
+        assert_eq!(fetch.len(), 1);
+        assert_eq!(fetch[0]["state"], "dead", "{fetch:#?}");
+        let hits = up.file_hits("broken");
+        assert!(hits > 0);
+        for day in ["2030-03-02", "2030-03-07"] {
+            assert_eq!(next_day(&reg, &clock, day).await.fetched, 0);
+        }
+        assert_eq!(up.file_hits("broken"), hits);
+        assert_eq!(next_day(&reg, &clock, "2030-03-09").await.fetched, 1);
+        assert!(up.file_hits("broken") > hits);
         reg.stop().await;
         up.stop();
     }

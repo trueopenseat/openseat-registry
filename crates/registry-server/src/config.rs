@@ -2214,7 +2214,10 @@ mod tests {
             "never on by default"
         );
         assert_eq!(d.sweep_prefetch, 1_000);
-        assert_eq!(refused_key("[build]\npolicy = [\"all\"]\n"), "build.policy");
+        assert_eq!(
+            refused_key("[build]\npolicy = [\"all\"]\n"),
+            "build.policy[0]"
+        );
     }
 
     /// Story 6.3 review F421: the ranked tier's prefetch bound and its

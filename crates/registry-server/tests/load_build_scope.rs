@@ -193,7 +193,7 @@ fn imports(i: usize, packages: usize) -> Vec<usize> {
         usize::try_from((x >> 17) % below as u64).unwrap()
     };
     let mut out: Vec<usize> = if i < hubs {
-        (0..usize::from(i % 4 != 0) + usize::from(i % 8 == 7))
+        (0..usize::from(!i.is_multiple_of(4)) + usize::from(i % 8 == 7))
             .map(|j| pick(j, i))
             .collect()
     } else {

@@ -395,7 +395,7 @@ pub enum SweptFile {
     NotListed,
     /// Listed, and nothing here has decided on it: the job that would fetch
     /// it, at pre-scan priority.
-    Missing(registry_store::NewJob),
+    Missing(Box<registry_store::NewJob>),
     /// The current decision of the listed file, in whatever state.
     Held(registry_types::id::DecisionId),
 }
@@ -1985,14 +1985,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?;
         Ok(match held {
             Some(d) => SweptFile::Held(d.id),
-            None => SweptFile::Missing(fetch_job(
+            None => SweptFile::Missing(Box::new(fetch_job(
                 repo.id,
                 &f.package,
                 &f.version,
                 &f.filename,
                 priority::PRESCAN,
                 Source::Prescan.as_str(),
-            )),
+            ))),
         })
     }
 

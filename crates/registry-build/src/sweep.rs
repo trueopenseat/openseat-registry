@@ -225,7 +225,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     if state.fetched < self.cfg.sweep_prefetch
                         && self.may_ask(&fetch.idempotency_key).await?
                     {
-                        ob.job(fetch);
+                        ob.job(*fetch);
                         state.fetched += 1;
                         fetches += 1;
                     }
