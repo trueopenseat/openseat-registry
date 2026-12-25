@@ -187,9 +187,23 @@
   are not built again; the provenance of one built before this release lists
   the package's own system requirements only, which is what was installed.
   Runners need no upgrade.
+- **A Starlark script whose text nests more than 1000 deep is refused.** Such
+  a script could end the server. It is refused like any script that does not
+  parse, for a repository type and for a policy. What counts, and what to
+  write instead of a very long `or`, `+` or `elif`, is in the extension
+  guide (`openseat-registry ext guide`, "Rules that keep a type safe"). A
+  stored type script that is refused at the start is replaced by the bundled
+  one: this is logged and recorded, and the stored script is not tried
+  again. See README.md, before "Workspace".
 
 ### Known limitations
 
+- **A Starlark script can still end the server by the values it makes.** Two
+  ways are known: a value nested tens of thousands deep that the script
+  keeps or prints, and one very large allocation (`[0] * 2147483647`).
+  Neither is stopped by the limits of an evaluation. Only an installation
+  admin, or whoever writes the script files that the configuration names,
+  can supply a script.
 - **R binary builds that went dead for infrastructure are retried on a
   schedule** (`[build] retry_after`, default 1 h, doubling per retry up to
   `retry_max`, default 24 h). Such a build is never negative-cached; the

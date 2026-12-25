@@ -886,3 +886,60 @@ async fn crit5_api_versions_and_only_the_operator_attaches_scripts() {
         reg.stop().await;
     }
 }
+
+/// A script that nests thousands deep is an invalid script like any other,
+/// as a policy's and as a type's, and the server goes on (parsing one used
+/// to end the process). A type's that is stored already is parsed by every
+/// node at its start: it is refused there too, and the node starts with
+/// the script it was built with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_that_nests_too_deep_is_refused_and_every_node_starts() {
+    let b = Backend::Sqlite;
+    let dir = tempfile::tempdir().unwrap();
+    let text = common::config_text_with(b, dir.path(), SCANNERS).await;
+    let reg = common::start_text(b, dir, &text).await;
+    repo(&reg, "deep").await;
+    let deep = format!("x = {}1{}\n", "(".repeat(10_000), ")".repeat(10_000));
+    let r = put_policy(&reg, &reg.token, "deep", &policy_text("", &deep)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+    assert_eq!(r.json()["code"], "policy.invalid", "{}", r.json());
+    assert!(r.json().to_string().contains("nests more than"));
+    let r = reg
+        .send(
+            reg.http
+                .put(format!("{}/api/v1/repo-types/agent-plugin", reg.base))
+                .bearer_auth(&reg.token)
+                .json(&json!({ "script": deep })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+    assert!(r.json().to_string().contains("nests more than"));
+    // Stored, as by a build that took it.
+    let digest = reg.state().repos.put_script(&deep).await.unwrap();
+    let mut ob = registry_store::Outbox::new();
+    ob.event(registry_store::NewEvent::new(
+        registry_types::event::REPO_TYPE_LOADED,
+        &registry_types::Principal::system(),
+        registry_types::event::subject::REPO_TYPE,
+        "agent-plugin",
+        json!({ "name": "agent-plugin", "script_digest": digest.to_string(),
+                "previous_digest": null, "source": "api", "api": 1, "repositories": 0 }),
+    ));
+    registry_store::LifecycleRepo::write_outbox(
+        &reg.state().store,
+        ob,
+        registry_types::time::now_ms(),
+    )
+    .await
+    .unwrap();
+    let reg = reg.restart(&text).await;
+    let state = reg.state();
+    let types = state.repos.types();
+    let served = types.get("agent-plugin").unwrap();
+    assert!(
+        served
+            .script_digest()
+            .is_some_and(|d| d != digest.to_string())
+    );
+    reg.stop().await;
+}
