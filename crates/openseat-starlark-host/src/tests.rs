@@ -1,5 +1,4 @@
 use super::*;
-use crate::syntax::MAX_NESTING;
 use serde_json::json;
 
 /// A host with `echo`, `fail`, `charge` and `big`.
@@ -340,7 +339,7 @@ fn call_started_late(
         limits,
         TestHost,
         start_wait,
-        THREAD_STACK,
+        MIN_STACK..=MIN_STACK,
         before_start,
         move |state| call_on_thread(&module, "f", &[], state),
     );
@@ -410,7 +409,7 @@ fn a_thread_the_system_refuses_is_a_busy_machine_not_a_script_error() {
         &limits(),
         TestHost,
         START_WAIT,
-        1 << 60,
+        1 << 60..=1 << 60,
         || (),
         |_| Ok(()),
     );
@@ -420,6 +419,23 @@ fn a_thread_the_system_refuses_is_a_busy_machine_not_a_script_error() {
         out.result.err()
     );
     assert_eq!(pool.live(), 0, "the place was not given back");
+}
+
+/// A machine that refuses the whole stack still runs the script, on what
+/// it gives.
+#[test]
+fn a_stack_the_system_refuses_is_tried_smaller() {
+    let pool = Pool::new(1);
+    let out = on_thread_after(
+        &pool,
+        &limits(),
+        TestHost,
+        START_WAIT,
+        MIN_STACK..=1 << 60,
+        || (),
+        |_| Ok(7),
+    );
+    assert!(matches!(out.result, Ok((7, _))));
 }
 
 #[test]
@@ -435,7 +451,7 @@ fn a_thread_that_never_starts_does_not_hold_its_caller_and_runs_nothing() {
         &limits(),
         TestHost,
         Duration::from_millis(50),
-        THREAD_STACK,
+        MIN_STACK..=MIN_STACK,
         move || {
             let _ = held.recv();
         },
@@ -490,171 +506,4 @@ fn a_declared_integer_is_read_without_running_the_script() {
     }
 }
 
-/// Set for the process that takes one script in.
-const FORM: &str = "STARLARK_NESTING_FORM";
-
-type Form = (&'static str, bool, fn(usize) -> String);
-
-/// Every way a script nests, `n` times, and whether by indented lines
-/// (whose text grows with the square of `n`).
-const FORMS: &[Form] = &[
-    ("brackets", false, |n| {
-        expr(&format!("{}1{}", "(".repeat(n), ")".repeat(n)))
-    }),
-    ("lists", false, |n| {
-        expr(&format!("{}{}", "[".repeat(n), "]".repeat(n)))
-    }),
-    ("dicts", false, |n| {
-        expr(&format!("{}1{}", "{1:".repeat(n), "}".repeat(n)))
-    }),
-    ("calls", false, |n| {
-        expr(&format!("{}1{}", "str(".repeat(n), ")".repeat(n)))
-    }),
-    ("calls of calls", false, |n| {
-        expr(&format!("x{}", "()".repeat(n)))
-    }),
-    ("indexes", false, |n| expr(&format!("x{}", "[0]".repeat(n)))),
-    ("attributes", false, |n| {
-        expr(&format!("x{}", ".a".repeat(n)))
-    }),
-    ("nots", false, |n| expr(&format!("{}x", "not ".repeat(n)))),
-    ("signs", false, |n| expr(&format!("{}1", "-".repeat(n)))),
-    ("tildes", false, |n| expr(&format!("{}1", "~".repeat(n)))),
-    ("sums", false, |n| expr(&format!("x{}", " + x".repeat(n)))),
-    ("mixed", false, |n| {
-        expr(&format!("x{}", " + x * x".repeat(n / 2)))
-    }),
-    ("ands", false, |n| expr(&format!("x{}", " and x".repeat(n)))),
-    ("ors", false, |n| expr(&format!("x{}", " or x".repeat(n)))),
-    ("conditions", false, |n| {
-        expr(&format!("{}x", "x if x else ".repeat(n)))
-    }),
-    ("lambdas", false, |n| {
-        expr(&format!("{}x", "lambda: ".repeat(n)))
-    }),
-    ("lambdas of two", false, |n| {
-        expr(&format!("{}x", "lambda a, b: ".repeat(n)))
-    }),
-    ("comprehensions", false, |n| {
-        expr(&format!("{}x{}", "[".repeat(n), " for x in [x]]".repeat(n)))
-    }),
-    ("clauses", false, |n| {
-        expr(&format!("[x{}]", " for x, y in [(x, x)]".repeat(n)))
-    }),
-    ("ifs in a comprehension", false, |n| {
-        expr(&format!("[x for x in [x]{}]", " if x".repeat(n)))
-    }),
-    ("ifs", true, |n| blocks(n, "if x:", "x = 1")),
-    ("fors", true, |n| blocks(n, "for x in [x]:", "x = 1")),
-    ("defs", true, |n| blocks(n, "def g():", "return x")),
-    ("elses", true, |n| {
-        let mut t = "def f(x):\n".to_owned();
-        for i in 1..=n {
-            t += &format!("{0}if x:\n{0} pass\n{0}else:\n", " ".repeat(i));
-        }
-        t + &" ".repeat(n + 1) + "pass\n"
-    }),
-    ("elifs", false, |n| {
-        format!(
-            "def f(x):\n if x:\n  pass\n{}",
-            " elif x:\n  pass\n".repeat(n)
-        )
-    }),
-];
-
-fn expr(e: &str) -> String {
-    format!("def f(x):\n return {e}\n")
-}
-
-fn blocks(n: usize, head: &str, last: &str) -> String {
-    let mut t = "def f(x):\n".to_owned();
-    for i in 1..=n {
-        t += &format!("{}{head}\n", " ".repeat(i));
-    }
-    t + &" ".repeat(n + 1) + last + "\n"
-}
-
-/// `text`, loaded, called and freed on a thread of 2 MiB, as the server's
-/// are; whether it was refused for its nesting, and else loaded.
-fn take_in(text: String) -> Result<bool, String> {
-    std::thread::Builder::new()
-        .stack_size(2 << 20)
-        .spawn(move || {
-            let script = load(&text);
-            if let Ok(s) = &script {
-                drop(s.call("f", vec![json!(1)], &patient(), TestHost).result);
-            }
-            assert_eq!(declared_int("t.star", &text, "t", "api"), None);
-            match script {
-                Ok(_) => Ok(true),
-                Err(Failure::Script(m)) if m.contains("nests more than") => Ok(false),
-                Err(e) => Err(format!("{e:?}")),
-            }
-        })
-        .unwrap()
-        .join()
-        .unwrap()
-}
-
-/// Run by the test below, in a process of its own.
-#[test]
-fn one_nested_script() {
-    let Ok(form) = std::env::var(FORM) else {
-        return;
-    };
-    let (_, blocks, make) = FORMS.iter().find(|(f, ..)| *f == form).unwrap();
-    // As deep as a script of a MiB can nest.
-    let deepest = if *blocks { 1_400 } else { 50_000 };
-    assert_eq!(take_in(make(deepest)), Ok(false), "{form} {deepest}");
-    // As deep as is taken: it is loaded, called and freed.
-    let taken = (1..=MAX_NESTING)
-        .rev()
-        .find(|n| syntax::parse("t.star", make(*n)).is_ok())
-        .unwrap();
-    assert!(taken >= 50, "{form}: only {taken}");
-    assert_eq!(take_in(make(taken)), Ok(true), "{form} {taken}");
-}
-
-/// However a script nests, it is refused with an error or it loads: the
-/// process goes on.
-#[test]
-fn a_nested_script_never_overflows_the_stack() {
-    let mut broken = Vec::new();
-    for (form, ..) in FORMS {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::one_nested_script", "--nocapture"])
-            .env(FORM, form)
-            .output()
-            .unwrap();
-        let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
-        if !out.status.success() || !ran {
-            let err = String::from_utf8_lossy(&out.stderr).into_owned();
-            let why = err.lines().find(|l| !l.is_empty()).unwrap_or_default();
-            broken.push(format!("{form}: {} {why}", out.status));
-        }
-    }
-    assert!(broken.is_empty(), "{}", broken.join("\n"));
-}
-
-/// What is long but does not nest is no deeper for it.
-#[test]
-fn a_long_script_is_not_a_deep_one() {
-    let def = "def f(x):\n    return x\n";
-    for text in [
-        "x = [{\"a\": -1}, not 1, (2 + 3)]\n".repeat(20_000),
-        format!(
-            "x = [\n{}]\n",
-            "  {\"a\": [1, -2, x.y(1) if 1 else 2]},\n".repeat(20_000)
-        ),
-        "def g(x):\n if x:\n  x = 1\n elif 1:\n  x = 2\n else:\n  x = 3\n".repeat(15_000),
-        format!(
-            "def g(x):\n{}",
-            " if x: x = 1\n elif 1: x = 2\n".repeat(15_000)
-        ),
-        "# ((((((((\n".repeat(50_000),
-        format!("x = \"{}\"\n", "((((".repeat(100_000)),
-        "x = 1; y = 2\n".repeat(50_000),
-    ] {
-        syntax::parse("t.star", format!("{text}{def}")).unwrap();
-    }
-}
+mod nesting;

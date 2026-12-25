@@ -183,6 +183,24 @@ Parsers return `None` rather than failing, so you choose the refusal code.
   overloaded host, or a `wall` limit too low for it
   (`[extensions.repo_types.<name>.limits.<function>]`). The tick, heap,
   result and read limits are counted, so load does not change them.
+- A script may nest at most 1000 deep; one that nests deeper is refused
+  before it is read, with the line. These count:
+  - an open bracket: two, for as long as it is open. That is 500 brackets
+    in each other;
+  - an indented block, and each `elif` of the `if` a line is in: one;
+  - in one expression, every operator, `.`, `if`, `else`, `and` and `or`:
+    one, whether it nests or not. A call or an index is one too, and a
+    `lambda` is four;
+  - what is in a bracket counts for what is around it, but of several
+    brackets beside each other only the deepest does.
+
+  A comma starts again, so a list or a dictionary may have any number of
+  entries, and a script any number of lines. A flat `a or b or …` or
+  `a + b + …` of more than a thousand terms, or that many `elif`s, is
+  refused although nothing in it looks nested. Put the parts in a list or a
+  dictionary instead: `x in [1, 2, …]`, `any([…])`, `"".join([…])`, a loop
+  that adds up, `{…}.get(x)` for a long `elif`, or shorter expressions with
+  a name each.
 - A script is installed by an operator, not a publisher.
 
 ## 3. Write cases

@@ -86,6 +86,25 @@
   target's build on an arm64 host is still recorded. See README.md, "Build
   targets".
 
+- **A Starlark script that nests more than 1000 deep is refused.** Such a
+  script could end the server. It is refused like any script that does not
+  parse, for a repository type and for a policy. What counts, and what to
+  write instead of a very long `or`, `+` or `elif`, is in the extension
+  guide (`openseat-registry ext guide`, "Rules that keep a type safe"). A
+  stored type script that is refused at the start is replaced by the bundled
+  one: this is logged and recorded, and the stored script is not tried
+  again. See README.md, before "Workspace".
+- **A script's values may nest as deep as its heap limit allows.** Freezing
+  or printing them could end the server. An evaluation now has a stack that
+  grows with the heap limit: 1.1 GiB of address space for a load, 8 GiB for
+  the largest call at the default limits. Only what a script uses of it
+  takes memory, and the system has that back when the evaluation ends. A
+  script that prints or keeps values nested as deep as its heap allows uses
+  up to 21 times its heap limit; an operator can raise that limit to four
+  times the default, and to 1 GiB at most. Where the system refuses the stack (Linux does
+  above the size of the machine's memory), the script runs on a smaller
+  one, and such values can still end the server.
+
 ### Known limitations
 
 - **R binary builds that went dead for infrastructure are retried on a
