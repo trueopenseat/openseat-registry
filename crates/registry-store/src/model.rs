@@ -283,7 +283,7 @@ pub struct Job {
 }
 
 /// A job to enqueue.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewJob {
     pub kind: String,
     pub idempotency_key: String,
@@ -430,6 +430,56 @@ pub enum BuildWrite {
         tier: String,
         before: Millis,
     },
+    /// Plan `decision` again when a source of `package` newer than `seen`
+    /// is published in `repo` (ruling F516: a dependency of a build left
+    /// failed). `seen` is the repository's `head_seq` from before the plan
+    /// read its sources: one published since, and before this is written,
+    /// found no watch to fire, so the re-plan is queued at once instead.
+    WatchSince {
+        repo: RepoId,
+        package: String,
+        decision: DecisionId,
+        seen: i64,
+    },
+    /// The failed key `cache_key` is built again, with another system
+    /// requirement list than any it failed with (ruling F514). Only the
+    /// failure read (`failed_at`, the key's `updated_at`) and only a key
+    /// that has no binary and whose build job is not leased: its row is
+    /// deleted, with `fingerprint` (the list it failed with) and the
+    /// failure kept in `build_reopens`; its build job is queued as `job`
+    /// says; one retry is counted, so the retry sweep plans what it blocked
+    /// again.
+    Reopen {
+        cache_key: String,
+        failed_at: Millis,
+        fingerprint: String,
+        job: Box<NewJob>,
+    },
+    /// The retry sweep queued the re-plans that compare the failed key
+    /// `cache_key` (its failure of `failed_at`) with what it would be built
+    /// with now; `stamp` names the rules that will be compared with
+    /// (ruling F515). The failure stays the same one.
+    Examined {
+        cache_key: String,
+        failed_at: Millis,
+        stamp: String,
+    },
+}
+
+/// The member of a failed key's `failure` naming the rules it was last
+/// examined with ([`BuildWrite::Examined`]).
+pub const SYSREQS_EXAMINED: &str = "sysreqs_examined";
+
+/// A list a build key failed with before it was reopened
+/// ([`BuildWrite::Reopen`]; `build_reopens`, migration 0027).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildReopen {
+    pub cache_key: String,
+    pub fingerprint: String,
+    /// The failed key's failure as it was.
+    pub failure: Value,
+    pub failed_at: Millis,
+    pub reopened_at: Millis,
 }
 
 /// A dependency key a parked build waits on.

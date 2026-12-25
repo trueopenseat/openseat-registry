@@ -12,6 +12,7 @@ pub mod federation;
 pub mod identity;
 pub mod imports;
 pub mod jobs;
+pub mod reopen;
 pub mod signin_logs;
 pub mod trust;
 pub mod upstream;
@@ -91,6 +92,10 @@ where
     build::build_ranked_requests_are_pruned(&open().await).await;
     build::build_lease_caps_hold_concurrently(&open().await).await;
     build::build_subjects_triage_and_retry(&open().await).await;
+    reopen::failed_keys_are_reopened_once(&open().await).await;
+    reopen::running_and_built_keys_are_not_reopened(&open().await).await;
+    reopen::an_examined_failure_stays_the_same(&open().await).await;
+    reopen::a_source_published_meanwhile_is_not_missed(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
