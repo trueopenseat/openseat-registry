@@ -83,6 +83,7 @@ pub fn router() -> Router<State> {
         .merge(super::policy::router())
         .merge(super::trust::router())
         .merge(super::builds::router())
+        .merge(super::fleet::router())
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
 }

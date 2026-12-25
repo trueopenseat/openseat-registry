@@ -641,3 +641,13 @@ outcome = "text"
 error = "text?"
 asked_md5 = "text?"
 created_at = "int"
+
+# E06 story 6.7 (migration 0030): the processes that have the store open.
+[tables.nodes]
+id = "text"
+instance = "text"
+roles = "text"
+level = "int"
+started_at = "int"
+seen_at = "int"
+steady_since = "int"

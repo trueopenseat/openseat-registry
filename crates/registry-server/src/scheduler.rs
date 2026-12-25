@@ -325,6 +325,19 @@ impl TestLane {
         self.hold.send_replace(h);
     }
 
+    /// Holds the lane without its getting stuck (`Hold::Busy`): when this
+    /// returns the pass before has ended, and no other gets past the hold
+    /// until `Hold::None`. For a lane that a tick starts by itself.
+    pub async fn hold_all(&self) {
+        self.hold(Hold::Busy);
+        // Only a pass that is held moves the lane's time, and a lane has
+        // one pass at a time.
+        let was = self.ahead.load(Ordering::SeqCst);
+        while self.ahead.load(Ordering::SeqCst) == was {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Time passes for the lane alone: for a pass that something real holds.
     pub fn skip(&self, d: Duration) {
         let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);

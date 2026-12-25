@@ -75,6 +75,99 @@ Migrations stay runnable by the previous build (`min_compatible`), so
 replicas upgrade one at a time; `scripts/rolling-upgrade-check.sh` proves it
 against the previous commit.
 
+### The fleet floor
+
+Some features write data that an older version would misread, and so serve
+files it should refuse. They wait until no older replica can have the store
+open. `openseat-registry fleet status` shows the replicas, the floor (the
+lowest schema level that may open the store) and what waits for what.
+
+Usually there is nothing to do. On SQLite, and on every store created by a
+version that has this command, the floor rises by itself at the first use of
+such a feature. On Postgres that is once the last older replica has stopped:
+at once after a clean stop, after 90 seconds otherwise, and not before the
+replica that raises it has run for 90 seconds.
+
+**Once, on a Postgres store created before this command existed**: those
+versions do not record themselves, so only you know whether one still runs.
+Stop them all, do not pause them, and then run
+
+```sh
+openseat-registry fleet finalize --all-nodes-upgraded
+```
+
+A replica of such a version that was only paused serves again when it wakes,
+and nothing can stop it from serving a file it should refuse.
+
+**Rollback.** Until the floor has risen, the previous version starts on the
+store as before. After that it is refused with `store.schema_too_new`: go
+forward, or restore a backup. To decide yourself when that point is, set
+`[fleet] finalize = "manual"` on every replica and run `fleet finalize` when
+no rollback is wanted; the features stay off until then.
+
+A version from before the `[fleet]` section refuses a configuration file that
+has it (`config.unknown_key`): take it out before you roll back. `auto` is the
+default and needs no section.
+
+**What a replica does.** It records itself and looks at the floor every 10
+seconds. If it has not managed to for 30 seconds, it looks again before it
+answers, writes anything or goes on with a job. If the floor is above its own
+level it answers `503 store.schema_too_new` and stops with status 1. A replica
+that was last recorded 90 seconds ago or more, by the database's clock, is not
+counted as running. So differing clocks on the replicas do not matter, and a
+slow or paused replica never serves on an old look. Two limits: a request that
+is already running when the replica is paused is finished, and a paused
+machine whose own two clocks both stood still does not know that it was
+paused until one is set right.
+
+**When Postgres cannot be written** (full, or read-only) the replicas go on
+reading the floor and serve what they can. Nothing can raise the floor then,
+or for 90 seconds afterwards: only a replica that has recorded itself for 90
+seconds without a gap raises it, so every other one had the time to. That
+also covers a jump of the database's clock and a fail-over that lost the last
+records. A replica answers `503 fleet.node_stale` only if it cannot read the
+floor; if it alone cannot write while a newer version runs beside it; or if it
+is connected to a standby server, which may not show a raise in time.
+
+**If the floor is too high**, every replica below it stops and is refused at
+the next start. No command raises it above the replica that answers, or past
+an older replica that runs, so this takes a direct write to the database, a
+false `--all-nodes-upgraded`, or an upgrade that you want to take back. Stop
+all replicas. Then ask the database (`psql`, or `sqlite3` on a SQLite store)
+for the floor, which is the highest `min_compatible`, and for the raises that
+the registry made itself:
+
+<!-- recovery: look -->
+```sql
+SELECT number, min_compatible FROM schema_migrations ORDER BY min_compatible DESC, number DESC;
+SELECT at, payload FROM events WHERE type = 'fleet.level_raised' ORDER BY seq DESC;
+```
+
+- **The newest event's `to` is the floor.** The registry raised it, and may
+  have written data that older versions misread. Do not lower it. Start
+  replicas of that level (`fleet status` and `/api/v1/meta` show a version's
+  level), or restore a backup of the database from before the raise, start the
+  older version on it, and lose what was written since. Restore the database
+  as a whole; nothing else has to be changed in it.
+- **The floor is higher than that, or there is no event.** The registry has
+  written nothing that needs it. A new store starts with a floor and no event:
+  the `number` and `min_compatible` of its row are the same, and only versions
+  that cannot record themselves are refused, which it never had. Any other
+  such floor was written by hand. To set it back, put the newest event's `to`
+  in place of `<to>`, or `1` if there is no event:
+
+<!-- recovery: set back -->
+```sql
+UPDATE schema_migrations SET min_compatible = <to> WHERE min_compatible > <to>;
+```
+
+After a `1` on Postgres, `fleet finalize --all-nodes-upgraded` is needed once,
+as for a store created before this command.
+
+A SQLite store has one process, held off by the lock file beside the
+database. Keep it on a local disk: a network file system may not honour the
+lock, and two processes would then share the store.
+
 On Postgres, migration 0006 (identity) builds five indexes on `events` with
 a plain `CREATE INDEX` inside its transaction: while it runs, writes to
 `events` wait, and with them every write that records an event (uploads,
