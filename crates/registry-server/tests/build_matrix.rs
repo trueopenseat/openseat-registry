@@ -49,6 +49,7 @@ use registry_worker_kit::{
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,10 +166,21 @@ fn cancelled(j: &Value) -> bool {
             .is_some_and(|e| e.starts_with("build.out_of_scope"))
 }
 
-/// Leases one build of `target` as a hand-written runner.
+/// Renews `job` as a runner does until its lease ends or the registry
+/// stops: a lease of 15 s does not outlive a test's other steps by itself.
+fn renew(client: &HttpLeaseClient, job: &LeasedJob) {
+    let (client, id, fencing) = (client.clone(), job.id.clone(), job.fencing);
+    tokio::spawn(async move {
+        while client.heartbeat(&id, fencing).await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+/// Leases one build of `target` as a hand-written runner, and renews it.
 async fn lease(client: &HttpLeaseClient, target: &str) -> LeasedJob {
     let digest = image(target).rsplit_once('@').unwrap().1.to_owned();
-    client
+    let job = client
         .lease(LeaseRequest {
             kinds: vec!["build".into()],
             capabilities: vec![registry_worker_kit::build::capability(
@@ -181,7 +193,9 @@ async fn lease(client: &HttpLeaseClient, target: &str) -> LeasedJob {
         .await
         .unwrap()
         .pop()
-        .unwrap_or_else(|| panic!("no build of {target} to lease"))
+        .unwrap_or_else(|| panic!("no build of {target} to lease"));
+    renew(client, &job);
+    job
 }
 
 async fn put_output(reg: &Reg, token: &str, job: &LeasedJob, bytes: Vec<u8>) -> Value {
@@ -581,6 +595,7 @@ async fn a_target_switched_off_stops_and_switched_on_goes_on() {
         client.heartbeat(&slow.id, slow.fencing).await.unwrap();
         let reg = reg.restart(&text_off).await;
         let client = HttpLeaseClient::new(&reg.base, &by_hand);
+        renew(&client, &slow);
         let jobs = wait_builds(&reg, 30, |j| {
             ["retry", "basepkg", "app"]
                 .iter()
@@ -650,6 +665,7 @@ async fn a_target_switched_off_stops_and_switched_on_goes_on() {
         // On again: what is missing is queued, the rest left as it is.
         let before = reg.jobs("build").await;
         let reg = reg.restart(&text).await;
+        pass_done(&reg, 2, 2).await;
         wait_builds(&reg, 30, |j| {
             ["retry", "basepkg", "app", "later"]
                 .iter()
@@ -756,6 +772,7 @@ async fn a_switched_off_targets_requests_are_kept_and_planned_again() {
         .await;
 
         let reg = reg.restart(&text).await;
+        pass_done(&reg, 2, 2).await;
         let jobs = wait_builds(&reg, 30, |j| {
             ["rankone", "ranktwo"]
                 .iter()
@@ -795,7 +812,8 @@ async fn a_target_added_later_builds_what_is_published() {
         quiet(&reg).await;
         let text = text.replace(&one_target, &two);
         let reg = reg.restart(&text).await;
-        wait_builds(&reg, 60, |j| j.len() == 46).await;
+        pass_done(&reg, 2, 4).await;
+        assert_eq!(reg.jobs("build").await.len(), 46);
         let pass = reg
             .wait_jobs("build.scope", |j| {
                 j.len() == 1 && j[0]["state"] == "done" && j[0]["result"]["complete"] == true
@@ -825,7 +843,9 @@ async fn a_target_added_later_builds_what_is_published() {
         })
         .await;
         let reg = reg.restart(&text).await;
-        wait_builds(&reg, 60, |j| j.iter().all(|j| j["state"] == "queued")).await;
+        pass_done(&reg, 2, 4).await;
+        let jobs = reg.jobs("build").await;
+        assert!(jobs.iter().all(|j| j["state"] == "queued"), "{jobs:#?}");
         reg.stop().await;
     }
 }
@@ -913,23 +933,16 @@ async fn a_replaced_image_moves_its_queued_builds() {
 async fn stand_down(reg: &Reg) -> registry_store::Lease {
     use registry_types::time::now_ms;
     let state = reg.state();
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    let newer = loop {
-        let store = &state.store;
-        store
-            .release_lease("scheduler", &state.instance, now_ms())
-            .await
-            .unwrap();
-        let got = store
-            .acquire_lease("scheduler", "newer", 3_600_000, now_ms())
-            .await
-            .unwrap();
-        if let Some(l) = got {
-            break l;
-        }
-        assert!(std::time::Instant::now() < until, "the lease never came");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    // Taken over in one statement, as if the lease had run out a day from
+    // now: released first, this scheduler's next renewal could get it back
+    // each time.
+    let store = &state.store;
+    let newer = store
+        .acquire_lease("scheduler", "newer", 3_600_000, now_ms() + sched::DAY_MS)
+        .await
+        .unwrap()
+        .expect("the lease");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
     while state
         .scheduler_active
         .load(std::sync::atomic::Ordering::SeqCst)
@@ -1043,18 +1056,42 @@ async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
     }
 }
 
+/// How long the pass's cursor may stand still: many times what the runs
+/// here take on a loaded machine, and the most a run may take at scale
+/// (deferred work `build-scope-pass-measurement`).
+const PASS_STALLED: Duration = Duration::from_secs(60);
+
 /// The recorded scope, once its pass is over and nothing more is planned.
-async fn pass_done(reg: &Reg, targets: usize) -> BuildScope {
-    let done = |j: &Value| {
-        j["state"] == "done"
-            && j["result"]["complete"] == true
-            && j["result"]["scope"].as_array().map(Vec::len) == Some(targets)
-    };
-    let jobs = reg
-        .wait_jobs("build.scope", |j| j.len() == 1 && done(&j[0]))
-        .await;
-    quiet(reg).await;
-    BuildScope::of(Some(&jobs[0]["result"])).unwrap()
+/// It waits for as long as the pass goes on, not for a fixed time: a pass
+/// takes one run after another, and other tests share the machine. It fails
+/// when the pass's state has not moved for [`PASS_STALLED`], and in any
+/// case after 20 s for each of the `runs` the pass may take. This says
+/// nothing of a pass's speed and hides nothing about it: what bounds a run
+/// is asserted by its builds, and time is measured, not tested, here.
+async fn pass_done(reg: &Reg, targets: usize, runs: u32) -> BuildScope {
+    let start = std::time::Instant::now();
+    let (mut moved, mut last) = (start, Value::Null);
+    loop {
+        let jobs = reg.jobs("build.scope").await;
+        let j = jobs.first().cloned().unwrap_or(Value::Null);
+        let r = &j["result"];
+        if j["state"] == "done"
+            && r["complete"] == true
+            && r["scope"].as_array().map(Vec::len) == Some(targets)
+        {
+            quiet(reg).await;
+            return BuildScope::of(Some(r)).unwrap();
+        }
+        if last != *r {
+            (moved, last) = (std::time::Instant::now(), r.clone());
+        }
+        assert!(moved.elapsed() < PASS_STALLED, "the pass stands still: {j}");
+        assert!(
+            start.elapsed() < Duration::from_secs(20) * runs + PASS_STALLED,
+            "more than {runs} runs' time: {j}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Sets `patch` on `repo`.
@@ -1095,7 +1132,7 @@ async fn what_a_pass_skipped_is_planned_when_it_is_back() {
         patch(&reg, "stored", json!({ "state": "archived" })).await;
 
         let reg = reg.restart(&text.replace(&one, &two)).await;
-        let first = pass_done(&reg, 2).await;
+        let first = pass_done(&reg, 2, 2).await;
         let arm = async |reg: &Reg| {
             quiet(reg).await;
             let jobs = reg.jobs("build").await;
@@ -1125,16 +1162,16 @@ async fn what_a_pass_skipped_is_planned_when_it_is_back() {
         patch(&reg, "internal-r", json!({ "visibility": "private" })).await;
         patch(&reg, "frozen", json!({ "state": "archived" })).await;
         patch(&reg, "frozen", json!({ "state": "read_only" })).await;
-        assert_eq!(pass_done(&reg, 2).await, first);
+        assert_eq!(pass_done(&reg, 2, 2).await, first);
 
         for (repo, packages) in [("frozen", vec!["both", "still"]), ("stored", vec!["old"])] {
-            let before = pass_done(&reg, 2).await.generation;
+            let before = pass_done(&reg, 2, 2).await.generation;
             patch(&reg, repo, json!({ "state": "active" })).await;
-            wait_builds(&reg, 30, |j| {
-                packages.iter().all(|p| on(j, ARM, p).len() == 1)
-            })
-            .await;
-            assert_eq!(pass_done(&reg, 2).await.generation, before + 1, "one pass");
+            assert_eq!(
+                pass_done(&reg, 2, 2).await.generation,
+                before + 1,
+                "one pass"
+            );
             want.extend(packages.iter().map(|p| backlog(p)));
             want.sort();
             assert_eq!(arm(&reg).await, want, "{repo}");
@@ -1230,7 +1267,7 @@ async fn a_node_without_targets_leaves_no_publication_unplanned() {
         assert!(reg.jobs("build.scope").await.is_empty());
 
         let reg = reg.restart(&text.replace(none, &on_text)).await;
-        pass_done(&reg, 1).await;
+        pass_done(&reg, 1, 2).await;
         let jobs = reg.jobs("build").await;
         assert_eq!(jobs.len(), 1, "{jobs:#?}");
         assert_eq!(of(&jobs, "early").len(), 1);
@@ -1294,7 +1331,7 @@ async fn a_passes_backlog_waits_for_new_work_and_the_budget() {
         let reg = reg
             .restart_clocked(&text.replace(none, &on_text), clock.clone())
             .await;
-        pass_done(&reg, 1).await;
+        pass_done(&reg, 1, 2).await;
         let band = |jobs: &[Value], p: &str| on(jobs, X86, p)[0]["priority"].clone();
         let jobs = reg.jobs("build").await;
         assert_eq!(jobs.len(), 5);
@@ -1379,29 +1416,53 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
         let all: Vec<(&str, &str)> = SUPPORTED.iter().map(|t| (*t, "")).collect();
         let (reg, _, text) = sched::start_config(b, none, None).await;
         hosted(&reg, "internal-r").await;
-        // Each source with how many packages its plan queues per target:
-        // one over the bound alone, its 25 dependencies, and a chain.
+        // Each source with the packages its plan queues builds of: one over
+        // the bound alone, the packages it needs, a chain, and in the last
+        // page, which is short, three that reach the bound together.
         let leaves: Vec<String> = (0..25).map(|i| format!("leaf{i:02}")).collect();
-        let wide = format!("Imports: {}\n", leaves.join(", "));
-        let mut sources = vec![(publish(&reg, "internal-r", "wide", "1.0", &wide).await, 26)];
-        for l in &leaves {
-            sources.push((publish(&reg, "internal-r", l, "1.0", "").await, 1));
+        let mut order: Vec<(String, Vec<String>)> = vec![("wide".into(), leaves.clone())];
+        order.extend(leaves.iter().map(|l| (l.clone(), Vec::new())));
+        order.extend((0..10).map(|i| {
+            let before = (i > 0).then(|| format!("chain{}", i - 1));
+            (format!("chain{i}"), before.into_iter().collect())
+        }));
+        for (i, part) in [&leaves[..9], &leaves[9..18], &leaves[18..]]
+            .into_iter()
+            .enumerate()
+        {
+            order.push((format!("part{i}"), part.to_vec()));
         }
-        for i in 0..10 {
-            let imports = match i {
-                0 => String::new(),
-                _ => format!("Imports: chain{}\n", i - 1),
+        order.push(("tail".into(), Vec::new()));
+        let mut closures: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut sources: Vec<(String, BTreeSet<String>)> = Vec::new();
+        for (name, deps) in &order {
+            let imports = match deps.join(", ") {
+                d if d.is_empty() => d,
+                d => format!("Imports: {d}\n"),
             };
-            let id = publish(&reg, "internal-r", &format!("chain{i}"), "1.0", &imports).await;
-            sources.push((id, i + 1));
+            let id = publish(&reg, "internal-r", name, "1.0", &imports).await;
+            let mut closure: BTreeSet<String> = deps.iter().cloned().collect();
+            closure.extend(
+                deps.iter()
+                    .filter_map(|d| closures.get(d))
+                    .flatten()
+                    .cloned(),
+            );
+            closure.insert(name.clone());
+            closures.insert(name.clone(), closure.clone());
+            sources.push((id, closure));
         }
         sources.sort();
-        let builds = |(_, closure): &(String, usize)| closure * SUPPORTED.len();
+        let builds = |run: &[(String, BTreeSet<String>)]| {
+            let all: BTreeSet<&String> = run.iter().flat_map(|(_, c)| c).collect();
+            all.len() * SUPPORTED.len()
+        };
 
         let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
-        pass_done(&reg, 8).await;
+        // 40 sources, ten a run at most, and three runs cut short.
+        pass_done(&reg, 8, 7).await;
         let jobs = reg.jobs("build").await;
-        assert_eq!(jobs.len(), 36 * 8, "every source on every target");
+        assert_eq!(jobs.len(), 40 * 8, "every source on every target");
 
         // The same pass again, run by run.
         let state = reg.state();
@@ -1431,24 +1492,23 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
             assert!(end > at, "a run handles one source at least");
             let run = &sources[at..end];
             let queued = count("build");
-            assert_eq!(
-                queued,
-                run.iter().map(builds).sum::<usize>(),
-                "none skipped"
-            );
-            let last = builds(run.last().unwrap());
+            assert_eq!(queued, builds(run), "none skipped, a shared one once");
+            let asked = |run: &[(String, BTreeSet<String>)]| {
+                run.iter().map(|(_, c)| c.len()).sum::<usize>() * SUPPORTED.len()
+            };
+            let before = asked(&run[..run.len() - 1]);
             assert!(
-                queued - last < SCOPE_RUN_BUILDS,
-                "{queued} builds, {last} of the last source"
+                before < SCOPE_RUN_BUILDS,
+                "{queued} builds, {before} before the last source"
             );
             assert!(run.len() <= 10);
-            alone |= run.len() == 1 && last >= SCOPE_RUN_BUILDS;
-            inside |= run.len() > 1 && run.len() < 10 && !pass.complete;
+            alone |= run.len() == 1 && queued >= SCOPE_RUN_BUILDS;
+            inside |= run.len() > 1 && at >= sources.len() - 9 && !pass.complete;
             at = end;
         }
         assert_eq!(at, sources.len());
         assert!(alone, "the source over the bound was a run of its own");
-        assert!(inside, "a run stopped inside its page");
+        assert!(inside, "a run stopped inside the last, short page");
         drop(state);
         reg.stop().await;
     }

@@ -119,6 +119,17 @@ pub struct Runner {
     /// Digests of images found to be of another architecture: no more
     /// jobs are leased for them until the runner is started again.
     foreign: Mutex<BTreeSet<String>>,
+    /// The jobs whose result is on its way to the registry now.
+    posting: Mutex<std::collections::HashSet<String>>,
+}
+
+/// A job in [`Runner::posting`], until dropped.
+struct Posting<'a>(&'a Runner, String);
+
+impl Drop for Posting<'_> {
+    fn drop(&mut self) {
+        self.0.posting_now().remove(&self.1);
+    }
 }
 
 /// Why a build could not run (nothing is recorded against its key).
@@ -172,6 +183,12 @@ impl Refusal {
                 .unwrap_or_default()
                 .to_owned(),
         }
+    }
+
+    /// Whether the registry says that `job` is over (`ended`), and no
+    /// other lease was given since.
+    fn ended(&self, job: &LeasedJob) -> bool {
+        self.reason == "ended" && self.current_fencing == job.fencing.to_string()
     }
 }
 
@@ -407,7 +424,12 @@ impl Runner {
             worker,
             limits,
             foreign: Mutex::new(BTreeSet::new()),
+            posting: Default::default(),
         })
+    }
+
+    fn posting_now(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.posting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn engine_info(&self) -> &EngineInfo {
@@ -616,6 +638,18 @@ impl Runner {
                             if h.cancel {
                                 break Err(Left::CalledOff);
                             }
+                        }
+                        // This job's result is being posted: the registry may
+                        // have recorded it, its answer still on the way, and
+                        // a heartbeat then finds the job over. The answer
+                        // says how it ended; leaving now would report a
+                        // recorded build as a lost lease. With no result on
+                        // its way `ended` is a lost lease like any other: the
+                        // registry says so too, under this number, of a job
+                        // whose lease ran out and that was then cancelled or
+                        // queued again.
+                        Err(e) if Refusal::of(&e).ended(&job) && self.posting_now().contains(&job.id) => {
+                            tracing::debug!(job = %job.id, rtt_ms = rtt, event = "runner.heartbeat_after_result", "the job ended; its result's answer is awaited");
                         }
                         Err(e) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
                             let r = Refusal::of(&e);
@@ -903,6 +937,8 @@ impl Runner {
     }
 
     async fn post(&self, job: &LeasedJob, body: JobResult, what: BuildStatusOrRetry) -> JobEnd {
+        self.posting_now().insert(job.id.clone());
+        let _posting = Posting(self, job.id.clone());
         let older = without_rule(&body);
         let end = |r: Result<ResultStatus, Error>, what| match r {
             Ok(s) => JobEnd::Posted(what, s),
@@ -1986,6 +2022,9 @@ mod tests {
         /// The heartbeat after `after` answers after 200 ms (two intervals of
         /// a 300 ms lease, within the lease); the others at once.
         Late,
+        /// Once a result is in, heartbeats are refused (`ended`), and the
+        /// result's answer takes 350 ms: more than three intervals.
+        Ended,
     }
 
     /// A registry with one job: it records results and outputs, answers
@@ -2135,6 +2174,14 @@ mod tests {
                 _ => Beat::Fine,
             };
             let late = self.late_answered.clone();
+            if beat == Beat::Ended && !self.results.lock().unwrap().is_empty() {
+                late.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(Error::new(RegistryCode::JobsLeaseLost, "over").with_detail(
+                        serde_json::json!({ "reason": "ended", "current_fencing": 1 }),
+                    ))
+                });
+            }
             Box::pin(async move {
                 if beat == Beat::Hang {
                     std::future::pending::<()>().await;
@@ -2176,7 +2223,13 @@ mod tests {
                     })))
                 });
             }
-            Box::pin(async { Ok(ResultStatus::Recorded) })
+            let slow = self.beat == Beat::Ended;
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                Ok(ResultStatus::Recorded)
+            })
         }
         fn read_blob(&self, _: &str, _: BlobLimits) -> BoxFuture<'_, Result<std::fs::File, Error>> {
             let bytes = self.source.clone();
@@ -2248,6 +2301,25 @@ mod tests {
             "the job's directory is removed"
         );
         end
+    }
+
+    /// Story 6.5: a heartbeat refused because the job's own result was just
+    /// recorded is no lost lease: the result's answer is what counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_behind_the_result_is_no_lost_lease() {
+        let stub = Stub::new("pkg", &format!("r@{DIGEST}"), &[], 60_000).with(|s| {
+            s.beat = Beat::Ended;
+        });
+        let end = one(&stub, &fake::FakeEngine::new()).await;
+        assert_eq!(
+            end,
+            JobEnd::Posted(BuildStatusOrRetry::Built, ResultStatus::Recorded)
+        );
+        assert!(
+            stub.late_answered.load(Ordering::SeqCst) > 0,
+            "a heartbeat was refused while the result was on its way"
+        );
+        assert_eq!(stub.outcomes(), [JobOutcome::Done], "posted once");
     }
 
     #[tokio::test(flavor = "multi_thread")]

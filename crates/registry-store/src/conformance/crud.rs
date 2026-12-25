@@ -1,6 +1,7 @@
 //! Create, read, update; ordering and atomicity of the outbox.
 
 use super::*;
+use crate::model::Render;
 use crate::repo::StoreError;
 use registry_types::id::{MembershipId, RowId, VerdictId};
 
@@ -541,7 +542,7 @@ pub async fn index_docs<S: Store>(s: &S) {
     assert_eq!(s.list_index_docs(r.id).await.unwrap().len(), 1);
     // A delete from a render older than the stored doc leaves it alone
     // (a stale render run never removes a newer one's doc).
-    s.delete_index_doc(r.id, "simple/pkg/", "json", 6)
+    s.delete_index_doc(r.id, "simple/pkg/", "json", Render { seq: 6, order: 9 })
         .await
         .unwrap();
     assert_eq!(
@@ -552,7 +553,7 @@ pub async fn index_docs<S: Store>(s: &S) {
         Some(digest(11)),
         "an older delete never wins"
     );
-    s.delete_index_doc(r.id, "simple/pkg/", "json", 7)
+    s.delete_index_doc(r.id, "simple/pkg/", "json", Render { seq: 7, order: 0 })
         .await
         .unwrap();
     assert_eq!(
@@ -583,6 +584,143 @@ pub async fn index_docs<S: Store>(s: &S) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Of two renders at one seq the one that began later is kept, whichever
+/// stores or deletes last; a seq still comes before an order; and rows with
+/// no order (written by a build from before renders had one) give way at
+/// their seq, and take a row that has one, as they did.
+pub async fn index_docs_follow_render_order<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "ordered").await;
+    let doc = |id: RowId, seq: i64, n: u8| IndexDoc {
+        id,
+        repo_id: r.id,
+        doc_key: "registries".to_owned(),
+        variant: "default".to_owned(),
+        digest: digest(n),
+        media_type: "text/plain".to_owned(),
+        rendered_seq: seq,
+        script_digest: None,
+        updated_at: T0,
+    };
+    let put = |id: RowId, seq: i64, n: u8| {
+        let (d, b) = (
+            doc(id, seq, n),
+            Blob {
+                digest: digest(n),
+                size: 2,
+                created_at: T0,
+            },
+        );
+        async move { s.put_index_doc(&d, &b).await.unwrap() }
+    };
+    let now = || async {
+        s.index_doc(r.id, "registries", "default")
+            .await
+            .unwrap()
+            .map(|d| (d.digest, d.place()))
+    };
+    let delete = |render: Render| async move {
+        s.delete_index_doc(r.id, "registries", "default", render)
+            .await
+            .unwrap();
+    };
+    let early = s.begin_render(T0).await.unwrap();
+    let late = s.begin_render(T0).await.unwrap();
+    assert_eq!(early.seq, late.seq, "no event between them");
+    assert!(
+        late.order > early.order,
+        "even at one time: {early:?} {late:?}"
+    );
+
+    put(late.doc_id(), late.seq, 60).await;
+    put(early.doc_id(), early.seq, 61).await;
+    assert_eq!(
+        now().await,
+        Some((digest(60), late)),
+        "stored last, begun first"
+    );
+    delete(early).await;
+    assert_eq!(
+        now().await,
+        Some((digest(60), late)),
+        "deleted by one begun first"
+    );
+    // The render in place stores again what it stored.
+    put(late.doc_id(), late.seq, 62).await;
+    assert_eq!(now().await, Some((digest(62), late)));
+    // A later seq wins whatever the orders.
+    let next = Render {
+        seq: late.seq + 1,
+        order: early.order,
+    };
+    put(next.doc_id(), next.seq, 63).await;
+    put(late.doc_id(), late.seq, 64).await;
+    assert_eq!(now().await, Some((digest(63), next)));
+    // Without an order: the last to store at a seq, on either side.
+    put(RowId::new(), next.seq, 65).await;
+    assert_eq!(now().await.map(|x| x.0), Some(digest(65)));
+    put(next.doc_id(), next.seq, 66).await;
+    assert_eq!(now().await, Some((digest(66), next)));
+    put(RowId::new(), next.seq, 67).await;
+    delete(next).await;
+    assert_eq!(now().await, None);
+    // The largest orders a clock gives keep their order as text.
+    let far = |order: i64| Render { seq: 9, order };
+    put(far(0xffff_ffff).doc_id(), 9, 68).await;
+    put(far(0x1_0000_0000).doc_id(), 9, 69).await;
+    put(far(0xffff_ffff).doc_id(), 9, 70).await;
+    assert_eq!(now().await, Some((digest(69), far(0x1_0000_0000))));
+    // Bytewise, also where a collation has letters of two (`aa`).
+    put(far(0x1_aa00_0000).doc_id(), 9, 71).await;
+    delete(far(0x1_0000_0000)).await;
+    put(far(0x1_ab00_0000).doc_id(), 9, 72).await;
+    assert_eq!(now().await, Some((digest(72), far(0x1_ab00_0000))));
+    put(far(0x1_aa00_0000).doc_id(), 9, 73).await;
+    delete(far(0x1_aa00_0000)).await;
+    assert_eq!(now().await, Some((digest(72), far(0x1_ab00_0000))));
+    delete(far(0x1_ab00_0000)).await;
+    assert_eq!(now().await, None);
+}
+
+/// Every render of the fleet has an order of its own, rising, and takes no
+/// `seq`: the events written meanwhile are numbered without a gap, their
+/// times never falling (AD-26).
+pub async fn render_orders_are_distinct_and_take_no_seq<S: Store + Send + Sync>(s: &S) {
+    let before = s.last_seq().await.unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..8_i64 {
+        let s = s.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for k in 0..10 {
+                // Nodes whose clocks differ.
+                let render = s.begin_render(T0 + i * 1_000).await.unwrap();
+                seen.push(render);
+                let e = event("render.test", format!("{i}-{k}"));
+                s.write_outbox(outbox(vec![e]), T0).await.unwrap();
+            }
+            seen
+        }));
+    }
+    let mut all = Vec::new();
+    for t in tasks {
+        let seen = t.await.unwrap();
+        assert!(
+            seen.windows(2)
+                .all(|w| w[0] < w[1] && w[0].order < w[1].order)
+        );
+        all.extend(seen);
+    }
+    all.sort_by_key(|r| r.order);
+    assert!(
+        all.windows(2)
+            .all(|w| w[0].order < w[1].order && w[0].seq <= w[1].seq)
+    );
+    let events = s.events_after(before, 1000, None, None).await.unwrap();
+    let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (before + 1..=before + 80).collect::<Vec<_>>());
+    assert!(events.windows(2).all(|w| w[0].at <= w[1].at));
 }
 
 pub async fn bootstrap_admin<S: Store>(s: &S) {

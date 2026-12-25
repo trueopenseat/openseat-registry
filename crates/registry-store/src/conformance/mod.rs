@@ -40,6 +40,8 @@ where
     crud::events_are_ordered_and_filtered(&open().await).await;
     crud::a_failed_change_writes_no_event_or_job(&open().await).await;
     crud::index_docs(&open().await).await;
+    crud::index_docs_follow_render_order(&open().await).await;
+    crud::render_orders_are_distinct_and_take_no_seq(&open().await).await;
     crud::bootstrap_admin(&open().await).await;
     crud::leases(&open().await).await;
     jobs::enqueue_dedupes_and_raises_priority(&open().await).await;
@@ -116,6 +118,11 @@ where
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
+
+/// The order of renders alone, on a store its caller prepared.
+pub async fn render_order<S: Store>(s: &S) {
+    crud::index_docs_follow_render_order(s).await;
+}
 
 pub(crate) fn digest(n: u8) -> Digest {
     Digest::from_bytes([n; 32])

@@ -1520,13 +1520,16 @@ async fn a_lost_lease_is_an_infrastructure_failure_and_its_refusal_names_why() {
         let all = failures(&reg, "").await;
         assert_eq!(find(&all, "vanishing")["class"], "infrastructure");
         // A job that finished meanwhile (here: called off) refuses its
-        // holder's heartbeat as `ended`.
+        // holder's heartbeat as `ended`, also when an earlier attempt's
+        // lease ran out.
         publish(&reg, "internal-r", "ending", "1.0", "").await;
         wait_builds(&reg, 60, |j| of(j, "ending").len() == 1).await;
         quiet(&reg).await;
         let until = Instant::now() + Duration::from_secs(30);
         let held = loop {
-            if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
+            if let Some(j) = lease(&reg, "1s").await.into_iter().next()
+                && j["fencing"] == 2
+            {
                 break j;
             }
             assert!(Instant::now() < until, "{:#?}", reg.jobs("build").await);
@@ -1545,7 +1548,7 @@ async fn a_lost_lease_is_an_infrastructure_failure_and_its_refusal_names_why() {
         wait_gauge(
             openseat_telemetry::names::BUILD_INFRASTRUCTURE_ATTEMPTS,
             &[("target", TARGET), ("reason", "lease_lost")],
-            3.0,
+            4.0,
         )
         .await;
         reg.stop().await;

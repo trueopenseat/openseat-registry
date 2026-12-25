@@ -189,6 +189,29 @@ pub struct BlobStore {
     root: Option<std::path::PathBuf>,
     /// Promoted blobs read whole, and ranges read (shared by clones).
     reads: Arc<ReadCounts>,
+    /// Index documents stored (shared by clones).
+    docs: Arc<DocCounts>,
+}
+
+/// What [`BlobStore::put_doc`] asked of the object store so far, over
+/// every clone of a store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocWrites {
+    /// Requests asking whether a document's blob is there already.
+    pub checks: u64,
+    /// Blobs written.
+    pub writes: u64,
+    pub bytes: u64,
+    /// The time spent in both, summed over concurrent callers.
+    pub time: std::time::Duration,
+}
+
+#[derive(Debug, Default)]
+struct DocCounts {
+    checks: std::sync::atomic::AtomicU64,
+    writes: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+    micros: std::sync::atomic::AtomicU64,
 }
 
 /// How a store's promoted blobs were read, for checks that a path never
@@ -210,6 +233,17 @@ impl BlobStore {
         )
     }
 
+    /// The index documents stored through this store so far.
+    pub fn doc_writes(&self) -> DocWrites {
+        use std::sync::atomic::Ordering::Relaxed;
+        DocWrites {
+            checks: self.docs.checks.load(Relaxed),
+            writes: self.docs.writes.load(Relaxed),
+            bytes: self.docs.bytes.load(Relaxed),
+            time: std::time::Duration::from_micros(self.docs.micros.load(Relaxed)),
+        }
+    }
+
     /// Blobs in a local directory, created if absent.
     pub fn local(dir: &std::path::Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(unavailable)?;
@@ -218,6 +252,7 @@ impl BlobStore {
             inner: Arc::new(fs),
             root: Some(dir.to_path_buf()),
             reads: Arc::default(),
+            docs: Arc::default(),
         })
     }
 
@@ -227,6 +262,7 @@ impl BlobStore {
             inner,
             root: None,
             reads: Arc::default(),
+            docs: Arc::default(),
         }
     }
 
@@ -278,6 +314,7 @@ impl BlobStore {
             inner,
             root: None,
             reads: Arc::default(),
+            docs: Arc::default(),
         })
     }
 
@@ -396,12 +433,17 @@ impl BlobStore {
 
     /// Stores an index document (same layout as any blob).
     pub async fn put_doc(&self, bytes: Bytes) -> Result<PromotedBlob> {
+        use std::sync::atomic::Ordering::Relaxed;
         let digest = digest_of(&bytes);
         let size = bytes.len() as u64;
         let target = content_key(&digest);
+        let started = std::time::Instant::now();
+        self.docs.checks.fetch_add(1, Relaxed);
         match self.inner.head(&target).await {
             Ok(_) => {}
             Err(object_store::Error::NotFound { .. }) => {
+                self.docs.writes.fetch_add(1, Relaxed);
+                self.docs.bytes.fetch_add(size, Relaxed);
                 self.inner
                     .put(&target, bytes.into())
                     .await
@@ -409,6 +451,8 @@ impl BlobStore {
             }
             Err(e) => return Err(store_error(e)),
         }
+        let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.docs.micros.fetch_add(took, Relaxed);
         Ok(PromotedBlob { digest, size })
     }
 
@@ -684,6 +728,19 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// Every document asks whether its blob is there; only new bytes are
+    /// written. Clones count together.
+    #[tokio::test]
+    async fn stored_documents_are_counted() {
+        let store = BlobStore::with_store(Arc::new(object_store::memory::InMemory::new()));
+        assert_eq!(store.doc_writes(), DocWrites::default());
+        for text in ["one", "one", "three"] {
+            store.clone().put_doc(Bytes::from(text)).await.unwrap();
+        }
+        let d = store.doc_writes();
+        assert_eq!((d.checks, d.writes, d.bytes), (3, 2, 8));
     }
 
     /// Story 1.4 crit 2: the blob criteria on a local directory and on an

@@ -14,6 +14,7 @@ mod common;
 use common::cran_upstream::CranUpstream;
 use common::{Backend, Reg, Resp, backends, config_text_timed, start_text_clocked};
 use registry_eco_r::fixture::{binary_package, source_package};
+use registry_store::{EventRepo, LifecycleRepo, SeedRepo};
 use registry_types::time::{DAY_MS, OffsetClock, parse_utc_date};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -1222,6 +1223,65 @@ async fn crit4_an_admin_fills_history_before_observation() {
         .await;
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// An import that picks another version its proxy already holds changes
+/// without an event: its next render has the same `seq` as the last, and
+/// lists the version all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_lists_a_version_picked_without_an_event() {
+    for b in backends() {
+        let (reg, _clock) = start_at_day(b).await;
+        let up = history_upstream().await;
+        let config = json!({ "upstream": { "url": up.url } });
+        let r = create(&reg, "cran-proxy", "proxy", config).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", text(&r));
+        let id = r.json()["id"].as_str().unwrap().parse().unwrap();
+        // The first import fetches both; the second picks one of them.
+        for (date, names) in [
+            ("2030-03-10", &["oldpkg", "other"][..]),
+            ("2030-03-15", &["oldpkg"]),
+        ] {
+            let packages: Vec<Value> = names.iter().map(|n| json!({ "name": n })).collect();
+            let r = reg
+                .post(
+                    "/api/v1/orgs/default/repos/cran-proxy/seeds",
+                    json!({ "packages": packages, "as_of": date }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+            let at = r.header("location").unwrap().trim_start_matches("/api/v1");
+            wait_seed(&reg, &format!("/api/v1{at}")).await;
+            let path = format!("/default/cran-proxy@{date}/src/contrib/PACKAGES");
+            for n in names {
+                let v = if *n == "other" { "0.1" } else { "1.0" };
+                wait_listed(&reg, &path, n, v).await;
+            }
+        }
+        reg.settle().await;
+        let store = reg.state().store.clone();
+        let import = store
+            .snapshot_import_at(id, "2030-03-15")
+            .await
+            .unwrap()
+            .unwrap();
+        let seq = store.last_seq().await.unwrap();
+        store
+            .add_import_versions(import.id, &[("other".to_owned(), "0.1".to_owned())])
+            .await
+            .unwrap();
+        let mut ob = registry_store::Outbox::new();
+        ob.job(registry_store::kinds::import_render_job(id, import.id));
+        store
+            .write_outbox(ob, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let path = "/default/cran-proxy@2030-03-15/src/contrib/PACKAGES";
+        wait_listed(&reg, path, "other", "0.1").await;
+        assert_eq!(store.last_seq().await.unwrap(), seq, "{b:?}: no event");
+        up.stop();
+        reg.stop().await;
     }
 }
 

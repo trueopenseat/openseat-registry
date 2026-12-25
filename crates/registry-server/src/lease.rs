@@ -864,7 +864,10 @@ impl LeaseBackend {
         };
         let reason = if j.fencing != fencing {
             "fencing"
-        } else if j.state == JobState::Leased || j.last_error.as_deref() == Some("lease expired") {
+        } else if j.state == JobState::Leased
+            // A finished job keeps the error of an earlier attempt.
+            || (j.state != JobState::Done && j.last_error.as_deref() == Some("lease expired"))
+        {
             "expired"
         } else {
             "ended"

@@ -387,8 +387,8 @@ const SCOPE_PAGE: i64 = 10;
 /// builds (ruling F483; provisional until the pass is measured at scale):
 /// the work of a source multiplies by targets, R minors and its closure.
 /// Its last source may take it past this, by what planning that source
-/// alone queues; counted as the run writes them, so a package that two
-/// closures share counts twice.
+/// alone queues. A build that two closures of the run share counts for
+/// each (both are planned), and is written once.
 pub const SCOPE_RUN_BUILDS: usize = 200;
 
 /// What to do with a build job after its result was accepted.
@@ -486,6 +486,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let wants = self.wants(&repo, &a).await?;
         ob.extend(self.plan_wants(&repo, &d, &a, &wants, None).await?);
+        ob.drop_repeats();
         Ok(ob)
     }
 
@@ -2084,10 +2085,9 @@ impl<S: Store + Send + Sync> Builds<S> {
             .store
             .plannable_sources(CRAN, pass.after, SCOPE_PAGE)
             .await?;
-        let mut handled = 0;
+        let (mut handled, mut asked) = (0, 0);
         for id in &page {
-            let queued = ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
-            if queued >= SCOPE_RUN_BUILDS {
+            if asked >= SCOPE_RUN_BUILDS {
                 break;
             }
             handled += 1;
@@ -2099,7 +2099,11 @@ impl<S: Store + Send + Sync> Builds<S> {
             let wants = self.wants(&repo, &a).await?;
             let floor = Some(priority::BUILD_BACKLOG);
             match self.plan_wants(&repo, &d, &a, &wants, floor).await {
-                Ok(o) => ob.extend(o),
+                Ok(o) => {
+                    asked += o.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
+                    ob.extend(o);
+                    ob.drop_repeats();
+                }
                 // A source that cannot be planned does not stop the pass,
                 // and gets a plan, with retries, of its own.
                 Err(e) => {

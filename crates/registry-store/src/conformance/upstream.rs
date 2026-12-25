@@ -641,8 +641,9 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     for key in ["i:key:5", "i:key:3", "i:key:7"] {
         s.put_view_doc(&view_doc(key), &blob).await.unwrap();
     }
+    let at = |seq, order| crate::model::Render { seq, order };
     assert!(
-        s.set_import_view_key(id, "i:key:5", 5, T0 + 9)
+        s.set_import_view_key(id, "i:key:5", at(5, 0), T0 + 9)
             .await
             .unwrap()
     );
@@ -651,7 +652,7 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     assert_eq!(got.updated_at, T0 + 9);
     // A slower render of an older seq loses, and its docs go.
     assert!(
-        !s.set_import_view_key(id, "i:key:3", 3, T0 + 10)
+        !s.set_import_view_key(id, "i:key:3", at(3, 0), T0 + 10)
             .await
             .unwrap()
     );
@@ -668,7 +669,7 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     assert!(has("i:key:5").await);
     // A newer one replaces it, and the replaced docs go.
     assert!(
-        s.set_import_view_key(id, "i:key:7", 7, T0 + 11)
+        s.set_import_view_key(id, "i:key:7", at(7, 0), T0 + 11)
             .await
             .unwrap()
     );
@@ -676,11 +677,30 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
     assert!(has("i:key:7").await);
     // The same key again keeps its docs.
     assert!(
-        s.set_import_view_key(id, "i:key:7", 7, T0 + 12)
+        s.set_import_view_key(id, "i:key:7", at(7, 0), T0 + 12)
             .await
             .unwrap()
     );
     assert!(has("i:key:7").await);
+    // At one seq the render that began later is kept: its key names its
+    // order.
+    for key in ["i:x:7.4:t", "i:x:7.5:t"] {
+        s.put_view_doc(&view_doc(key), &blob).await.unwrap();
+    }
+    assert!(
+        s.set_import_view_key(id, "i:x:7.5:t", at(7, 5), T0 + 13)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.set_import_view_key(id, "i:x:7.4:t", at(7, 4), T0 + 14)
+            .await
+            .unwrap()
+    );
+    assert!(has("i:x:7.5:t").await && !has("i:x:7.4:t").await);
+    // The generation in place is never evicted, however long unused.
+    s.evict_view_docs(T0 + 1_000_000, 1_000).await.unwrap();
+    assert!(has("i:x:7.5:t").await);
 
     let demand = |day: &str, wanted: &str| BinaryDemand {
         repo_id: r.id,

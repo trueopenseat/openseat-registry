@@ -141,8 +141,34 @@ pub struct MemberFile {
     pub facts: Value,
 }
 
+/// A render's place among all renders of index documents, by every node:
+/// taken from the store as it begins, before it reads anything.
+///
+/// Of two renders of one document the one that began later is kept,
+/// whichever ends first. `seq` alone does not say which that is: much of
+/// what a render reads changes without an event (what a proxy observed
+/// upstream, what its last sync recorded, the parts and documents other
+/// renders stored). A change to any of it is followed by a render that
+/// begins after it, so the last one to begin has seen every change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Render {
+    /// The highest event `seq` when it began.
+    pub seq: i64,
+    /// Higher than that of every render that began before it.
+    pub order: i64,
+}
+
+impl Render {
+    /// The id of a document this render stores: it carries the order.
+    pub fn doc_id(&self) -> RowId {
+        RowId::in_order(self.order)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexDoc {
+    /// [`Render::doc_id`]; an unordered id in a row last inserted by a
+    /// build from before renders were ordered.
     pub id: RowId,
     pub repo_id: RepoId,
     pub doc_key: String,
@@ -152,6 +178,17 @@ pub struct IndexDoc {
     pub rendered_seq: i64,
     pub script_digest: Option<String>,
     pub updated_at: Millis,
+}
+
+impl IndexDoc {
+    /// The place of the render that stored it. One without an order comes
+    /// first among those of its seq.
+    pub fn place(&self) -> Render {
+        Render {
+            seq: self.rendered_seq,
+            order: self.id.order().unwrap_or(0),
+        }
+    }
 }
 
 /// An event as stored.
@@ -559,6 +596,62 @@ impl Outbox {
     /// Adds a build scheduler write.
     pub fn build(&mut self, w: BuildWrite) {
         self.builds.push(w);
+    }
+
+    /// Drops what plans of closures that share packages repeat: a job equal
+    /// to an earlier one but for its priority (the better one stays), a
+    /// wait equal to the last one of its key, and a watch written already.
+    /// Applying one twice changes nothing, but each costs statements while
+    /// every other write waits (E06 story 6.5).
+    pub fn drop_repeats(&mut self) {
+        use std::collections::{HashMap, HashSet};
+        let mut at: HashMap<(String, String), usize> = HashMap::new();
+        let mut jobs: Vec<NewJob> = Vec::with_capacity(self.jobs.len());
+        for j in std::mem::take(&mut self.jobs) {
+            let key = (j.kind.clone(), j.idempotency_key.clone());
+            if let Some(kept) = at.get(&key).and_then(|i| jobs.get_mut(*i)) {
+                let best = kept.priority.min(j.priority);
+                let same = NewJob {
+                    priority: kept.priority,
+                    ..j.clone()
+                } == *kept;
+                if same {
+                    kept.priority = best;
+                    continue;
+                }
+            }
+            at.insert(key, jobs.len());
+            jobs.push(j);
+        }
+        self.jobs = jobs;
+        let mut waits: HashMap<String, usize> = HashMap::new();
+        let mut watches: HashSet<(RepoId, String, DecisionId, bool)> = HashSet::new();
+        let mut builds: Vec<BuildWrite> = Vec::with_capacity(self.builds.len());
+        for w in std::mem::take(&mut self.builds) {
+            match &w {
+                BuildWrite::Wait { cache_key, .. } => {
+                    if waits.get(cache_key).and_then(|i| builds.get(*i)) == Some(&w) {
+                        continue;
+                    }
+                    waits.insert(cache_key.clone(), builds.len());
+                }
+                BuildWrite::Watch {
+                    repo,
+                    package,
+                    decision,
+                    missing,
+                } => {
+                    if !watches.insert((*repo, package.clone(), *decision, *missing)) {
+                        continue;
+                    }
+                }
+                // It may delete one: a watch after it is a new one.
+                BuildWrite::Unwatch { .. } => watches.clear(),
+                _ => {}
+            }
+            builds.push(w);
+        }
+        self.builds = builds;
     }
 
     /// Appends everything of `other`.
@@ -1513,4 +1606,80 @@ pub fn is_import_name(filename: &str) -> bool {
         ),
         (Some(_), Some(_), Some("imported"), Some(_), None)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kinds::build_job;
+    use registry_types::id::{DecisionId, RepoId};
+
+    /// Story 6.5: what plans repeat is written once, at the best band asked
+    /// for; what differs, or comes after a write between that counts, stays.
+    #[test]
+    fn repeats_of_plans_are_dropped() {
+        let job = |key: &str, band: i64, payload: i64| {
+            let digest = Digest::from_bytes([7; 32]);
+            let p = serde_json::json!({ "p": payload });
+            build_job(key, digest, "pool", "build:t:4.5:d", p, 1, band, false)
+        };
+        let wait = |key: &str, on: &[&str]| BuildWrite::Wait {
+            cache_key: key.into(),
+            deps: on
+                .iter()
+                .map(|k| BuildDep {
+                    cache_key: (*k).into(),
+                    package: "p".into(),
+                    version: "1".into(),
+                })
+                .collect(),
+            payload: serde_json::json!({}),
+        };
+        let (repo, d) = (RepoId::new(), DecisionId::new());
+        let watch = |missing| BuildWrite::Watch {
+            repo,
+            package: "p".into(),
+            decision: d,
+            missing,
+        };
+        let unwatch = BuildWrite::Unwatch {
+            repo,
+            package: "p".into(),
+            decisions: vec![d],
+        };
+        let mut ob = Outbox::new();
+        ob.jobs = vec![
+            job("a", 66, 1),
+            job("b", 63, 1),
+            job("a", 63, 1),
+            job("a", 60, 2),
+        ];
+        ob.builds = vec![
+            wait("a", &["b"]),
+            watch(false),
+            wait("b", &[]),
+            wait("a", &["b"]),
+            watch(false),
+            watch(true),
+            wait("a", &[]),
+            wait("a", &["b"]),
+            unwatch.clone(),
+            watch(false),
+        ];
+        ob.drop_repeats();
+        assert_eq!(ob.jobs, [job("a", 63, 1), job("b", 63, 1), job("a", 60, 2)]);
+        assert_eq!(
+            ob.builds,
+            [
+                wait("a", &["b"]),
+                watch(false),
+                wait("b", &[]),
+                watch(true),
+                wait("a", &[]),
+                wait("a", &["b"]),
+                unwatch,
+                watch(false),
+            ]
+        );
+    }
 }

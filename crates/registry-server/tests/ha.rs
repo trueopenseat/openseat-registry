@@ -233,6 +233,31 @@ async fn crit3_one_scheduler_is_handed_over_safely() {
         "the woken ex-scheduler stood down: {log}"
     );
 
+    // Every job ends. A scan's verdict commits before its job completes
+    // (`lease.rs`, `scan_result`), and the verdict is what serves the file:
+    // the replica killed or paused above may have stopped between the two.
+    // Its job's lease then runs out, and the job is retried and finds the
+    // verdict stored. The events are read after that retry, so a second
+    // verdict or publication by it would be counted below.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for kind in ["proxy.fetch", "scan"] {
+        loop {
+            let jobs = store.list_jobs(None, Some(kind), None, 1000).await.unwrap();
+            let open: Vec<_> = jobs
+                .iter()
+                .filter(|j| j.state != registry_types::JobState::Done)
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{kind} jobs never ended: {open:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     // No job completed twice: one fetch, one verdict and one publication
     // per file, whatever replica or scheduler ran them.
     let reader = &clients[(victim + 1) % 3];

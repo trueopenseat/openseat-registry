@@ -281,15 +281,6 @@ async fn holds_source(
     Ok(n > 0)
 }
 
-/// The state of the build job of `key`, `None` when there is none.
-async fn job_state(tx: &mut Transaction<'static, Any>, key: &str) -> StoreResult<Option<String>> {
-    sqlx::query_scalar("SELECT state FROM jobs WHERE kind = 'build' AND idempotency_key = $1")
-        .bind(key.to_owned())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_error)
-}
-
 /// Whether the build job of `key` is queued and parked.
 async fn parked(tx: &mut Transaction<'static, Any>, key: &str) -> StoreResult<bool> {
     let n: i64 = sqlx::query_scalar(
@@ -331,22 +322,27 @@ async fn wait(
         .execute(&mut **tx)
         .await
         .map_err(map_error)?;
-    let mut waiting = 0;
+    // Read and written in lists, not one by one: a plan of a closure of n
+    // packages waits on up to n^2 / 2 keys a target, and every other write
+    // of the installation waits for this transaction (story 6.5).
+    let keys: Vec<&str> = deps.iter().map(|d| d.cache_key.as_str()).collect();
+    let recorded = states_of(
+        tx,
+        "SELECT cache_key AS name, state FROM build_keys WHERE cache_key IN",
+        &keys,
+    )
+    .await?;
+    let jobs = states_of(
+        tx,
+        "SELECT idempotency_key AS name, state FROM jobs WHERE kind = 'build' AND idempotency_key IN",
+        &keys,
+    )
+    .await?;
+    let mut waiting: Vec<&str> = Vec::new();
     for d in deps {
-        let state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM build_keys WHERE cache_key = $1")
-                .bind(d.cache_key.clone())
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(map_error)?;
-        match state.as_deref() {
+        match recorded.get(&d.cache_key).map(String::as_str) {
             Some("built") => {}
             Some(_) => {
-                sqlx::query("DELETE FROM build_waits WHERE cache_key = $1")
-                    .bind(key.to_owned())
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(map_error)?;
                 if block(tx, key, d, Blocked::KeyFailed, now).await? {
                     end_waiters(tx, vec![key.to_owned()], now).await?;
                 }
@@ -356,39 +352,64 @@ async fn wait(
             // its job went dead or finished without a result, and nothing
             // would ever release this one.
             None if matches!(
-                job_state(tx, &d.cache_key).await?.as_deref(),
+                jobs.get(&d.cache_key).map(String::as_str),
                 None | Some("dead" | "done")
             ) =>
             {
-                sqlx::query("DELETE FROM build_waits WHERE cache_key = $1")
-                    .bind(key.to_owned())
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(map_error)?;
                 if block(tx, key, d, Blocked::JobEnded, now).await? {
                     end_waiters(tx, vec![key.to_owned()], now).await?;
                 }
                 return Ok(());
             }
-            None => {
-                sqlx::query(
-                    "INSERT INTO build_waits (cache_key, dep_key, created_at) VALUES ($1, $2, $3)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(key.to_owned())
-                .bind(d.cache_key.clone())
-                .bind(now)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_error)?;
-                waiting += 1;
-            }
+            None => waiting.push(&d.cache_key),
         }
     }
-    if waiting == 0 {
-        release(tx, key, now).await?;
+    if waiting.is_empty() {
+        return release(tx, key, now).await;
+    }
+    for part in waiting.chunks(LIST) {
+        let rows: Vec<String> = (0..part.len())
+            .map(|i| format!("($1, ${}, $2)", i + 3))
+            .collect();
+        let sql = format!(
+            "INSERT INTO build_waits (cache_key, dep_key, created_at) VALUES {}
+             ON CONFLICT DO NOTHING",
+            rows.join(", ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(key.to_owned())
+            .bind(now);
+        for dep in part {
+            q = q.bind((*dep).to_owned());
+        }
+        q.execute(&mut **tx).await.map_err(map_error)?;
     }
     Ok(())
+}
+
+/// The most values one statement lists.
+const LIST: usize = 200;
+
+/// The rows of `select` (`SELECT … AS name, state … IN`) for `names`: each
+/// one's state. A name without a row is left out.
+async fn states_of(
+    tx: &mut Transaction<'static, Any>,
+    select: &str,
+    names: &[&str],
+) -> StoreResult<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for part in names.chunks(LIST) {
+        let at: Vec<String> = (0..part.len()).map(|i| format!("${}", i + 1)).collect();
+        let sql = format!("{select} ({})", at.join(", "));
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for n in part {
+            q = q.bind((*n).to_owned());
+        }
+        for r in &q.fetch_all(&mut **tx).await.map_err(map_error)? {
+            out.insert(get(r, "name")?, get(r, "state")?);
+        }
+    }
+    Ok(out)
 }
 
 /// A parked build job becomes leasable now.

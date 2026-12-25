@@ -642,8 +642,9 @@ pub trait BuildRepo: Send + Sync {
     ///
     /// - every `build` job waiting for a lease (queued, parked or waiting
     ///   for a retry) with another capability goes dead with
-    ///   `build.out_of_scope`, no key recorded, its waits dropped; leased
-    ///   ones are left to finish;
+    ///   `build.out_of_scope`, no key recorded, its waits dropped and its
+    ///   priority set to `BUILD_CANCELLED`, so the plan that queues it again
+    ///   sets its band; leased ones are left to finish;
     /// - the scope is recorded as the `build.scope` job's state
     ///   ([`crate::BuildScope`]). One that only shrank stays complete; one
     ///   that grew starts at the first source, and the job is queued.
@@ -882,15 +883,16 @@ pub trait SeedRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<RowId>>> + Send;
-    /// Points `import` at the docs stored under `view_key`, rendered at
-    /// event `seq`, unless a render of a newer seq already set it; the
+    /// Points `import` at the docs `render` stored under `view_key`
+    /// (`i:<import>:<seq>.<order>:<tag>`), unless a render that began
+    /// later already set it; the
     /// view docs of the key that lost are deleted in the same commit.
     /// Returns whether `view_key` was adopted.
     fn set_import_view_key(
         &self,
         import: RowId,
         view_key: &str,
-        seq: i64,
+        render: Render,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Records `demand` with `outbox` (its `binary.requested` event and,
@@ -909,21 +911,25 @@ pub trait SeedRepo: Send + Sync {
 
 /// Pre-rendered index documents (AD-13, AD-37).
 pub trait IndexDocRepo: Send + Sync {
+    /// A render begins: its place among all renders ([`Render`]). Asked
+    /// for before the render reads anything it renders from.
+    fn begin_render(&self, now: Millis) -> impl Future<Output = StoreResult<Render>> + Send;
     /// Records the doc's blob and points `(repo, doc_key, variant)` at it,
-    /// unless a doc rendered at a later seq is stored.
+    /// unless a doc of a render that began later is stored
+    /// ([`IndexDoc::place`]).
     fn put_index_doc(
         &self,
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Removes the doc, unless it was rendered at a seq later than
-    /// `rendered_seq` (a newer render wins over an older delete).
+    /// Removes the doc, unless it is of a render that began later than
+    /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(
         &self,
         repo: RepoId,
         doc_key: &str,
         variant: &str,
-        rendered_seq: i64,
+        render: Render,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn index_doc(
         &self,
@@ -987,9 +993,12 @@ pub trait IndexDocRepo: Send + Sync {
         id: RowId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Removes at most `limit` live virtual view docs (`v:` keys) last
-    /// used before `unused_before`, oldest first, and returns how many.
-    /// Dated docs stay (a closed day's docs never change). Their blobs are
+    /// Removes at most `limit` view docs last used before `unused_before`,
+    /// oldest first, and returns how many: live virtual ones (`v:` keys),
+    /// and those of an import's render (`i:` keys) that no import points
+    /// at, left by a render that failed. `unused_before` must be further
+    /// back than a render takes. Dated docs, and those an import points
+    /// at, stay (they never change). Their blobs are
     /// left to blob garbage collection.
     fn evict_view_docs(
         &self,

@@ -230,6 +230,20 @@ pub fn runner(
     worker: &str,
     work: &Path,
 ) -> Runner {
+    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(&reg.base, token));
+    runner_with(reg, client, engine, minors, worker, work)
+}
+
+/// As [`runner`], over `client`.
+#[allow(dead_code)]
+pub fn runner_with(
+    reg: &Reg,
+    client: Arc<dyn registry_worker_kit::LeaseClient>,
+    engine: Arc<dyn Engine>,
+    minors: &[&str],
+    worker: &str,
+    work: &Path,
+) -> Runner {
     let images: String = minors
         .iter()
         .map(|m| format!("\"{m}\" = \"{}\"\n", image(m)))
@@ -248,7 +262,6 @@ pub fn runner(
         work.display()
     ))
     .unwrap();
-    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(&reg.base, token));
     Runner::new(client, engine, cfg).expect("a runner")
 }
 

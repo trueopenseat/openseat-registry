@@ -56,8 +56,10 @@
   hosted and on-demand builds use the whole budget or hold every slot. An
   unyanked package, and the packages of a repository set active again, are
   planned too. A result, built or
-  failed, from a runner of another architecture than its target's is
-  refused and records nothing. See README.md, "Build targets".
+  failed, that names another architecture than its target's is refused and
+  records nothing. This version's runner names its platform with every
+  result; one that names none (an older runner) is refused for `arm64`
+  targets only. See README.md, "Build targets".
 
 - **The build runner builds Rocky Linux and arm64 targets.** On `rhel-*`
   targets it installs system requirements with `dnf` (EPEL, and CRB or
@@ -88,9 +90,10 @@
   builds it blocked (`build.blocked_by`, reason `job_ended`) are planned
   again and wait for it. A build whose infrastructure fails deterministically
   (a runner killed by the kernel on every attempt, say) is retried at most
-  once a day for good (rounds are not capped; the cost is bounded by
-  `daily_cpu_hours`): it shows as an `infrastructure` failure to triage,
-  with its `retries`.
+  once a day for good (rounds are not capped): it shows as an
+  `infrastructure` failure to triage, with its `retries`. Once
+  `daily_cpu_hours` is spent, retries of ranked builds and of a pass's
+  backlog wait; those of hosted and on-demand builds do not.
   Package failures (system requirement, compile, timeout, dependency) stay
   in the negative cache until an input changes.
 
@@ -109,7 +112,8 @@
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
   `daily_cpu_hours` (no budget by default) and `cpus` (2, each build's
   container limit and the unit the budget counts). Past the day's budget,
-  ranked builds wait for the next UTC day; hosted and on-demand builds go on.
+  ranked builds and a pass's backlog wait for the next UTC day; hosted and
+  on-demand builds go on, retries included.
   The ranking reads the download aggregates once 30 days exist, before that
   the `[cran.proxy] top_list` file when one is configured (one name per
   line, or a cranlogs CSV `package,count`; an unreadable or empty file

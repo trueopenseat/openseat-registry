@@ -256,6 +256,8 @@ pub async fn view_cache<S: Store>(s: &S) {
         ("v:older", T0 - 10),
         ("v:hot", T0),
         ("d:2027-01-14", T0 - 20),
+        // Of an import's render that never ended: no import names it.
+        ("i:gone:7.5:t", T0 - 30),
     ] {
         let mut d = doc(digest(7));
         d.view_key = key.to_owned();
@@ -270,6 +272,8 @@ pub async fn view_cache<S: Store>(s: &S) {
         key_of("v:hot").await.unwrap().unwrap().last_used_at,
         T0 + 100
     );
+    assert_eq!(s.evict_view_docs(T0 + 1, 1).await.unwrap(), 1);
+    assert_eq!(key_of("i:gone:7.5:t").await.unwrap(), None);
     assert_eq!(s.evict_view_docs(T0 + 1, 1).await.unwrap(), 1);
     assert_eq!(key_of("v:older").await.unwrap(), None, "oldest first");
     assert!(key_of("v:old").await.unwrap().is_some());

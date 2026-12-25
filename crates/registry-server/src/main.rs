@@ -216,6 +216,8 @@ fn ext(cmd: ExtCommand) -> ExitCode {
     }
 }
 
+/// Says why, and answers the exit status: 2 for a configuration to correct,
+/// 1 for anything else.
 fn fail(e: &Error) -> ExitCode {
     eprintln!("error: {}: {}", e.code, e.message);
     if let Some(d) = &e.detail {
@@ -384,6 +386,10 @@ fn serve(c: Config) -> ExitCode {
         otlp_endpoint: c.telemetry.otlp_endpoint.clone(),
         service_name: c.telemetry.service_name.clone(),
         json_logs: c.telemetry.log_format == LogFormat::Json,
+        // Measurement runs of a test build only (E09 story 3: the
+        // first-sync load run); a release build has no such switch.
+        count_store: cfg!(feature = "test-fixtures")
+            && std::env::var_os("OPENSEAT_COUNT_STORE").is_some(),
     }) {
         Ok(t) => t,
         Err(e) => {
@@ -414,4 +420,20 @@ fn serve(c: Config) -> ExitCode {
     });
     telemetry.shutdown();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_types::RegistryCode;
+
+    /// A start a slow machine failed asks for no change of configuration.
+    #[test]
+    fn only_a_configuration_error_exits_with_2() {
+        let exit = |code| fail(&Error::new(code, "why"));
+        assert_eq!(exit(RegistryCode::ConfigInvalid), ExitCode::from(2));
+        for code in [RegistryCode::ExtLimitExceeded, RegistryCode::RequestBusy] {
+            assert_eq!(exit(code), ExitCode::from(1), "{code:?}");
+        }
+    }
 }
