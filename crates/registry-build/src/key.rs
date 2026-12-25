@@ -50,6 +50,36 @@ pub fn cache_key(
 mod tests {
     use super::*;
 
+    /// F513: a key's text is stored, and a build found by it. Any change
+    /// makes every stored key unreachable (every binary built again, every
+    /// failure forgotten), so this literal changes only with a decision.
+    #[test]
+    fn the_keys_text_is_pinned() {
+        let src = registry_types::Digest::from_bytes([1; 32]);
+        let image = format!("sha256:{}", "cd".repeat(32));
+        let lt: LinkingTo = [("Rcpp".into(), ("1.0.12".into(), "aa".repeat(32)))].into();
+        let source = "01".repeat(32);
+        let hex = "cd".repeat(32);
+        assert_eq!(
+            cache_key(
+                src,
+                "4.5",
+                "ubuntu-24.04",
+                "x86_64",
+                &image,
+                &LinkingTo::new()
+            ),
+            format!("build:{source}:4.5:ubuntu-24.04:x86_64:sha256%3A{hex}:-")
+        );
+        assert_eq!(
+            cache_key(src, "4.5", "ubuntu-24.04", "x86_64", &image, &lt),
+            format!(
+                "build:{source}:4.5:ubuntu-24.04:x86_64:sha256%3A{hex}:\
+                 b1af6dd6c6e0695a7f3a00a8fdd1dfcb263424f2aad999ddbde0ceeb46872939"
+            )
+        );
+    }
+
     #[test]
     fn every_input_changes_the_key() {
         let src = registry_types::Digest::from_bytes([1; 32]);

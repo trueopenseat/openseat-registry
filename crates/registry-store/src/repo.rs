@@ -569,6 +569,16 @@ pub trait BuildRepo: Send + Sync {
         failure: &Value,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The system requirement lists `cache_key` failed with before it was
+    /// reopened ([`crate::BuildWrite::Reopen`]), oldest first.
+    fn build_reopens(
+        &self,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildReopen>>> + Send;
+    /// The last `build.examine` job of each failed key that had one.
+    fn build_examinations(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildExamination>>> + Send;
     /// The built key whose binary is `digest`, if any.
     fn build_by_binary(
         &self,
