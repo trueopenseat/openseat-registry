@@ -186,9 +186,9 @@ pub struct EngineInfo {
     /// Whether the cgroup cpu controller is (`--cpus` works; story 6.2).
     pub cpu_limit: bool,
     /// The container platform it runs natively (`linux/amd64`,
-    /// `linux/arm64`), when it says so (E06 story 6.5): the registry
-    /// refuses a binary built on another platform than its target's, and
-    /// for an arm64 target one that names none.
+    /// `linux/arm64`; E06 story 6.5): the runner starts only on the
+    /// platform of its targets, and the registry refuses a result from
+    /// another one, or, for an arm64 target, from one that names none.
     pub platform: Option<String>,
 }
 
@@ -222,10 +222,17 @@ pub trait Engine: Send + Sync {
     /// its output passes `spec.limits.log`, or once `cancel` turns true.
     fn run(&self, spec: &RunSpec, cancel: &AtomicBool) -> Result<RunOutcome, String>;
     /// Commits a stopped container `name` (run with `keep`) as `image`,
-    /// with `labels`.
+    /// with `labels`, and without the proxy settings it ran with.
     fn commit(&self, name: &str, image: &str, labels: &[(&str, &str)]) -> Result<(), String>;
     /// The ID (`sha256:<hex>`) of a local image, if it exists.
     fn image_id(&self, image: &str) -> Result<Option<String>, String>;
+    /// The platform (`linux/arm64`) a local image is for (E06 story 6.5).
+    fn image_platform(&self, image: &str) -> Result<String, String>;
+    /// The host's platform as its kernel says it, beside what the engine
+    /// says of itself: the engine may be a client of another machine's.
+    fn host_platform(&self) -> Result<String, String> {
+        crate::target::system_platform()
+    }
     /// The local images labelled `label`, with that label's value.
     fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
         let _ = label;
@@ -249,6 +256,23 @@ pub trait Engine: Send + Sync {
         false
     }
 }
+
+/// The variables that name a proxy, its credentials included. Podman gives
+/// every container the host's own unless told not to, `podman commit`
+/// writes a container's environment into the image, and an operator may
+/// set them for all containers (`containers.conf`).
+pub const PROXY_VARIABLES: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "ftp_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
 
 /// Which CLI a [`CliEngine`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +344,13 @@ impl CliEngine {
         a.push("--pull=never".into());
         if !spec.network {
             a.push("--network=none".into());
+            // What has no network needs no proxy, and never sees its
+            // credentials: not the host's, not `containers.conf`'s, not the
+            // image's.
+            if self.cli == Cli::Podman {
+                a.push("--http-proxy=false".into());
+                a.extend(PROXY_VARIABLES.iter().map(|v| format!("--unsetenv={v}")));
+            }
         }
         if spec.locked_down {
             a.push("--read-only".into());
@@ -372,7 +403,7 @@ impl Engine for CliEngine {
                 c.args([
                     "info",
                     "--format",
-                    "{{.Host.Security.Rootless}} {{.Version.Version}} {{.Host.CgroupControllers}}",
+                    "{{.Host.Security.Rootless}} {{.Version.Version}} {{.Host.CgroupControllers}} {{.Host.OS}}/{{.Host.Arch}}",
                 ]);
                 Ok(podman_info(&output(c)?))
             }
@@ -380,20 +411,9 @@ impl Engine for CliEngine {
                 c.args([
                     "info",
                     "--format",
-                    "{{.ServerVersion}} {{.SecurityOptions}}",
+                    "{{.ServerVersion}} {{.OSType}}/{{.Architecture}} {{.SecurityOptions}}",
                 ]);
-                let text = output(c)?;
-                let (version, options) = text.split_once(' ').unwrap_or((text.as_str(), ""));
-                let rootless = options.contains("rootless");
-                Ok(EngineInfo {
-                    name: "docker".into(),
-                    version: version.to_owned(),
-                    rootless,
-                    // A rootful daemon owns the cgroup tree.
-                    cgroup_limits: !rootless,
-                    cpu_limit: !rootless,
-                    platform: None,
-                })
+                Ok(docker_info(&output(c)?))
             }
         }
     }
@@ -533,6 +553,10 @@ impl Engine for CliEngine {
         for (k, v) in labels {
             c.args(["--change", &format!("LABEL {k}={v}")]);
         }
+        // A commit can only blank a variable, not drop it.
+        for v in PROXY_VARIABLES {
+            c.args(["--change", &format!("ENV {v}=")]);
+        }
         c.args([name, image]);
         output(c).map(|_| ())
     }
@@ -546,6 +570,19 @@ impl Engine for CliEngine {
         let id = output(c)?;
         let hex = id.strip_prefix("sha256:").unwrap_or(&id);
         Ok(Some(format!("sha256:{hex}")))
+    }
+
+    fn image_platform(&self, image: &str) -> Result<String, String> {
+        let mut c = self.cmd();
+        c.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Os}}/{{.Architecture}}",
+            image,
+        ]);
+        let text = output(c)?;
+        platform_word(&text).ok_or_else(|| format!("{image} names no platform: {text:?}"))
     }
 
     fn labelled_images(&self, label: &str) -> Vec<(String, String)> {
@@ -602,12 +639,38 @@ impl Engine for CliEngine {
     }
 }
 
+/// `<os>/<architecture>` in the one spelling of
+/// [`crate::target::platform_of`]; `None` when either is missing.
+fn platform_word(text: &str) -> Option<String> {
+    let (os, arch) = text.trim().split_once('/')?;
+    (!os.is_empty() && !arch.is_empty()).then(|| crate::target::platform_of(os, arch))
+}
+
+/// `docker info` as formatted by [`CliEngine::info`]:
+/// `<version> <os>/<arch> [<security option> …]`.
+fn docker_info(text: &str) -> EngineInfo {
+    let mut parts = text.splitn(3, ' ');
+    let version = parts.next().unwrap_or("").to_owned();
+    let platform = parts.next().and_then(platform_word);
+    let rootless = parts.next().unwrap_or("").contains("rootless");
+    EngineInfo {
+        name: "docker".into(),
+        version,
+        rootless,
+        // A rootful daemon owns the cgroup tree.
+        cgroup_limits: !rootless,
+        cpu_limit: !rootless,
+        platform,
+    }
+}
+
 /// `podman info` as formatted by [`CliEngine::info`]:
-/// `<rootless> <version> [<controller> …]`.
+/// `<rootless> <version> [<controller> …] <os>/<arch>`.
 fn podman_info(text: &str) -> EngineInfo {
     let mut words = text.split_whitespace();
     let rootless = words.next() == Some("true");
     let version = words.next().unwrap_or("").to_owned();
+    let platform = text.split_whitespace().last().and_then(platform_word);
     let controllers: Vec<&str> = words
         .flat_map(|w| w.trim_matches(|c| c == '[' || c == ']').split(','))
         .collect();
@@ -617,7 +680,7 @@ fn podman_info(text: &str) -> EngineInfo {
         rootless,
         cgroup_limits: controllers.contains(&"memory") && controllers.contains(&"pids"),
         cpu_limit: controllers.contains(&"cpu"),
-        platform: None,
+        platform,
     }
 }
 
@@ -758,6 +821,39 @@ mod tests {
         assert!(!a.contains(&"--read-only".to_owned()));
     }
 
+    /// Follow-up F5: only the package manager's container gets the host's
+    /// proxy settings, and what is committed of it has none.
+    #[test]
+    fn proxy_settings_reach_neither_the_build_nor_the_layer() {
+        let proxies = |a: &[String]| {
+            a.iter()
+                .filter(|x| x.starts_with("--http-proxy") || x.starts_with("--unsetenv"))
+                .count()
+        };
+        let a = CliEngine::podman("podman").run_args(&spec());
+        assert!(a.contains(&"--http-proxy=false".to_owned()), "{a:?}");
+        for v in ["https_proxy", "HTTPS_PROXY", "ftp_proxy", "all_proxy"] {
+            assert!(a.contains(&format!("--unsetenv={v}")), "{v}: {a:?}");
+        }
+        let mut s = spec();
+        s.network = true;
+        assert_eq!(proxies(&CliEngine::podman("podman").run_args(&s)), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let e = fake_cli(
+            dir.path(),
+            &format!("exit 9\nelse\necho \"$*\" > '{}'", asked.display()),
+        );
+        e.commit("c", "i", &[("l", "v")]).unwrap();
+        let asked = std::fs::read_to_string(asked).unwrap();
+        assert!(asked.starts_with("commit --change LABEL l=v "), "{asked}");
+        assert!(asked.ends_with(" c i\n"), "{asked}");
+        for v in PROXY_VARIABLES {
+            assert!(asked.contains(&format!(" --change ENV {v}= ")), "{asked}");
+        }
+    }
+
     #[test]
     fn package_code_runs_under_process_file_and_memory_limits() {
         let a = CliEngine::podman("podman").run_args(&spec());
@@ -801,10 +897,40 @@ mod tests {
             ..i
         };
         assert_eq!(on.describe(), "podman 5.0.3, rootless, linux/arm64");
+        let i = podman_info("true 5.0.3 [cpu io memory pids] linux/arm64");
+        assert!(i.cgroup_limits && i.cpu_limit);
+        assert_eq!(i.describe(), "podman 5.0.3, rootless, linux/arm64");
+        let i = podman_info("true 4.9.3 [] linux/amd64");
+        assert_eq!(i.describe(), "podman 4.9.3, rootless, linux/amd64");
+        let i = docker_info("29.9.3 linux/x86_64 [name=seccomp,profile=builtin]");
+        assert_eq!(i.describe(), "docker 29.9.3, rootful, linux/amd64");
+        let i = docker_info("29.9.3 linux/aarch64 [name=rootless]");
+        assert_eq!(i.describe(), "docker 29.9.3, rootless, linux/arm64");
         let i = podman_info("true 4.9.3 [memory]");
         assert!(!i.cgroup_limits && !i.cpu_limit);
         let i = podman_info("true 4.9.3 []");
         assert!(!i.cgroup_limits);
+    }
+
+    /// What `podman image inspect` says is asked for and read in one
+    /// spelling; an image that names none is an error, never a guess.
+    #[test]
+    fn an_images_platform_is_what_the_engine_inspects() {
+        for (says, want) in [
+            ("linux/arm64", Some("linux/arm64")),
+            ("linux/x86_64", Some("linux/amd64")),
+            ("/", None),
+            ("", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = fake_cli(
+                dir.path(),
+                &format!(
+                    "exit 9\nelif [ \"$*\" = \"image inspect --format {{{{.Os}}}}/{{{{.Architecture}}}} r@d\" ]; then\necho '{says}'\nelse\nexit 9"
+                ),
+            );
+            assert_eq!(e.image_platform("r@d").ok().as_deref(), want, "{says}");
+        }
     }
 
     /// A stand-in for podman: `run` does what `$FAKE_RUN` says, every

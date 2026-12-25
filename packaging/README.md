@@ -1,13 +1,17 @@
 # Packaging and releases
 
-`scripts/build-release.sh` builds every release artefact from one static
-binary (`x86_64-unknown-linux-musl`, server and admin CLI in one):
+`scripts/build-release.sh` builds every release artefact of the registry
+from one static binary (`x86_64-unknown-linux-musl`, server and admin CLI in
+one), and the build runner's archives beside it
+(`scripts/build-runner-archive.sh`, on a host of each architecture):
 
 | Artefact | For | Runs as |
 |---|---|---|
 | `openseat-registry-<v>-x86_64-unknown-linux-musl.tar.gz` | any x86_64 Linux | whoever starts it (`openseat-registry serve --data <dir>`) |
 | `openseat-registry_<v>_amd64.deb` | Ubuntu 22.04, 24.04 | a systemd dynamic user (`DynamicUser=yes`), started on install |
 | `openseat-registry-<v>-1.x86_64.rpm` | RHEL / Rocky Linux 8, 9 | a systemd dynamic user; enable and start it yourself |
+| `openseat-registry-runner-<v>-x86_64-unknown-linux-musl.tar.gz` | an x86_64 build host | an unprivileged user with rootless podman (`openseat-registry-runner run`) |
+| `openseat-registry-runner-<v>-aarch64-unknown-linux-musl.tar.gz` | an arm64 build host | the same; built on an arm64 host and run there (`check`) by the CI job `matrix-arm64`, and taken from that run by `release.yml` (so no release is made while GitHub offers no arm64 runner) |
 | `openseat-registry-<v>-oci.tar` | any OCI runtime | uid 65532, data in the volume `/var/lib/openseat-registry` |
 
 Each artefact has a `.sha256` file, `SHA256SUMS` lists them all, and a
@@ -713,6 +717,18 @@ container (or an `--image` with the target's runtime libraries) and load
 it again, and keep the result with the evidence; state any row left
 unresolved as unverified.
 
+`--sysreqs` does the common case for you: each container first gets the
+system packages recorded with that binary's build
+(`provenance.sysreqs.packages`), as a user following the system
+requirements API would install them. The TSV's header then says so, and
+`ok` means "installs and loads with its recorded system requirements", not
+"on a clean system". The requirements are read from the file list of the
+repository that holds the binary: with `--repo` name a hosted or proxy
+repository, never a virtual one, which lists no files (its rows fail). An
+imported binary has no such record; its row is `no_sysreqs_record`, counted
+apart and not as `ok`. Run the sample on a host of the target's own
+architecture.
+
 The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
 sample before the reference run.
@@ -726,12 +742,16 @@ knows eight: `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and `rhel-8`, each
 `config.invalid`.
 
 **What this version builds.** The registry plans, leases, checks and serves
-all eight targets. The runner of this version installs system requirements
-with `apt-get` only and does not report its host's architecture. So an
-arm64 result, built or failed, is refused (it names no platform), and a `rhel-*` package with
-system requirements fails. Real builds have run for `ubuntu-24.04-x86_64`
-only. Leave the other entries out, or `enabled = false`,
-until your runner's release notes say it builds them.
+all eight targets, and the runner builds them: system requirements are
+installed with `apt-get` on Ubuntu and `dnf` on Rocky Linux, and every
+result names the platform it ran on. What has been built is a fixture
+closure of ten small packages, for R 4.5, on GitHub's hosted runners: on
+the four x86_64 and the four arm64 targets, natively in rootless podman 4.9
+(CI run 51678078206 of 2026-12-24, jobs `matrix-x86_64` and `matrix-arm64`;
+each CI run builds it again, since then with a package that needs system
+libraries only through its dependencies). It is no reference build, and it says nothing
+about your own hosts: no arm64 host but GitHub's has built anything. Build a few of your packages on a new
+target before you enable it for users.
 
 ```toml
 [build]
@@ -753,7 +773,12 @@ enabled = false
 **Images.** Pin the image of the target's own architecture, never a
 multi-arch index: one digest belongs to one target and one R minor, and a
 configuration that uses a digest twice is refused, disabled entries
-included. Do not change the digest of a target and R minor that already has
+included. Posit publishes both: `docker.io/posit/r-base:<minor>-<distro>` is
+the index, and the same tag with `-amd64` or `-arm64` is the one to pin
+(`noble`, `jammy`, `rockylinux9`, `rockylinux8`). The product ships no
+digest: read yours from the registry you pull from, for example with
+`skopeo inspect --format '{{.Digest}}'
+docker://docker.io/posit/r-base:4.5-rockylinux9-arm64`. Do not change the digest of a target and R minor that already has
 binaries. A new digest makes new cache keys, and a binary built under one
 is not published over the file already there (until story 6.7).
 
@@ -765,20 +790,41 @@ on a target whose queue would otherwise hold every slot.
 that wait already stay in the old pool; switching the target off and on
 again moves them.
 
-**Architectures.** A runner only ever leases the targets it is configured
-for, so give an arm64 host's token the arm64 pools only and configure its
-arm64 targets only. The registry does not rely on that. A result, built
+**System requirements on Rocky Linux.** The runner enables EPEL
+(`epel-release`, installed when the image lacks it) and CRB (Rocky 9) or
+PowerTools (Rocky 8), whatever the image says of them, for the install, since the packages the rules name come
+from them. The host must reach the Rocky and EPEL mirrors. When a package's
+requirements exist but do not install together (EPEL and Rocky can be out of
+step after a minor release), the build is retried as an infrastructure
+failure whose message ends with what `dnf` said; it does not pause the
+runner, as an unreachable mirror does.
+
+Podman gives the host's proxy settings (`https_proxy` and the like) to the
+package manager's container, which needs them. They are blanked in the layer
+it leaves and never reach a build, which has no network; what the package
+manager prints goes to the registry only after user names, passwords and
+tokens are removed (`***`). The installed
+versions are recorded with each binary (`provenance.sysreqs`, from `rpm
+-qa`); the layer is recorded, not pinned, on every target.
+
+**Architectures.** A runner starts only when its kernel, its podman and
+every target in its configuration are of one architecture; there is no
+switch for that. After each pull it also checks the image's, and a wrong
+one ends the build as an infrastructure failure and stops the leasing of
+that target and R minor until the runner is started again
+(`runner.image_refused` in its log); its other targets go on. Give an arm64 host's token
+the arm64 pools only. The registry does not rely on any of it. A result, built
 or failed, names the platform it ran on (`provenance.engine`, for example
 `podman 5.0.3, rootless, linux/arm64`), and a binary names its own. When
 either is not the target's, the result is refused (`400
 jobs.result_invalid`), nothing is recorded or published (a failure does not
 enter the negative cache), and the build is retried as an infrastructure
-failure. This version's runner, and older ones, name no platform. Their
-results are refused for `-arm64` targets and accepted for `-x86_64` ones,
-where only the binary's own platform is checked. So a build that fails on an
-arm64 host configured for an `-x86_64` target still enters the negative
-cache; a later release's runner names its platform. Emulated builds are not
-supported.
+failure. This version's runner always names its platform, on built and
+failed results. A runner built before this version names none: its results
+are refused for `-arm64` targets and accepted for `-x86_64` ones, where only
+the binary's own platform is checked. So upgrade the runners before you
+trust failures from a host whose configuration may be wrong. Emulated builds
+are not supported.
 
 A build refused this way fails with `last_error` `lease expired`, and it is
 retried for as long as the runner is misconfigured. The cause is in the
