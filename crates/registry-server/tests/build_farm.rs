@@ -57,6 +57,11 @@ fn osv(dir: &Path) -> String {
     )
 }
 
+/// Whether a `build.plan` job is a re-plan, not a publication's plan.
+fn is_replan(job: &Value) -> bool {
+    job["payload"]["replan"] == true
+}
+
 /// Releases a held fake engine when dropped.
 struct ReleaseOnDrop(registry_runner::fake::FakeEngine);
 
@@ -537,9 +542,8 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
         // key where it is held (ruling F515): nothing new was enqueued or
         // built.
         reg.wait_jobs("build.plan", |j| {
-            let replan = |j: &&Value| j["payload"]["replan"] == true;
-            j.iter().filter(replan).count() >= 1
-                && j.iter().filter(|j| !replan(j)).count() == 4
+            j.iter().any(is_replan)
+                && j.iter().filter(|j| !is_replan(j)).count() == 4
                 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
@@ -1390,8 +1394,11 @@ async fn a_binary_no_repository_takes_fails_its_key() {
         assert_eq!(reg.jobs("build").await[0]["state"], "done");
         assert!(binaries(&reg, "one", "bigpkg").await.is_empty());
         publish_bytes(&reg, "two", "bigpkg", "1.0.0", src).await;
+        // The two publications' plans; the sweep re-plans a failed key once
+        // where it is held (ruling F515).
         reg.wait_jobs("build.plan", |j| {
-            j.len() == 2 && j.iter().all(|j| j["state"] == "done")
+            j.iter().filter(|j| !is_replan(j)).count() == 2
+                && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(
