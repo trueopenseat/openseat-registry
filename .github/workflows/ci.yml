@@ -323,6 +323,11 @@ jobs:
       # target switched off and on, the per-target cap.
       - name: R build matrix control plane (story 6.5) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_matrix --locked
+      # Story 6.7 (E06 R2, R3; owner decision F244): a rebuild takes a built
+      # binary's file name over; dated views, holds, yanks, verdicts and a
+      # feed entry on the bytes it replaced.
+      - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
       # Story 6.7 (rulings F535-F539): the fleet floor: node records, raises
       # against starts and looks (advisory locks: Postgres only), and a node
       # that stops itself.
@@ -383,6 +388,10 @@ jobs:
       # Pkg server, virtual registries with shadowing, dated views.
       - name: Julia proxy, virtuals and dated views (story 9.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test julia_proxy --locked
+      # E09 story 3: new packages are written in bulk, with a ceiling on the
+      # statements, and a first sync renders each package once.
+      - name: Bulk index syncs (E09 story 3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test bulk_sync --locked
       # A document rendered from older data never replaces a newer one, on
       # one node and across two.
       - name: Render order on Postgres ${{ matrix.postgres }}

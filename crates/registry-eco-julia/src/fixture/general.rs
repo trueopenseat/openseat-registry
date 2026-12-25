@@ -460,6 +460,11 @@ impl Generator {
         // Weak dependencies are not dependencies too.
         let names = &p.names[if f < 2 { 0 } else { p.names.len() / 2 }..];
         let is_compat = f % 2 == 1;
+        // Whether a step adds, drops or changes something is one roll for
+        // all four files, against each file's own chance: a release of
+        // General that touches its dependencies touches their compat, and
+        // more than half say nothing new at all.
+        let mut steps = Rng(p.place ^ 0x636f_6d6d_6f6e);
         let mut done = Vec::new();
         // Name, value, since; the last changed last.
         let mut now: Vec<(String, String, usize)> = Vec::new();
@@ -475,6 +480,7 @@ impl Generator {
         for at in 0..bases.len() {
             let mut more = first;
             if at > 0 {
+                let [adds, drops, changes] = [(); 3].map(|()| steps.below(10_000));
                 let (a, b) = (bases[at - 1], bases[at]);
                 let kind = if a[0] != b[0] {
                     0
@@ -495,7 +501,7 @@ impl Generator {
                     // A package does not grow without end.
                     add /= 3;
                 }
-                if rng.chance(drop, 10_000) {
+                if drops < drop {
                     for _ in 0..h.many[1].draw(rng).min(now.len()) {
                         let (name, value, from) = now.remove(rng.below(now.len()));
                         done.push(Run {
@@ -506,7 +512,7 @@ impl Generator {
                         });
                     }
                 }
-                if rng.chance(change, 10_000) {
+                if changes < change {
                     let mut changed = Vec::new();
                     for _ in 0..h.many[2].draw(rng).min(now.len()) {
                         // What changed lately changes again, more often.
@@ -530,11 +536,7 @@ impl Generator {
                     }
                     now.append(&mut changed);
                 }
-                more = if rng.chance(add, 10_000) {
-                    h.many[0].draw(rng)
-                } else {
-                    0
-                };
+                more = if adds < add { h.many[0].draw(rng) } else { 0 };
             }
             for _ in 0..more {
                 if at == 0 && f == 1 && now.is_empty() {
@@ -720,6 +722,10 @@ struct Counted {
     /// Per version: the bytes of its entries as compact JSON, and how many
     /// each file has.
     entry_bytes: Vec<usize>,
+    /// Pairs of consecutive base versions, and those of them that say the
+    /// same in all four files.
+    steps: usize,
+    unchanged: usize,
     per_version: [Vec<usize>; 4],
     per_section: [Vec<usize>; 4],
     per_package: [Vec<usize>; 4],
@@ -738,11 +744,17 @@ impl Counted {
         let bases = p.versions.last().map_or(0, |v| v.base + 1);
         // `[{},{},{},{}]`.
         let mut bytes = vec![13; bases];
+        // Whether a base version says other than the one before it.
+        let mut changed = vec![false; bases];
         for f in 0..4 {
             let mut n = vec![0; bases];
             for r in &p.entries[f] {
                 // `"name":value`, and a comma after the first.
                 let size = r.name.len() + 3 + r.value.len() - r.value.matches(", ").count();
+                changed[r.from] = true;
+                if let Some(next) = changed.get_mut(r.to + 1) {
+                    *next = true;
+                }
                 for b in r.from..=r.to {
                     bytes[b] += size + usize::from(n[b] > 0);
                     n[b] += 1;
@@ -755,6 +767,8 @@ impl Counted {
                 self.per_section[f].push(*entries);
             }
         }
+        self.steps += bases.saturating_sub(1);
+        self.unchanged += changed.iter().skip(1).filter(|c| !**c).count();
         self.entry_bytes
             .extend(p.versions.iter().map(|v| bytes[v.base]));
     }
@@ -782,6 +796,7 @@ impl Counted {
             "registry_files": files,
             "bytes": self.bytes,
             "range_keys": self.keys,
+            "unchanged_steps_per_mille": 1000 * self.unchanged / self.steps.max(1),
             "entry_bytes_per_version": summary(&mut self.entry_bytes),
             "files": of,
         })
@@ -892,7 +907,12 @@ mod tests {
         for exact in ["packages", "versions", "jll_packages"] {
             assert_eq!(got[exact], want[exact], "{exact}");
         }
-        for (what, per_cent) in [("build_versions", 5), ("yanked", 20), ("registry_files", 5)] {
+        for (what, per_cent) in [
+            ("build_versions", 5),
+            ("yanked", 20),
+            ("registry_files", 5),
+            ("unchanged_steps_per_mille", 5),
+        ] {
             near(what, &got[what], &want[what], per_cent, 0);
         }
         for (file, bytes) in got["bytes"].as_object().unwrap() {
@@ -956,7 +976,7 @@ mod tests {
     #[test]
     fn the_same_scale_gives_the_same_registry() {
         let hash = |s: Scale| Generator::new(s).registry().tarball().0;
-        assert_eq!(hash(SMALL), "ca04aa6aa2127a26c9a28764e09efec4c564cd6a");
+        assert_eq!(hash(SMALL), "93ca172c67584e03aab4ffa209094be31726ff1e");
         assert_ne!(hash(Scale { seed: 2, ..SMALL }), hash(SMALL));
     }
 }

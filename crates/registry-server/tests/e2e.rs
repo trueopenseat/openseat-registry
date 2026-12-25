@@ -723,6 +723,7 @@ async fn a_repeated_upload_resumes_a_staged_decision_and_refuses_a_rejected_one(
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         };
         let out = state
             .store
