@@ -35,6 +35,7 @@ use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use registry_runner::Runner;
 use registry_runner::fake::FakeEngine;
+use registry_server::scheduler::Hold;
 use registry_types::time::OffsetClock;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -976,7 +977,7 @@ async fn a_refused_result_leaves_its_attempt_to_the_lease() {
 }
 
 /// Story 6.3 review (V6): a heartbeat after its lease ran out, before the
-/// reaper took the job (no scheduler tick comes here), is refused as
+/// reaper took the job (it is held here), is refused as
 /// `expired`, the case the deferred ci-podman-crit5-leaselost needs told
 /// apart from `ended`.
 #[tokio::test(flavor = "multi_thread")]
@@ -984,12 +985,16 @@ async fn a_heartbeat_past_its_lease_before_the_reaper_names_expired() {
     let _serial = SERIAL.lock().await;
     meters();
     for b in backends() {
-        let slow = timings("2s").replace("tick = \"300ms\"", "tick = \"1h\"");
-        let (reg, _) = start_timed(b, &["4.5"], "", &slow).await;
+        let reg = start(b, "", "2s").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "expiring", "1.0", "").await;
         wait_builds(&reg, 60, |j| j.len() == 1).await;
         quiet(&reg).await;
+        // The reaper ran until here: with leases of 2 s it is what gives a
+        // plan that lost its own (a store that stood still) another try.
+        let state = reg.state();
+        let reaper = state.test_scheduler.lane("reap");
+        reaper.hold_all().await;
         let until = Instant::now() + Duration::from_secs(30);
         let held = loop {
             if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
@@ -1008,6 +1013,8 @@ async fn a_heartbeat_past_its_lease_before_the_reaper_names_expired() {
         );
         let jobs = reg.jobs("build").await;
         assert_eq!(one(&jobs, "expiring")["state"], "leased", "not reaped yet");
+        reaper.hold(Hold::None);
+        drop(state);
         reg.stop().await;
     }
 }
