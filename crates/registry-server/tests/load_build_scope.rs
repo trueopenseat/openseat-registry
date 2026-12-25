@@ -346,8 +346,8 @@ impl Rows {
 
 /// Fills `big` with the sources, and the proxy `cran` with the same files,
 /// listed by its upstream, whose index counts as read now. Each package's
-/// source decision in the proxy.
-async fn seed(reg: &Reg, shape: &Shape) -> Vec<String> {
+/// source decision in the proxy, and those in `big` in the pass's order.
+async fn seed(reg: &Reg, shape: &Shape) -> (Vec<String>, Vec<String>) {
     let template = publish(reg, "pub", "tmpl", "1.0", "Imports: other\n").await;
     let state = reg.state();
     let d = registry_store::LifecycleRepo::decision(&state.store, template.parse().unwrap())
@@ -363,7 +363,7 @@ async fn seed(reg: &Reg, shape: &Shape) -> Vec<String> {
     let now = state.clock.now();
     let mut rows = Rows::default();
     let mut listed = Vec::new();
-    let mut held = Vec::new();
+    let (mut held, mut order) = (Vec::new(), Vec::new());
     for i in 0..shape.packages {
         let p = name(i);
         let mut facts = facts.clone();
@@ -379,7 +379,7 @@ async fn seed(reg: &Reg, shape: &Shape) -> Vec<String> {
             facts: &facts,
         };
         let (artifact, _) = rows.artifact(&file, now);
-        rows.published(&big, &artifact, &file, None, now);
+        order.push(rows.published(&big, &artifact, &file, None, now));
         held.push(rows.published(&cran, &artifact, &file, None, now));
         listed.push(format!(
             "('{}','{cran}','{p}','1.0','{filename}','http://127.0.0.1:9/src/contrib/{filename}',{now},{now})",
@@ -400,7 +400,8 @@ async fn seed(reg: &Reg, shape: &Shape) -> Vec<String> {
         &[format!("('{cran}','',{now},1)")],
     )
     .await;
-    held
+    order.sort();
+    (held, order)
 }
 
 /// One publication over HTTP into `pub`: until the answer, and until it is
@@ -430,6 +431,21 @@ async fn publication(reg: &Reg, name: &str) -> (f64, f64) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     (ms(answered), ms(began.elapsed()))
+}
+
+/// How many of `order`, the sources in the pass's order, it has handled.
+async fn handled(reg: &Reg, order: &[String]) -> usize {
+    let j = reg
+        .state()
+        .store
+        .job_by_key(kind::BUILD_SCOPE, registry_store::kinds::BUILD_SCOPE_KEY)
+        .await
+        .unwrap();
+    let after = j
+        .and_then(|j| BuildScope::of(j.result.as_ref()))
+        .and_then(|s| s.after)
+        .map(|a| a.to_string());
+    after.map_or(0, |a| order.partition_point(|d| *d <= a))
 }
 
 /// The pass's state once it covers `targets` whole, polled without a write.
@@ -550,7 +566,7 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
     hosted(&reg, "pub").await;
     sched::proxy(&reg, "cran", "http://127.0.0.1:9").await;
     let began = Instant::now();
-    let held = seed(&reg, shape).await;
+    let (held, order) = seed(&reg, shape).await;
     println!(
         "{b:?}: {} sources written in {:.0?}",
         shape.packages,
@@ -584,22 +600,20 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
             (took, failed)
         }
     });
+    // Spread over the pass by its own cursor, a fifth more than needed for
+    // the last ones, which may come after it. Each is a source the pass
+    // plans too, so there is an end to them.
     let publisher = tokio::spawn({
-        let (reg, over, least) = (reg.clone(), over.clone(), shape.publications);
+        let (reg, over, n) = (reg.clone(), over.clone(), shape.publications * 6 / 5);
         async move {
             let mut took = Vec::new();
-            while !over.load(Ordering::SeqCst) || took.len() < least {
-                let during = !over.load(Ordering::SeqCst);
+            while took.len() < n && !over.load(Ordering::SeqCst) {
+                if handled(&reg, &order).await * n < took.len() * order.len() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
                 let t = publication(&reg, &format!("during{:06}", took.len())).await;
-                took.push((during, t.0, t.1));
-                // Far enough apart that their own builds are few beside the
-                // pass's, and unevenly, so that they fall anywhere in a run.
-                let gap = if least < 20 {
-                    50
-                } else {
-                    4_000 + took.len() as u64 * 370 % 2_000
-                };
-                tokio::time::sleep(Duration::from_millis(gap)).await;
+                took.push((!over.load(Ordering::SeqCst), t.0, t.1));
             }
             took
         }
@@ -617,10 +631,16 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
         );
         if told.elapsed() > Duration::from_secs(60) {
             told = Instant::now();
+            let so_far: Vec<(f64, f64)> = {
+                let all = HANDLED.lock().unwrap();
+                let of_pass = all.iter().filter(|h| h.0 == kind::BUILD_SCOPE);
+                of_pass.map(|h| (h.1, h.2)).collect()
+            };
             println!(
-                "{:.0?}: {} builds planned",
+                "{:.0?}: {} builds planned; {}",
                 pass.elapsed(),
-                planned(&reg).await
+                planned(&reg).await,
+                runs(&so_far)
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

@@ -38,7 +38,9 @@ fn t0() -> i64 {
 
 /// A registry with the proxy `cran` of `up`, on `day0` of the sweep.
 async fn start(b: Backend, build: &str, up: &CranUpstream) -> (Reg, Arc<OffsetClock>, String) {
-    let (reg, clock, text) = sched::start_text(b, &["4.5"], build, "", Some(t0())).await;
+    // Leases that outlast a slow machine: some tests hold them by hand.
+    let section = common::build::build_section(&["4.5"], build);
+    let (reg, clock, text) = sched::start_leases(b, &section, Some(t0()), "30m").await;
     sched::proxy(&reg, "cran", &up.url).await;
     (reg, clock, text)
 }
@@ -320,8 +322,8 @@ async fn the_sweep_runs_last_and_leaves_room() {
         for p in ["s1", "s2", "s3", "s4", "wanted"] {
             up.add_package(p, "1.0", "");
         }
-        // 100 CPU-seconds a day on one CPU a build, two at once.
-        let build = "policy = [\"hosted\", \"on_demand\", \"sweep\"]\nmax_concurrent = 2\ncpus = 1\ndaily_cpu_hours = 0.02777778";
+        // 1,000 CPU-seconds a day on one CPU a build, two at once.
+        let build = "policy = [\"hosted\", \"on_demand\", \"sweep\"]\nmax_concurrent = 2\ncpus = 1\ndaily_cpu_hours = 0.2777778";
         let (reg, clock, _) = start(b, build, &up).await;
         hosted(&reg, "internal-r").await;
         walked(&reg, "2030-03-01").await;
@@ -358,32 +360,9 @@ async fn the_sweep_runs_last_and_leaves_room() {
         assert_eq!(names(&second), set(&["second"]));
         end(&reg, &second[0]).await;
 
-        // Eighty seconds of the hundred: the sweep stops, on demand and
-        // hosted do not.
-        clock.set(clock.now() + 10_000);
-        let r = reg
-            .post(
-                &format!(
-                    "/api/v1/jobs/{}/heartbeat",
-                    swept[0]["id"].as_str().unwrap()
-                ),
-                json!({ "fencing": swept[0]["fencing"] }),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        for _ in 0..7 {
-            clock.set(clock.now() + 10_000);
-            let r = reg
-                .post(
-                    &format!(
-                        "/api/v1/jobs/{}/heartbeat",
-                        swept[0]["id"].as_str().unwrap()
-                    ),
-                    json!({ "fencing": swept[0]["fencing"] }),
-                )
-                .await;
-            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
-        }
+        // Eight hundred seconds of the thousand: the sweep stops, on demand
+        // and hosted do not.
+        clock.set(clock.now() + 800_000);
         end(&reg, &swept[0]).await;
         assert!(lease(&reg, 10).await.is_empty(), "the sweep stops at 3/4");
         publish(&reg, "internal-r", "third", "1.0", "").await;

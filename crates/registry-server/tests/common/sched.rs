@@ -87,8 +87,20 @@ pub async fn start_config(
     sections: &str,
     at: Option<i64>,
 ) -> (Reg, Arc<OffsetClock>, String) {
+    start_leases(b, sections, at, "15s").await
+}
+
+/// As [`start_config`], a job's lease lasting `ttl`: for a test that holds
+/// leases itself, however slow the machine.
+pub async fn start_leases(
+    b: Backend,
+    sections: &str,
+    at: Option<i64>,
+    ttl: &str,
+) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
-    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
+    let timings = FAST.replace("lease_ttl = \"15s\"", &format!("lease_ttl = \"{ttl}\""));
+    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), &timings).await;
     text.push_str(sections);
     let clock = Arc::new(OffsetClock::at(
         at.unwrap_or_else(registry_types::time::now_ms),
