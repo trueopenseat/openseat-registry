@@ -15,6 +15,8 @@ use common::build::{
 };
 use common::{Backend, Reg, backends, config_text_timed, start_text_clocked};
 use registry_eco_r::fixture::source_package;
+use registry_runner::fake::FakeEngine;
+use registry_store::{BuildRepo, JobRepo};
 use registry_types::time::{OffsetClock, parse_utc_date};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -811,6 +813,129 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
     }
 }
 
+/// A package whose `answer()` is the C function `body`, called when the
+/// package is loaded.
+fn compiled(name: &str, extra: &str, makevars: &str, include: &str, body: &str) -> Vec<u8> {
+    let desc = format!(
+        "{}NeedsCompilation: yes\nPackaged: 2026-12-01 00:00:00 UTC; test\n",
+        registry_eco_r::fixture::description(name, "1.0.0", extra)
+    );
+    let namespace = format!("useDynLib({name}, answer_)\nexport(answer)\n");
+    let r = "answer <- function() .Call(answer_)\n\
+             .onLoad <- function(lib, pkg) stopifnot(nchar(answer()) > 0)\n";
+    let c = format!(
+        "{include}\n#include <R.h>\n#include <Rinternals.h>\n\
+         SEXP answer_(void) {{ {body} }}\n"
+    );
+    registry_eco_r::fixture::raw_package(&[
+        (&format!("{name}/DESCRIPTION"), desc.as_bytes()),
+        (&format!("{name}/NAMESPACE"), namespace.as_bytes()),
+        (
+            &format!("{name}/LICENSE"),
+            b"YEAR: 2026\nCOPYRIGHT HOLDER: Test\n",
+        ),
+        (&format!("{name}/R/answer.R"), r.as_bytes()),
+        (&format!("{name}/src/code.c"), c.as_bytes()),
+        (&format!("{name}/src/Makevars"), makevars.as_bytes()),
+    ])
+}
+
+/// Rulings F511 to F520 (test T12): `xmlbase` compiles against libxml2 and
+/// declares it; `xmlmid` calls it when it is loaded and `xmltop` imports
+/// that, and neither names libxml2. A runner installs dependencies from
+/// source, so all three build only when each is sent libxml2's package.
+#[tokio::test(flavor = "multi_thread")]
+async fn crit5_a_dependant_of_a_system_library_package_builds() {
+    let engine = TestEngine::from_env();
+    let m = build::single_minor();
+    let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
+    for b in backends() {
+        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "15s").await;
+        hosted(&reg, "internal-r").await;
+        let base = compiled(
+            "xmlbase",
+            "SystemRequirements: libxml2\n",
+            "PKG_CPPFLAGS=`xml2-config --cflags`\nPKG_LIBS=`xml2-config --libs`\n",
+            "#include <libxml/parser.h>",
+            "xmlCheckVersion(LIBXML_VERSION); return mkString(LIBXML_DOTTED_VERSION);",
+        );
+        let mid = build::source_with(
+            "xmlmid",
+            "1.0.0",
+            "Imports: xmlbase\n",
+            ".onLoad <- function(lib, pkg) stopifnot(nchar(xmlbase::answer()) > 0)\n",
+        );
+        let top = compiled(
+            "xmltop",
+            "Imports: xmlmid\n",
+            "",
+            "",
+            "return mkString(\"top\");",
+        );
+        for (p, src) in [("xmlbase", base), ("xmlmid", mid), ("xmltop", top)] {
+            publish_bytes(&reg, "internal-r", p, "1.0.0", src).await;
+        }
+        wait_builds(&reg, 30, |j| j.len() == 3).await;
+        let token = worker_token(&reg, "runner-1").await;
+        let work = tempfile::tempdir().unwrap();
+        let e: Arc<dyn registry_runner::engine::Engine> = if engine.is_real() {
+            engine.engine()
+        } else {
+            Arc::new(FakeEngine::new().needs("xmlbase", &["libxml2-dev"]))
+        };
+        let runner = build::runner(&reg, &token, e, &[m], "runner-1", work.path());
+        for want in ["xmlbase", "xmlmid", "xmltop"] {
+            // Each waits for the one before it; a failure ends the test.
+            let mut end = None;
+            for _ in 0..12 {
+                end = runner.run_once("5s").await.unwrap();
+                if end.is_some() {
+                    break;
+                }
+            }
+            let jobs = reg.jobs("build").await;
+            let j = jobs
+                .iter()
+                .find(|j| j["payload"]["source"]["package"] == want)
+                .unwrap();
+            let id = j["idempotency_key"].as_str().unwrap();
+            let key = reg.state().store.build_key(id).await.unwrap();
+            let Some(key) = key else {
+                panic!("{want} was not attempted ({end:?}): {j:#}");
+            };
+            assert_eq!(
+                key.state,
+                registry_store::BuildState::Built,
+                "{want}: {:#}",
+                key.failure.unwrap_or_default()
+            );
+            let p = key.provenance.unwrap();
+            let sys = &p["sysreqs"];
+            assert_eq!(sys["packages"], json!(["libxml2-dev"]), "{want}: {sys}");
+            assert_eq!(sys["installed"][0]["package"], "libxml2-dev", "{sys}");
+            assert!(
+                sys["installed"][0]["version"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty()),
+                "{sys}"
+            );
+            if want == "xmltop" {
+                let hex = p["log"]["digest"].as_str().unwrap();
+                let hex = hex.trim_start_matches("sha256:");
+                let path = reg.blob_dir().join("sha256");
+                let path = path.join(&hex[0..2]).join(&hex[2..4]).join(hex);
+                let log = std::fs::read_to_string(path).unwrap();
+                assert!(
+                    log.lines()
+                        .any(|l| l.contains("installing") && l.contains("xmlbase")),
+                    "{log}"
+                );
+            }
+        }
+        reg.stop().await;
+    }
+}
+
 /// Crit 6 (R1): runner A is killed mid-build; once its lease expires the
 /// job is re-leased by runner B with a higher fencing number, A's late
 /// output and result (its real ones: the job's idempotency key, A's
@@ -1270,6 +1395,43 @@ async fn a_binary_no_repository_takes_fails_its_key() {
             reg.jobs("build").await.len(),
             1,
             "the failed key is not rebuilt"
+        );
+        // Nor by the comparison of its system requirements: it built, so
+        // another list would not help it (ruling F519).
+        let key = reg.jobs("build").await[0]["idempotency_key"].clone();
+        let store = reg.state().store.clone();
+        let mut examined = None;
+        for _ in 0..600 {
+            let k = store.build_key(key.as_str().unwrap()).await.unwrap();
+            examined = k.filter(|k| k.failure.as_ref().unwrap()["sysreqs_examined"].is_string());
+            if examined.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let k = examined.expect("examined");
+        assert!(k.binary.is_some());
+        assert_eq!(reg.jobs("build").await[0]["state"], "done");
+        // Nor when its list is another one than it was built with.
+        {
+            use sqlx::Connection;
+            let mut job = store.job(k.job_id.unwrap()).await.unwrap().unwrap();
+            job.payload["sysreqs"]["packages"] = json!(["libother-dev"]);
+            let mut db = common::writable_db(&reg).await;
+            sqlx::query("UPDATE jobs SET payload = $1 WHERE id = $2")
+                .bind(job.payload.to_string())
+                .bind(job.id.to_string())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let id = registry_store::kinds::build_examine_job(&k.cache_key, "").idempotency_key;
+        let job = store.job_by_key("build.examine", &id).await.unwrap();
+        let ob = reg.state().builds.examine(&job.unwrap()).await.unwrap();
+        assert!(
+            matches!(ob.builds[..], [registry_store::BuildWrite::Examined { .. }]),
+            "{ob:?}"
         );
         assert!(binaries(&reg, "two", "bigpkg").await.is_empty());
         reg.stop().await;
