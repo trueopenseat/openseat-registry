@@ -111,6 +111,7 @@ where
     imports::import_sources_and_binary_imports(&open().await).await;
     links::links_are_written_with_the_staging(&open().await).await;
     links::unread_files_are_found_until_read(&open().await).await;
+    links::a_better_reader_reads_again(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

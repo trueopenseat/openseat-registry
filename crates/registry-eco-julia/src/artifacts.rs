@@ -1,21 +1,45 @@
 //! The artifacts a package names (E09 story 4): the `git-tree-sha1`s of its
-//! root artifact file, read as Pkg reads it (Julia 1.13.5: `Artifacts.jl`,
-//! `artifact_names` and `artifact_meta`; `Operations.jl`,
-//! `collect_artifacts`). `JuliaArtifacts.toml` wins over `Artifacts.toml`;
-//! a name is a table (any platform) or an array of tables (one per
-//! platform).
+//! artifact files, read as Julia reads them (1.13.5: `Artifacts.jl`,
+//! `artifact_names`, `artifact_meta` and `find_artifacts_toml`; Pkg's
+//! `Operations.jl`, `collect_artifacts`). In one directory,
+//! `JuliaArtifacts.toml` wins over `Artifacts.toml`; a name is a table (any
+//! platform) or an array of tables (one per platform).
 //!
-//! The file comes from a tarball anyone may have written. What cannot be
-//! read is said to be unread ([`Artifacts::problem`]), never taken for a
-//! package that names nothing. A `.pkg/select_artifacts.jl`, whose output
-//! Pkg would use instead, is noted and never run (INV-2).
+//! The files come from a tarball anyone may have written:
+//!
+//! - What cannot be read is said to be unknown ([`Artifacts::gap`]), never
+//!   taken for a package that names nothing. So is what a
+//!   `.pkg/select_artifacts.jl` would choose: Pkg uses its output instead,
+//!   and it is never run here (INV-2).
+//! - Memory is bounded over all files of a package, for what is read
+//!   ([`MAX_MARKS`]) and for what is kept ([`MAX_KEPT`]): nothing is kept
+//!   once per entry whose size is not bounded.
+//!
+//! Code that names an artifact in some other way (another file, a hash in
+//! the source) is not seen.
 
-use crate::tree::{ArtifactFiles, Kept};
+use crate::tree::{ArtifactFile, ArtifactFiles, Kept, MAX_ARTIFACT_FILES};
+use registry_repo::types::GapKind;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The version of this reader, stored with what it read: raised when it
+/// comes to see what it did not, so that the files read before are read
+/// again.
+pub const READER: i64 = 1;
 
 /// Most distinct hashes read from one package.
 pub const MAX_LINKS: usize = 4096;
+/// Most marks (`=`, `.`, `,`, `[`, `{`) in a package's files. Each value and
+/// each table of TOML needs one, and a table of one entry takes the parser
+/// hundreds of bytes for as few as two of text. A real entry has some 20 in
+/// 400 bytes.
+const MAX_MARKS: usize = 1 << 16;
+/// Most bytes of entries kept, as counted by [`Entry::size`].
+const MAX_KEPT: usize = 1 << 20;
+/// Longest name, platform key and path kept of an entry; the rest is cut.
+/// They describe a link, which is its hash.
+const MAX_TEXT: usize = 128;
 
 /// One entry naming a hash: its name and the platform it is for, as
 /// written (absent: any).
@@ -30,6 +54,18 @@ pub struct Entry {
     pub libc: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lazy: bool,
+    /// The file it is in, when that is not at the root: Pkg does not
+    /// install it, the package's code asks for it when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+impl Entry {
+    /// About what it takes in memory and as JSON.
+    fn size(&self) -> usize {
+        let of = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+        128 + self.name.len() + of(&self.os) + of(&self.arch) + of(&self.libc) + of(&self.file)
+    }
 }
 
 /// An artifact named, and every entry that names it.
@@ -40,107 +76,192 @@ pub struct Named {
     pub entries: Vec<Entry>,
 }
 
-/// What a package's artifact file says: `extra.artifacts` of its facts.
+/// Why a package may name others than its links.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    pub kind: GapKind,
+    pub reason: String,
+}
+
+/// What a package's artifact files say: `extra.artifacts` of its facts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifacts {
     pub links: Vec<Named>,
-    /// Why the links may not be all: the file, or one of them, was not
-    /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
-    /// Entries without a usable `git-tree-sha1`. Pkg installs nothing for
-    /// them, so they take nothing from the links' completeness.
+    pub gap: Option<Gap>,
+    /// Entries without a usable `git-tree-sha1`. Julia installs nothing for
+    /// them, so they leave no gap.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub invalid: usize,
-    /// The package has a `.pkg/select_artifacts.jl`: Pkg may ask for
-    /// others than these.
+    /// The package has a `.pkg/select_artifacts.jl`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_selector: bool,
+    /// Why the root's file, which Pkg reads, was not read: a hosted upload
+    /// is refused for it.
+    #[serde(skip)]
+    pub refused: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn cut(text: &str) -> String {
+    text.chars().take(MAX_TEXT).collect()
+}
+
 /// Reads the artifact files a walk kept; `None` for a package that has
 /// neither one nor a selector.
 pub fn read(files: &ArtifactFiles) -> Option<Artifacts> {
-    if files.julia.is_none() && files.plain.is_none() && !files.selector {
+    if files.files.is_empty() && !files.more && !files.selector {
         return None;
     }
-    let mut out = Artifacts {
-        dynamic_selector: files.selector,
-        ..Artifacts::default()
-    };
-    let mut links: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-    for (name, kept) in [&files.julia, &files.plain].into_iter().flatten() {
-        let read = match kept {
-            Kept::Text(bytes) => parse(bytes, &mut links, &mut out.invalid),
-            Kept::TooLarge(size) => Err(format!(
-                "it has {size} bytes, more than {}",
-                crate::tree::MAX_ARTIFACTS
-            )),
-            Kept::Link => Err("it is a link".to_owned()),
-        };
-        match read {
-            // It alone counts, wherever Pkg runs.
-            Ok(()) if name == "JuliaArtifacts.toml" => break,
+    let mut r = Reading::default();
+    let mut unread: Option<String> = None;
+    let mut refused = None;
+    if files.more {
+        unread = Some(format!(
+            "it has more than {MAX_ARTIFACT_FILES} artifact files, or one with a very long path"
+        ));
+    }
+    // The directories whose `JuliaArtifacts.toml`, spelled so, was read: it
+    // alone counts there, wherever Julia runs.
+    let mut settled = BTreeSet::new();
+    let (first, second): (Vec<_>, Vec<_>) = files.files.iter().partition(|f| f.julia);
+    for f in first.into_iter().chain(second) {
+        let (dir, name) = f.split();
+        if !f.julia && settled.contains(dir) {
+            continue;
+        }
+        match r.file(f) {
+            Ok(()) if name == "JuliaArtifacts.toml" => {
+                settled.insert(dir);
+            }
             Ok(()) => {}
             Err(e) => {
-                out.problem
-                    .get_or_insert_with(|| format!("`{name}` was not read: {e}"));
+                let e = format!("`{}` was not read: {e}", cut(&f.path));
+                if dir.is_empty() {
+                    refused.get_or_insert_with(|| e.clone());
+                }
+                unread.get_or_insert(e);
             }
         }
     }
-    out.links = links
-        .into_iter()
-        .map(|(hash, entries)| Named { hash, entries })
-        .collect();
-    Some(out)
+    let gap = |kind, reason| Gap { kind, reason };
+    let gap = match unread {
+        Some(why) => Some(gap(GapKind::Unreadable, why)),
+        None => files.selector.then(|| {
+            gap(
+                GapKind::Dynamic,
+                "its `.pkg/select_artifacts.jl` chooses artifacts when Pkg runs it".to_owned(),
+            )
+        }),
+    };
+    let named = |(hash, entries)| Named { hash, entries };
+    Some(Artifacts {
+        links: r.links.into_iter().map(named).collect(),
+        gap,
+        invalid: r.invalid,
+        dynamic_selector: files.selector,
+        refused,
+    })
 }
 
-/// Adds what the text names to `links`. The parser bounds the depth of
-/// values and of dotted keys itself, so its time grows with the file's size
-/// alone.
-fn parse(
-    bytes: &[u8],
-    links: &mut BTreeMap<String, Vec<Entry>>,
-    invalid: &mut usize,
-) -> Result<(), String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned())?;
-    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
-        let why: String = e.message().chars().take(200).collect();
-        format!("it is not TOML: {why}")
-    })?;
-    for (name, value) in &table {
-        let entries: Vec<&toml::Value> = match value {
-            toml::Value::Array(a) => a.iter().collect(),
-            v => vec![v],
-        };
-        for e in entries {
-            let hash = e
-                .get("git-tree-sha1")
-                .and_then(toml::Value::as_str)
-                .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-            let Some(hash) = hash else {
-                *invalid += 1;
-                continue;
-            };
-            let hash = hash.to_ascii_lowercase();
-            if links.len() == MAX_LINKS && !links.contains_key(&hash) {
-                return Err(format!("it names more than {MAX_LINKS} artifacts"));
-            }
-            let text = |k: &str| e.get(k).and_then(toml::Value::as_str).map(str::to_owned);
-            links.entry(hash).or_default().push(Entry {
-                name: name.clone(),
-                os: text("os"),
-                arch: text("arch"),
-                libc: text("libc"),
-                lazy: e.get("lazy").and_then(toml::Value::as_bool) == Some(true),
-            });
-        }
+/// What was read of a package's files so far.
+#[derive(Default)]
+struct Reading {
+    links: BTreeMap<String, Vec<Entry>>,
+    invalid: usize,
+    marks: usize,
+    kept: usize,
+}
+
+/// TOML's text as Julia's parser takes it, where that takes more than the
+/// specification allows: a carriage return alone ends a line, a comment's
+/// too (so what follows it counts), and control characters may stand in
+/// strings and comments. Those read as spaces: no hash holds one.
+fn tolerant(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\r' if chars.peek() != Some(&'\n') => '\n',
+            '\r' | '\n' | '\t' => c,
+            c if c.is_ascii_control() => ' ',
+            c => c,
+        });
     }
-    Ok(())
+    out
+}
+
+impl Reading {
+    /// Adds what a file names. The parser bounds the depth of values and of
+    /// dotted keys itself.
+    fn file(&mut self, f: &ArtifactFile) -> Result<(), String> {
+        let bytes = match &f.kept {
+            Kept::Text(bytes) => bytes,
+            Kept::TooLarge(size) => {
+                return Err(format!(
+                    "it has {size} bytes; at most {} are read of a package's artifact files",
+                    crate::tree::MAX_ARTIFACTS
+                ));
+            }
+            Kept::Link => return Err("it is a link".to_owned()),
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned())?;
+        let marks = |b: &&u8| matches!(**b, b'=' | b'.' | b',' | b'[' | b'{');
+        self.marks += bytes.iter().filter(marks).count();
+        if self.marks > MAX_MARKS {
+            return Err("its files hold too many values".to_owned());
+        }
+        let table: toml::Table = tolerant(text).parse().map_err(|e: toml::de::Error| {
+            let why: String = e.message().chars().take(200).collect();
+            format!("it is not TOML: {why}")
+        })?;
+        let file = (!f.split().0.is_empty()).then(|| cut(&f.path));
+        for (name, value) in &table {
+            let name = cut(name);
+            match value {
+                toml::Value::Array(entries) => {
+                    for e in entries {
+                        self.entry(&name, e, &file)?;
+                    }
+                }
+                e => self.entry(&name, e, &file)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, name: &str, e: &toml::Value, file: &Option<String>) -> Result<(), String> {
+        let hash = e
+            .get("git-tree-sha1")
+            .and_then(toml::Value::as_str)
+            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(hash) = hash else {
+            self.invalid += 1;
+            return Ok(());
+        };
+        let hash = hash.to_ascii_lowercase();
+        if self.links.len() == MAX_LINKS && !self.links.contains_key(&hash) {
+            return Err(format!("the package names more than {MAX_LINKS} artifacts"));
+        }
+        let text = |k: &str| e.get(k).and_then(toml::Value::as_str).map(cut);
+        let entry = Entry {
+            name: name.to_owned(),
+            os: text("os"),
+            arch: text("arch"),
+            libc: text("libc"),
+            lazy: e.get("lazy").and_then(toml::Value::as_bool) == Some(true),
+            file: file.clone(),
+        };
+        self.kept += entry.size();
+        if self.kept > MAX_KEPT {
+            return Err("the package's artifacts have too many entries".to_owned());
+        }
+        self.links.entry(hash).or_default().push(entry);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -150,11 +271,34 @@ mod tests {
     const A: &str = "0123456789abcdef0123456789abcdef01234567";
     const B: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
-    fn plain(text: impl Into<Vec<u8>>) -> ArtifactFiles {
+    fn at(path: &str, kept: Kept) -> ArtifactFile {
+        ArtifactFile {
+            path: path.to_owned(),
+            julia: path.to_lowercase().ends_with("juliaartifacts.toml"),
+            kept,
+        }
+    }
+
+    fn files(files: Vec<ArtifactFile>) -> ArtifactFiles {
         ArtifactFiles {
-            plain: Some(("Artifacts.toml".to_owned(), Kept::Text(text.into()))),
+            files,
             ..ArtifactFiles::default()
         }
+    }
+
+    fn plain(text: impl Into<Vec<u8>>) -> ArtifactFiles {
+        files(vec![at("Artifacts.toml", Kept::Text(text.into()))])
+    }
+
+    fn naming(path: &str, hash: &str) -> ArtifactFile {
+        let text = format!("[a]\ngit-tree-sha1 = \"{hash}\"\n");
+        at(path, Kept::Text(text.into()))
+    }
+
+    fn unreadable(a: &Artifacts) -> &str {
+        let gap = a.gap.as_ref().expect("a gap");
+        assert_eq!(gap.kind, GapKind::Unreadable);
+        &gap.reason
     }
 
     fn hashes(a: &Artifacts) -> Vec<&str> {
@@ -190,7 +334,7 @@ os = "macos"
         )))
         .unwrap();
         assert_eq!(hashes(&a), [A, B]);
-        assert_eq!((a.problem.clone(), a.invalid), (None, 0));
+        assert_eq!((a.gap.clone(), a.invalid), (None, 0));
         let entry = |name: &str, os: Option<&str>, arch: Option<&str>, libc: Option<&str>, lazy| {
             let own = |s: Option<&str>| s.map(str::to_owned);
             Entry {
@@ -199,6 +343,7 @@ os = "macos"
                 arch: own(arch),
                 libc: own(libc),
                 lazy,
+                file: None,
             }
         };
         assert_eq!(
@@ -229,27 +374,87 @@ os = "macos"
         let s = read(&ArtifactFiles {
             selector: true,
             ..ArtifactFiles::default()
-        });
-        assert!(s.unwrap().dynamic_selector);
+        })
+        .unwrap();
+        assert!(s.dynamic_selector && s.links.is_empty());
+        assert_eq!(s.gap.unwrap().kind, GapKind::Dynamic);
+        assert_eq!(s.refused, None);
     }
 
-    /// `JuliaArtifacts.toml` alone counts. A spelling only a
-    /// case-insensitive file system takes for it does not hide the other.
+    /// `JuliaArtifacts.toml` alone counts, in its own directory. A spelling
+    /// only a case-insensitive file system takes for it does not hide the
+    /// other.
     #[test]
-    fn the_julia_file_wins() {
-        let of = |name: &str| {
-            let mut f = plain(format!("[a]\ngit-tree-sha1 = \"{A}\"\n"));
-            let text = format!("[b]\ngit-tree-sha1 = \"{B}\"\n");
-            f.julia = Some((name.to_owned(), Kept::Text(text.into())));
-            read(&f).unwrap()
-        };
-        assert_eq!(hashes(&of("JuliaArtifacts.toml")), [B]);
-        assert_eq!(hashes(&of("juliaartifacts.toml")), [A, B]);
-        let mut f = plain(format!("[a]\ngit-tree-sha1 = \"{A}\"\n"));
-        f.julia = Some(("JuliaArtifacts.toml".to_owned(), Kept::Link));
-        let a = read(&f).unwrap();
+    fn the_julia_file_wins_in_its_directory() {
+        let of = |a, b| read(&files(vec![a, b])).unwrap();
+        let both = |julia: &str, plain: &str| of(naming(plain, A), naming(julia, B));
+        assert_eq!(hashes(&both("JuliaArtifacts.toml", "Artifacts.toml")), [B]);
+        assert_eq!(
+            hashes(&both("juliaartifacts.toml", "Artifacts.toml")),
+            [A, B]
+        );
+        assert_eq!(
+            hashes(&both("x/JuliaArtifacts.toml", "x/Artifacts.toml")),
+            [B]
+        );
+        assert_eq!(
+            hashes(&both("x/JuliaArtifacts.toml", "Artifacts.toml")),
+            [A, B]
+        );
+        let a = of(
+            naming("Artifacts.toml", A),
+            at("JuliaArtifacts.toml", Kept::Link),
+        );
         assert_eq!(hashes(&a), [A], "a link may lead nowhere: Pkg goes on");
-        assert!(a.problem.unwrap().contains("a link"));
+        assert!(unreadable(&a).contains("a link"));
+    }
+
+    /// Files below the root are read, and say where they are. One that
+    /// cannot be read leaves a gap; an upload is refused for the root's
+    /// alone.
+    #[test]
+    fn files_below_the_root_are_read() {
+        let a = read(&files(vec![
+            naming("Artifacts.toml", A),
+            naming("src/Artifacts.toml", B),
+        ]));
+        let a = a.unwrap();
+        assert_eq!(hashes(&a), [A, B]);
+        assert_eq!(a.links[0].entries[0].file, None);
+        assert_eq!(
+            a.links[1].entries[0].file.as_deref(),
+            Some("src/Artifacts.toml")
+        );
+        assert_eq!(a.gap, None);
+        let bad = |path: &str| read(&files(vec![at(path, Kept::Text(b"[".to_vec()))])).unwrap();
+        let nested = bad("test/Artifacts.toml");
+        assert!(unreadable(&nested).starts_with("`test/Artifacts.toml` was not read"));
+        assert_eq!(nested.refused, None);
+        assert!(bad("Artifacts.toml").refused.is_some());
+        let more = ArtifactFiles {
+            more: true,
+            ..ArtifactFiles::default()
+        };
+        assert!(unreadable(&read(&more).unwrap()).contains("more than 64"));
+    }
+
+    /// Julia's parser takes these, so they are read (checked with 1.13.5).
+    #[test]
+    fn what_julia_reads_beyond_the_specification_is_read() {
+        for before in [
+            "# a\rb = 1",
+            "x = \"a\u{1}b\"",
+            "x = \"a\u{7f}b\"",
+            "x = \"\"\"a\rb\"\"\"",
+        ] {
+            let a = read(&plain(format!("{before}\n[a]\ngit-tree-sha1 = \"{A}\"\n"))).unwrap();
+            assert_eq!((hashes(&a), a.gap.clone()), (vec![A], None), "{before:?}");
+        }
+        // What follows a comment that a carriage return ends is there.
+        let hidden = read(&plain(format!("# x\r[a]\rgit-tree-sha1 = \"{A}\"\r"))).unwrap();
+        assert_eq!(hashes(&hidden), [A]);
+        let crlf = read(&plain(format!("[a]\r\ngit-tree-sha1 = \"{A}\"\r\n"))).unwrap();
+        assert_eq!((hashes(&crlf), crlf.gap.clone()), (vec![A], None));
     }
 
     /// Entries Pkg installs nothing for are counted and name nothing.
@@ -261,7 +466,7 @@ os = "macos"
         )))
         .unwrap();
         assert_eq!(hashes(&a), [B]);
-        assert_eq!((a.problem, a.invalid), (None, 5));
+        assert_eq!((a.gap, a.invalid), (None, 5));
     }
 
     /// What cannot be read is said so, whatever the file holds within its
@@ -287,13 +492,13 @@ os = "macos"
             ),
         ] {
             let a = read(&plain(text)).unwrap();
-            assert!(a.problem.is_some(), "{what}");
+            assert!(!unreadable(&a).is_empty(), "{what}");
         }
         // Read whole, however odd.
-        for unit in ["[[a]]\n", "#\n", "\n"] {
-            assert_eq!(read(&plain(fill(unit))).unwrap().problem, None, "{unit:?}");
+        for unit in ["#\n", "\n"] {
+            assert_eq!(read(&plain(fill(unit))).unwrap().gap, None, "{unit:?}");
         }
         let utf16 = read(&plain([0xff, 0xfe, 0x5b, 0x00])).unwrap();
-        assert!(utf16.problem.unwrap().contains("UTF-8"));
+        assert!(unreadable(&utf16).contains("UTF-8"));
     }
 }

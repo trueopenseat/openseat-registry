@@ -525,8 +525,8 @@ where
     Fut: std::future::Future<Output = SqlStore>,
 {
     use registry_store::{
-        Artifact, Blob, Decision, LifecycleRepo, LinkCoverage, LinkRepo, OrgRepo, Organisation,
-        Outbox, Repository, RepositoryRepo, StageWrite,
+        Artifact, Blob, Decision, LifecycleRepo, LinkAnswer, LinkCoverage, LinkRepo, OrgRepo,
+        Organisation, Outbox, Repository, RepositoryRepo, StageWrite, Unknown,
     };
     use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
     use registry_types::{DecisionState, Digest, OrgState, RepoKind, RepoState, Visibility};
@@ -616,13 +616,19 @@ where
     s.close().await;
     drop(s);
     let s = reopen().await;
-    assert_eq!(s.file_links(id).await.unwrap(), None);
-    assert_eq!(s.unread_files("julia", T0, 10).await.unwrap(), [id]);
     assert_eq!(
-        s.link_coverage("julia", Some(repo.id)).await.unwrap(),
+        s.file_links(id, 1).await.unwrap(),
+        LinkAnswer::Unknown {
+            known: Vec::new(),
+            why: Unknown::Unread
+        }
+    );
+    assert_eq!(s.unread_files("julia", 1, T0, 10).await.unwrap(), [id]);
+    assert_eq!(
+        s.link_coverage("julia", 1, Some(repo.id)).await.unwrap(),
         LinkCoverage {
             unread: 1,
-            incomplete: 0
+            ..LinkCoverage::default()
         }
     );
 }

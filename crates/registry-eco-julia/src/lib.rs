@@ -34,6 +34,7 @@ pub mod upstream;
 
 use registry_repo::types::*;
 use registry_types::{Error, RegistryCode};
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 
 /// The type's name.
@@ -325,7 +326,7 @@ impl RepoType for JuliaType {
         }
         // E09 story 4: who uploads can correct it; what the registry
         // could not read would leave its artifacts unknown for good.
-        if let Some(m) = artifacts::read(&w.artifacts).and_then(|a| a.problem) {
+        if let Some(m) = artifacts::read(&w.artifacts).and_then(|a| a.refused) {
             return Err(refuse("julia.bad_artifacts", m));
         }
         Ok(ValidatedArtifact {
@@ -419,8 +420,8 @@ impl RepoType for JuliaType {
         }))
     }
 
-    fn has_links(&self) -> bool {
-        true
+    fn links_reader(&self) -> Option<i64> {
+        Some(artifacts::READER)
     }
 
     fn names_links(&self, package: &str) -> bool {
@@ -433,31 +434,29 @@ impl RepoType for JuliaType {
         if read.is_null() {
             return FileLinks::default();
         }
-        let a: artifacts::Artifacts = match serde_json::from_value(read.clone()) {
+        let a = match artifacts::Artifacts::deserialize(read) {
             Ok(a) => a,
             Err(e) => {
                 return FileLinks {
-                    problem: Some(format!("the facts were not read: {e}")),
-                    ..FileLinks::default()
+                    links: Vec::new(),
+                    gap: Some(LinkGap {
+                        kind: GapKind::Unreadable,
+                        reason: format!("the facts were not read: {e}"),
+                    }),
                 };
             }
         };
+        let link = |l: artifacts::Named| FileLink {
+            kind: ARTIFACT_LINK.to_owned(),
+            target: l.hash,
+            meta: json!(l.entries),
+        };
         FileLinks {
-            links: a
-                .links
-                .into_iter()
-                .map(|l| FileLink {
-                    kind: ARTIFACT_LINK.to_owned(),
-                    target: l.hash,
-                    meta: json!(l.entries),
-                })
-                .collect(),
-            problem: a.problem,
-            meta: if a.dynamic_selector {
-                json!({ "dynamic_selector": true })
-            } else {
-                json!({})
-            },
+            links: a.links.into_iter().map(link).collect(),
+            gap: a.gap.map(|g| LinkGap {
+                kind: g.kind,
+                reason: g.reason,
+            }),
         }
     }
 

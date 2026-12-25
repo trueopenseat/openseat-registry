@@ -30,8 +30,12 @@ pub const MAX_ENTRIES: usize = 100_000;
 pub const MAX_UNPACKED: u64 = 1 << 30;
 /// Largest `Project.toml` read.
 pub const MAX_PROJECT: u64 = 256 << 10;
-/// Largest `Artifacts.toml` read (E09 story 4).
+/// Most bytes of artifact files kept of one package (E09 story 4), all of
+/// them together, and most files.
 pub const MAX_ARTIFACTS: u64 = 1 << 20;
+pub const MAX_ARTIFACT_FILES: usize = 64;
+/// Longest path of one that is kept.
+const MAX_ARTIFACT_PATH: usize = 256;
 const MAX_LINK: usize = 4096;
 
 /// Git object modes.
@@ -53,25 +57,41 @@ pub struct Walked {
     pub unpacked: u64,
 }
 
-/// The root files that name a package's artifacts (E09 story 4), with the
-/// name each has. Pkg looks for them with `isfile`: names compare here as
-/// a case-insensitive file system (macOS, Windows) compares them, and a
-/// link is noted, not followed.
+/// The files that name a package's artifacts (E09 story 4). Pkg reads the
+/// one at the root; `artifact"…"` in the package's code reads the nearest
+/// one above the source file, at run time, wherever that is. Both look for
+/// it with `isfile`: names compare here as a case-insensitive file system
+/// (macOS, Windows) compares them, and a link is noted, not followed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArtifactFiles {
-    /// `JuliaArtifacts.toml`.
-    pub julia: Option<(String, Kept)>,
-    /// `Artifacts.toml`.
-    pub plain: Option<(String, Kept)>,
+    /// In the tarball's order, at most [`MAX_ARTIFACT_FILES`].
+    pub files: Vec<ArtifactFile>,
+    /// There are more, or one whose path is too long to keep.
+    pub more: bool,
     /// There is a `.pkg/select_artifacts.jl`, or a link that may lead to
     /// one.
     pub selector: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactFile {
+    pub path: String,
+    /// A `JuliaArtifacts.toml`, not an `Artifacts.toml`.
+    pub julia: bool,
+    pub kept: Kept,
+}
+
+impl ArtifactFile {
+    /// The directory it is in (empty: the root) and its name.
+    pub fn split(&self) -> (&str, &str) {
+        self.path.rsplit_once('/').unwrap_or(("", &self.path))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kept {
     Text(Vec<u8>),
-    /// Of this size, over [`MAX_ARTIFACTS`]: not kept.
+    /// Of this size, more than was left of [`MAX_ARTIFACTS`]: not kept.
     TooLarge(u64),
     Link,
 }
@@ -83,27 +103,69 @@ fn folded(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
+/// A short name as the file systems that ignore the most compare it: as
+/// [`folded`], with the long s folded to `s` (APFS folds case, which is more
+/// than lowercasing; no other letter outside ASCII folds to one of the
+/// names looked for) and without the characters HFS+ ignores (those git
+/// looks for in a disguised `.git`).
+fn loosely(name: &str) -> String {
+    folded(name)
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .map(|c| if c == 'ſ' { 's' } else { c })
+        .collect()
+}
+
+/// Longest name compared: none looked for is longer, however it is spelled.
+const MAX_NAME: usize = 128;
+
 impl ArtifactFiles {
-    /// Where the file `path` is kept, if it is an artifact file whose place
-    /// is free. A second spelling is not kept: the tarball is refused for
-    /// it ([`case_twins`]), and thousands would fill the memory first.
-    fn place(&mut self, path: &str) -> Option<&mut Option<(String, Kept)>> {
-        if path.len() > 64 || path.contains('/') {
+    /// Whether `path` is an artifact file to keep, and which. A second
+    /// spelling in one directory is not: the tarball is refused for it
+    /// ([`case_twins`]).
+    fn wants(&mut self, path: &str) -> Option<bool> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if name.len() > MAX_NAME {
             return None;
         }
-        let place = match folded(path).as_str() {
-            "juliaartifacts.toml" => &mut self.julia,
-            "artifacts.toml" => &mut self.plain,
+        let julia = match loosely(name).as_str() {
+            "juliaartifacts.toml" => true,
+            "artifacts.toml" => false,
             _ => return None,
         };
-        place.is_none().then_some(place)
+        if path.len() > MAX_ARTIFACT_PATH || self.files.len() == MAX_ARTIFACT_FILES {
+            self.more = true;
+            return None;
+        }
+        let twin = |f: &ArtifactFile| f.julia == julia && f.split().0 == dir;
+        (!self.files.iter().any(twin)).then_some(julia)
+    }
+
+    /// What is left of [`MAX_ARTIFACTS`].
+    fn room(&self) -> u64 {
+        let of = |f: &ArtifactFile| match &f.kept {
+            Kept::Text(t) => t.len() as u64,
+            _ => 0,
+        };
+        MAX_ARTIFACTS - self.files.iter().map(of).sum::<u64>()
+    }
+
+    fn keep(&mut self, path: &str, julia: bool, kept: Kept) {
+        self.files.push(ArtifactFile {
+            path: path.to_owned(),
+            julia,
+            kept,
+        });
     }
 
     /// Notes a file or a link at `path` that Pkg could take for the
     /// selector; `.pkg` itself may be a link to a directory that has it.
     fn note_selector(&mut self, path: &str, link: bool) {
-        self.selector |= path.len() <= 64
-            && match folded(path).as_str() {
+        self.selector |= path.len() <= MAX_NAME
+            && match loosely(path).as_str() {
                 ".pkg/select_artifacts.jl" => true,
                 ".pkg" => link,
                 _ => false,
@@ -112,8 +174,8 @@ impl ArtifactFiles {
 
     fn note_link(&mut self, path: &str) {
         self.note_selector(path, true);
-        if let Some(place) = self.place(path) {
-            *place = Some((path.to_owned(), Kept::Link));
+        if let Some(julia) = self.wants(path) {
+            self.keep(path, julia, Kept::Link);
         }
     }
 }
@@ -367,16 +429,16 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 add_unpacked(&mut unpacked, size)?;
                 let wanted = matches!(p.as_str(), "Project.toml" | "JuliaProject.toml");
                 artifacts.note_selector(&p, false);
-                let place = artifacts.place(&p);
-                let keep = match (wanted, &place) {
+                let names_artifacts = artifacts.wants(&p);
+                let keep = match (wanted, names_artifacts) {
                     (true, _) => MAX_PROJECT,
-                    (_, Some(_)) => MAX_ARTIFACTS,
+                    (_, Some(_)) => artifacts.room(),
                     _ => 0,
                 };
                 let (id, kept) = blob_of(&mut e, size, keep)?;
-                if let Some(place) = place {
+                if let Some(julia) = names_artifacts {
                     let kept = kept.map_or(Kept::TooLarge(size), Kept::Text);
-                    *place = Some((p.clone(), kept));
+                    artifacts.keep(&p, julia, kept);
                 } else if wanted {
                     let text = kept
                         .and_then(|b| String::from_utf8(b).ok())

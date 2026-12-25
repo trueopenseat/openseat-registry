@@ -1,8 +1,8 @@
 //! What stored files name (E09 story 4; migration 0027).
 
 use super::{SqlStore, get, map_error, parsed};
-use crate::model::{FileLink, FileLinks, LinkCoverage};
-use crate::repo::{LinkRepo, StoreError, StoreResult};
+use crate::model::{FileLink, FileLinks, GapKind, LinkAnswer, LinkCoverage, LinkGap, Unknown};
+use crate::repo::{LinkRepo, StoreResult};
 use registry_types::Millis;
 use registry_types::event::kind;
 use registry_types::id::{ArtifactId, RepoId};
@@ -23,29 +23,32 @@ const HELD_BY: &str = "FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
     LEFT JOIN file_link_scans s ON s.artifact_id = a.id
     WHERE a.repo_type = $1 AND d.repo_id = $2 AND d.current = 1 AND d.state <> 'rejected'";
 
-/// Writes what `artifact` names, unless a complete record is there.
+/// Writes what `artifact` names, unless a record is there that stays
+/// ([`LinkRepo::record_links`]).
 pub(super) async fn write_links(
     tx: &mut Transaction<'static, Any>,
     artifact: ArtifactId,
+    reader: i64,
     links: &FileLinks,
     now: Millis,
 ) -> StoreResult<bool> {
     // The scan row is the lock: of two writers of one file the second waits
     // here, then finds the record.
     let wrote = sqlx::query(
-        "INSERT INTO file_link_scans (artifact_id, scanned_at, complete, links, problem, meta)
+        "INSERT INTO file_link_scans (artifact_id, scanned_at, reader, links, gap, reason)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (artifact_id) DO UPDATE SET scanned_at = excluded.scanned_at,
-            complete = excluded.complete, links = excluded.links, problem = excluded.problem,
-            meta = excluded.meta
-         WHERE file_link_scans.complete = 0",
+            reader = excluded.reader, links = excluded.links, gap = excluded.gap,
+            reason = excluded.reason
+         WHERE file_link_scans.reader < excluded.reader
+            OR (file_link_scans.reader = excluded.reader AND file_link_scans.gap IS NOT NULL)",
     )
     .bind(artifact.to_string())
     .bind(now)
-    .bind(i64::from(links.problem.is_none()))
+    .bind(reader)
     .bind(i64::try_from(links.links.len()).unwrap_or(i64::MAX))
-    .bind(links.problem.clone())
-    .bind(links.meta.to_string())
+    .bind(links.gap.as_ref().map(|g| g.kind.as_str().to_owned()))
+    .bind(links.gap.as_ref().map(|g| g.reason.clone()))
     .execute(&mut **tx)
     .await
     .map_err(map_error)?
@@ -78,28 +81,33 @@ pub(super) async fn write_links(
     Ok(true)
 }
 
-fn json(row: &sqlx::any::AnyRow) -> StoreResult<serde_json::Value> {
-    let text: String = get(row, "meta")?;
-    serde_json::from_str(&text).map_err(|_| super::corrupt("meta", &text))
+fn link(row: &sqlx::any::AnyRow, kind: String) -> StoreResult<FileLink> {
+    let meta: String = get(row, "meta")?;
+    Ok(FileLink {
+        kind,
+        target: get(row, "target")?,
+        meta: serde_json::from_str(&meta).map_err(|_| super::corrupt("meta", &meta))?,
+    })
 }
 
 impl LinkRepo for SqlStore {
     async fn record_links(
         &self,
         artifact: ArtifactId,
+        reader: i64,
         links: &FileLinks,
         now: Millis,
     ) -> StoreResult<bool> {
         let mut tx = self.begin().await?;
-        let wrote = write_links(&mut tx, artifact, links, now).await?;
+        let wrote = write_links(&mut tx, artifact, reader, links, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(wrote)
     }
 
-    async fn file_links(&self, artifact: ArtifactId) -> StoreResult<Option<FileLinks>> {
+    async fn file_links(&self, artifact: ArtifactId, reader: i64) -> StoreResult<LinkAnswer> {
         // One statement: a record replaced between two would mix both.
         let rows = sqlx::query(
-            "SELECT s.complete AS complete, s.problem AS problem, s.meta AS scan_meta,
+            "SELECT s.reader AS reader, s.gap AS gap, s.reason AS reason,
                 l.kind AS kind, l.target AS target, l.meta AS meta
              FROM file_link_scans s LEFT JOIN file_links l ON l.artifact_id = s.artifact_id
              WHERE s.artifact_id = $1 ORDER BY l.kind, l.target",
@@ -108,41 +116,47 @@ impl LinkRepo for SqlStore {
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
-        let Some(first) = rows.first() else {
-            return Ok(None);
-        };
-        let meta: String = get(first, "scan_meta")?;
-        let mut out = FileLinks {
-            links: Vec::new(),
-            problem: get(first, "problem")?,
-            meta: serde_json::from_str(&meta).map_err(|_| super::corrupt("meta", &meta))?,
-        };
-        if get::<i64>(first, "complete")? == 0 && out.problem.is_none() {
-            return Err(StoreError::Unavailable(format!(
-                "the incomplete links of {artifact} do not say why"
-            )));
-        }
+        let mut known = Vec::new();
         for r in &rows {
             if let Some(kind) = get::<Option<String>>(r, "kind")? {
-                out.links.push(FileLink {
-                    kind,
-                    target: get(r, "target")?,
-                    meta: json(r)?,
-                });
+                known.push(link(r, kind)?);
             }
         }
-        Ok(Some(out))
+        let Some(first) = rows.first() else {
+            let why = Unknown::Unread;
+            return Ok(LinkAnswer::Unknown { known, why });
+        };
+        let gap: Option<String> = get(first, "gap")?;
+        let why = if get::<i64>(first, "reader")? < reader {
+            Unknown::Unread
+        } else {
+            match gap {
+                None if known.is_empty() => return Ok(LinkAnswer::Nothing),
+                None => return Ok(LinkAnswer::These(known)),
+                Some(g) => Unknown::Gap(LinkGap {
+                    // One a newer build knows is a gap all the same.
+                    kind: if g == GapKind::Dynamic.as_str() {
+                        GapKind::Dynamic
+                    } else {
+                        GapKind::Unreadable
+                    },
+                    reason: get::<Option<String>>(first, "reason")?.unwrap_or_default(),
+                }),
+            }
+        };
+        Ok(LinkAnswer::Unknown { known, why })
     }
 
     async fn unread_files(
         &self,
         repo_type: &str,
+        reader: i64,
         retry_dead: Millis,
         limit: i64,
     ) -> StoreResult<Vec<ArtifactId>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT a.id AS id {HELD}
-                AND s.artifact_id IS NULL
+                AND (s.artifact_id IS NULL OR s.reader < $6)
                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = $2
                     AND j.idempotency_key = $3 || a.id
                     AND (j.state IN ('queued', 'leased', 'failed')
@@ -154,6 +168,7 @@ impl LinkRepo for SqlStore {
         .bind(crate::kinds::LINKS_SCAN_KEY.to_owned())
         .bind(retry_dead)
         .bind(limit)
+        .bind(reader)
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
@@ -163,21 +178,44 @@ impl LinkRepo for SqlStore {
     async fn link_coverage(
         &self,
         repo_type: &str,
+        reader: i64,
         repo: Option<RepoId>,
     ) -> StoreResult<LinkCoverage> {
-        let held = if repo.is_some() { HELD_BY } else { HELD };
+        // `$1` and `$2` are the type and, when given, the repository.
+        let (held, n) = if repo.is_some() {
+            (HELD_BY, 3)
+        } else {
+            (HELD, 2)
+        };
+        let known = format!("s.reader >= ${n}");
+        let gap = |g: GapKind| {
+            format!(
+                "COUNT(CASE WHEN {known} AND s.gap = '{}' THEN 1 END)",
+                g.as_str()
+            )
+        };
+        let (unreadable, dynamic) = (
+            format!("COUNT(CASE WHEN {known} AND s.gap IS NOT NULL THEN 1 END)"),
+            gap(GapKind::Dynamic),
+        );
         let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(CASE WHEN s.artifact_id IS NULL THEN 1 END) AS unread,
-                COUNT(CASE WHEN s.complete = 0 THEN 1 END) AS incomplete {held}"
+            "SELECT COUNT(CASE WHEN s.artifact_id IS NULL OR s.reader < ${n} THEN 1 END) AS unread,
+                {unreadable} AS gaps, {dynamic} AS dynamic {held}"
         )))
         .bind(repo_type.to_owned());
         if let Some(r) = repo {
             q = q.bind(r.to_string());
         }
-        let row = q.fetch_one(&self.readers).await.map_err(map_error)?;
+        let row = q
+            .bind(reader)
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)?;
+        let dynamic: i64 = get(&row, "dynamic")?;
         Ok(LinkCoverage {
             unread: get(&row, "unread")?,
-            incomplete: get(&row, "incomplete")?,
+            unreadable: get::<i64>(&row, "gaps")? - dynamic,
+            dynamic,
         })
     }
 }

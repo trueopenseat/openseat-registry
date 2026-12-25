@@ -1629,35 +1629,42 @@ pub trait DownloadRepo: Send + Sync {
 /// What stored files name (E09 story 4; migration 0027). The links of a new
 /// file are written with its staging ([`Outbox::links`]).
 pub trait LinkRepo: Send + Sync {
-    /// Records what a stored file names. A complete record is never
-    /// replaced (the file's bytes are what they were); an incomplete one is.
+    /// Records what a stored file names, as version `reader` of its type's
+    /// reader found it. A record of a newer reader is never replaced, nor
+    /// one of the same without a gap (the file's bytes are what they were).
     /// Returns whether it wrote.
     fn record_links(
         &self,
         artifact: ArtifactId,
+        reader: i64,
         links: &FileLinks,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
-    /// What a file names, by kind and target; `None`: not read yet.
+    /// What a file names, by kind and target. A record of a reader before
+    /// `reader` says what is known, not that it is all.
     fn file_links(
         &self,
         artifact: ArtifactId,
-    ) -> impl Future<Output = StoreResult<Option<FileLinks>>> + Send;
-    /// Files of `repo_type` not read yet that a repository holds (a current
-    /// decision that is not `rejected`), oldest first, at most `limit`:
-    /// without those a `links.scan` job is open for, or went dead for after
-    /// `retry_dead`.
+        reader: i64,
+    ) -> impl Future<Output = StoreResult<LinkAnswer>> + Send;
+    /// Files of `repo_type` not read by `reader` or a newer one that a
+    /// repository holds (a current decision that is not `rejected`), oldest
+    /// first, at most `limit`: without those a `links.scan` job is open
+    /// for, or went dead for after `retry_dead`.
     fn unread_files(
         &self,
         repo_type: &str,
+        reader: i64,
         retry_dead: Millis,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<ArtifactId>>> + Send;
     /// The coverage of the files `repo` holds; of every repository's of
-    /// `repo_type` without one.
+    /// `repo_type` without one. It reads a row per file: not for every
+    /// request of a large repository.
     fn link_coverage(
         &self,
         repo_type: &str,
+        reader: i64,
         repo: Option<RepoId>,
     ) -> impl Future<Output = StoreResult<LinkCoverage>> + Send;
 }

@@ -275,8 +275,8 @@ impl LifecycleRepo for SqlStore {
         if stored != a.id.to_string() {
             return Err(StoreError::Conflict);
         }
-        if let Some(links) = &outbox.links {
-            super::links::write_links(&mut tx, a.id, links, now).await?;
+        if let Some((reader, links)) = &outbox.links {
+            super::links::write_links(&mut tx, a.id, *reader, links, now).await?;
         }
         let d = &write.decision;
         let existing = sqlx::query(sqlx::AssertSqlSafe(format!(

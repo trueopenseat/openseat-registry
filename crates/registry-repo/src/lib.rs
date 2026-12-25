@@ -1220,9 +1220,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         // E09 story 4: what the file names, written with its staging.
         let mut extra = extra;
         if let Ok((v, facts)) = &judged
-            && t.has_links()
+            && let Some(reader) = t.links_reader()
         {
-            extra.links = Some(links::of(t.as_ref(), &v.package, &v.filename, facts));
+            let links = links::of(t.as_ref(), &v.package, &v.filename, facts);
+            extra.links = Some((reader, links));
         }
         let (decision, art, created) = match self
             .lifecycle

@@ -375,7 +375,7 @@ fn a_package_names_its_artifacts() {
         let v = t.validate(&u, &a)?;
         t.facts(&v, &a)
     };
-    assert!(t.has_links());
+    assert!(t.links_reader().is_some());
 
     let plain = of(&acme("0.3.0"), UploadSource::Client).unwrap();
     assert!(plain["extra"].get("artifacts").is_none());
@@ -390,7 +390,14 @@ fn a_package_names_its_artifacts() {
         let entries = json!([{ "name": "lib", "os": "linux", "arch": "x86_64", "lazy": true }]);
         assert_eq!(
             f["extra"]["artifacts"],
-            json!({ "links": [{ "hash": hash, "entries": entries }], "dynamic_selector": true })
+            json!({
+                "links": [{ "hash": hash, "entries": entries }],
+                "gap": {
+                    "kind": "dynamic",
+                    "reason": "its `.pkg/select_artifacts.jl` chooses artifacts when Pkg runs it",
+                },
+                "dynamic_selector": true,
+            })
         );
         assert_eq!(
             t.links(&f),
@@ -400,8 +407,13 @@ fn a_package_names_its_artifacts() {
                     target: hash.into(),
                     meta: entries,
                 }],
-                problem: None,
-                meta: json!({ "dynamic_selector": true }),
+                gap: Some(LinkGap {
+                    kind: GapKind::Dynamic,
+                    reason: f["extra"]["artifacts"]["gap"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                }),
             }
         );
     }
@@ -412,7 +424,12 @@ fn a_package_names_its_artifacts() {
         "julia.bad_artifacts"
     );
     let links = t.links(&of(&bad, UploadSource::Upstream).unwrap());
-    assert!(links.links.is_empty() && links.problem.is_some());
+    assert!(links.links.is_empty());
+    assert_eq!(links.gap.unwrap().kind, GapKind::Unreadable);
+    // Below the root it is not Pkg's to install: taken in, with a gap.
+    let nested = acme("0.3.0").with(file("test/Artifacts.toml", "[lib"));
+    let links = t.links(&of(&nested, UploadSource::Client).unwrap());
+    assert_eq!(links.gap.unwrap().kind, GapKind::Unreadable);
 
     // An artifact's own files name nothing.
     let (h, bytes) = artifact(&[file("Artifacts.toml", "[lib")]);

@@ -672,48 +672,69 @@ async fn queue_build_imports(state: &AppState) {
 /// How far the backfill of what stored files name has come (E09 story 4).
 #[derive(Default)]
 pub struct LinkBackfill {
-    /// Files not read yet at the last pass; `None` before the first.
-    unread: Option<i64>,
-    /// When to look again after a pass that found none.
+    /// What was unknown when the last pass found nothing to read, and
+    /// whether that was logged.
+    last: Option<(registry_store::LinkCoverage, bool)>,
+    /// When to look again after such a pass.
     next_at: i64,
 }
 
 /// How long the backfill rests once nothing is left to read: only a file an
-/// older process takes in meanwhile (a rolling upgrade, a rollback) makes
-/// work again, and looking reads every file's row.
+/// older process takes in meanwhile (a rolling upgrade, a rollback), or one
+/// whose reading failed, makes work again, and looking reads every file's
+/// row.
 const LINK_BACKFILL_REST_MS: i64 = 600_000;
 
 /// Queues the reading of stored files whose links are not recorded, a
-/// bounded number at once, and says when none is left.
+/// bounded number at once, and says when that has come to an end: once, and
+/// again only when it ends otherwise.
 async fn queue_link_scans(state: &AppState) {
+    use registry_repo::links::LinkSweep;
     let mut b = state.link_backfill.lock().await;
     let now = state.clock.now();
     if now < b.next_at {
         return;
     }
     match state.repos.queue_link_scans().await {
-        Ok(s) => {
-            let (unread, incomplete) = (s.coverage.unread, s.coverage.incomplete);
-            if unread > 0 {
+        Ok(LinkSweep::Busy) => {}
+        Ok(LinkSweep::Queued(files)) => {
+            tracing::debug!(
+                files,
+                event = "links.backfill",
+                "reading what files taken in earlier name"
+            );
+            state.jobs.notify_enqueued();
+        }
+        Ok(LinkSweep::Idle(c)) => {
+            let (seen, logged) = match b.last {
+                Some((last, logged)) if last == c => (true, logged),
+                _ => (false, false),
+            };
+            // The last file may be being read just now: a look later says.
+            let sure = c.unread == 0 || seen;
+            b.last = Some((c, sure));
+            if sure {
+                b.next_at = now.saturating_add(LINK_BACKFILL_REST_MS);
+            }
+            if logged || !sure {
+                return;
+            }
+            let (unread, unreadable, dynamic) = (c.unread, c.unreadable, c.dynamic);
+            if unread == 0 {
                 tracing::info!(
-                    unread,
-                    queued = s.queued,
-                    event = "links.backfill",
-                    "reading what files taken in earlier name"
+                    unreadable,
+                    dynamic,
+                    event = "links.backfill_done",
+                    "every stored file was read for what it names"
                 );
             } else {
-                b.next_at = now.saturating_add(LINK_BACKFILL_REST_MS);
-                if b.unread != Some(0) {
-                    tracing::info!(
-                        incomplete,
-                        event = "links.backfill_done",
-                        "what every stored file names has been read"
-                    );
-                }
-            }
-            b.unread = Some(unread);
-            if s.queued > 0 {
-                state.jobs.notify_enqueued();
+                tracing::warn!(
+                    unread,
+                    unreadable,
+                    dynamic,
+                    event = "links.backfill_stuck",
+                    "stored files could not be read for what they name; see the dead links.scan jobs"
+                );
             }
         }
         Err(e) => {

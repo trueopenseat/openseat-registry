@@ -5,9 +5,12 @@
 -- `decisions`.
 -- `file_link_scans`: one row per file read for its links, written with the
 -- file's staging. No row: not read yet (taken in by a build from before
--- this migration), never "names nothing". `complete` 0: read, but not all
--- of it could be, and `problem` says why. `links` is the number of rows it
--- has in `file_links`; `meta` a JSON object of the type's own.
+-- this migration), never "names nothing". `reader`: the version of the
+-- type's reader; one that has got better since reads the file again.
+-- `gap` is null when `file_links` has all it names; else why it may name
+-- others, `unreadable` (a part of it was not read) or `dynamic` (it chooses
+-- them when it runs), with `reason` in words. `links` is the number of rows
+-- it has in `file_links`.
 -- `file_links`: one row per target the file names. `kind` says what the
 -- target is (`julia_artifact`: an artifact's tree hash); `meta` is JSON of
 -- the type's own (Julia: each entry's name, platform and `lazy`).
@@ -17,10 +20,10 @@
 CREATE TABLE file_link_scans (
     artifact_id TEXT PRIMARY KEY NOT NULL REFERENCES artifacts (id),
     scanned_at INTEGER NOT NULL,
-    complete INTEGER NOT NULL,
+    reader INTEGER NOT NULL,
     links INTEGER NOT NULL,
-    problem TEXT,
-    meta TEXT NOT NULL
+    gap TEXT,
+    reason TEXT
 ) STRICT;
 CREATE TABLE file_links (
     artifact_id TEXT NOT NULL REFERENCES artifacts (id),
