@@ -188,8 +188,9 @@ fn stream(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn read_registry(bytes: &[u8]) -> Result<(), String> {
-    upstream::parse_registry(bytes)
-        .map(drop)
+    // As a sync reads it: a package at a time.
+    upstream::parse_registry_pinned(bytes, None, &Limits::default())
+        .map(|(index, _)| index.values().for_each(|p| drop(p.entries())))
         .map_err(|e| e.message)
 }
 
@@ -251,7 +252,7 @@ const CASES: &[Case] = &[
         }
         take_in(t.done())
     }),
-    ("directories of long names", 96, "headers", || {
+    ("directories of long names", 96, "bytes of paths", || {
         let mut t = Tar::new();
         let rest = "\u{130}".repeat(2_000);
         for i in 0..20_000 {
@@ -410,6 +411,32 @@ const CASES: &[Case] = &[
     ("a registry's long name", 64, "headers", || {
         read_registry(&package(b'L', "a", 256 * MIB, EntryType::Regular))
     }),
+    // A few lines that stand for gigabytes: held as they are written, and
+    // read a package at a time.
+    (
+        "one package of many versions and dependencies",
+        64,
+        "every version of X",
+        || {
+            read_registry(&one_package(vec![
+                ("Versions.toml", versions(5_400)),
+                ("Deps.toml", deps(2_950)),
+            ]))
+        },
+    ),
+    (
+        "many packages of many versions and dependencies",
+        256,
+        "every version of its packages",
+        || {
+            let all: Vec<_> = (0..4_000).map(|i| (format!("P{i}"), "X".into())).collect();
+            let files = vec![
+                ("X/Versions.toml".to_owned(), versions(1_000)),
+                ("X/Deps.toml".to_owned(), deps(100)),
+            ];
+            read_registry(&registry(&all, files))
+        },
+    ),
     ("versions of one package", 64, "more than", || {
         read_registry(&one_package(vec![("Versions.toml", versions(60_000))]))
     }),
@@ -540,9 +567,11 @@ type Limit = (&'static str, usize, fn(&mut Limits) -> &mut usize);
 
 /// Each limit, with what General takes of it (December 2026).
 const LIMITS: &[Limit] = &[
-    ("what it says of every version", 949_000_000, |l| {
+    ("every version of its packages", 949_000_000, |l| {
         &mut l.kept
     }),
+    ("every version of P", 8_800_000, |l| &mut l.package),
+    ("the memory it takes to hold", 165_000_000, |l| &mut l.held),
     ("members", 79_781, |l| &mut l.members),
     ("paths", 1_374_219, |l| &mut l.paths),
     ("Registry.toml is of more than", 1_396_206, |l| {
@@ -618,10 +647,11 @@ fn one_setting_raises_every_limit() {
     for (what, _, field) in LIMITS {
         let default = *field(&mut Limits::default());
         assert_eq!(*field(&mut four), default * 4, "{what}");
-        let want = if default == base.kept {
-            1 << 20
-        } else {
-            default
+        let want = match *what {
+            "every version of its packages" => 1 << 20,
+            "every version of P" => 1 << 17,
+            "the memory it takes to hold" => 1 << 19,
+            _ => default,
         };
         assert_eq!(*field(&mut small), want, "{what}");
     }
@@ -636,8 +666,8 @@ fn one_setting_raises_every_limit() {
 fn a_real_registry_is_within_the_bounds() {
     let body = std::fs::read(std::env::var("JULIA_REGISTRY").unwrap()).unwrap();
     let before = peak();
-    let index = upstream::parse_registry(&body).unwrap();
-    let versions: usize = index.values().map(Vec::len).sum();
+    let (index, _) = upstream::parse_registry_pinned(&body, None, &Limits::default()).unwrap();
+    let versions: usize = index.values().map(|p| p.entries().len()).sum();
     let took = (peak() - before) >> 10;
     println!("{} packages, {versions} versions: {took} MiB", index.len());
 }
@@ -679,8 +709,8 @@ fn a_real_registry_grown_twice_is_within_the_bounds() {
     let body = t.done();
     drop(files);
     let before = peak();
-    let index = upstream::parse_registry(&body).unwrap();
-    let versions: usize = index.values().map(Vec::len).sum();
+    let (index, _) = upstream::parse_registry_pinned(&body, None, &Limits::default()).unwrap();
+    let versions: usize = index.values().map(|p| p.entries().len()).sum();
     let took = (peak() - before) >> 10;
     println!("{} packages, {versions} versions: {took} MiB", index.len());
 }

@@ -15,8 +15,8 @@
 use crate::bounds::{self, over};
 use crate::{name, tarball_name, tree};
 use registry_repo::types::{
-    FetchCheck, FetchRefusal, IndexRedirects, TypeError, UpstreamCodec, UpstreamEntry,
-    UpstreamIndex,
+    FetchCheck, FetchRefusal, HeldIndex, IndexPackage, IndexRedirects, TypeError, UpstreamCodec,
+    UpstreamEntry, UpstreamIndex,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -30,10 +30,17 @@ pub const MAX_REGISTRY: u64 = 128 << 20;
 /// ([`Limits::within`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// The memory the entries of a parsed registry may take, about, in
-    /// bytes. A dependency is written once for a range of versions and
-    /// kept for each, so a few lines can stand for gigabytes. 0.9 GiB.
+    /// What the entries of every version come to, about, in bytes: what
+    /// the store keeps of them. A dependency is written once for a range
+    /// of versions and stands in each, so a few lines can be gigabytes.
+    /// 0.9 GiB.
     pub kept: usize,
+    /// The same of one package, whose entries are in memory together (and
+    /// more than once) while a sync writes them: 9 MB.
+    pub package: usize,
+    /// The memory of the registry as it is held, a range's dependencies
+    /// once: 165 MB.
+    pub held: usize,
     /// Members of the tarball, and what their data unpacks to: 79 781 and
     /// 30 MB.
     pub members: usize,
@@ -62,6 +69,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             kept: 2 << 30,
+            package: 256 << 20,
+            held: 1 << 30,
             members: 500_000,
             unpacked: 128 << 20,
             paths: 16 << 20,
@@ -79,8 +88,9 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The limits for entries of about `kept` bytes: the others grow as it
-    /// does past the default, and never get smaller.
+    /// The limits for `[proxy] max_index`, the memory a sync may take,
+    /// about: `kept` is as much, `package` and `held` are in proportion.
+    /// The others grow with it past the default, and never get smaller.
     pub fn within(kept: u64) -> Self {
         let d = Self::default();
         let kept = usize::try_from(kept).unwrap_or(usize::MAX);
@@ -88,6 +98,8 @@ impl Limits {
         let more = |n: usize| n.saturating_mul(times);
         Self {
             kept,
+            package: kept / 8,
+            held: kept / 2,
             members: more(d.members),
             unpacked: d.unpacked.saturating_mul(times as u64),
             paths: more(d.paths),
@@ -104,9 +116,15 @@ impl Limits {
     }
 }
 
-/// What a version and one entry of it take besides their text, about.
+/// What a version and one entry of it come to besides their text, about.
 const VERSION_SIZE: usize = 2048;
 const ENTRY_SIZE: usize = 128;
+/// What a package, a version, a range and one entry of it take in memory
+/// as they are held, besides their text.
+const HELD_PACKAGE: usize = 1024;
+const HELD_VERSION: usize = 256;
+const HELD_RANGE: usize = 256;
+const HELD_ENTRY: usize = 128;
 
 /// The codec of the `julia` type.
 #[derive(Clone, Copy, Debug, Default)]
@@ -136,6 +154,7 @@ struct Budget {
     parts: usize,
     steps: usize,
     kept: usize,
+    held: usize,
 }
 
 fn spend(left: &mut usize, n: usize, what: &str) -> Result<(), TypeError> {
@@ -151,6 +170,7 @@ impl Budget {
             parts: limits.parsed_parts,
             steps: limits.steps,
             kept: limits.kept,
+            held: limits.held,
         }
     }
 
@@ -179,7 +199,17 @@ impl Budget {
         spend(&mut self.steps, n, "the ranges of its packages' versions")
     }
 
-    fn keep(&mut self, n: usize) -> Result<(), TypeError> {
+    fn hold(&mut self, n: usize) -> Result<(), TypeError> {
+        spend(&mut self.held, n, "the memory it takes to hold")
+    }
+
+    /// The entries of one package.
+    fn keep(&mut self, name: &str, n: usize) -> Result<(), TypeError> {
+        if n > self.limits.package {
+            return Err(too_large(format!(
+                "what it says of every version of {name}"
+            )));
+        }
         spend(
             &mut self.kept,
             n,
@@ -251,52 +281,146 @@ fn size_of(v: &Value) -> usize {
     }
 }
 
-/// One range-keyed registry file (`Deps.toml`, `Compat.toml`, …)
-/// uncompressed: per version, every entry of every range holding it, as
-/// Pkg reads the file (a later range's entry replaces an earlier one).
-fn uncompress(
-    path: &str,
-    text: Option<&String>,
-    versions: &[(String, [u64; 3])],
-    budget: &mut Budget,
-) -> Result<BTreeMap<String, Map<String, Value>>, TypeError> {
-    let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    let Some(text) = text else {
-        return Ok(out);
-    };
-    for (key, entries) in &budget.parse(path, text)? {
-        let Some(r) = range(key) else {
+/// The dependencies (or their compat) of the versions in one range: the
+/// name, the value and the bytes of its text.
+#[derive(Debug)]
+struct Ranged {
+    range: (Vec<u64>, Vec<u64>),
+    entries: Vec<(String, Value, usize)>,
+}
+
+/// One range-keyed registry file (`Deps.toml`, `Compat.toml`, …) as it is
+/// written.
+fn ranges(path: &str, text: &str, budget: &mut Budget) -> Result<Vec<Ranged>, TypeError> {
+    let mut out = Vec::new();
+    for (key, entries) in budget.parse(path, text)? {
+        let Some(range) = range(&key) else {
             continue;
         };
-        let Some(entries) = entries.as_table() else {
+        let toml::Value::Table(entries) = entries else {
             continue;
         };
-        budget.work(versions.len())?;
-        let entries: Vec<(&String, Value, usize)> = entries
-            .iter()
+        let entries: Vec<(String, Value, usize)> = entries
+            .into_iter()
             .map(|(dep, v)| {
-                let v = json_of(v);
+                let v = json_of(&v);
                 let size = size_of(&v);
                 (dep, v, size)
             })
             .collect();
-        for (v, n) in versions {
-            if in_range(*n, &r) {
-                budget.work(entries.len())?;
-                let m = out.entry(v.clone()).or_default();
-                for (dep, value, size) in &entries {
-                    if let Some(was) = m.get_mut(*dep) {
-                        budget.keep(size.saturating_sub(size_of(was)))?;
-                        *was = value.clone();
-                    } else {
-                        budget.keep(ENTRY_SIZE + dep.len() + size)?;
-                        m.insert((*dep).clone(), value.clone());
-                    }
-                }
-            }
-        }
+        let size: usize = entries
+            .iter()
+            .map(|(dep, _, size)| HELD_ENTRY + dep.len() + size)
+            .sum();
+        budget.hold(HELD_RANGE + size)?;
+        out.push(Ranged { range, entries });
     }
     Ok(out)
+}
+
+/// One version a registry lists, with the tree hash it names.
+#[derive(Debug)]
+struct Version {
+    version: String,
+    numbers: [u64; 3],
+    tree: String,
+    yanked: bool,
+}
+
+/// The four range-keyed files, and the key each has in an entry's facts.
+const RANGED: [(&str, &str); 4] = [
+    ("Deps.toml", "deps"),
+    ("Compat.toml", "compat"),
+    ("WeakDeps.toml", "weakdeps"),
+    ("WeakCompat.toml", "weakcompat"),
+];
+
+/// One package of a registry, held as the registry writes it: a range's
+/// dependencies once, however many versions it covers.
+#[derive(Debug)]
+struct Package {
+    uuid: String,
+    name: String,
+    registry: Value,
+    versions: Vec<Version>,
+    files: [Vec<Ranged>; 4],
+}
+
+impl Package {
+    /// Counts what [`IndexPackage::entries`] would make, without making it.
+    fn count(&self, budget: &mut Budget) -> Result<(), TypeError> {
+        let text = |v: &Version| VERSION_SIZE + 4 * v.version.len() + self.name.len();
+        let mut most: usize = self.versions.iter().map(text).sum();
+        for file in &self.files {
+            // As if no range said a dependency again that another did …
+            let mut all = 0usize;
+            for r in file {
+                let entries = r.entries.iter();
+                let size: usize = entries.map(|(d, _, n)| ENTRY_SIZE + d.len() + n).sum();
+                let holds = |v: &&Version| in_range(v.numbers, &r.range);
+                let n = self.versions.iter().filter(holds).count();
+                budget.work(self.versions.len() + n.saturating_mul(r.entries.len()))?;
+                all = all.saturating_add(n.saturating_mul(size));
+            }
+            // … and at most every dependency there is in every version.
+            if all > budget.limits.package {
+                let mut there: BTreeMap<&str, usize> = BTreeMap::new();
+                for (dep, _, n) in file.iter().flat_map(|r| &r.entries) {
+                    let most = there.entry(dep).or_default();
+                    *most = (*most).max(ENTRY_SIZE + dep.len() + n);
+                }
+                let each: usize = there.values().sum();
+                all = all.min(each.saturating_mul(self.versions.len()));
+            }
+            most = most.saturating_add(all);
+        }
+        budget.keep(&self.name, most)
+    }
+}
+
+impl IndexPackage for Package {
+    /// Per version, every entry of every range holding it, as Pkg reads
+    /// the files (a later range's entry replaces an earlier one).
+    fn entries(&self) -> Vec<UpstreamEntry> {
+        let entry = |v: &Version| {
+            let mut meta = Map::new();
+            meta.insert("uuid".to_owned(), json!(self.uuid));
+            meta.insert("git_tree_sha1".to_owned(), json!(v.tree));
+            meta.insert("registry".to_owned(), self.registry.clone());
+            for (file, (_, key)) in self.files.iter().zip(RANGED) {
+                let mut said = Map::new();
+                // From the last, whose entry stands: none is copied twice.
+                for r in file.iter().rev() {
+                    if !in_range(v.numbers, &r.range) {
+                        continue;
+                    }
+                    for (dep, value, _) in &r.entries {
+                        if !said.contains_key(dep) {
+                            said.insert(dep.clone(), value.clone());
+                        }
+                    }
+                }
+                meta.insert(key.to_owned(), Value::Object(said));
+            }
+            UpstreamEntry {
+                version: v.version.clone(),
+                filename: tarball_name(&self.name, &v.version),
+                // Relative to the registry tarball's URL
+                // (`{base}/registry/{uuid}/{hash}`).
+                url: format!("../../package/{}/{}", self.uuid, v.tree),
+                sha256: None,
+                meta: Value::Object(meta),
+                size: None,
+                yanked: v.yanked.then(String::new),
+                upload_time: None,
+                // A pre-release has one; `1.2.3+build-1` is a build
+                // (code review 9.2 F371).
+                prerelease: name::upstream_version(&v.version).is_some_and(|x| !x.pre.is_empty()),
+                facts_extra: BTreeMap::new(),
+            }
+        };
+        self.versions.iter().map(entry).collect()
+    }
 }
 
 /// The files a registry is read from.
@@ -388,7 +512,11 @@ fn identity(registry: &toml::Table) -> Result<Value, TypeError> {
 
 /// Parses a registry tarball into the entries of every version it lists.
 pub fn parse_registry(body: &[u8]) -> Result<UpstreamIndex, TypeError> {
-    parse_registry_pinned(body, None, &Limits::default()).map(|(index, _)| index)
+    let (held, _) = parse_registry_pinned(body, None, &Limits::default())?;
+    Ok(held
+        .into_iter()
+        .map(|(name, p)| (name, p.entries()))
+        .collect())
 }
 
 /// [`parse_registry`], and the registry's identity as a proxy's sync
@@ -402,18 +530,18 @@ pub fn parse_registry_pinned(
     body: &[u8],
     pinned: Option<&Value>,
     limits: &Limits,
-) -> Result<(UpstreamIndex, Value), TypeError> {
-    let files = unpack(body, limits)?;
+) -> Result<(HeldIndex, Value), TypeError> {
+    let mut files = unpack(body, limits)?;
     let reg = files
-        .get("Registry.toml")
+        .remove("Registry.toml")
         .ok_or_else(|| bad("the registry tarball has no Registry.toml"))?;
-    bounds::Toml::of(reg)
+    bounds::Toml::of(&reg)
         .within(bounds::Toml {
             tokens: limits.registry_parts,
             tables: limits.registry_tables,
         })
         .map_err(|e| too_large(format!("Registry.toml: {e}")))?;
-    let reg = bounds::parse(reg).map_err(|e| bad(format!("Registry.toml: {e}")))?;
+    let reg = bounds::parse(&reg).map_err(|e| bad(format!("Registry.toml: {e}")))?;
     let mut budget = Budget::new(*limits);
     let id = identity(&reg)?;
     if let Some(was) = pinned.and_then(|p| p["registry"]["uuid"].as_str())
@@ -426,7 +554,7 @@ pub fn parse_registry_pinned(
         )));
     }
     let record = json!({ "registry": id });
-    let mut out = UpstreamIndex::new();
+    let mut out = HeldIndex::new();
     let Some(packages) = reg.get("packages").and_then(toml::Value::as_table) else {
         return Ok((out, record));
     };
@@ -450,68 +578,48 @@ pub fn parse_registry_pinned(
         let (path, Some(versions)) = file("Versions.toml") else {
             continue;
         };
-        let versions = budget.parse(&path, versions)?;
-        let listed: Vec<(String, [u64; 3])> = versions
-            .keys()
-            .filter_map(|v| numbers(v).map(|n| (v.clone(), n)))
-            .filter(|(v, _)| name::upstream_version(v).is_some())
-            .collect();
-        for (v, _) in &listed {
-            budget.keep(VERSION_SIZE + 4 * v.len() + pname.len())?;
-        }
-        let mut of_versions = |f: &str| {
-            let (path, text) = file(f);
-            uncompress(&path, text, &listed, &mut budget)
-        };
-        let deps = of_versions("Deps.toml")?;
-        let compat = of_versions("Compat.toml")?;
-        let weakdeps = of_versions("WeakDeps.toml")?;
-        let weakcompat = of_versions("WeakCompat.toml")?;
-        let mut entries = Vec::new();
-        for (v, _) in &listed {
-            let info = &versions[v];
-            let Some(tree) = info
-                .get("git-tree-sha1")
-                .and_then(toml::Value::as_str)
-                .filter(|h| name::tree_hash(h))
-            else {
+        budget.hold(HELD_PACKAGE)?;
+        let mut listed = Vec::new();
+        for (v, info) in budget.parse(&path, versions)? {
+            let Some(numbers) = numbers(&v) else {
                 continue;
             };
-            let yanked = info
-                .get("yanked")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-            let of = |m: &BTreeMap<String, Map<String, Value>>| {
-                Value::Object(m.get(v).cloned().unwrap_or_default())
+            let tree = info
+                .get("git-tree-sha1")
+                .and_then(toml::Value::as_str)
+                .filter(|h| name::tree_hash(h));
+            let (Some(tree), Some(_)) = (tree, name::upstream_version(&v)) else {
+                continue;
             };
-            entries.push(UpstreamEntry {
-                version: v.clone(),
-                filename: tarball_name(pname, v),
-                // Relative to the registry tarball's URL
-                // (`{base}/registry/{uuid}/{hash}`).
-                url: format!("../../package/{uuid}/{tree}"),
-                sha256: None,
-                meta: json!({
-                    "uuid": uuid,
-                    "git_tree_sha1": tree,
-                    "deps": of(&deps),
-                    "compat": of(&compat),
-                    "weakdeps": of(&weakdeps),
-                    "weakcompat": of(&weakcompat),
-                    "registry": id,
-                }),
-                size: None,
-                yanked: yanked.then(String::new),
-                upload_time: None,
-                // A pre-release has one; `1.2.3+build-1` is a build
-                // (code review 9.2 F371).
-                prerelease: name::upstream_version(v).is_some_and(|x| !x.pre.is_empty()),
-                facts_extra: BTreeMap::new(),
+            budget.hold(HELD_VERSION + v.len())?;
+            listed.push(Version {
+                numbers,
+                tree: tree.to_owned(),
+                yanked: info
+                    .get("yanked")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
+                version: v,
             });
         }
-        if !entries.is_empty() {
-            out.insert(pname.to_owned(), entries);
+        if listed.is_empty() {
+            continue;
         }
+        let mut of_versions = [const { Vec::new() }; 4];
+        for (of, (f, _)) in of_versions.iter_mut().zip(RANGED) {
+            if let (path, Some(text)) = file(f) {
+                *of = ranges(&path, text, &mut budget)?;
+            }
+        }
+        let package = Package {
+            uuid,
+            name: pname.to_owned(),
+            registry: id.clone(),
+            versions: listed,
+            files: of_versions,
+        };
+        package.count(&mut budget)?;
+        out.insert(pname.to_owned(), Box::new(package));
     }
     Ok((out, record))
 }
@@ -685,9 +793,13 @@ impl UpstreamCodec for PkgServer {
         body: &[u8],
         pinned: Option<&Value>,
         most: u64,
-    ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
+    ) -> Result<(HeldIndex, Option<Value>), TypeError> {
         parse_registry_pinned(body, pinned, &Limits::within(most))
             .map(|(index, record)| (index, Some(record)))
+    }
+
+    fn one_index_at_a_time(&self) -> bool {
+        true
     }
 
     fn max_doc(&self) -> Option<u64> {

@@ -9,7 +9,7 @@
 //! `published`, except where the repository declared `serve_then_scan`.
 
 use crate::settings::RepoSettings;
-use crate::types::{RepoType, UpstreamCodec, UpstreamEntry};
+use crate::types::{IndexPackage, RepoType, UpstreamCodec, UpstreamEntry};
 use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
 use crate::{Repos, Served, Uploaded};
 use registry_blob::ByteRange;
@@ -65,8 +65,9 @@ pub struct ProxyConfig {
     pub metadata_ttl: Duration,
     /// The largest upstream document read.
     pub max_doc: u64,
-    /// About the most memory the entries of one upstream index may take,
-    /// for a type that bounds it (`[proxy] max_index`; Julia).
+    /// How much an upstream index may say, for a type that bounds it, in
+    /// bytes: what its entries come to in the store, and so about the
+    /// most memory its sync takes (`[proxy] max_index`; Julia).
     pub max_index: u64,
     /// The shortest metadata refresh and sync cadence a repository may
     /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
@@ -101,6 +102,25 @@ impl Default for ProxyConfig {
 /// The shortest gap between two upstream reads of one package caused by
 /// requests for files it does not list (found upstream or not).
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
+
+/// How long a `proxy.sync` whose turn it is not waits in the queue.
+const SYNC_AGAIN: Duration = Duration::from_secs(10);
+
+/// What an index lists of one package, from each document that lists it,
+/// their URLs resolved against it: a filename once, the first document's.
+fn listed_files(from: &[(String, Box<dyn IndexPackage>)]) -> Vec<UpstreamEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (url, package) in from {
+        for mut e in package.entries() {
+            if seen.insert(e.filename.clone()) {
+                e.url = resolve(url, &e.url);
+                out.push(e);
+            }
+        }
+    }
+    out
+}
 
 /// Upstream metadata reads in progress on this process, one per (repo,
 /// package): every request that needs one waits on the same read.
@@ -766,14 +786,19 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// documents, then the root's render; the sync counts as done now.
     /// `true` when anything changed (story 5.1).
     pub async fn sync_index(&self, repo: &Repository) -> Result<bool> {
-        self.sync_index_rendered(repo)
+        self.sync_index_rendered(repo, true)
             .await
             .map(|(changed, _)| changed)
     }
 
     /// [`Repos::sync_index`], and whether it rendered the root itself
     /// (the first sync does).
-    async fn sync_index_rendered(&self, repo: &Repository) -> Result<(bool, bool)> {
+    ///
+    /// Only one index of a type that asks for it is held in memory at a
+    /// time. While another's is, this waits; or, without `wait` (a caller
+    /// that would keep a worker busy with waiting), it ends with
+    /// `proxy.first_fetch_pending`.
+    async fn sync_index_rendered(&self, repo: &Repository, wait: bool) -> Result<(bool, bool)> {
         let mut phases = crate::phases::Phases::begin("sync", repo.id, &self.blobs);
         let s = self.settings(repo)?;
         let t = self.repo_type(repo)?;
@@ -792,7 +817,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Each index's entries, their URLs resolved against it (story 5.2:
         // a Bioconductor release has one per tree). An index the upstream
         // does not have adds nothing, unless it has none of them.
-        let mut index: std::collections::BTreeMap<String, Vec<(String, UpstreamEntry)>> =
+        let alone = codec.one_index_at_a_time();
+        if alone && !wait && self.index_turns.anothers(repo.id) {
+            return Err(pending(false, None));
+        }
+        // Declared before the index, so it is given up after it.
+        let mut turn: Option<crate::index_turn::Turn> = None;
+        let mut index: std::collections::BTreeMap<String, Vec<(String, Box<dyn IndexPackage>)>> =
             Default::default();
         let mut found = false;
         // The directories of the indexes the upstream lacks this time
@@ -855,6 +886,17 @@ impl<S: Store + Send + Sync> Repos<S> {
             phases.end("index_fetch", &self.blobs);
             for (url, body) in docs {
                 found = true;
+                if alone && turn.is_none() {
+                    let max = crate::index_turn::MAX_TURN;
+                    turn = if wait {
+                        self.index_turns.take(repo.id, max).await
+                    } else {
+                        self.index_turns.try_take(repo.id, max)
+                    };
+                    if turn.is_none() {
+                        return Err(pending(false, None));
+                    }
+                }
                 // Off the async runtime (code review 9.2 F346): a whole
                 // registry parses for seconds.
                 let (pt, purl, pin) = (t.clone(), url.clone(), pinned.clone());
@@ -869,23 +911,22 @@ impl<S: Store + Send + Sync> Repos<S> {
                     // The type's own code goes with it (code review 9.2
                     // F370: `julia.bad_registry` for a registry another
                     // than the one the proxy mirrors).
-                    let mut err = unreachable(&url, format!("{}: {}", e.code, e.message));
+                    let mut err = unreachable(
+                        &url,
+                        registry_types::text::one_line(&format!("{}: {}", e.code, e.message), 500),
+                    );
                     if let Some(d) = err.detail.as_mut() {
                         d["type_code"] = json!(e.code);
-                        d["type_message"] = json!(e.message);
+                        // Part of it can be the upstream's text.
+                        d["type_message"] = json!(registry_types::text::one_line(&e.message, 500));
                     }
                     err
                 })?;
                 if reported.is_none() {
                     reported = meta;
                 }
-                for (name, entries) in parsed {
-                    let files = index.entry(name).or_default();
-                    for e in entries {
-                        if !files.iter().any(|(_, f)| f.filename == e.filename) {
-                            files.push((url.clone(), e));
-                        }
-                    }
+                for (name, package) in parsed {
+                    index.entry(name).or_default().push((url.clone(), package));
                 }
                 phases.end("parse", &self.blobs);
             }
@@ -937,9 +978,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             prerelease: f.announced.prerelease,
             facts_extra: f.announced.facts_extra,
         };
-        let mut known: std::collections::BTreeMap<String, Vec<UpstreamEntry>> = Default::default();
-        for f in self.store.all_upstream_files(repo.id).await? {
-            known.entry(f.package.clone()).or_default().push(entry(f));
+        // The packages the index lists, and those known: what is known of
+        // one is read when its turn comes, never all of it at once.
+        let mut names: std::collections::BTreeSet<String> = index.keys().cloned().collect();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .upstream_packages(repo.id, after.as_deref(), 1_000)
+                .await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.clone());
+            names.extend(page);
         }
         phases.end("load_known", &self.blobs);
         let first = self
@@ -963,9 +1015,14 @@ impl<S: Store + Send + Sync> Repos<S> {
                 )
                 .await?;
         }
-        let mut names: std::collections::BTreeSet<String> = index.keys().cloned().collect();
-        names.extend(known.keys().cloned());
         let mut changed = false;
+        let known = |name: &str| {
+            let name = name.to_owned();
+            async move {
+                let files = self.store.upstream_files(repo.id, &name).await?;
+                Ok::<Vec<UpstreamEntry>, Error>(files.into_iter().map(entry).collect())
+            }
+        };
         for name in names {
             if t.normalise_name(&name).ok().as_deref() != Some(name.as_str()) {
                 continue;
@@ -975,19 +1032,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             if codec.synthesize(base, &name).is_some() {
                 continue;
             }
-            let current: Vec<UpstreamEntry> = index
-                .get(&name)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(url, mut e)| {
-                    e.url = resolve(&url, &e.url);
-                    e
-                })
-                .collect();
-            let before = known.remove(&name).unwrap_or_default();
+            let current = listed_files(index.get(&name).map_or(&[], Vec::as_slice));
+            let before = known(&name).await?;
             let key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
-            let merge = |known: Vec<UpstreamEntry>| {
+            let merge = |current: Vec<UpstreamEntry>, known: Vec<UpstreamEntry>| {
                 let (kept, known): (Vec<UpstreamEntry>, Vec<UpstreamEntry>) =
                     known.into_iter().partition(|e| {
                         missing.iter().any(|dir| {
@@ -996,7 +1044,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                                 .is_some_and(|rest| rest.starts_with('/'))
                         })
                     });
-                let mut after = codec.sync_merge(base, &name, current.clone(), known);
+                let mut after = codec.sync_merge(base, &name, current, known);
                 after.extend(kept);
                 after.sort_by_key(key);
                 after.dedup_by_key(|e| key(e));
@@ -1004,20 +1052,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             };
             let mut was = before.clone();
             was.sort_by_key(key);
-            if merge(before) == was {
+            if merge(current.clone(), before) == was {
                 continue;
             }
             changed = true;
             // Merged again with the package's rows as they are now: a
             // per-package refresh since the snapshot keeps what it added.
-            let now: Vec<UpstreamEntry> = self
-                .store
-                .upstream_files(repo.id, &name)
-                .await?
-                .into_iter()
-                .map(entry)
-                .collect();
-            let after = merge(now);
+            drop(was);
+            let after = merge(current, known(&name).await?);
             let files: Vec<ObservedFile> =
                 after.into_iter().map(|e| observed(&urls[0], e)).collect();
             let mut ob = Outbox::new();
@@ -1026,6 +1068,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .observe_upstream_listed(repo.id, &name, &files, ob, self.clock.now())
                 .await?;
         }
+        // Another sync may hold an index now.
+        drop(index);
+        drop(turn);
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
         // 9.2): a read that finds the proxy synced finds what the sync
@@ -1090,15 +1135,56 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
             .is_none()
         {
-            if let Some(Err(e)) = Self::await_refresh(self.sync_shared(&repo), None).await {
-                return Err(e);
+            // The shared sync waits for its turn by itself (see
+            // `sync_index_rendered`); this worker does not.
+            let alone = codec(&self.repo_type(&repo)?)?.one_index_at_a_time();
+            if alone && self.index_turns.anothers(repo.id) {
+                return Ok(self.sync_later(&repo));
             }
-            return Ok(Outbox::new());
+            let read = self.sync_shared(&repo);
+            loop {
+                let soon = Instant::now() + Duration::from_secs(1);
+                match Self::await_refresh(read.clone(), Some(soon)).await {
+                    Some(Ok(_)) => return Ok(Outbox::new()),
+                    Some(Err(e)) => return Err(e),
+                    None if alone && self.index_turns.anothers(repo.id) => {
+                        return Ok(self.sync_later(&repo));
+                    }
+                    None => {}
+                }
+            }
         }
         if !self.checked_within(&repo, SYNC_KEY, gap).await? {
-            self.sync_index(&repo).await?;
+            match self.sync_index_rendered(&repo, false).await {
+                Err(e) if e.code == RegistryCode::ProxyFirstFetchPending => {
+                    return Ok(self.sync_later(&repo));
+                }
+                other => other?,
+            };
         }
         Ok(Outbox::new())
+    }
+
+    /// Keeps the turn of the one upstream index in memory for `repo` until
+    /// the result is dropped (tests: a sync that is still at it); `None`
+    /// when it is taken.
+    #[doc(hidden)]
+    pub fn hold_index_turn(&self, repo: RepoId) -> Option<Box<dyn std::any::Any + Send>> {
+        let turn = self
+            .index_turns
+            .try_take(repo, crate::index_turn::MAX_TURN)?;
+        Some(Box::new(turn))
+    }
+
+    /// The same job again in a while: another index is in memory now, and
+    /// a worker that waited for it would keep every other sync waiting,
+    /// other types' too.
+    fn sync_later(&self, repo: &Repository) -> Outbox {
+        let mut job = registry_store::kinds::proxy_sync_job(repo.id);
+        job.not_before = Some(self.clock.now() + ms(SYNC_AGAIN));
+        let mut ob = Outbox::new();
+        ob.job(job);
+        ob
     }
 
     /// Before a proxy's root document is served, for a type whose upstream
@@ -1206,7 +1292,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let this = self.clone();
         let repo_c = repo.clone();
         self.shared(repo, SYNC_KEY, async move {
-            let (changed, rendered) = this.sync_index_rendered(&repo_c).await?;
+            let (changed, rendered) = this.sync_index_rendered(&repo_c, true).await?;
             if (changed && !rendered)
                 || this
                     .store

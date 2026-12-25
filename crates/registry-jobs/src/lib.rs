@@ -57,11 +57,7 @@ fn last_error(kind: &str, e: &Error) -> String {
     let said = |k: &str| e.detail.as_ref()?.get(k)?.as_str();
     match (kind, said("type_code"), said("type_message")) {
         (registry_types::event::kind::PROXY_SYNC, Some(code), Some(why)) => {
-            format!("{}: {code}: {why}", e.code)
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .take(MAX_REASON)
-                .collect()
+            registry_types::text::one_line(&format!("{}: {code}: {why}", e.code), MAX_REASON)
         }
         _ => e.code.as_str().to_owned(),
     }
@@ -279,6 +275,24 @@ impl<S: Store + Send + Sync> Jobs<S> {
         Ok(failed)
     }
 
+    /// [`Self::fail`] for `e`. A failure the store does not take is
+    /// logged and, when it said more than the code, recorded with the code
+    /// alone: a job left leased would say nothing until it is reaped.
+    async fn fail_for(&self, job: &Job, e: &Error) {
+        let code = e.code.as_str();
+        let said = last_error(&job.kind, e);
+        let mut failed = self.fail(job, job.fencing, &said).await;
+        if let Err(why) = &failed
+            && said != code
+        {
+            tracing::warn!(kind = %job.kind, job = %job.id, error = %why, "recording why a job failed failed; recording its code alone");
+            failed = self.fail(job, job.fencing, code).await;
+        }
+        if let Err(why) = failed {
+            tracing::warn!(kind = %job.kind, job = %job.id, error = %why, "recording a failed job failed");
+        }
+    }
+
     /// Turns expired leases into retries or dead jobs.
     pub async fn reap(&self) -> Result<Vec<Job>> {
         self.reap_fenced(None).await
@@ -384,7 +398,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     }
                     Some(Err(e)) => {
                         tracing::warn!(kind, job = %job.id, error = %e, "internal job failed");
-                        let _ = self.fail(&job, job.fencing, &last_error(kind, &e)).await;
+                        self.fail_for(&job, &e).await;
                     }
                 }
             }

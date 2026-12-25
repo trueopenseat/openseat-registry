@@ -1095,6 +1095,138 @@ async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
     }
 }
 
+/// A registry whose own text gets into the reason it is refused with (a
+/// path of control characters) fails its sync with that reason, made fit
+/// to store and to show. The job ends its attempt: Postgres takes no NUL,
+/// and a job whose failure it refused stayed leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_text_in_a_refusal_is_recorded_as_one_plain_line() {
+    let path = "X\0\u{1b}[31m\nFAKE\u{202e}Y";
+    let mut t = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    let mut member = |kind, name: &str, body: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_mode(0o644);
+        h.set_size(body.len() as u64);
+        h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        h.set_cksum();
+        t.append(&h, body).unwrap();
+    };
+    let reg_toml = format!(
+        "name = \"General\"\nuuid = \"{GENERAL_UUID}\"\n[packages]\n\"{EX}\" = {{ name = \"X\", path = \"X\\u0000\\u001b[31m\\nFAKE\\u202eY\" }}\n"
+    );
+    member(
+        tar::EntryType::Regular,
+        "Registry.toml",
+        reg_toml.as_bytes(),
+    );
+    let long = format!("{path}/Versions.toml");
+    member(
+        tar::EntryType::GNULongName,
+        "././@LongLink",
+        long.as_bytes(),
+    );
+    member(tar::EntryType::Regular, "x", b"not TOML");
+    let body = t.into_inner().unwrap().finish().unwrap();
+    for b in backends() {
+        let g = general().await;
+        g.up.serve_packed(
+            GENERAL_UUID,
+            "0123456789abcdef0123456789abcdef01234567",
+            body.clone(),
+        );
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        let mut job = serde_json::Value::Null;
+        for _ in 0..1_200 {
+            let jobs = reg.jobs("proxy.sync").await;
+            job = jobs.into_iter().next().unwrap_or_default();
+            if job["state"] != "leased" && job["last_error"].is_string() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let said = job["last_error"].as_str().unwrap_or_default();
+        assert_ne!(job["state"], "leased", "{b:?}: {job}");
+        assert!(
+            said.contains("julia.bad_registry: X  [31m FAKE Y/Versions.toml: "),
+            "{b:?}: {said:?}"
+        );
+        assert!(!said.contains(char::is_control), "{b:?}: {said:?}");
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// One Julia registry is in memory at a time. While a sync holds one, the
+/// syncs of more proxies than there are workers go back to the queue
+/// instead of waiting on a worker: a CRAN proxy's sync runs meanwhile, and
+/// they run when the turn is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn syncs_wait_for_their_turn_in_the_queue_not_on_a_worker() {
+    for b in backends() {
+        let g = general().await;
+        let cran = common::cran_upstream::CranUpstream::start().await;
+        cran.add_package("praise", "1.0.0", "");
+        let (reg, clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let held = reg
+            .state()
+            .repos
+            .hold_index_turn(registry_types::id::RepoId::new())
+            .unwrap();
+        let names: Vec<String> = (0..6).map(|i| format!("general-{i}")).collect();
+        for name in &names {
+            julia::proxy(&reg, name, &g.up.url, json!({})).await;
+        }
+        let r = reg
+            .send(
+                reg.http
+                    .post(format!("{}/api/v1/orgs/default/repos", reg.base))
+                    .bearer_auth(&reg.token)
+                    .json(&json!({
+                        "name": "cran", "kind": "proxy", "repo_type": "cran",
+                        "visibility": "public",
+                        "config": { "upstream": { "url": cran.url }, "allow_unscanned": true },
+                    })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let of = |jobs: &[serde_json::Value], id: &str| {
+            jobs.iter()
+                .find(|j| j["payload"]["repo_id"] == id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let cran_id = r.json()["id"].as_str().unwrap().to_owned();
+        let mut jobs = Vec::new();
+        for _ in 0..600 {
+            jobs = reg.jobs("proxy.sync").await;
+            let waiting = jobs
+                .iter()
+                .filter(|j| j["state"] == "queued" && j["attempts"] == 0)
+                .filter(|j| j["not_before"].as_str() > j["created_at"].as_str())
+                .count();
+            if of(&jobs, &cran_id)["state"] == "done" && waiting == names.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(of(&jobs, &cran_id)["state"], "done", "{b:?}: {jobs:#?}");
+        let done = jobs.iter().filter(|j| j["state"] == "done").count();
+        assert_eq!(done, 1, "{b:?}: {jobs:#?}");
+        drop(held);
+        clock.set(registry_types::time::now_ms() + 60_000);
+        for name in &names {
+            julia::wait_registries(&reg, &format!("/default/{name}"), |r| r.len() == 1).await;
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
 /// Code review 9.2 F344, amended: General re-points a fetched version at
 /// another tree and edits its compat, then yanks it. The live mirror
 /// follows the compat and the yank but keeps the tree the stored bytes

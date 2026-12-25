@@ -10,10 +10,10 @@ use std::rc::Rc;
 /// second a long name, link or other attributes, which the tar reader
 /// takes into memory whole. A path is read to 4096 bytes.
 const MAX_BETWEEN: u64 = 256 << 10;
-/// Most bytes of headers in all: what a plain member with a long name
-/// needs for each member read, and this much more.
+/// Most bytes of headers in all: for each member read what one with a long
+/// path and a few attributes needs, and this much more.
 const MAX_HEADERS: u64 = 8 << 20;
-const HEADERS_PER_MEMBER: u64 = 2048;
+const HEADERS_PER_MEMBER: u64 = 4096;
 
 /// Why a tarball is refused; `limit` when it passed one, else it is broken
 /// or its reader refused it.

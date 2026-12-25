@@ -7,6 +7,7 @@
 pub mod advisories;
 pub mod ext_pool;
 pub mod git;
+mod index_turn;
 pub mod mcp;
 mod phases;
 pub mod proxy;
@@ -325,6 +326,8 @@ pub struct Repos<S> {
     /// from the previous document (story 5.3 splice).
     parts_read: Arc<std::sync::atomic::AtomicU64>,
     parts_spliced: Arc<std::sync::atomic::AtomicU64>,
+    /// Which sync holds a whole upstream index in memory now.
+    index_turns: index_turn::IndexTurns,
     /// When this process last queued each proxy's `proxy.sync`.
     last_sync: Arc<std::sync::Mutex<std::collections::HashMap<RepoId, Instant>>>,
     /// Story 7.2 (preview, owner decision D1): whether stored attestations
@@ -397,6 +400,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             mcp_cache: Arc::new(search::CorpusCache::new(mcp::parse_corpus)),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            index_turns: index_turn::IndexTurns::default(),
             last_sync: Arc::default(),
             provenance: true,
             demand_jobs: Arc::new(|_, _, _, _| Vec::new()),
