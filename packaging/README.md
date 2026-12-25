@@ -295,7 +295,10 @@ takes over 1 GiB of memory). A registry past a limit fails the sync
 proxy's `proxy.sync` job and in the log), and the proxy goes on serving the
 last one it read, without new versions. `[proxy] max_index` (default
 `"2GiB"`: about the memory the registry's entries may take) raises this and
-every other limit of the registry with it.
+every other limit of the registry with it. A small machine whose upstreams
+are small registries can lower it, down to what they need (reading may take
+a little more than the setting): an upstream can then take less before it
+is refused. General needs about 1 GiB of it.
 
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the
