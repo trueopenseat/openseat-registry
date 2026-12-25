@@ -1929,10 +1929,11 @@ impl BuildRepo for SqlStore {
             .iter()
             .map(|c| Value::from(vec![c.clone()]).to_string())
             .collect();
-        let filter = if kept.is_empty() {
-            String::new()
-        } else {
-            let at: Vec<String> = (0..kept.len()).map(|i| format!("${}", i + 5)).collect();
+        let filter = |from: usize| {
+            if kept.is_empty() {
+                return String::new();
+            }
+            let at: Vec<String> = (from..from + kept.len()).map(|i| format!("${i}")).collect();
             let mut out = format!("capabilities_required NOT IN ({})", at.join(", "));
             // Story 6.5 crit 2: with `[build] bioconductor` off, the builds
             // of every release (their keys name it).
@@ -1949,12 +1950,36 @@ impl BuildRepo for SqlStore {
         let sql = format!(
             "UPDATE jobs SET state = 'dead', last_error = $1, result = $2, finished_at = $3,
                 not_before = $3, updated_at = $3, priority = $4, revision = revision + 1
-             WHERE kind = 'build' AND state IN ('queued', 'failed'){filter}
-             RETURNING capabilities_required"
+             WHERE kind = 'build' AND state IN ('queued', 'failed'){}
+             RETURNING capabilities_required",
+            filter(5)
         );
+        // The sweep asks every minute, and this reads every waiting build:
+        // while the scope is the one recorded, it is first asked whether
+        // there is one to cancel, and no write of the installation waits
+        // for that (F483). One planned meanwhile is found the next minute.
+        let mut any = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM jobs WHERE kind = 'build' AND state IN ('queued', 'failed'){} LIMIT 1",
+            filter(1)
+        )));
+        for k in &kept {
+            any = any.bind(k.clone());
+        }
+        let any = any.fetch_optional(&self.readers).await.map_err(map_error)?;
         let mut tx = self.begin_write().await?;
         if let Some(f) = fence {
             self.check_fence(&mut tx, f, now).await?;
+        }
+        if any.is_none() {
+            let (_, last) = recorded_scope(&mut tx).await?;
+            if last.is_some_and(|l| l.scope == in_scope) {
+                let queued = record_scope(&mut tx, in_scope, now).await?;
+                tx.commit().await.map_err(map_error)?;
+                return Ok(ScopeEntered {
+                    queued,
+                    ..ScopeEntered::default()
+                });
+            }
         }
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(format!(

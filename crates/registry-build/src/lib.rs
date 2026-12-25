@@ -446,8 +446,36 @@ struct Planning {
     /// Asks for no further (target, R minor) once this many builds are asked
     /// for: a pair is planned whole, the plans of two share nothing.
     room: Option<usize>,
+    /// What to do then.
+    full: Full,
     /// Where it stopped, unless it planned every pair: the last one planned.
     stopped: Option<(String, String)>,
+    /// How many builds it wrote itself.
+    written: usize,
+}
+
+/// What a plan does once it asked for as many builds as one commit may hold.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Full {
+    /// It stops; its caller goes on in another run.
+    #[default]
+    Stop,
+    /// It writes what it has and goes on. Cut short, it is planned again
+    /// from the start, which leaves what is written as it is.
+    Write,
+    /// As `Write`, with no watch among it: the full sweep looks again
+    /// tomorrow.
+    WriteUnwatched,
+}
+
+/// How many builds `ob` asks for.
+fn builds_in(ob: &Outbox) -> usize {
+    ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count()
+}
+
+/// Takes the watches out of `ob`.
+fn unwatched(ob: &mut Outbox) {
+    ob.builds.retain(|w| !matches!(w, BuildWrite::Watch { .. }));
 }
 
 /// The sources of the builds the key `key` blocks, nearest first, each
@@ -931,6 +959,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         let mut how = Planning {
             floor,
             requested: Some(requested),
+            room: Some(SCOPE_RUN_BUILDS),
+            full: Full::Write,
             ..Planning::default()
         };
         self.plan_keys(repo, d, a, wants, &mut how).await
@@ -1032,10 +1062,21 @@ impl<S: Store + Send + Sync> Builds<S> {
         let mut last: Option<&(String, String)> = None;
         for (pair @ (target, minor), tier) in &wants {
             if let (Some(room), Some(done)) = (how.room, last)
-                && ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count() >= room
+                && builds_in(&ob) >= room
             {
-                how.stopped = Some(done.clone());
-                break;
+                if how.full == Full::Stop {
+                    how.stopped = Some(done.clone());
+                    break;
+                }
+                // Every write of the installation waits for a commit, so a
+                // source with a large closure takes several (F483).
+                if how.full == Full::WriteUnwatched {
+                    unwatched(&mut ob);
+                }
+                ob.drop_repeats();
+                how.written += builds_in(&ob);
+                let part = std::mem::replace(&mut ob, Outbox::new());
+                self.store.write_outbox(part, self.clock.now()).await?;
             }
             last = Some(pair);
             let Some(scope::InScope {
@@ -2980,7 +3021,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                     ob.extend(o);
                     ob.drop_repeats();
                     // Shared by two closures it is written once.
-                    asked = ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
+                    asked = builds_in(&ob);
                     if let Some(done) = how.stopped {
                         // The next run goes on inside this source.
                         handled -= 1;

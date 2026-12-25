@@ -1405,6 +1405,57 @@ async fn a_passes_backlog_waits_for_new_work_and_the_budget() {
     }
 }
 
+/// Ruling F483: the plan of one source with a large closure is written in
+/// several commits, each of whole targets, since every other write waits
+/// for one; its last goes with the end of its job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_closure_is_planned_in_parts() {
+    use registry_build::SCOPE_RUN_BUILDS;
+    use registry_types::event::priority;
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        let all: Vec<(&str, &str)> = SUPPORTED.iter().map(|t| (*t, "")).collect();
+        let (reg, _, text) = sched::start_config(b, none, None).await;
+        hosted(&reg, "internal-r").await;
+        let leaves: Vec<String> = (0..30).map(|i| format!("leaf{i:02}")).collect();
+        for l in &leaves {
+            publish(&reg, "internal-r", l, "1.0", "").await;
+        }
+        let imports = format!("Imports: {}\n", leaves.join(", "));
+        let wide = publish(&reg, "internal-r", "wide", "1.0", &imports).await;
+        // The pass queues them all as backlog, 31 on each target.
+        let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
+        pass_done(&reg, 8, 6).await;
+        // The source's own plan wants them in its band: what it wrote is
+        // told by that, while its last part is not written yet.
+        let store = &reg.state().store;
+        let d = registry_store::LifecycleRepo::decision(store, wide.parse().unwrap());
+        let d = d.await.unwrap().unwrap();
+        let mut job = store
+            .job_by_key("build.scope", "build.scope")
+            .await
+            .unwrap()
+            .unwrap();
+        job.payload = registry_store::kinds::build_plan_job(d.repo_id, d.id).payload;
+        let last = reg.state().builds.plan(&job).await.unwrap();
+        let mut written: BTreeMap<String, usize> = BTreeMap::new();
+        for j in reg.jobs("build").await {
+            if j["priority"] == priority::BUILD {
+                let target = j["payload"]["target"].as_str().unwrap();
+                *written.entry(target.to_owned()).or_default() += 1;
+            }
+        }
+        assert!(written.values().all(|n| *n == 31), "{written:?}");
+        let n = 31 * written.len();
+        assert!(
+            (SCOPE_RUN_BUILDS..SCOPE_RUN_BUILDS + 31).contains(&n),
+            "{n}"
+        );
+        let rest = last.jobs.iter().filter(|j| j.kind == "build").count();
+        assert_eq!(n + rest, 31 * 8, "every target");
+    }
+}
+
 /// Ruling F483: a run of the pass ends once it has queued 200 builds, also
 /// between two targets of one source: it passes that by one closure on one
 /// target at most. The next run goes on there, so no source and no target

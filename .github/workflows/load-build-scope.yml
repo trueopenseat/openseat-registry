@@ -29,6 +29,7 @@ on:
       - crates/registry-store/migrations/**
       - crates/registry-store/src/sql/build.rs
       - crates/registry-store/src/sql/jobs.rs
+      - crates/registry-store/src/sql/lifecycle.rs
       - crates/registry-store/src/sql/mod.rs
   pull_request:
     paths:
@@ -41,6 +42,7 @@ on:
       - crates/registry-store/migrations/**
       - crates/registry-store/src/sql/build.rs
       - crates/registry-store/src/sql/jobs.rs
+      - crates/registry-store/src/sql/lifecycle.rs
       - crates/registry-store/src/sql/mod.rs
   # Whatever else could change it, once a week (Sunday night).
   schedule:

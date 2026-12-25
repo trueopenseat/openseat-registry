@@ -285,6 +285,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         let mut last = i64::try_from(names.len()).unwrap_or(i64::MAX) < RUN_NAMES;
         let minors = self.cfg.releases.window(self.clock.now());
         let (mut asked, mut plans, mut fetches) = (0, 0, 0);
+        // Those a plan wrote itself, before the rest.
+        let mut written = 0;
         for name in &names {
             if asked >= crate::SCOPE_RUN_BUILDS || plans >= RUN_PLANS || fetches >= RUN_FETCHES {
                 last = false;
@@ -307,24 +309,29 @@ impl<S: Store + Send + Sync> Builds<S> {
                         wants.retain(|(target, _), _| !full.contains(target));
                         if !wants.is_empty() {
                             plans += 1;
-                            match self.plan_wants(&repo, &d, &a, wants, (None, 0)).await {
+                            let mut how = crate::Planning {
+                                requested: Some(0),
+                                room: Some(crate::SCOPE_RUN_BUILDS),
+                                full: crate::Full::WriteUnwatched,
+                                ..crate::Planning::default()
+                            };
+                            let planned = self.plan_keys(&repo, &d, &a, wants, &mut how).await;
+                            written += how.written;
+                            match planned {
                                 Ok(mut o) => {
                                     // Tomorrow's walk looks again: nothing
                                     // to be told of meanwhile.
-                                    o.builds.retain(|w| {
-                                        !matches!(w, registry_store::BuildWrite::Watch { .. })
-                                    });
+                                    crate::unwatched(&mut o);
                                     ob.extend(o);
                                     // A closure and a package of it, both
                                     // planned here, ask for one build once.
                                     ob.drop_repeats();
-                                    asked =
-                                        ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
                                 }
                                 Err(e) => {
                                     tracing::warn!(decision = %d.id, code = %e.code, error = %e.message, "the full sweep could not plan a package; the next walk tries again");
                                 }
                             }
+                            asked = written + crate::builds_in(&ob);
                         }
                     }
                 }

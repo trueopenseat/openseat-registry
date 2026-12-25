@@ -59,6 +59,9 @@ struct Shape {
     walk_give_up: Duration,
 }
 
+/// The packages one publication names (and it needs what they need).
+const WIDE: usize = 150;
+
 /// The ruling's gates, in milliseconds.
 const LONGEST_COMMIT_MS: f64 = 1_000.0;
 const ADDED_WAIT_MS: f64 = 2_000.0;
@@ -705,6 +708,11 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
             .await,
     );
     let pass = Instant::now();
+    // A publication that needs many packages, none of them planned yet: its
+    // own plan asks for all of their builds in one commit.
+    let wide: Vec<String> = (0..shape.packages.min(WIDE)).map(name).collect();
+    let wide_needs = format!("Imports: {}\n", wide.join(", "));
+    publish(&reg, "big", "wide", "1.0", &wide_needs).await;
     report["settings"] = settings(&reg);
     let over = Arc::new(AtomicBool::new(false));
     let reader = tokio::spawn({
@@ -777,6 +785,8 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     over.store(true, Ordering::SeqCst);
+    let mut plans = seen(kind::BUILD_PLAN);
+    plans.sort_by_key(|p| p.2);
     let pass_runs = taken(kind::BUILD_SCOPE);
     let (reads, failed_reads) = reader.await.unwrap();
     let published = publisher.await.unwrap();
@@ -794,6 +804,10 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         "took_ms": took, "builds": planned, "runs": runs(&pass_runs),
         "over_an_hour": took > FULL_PASS_MS,
     });
+    if let Some((handler, commit, jobs)) = plans.pop() {
+        report["publication"]["of_a_wide_closure"] =
+            json!({ "handler_ms": handler, "commit_ms": commit, "jobs": jobs });
+    }
     report["publication"]["during"] =
         json!({ "answered": of_during(|p| p.1), "published": of_during(|p| p.2) });
     report["reads"] = json!({ "during": stats(&reads), "failed": failed_reads });
@@ -926,6 +940,10 @@ fn complete(r: &Value) -> Result<(), String> {
         (
             "publications beside it",
             n(&r["publication"]["during"]["published"]["count"]) > 0,
+        ),
+        (
+            "a plan of a wide closure",
+            n(&r["publication"]["of_a_wide_closure"]["jobs"]) > 0,
         ),
         ("reads beside it", n(&r["reads"]["during"]["count"]) > 0),
         (
