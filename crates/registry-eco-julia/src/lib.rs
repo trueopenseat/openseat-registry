@@ -22,6 +22,7 @@
 //! them, and renders documents from what the host hands it.
 
 pub mod artifacts;
+mod bounds;
 pub mod compat;
 #[cfg(feature = "fixtures")]
 pub mod fixture;
@@ -219,7 +220,7 @@ fn validate_upstream(
     let uuid = w
         .project
         .as_ref()
-        .and_then(|(_, text)| text.parse::<toml::Table>().ok())
+        .and_then(|(_, text)| project::table(text).ok())
         .and_then(|t| {
             t.get("uuid")
                 .and_then(toml::Value::as_str)

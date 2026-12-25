@@ -12,12 +12,13 @@
 //!   `.pkg/select_artifacts.jl` would choose: Pkg uses its output instead,
 //!   and it is never run here (INV-2).
 //! - Memory is bounded over all files of a package, for what is read
-//!   ([`MAX_MARKS`]) and for what is kept ([`MAX_KEPT`]): nothing is kept
+//!   ([`MAX_VALUES`]) and for what is kept ([`MAX_KEPT`]): nothing is kept
 //!   once per entry whose size is not bounded.
 //!
 //! Code that names an artifact in some other way (another file, a hash in
 //! the source) is not seen.
 
+use crate::bounds;
 use crate::tree::{ArtifactFile, ArtifactFiles, Kept, MAX_ARTIFACT_FILES};
 use registry_repo::types::GapKind;
 use serde::{Deserialize, Serialize};
@@ -30,11 +31,13 @@ pub const READER: i64 = 1;
 
 /// Most distinct hashes read from one package.
 pub const MAX_LINKS: usize = 4096;
-/// Most marks (`=`, `.`, `,`, `[`, `{`) in a package's files. Each value and
-/// each table of TOML needs one, and a table of one entry takes the parser
-/// hundreds of bytes for as few as two of text. A real entry has some 20 in
-/// 400 bytes.
-const MAX_MARKS: usize = 1 << 16;
+/// What the TOML of a package's artifact files may hold together: a real
+/// entry has some 70 parts and 15 signs that could begin a table in 400
+/// bytes.
+const MAX_VALUES: bounds::Toml = bounds::Toml {
+    tokens: 1 << 18,
+    tables: 1 << 16,
+};
 /// Most bytes of entries kept, as counted by [`Entry::size`].
 const MAX_KEPT: usize = 1 << 20;
 /// Longest name, platform key and path kept of an entry; the rest is cut.
@@ -172,7 +175,8 @@ pub fn read(files: &ArtifactFiles) -> Option<Artifacts> {
 struct Reading {
     links: BTreeMap<String, Vec<Entry>>,
     invalid: usize,
-    marks: usize,
+    /// What the files read so far hold.
+    held: bounds::Toml,
     kept: usize,
 }
 
@@ -209,13 +213,13 @@ impl Reading {
             Kept::Link => return Err("it is a link".to_owned()),
         };
         let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned())?;
-        let marks = |b: &&u8| matches!(**b, b'=' | b'.' | b',' | b'[' | b'{');
-        self.marks += bytes.iter().filter(marks).count();
-        if self.marks > MAX_MARKS {
-            return Err("its files hold too many values".to_owned());
-        }
-        let table: toml::Table = tolerant(text).parse().map_err(|e: toml::de::Error| {
-            let why: String = e.message().chars().take(200).collect();
+        let text = tolerant(text);
+        let here = bounds::Toml::of(&text);
+        self.held.tokens += here.tokens;
+        self.held.tables += here.tables;
+        self.held.within(MAX_VALUES)?;
+        let table = bounds::parse(&text).map_err(|e| {
+            let why: String = e.chars().take(200).collect();
             format!("it is not TOML: {why}")
         })?;
         let file = (!f.split().0.is_empty()).then(|| cut(&f.path));
@@ -496,7 +500,8 @@ os = "macos"
         }
         // Read whole, however odd.
         for unit in ["#\n", "\n"] {
-            assert_eq!(read(&plain(fill(unit))).unwrap().gap, None, "{unit:?}");
+            let text = unit.repeat(100_000);
+            assert_eq!(read(&plain(text)).unwrap().gap, None, "{unit:?}");
         }
         let utf16 = read(&plain([0xff, 0xfe, 0x5b, 0x00])).unwrap();
         assert!(unreadable(&utf16).contains("UTF-8"));

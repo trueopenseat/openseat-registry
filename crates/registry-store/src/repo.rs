@@ -602,6 +602,19 @@ pub trait UpstreamRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// The observed files of `packages`, by package, version and filename
+    /// (an index sync reads what it knows a group of packages at a time).
+    fn upstream_files_among(
+        &self,
+        repo: RepoId,
+        packages: &[String],
+    ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// Every package with an observed file, by name, and about how many
+    /// bytes its files take: a sync makes its groups by it.
+    fn upstream_weights(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, u64)>>> + Send;
     /// Packages with at least one observed file, by name, names after
     /// `after`.
     fn upstream_packages(

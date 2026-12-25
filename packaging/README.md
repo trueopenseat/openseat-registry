@@ -316,6 +316,21 @@ fails the sync (`julia.bad_registry` in the error's `detail.type_code`),
 and what the proxy fetched stays served. To mirror another registry, create
 another proxy. The name follows the upstream.
 
+**A registry too large to read.** Whoever may create a proxy (an
+administrator of its organisation) chooses its upstream, and a registry of
+a few KB can stand for gigabytes: it names a dependency once for a range of
+versions. So how much a registry may say is bounded. `[proxy] max_index`
+(default `"2GiB"`) is about what the entries of all its versions may come
+to in the store. A sync takes about that much memory at most (2.2 GiB was
+the most measured), and usually far less. General of December 2026 comes to
+0.9 GiB, from its own server or from another OpenSeat. A registry past a limit
+fails the sync, and the proxy goes on serving the last one it read, without
+new versions; the `last_error` of its `proxy.sync` job (`/api/v1/jobs`, for
+administrators of the installation) and the log name the limit. A higher
+`max_index` raises every limit of a registry with it; a small machine whose
+upstreams are small can lower it. One Julia registry is read at a time per
+process: the sync of another proxy waits in the queue.
+
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the
 UUID and tree hash a fetched version's stored bytes have (a warning is
