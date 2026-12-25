@@ -155,6 +155,13 @@ fn minor_of(job: &Value) -> &str {
     job["payload"]["r_minor"].as_str().unwrap_or("")
 }
 
+/// The plans that publications queued; each built binary brings one more
+/// (story 6.7).
+fn of_publications(plans: &[Value]) -> usize {
+    let own = plans.iter().filter(|j| j["payload"]["built"].is_null());
+    own.count()
+}
+
 fn of_package<'a>(jobs: &'a [Value], package: &str, version: &str) -> Vec<&'a Value> {
     jobs.iter()
         .filter(|j| {
@@ -536,7 +543,7 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
         );
         // Both plans ran: nothing new was enqueued or built.
         reg.wait_jobs("build.plan", |j| {
-            j.len() == 4 && j.iter().all(|j| j["state"] == "done")
+            of_publications(j) == 4 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(reg.jobs("build").await.len(), 2, "no new build job");
@@ -1388,7 +1395,7 @@ async fn a_binary_no_repository_takes_fails_its_key() {
         assert!(binaries(&reg, "one", "bigpkg").await.is_empty());
         publish_bytes(&reg, "two", "bigpkg", "1.0.0", src).await;
         reg.wait_jobs("build.plan", |j| {
-            j.len() == 2 && j.iter().all(|j| j["state"] == "done")
+            of_publications(j) == 2 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(
