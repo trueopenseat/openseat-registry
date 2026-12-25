@@ -918,7 +918,7 @@ async fn dated_downloads_read_history_through_the_live_gate() {
 /// seq before its own midnight; another tick closes nothing (AD-39).
 #[tokio::test]
 async fn missed_days_close_once_each() {
-    use registry_lifecycle::snapshot::close_due_days;
+    use registry_lifecycle::snapshot::close_next_day;
     use registry_store::{LeaseRepo, SnapshotRepo};
     use registry_types::time::{DAY_MS, utc_date};
     let (_dir, lc, _blobs, _repo) = setup().await;
@@ -949,9 +949,13 @@ async fn missed_days_close_once_each() {
         .await
         .unwrap()
         .unwrap();
-    let closed = close_due_days(s, now, "scheduler", lease.fencing)
+    let mut closed = Vec::new();
+    while let Some(d) = close_next_day(s, now, "scheduler", lease.fencing)
         .await
-        .unwrap();
+        .unwrap()
+    {
+        closed.push(d);
+    }
     let got: Vec<(String, i64)> = closed
         .iter()
         .map(|d| (d.date.clone(), d.last_seq))
@@ -964,13 +968,13 @@ async fn missed_days_close_once_each() {
             (utc_date(d0 + 2 * DAY_MS), base.last_seq + 3),
         ]
     );
-    assert!(
-        close_due_days(s, now + 1, "scheduler", lease.fencing)
+    assert_eq!(
+        close_next_day(s, now + 1, "scheduler", lease.fencing)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        None
     );
-    let e = close_due_days(s, now + DAY_MS, "scheduler", lease.fencing)
+    let e = close_next_day(s, now + DAY_MS, "scheduler", lease.fencing)
         .await
         .unwrap_err();
     assert_eq!(e.code, RegistryCode::StoreFencedOut, "lease expired");
@@ -1900,6 +1904,81 @@ async fn a_verdict_answered_for_an_unannounced_scan_is_shared_without_a_scan() {
         "no new scan job: {:?}",
         scans().await
     );
+}
+
+/// [`Lifecycle::known_bytes`], for a writer that publishes a binary by
+/// another way, answers as [`Lifecycle::publish_derived`] judges, and names
+/// what it read for the commit to compare.
+#[tokio::test]
+async fn known_bytes_answers_as_publish_derived_judges() {
+    use registry_lifecycle::policy::Outcome;
+    let (_dir, lc, blobs, repo) = setup().await;
+    let p = Principal::bootstrap_admin();
+    let (source, a) = staged(&lc, &blobs, &repo, "1.0", b"source").await;
+    lc.validated(&p, &repo, &source, &a, 10).await.unwrap();
+    lc.record_verdict(None, clean(a.digest)).await.unwrap();
+    for (version, body, word) in [
+        ("2.0", &b"unknown"[..], None),
+        ("3.0", b"clean", Some("clean")),
+        ("4.0", b"undescribed", Some("findings")),
+        ("5.0", b"evil", Some("malicious")),
+    ] {
+        let st = blobs
+            .stage(bytes_stream(Bytes::from_static(body)), 1 << 20)
+            .await
+            .unwrap();
+        let blob = blobs.promote(st, None).await.unwrap();
+        let new = NewArtifact {
+            repo_type: "stub".into(),
+            package: "pkg".into(),
+            version: version.into(),
+            filename: format!("bin/pkg-{version}.tar.gz"),
+            media_type: MEDIA.into(),
+            purl: format!("pkg:generic/pkg@{version}"),
+            script_digest: None,
+        };
+        let system = Principal::system();
+        let Staged::New(d, a) = lc
+            .stage_derived(&system, &repo, new, &blob, serde_json::json!({}), source.id)
+            .await
+            .unwrap()
+        else {
+            panic!("new")
+        };
+        if let Some(word) = word {
+            lc.record_verdict(None, verdict(a.digest, word))
+                .await
+                .unwrap();
+        }
+        let k = lc.known_bytes(&repo, "pkg", &a).await.unwrap();
+        let known = word.is_some();
+        assert_eq!(k.judged.verdicts.len(), usize::from(known), "{word:?}");
+        assert_eq!(k.judged_by, vec!["stub".to_owned(); usize::from(known)]);
+        let d = lc.publish_derived(&repo, &d).await.unwrap();
+        match word {
+            None | Some("clean") => {
+                assert!(matches!(k.outcome, Outcome::Allow { .. }), "{word:?}");
+                assert_eq!(d.state, DecisionState::Published);
+                assert_eq!(d.published_required, Some(k.judged_by));
+            }
+            Some("findings") => {
+                assert!(
+                    matches!(k.outcome, Outcome::NeedsReview { .. }),
+                    "{:?}",
+                    k.outcome
+                );
+                assert_eq!(d.state, DecisionState::AwaitingReview);
+            }
+            _ => {
+                assert!(
+                    matches!(k.outcome, Outcome::Quarantine { .. }),
+                    "{:?}",
+                    k.outcome
+                );
+                assert_eq!(d.state, DecisionState::Quarantined);
+            }
+        }
+    }
 }
 
 /// E06 story 6.5 (ruling F481): an unyank writes what the `publish_jobs`

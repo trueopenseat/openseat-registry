@@ -120,16 +120,27 @@ pub struct AppState {
     pub public_url: String,
     pub scheduler_active: AtomicBool,
     pub scheduler_fencing: AtomicI64,
-    /// Scheduler ticks this process has finished while active.
+    /// Scheduler ticks this process has finished: every pass they started
+    /// has ended.
     pub scheduler_ticks: AtomicU64,
     /// Build sweep passes (dead-build retries and build metrics) this
     /// process has finished, off the scheduler loop (story 6.3 review
     /// F426).
     pub build_sweeps: AtomicU64,
+    /// The same for `resume_staged_binaries`.
+    pub staged_binaries: std::sync::Mutex<(
+        Option<registry_types::id::DecisionId>,
+        registry_types::Millis,
+    )>,
+    /// Where the scheduler's next page of `judge_derived` starts, and not
+    /// before when.
+    pub judged_derived: std::sync::Mutex<(Option<registry_types::Digest>, registry_types::Millis)>,
     /// Test fixture: each build sweep pass waits this long first (a slow
     /// sweep at the reference scale).
     #[cfg(feature = "test-fixtures")]
     pub test_build_sweep_delay_ms: AtomicU64,
+    #[cfg(feature = "test-fixtures")]
+    pub test_scheduler: scheduler::TestDelays,
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
@@ -955,8 +966,12 @@ pub async fn start_with_apis(
         scheduler_fencing: AtomicI64::new(0),
         scheduler_ticks: AtomicU64::new(0),
         build_sweeps: AtomicU64::new(0),
+        judged_derived: std::sync::Mutex::default(),
+        staged_binaries: std::sync::Mutex::default(),
         #[cfg(feature = "test-fixtures")]
         test_build_sweep_delay_ms: AtomicU64::new(0),
+        #[cfg(feature = "test-fixtures")]
+        test_scheduler: scheduler::TestDelays::default(),
         auth,
         signin,
         federation,

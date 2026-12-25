@@ -878,15 +878,6 @@ pub enum Superseding {
     },
 }
 
-/// The stored verdicts and active exemptions a caller judged bytes by before
-/// publishing them unscanned (a built binary), compared again in the commit.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Judged {
-    pub verdicts: std::collections::BTreeSet<VerdictId>,
-    /// Of these bytes in the repository they are published in.
-    pub exemptions: std::collections::BTreeSet<RowId>,
-}
-
 /// A rebuild replacing the built binary of decision `old` under its file
 /// name ([`crate::LifecycleRepo::supersede_derived`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -959,6 +950,23 @@ pub struct TransitionWrite {
     pub extra: DecisionExtra,
 }
 
+/// What a caller judged bytes by before publishing them unscanned (a built
+/// binary), compared again in the commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// Every stored verdict of the bytes, of any status.
+    pub verdicts: std::collections::BTreeSet<VerdictId>,
+    /// The `active` exemptions of the bytes in the repository they are
+    /// published in.
+    pub exemptions: std::collections::BTreeSet<RowId>,
+    /// The policy sets of that repository and of its organisation, each at
+    /// its revision.
+    pub policy: std::collections::BTreeSet<(RowId, i64)>,
+    /// Each announced adapter's (name, version, data epoch): which of its
+    /// verdicts is its latest follows it.
+    pub epochs: std::collections::BTreeSet<(String, String, String)>,
+}
+
 /// What a transition sets beside the state (E03 story 3.2). A write may
 /// keep the state (`from == to`): a policy-revision move, a flag change, a
 /// min_age timer or an approval that does not complete a review.
@@ -981,6 +989,11 @@ pub struct DecisionExtra {
     /// E03 (story 3.3 review F9): the required adapters in force, written
     /// with the basis (whenever the basis is).
     pub published_required: Option<Vec<String>>,
+    /// The write is made only while what the bytes were judged by is
+    /// unchanged; otherwise it is a conflict, and the caller judges again.
+    /// For a decision that leaves `staged`, which no evaluation of the
+    /// digest looks at.
+    pub judged: Option<Judged>,
 }
 
 /// A finding behind the `flagged` annotation (AD-68).

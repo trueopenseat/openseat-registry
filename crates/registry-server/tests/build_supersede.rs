@@ -20,12 +20,14 @@ use common::Reg;
 use common::backends;
 use common::build::TARGET;
 use common::cran_upstream::{CranUpstream, md5_hex};
-use common::sched::{self, binary_path, ppm_path, ua_get};
+use common::sched::{self, BIN_MT, binary_path, ppm_path, ua_get};
 use common::supersede::{digest, digest_of, holder, rebuilt, repository, supersede};
-use registry_lifecycle::{NewVerdict, SupersedeCause};
+use registry_blob::BlobStore;
+use registry_lifecycle::{Lifecycle, NewArtifact, NewVerdict, ScannerReg, SupersedeCause};
 use registry_runner::fake::FakeEngine;
-use registry_store::{Decision, EventRepo, LifecycleRepo};
+use registry_store::{Decision, EventRepo, LifecycleRepo, SqlStore};
 use registry_types::id::DecisionId;
+use registry_types::time::OffsetClock;
 use registry_types::{Digest, RegistryCode};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -172,6 +174,34 @@ async fn clean(reg: &Reg, bytes: &[u8]) {
 async fn malicious(reg: &Reg, bytes: &[u8]) {
     let found = json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]);
     verdict(reg, bytes, "malicious", found).await;
+}
+
+/// The scheduler's sweep over known verdicts (`judge_derived`) does not run
+/// before the clock is an hour on: what is refused below is by the reads.
+fn unswept(reg: &Reg) {
+    *reg.state().judged_derived.lock().unwrap() = (None, i64::MAX);
+}
+
+/// The previous build's `record_verdict` of `osv`: the row, and no decision.
+async fn unnoticed(reg: &Reg, bytes: &[u8], word: &str, findings: Value) {
+    static AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    let v = registry_store::Verdict {
+        id: registry_types::id::VerdictId::new(),
+        created_at: AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        digest: digest(bytes),
+        adapter: "osv".into(),
+        adapter_version: "old node".into(),
+        db_epoch: "x".into(),
+        status: "completed".into(),
+        verdict: word.into(),
+        job_id: None,
+        envelope: json!({ "findings": findings }),
+    };
+    let st = reg.state();
+    st.store
+        .record_verdict(&v, &[], registry_store::Outbox::new(), 1)
+        .await
+        .unwrap();
 }
 
 /// The index lists `appr` once, with the MD5sum of `bytes`.
@@ -608,25 +638,9 @@ async fn a_known_verdict_keeps_bytes_from_the_name() {
         reg.settle().await;
         let day1 = at(&live, DAY1);
         serves(&reg, &day1, &first).await;
-        // The previous build's `record_verdict`: the row, and no decision.
-        let v = registry_store::Verdict {
-            id: registry_types::id::VerdictId::new(),
-            created_at: 1,
-            digest: digest(&first),
-            adapter: "osv".into(),
-            adapter_version: "old node".into(),
-            db_epoch: "x".into(),
-            status: "completed".into(),
-            verdict: "malicious".into(),
-            job_id: None,
-            envelope: json!({ "findings": [{ "id": "MAL-2", "kind": "malware",
-                "severity": "critical" }] }),
-        };
-        let st = reg.state();
-        st.store
-            .record_verdict(&v, &[], registry_store::Outbox::new(), 1)
-            .await
-            .unwrap();
+        unswept(&reg);
+        let found = json!([{ "id": "MAL-2", "kind": "malware", "severity": "critical" }]);
+        unnoticed(&reg, &first, "malicious", found).await;
         let id = old.id.to_string();
         assert_eq!(reg.decision(&id).await["state"], "published", "missed");
         let r = reg.get(&day1).await;
@@ -741,6 +755,149 @@ async fn sources_and_late_builds_keep_the_first_digest() {
             .unwrap_err();
         assert_eq!(e.code, RegistryCode::ArtifactVersionExists);
         serves(&reg, &live, &first).await;
+        reg.stop().await;
+    }
+}
+
+/// `osv` and `second`, both required for binaries: `second` never answers,
+/// as nobody asks it about a built binary (OQ-21).
+fn two_scanners(reg: &Reg, clock: std::sync::Arc<OffsetClock>) -> Lifecycle<SqlStore> {
+    let regs = ["osv", "second"].map(|name| ScannerReg {
+        name: name.into(),
+        required: true,
+        media_types: vec![BIN_MT.into()],
+        version: "t".into(),
+        timeout_ms: 60_000,
+        ..ScannerReg::default()
+    });
+    let blobs = BlobStore::local(&reg.blob_dir()).unwrap();
+    Lifecycle::new(reg.state().store.clone(), blobs, regs.into(), clock)
+}
+
+/// [`supersede`] by the lifecycle `lc`.
+async fn supersede_by(
+    lc: &Lifecycle<SqlStore>,
+    reg: &Reg,
+    old: &Decision,
+    bytes: &[u8],
+) -> registry_types::Result<Decision> {
+    let repo = repository(reg, "cran").await;
+    let a = NewArtifact {
+        repo_type: "cran".into(),
+        package: "appr".into(),
+        version: "1.0".into(),
+        filename: file("appr"),
+        media_type: BIN_MT.into(),
+        purl: "pkg:cran/appr@1.0".into(),
+        script_digest: None,
+    };
+    let blobs = BlobStore::local(&reg.blob_dir()).unwrap();
+    let blob = blobs.promoted(digest(bytes)).await.unwrap().unwrap();
+    let why = common::supersede::why(SupersedeCause::Image);
+    lc.supersede_derived(&repo, old, a, &blob, json!({}), &why)
+        .await
+}
+
+/// What is known of bytes is judged by the adapters that answered, also when
+/// another required one is silent (it is never asked): for a rebuild, for a
+/// binary that comes back, and at each dated read of a superseded one. A
+/// finding to review keeps bytes from the name, as it keeps a first binary
+/// from being published; a dated view goes on serving them, as the policy
+/// does any file it let in.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_adapter_that_answered_is_enough() {
+    for b in backends() {
+        let (reg, clock) =
+            sched::start(b, &["4.5"], POLICY, "", Some(midnight() + 20 * HOUR)).await;
+        sched::hosted(&reg, "cran").await;
+        sched::publish(&reg, "cran", "appr", "1.0", "").await;
+        sched::quiet(&reg).await;
+        build_all(&reg).await;
+        let live = binary_path("cran", "4.5", "appr", "1.0");
+        let first = reg.get(&live).await.body;
+        let then = reg.last_seq().await;
+        unswept(&reg);
+        let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+        let lc = two_scanners(&reg, clock.clone());
+        let mal = || json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]);
+        let refused = async |old: &Decision, bytes: &[u8], code| {
+            let e = supersede_by(&lc, &reg, old, bytes).await.unwrap_err();
+            assert_eq!(e.code, code, "{b:?}: {e:?}");
+            let now = holder(&reg, "cran", "appr", &file("appr")).await;
+            assert_eq!(now.id, old.id, "it keeps the name");
+        };
+
+        // A rebuild: malicious, then to be reviewed (findings that name
+        // none are a `policy` finding), then clean.
+        let bad = rebuilt(&reg, "appr", "4.5.9", src, &[]).await;
+        unnoticed(&reg, &bad, "malicious", mal()).await;
+        refused(&old, &bad, RegistryCode::PolicyMalicious).await;
+        let doubt = rebuilt(&reg, "appr", "4.5.8", src, &[]).await;
+        unnoticed(&reg, &doubt, "findings", json!([])).await;
+        refused(&old, &doubt, RegistryCode::ArtifactAwaitingReview).await;
+        let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
+        unnoticed(&reg, &second, "clean", json!([])).await;
+        let new = supersede_by(&lc, &reg, &old, &second).await.unwrap();
+        assert_eq!(new.published_required, Some(vec!["osv".to_owned()]));
+        serves(&reg, &live, &second).await;
+
+        // The one it replaced, as its day shows it, and coming back.
+        let repo = repository(&reg, "cran").await;
+        let name = file("appr");
+        let dated = async || {
+            lc.resolve_download_at(&repo, ("appr", "1.0", &name), then, None)
+                .await
+                .map(drop)
+        };
+        dated().await.unwrap();
+        unnoticed(&reg, &first, "findings", json!([])).await;
+        dated().await.unwrap();
+        refused(&new, &first, RegistryCode::ArtifactAwaitingReview).await;
+        dated().await.unwrap();
+        unnoticed(&reg, &first, "malicious", mal()).await;
+        let id = old.id.to_string();
+        assert_eq!(reg.decision(&id).await["state"], "published", "missed");
+        let e = dated().await.unwrap_err();
+        assert_eq!(e.code, RegistryCode::ArtifactQuarantined);
+        assert_eq!(e.detail.unwrap()["reason"], "policy.malicious");
+        refused(&new, &first, RegistryCode::PolicyMalicious).await;
+        let d = reg.decision(&id).await;
+        assert_eq!(d["reason"], "policy.malicious", "recorded now: {d}");
+        drop(lc);
+        reg.stop().await;
+    }
+}
+
+/// The scheduler's sweep over binaries published before their verdicts were
+/// judged finds a superseded one too: a dated view still serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_finds_a_superseded_binary() {
+    for b in backends() {
+        let (reg, _clock) =
+            sched::start(b, &["4.5"], POLICY, "", Some(midnight() + 20 * HOUR)).await;
+        sched::hosted(&reg, "cran").await;
+        sched::publish(&reg, "cran", "appr", "1.0", "").await;
+        sched::quiet(&reg).await;
+        build_all(&reg).await;
+        unswept(&reg);
+        let live = binary_path("cran", "4.5", "appr", "1.0");
+        let first = reg.get(&live).await.body;
+        let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+        let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
+        supersede(&reg, "cran", &old, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        let found = json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]);
+        unnoticed(&reg, &first, "malicious", found).await;
+        let id = old.id.to_string();
+        assert_eq!(reg.decision(&id).await["state"], "published", "missed");
+        *reg.state().judged_derived.lock().unwrap() = (None, 0);
+        reg.wait_state(&id, "quarantined").await;
+        serves(&reg, &live, &second).await;
         reg.stop().await;
     }
 }

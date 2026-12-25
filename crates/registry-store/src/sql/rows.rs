@@ -91,7 +91,7 @@ pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
         repo_id: parsed(r, "repo_id")?,
         artifact_id: parsed(r, "artifact_id")?,
         policy_revision: get(r, "policy_revision")?,
-        // 2 is a superseded decision's (migration 0027).
+        // 2 is a superseded decision's (migration 0029).
         current: get::<i64>(r, "current")? == 1,
         state: word(r, "state", DecisionState::parse)?,
         reason: get(r, "reason")?,

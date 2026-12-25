@@ -1,5 +1,5 @@
 -- min_compatible: 1
--- 0027_superseded_binaries (E06 story 6.7; owner decision F244, INV-3 as
+-- 0029_superseded_binaries (E06 story 6.7; owner decision F244, INV-3 as
 -- amended for derived binaries only): a rebuild replaces a published built
 -- binary under its file name. `decisions.superseded_by_decision_id` names the
 -- decision that took the name over (NULL: none did, or it came back since).

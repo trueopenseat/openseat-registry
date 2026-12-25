@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 29, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 27
+            binary: 29
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 27
+            binary: 29
         })
     );
 }
@@ -516,9 +516,9 @@ async fn postgres_upgrade_to_0026_adds_the_import_tables() {
     binary_imports_are_added(s, || open_postgres(url)).await;
 }
 
-/// E06 story 6.7: migration 0027 is additive: the decisions of a store at
+/// E06 story 6.7: migration 0029 is additive: the decisions of a store at
 /// 0026 stay as they are, current and superseded by none. `s` is at the
-/// newest schema: 0027's column is dropped and its row removed, then
+/// newest schema: 0029's column is dropped and its row removed, then
 /// `reopen` applies it again.
 async fn superseded_binaries_are_added<F, Fut>(s: SqlStore, reopen: F)
 where
@@ -534,7 +534,7 @@ where
     let pool = s.writer_pool();
     for sql in [
         "ALTER TABLE decisions DROP COLUMN superseded_by_decision_id".to_owned(),
-        "DELETE FROM schema_migrations WHERE number = 27".to_owned(),
+        "DELETE FROM schema_migrations WHERE number = 29".to_owned(),
         format!(
             "INSERT INTO organisations (id, created_at, updated_at, revision, name, state)
              VALUES ('{org}', 1, 1, 1, 'o', 'active')"
@@ -571,11 +571,11 @@ where
     let all = s.judged_decisions(repo, None, 10).await.unwrap();
     assert_eq!(all.len(), 1);
     let applied = s.applied_migrations().await.unwrap();
-    assert!(applied.iter().any(|m| m.number == 27));
+    assert!(applied.iter().any(|m| m.number == 29));
 }
 
 #[tokio::test]
-async fn sqlite_upgrade_to_0027_keeps_the_decisions() {
+async fn sqlite_upgrade_to_0029_keeps_the_decisions() {
     let dir = tempfile::tempdir().unwrap();
     let target = StoreTarget::Sqlite {
         path: dir.path().join("registry.db"),
@@ -586,7 +586,7 @@ async fn sqlite_upgrade_to_0027_keeps_the_decisions() {
 }
 
 #[tokio::test]
-async fn postgres_upgrade_to_0027_keeps_the_decisions() {
+async fn postgres_upgrade_to_0029_keeps_the_decisions() {
     let Some(base) = postgres_url() else {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
         return;

@@ -92,7 +92,7 @@ repo_id = "text"
 artifact_id = "text"
 policy_revision = "text"
 # 1: holds its file name. 0: replaced by another decision of the same file.
-# 2: a superseded built binary (0027, E06 story 6.7): its name is another
+# 2: a superseded built binary (0029, E06 story 6.7): its name is another
 # binary's, but a dated view still serves its bytes by this decision. A query
 # with `current = 1` passes it by; one that holds, judges or scans bytes that
 # can still be downloaded says `current IN (1, 2)` (AD-28).
