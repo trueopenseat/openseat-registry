@@ -1371,7 +1371,7 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
     ob.job(target_build("build:queued", gone, 60));
     ob.job(parked);
     ob.build(wait("build:parked"));
-    s.write_outbox(ob, T0 + 3).await.unwrap();
+    s.write_outbox(ob.clone(), T0 + 3).await.unwrap();
     assert_eq!(state("build:queued").await.0, JobState::Queued);
     let p = s
         .job_by_key("build", "build:parked")
@@ -1379,8 +1379,14 @@ pub async fn builds_out_of_scope_are_cancelled<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!((p.state, p.not_before), (JobState::Queued, PARKED));
+    // A node of another configuration planned them: cancelled in the scope
+    // recorded before too.
+    let late = s.enter_build_scope(&scope, None, T0 + 4).await.unwrap();
+    assert_eq!(late.cancelled, [(capability_of(gone), 2)].into());
+    assert!(!late.queued);
+    s.write_outbox(ob, T0 + 5).await.unwrap();
     // Everything out of scope (every target switched off).
-    let all = s.enter_build_scope(&[], None, T0 + 4).await.unwrap();
+    let all = s.enter_build_scope(&[], None, T0 + 6).await.unwrap();
     assert_eq!(
         all.cancelled,
         [(capability_of(gone), 2), (capability_of(kept), 1)].into(),

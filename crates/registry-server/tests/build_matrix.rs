@@ -1541,15 +1541,14 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
                 // Another source comes next, the one stopped inside being
                 // gone: it is planned from its first target.
                 let gone = registry_types::id::DecisionId::new();
-                let at = Some((gone, pair));
-                job.result = Some(BuildScope { at, ..pass.clone() }.to_json());
-                let ob = state.builds.scope_pass(&job).await.unwrap();
-                let first = SUPPORTED.iter().min().unwrap();
-                let from_the_start = ob
-                    .jobs
-                    .iter()
-                    .any(|j| j.kind == "build" && j.payload["target"] == **first);
-                assert!(from_the_start, "{:?}", pass.at);
+                let mut asked = Vec::new();
+                for at in [Some((gone, pair)), None] {
+                    job.result = Some(BuildScope { at, ..pass.clone() }.to_json());
+                    let ob = state.builds.scope_pass(&job).await.unwrap();
+                    let builds = ob.jobs.into_iter().filter(|j| j.kind == "build");
+                    asked.push(builds.map(|j| j.idempotency_key).collect::<Vec<_>>());
+                }
+                assert_eq!(asked[0], asked[1], "{:?}", pass.at);
             }
             job.result = Some(pass.to_json());
             let ob = state.builds.scope_pass(&job).await.unwrap();
