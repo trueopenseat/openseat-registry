@@ -16,7 +16,7 @@ const FILE: &str = "ubuntu-24.04-x86_64/4.5/appr_1.0.tar.gz";
 
 /// A decision published as `filename` of 1.0 of the package of `source`,
 /// derived from it.
-async fn publish_built<S: Store>(
+pub(super) async fn publish_built<S: Store>(
     s: &S,
     repo: &Repository,
     source: &Decision,
@@ -52,17 +52,6 @@ async fn publish_built<S: Store>(
         .await
         .unwrap()
         .remove(0)
-}
-
-/// The published built binary `d` of `source`.
-pub(super) async fn publish_built_as<S: Store>(
-    s: &S,
-    repo: &Repository,
-    source: &Decision,
-    d: Digest,
-) -> Decision {
-    let file = format!("ubuntu-24.04-x86_64/4.5/{}_1.0.tar.gz", source.package);
-    publish_built(s, repo, source, &file, d).await
 }
 
 /// The source of appr 1.0 and its built binary (digests `n` and `n + 1`).

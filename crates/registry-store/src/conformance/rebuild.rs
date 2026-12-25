@@ -61,7 +61,10 @@ pub async fn a_built_key_commits_its_plans<S: Store>(s: &S) {
     };
     let queued = async || s.job_by_key("build.plan", JOB).await.unwrap().is_some();
     let late = built(s, "appr", 1, &[], plans(), 1).await;
-    assert_eq!(late, Err(StoreError::LeaseLost));
+    assert!(
+        matches!(late, Err(StoreError::LeaseLost { .. })),
+        "{late:?}"
+    );
     assert!(!queued().await, "a lost lease writes neither");
     assert!(s.build_key("build:appr").await.unwrap().is_none());
     built(s, "appx", 3, &[], plans(), 0).await.unwrap();
@@ -77,7 +80,7 @@ pub async fn what_holds_a_binary<S: Store>(s: &S) {
     let mut of = Vec::new();
     for (package, n) in [("depa", a), ("depb", b)] {
         for repo in [&r, &other] {
-            let file = format!("{package}_1.0.tar.gz");
+            let file = format!("{}/{package}", repo.name);
             of.push(publish_file(s, repo, package, "1.0", Some(&file), digest(n)).await);
         }
     }
@@ -88,8 +91,12 @@ pub async fn what_holds_a_binary<S: Store>(s: &S) {
         let deps: &[u8] = if *package == "five" { &[b] } else { &[a, b] };
         built(s, package, n, deps, Outbox::new(), 0).await.unwrap();
         for repo in [&r, &other] {
-            let source = publish_file(s, repo, package, "1.0", None, digest(n)).await;
-            super::supersede::publish_built_as(s, repo, &source, digest(n + 1)).await;
+            // An artifact is one (digest, file name): each repository has its
+            // own names here.
+            let file = format!("{}/{package}", repo.name);
+            let source = publish_file(s, repo, package, "1.0", Some(&file), digest(n)).await;
+            let file = format!("ubuntu-24.04-x86_64/4.5/{file}");
+            super::supersede::publish_built(s, repo, &source, &file, digest(n + 1)).await;
             if repo.id == r.id && *package != "five" {
                 sources.push(source.id);
             }
