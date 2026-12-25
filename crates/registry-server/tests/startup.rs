@@ -134,11 +134,14 @@ fn a_configured_script_no_thread_ran_is_no_config_error() {
     let ext = Extensions::new(&c, &types, Apis::HOST);
     let pool = ext.pool().clone();
     let long = Duration::from_secs(24 * 3600);
-    stall::next_load("holder", long);
+    // A name of its own: this test may end before its load takes the stall,
+    // and another test's load of the same name would then stand still for a
+    // day.
+    stall::next_load("holder_for_ever", long);
     std::thread::spawn(move || {
         let mut l = ExtLimits::default();
         l.load.wall = long;
-        StarlarkType::try_load_in(&pool, "holder.star", &script("holder"), l)
+        StarlarkType::try_load_in(&pool, "holder.star", &script("holder_for_ever"), l)
     });
     while ext.pool().live() == 0 {
         std::thread::sleep(Duration::from_millis(1));

@@ -184,6 +184,28 @@ it once a minute.
 
 An automatic TUF refresh is deferred (it would never run at upload time).
 
+## The scheduler: the lease, slow stores and stuck work
+
+One process at a time is the scheduler: it holds a lease in the database
+(`scheduler.lease_ttl`, 15 s), asks for it again every
+`scheduler.renew_every` (5 s), and starts its housekeeping every
+`scheduler.tick` (10 s). The requests for the lease run apart from the
+work, and the work runs in parts that do not wait for each other. These
+events in the log say that it falls behind:
+
+| `event` | Level | Means | Look at |
+|---|---|---|---|
+| `scheduler.renew_slow` | warn | a request for the lease took longer than `renew_every` | the database: its latency, locks, free connections. Past `lease_ttl` the process stops its scheduler work until it gets the lease again |
+| `scheduler.tick_behind` | warn | the part named in `lane` still runs from an earlier tick and is skipped this time (`running_ms` says for how long) | nothing after a long stop, when `lane` is `days` and `snapshot day closed` lines go on; otherwise the database, or for `staging` the blob store |
+| `scheduler.renew_unanswered` | warn | the database did not answer a request for the lease within `lease_ttl`; the request is given up and another made | the database |
+| `scheduler.stuck` | error | in the parts named in `lanes` not one operation ended for 60 s (the longer of six ticks and two `lease_ttl`; a part may take as long as it needs while its operations end). The process gives the lease up for two `lease_ttl` so that another can take over; one part makes it do so once an hour at most. In between, a process that has the lease keeps it, also when another one could do that part: its other parts go on. Logged again when it gets the lease back with work still stuck | **restart the process that logs it** if the part does not recover: that hands the lease to another one at once. Then look at what the part waits for: a lock or a long statement in the database, or the blob store for `staging` |
+
+`lane` is one of `reap` (expired job leases), `days` (snapshot days),
+`upkeep` (queue depths, the view cache), `decisions` (dead scans, holds,
+exemptions, rescans), `queues` (proxy syncs, build rankings, imports),
+`expired` (sign-ins and tokens) and `staging`; `lanes` can also name `build`
+(the build sweeps).
+
 ## Limits: package documents
 
 `[limits] max_package_doc` (default `64MiB`; `0B` is refused at load)

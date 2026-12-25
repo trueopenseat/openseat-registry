@@ -17,9 +17,9 @@ use registry_store::kinds::{
     reevaluate_decision_job, render_job, rescan_fanout_job, scan_job, scan_key,
 };
 use registry_store::{
-    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, MemberFile,
-    MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState, StageOutcome,
-    StageWrite, Store, StoreError, TransitionWrite, TrustWrite, Verdict,
+    Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, Judged,
+    MemberFile, MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState,
+    StageOutcome, StageWrite, Store, StoreError, TransitionWrite, TrustWrite, Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -1456,7 +1456,35 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             ws
         };
         let required_regs = self.required_in(set, &artifact.media_type);
-        let required: Vec<String> = required_regs.iter().map(|s| s.name.clone()).collect();
+        // A derived file is judged by the verdicts there are (OQ-21: no
+        // scan was asked for, so a required adapter may never answer).
+        let derived = d.derived_from.is_some();
+        let rules = if derived {
+            set.for_derived()
+        } else {
+            set.clone()
+        };
+        let set = &rules;
+        // Failed closed for want of a verdict: every required adapter must
+        // answer before it is released, as for any file (story 3.3 F4).
+        let unavailable = is_unavailable(d);
+        let by_known = derived && !unavailable;
+        let mut required: Vec<String> = if by_known {
+            self.known_to(set, &artifact.media_type, verdicts)
+        } else {
+            required_regs.iter().map(|s| s.name.clone()).collect()
+        };
+        if derived {
+            required.sort();
+        }
+        // None of them answered: it goes on resting on its source alone.
+        if by_known
+            && required.is_empty()
+            && !required_regs.is_empty()
+            && d.state != DecisionState::Scanning
+        {
+            return Ok(moved.then(|| stay(extra)).into_iter().collect());
+        }
         let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
         let input = PolicyInput {
             required: &required,
@@ -1488,6 +1516,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             DecisionState::Scanning => {
                 if let Some(s) = required_regs
                     .iter()
+                    .filter(|_| !derived)
                     .find(|s| !eligible(s, repo) && !answered(verdicts, &s.name))
                 {
                     // The repository may no longer send the file to a
@@ -1512,7 +1541,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     )?;
                     return Ok(with(w, extra));
                 }
-                if required.is_empty() {
+                if required.is_empty() && !derived {
                     // Declared fail-open (OQ-28) publishes unscanned;
                     // otherwise no required adapter covers the type any
                     // more: fail closed, as validated() does (INV-6).
@@ -1548,7 +1577,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     };
                     return Ok(with(w, extra));
                 }
-                match self.decide(set, &input, false, artifact).await {
+                let outcome = if derived {
+                    self.decide_derived(set, &input, artifact).await
+                } else {
+                    self.decide(set, &input, false, artifact).await
+                };
+                match outcome {
                     Outcome::Pending => {
                         // A required verdict is missing: its scan is
                         // enqueued if it never was, and an adapter that
@@ -1589,10 +1623,16 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             .await?;
                         extra.not_before = d.not_before.map(|_| None);
                         extra.publish_basis = basis_for(false);
+                        let mut note = None;
+                        if derived {
+                            extra.publish_basis = Some(BASIS_DERIVED.to_owned());
+                            extra.published_required = Some(required.clone());
+                            note = Some(BASIS_DERIVED);
+                        }
                         // The policy allows it; a stage-only upload still
                         // waits for someone with `publish` (AD-57).
                         let (t, reason) = self.allow_or_hold(d).await?;
-                        let w = self.plan(&p, repo, d, t, None, reason, None, None, None, ob)?;
+                        let w = self.plan(&p, repo, d, t, None, reason, note, None, None, ob)?;
                         Ok(with(w, extra))
                     }
                     Outcome::NeedsReview { rule, findings, .. } => {
@@ -1605,6 +1645,33 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             None,
                             None,
                             Some(json!({ "rule": rule, "findings": ids(&findings) })),
+                            None,
+                            ob,
+                        )?;
+                        Ok(with(w, extra))
+                    }
+                    Outcome::Deny {
+                        rule,
+                        adapters,
+                        findings,
+                    } if derived => {
+                        // A built binary cannot be replaced by an upload of
+                        // other bytes, and it keeps its file name: it is
+                        // quarantined, so that an exemption, another policy
+                        // or a clear releases it (ruling F741b-2).
+                        let w = self.plan(
+                            &p,
+                            repo,
+                            d,
+                            Transition::Malicious,
+                            None,
+                            Some(RegistryCode::PolicyDeniedFinding.as_str()),
+                            None,
+                            Some(json!({
+                                "rule": rule,
+                                "adapters": adapters,
+                                "findings": ids(&findings),
+                            })),
                             None,
                             ob,
                         )?;
@@ -1698,7 +1765,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             &p,
                             repo,
                             d,
-                            if reject {
+                            if reject && derived {
+                                // As a denial of one (F741b-2).
+                                Transition::Malicious
+                            } else if reject {
                                 Transition::Deny
                             } else {
                                 Transition::NeedsReview
@@ -1759,11 +1829,21 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         if rebased {
                             extra.publish_basis = Some(now_on);
                         }
+                        // A derived file keeps its basis and names what
+                        // judged it (`unjudged_derived` asks no more).
+                        let judged = derived
+                            && !required.is_empty()
+                            && d.published_required.as_ref() != Some(&required);
+                        if judged {
+                            extra.publish_basis = Some(BASIS_DERIVED.to_owned());
+                            extra.published_required = Some(required.clone());
+                        }
                         if self
                             .flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?
                             || moved
                             || rebased
+                            || judged
                         {
                             Ok(vec![stay(extra)])
                         } else {
@@ -1851,8 +1931,6 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 // `min_age` or review (review R1). Any outcome but Allow
                 // keeps it quarantined.
                 let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
-                let unavailable =
-                    d.reason.as_deref() == Some(RegistryCode::LifecycleScannerUnavailable.as_str());
                 // Fail-closed for want of a verdict: released only once
                 // every required adapter answered, and never by an empty
                 // requirement (no adapter covers the type: INV-6) or an
@@ -1901,11 +1979,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 if self.held(d.id).await? {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
                 }
-                match self.decide(set, &input, was_published, artifact).await {
+                let outcome = if derived && !was_published {
+                    self.decide_derived(set, &input, artifact).await
+                } else {
+                    self.decide(set, &input, was_published, artifact).await
+                };
+                match outcome {
                     Outcome::Allow { flags } => {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
                         extra.publish_basis.clone_from(&basis);
+                        if derived {
+                            // Never `verdicts`: not every required adapter
+                            // need have answered.
+                            extra.publish_basis = Some(BASIS_DERIVED.to_owned());
+                            extra.published_required = Some(required.clone());
+                        }
                         // Why a policy quarantine is released (AD-68): an
                         // exemption, or a newer verdict that withdrew the
                         // policy finding (`released_clean`, the
@@ -2386,7 +2475,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .artifact(d.artifact_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let set = self.effective(&repo).await?.set;
+        let mut set = self.effective(&repo).await?.set;
+        if d.derived_from.is_some() {
+            set = set.for_derived();
+        }
         let now = self.clock.now();
         let verdicts = self.gating_verdicts(artifact.digest).await?;
         // What an approval approves: this policy revision and these
@@ -2467,8 +2559,19 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             ));
         };
         let w = if approve {
-            let required_regs = self.required_in(&set, &artifact.media_type);
-            let required: Vec<String> = required_regs.iter().map(|s| s.name.clone()).collect();
+            let mut required: Vec<String> = self
+                .required_in(&set, &artifact.media_type)
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let known = self.known_to(&set, &artifact.media_type, &verdicts);
+            if d.derived_from.is_some() && !known.is_empty() {
+                // Judged by the verdicts there are, as when it was held.
+                required = known;
+                required.sort();
+                extra.publish_basis = Some(BASIS_DERIVED.to_owned());
+                extra.published_required = Some(required.clone());
+            }
             let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
             let exemptions = self
                 .active_exemptions(repo.id, artifact.digest, now)
@@ -2482,7 +2585,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 now,
                 exemptions: &exemptions,
             };
-            if !PolicySet::exempted(&input).is_empty() {
+            if d.derived_from.is_none() && !PolicySet::exempted(&input).is_empty() {
                 extra.publish_basis = Some(BASIS_EXEMPTION.to_owned());
             }
             let flags = match self.decide(&set, &input, false, &artifact).await {
@@ -2810,75 +2913,298 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or_else(|| StoreError::NotFound.into())
     }
 
+    /// What the policy says of the bytes of a derived file (an E06 binary)
+    /// of `repo` about to enter membership, from the verdicts the
+    /// installation holds on them: the same bytes may be known from another
+    /// repository, or from an earlier time here. For a writer that puts a
+    /// binary into membership by another way than
+    /// [`Self::publish_derived`], which judges the same way
+    /// (`decide_derived`): it publishes on `Allow` only, and gives
+    /// [`KnownBytes::judged`] to its write, which refuses when a verdict, an
+    /// exemption or the policy changed since.
+    ///
+    /// The rule stays that a binary rests on its source's decision (OQ-21):
+    /// with no completed verdict of a required adapter there is nothing to
+    /// judge and the answer is `Allow`. With one, the verdicts there are
+    /// decide, under this repository's policy, as for a new file and as for
+    /// a published one ([`Self::decide_derived`]). A policy that cannot be
+    /// read while there is a verdict is `Failed`.
+    pub async fn known_bytes(
+        &self,
+        repo: &Repository,
+        package: &str,
+        artifact: &Artifact,
+    ) -> Result<KnownBytes> {
+        let Known {
+            verdicts,
+            judged,
+            set,
+            exemptions,
+            now,
+        } = self.known(repo, artifact.digest).await?;
+        let set = match set {
+            Ok(set) => set,
+            Err(problem) => {
+                return Ok(KnownBytes {
+                    outcome: Outcome::Failed {
+                        code: problem.code.as_str().to_owned(),
+                        problem: problem.message.to_string(),
+                        transient: false,
+                    },
+                    judged_by: Vec::new(),
+                    judged,
+                });
+            }
+        };
+        let mut judged_by = self.known_to(&set, &artifact.media_type, &verdicts);
+        judged_by.sort();
+        let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
+        let input = PolicyInput {
+            required: &judged_by,
+            verdicts: &verdicts,
+            package,
+            glob: &glob,
+            born: born(artifact),
+            now,
+            exemptions: &exemptions,
+        };
+        let outcome = self.decide_derived(&set, &input, artifact).await;
+        Ok(KnownBytes {
+            outcome,
+            judged_by,
+            judged,
+        })
+    }
+
+    /// What a derived file with `digest` is judged on in `repo`.
+    async fn known(&self, repo: &Repository, digest: Digest) -> Result<Known> {
+        // The policy rows before the policy, and each before the commit
+        // that compares them: a change in between is seen there.
+        let policy = [
+            self.store.policy_set(repo.org_id, None).await?,
+            self.store.policy_set(repo.org_id, Some(repo.id)).await?,
+        ];
+        let mut verdicts = self.store.verdicts_for_digest(digest).await?;
+        let mut exemptions = self
+            .store
+            .exemptions(Some(repo.id), Some(digest), Some("active"))
+            .await?;
+        let epochs = self.epochs().await?;
+        let judged = Judged {
+            verdicts: verdicts.iter().map(|v| v.id).collect(),
+            exemptions: exemptions.iter().map(|x| x.id).collect(),
+            policy: policy
+                .into_iter()
+                .flatten()
+                .map(|p| (p.id, p.revision))
+                .collect(),
+            epochs: epochs
+                .iter()
+                .map(|(name, (version, epoch))| (name.clone(), version.clone(), epoch.clone()))
+                .collect(),
+        };
+        let set = match self.effective_or_failed(repo).await? {
+            // Nothing for the policy to judge: it rests on its source.
+            Err(_) if !verdicts.iter().any(|v| v.status == "completed") => Ok(PolicySet::builtin()),
+            readable => readable,
+        };
+        current_epoch_first(&mut verdicts, &epochs);
+        let now = self.clock.now();
+        exemptions.retain(|x| x.active_at(now));
+        Ok(Known {
+            verdicts,
+            judged,
+            set,
+            exemptions,
+            now,
+        })
+    }
+
+    /// The required adapters of `set` for `media_type` that have a
+    /// completed verdict among `verdicts`: those that judge a derived file,
+    /// for which no scan is asked (OQ-21), so the others never answer.
+    fn known_to(&self, set: &PolicySet, media_type: &str, verdicts: &[Verdict]) -> Vec<String> {
+        self.required_in(set, media_type)
+            .iter()
+            .filter(|s| answered(verdicts, &s.name))
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// The outcome for a derived file not published yet. `input.required`
+    /// is what [`Self::known_to`] gives: none, and it is allowed on its
+    /// source's decision, no policy asked. Otherwise the rules for a new
+    /// file, and when they allow it those for a published one, so nothing
+    /// is published that the next evaluation takes back.
+    async fn decide_derived(
+        &self,
+        set: &PolicySet,
+        input: &PolicyInput<'_>,
+        artifact: &Artifact,
+    ) -> Outcome {
+        if input.required.is_empty() {
+            return Outcome::Allow { flags: Vec::new() };
+        }
+        let set = set.for_derived();
+        let new = self.decide(&set, input, false, artifact).await;
+        if !matches!(new, Outcome::Allow { .. }) {
+            return new;
+        }
+        match self.decide(&set, input, true, artifact).await {
+            o @ (Outcome::Deny { .. } | Outcome::Quarantine { .. } | Outcome::Failed { .. }) => o,
+            _ => new,
+        }
+    }
+
     /// Publishes a staged derived file (an E06 binary, staged with
     /// [`Self::stage_derived`]): `staged → scanning → published` in one
     /// commit, basis `derived`, with no scan and no review (OQ-21: it
     /// follows its source's decision, which the gate checks on every read).
     /// Refused unless the source decision is `published` now.
+    ///
+    /// Bytes the installation has verdicts on are judged by them first
+    /// ([`Self::known_bytes`]), along the outcome × state table (AD-65):
+    /// malicious and denied ones end `quarantined`, and a finding to review
+    /// or a policy that cannot decide holds them, all in this one commit. It is made only while what it was judged by
+    /// (`registry_store::Judged`) is unchanged; else it is judged again, a
+    /// bounded number of times, and then left `staged` for the builds' sweep.
     pub async fn publish_derived(&self, repo: &Repository, d: &Decision) -> Result<Decision> {
         let source = d.derived_from.ok_or_else(|| {
             invalid_transition(d.state, Transition::Allow, "the decision is not derived")
         })?;
-        match self.store.derived_source_state(d.id).await? {
-            Some(DecisionState::Published) => {}
-            _ => {
-                return Err(Error::new(
-                    RegistryCode::LifecycleInvalidTransition,
-                    "the source of a derived file is not published",
-                )
-                .with_detail(json!({ "source_decision_id": source.to_string() })));
+        let artifact = self
+            .store
+            .artifact(d.artifact_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let p = Principal::system();
+        for _ in 0..RETRIES {
+            match self.store.derived_source_state(d.id).await? {
+                Some(DecisionState::Published) => {}
+                _ => {
+                    return Err(Error::new(
+                        RegistryCode::LifecycleInvalidTransition,
+                        "the source of a derived file is not published",
+                    )
+                    .with_detail(json!({ "source_decision_id": source.to_string() })));
+                }
+            }
+            let Known {
+                verdicts,
+                judged,
+                set,
+                exemptions,
+                now,
+            } = self.known(repo, artifact.digest).await?;
+            let mut ob = Outbox::new();
+            ob.event(ev_for(
+                ev::ARTIFACT_VALIDATED,
+                &p,
+                repo,
+                d,
+                json!({
+                    "decision_id": d.id.to_string(),
+                    "required_adapters": [],
+                    "derived_from": source.to_string(),
+                }),
+            ));
+            let mut writes = vec![TransitionWrite {
+                decision_id: d.id,
+                from: DecisionState::Staged,
+                to: DecisionState::Scanning,
+                reason: None,
+                expected_revision: Some(d.revision),
+                membership: MembershipOp::None,
+                extra: DecisionExtra {
+                    judged: Some(judged),
+                    ..DecisionExtra::default()
+                },
+            }];
+            let scanning = Decision {
+                state: DecisionState::Scanning,
+                revision: d.revision + 1,
+                ..d.clone()
+            };
+            match &set {
+                Err(problem) => {
+                    writes.extend(self.evaluation_failed(repo, &scanning, problem, &mut ob)?);
+                }
+                Ok(set) => {
+                    writes.extend(
+                        self.evaluate_one(
+                            repo,
+                            set,
+                            &scanning,
+                            &artifact,
+                            &verdicts,
+                            &exemptions,
+                            Rescan::default(),
+                            now,
+                            &mut ob,
+                        )
+                        .await?,
+                    );
+                }
+            }
+            for e in &mut ob.events {
+                e.digest.get_or_insert(artifact.digest);
+            }
+            let enqueued = !ob.jobs.is_empty();
+            match self.store.transition(&writes, ob, now).await {
+                Ok(out) => {
+                    self.changed(enqueued);
+                    return out
+                        .into_iter()
+                        .last()
+                        .ok_or_else(|| StoreError::NotFound.into());
+                }
+                // What it was judged by changed since: judged again. Or the
+                // decision moved on: the caller reads it.
+                Err(StoreError::Conflict) => {
+                    let now = self.store.decision(d.id).await?;
+                    if now.is_none_or(|n| {
+                        n.state != DecisionState::Staged || n.revision != d.revision
+                    }) {
+                        break;
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
         }
-        let p = Principal::system();
-        let mut ob = Outbox::new();
-        ob.event(ev_for(
-            ev::ARTIFACT_VALIDATED,
-            &p,
-            repo,
-            d,
-            json!({
-                "decision_id": d.id.to_string(),
-                "required_adapters": [],
-                "derived_from": source.to_string(),
-            }),
-        ));
-        let validate = TransitionWrite {
-            decision_id: d.id,
-            from: DecisionState::Staged,
-            to: DecisionState::Scanning,
-            reason: None,
-            expected_revision: None,
-            membership: MembershipOp::None,
-            extra: Default::default(),
-        };
-        let scanning = Decision {
-            state: DecisionState::Scanning,
-            ..d.clone()
-        };
-        let mut w = self.plan(
-            &p,
-            repo,
-            &scanning,
-            Transition::Allow,
-            None,
-            None,
-            Some(BASIS_DERIVED),
-            None,
-            None,
-            &mut ob,
-        )?;
-        w.extra.publish_basis = Some(BASIS_DERIVED.to_owned());
-        w.extra.published_required = Some(Vec::new());
-        let enqueued = !ob.jobs.is_empty();
-        let out = self
-            .store
-            .transition(&[validate, w], ob, self.clock.now())
-            .await
-            .map_err(conflict_or)?;
-        self.changed(enqueued);
-        out.into_iter()
-            .last()
-            .ok_or_else(|| StoreError::NotFound.into())
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Evaluates the published derived files that have verdicts none of
+    /// which was judged when they were published
+    /// ([`LifecycleRepo::unjudged_derived`]), `limit` digests after `after`:
+    /// what a release that published them unasked left behind. One that is
+    /// allowed names the adapters that judged it and is not looked at
+    /// again. Returns how many decisions moved and where the next page
+    /// starts (`None`: from the beginning).
+    ///
+    /// [`LifecycleRepo::unjudged_derived`]: registry_store::LifecycleRepo::unjudged_derived
+    pub async fn judge_derived(
+        &self,
+        after: Option<Digest>,
+        limit: i64,
+    ) -> Result<(usize, Option<Digest>)> {
+        let page = self.store.unjudged_derived(after, limit).await?;
+        let mut moved = 0;
+        for digest in &page {
+            match self.evaluate_digest(*digest, None).await {
+                Ok(out) => {
+                    moved += out
+                        .iter()
+                        .filter(|d| d.state == DecisionState::Quarantined)
+                        .count();
+                }
+                Err(e) => {
+                    tracing::warn!(%digest, error = %e, "judging a published binary by its known verdicts failed");
+                }
+            }
+        }
+        let full = i64::try_from(page.len()).is_ok_and(|n| n >= limit);
+        Ok((moved, page.last().copied().filter(|_| full)))
     }
 
     /// Fails closed every `scanning` decision of `repo` that no required
@@ -3296,13 +3622,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .artifact(d.artifact_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let set = self.effective(repo).await?.set;
-        let required: Vec<String> = self
+        let mut set = self.effective(repo).await?.set;
+        let mut required: Vec<String> = self
             .required_in(&set, &artifact.media_type)
             .iter()
             .map(|s| s.name.clone())
             .collect();
         let verdicts = self.gating_verdicts(artifact.digest).await?;
+        let known = self.known_to(&set, &artifact.media_type, &verdicts);
+        let derived = d.derived_from.is_some();
+        if derived {
+            set = set.for_derived();
+        }
+        if derived && !known.is_empty() && !is_unavailable(d) {
+            // A derived file is judged by the verdicts there are.
+            required = known;
+        }
         let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
         let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
         let now = self.clock.now();
@@ -3318,7 +3653,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             now,
             exemptions: &exemptions,
         };
-        match self.decide(&set, &input, was_published, &artifact).await {
+        let outcome = if derived && !was_published {
+            self.decide_derived(&set, &input, &artifact).await
+        } else {
+            self.decide(&set, &input, was_published, &artifact).await
+        };
+        match outcome {
             Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
                 Err(Error::new(
                     RegistryCode::PolicyExemptionRequired,
@@ -3338,6 +3678,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 )
                 .with_detail(json!({ "reason": "scanner_unavailable", "adapters": missing })))
             }
+            _ if derived => Ok(Some(BASIS_DERIVED.to_owned())),
             _ => Ok((!PolicySet::exempted(&input).is_empty()).then(|| BASIS_EXEMPTION.to_owned())),
         }
     }
@@ -3744,6 +4085,31 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             basis: d.publish_basis,
         })
     }
+}
+
+/// What the installation's verdicts say of a derived file's bytes under one
+/// repository's policy ([`Lifecycle::known_bytes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnownBytes {
+    /// `Allow` (with its flags) lets them into membership; nothing else
+    /// does.
+    pub outcome: Outcome,
+    /// The required adapters whose verdicts decided (none: nothing is
+    /// known), sorted: the decision's `published_required`.
+    pub judged_by: Vec<String>,
+    /// What was read. The write that publishes the bytes compares it in its
+    /// transaction ([`DecisionExtra::judged`]).
+    pub judged: Judged,
+}
+
+/// The reads a derived file is judged on.
+struct Known {
+    verdicts: Vec<Verdict>,
+    judged: Judged,
+    /// `Err`: unreadable while there is a verdict to judge.
+    set: std::result::Result<PolicySet, Error>,
+    exemptions: Vec<Exemption>,
+    now: Millis,
 }
 
 /// An exemption to grant (api-v1 `grantExemption`).
@@ -4683,6 +5049,12 @@ fn records_basis(w: &TransitionWrite) -> bool {
     w.to == DecisionState::Published
         && (w.extra.publish_basis.is_some()
             || !matches!(w.from, DecisionState::Published | DecisionState::Yanked))
+}
+
+/// Whether `d` failed closed for want of a verdict.
+fn is_unavailable(d: &Decision) -> bool {
+    d.state == DecisionState::Quarantined
+        && d.reason.as_deref() == Some(RegistryCode::LifecycleScannerUnavailable.as_str())
 }
 
 /// Stamps the required adapters in force on every write that records a
