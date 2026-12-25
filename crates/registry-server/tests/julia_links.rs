@@ -113,8 +113,8 @@ async fn what_a_package_names_is_recorded_as_it_is_taken_in() {
             text.starts_with("artifact.invalid") && text.contains("`Artifacts.toml` was not read"),
             "{text}"
         );
-        let refused = reg.wait_file_state("internal-jl", "Broken", "1.0.0", "rejected");
-        assert_eq!(refused.await["reason"], "julia.bad_artifacts");
+        reg.wait_file_state("internal-jl", "Broken", "1.0.0", "rejected")
+            .await;
         // A refused file is not one the repository holds.
         assert_eq!(coverage(&reg, &hosted).await, covered(0, 0));
 

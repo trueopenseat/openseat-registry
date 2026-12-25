@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 26
+            binary: 27
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 26
+            binary: 27
         })
     );
 }
@@ -491,7 +491,7 @@ where
         .iter()
         .map(|m| m.number)
         .collect();
-    assert_eq!(applied.last(), Some(&26));
+    assert!(applied.contains(&26), "applied again: {applied:?}");
 }
 
 #[tokio::test]
@@ -514,6 +514,139 @@ async fn postgres_upgrade_to_0026_adds_the_import_tables() {
     let (url, _schema) = fresh_schema(&base).await;
     let s = open_postgres(url.clone()).await;
     binary_imports_are_added(s, || open_postgres(url)).await;
+}
+
+/// E09 story 4: migration 0027 is additive: a store at 0026 holding a file
+/// gains the link tables, and the file is known as not read yet, never as
+/// naming nothing. `s` is at the newest schema, set back to 0026 as above.
+async fn stored_files_are_unread<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    use registry_store::{
+        Artifact, Blob, Decision, LifecycleRepo, LinkCoverage, LinkRepo, OrgRepo, Organisation,
+        Outbox, Repository, RepositoryRepo, StageWrite,
+    };
+    use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
+    use registry_types::{DecisionState, Digest, OrgState, RepoKind, RepoState, Visibility};
+    let org = Organisation {
+        id: OrgId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        name: "acme".to_owned(),
+        display_name: None,
+        state: OrgState::Active,
+    };
+    s.insert_org(&org, Outbox::new(), T0).await.unwrap();
+    let repo = Repository {
+        id: RepoId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        org_id: org.id,
+        name: "jl".to_owned(),
+        kind: RepoKind::Hosted,
+        repo_type: "julia".to_owned(),
+        visibility: Visibility::Public,
+        state: RepoState::Active,
+        config: serde_json::json!({}),
+        head_seq: 0,
+        observed_from: None,
+    };
+    s.insert_repository(&repo, Outbox::new(), T0).await.unwrap();
+    let digest = Digest::from_bytes([7; 32]);
+    let artifact = Artifact {
+        id: ArtifactId::new(),
+        created_at: T0,
+        digest,
+        repo_type: "julia".to_owned(),
+        package: "A".to_owned(),
+        version: "1.0.0".to_owned(),
+        filename: "A-1.0.0.tar.gz".to_owned(),
+        media_type: "t".to_owned(),
+        size: 1,
+        purl: "pkg:julia/A@1.0.0".to_owned(),
+        facts: serde_json::json!({}),
+        script_digest: None,
+    };
+    let id = artifact.id;
+    let write = StageWrite {
+        blob: Blob {
+            digest,
+            size: 1,
+            created_at: T0,
+        },
+        decision: Decision {
+            id: DecisionId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: id,
+            policy_revision: "p".to_owned(),
+            current: true,
+            state: DecisionState::Staged,
+            reason: None,
+            flagged: false,
+            package: artifact.package.clone(),
+            version: artifact.version.clone(),
+            filename: artifact.filename.clone(),
+            not_before: None,
+            publish_basis: None,
+            published_required: None,
+            derived_from: None,
+        },
+        artifact,
+        hold: None,
+    };
+    s.stage(&write, Outbox::new(), T0).await.unwrap();
+    for sql in [
+        "DROP TABLE file_links",
+        "DROP TABLE file_link_scans",
+        "DROP INDEX decisions_artifact",
+        "DELETE FROM schema_migrations WHERE number = 27",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(s.writer_pool())
+            .await
+            .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    assert_eq!(s.file_links(id).await.unwrap(), None);
+    assert_eq!(s.unread_files("julia", T0, 10).await.unwrap(), [id]);
+    assert_eq!(
+        s.link_coverage("julia", Some(repo.id)).await.unwrap(),
+        LinkCoverage {
+            unread: 1,
+            incomplete: 0
+        }
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0027_finds_the_stored_files_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    stored_files_are_unread(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0027_finds_the_stored_files_unread() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    stored_files_are_unread(s, || open_postgres(url)).await;
 }
 
 fn postgres_url() -> Option<String> {

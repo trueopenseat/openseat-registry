@@ -258,7 +258,7 @@ fn the_walk_keeps_the_artifact_files() {
             selector: false,
         }
     );
-    assert_eq!(kept(&[src.clone()]), ArtifactFiles::default());
+    assert_eq!(kept(std::slice::from_ref(&src)), ArtifactFiles::default());
     assert_eq!(
         kept(&[file("artifacts.TOML", "a")]).plain,
         text("artifacts.TOML", "a")
