@@ -311,21 +311,21 @@ async fn postgres_a_start_never_slips_past_a_raise() {
         let start = {
             let target = db.target.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(round * 3)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(round * 5)).await;
                 SqlStore::open_as(&target, &node("starts"), T0).await
             })
         };
         let look = {
             let slept = slept.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(round * 2)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(round * 5)).await;
                 slept.heartbeat(T0).await.unwrap()
             })
         };
         let raise = {
             let new = new.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(18)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 new.require_level(NEXT, T0).await
             })
         };
