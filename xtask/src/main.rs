@@ -280,12 +280,92 @@ const GRANT_MAKERS: &[&str] = &[
     "crates/registry-repo/",
 ];
 
+/// The server test suites that cover both databases, and the workflow jobs
+/// that run them. Without `REGISTRY_TEST_POSTGRES_URL` a suite skips its
+/// Postgres half and still passes, and the jobs name their suites one by
+/// one, so a new suite that no such job names would be green without ever
+/// having run on Postgres.
+fn check_postgres_suites(root: &Path) -> Vec<String> {
+    let read_dir = |dir: PathBuf, ext: &str| -> Result<Vec<(String, String)>, String> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_some_and(|x| x == ext) {
+                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                files.push((name.into_owned(), text));
+            }
+        }
+        files.sort();
+        Ok(files)
+    };
+    let suites = read_dir(root.join("crates/registry-server/tests"), "rs");
+    let workflows = read_dir(root.join(".github/workflows"), "yml");
+    match (suites, workflows) {
+        (Ok(suites), Ok(workflows)) => {
+            let workflows: Vec<String> = workflows.into_iter().map(|(_, text)| text).collect();
+            postgres_suites_not_run(&suites, &workflows)
+        }
+        (Err(e), _) | (_, Err(e)) => vec![e],
+    }
+}
+
+/// The suites (name, source) that use `backends()` and that no job with a
+/// Postgres URL names with `--test`.
+fn postgres_suites_not_run(suites: &[(String, String)], workflows: &[String]) -> Vec<String> {
+    let mut run = BTreeSet::new();
+    for job in workflows.iter().flat_map(|w| jobs(w)) {
+        // Comments name suites and variables too; only what runs counts.
+        let lines = || job.lines().filter(|l| !l.trim_start().starts_with('#'));
+        if !lines().any(|l| l.trim_start().starts_with("REGISTRY_TEST_POSTGRES_URL:")) {
+            continue;
+        }
+        for line in lines() {
+            let mut words = line.split_whitespace();
+            while let Some(word) = words.next() {
+                if word == "--test" {
+                    run.extend(words.next().map(str::to_owned));
+                }
+            }
+        }
+    }
+    suites
+        .iter()
+        .filter(|(name, text)| text.contains("backends()") && !run.contains(name))
+        .map(|(name, _)| {
+            format!(
+                "tests/{name}.rs covers Postgres, but no workflow job with \
+                 REGISTRY_TEST_POSTGRES_URL runs `--test {name}`: add it to `test-postgres`"
+            )
+        })
+        .collect()
+}
+
+/// The text of each job of a workflow: the blocks at two spaces' indent
+/// under `jobs:`.
+fn jobs(workflow: &str) -> Vec<String> {
+    let mut jobs: Vec<String> = Vec::new();
+    for line in workflow.lines().skip_while(|l| *l != "jobs:").skip(1) {
+        let key = line
+            .strip_prefix("  ")
+            .is_some_and(|l| l.ends_with(':') && !l.starts_with([' ', '#']));
+        if key {
+            jobs.push(String::new());
+        } else if let Some(job) = jobs.last_mut() {
+            job.push_str(line);
+            job.push('\n');
+        }
+    }
+    jobs
+}
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1);
     match task.as_deref() {
         Some("check-deps") => {
             let mut problems = check_deps().err().unwrap_or_default();
             problems.extend(check_sources(&workspace_root()));
+            problems.extend(check_postgres_suites(&workspace_root()));
             if problems.is_empty() {
                 ExitCode::SUCCESS
             } else {
@@ -1106,5 +1186,26 @@ mod tests {
             source_violations("crates/registry-server/src/x.rs", "struct MyReadGrants;").is_empty(),
             "only the identifier itself counts"
         );
+    }
+
+    #[test]
+    fn a_suite_that_ci_never_runs_on_postgres_is_named() {
+        let suite = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+        let suites = [
+            suite("both", "for b in backends() {}"),
+            suite("elsewhere", "for b in backends() {}"),
+            suite("forgotten", "for b in backends() {}"),
+            suite("commented", "for b in backends() {}"),
+            suite("sqlite_only", "fn t() {}"),
+        ];
+        let workflow = "on: push\njobs:\n  sqlite:\n    steps:\n      - run: cargo test --test forgotten\n  \
+            postgres:\n    env:\n      REGISTRY_TEST_POSTGRES_URL: x\n    steps:\n      \
+            # --test commented\n      - run: cargo test --test both --locked\n";
+        let other = "jobs:\n  load:\n    env:\n      REGISTRY_TEST_POSTGRES_URL: x\n    steps:\n      \
+            - run: cargo test --test other --test elsewhere\n";
+        let problems = postgres_suites_not_run(&suites, &[workflow.to_owned(), other.to_owned()]);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("--test forgotten"));
+        assert!(problems[1].contains("--test commented"));
     }
 }
