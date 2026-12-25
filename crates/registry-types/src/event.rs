@@ -225,6 +225,10 @@ pub mod kind {
     /// E06 story 6.2: a repository's daily demand ranking (top N plus
     /// closure), the ranked tier.
     pub const BUILD_RANK: &str = "build.rank";
+    /// Ruling F519: a failed build compared with the system requirements it
+    /// would be sent now. A kind of its own, so that a node of a release
+    /// that compares nothing never leases it.
+    pub const BUILD_EXAMINE: &str = "build.examine";
     /// E06 story 6.4: a proxy's binary import from the enabled upstream
     /// sources (the binaries of its published sources that have none).
     pub const BUILD_IMPORT: &str = "build.import";

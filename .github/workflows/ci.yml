@@ -301,6 +301,10 @@ jobs:
       # both Postgres versions, not only runner-podman's).
       - name: R build coverage and triage (story 6.3) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_coverage --locked
+      # Rulings F511 to F520: a build gets the system requirements of all it
+      # installs, and a build that failed with another list is built again.
+      - name: R build requirements and failed builds reopened on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_requirements --locked
       # Story 6.4 crit 1-5 (E06 R9; OQ-6): import sources and terms checks,
       # imported binaries through the full gate, built over imported,
       # coverage by origin, and the 100-binary tampered-checksum check.
@@ -369,6 +373,10 @@ jobs:
       # Pkg server, virtual registries with shadowing, dated views.
       - name: Julia proxy, virtuals and dated views (story 9.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test julia_proxy --locked
+      # E09 story 3: new packages are written in bulk, with a ceiling on the
+      # statements, and a first sync renders each package once.
+      - name: Bulk index syncs (E09 story 3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test bulk_sync --locked
       # A document rendered from older data never replaces a newer one, on
       # one node and across two.
       - name: Render order on Postgres ${{ matrix.postgres }}
@@ -593,7 +601,7 @@ jobs:
       # Exact names, and exactly one test must pass: a renamed test would
       # otherwise be filtered out and the step pass with none run (story
       # 6.1 review F74).
-      - name: PPM crit 1 and UJ-7 on built binaries
+      - name: PPM crit 1, UJ-7 and a dependant's system requirements on built binaries
         timeout-minutes: 40
         run: |
           set -o pipefail
@@ -602,6 +610,7 @@ jobs:
             grep -q '^test result: ok\. 1 passed;' "$RUNNER_TEMP/$1.log" || { echo "$1: not exactly one test passed" >&2; exit 1; }
           }
           one ppm crit1_binaries_arrive_by_user_agent_on_ppm_paths
+          one build_farm crit5_a_dependant_of_a_system_library_package_builds
           one r_clients r_clients_pass_uj7_leaving_ppm
       # Story 6.3 crit 4 tooling at fixture scale: the evidence export and
       # the install-sample procedure (scripts/coverage-install-sample.sh)

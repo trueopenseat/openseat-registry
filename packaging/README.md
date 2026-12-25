@@ -219,6 +219,31 @@ decoded (about 2.4 times `limits.max_upload`), so it takes one of the
 upload does; over the limit the client is told to retry (`503
 request.busy`, `Retry-After`).
 
+## Packages left out of an index
+
+A package whose index entry cannot be made (its repository type fails on
+its upstream data) is left out of its repository's index until a render of
+it succeeds; clients see the index without it and no error. For the
+repository's admins, `GET /api/v1/orgs/{org}/repos/{repo}` then carries
+`not_rendered`: the `count` and, for each of the first 1,000, `package`,
+`error` and `since`. The gauge
+`registry.index.packages_not_rendered{repo_type}` holds the number over all
+repositories of a type, taken by the scheduler's housekeeping, and is 0
+when none is left out: alert on anything above. Each package's render job
+retries it, and one that gives up is a dead `index.render` job.
+
+## Virtual repositories and a member's first sync
+
+Once a proxy member's first sync has ended, the index of a virtual
+repository over it is served only with that member. Until the virtual's
+index has been rendered again, a read waits for the longest
+`first_fetch.hold` of its members and is then answered `503
+proxy.first_fetch_pending`. If that render always fails, reads of the
+virtual's index keep failing with its error, where an earlier release
+served the index from before, without the member. The error is on the
+virtual's `index.render` job; taking the member out of the virtual lifts
+it.
+
 ## Limits: npm audit
 
 `npm audit` sends one bulk advisory request per project. `[limits]
@@ -568,7 +593,50 @@ every time is retried at most once a day, and each failure shows its
 the retries of ranked builds and of a pass's backlog once it is spent, never
 those of hosted or on-demand builds. A build of a
 target, R minor or image no longer configured is not retried (see "Build
-targets"). The builds such a build blocked are planned again by every sweep until their plan has re-armed them.
+targets"). The builds such a build blocked are
+planned again until their plan has re-armed them (below).
+
+Package failures are kept: such a build is not tried again until an input
+changes. One of its inputs is its list of system requirements, resolved from
+the `SystemRequirements` of the package and of every package it installs
+(`Depends`, `Imports` and `LinkingTo`, directly or not: a runner installs
+them from source). A failed build whose list is one it never failed with is
+queued again, once per list, whatever its class: the log says
+`build.failure_reopened` with both lists, the failure leaves the listing and
+its `retries` counts the round. (Not a build whose binary was refused where
+it was published: it built.) That happens when a dependency's new version
+needs something else, after an upgrade that ships other rules, and, for
+builds failed under a release that sent the package's own requirements only,
+after the upgrade. Each failed build is compared by an internal job
+(`build.examine`) that the sweep queues, at most 100 waiting at a time
+(`build.failures_examined`). A job that went dead is queued again after
+`retry_after`. Every failed build is compared again once a day, also one
+that could not be compared (no repository wants it now, or a dependency is
+yanked): that repairs what a node of an earlier release missed, as
+when it handled a dependency's new version after a rollback. Nodes of an
+earlier release do not take these jobs, so in a rolling upgrade failed
+builds are compared by the upgraded nodes, and the last ones after every
+node is upgraded. A build of a target or R minor not
+configured now is compared when it is configured again. A failure that stays
+keeps its triage note. Built binaries are never built again for this.
+
+A comparison changes no other build. What a reopened build waits for keeps
+its own priority, and one that died for infrastructure its own retries.
+
+Reopened builds run at the priority of what wants them (one that a new
+target, R minor or image had queued as backlog stays backlog): `max_concurrent`
+holds for all of them, `daily_cpu_hours` holds back the ranked ones only
+(hosted and on-demand builds go on past it and count in it).
+
+A build blocked by one that was retried or reopened is planned again until
+its plan re-arms it. While no plan does (nothing wants the build now, or it
+cannot be planned), the re-plans back off from 5 minutes, doubling; after
+eight there is one a day. So a build that can be planned again after a long
+time is found within a day.
+
+A runner keeps one local image per list of system requirements, now also for
+the lists of whole closures, until its base image leaves the runner's
+configuration: watch its disk.
 
 ### Lease losses
 

@@ -12,6 +12,7 @@
 //! file that keeps a second process off the database.
 
 mod build;
+mod bulk;
 mod downloads;
 mod federation;
 mod identity;
@@ -113,6 +114,16 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
+    // 0027: failed build keys reopened (rulings F511 to F520).
+    (
+        27,
+        include_str!("../../migrations/sqlite/0027_build_reopens.sql"),
+    ),
+    // 0028 is E09 story 3's.
+    (
+        28,
+        include_str!("../../migrations/sqlite/0028_upstream_files_by_url.sql"),
+    ),
     // 0029 is E06 story 6.7's.
     (
         29,
@@ -192,6 +203,16 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
+    ),
+    // 0027: failed build keys reopened (rulings F511 to F520).
+    (
+        27,
+        include_str!("../../migrations/postgres/0027_build_reopens.sql"),
+    ),
+    // 0028 is E09 story 3's.
+    (
+        28,
+        include_str!("../../migrations/postgres/0028_upstream_files_by_url.sql"),
     ),
     // 0029 is E06 story 6.7's.
     (

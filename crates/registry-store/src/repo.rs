@@ -490,6 +490,41 @@ pub trait UpstreamRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::observe_upstream`], but `files` are not all the package
+    /// has: the files known besides them stay as they are, whoever wrote
+    /// them and when (E09 story 3: an index sync may be writing the package
+    /// at the same time). Whether any file is known then.
+    fn observe_upstream_added(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// As [`Self::observe_upstream_listed`] for each of `packages`, in one
+    /// transaction and a few statements however many they are (E09 story
+    /// 3). Only for packages the repository has observed no file of: one
+    /// that has some by now (another replica's sync, a refresh of the
+    /// package) is left as it is, its jobs not queued, and is returned with
+    /// the files it has, for its caller to merge with. A package is written
+    /// whole, its jobs with it, or not at all.
+    ///
+    /// The transaction keeps every other writer waiting: the caller gives
+    /// a part of a large index at a time.
+    fn observe_new_upstream(
+        &self,
+        repo: RepoId,
+        packages: &[NewUpstream],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
+    /// The one observed file of the repository at the upstream URL `url`;
+    /// `None` when no file or more than one is there (E09 story 3).
+    fn upstream_file_by_url(
+        &self,
+        repo: RepoId,
+        url: &str,
+    ) -> impl Future<Output = StoreResult<Option<UpstreamFile>>> + Send;
     fn upstream_file(
         &self,
         repo: RepoId,
@@ -561,6 +596,16 @@ pub trait BuildRepo: Send + Sync {
         failure: &Value,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The system requirement lists `cache_key` failed with before it was
+    /// reopened ([`crate::BuildWrite::Reopen`]), oldest first.
+    fn build_reopens(
+        &self,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildReopen>>> + Send;
+    /// The last `build.examine` job of each failed key that had one.
+    fn build_examinations(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildExamination>>> + Send;
     /// The built key whose binary is `digest`, if any.
     fn build_by_binary(
         &self,
@@ -971,6 +1016,12 @@ pub trait IndexDocRepo: Send + Sync {
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::put_index_doc`] for each of `docs`, in one transaction: a
+    /// reader never finds some of them without the others.
+    fn put_index_docs(
+        &self,
+        docs: &[(IndexDoc, Blob)],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes the doc, unless it is of a render that began later than
     /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(
@@ -1001,6 +1052,13 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
         package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// The doc under `doc_key` and `variant` of each repository that has
+    /// one: two reads a repository, whatever its other docs.
+    fn index_doc_everywhere(
+        &self,
+        doc_key: &str,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// Every doc of one variant (story 9.1: a package's alias docs,
     /// `alias:<package>`), by key.

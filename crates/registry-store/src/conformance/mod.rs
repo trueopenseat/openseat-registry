@@ -12,10 +12,12 @@ pub mod federation;
 pub mod identity;
 pub mod imports;
 pub mod jobs;
+pub mod reopen;
 pub mod signin_logs;
 pub mod supersede;
 pub mod trust;
 pub mod upstream;
+pub mod upstream_bulk;
 pub mod views;
 
 use crate::model::*;
@@ -78,6 +80,12 @@ where
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
+    upstream_bulk::an_added_observation_removes_nothing(&open().await).await;
+    upstream_bulk::bulk_observations_equal_single_ones(&open().await).await;
+    upstream_bulk::bulk_observations_leave_known_packages_alone(&open().await).await;
+    upstream_bulk::bulk_observations_queue_jobs_as_any_change(&open().await).await;
+    upstream_bulk::concurrent_bulk_observations_write_each_package_once(&open().await).await;
+    upstream_bulk::an_observed_file_is_found_by_its_url(&open().await).await;
     views::virtual_members(&open().await).await;
     views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::virtual_config_history(&open().await).await;
@@ -95,6 +103,11 @@ where
     build::build_ranked_requests_are_pruned(&open().await).await;
     build::build_lease_caps_hold_concurrently(&open().await).await;
     build::build_subjects_triage_and_retry(&open().await).await;
+    reopen::failed_keys_are_reopened_once(&open().await).await;
+    reopen::running_and_built_keys_are_not_reopened(&open().await).await;
+    reopen::an_examined_failure_stays_the_same(&open().await).await;
+    reopen::a_source_published_meanwhile_is_not_missed(&open().await).await;
+    reopen::replans_and_examinations_are_kept(&open().await).await;
     build::builds_never_cross_architectures(&open().await).await;
     build::build_target_caps_hold(&open().await).await;
     build::builds_out_of_scope_are_cancelled(&open().await).await;
