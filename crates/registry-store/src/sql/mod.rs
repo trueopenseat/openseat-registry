@@ -1021,7 +1021,7 @@ mod tests {
     }
 
     /// Story 6.5: what a build plan asks for each file, the scheduler on
-    /// each tick, and the scope pass for each page is served by an index
+    /// each tick, the scope pass for each page and a package render is served by an index
     /// whatever the store holds.
     /// Neither may read all decisions of a repository, or all jobs.
     #[tokio::test]
@@ -1033,6 +1033,10 @@ mod tests {
         for (sql, indexes) in [
             (
                 lifecycle::current_file_sql(),
+                &["decisions_file_claim", "decisions_repo_state"][..],
+            ),
+            (
+                lifecycle::decisions_sql(true),
                 &["decisions_file_claim", "decisions_repo_state"][..],
             ),
             (jobs::expired_sql(), &["jobs_reap"][..]),
@@ -1048,7 +1052,7 @@ mod tests {
         ] {
             let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN QUERY PLAN {}",
-                (1..5).fold(sql, |q, n| q.replace(&format!("${n}"), "'1'"))
+                (1..6).fold(sql, |q, n| q.replace(&format!("${n}"), "'1'"))
             )))
             .fetch_all(&s.readers)
             .await

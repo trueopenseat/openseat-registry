@@ -415,6 +415,25 @@ async fn insert_decision(
     Ok(())
 }
 
+/// A page of the current decisions of a repository, or of one package of
+/// it: each package render asks for those, so they are read by an index, in
+/// the two parts of [`current_file_sql`], and not among all of the
+/// repository's.
+pub(crate) fn decisions_sql(of_package: bool) -> String {
+    let of = "SELECT * FROM decisions
+         WHERE repo_id = $1 AND current = 1 AND id > $2
+           AND ($4 = '' OR state = $4)";
+    let from = if of_package {
+        format!(
+            "({of} AND package = $3 AND state <> 'rejected'
+              UNION ALL {of} AND package = $3 AND state = 'rejected') AS found"
+        )
+    } else {
+        format!("({of} AND $3 = '') AS found")
+    };
+    format!("SELECT {DECISION_COLS} FROM {from} ORDER BY id LIMIT $5")
+}
+
 /// The current decision for a file: the claim holder (at most one,
 /// `decisions_file_claim`), else the latest rejected one. A part for each,
 /// served by its own index: asked in one, both backends read every current
@@ -687,20 +706,15 @@ impl LifecycleRepo for SqlStore {
         after: Option<DecisionId>,
         limit: i64,
     ) -> StoreResult<Vec<Decision>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DECISION_COLS} FROM decisions
-             WHERE repo_id = $1 AND current = 1 AND id > $2
-               AND ($3 = '' OR package = $3) AND ($4 = '' OR state = $4)
-             ORDER BY id LIMIT $5"
-        )))
-        .bind(repo.to_string())
-        .bind(after.map(|a| a.to_string()).unwrap_or_default())
-        .bind(package.unwrap_or("").to_owned())
-        .bind(state.map(|s| s.as_str()).unwrap_or(""))
-        .bind(limit)
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(decisions_sql(package.is_some())))
+            .bind(repo.to_string())
+            .bind(after.map(|a| a.to_string()).unwrap_or_default())
+            .bind(package.unwrap_or("").to_owned())
+            .bind(state.map(|s| s.as_str()).unwrap_or(""))
+            .bind(limit)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
         rows.iter().map(decision_from).collect()
     }
 

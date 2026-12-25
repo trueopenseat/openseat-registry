@@ -702,6 +702,23 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         began.elapsed()
     );
 
+    // The rows were written past the registry, which renders each package
+    // of a repository once when its index first changes. That is no part of
+    // a pass: it is over before the pass begins.
+    let began = Instant::now();
+    publish(&reg, "big", "first", "1.0", "").await;
+    while count(
+        &reg,
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'index.render' AND state IN ('queued', 'leased', 'failed')",
+    )
+    .await
+        > 0
+    {
+        assert!(began.elapsed() < shape.give_up, "the renders do not end");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    println!("{b:?}: rendered in {:.0?}", began.elapsed());
+
     // The pass, with publications and reads all the while.
     let reg = Arc::new(
         reg.restart(&text.replace(NONE, &section(shape, policy)))

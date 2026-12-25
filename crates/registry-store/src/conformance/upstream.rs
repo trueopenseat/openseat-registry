@@ -375,6 +375,22 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(got.id, d2.id);
+    // The package's decisions, refused ones among them, page by page.
+    let other = stage_write(&r, "another", "1.0", digest(13));
+    s.stage(&other, Outbox::new(), T0 + 3).await.unwrap();
+    let page = async |package, state, after, limit| {
+        let got = s.list_decisions(r.id, package, state, after, limit).await;
+        got.unwrap().iter().map(|d| d.id).collect::<Vec<_>>()
+    };
+    let mut both = [d.id, d2.id];
+    both.sort_by_key(ToString::to_string);
+    let pkg = Some("pkg");
+    assert_eq!(page(pkg, None, None, 10).await, both);
+    assert_eq!(page(pkg, None, None, 1).await, both[..1]);
+    assert_eq!(page(pkg, None, Some(both[0]), 10).await, both[1..]);
+    let refused = Some(DecisionState::Rejected);
+    assert_eq!(page(pkg, refused, None, 10).await, [d.id]);
+    assert_eq!(page(None, None, None, 10).await.len(), 3);
 }
 
 /// Story 5.1: an observation keeps what the upstream index said about the
