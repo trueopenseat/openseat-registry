@@ -136,7 +136,7 @@ pub fn single_minor() -> &'static str {
 /// Which engine the tests build with.
 #[derive(Clone)]
 pub enum TestEngine {
-    Fake(FakeEngine),
+    Fake(Box<FakeEngine>),
     Real(Arc<CliEngine>, &'static str),
 }
 
@@ -158,7 +158,9 @@ impl TestEngine {
                 panic!("REGISTRY_TEST_REQUIRE_PODMAN=1 needs REGISTRY_TEST_CONTAINER_ENGINE=podman")
             }
             Ok("docker") => TestEngine::Real(Arc::new(CliEngine::docker_for_tests()), "docker"),
-            Ok("") | Err(_) => TestEngine::Fake(FakeEngine::new().r_version("4.5", "4.5.1")),
+            Ok("") | Err(_) => {
+                TestEngine::Fake(Box::new(FakeEngine::new().r_version("4.5", "4.5.1")))
+            }
             Ok(other) => panic!("REGISTRY_TEST_CONTAINER_ENGINE={other}: podman or docker"),
         }
     }
@@ -169,7 +171,7 @@ impl TestEngine {
 
     pub fn engine(&self) -> Arc<dyn Engine> {
         match self {
-            TestEngine::Fake(f) => Arc::new(f.clone()),
+            TestEngine::Fake(f) => Arc::new(FakeEngine::clone(f)),
             TestEngine::Real(e, _) => e.clone(),
         }
     }
