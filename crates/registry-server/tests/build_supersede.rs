@@ -343,8 +343,10 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         // operator reverted the image digest).
         clock.set(midnight() + 48 * HOUR + HOUR / 2);
         reg.wait_closed(DAY2).await;
+        let e = supersede(&reg, "cran", &new, &second, SupersedeCause::Image).await;
+        assert_eq!(e.unwrap(), new, "its own bytes change nothing");
         let e = supersede(&reg, "cran", &old, &first, SupersedeCause::Image).await;
-        assert!(e.is_ok(), "the caller's own bytes change nothing: {e:?}");
+        assert_eq!(e.unwrap_err().code, RegistryCode::ConflictRevision);
         let after = reg.last_seq().await;
         let back = supersede(&reg, "cran", &new, &first, SupersedeCause::Image)
             .await

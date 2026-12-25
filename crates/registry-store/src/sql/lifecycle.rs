@@ -784,7 +784,6 @@ impl LifecycleRepo for SqlStore {
         }
         // The new binary is as available as the old one: a yank stays.
         if !old.current
-            || old.revision != w.old_revision
             || old.state != new.state
             || !matches!(old.state, DecisionState::Published | DecisionState::Yanked)
         {

@@ -439,6 +439,7 @@ pub async fn a_superseded_binary_comes_back<S: Store>(s: &S) {
     {
         *artifact = s.artifact(b1.artifact_id).await.unwrap().unwrap();
         decision.artifact_id = artifact.id;
+        decision.policy_revision = "a later one".into();
     }
     let got = s.supersede_derived(&twice, events_of(&twice), T0 + 2).await;
     assert_eq!(got, Err(StoreError::Conflict));
@@ -511,6 +512,35 @@ pub async fn a_superseded_binary_comes_back<S: Store>(s: &S) {
     let got = s.supersede_derived(&w, events_of(&w), T0 + 4).await;
     assert_eq!(got, Err(StoreError::Conflict));
     assert_eq!(all_of(s, &r, &[&b1, &b2]).await, was);
+
+    // Nor does a clear that would open its membership, also when the name
+    // has no binary to stand in the way.
+    let close = MembershipOp::Close { event: 0 };
+    let hold = step(
+        &back,
+        DecisionState::Published,
+        DecisionState::Quarantined,
+        close,
+    );
+    s.transition(&[hold], outbox(vec![event("m", back.id)]), T0 + 5)
+        .await
+        .unwrap();
+    let open = MembershipOp::Open {
+        id: MembershipId::new(),
+        event: 0,
+        yanked: false,
+    };
+    let clear = step(
+        &held,
+        DecisionState::Quarantined,
+        DecisionState::Published,
+        open,
+    );
+    let got = s
+        .transition(&[clear], outbox(vec![event("m", held.id)]), T0 + 6)
+        .await;
+    assert_eq!(got, Err(StoreError::Conflict));
+    assert_eq!(reread(s, &held).await, held);
 }
 
 /// The dependency hold is of a decision's own bytes: superseded or not, a

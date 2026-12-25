@@ -2938,8 +2938,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             return Err(taken());
         }
         if old_artifact.digest == blob.digest() {
-            // The same bytes are there already.
-            return Ok(old.clone());
+            // The same bytes are there already, while `old` has the name.
+            return match self.store.decision(old.id).await? {
+                Some(d) if d.current => Ok(d),
+                _ => Err(StoreError::Conflict.into()),
+            };
         }
         let p = Principal::system();
         let now = self.clock.now();
